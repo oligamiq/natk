@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 
 pub(super) const ABI: &str = "natk.storage.v1";
+pub(super) const OUTPUT_ABI: &str = "natk.output.v1";
 pub const MAX_STORAGE_WORDS: usize = 8 * 1024 * 1024;
 const PROVIDER: i64 = 2; // input capability uses 1
 const FIRST_BLOCK: i64 = 3;
@@ -27,6 +28,7 @@ pub(super) struct Storage {
     provider_live: bool,
     next_block: i64,
     blocks: HashMap<i64, Block>,
+    published: Option<Block>,
 }
 
 impl Storage {
@@ -41,6 +43,7 @@ impl Storage {
             provider_live: false,
             next_block: FIRST_BLOCK,
             blocks: HashMap::new(),
+            published: None,
         })
     }
 
@@ -175,14 +178,39 @@ impl Storage {
         Ok(())
     }
 
+    /// Transfer a completed byte block to the caller's artifact result.
+    /// Failure returns the original resource. Published backing stays
+    /// budget-accounted until provider closure, then moves to the caller.
+    pub(super) fn publish(&mut self, block: i64) -> Result<(i64, i64), String> {
+        let b = self.block(block)?;
+        if self.published.is_some() || b.words.iter().any(|&w| w > 255) {
+            return Ok((1, block));
+        }
+        self.published = self.blocks.remove(&block);
+        Ok((0, 0))
+    }
+    pub(super) fn take_publication(&mut self) -> Result<Option<PublishedBytes>, String> {
+        if !self.settled() {
+            return Err("cannot collect publication before domain settlement".into());
+        }
+        Ok(self
+            .published
+            .take()
+            .map(|b| PublishedBytes { words: b.words }))
+    }
+
     pub(super) fn provider_close(&mut self, provider: i64) -> Result<(i64, i64), String> {
         self.check_provider(provider)?;
         if !self.blocks.is_empty() {
             return Ok((1, provider));
         }
-        if self.reserved != 0 {
+        let published = self.published.as_ref().map_or(0, |b| b.words.capacity());
+        if self.reserved != published {
             return Err("storage budget accounting invariant".into());
         }
+        // Provider is exhausted/closed; the caller's published result now
+        // owns its independent physical backing, not a live provider lease.
+        self.reserved = 0;
         self.provider_live = false;
         Ok((0, 0))
     }
@@ -192,8 +220,58 @@ impl Storage {
     }
 }
 
+/// Caller-owned validated byte result transferred out of a storage domain.
+/// The guest generated each byte; the runner only transports it.
+#[derive(Debug)]
+pub struct PublishedBytes {
+    words: Vec<u64>,
+}
+impl PublishedBytes {
+    pub fn len(&self) -> usize {
+        self.words.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.words.is_empty()
+    }
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.words.into_iter().map(|w| w as u8).collect()
+    }
+    pub fn write_to(&self, writer: &mut impl std::io::Write) -> std::io::Result<()> {
+        // Host-side bounded transport buffer, not guest memory or stack.
+        let mut buffer = [0u8; 4096];
+        for words in self.words.chunks(buffer.len()) {
+            for (i, &v) in words.iter().enumerate() {
+                buffer[i] = v as u8;
+            }
+            writer.write_all(&buffer[..words.len()])?;
+        }
+        Ok(())
+    }
+}
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn published_backing_keeps_budget_until_domain_closes_and_preserves_failed_owner() {
+        let mut s = Storage::new(3).unwrap();
+        let (_, p) = s.provider_open();
+        let (_, a, _) = s.block_alloc(p, 2).unwrap();
+        s.block_push(a, 65).unwrap();
+        assert_eq!(s.publish(a).unwrap(), (0, 0));
+        assert_eq!(s.block_alloc(p, 2).unwrap().0, 1);
+        let (_, b, _) = s.block_alloc(p, 1).unwrap();
+        s.block_push(b, 999).unwrap();
+        assert_eq!(s.publish(b).unwrap(), (1, b));
+        assert_eq!(s.block_get(b, 0).unwrap(), (0, 999, b));
+        assert_eq!(s.provider_close(p).unwrap(), (1, p));
+        s.block_close(b).unwrap();
+        assert_eq!(s.provider_close(p).unwrap(), (0, 0));
+        assert!(s.settled());
+        assert_eq!(
+            s.take_publication().unwrap().unwrap().into_bytes(),
+            vec![65]
+        );
+    }
+
     use super::*;
 
     #[test]

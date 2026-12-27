@@ -29,3 +29,26 @@ fn owner_not_consumed_through_borrow_or_lost_on_conditional_return() {
         assert!(compile(src).is_err(), "{src}");
     }
 }
+#[test]
+fn branches_preserve_or_consume_the_unique_owner_on_each_path() {
+    let src = r#"
+#[noncopy] enum H{Open(u64)}
+fn close(h:H)->u64{match h{H::Open(v)=>{return v;},}}
+fn f(flag:bool)->u64{
+    let h:H=H::Open(7);
+    if flag {return close(h);} else {return close(h)+1;}
+}
+fn main()->u64{return f(true)+f(false);}
+"#;
+    assert_eq!(
+        execute(&compile(src).unwrap(), 100_000).unwrap(),
+        Value::U64(15)
+    );
+    let bad = r#"
+#[noncopy] enum H{Open(u64)}
+fn close(h:H)->u64{match h{H::Open(v)=>{return v;},}}
+fn f(flag:bool)->u64{let h:H=H::Open(7);if flag{let x:u64=close(h);}return close(h);}
+fn main()->u64{return f(true);}
+"#;
+    assert!(compile(bad).is_err());
+}

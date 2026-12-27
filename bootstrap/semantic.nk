@@ -1,0 +1,532 @@
+// First bootstrap semantic pass: ordinary synchronous scalar functions.
+// Nine initialized u64 words per record in a caller-owned Block:
+// 0 kind (0 inactive, 1 function, 2 parameter, 3 local)
+// 1 name start, 2 name end, 3 type (1=u64,2=bool,3=unit)
+// 4 mutable flag; 5 lexical depth (parameters=0, function body=1)
+// 6 arity for function, otherwise owning function record index
+// 7 body start for function, parameter ordinal for parameter, 0 for local
+// 8 body end for function, otherwise 0.
+// Record index is the word offset divided by nine; no name copies. Function
+// records and contiguous parameter records survive checking; dead local slots
+// are reused. Locals are invalidated when their lexical scope closes.
+// code: 1 syntax/UTF8, 2 unsupported, 3 duplicate, 4 unknown name, 5 type,
+// 6 arity, 7 immutable, 8 missing result, 9 outside loop, 10 main,
+// 11 table capacity/authority, 12 invalid/overflow numeral.
+
+use std::io::input::Input;
+use std::io::input::length as input_length;
+use std::io::input::byte;
+use alloc::words::Block;
+use alloc::words::Word;
+use alloc::words::Status;
+use alloc::words::length as words_length;
+use alloc::words::get;
+use alloc::words::push;
+use alloc::words::set;
+use bootstrap::lexer::Span;
+use bootstrap::lexer::Token;
+use bootstrap::lexer::span;
+use bootstrap::lexer_input::next;
+use bootstrap::lexer_input::valid_utf8;
+use bootstrap::parser::ExprNode;
+use bootstrap::parser::Parse;
+use bootstrap::parser::expression;
+use bootstrap::parser::token_span;
+use bootstrap::parser::symbol;
+use bootstrap::parser::keyword;
+use bootstrap::parser::identity;
+use bootstrap::syntax::SyntaxNode;
+use bootstrap::syntax::Parsed;
+use bootstrap::syntax::statement;
+use bootstrap::syntax::block;
+use bootstrap::syntax::type_parse;
+use bootstrap::syntax::attributes;
+use bootstrap::syntax::empty;
+use bootstrap::module_parser::item;
+
+#[copy]
+pub struct CheckResult {pub code:u64,pub start:u64,pub end:u64,pub value:u64}
+
+fn good(value:u64)->CheckResult{return CheckResult{code:0,start:0,end:0,value:value};}
+fn bad(code:u64,start:u64,end:u64)->CheckResult{return CheckResult{code:code,start:start,end:end,value:0};}
+fn missing()->u64{return 18446744073709551615;}
+pub fn record_count(b:&Block)->u64{return words_length(&b)/9;}
+pub fn record_field(b:&Block,index:u64,field:u64)->u64{
+    let n:u64=record_count(&b);
+    if index>=n||field>=9{return missing();}
+    match get(&b,index*9+field){Word::Ok(v)=>{return v;},Word::Err(e)=>{return missing();},}
+}
+fn put(b:&mut Block,v:u64)->bool{
+    match push(&mut b,v){Status::Ok=>{return true;},Status::Err(e)=>{return false;},}
+}
+fn replace(b:&mut Block,index:u64,field:u64,v:u64)->bool{
+    match set(&mut b,index*9+field,v){Status::Ok=>{return true;},Status::Err(e)=>{return false;},}
+}
+fn append(b:&mut Block,k:u64,ns:u64,ne:u64,ty:u64,m:u64,d:u64,owner:u64,bs:u64,be:u64)->bool{
+    return put(&mut b,k)&&put(&mut b,ns)&&put(&mut b,ne)&&put(&mut b,ty)&&put(&mut b,m)&&put(&mut b,d)&&put(&mut b,owner)&&put(&mut b,bs)&&put(&mut b,be);
+}
+fn write_local(b:&mut Block,i:u64,ns:u64,ne:u64,ty:u64,m:u64,d:u64,owner:u64)->bool{
+    return replace(&mut b,i,1,ns)&&replace(&mut b,i,2,ne)&&replace(&mut b,i,3,ty)&&replace(&mut b,i,4,m)&&replace(&mut b,i,5,d)&&replace(&mut b,i,6,owner)&&replace(&mut b,i,7,0)&&replace(&mut b,i,8,0)&&replace(&mut b,i,0,3);
+}
+fn insert_local(b:&mut Block,ns:u64,ne:u64,ty:u64,m:u64,d:u64,owner:u64)->bool{
+    let count:u64=record_count(&b);
+    let mut i:u64=0;
+    while i<count{
+        if record_field(&b,i,0)==0{return write_local(&mut b,i,ns,ne,ty,m,d,owner);}
+        i=i+1;
+    }
+    return append(&mut b,3,ns,ne,ty,m,d,owner,0,0);
+}
+fn same(s:&Input,a:u64,b:u64,c:u64,d:u64)->bool{
+    if b-a!=d-c{return false;}
+    let mut i:u64=0;
+    while i<b-a{if byte(&s,a+i)!=byte(&s,c+i){return false;}i=i+1;}
+    return true;
+}
+fn word(s:&Input,start:u64,end:u64,w:str16)->bool{
+    if end-start!=w.byte_len{return false;}
+    let mut i:u64=0;
+    while i<w.byte_len{if byte(&s,start+i)!=w[i]{return false;}i=i+1;}
+    return true;
+}
+fn named(s:&Input,b:&Block,i:u64,start:u64,end:u64)->bool{
+    let a:u64=record_field(&b,i,1);
+    let z:u64=record_field(&b,i,2);
+    return same(&s,a,z,start,end);
+}
+pub fn find_function(s:&Input,b:&Block,start:u64,end:u64)->u64{
+    let n:u64=record_count(&b);
+    let mut i:u64=0;
+    while i<n{
+        if record_field(&b,i,0)==1&&named(&s,&b,i,start,end){return i;}
+        i=i+1;
+    }
+    return missing();
+}
+pub fn local_lookup(s:&Input,b:&Block,owner:u64,start:u64,end:u64)->u64{
+    let n:u64=record_count(&b);
+    let mut i:u64=0;
+    let mut best:u64=missing();
+    let mut depth:u64=0;
+    while i<n{
+        let k:u64=record_field(&b,i,0);
+        if (k==2||k==3)&&record_field(&b,i,6)==owner&&named(&s,&b,i,start,end){
+            let d:u64=record_field(&b,i,5);
+            if best==missing()||d>depth{best=i;depth=d;}
+        }
+        i=i+1;
+    }
+    return best;
+}
+fn exit_scope(b:&mut Block,owner:u64,depth:u64)->bool{
+    let n:u64=record_count(&b);
+    let mut i:u64=0;
+    while i<n{
+        if record_field(&b,i,0)==3&&record_field(&b,i,6)==owner&&record_field(&b,i,5)==depth{
+            if !replace(&mut b,i,0,0){return false;}
+        }
+        i=i+1;
+    }
+    return true;
+}
+pub fn parameter_type(b:&Block,f:u64,ordinal:u64)->u64{
+    if record_field(&b,f,0)!=1||ordinal>=record_field(&b,f,6){return missing();}
+    let i:u64=f+1+ordinal;
+    if record_field(&b,i,0)!=2||record_field(&b,i,6)!=f||record_field(&b,i,7)!=ordinal{return missing();}
+    return record_field(&b,i,3);
+}
+
+fn scalar(s:&Input,t:SyntaxNode)->CheckResult{
+    if t.kind!=20{return bad(2,t.start,t.end);}
+    if word(&s,t.name_start,t.name_end,"u64"){return good(1);}
+    if word(&s,t.name_start,t.name_end,"bool"){return good(2);}
+    return bad(2,t.start,t.end);
+}
+
+fn collect(s:&Input,b:&mut Block,n:SyntaxNode)->CheckResult{
+    if n.kind!=60||n.aux>1{return bad(2,n.start,n.end);}
+    match attributes(&s,n.start,n.end){Parsed::Ok(a)=>{if a.count!=0{return bad(2,a.start,a.end);}},Parsed::Err(e)=>{return bad(1,e.start,e.end);},}
+    if find_function(&s,&b,n.name_start,n.name_end)!=missing(){return bad(3,n.name_start,n.name_end);}
+    let index:u64=record_count(&b);
+    if !append(&mut b,1,n.name_start,n.name_end,3,0,0,n.count,n.body_start,n.body_end){return bad(11,n.start,n.end);}
+    let open:Token=next(&s,n.name_end);
+    let mut pos:u64=token_span(open).end;
+    let mut ordinal:u64=0;
+    while ordinal<n.count{
+        let param:Token=next(&s,pos);
+        let p:Span=token_span(param);
+        if !identity(param){return bad(1,p.start,p.end);}
+        let colon:Token=next(&s,p.end);
+        match type_parse(&s,token_span(colon).end,n.body_start){
+            Parsed::Ok(ty)=>{
+                let t:CheckResult=scalar(&s,ty);
+                if t.code!=0{return t;}
+                if local_lookup(&s,&b,index,p.start,p.end)!=missing(){return bad(3,p.start,p.end);}
+                if !append(&mut b,2,p.start,p.end,t.value,0,0,index,ordinal,0){return bad(11,p.start,p.end);}
+                let sep:Token=next(&s,ty.end);
+                if symbol(&s,sep)==44{pos=token_span(sep).end;}else{pos=ty.end;}
+                ordinal=ordinal+1;
+            },
+            Parsed::Err(e)=>{return bad(1,e.start,e.end);},
+        }
+    }
+    let close:Token=next(&s,pos);
+    if symbol(&s,close)!=41{return bad(1,pos,pos);}
+    let ar:Token=next(&s,token_span(close).end);
+    if symbol(&s,ar)==15917{
+        match type_parse(&s,token_span(ar).end,n.body_start){
+            Parsed::Ok(ty)=>{
+                let r:CheckResult=scalar(&s,ty);
+                if r.code!=0{return r;}
+                if !replace(&mut b,index,3,r.value){return bad(11,ty.start,ty.end);}
+            },
+            Parsed::Err(e)=>{return bad(1,e.start,e.end);},
+        }
+    }
+    if word(&s,n.name_start,n.name_end,"main")&&n.count!=0{return bad(10,n.name_start,n.name_end);}
+    return good(index);
+}
+
+pub fn number_value(s:&Input,start:u64,end:u64)->CheckResult{
+    let mut at:u64=start;
+    let mut radix:u64=10;
+    if end-start>=2&&byte(&s,start)==48{
+        let c:u64=byte(&s,start+1);
+        if c==120||c==88{radix=16;at=at+2;}
+        if c==98||c==66{radix=2;at=at+2;}
+        if c==111||c==79{radix=8;at=at+2;}
+    }
+    let mut value:u64=0;
+    let mut count:u64=0;
+    while at<end{
+        let c:u64=byte(&s,at);
+        at=at+1;
+        if c==95{continue;}
+        let mut digit:u64=16;
+        if c>=48&&c<=57{digit=c-48;}
+        if c>=65&&c<=70{digit=c-55;}
+        if c>=97&&c<=102{digit=c-87;}
+        if digit>=radix{return bad(12,start,end);}
+        if value>(18446744073709551615-digit)/radix{return bad(12,start,end);}
+        value=value*radix+digit;count=count+1;
+    }
+    if count==0{return bad(12,start,end);}
+    return good(value);
+}
+fn literal(s:&Input,start:u64,end:u64)->bool{return number_value(&s,start,end).code==0;}
+fn comparison(op:u64)->bool{return op==60||op==62||op==15676||op==15678||op==15677||op==15649;}
+fn short(op:u64)->bool{return op==9766||op==31868;}
+
+// known: 0 = unresolved numeric, 1=u64, 2=bool, 3=unit. It follows the
+// stage0 context rule, never defaulting context-free integer literals.
+fn known_span(s:&Input,b:&Block,owner:u64,start:u64,end:u64)->CheckResult{
+    match expression(&s,start,1,end){
+        Parse::Ok(n)=>{if n.start!=start||n.end!=end{return bad(1,start,end);}return known(&s,&b,owner,n);},
+        Parse::Err(e)=>{return bad(1,e.start,e.end);},
+    }
+}
+fn known(s:&Input,b:&Block,owner:u64,n:ExprNode)->CheckResult{
+    if n.kind==1{return good(0);}
+    if n.kind==4{return good(2);}
+    if n.kind==3{
+        let i:u64=local_lookup(&s,&b,owner,n.start,n.end);
+        if i==missing(){return bad(4,n.start,n.end);}
+        return good(record_field(&b,i,3));
+    }
+    if n.kind==6||n.kind==7{
+        if n.kind==7&&n.op!=45&&n.op!=33&&n.op!=126{return bad(2,n.start,n.end);}
+        return known_span(&s,&b,owner,n.left_start,n.left_end);
+    }
+    if n.kind==8{
+        if comparison(n.op)||short(n.op){return good(2);}
+        let a:CheckResult=known_span(&s,&b,owner,n.left_start,n.left_end);
+        if a.code!=0{return a;}
+        let c:CheckResult=known_span(&s,&b,owner,n.right_start,n.right_end);
+        if c.code!=0{return c;}
+        if a.value!=0&&c.value!=0&&a.value!=c.value{return bad(5,n.start,n.end);}
+        if a.value!=0{return a;}
+        return c;
+    }
+    if n.kind==9{
+        let t:Token=next(&s,n.left_start);
+        let p:Span=token_span(t);
+        if !identity(t)||p.start!=n.left_start||p.end!=n.left_end{return bad(2,n.left_start,n.left_end);}
+        if local_lookup(&s,&b,owner,p.start,p.end)!=missing(){return bad(4,p.start,p.end);}
+        let f:u64=find_function(&s,&b,p.start,p.end);
+        if f==missing(){return bad(4,p.start,p.end);}
+        return good(record_field(&b,f,3));
+    }
+    return bad(2,n.start,n.end);
+}
+fn typed_span(s:&Input,b:&Block,owner:u64,start:u64,end:u64,expect:u64)->CheckResult{
+    match expression(&s,start,1,end){
+        Parse::Ok(n)=>{if n.start!=start||n.end!=end{return bad(1,start,end);}return typed(&s,&b,owner,n,expect);},
+        Parse::Err(e)=>{return bad(1,e.start,e.end);},
+    }
+}
+
+fn typed(s:&Input,b:&Block,owner:u64,n:ExprNode,expect:u64)->CheckResult{
+    let k:CheckResult=known(&s,&b,owner,n);
+    if k.code!=0{return k;}
+    let mut ty:u64=k.value;
+    if ty!=0&&expect!=0&&expect!=ty{return bad(5,n.start,n.end);}
+    if ty==0{ty=expect;}
+    if ty==0{return bad(5,n.start,n.end);}
+    if n.kind==1{
+        if ty!=1{return bad(5,n.start,n.end);}
+        if !literal(&s,n.start,n.end){return bad(12,n.start,n.end);}
+        return good(ty);
+    }
+    if n.kind==3||n.kind==4{return good(ty);}
+    if n.kind==6{return typed_span(&s,&b,owner,n.left_start,n.left_end,ty);}
+    if n.kind==7{
+        if (n.op==45||n.op==126)&&ty!=1{return bad(5,n.start,n.end);}
+        if n.op==33&&ty!=1&&ty!=2{return bad(5,n.start,n.end);}
+        return typed_span(&s,&b,owner,n.left_start,n.left_end,ty);
+    }
+    if n.kind==8{
+        let mut operands:u64=ty;
+        if short(n.op){operands=2;}
+        else if comparison(n.op){
+            let a:CheckResult=known_span(&s,&b,owner,n.left_start,n.left_end);
+            if a.code!=0{return a;}
+            let c:CheckResult=known_span(&s,&b,owner,n.right_start,n.right_end);
+            if c.code!=0{return c;}
+            if a.value!=0&&c.value!=0&&a.value!=c.value{return bad(5,n.start,n.end);}
+            operands=a.value;
+            if operands==0{operands=c.value;}
+            if operands==0{return bad(5,n.start,n.end);}
+            if operands!=1&&!(operands==2&&(n.op==15677||n.op==15649)){return bad(5,n.start,n.end);}
+        }else if ty!=1{return bad(5,n.start,n.end);}
+        let left:CheckResult=typed_span(&s,&b,owner,n.left_start,n.left_end,operands);
+        if left.code!=0{return left;}
+        let right:CheckResult=typed_span(&s,&b,owner,n.right_start,n.right_end,operands);
+        if right.code!=0{return right;}
+        return good(ty);
+    }
+    if n.kind==9{
+        let f:u64=find_function(&s,&b,n.left_start,n.left_end);
+        if f==missing(){return bad(4,n.left_start,n.left_end);}
+        let arity:u64=record_field(&b,f,6);
+        if arity!=n.arity{return bad(6,n.start,n.end);}
+        let mut at:u64=n.right_start;
+        let mut i:u64=0;
+        while i<arity{
+            let expected:u64=parameter_type(&b,f,i);
+            match expression(&s,at,1,n.right_end){
+                Parse::Ok(arg)=>{
+                    let result:CheckResult=typed(&s,&b,owner,arg,expected);
+                    if result.code!=0{return result;}
+                    let sep:Token=next(&s,arg.end);
+                    if symbol(&s,sep)==44{at=token_span(sep).end;}else{at=arg.end;}
+                },
+                Parse::Err(e)=>{return bad(1,e.start,e.end);},
+            }
+            i=i+1;
+        }
+        return good(ty);
+    }
+    return bad(2,n.start,n.end);
+}
+
+fn check_stmt(s:&Input,b:&mut Block,owner:u64,depth:u64,ret:u64,loops:u64,n:SyntaxNode)->CheckResult{
+    if n.kind==31{
+        let existing:u64=local_lookup(&s,&b,owner,n.name_start,n.name_end);
+        if existing!=missing()&&record_field(&b,existing,5)==depth{return bad(3,n.name_start,n.name_end);}
+        let mut expected:u64=0;
+        let colon:Token=next(&s,n.name_end);
+        if symbol(&s,colon)==58{
+            match type_parse(&s,token_span(colon).end,n.body_start){
+                Parsed::Ok(t)=>{
+                    let r:CheckResult=scalar(&s,t);
+                    if r.code!=0{return r;}
+                    expected=r.value;
+                },
+                Parsed::Err(e)=>{return bad(1,e.start,e.end);},
+            }
+        }
+        let r:CheckResult=typed_span(&s,&b,owner,n.body_start,n.body_end,expected);
+        if r.code!=0{return r;}
+        if r.value==3{return bad(5,n.body_start,n.body_end);}
+        if !insert_local(&mut b,n.name_start,n.name_end,r.value,n.aux,depth,owner){return bad(11,n.name_start,n.name_end);}
+        return good(0);
+    }
+    if n.kind==32{
+        let token:Token=next(&s,n.name_start);
+        let p:Span=token_span(token);
+        if !identity(token)||p.start!=n.name_start||p.end!=n.name_end{return bad(2,n.name_start,n.name_end);}
+        let i:u64=local_lookup(&s,&b,owner,p.start,p.end);
+        if i==missing(){return bad(4,p.start,p.end);}
+        if record_field(&b,i,4)!=1{return bad(7,p.start,p.end);}
+        let target_ty:u64=record_field(&b,i,3);
+        let result:CheckResult=typed_span(&s,&b,owner,n.body_start,n.body_end,target_ty);
+        if result.code!=0{return result;}
+        return good(0);
+    }
+    if n.kind==33{
+        let result:CheckResult=typed_span(&s,&b,owner,n.body_start,n.body_end,0);
+        if result.code!=0{return result;}
+        return good(0);
+    }
+    if n.kind==34{
+        if n.aux==0{
+            if ret!=3{return bad(5,n.start,n.end);}
+        }else{
+            let result:CheckResult=typed_span(&s,&b,owner,n.body_start,n.body_end,ret);
+            if result.code!=0{return result;}
+        }
+        return good(1);
+    }
+    if n.kind==35||n.kind==36{
+        if loops==0{return bad(9,n.start,n.end);}
+        return good(1);
+    }
+    if n.kind==37{
+        return check_block(&s,&mut b,owner,depth+1,ret,loops,n.body_start,n.body_end,0);
+    }
+    if n.kind==38{
+        let condition:CheckResult=typed_span(&s,&b,owner,n.name_start,n.name_end,2);
+        if condition.code!=0{return condition;}
+        let mut yes:SyntaxNode=empty();
+        match block(&s,n.body_start,n.body_end){
+            Parsed::Ok(body)=>{yes=body;},
+            Parsed::Err(e)=>{return bad(1,e.start,e.end);},
+        }
+        let first:CheckResult=check_block(&s,&mut b,owner,depth+1,ret,loops,yes.start,yes.end,0);
+        if first.code!=0{return first;}
+        if n.aux==0{return good(0);}
+        let keyword_token:Token=next(&s,yes.end);
+        match statement(&s,token_span(keyword_token).end,n.end,false){
+            Parsed::Ok(no)=>{
+                let second:CheckResult=check_stmt(&s,&mut b,owner,depth,ret,loops,no);
+                if second.code!=0{return second;}
+                if first.value==1&&second.value==1{return good(1);}
+                return good(0);
+            },
+            Parsed::Err(e)=>{return bad(1,e.start,e.end);},
+        }
+    }
+    if n.kind==39{
+        let condition:CheckResult=typed_span(&s,&b,owner,n.name_start,n.name_end,2);
+        if condition.code!=0{return condition;}
+        let body:CheckResult=check_block(&s,&mut b,owner,depth+1,ret,loops+1,n.body_start,n.body_end,0);
+        if body.code!=0{return body;}
+        return good(0);
+    }
+    return bad(2,n.start,n.end);
+}
+
+// The block limit includes closing brace. A tail is checked against the
+// function's result when present; nested block tails have no expected type.
+// Flow value 1 is a terminating statement on all paths, as in stage0.
+fn check_block(s:&Input,b:&mut Block,owner:u64,depth:u64,ret:u64,loops:u64,at:u64,limit:u64,tail_expect:u64)->CheckResult{
+    let open:Token=next(&s,at);
+    if symbol(&s,open)!=123{return bad(1,at,at);}
+    let mut pos:u64=token_span(open).end;
+    let mut terminated:u64=0;
+    let mut tail:bool=false;
+    while pos<limit{
+        let t:Token=next(&s,pos);
+        if symbol(&s,t)==125{
+            if !exit_scope(&mut b,owner,depth){return bad(11,at,limit);}
+            if tail_expect!=0&&tail_expect!=3&&!tail&&terminated==0{return bad(8,at,limit);}
+            return good(terminated);
+        }
+        match statement(&s,pos,limit,true){
+            Parsed::Ok(n)=>{
+                if n.kind==45{
+                    let r:CheckResult=typed_span(&s,&b,owner,n.body_start,n.body_end,tail_expect);
+                    if r.code!=0{return r;}
+                    tail=true;
+                }else{
+                    let r:CheckResult=check_stmt(&s,&mut b,owner,depth,ret,loops,n);
+                    if r.code!=0{return r;}
+                    if r.value==1{terminated=1;}
+                }
+                if n.end<=pos{return bad(1,pos,pos);}
+                pos=n.end;
+            },
+            Parsed::Err(e)=>{return bad(1,e.start,e.end);},
+        }
+    }
+    return bad(1,at,limit);
+}
+fn eof(t:Token)->bool{
+    match t{Token::End(p)=>{return true;},Token::Identifier(p)=>{return false;},
+        Token::Keyword(p)=>{return false;},Token::Number(p)=>{return false;},
+        Token::String(p)=>{return false;},Token::Symbol(p)=>{return false;},Token::Error(p)=>{return false;},}
+}
+
+pub fn check_result(s:&Input,b:&mut Block)->CheckResult{
+    let limit:u64=input_length(&s);
+    if words_length(&b)!=0{return bad(11,0,0);}
+    if !valid_utf8(&s){return bad(1,0,limit);}
+    let mut at:u64=0;
+    let mut has_main:bool=false;
+    while at<limit{
+        let t:Token=next(&s,at);
+        if eof(t){break;}
+        match item(&s,at,limit){
+            Parsed::Ok(n)=>{
+                let result:CheckResult=collect(&s,&mut b,n);
+                if result.code!=0{return result;}
+                if word(&s,n.name_start,n.name_end,"main"){has_main=true;}
+                if n.end<=at{return bad(1,at,at);}
+                at=n.end;
+            },
+            Parsed::Err(e)=>{return bad(1,e.start,e.end);},
+        }
+    }
+    if !has_main{return bad(10,0,limit);}
+    let declarations:u64=record_count(&b);
+    let mut f:u64=0;
+    while f<declarations{
+        if record_field(&b,f,0)==1{
+            let start:u64=record_field(&b,f,7);
+            let end:u64=record_field(&b,f,8);
+            let ret:u64=record_field(&b,f,3);
+            let r:CheckResult=check_block(&s,&mut b,f,1,ret,0,start,end,ret);
+            if r.code!=0{return r;}
+        }
+        f=f+1;
+    }
+    return good(declarations);
+}
+
+pub fn check(s:&Input,b:&mut Block)->u64{
+    let result:CheckResult=check_result(&s,&mut b);
+    return result.code;
+}
+
+// Emitter-facing helpers. A function ordinal counts only kind-1 records;
+// unlike symbol record indexes these are contiguous declaration order.
+pub fn function_ordinal(b:&Block,index:u64)->u64{
+    if record_field(&b,index,0)!=1{return missing();}
+    let mut i:u64=0;
+    let mut ordinal:u64=0;
+    while i<index{
+        if record_field(&b,i,0)==1{ordinal=ordinal+1;}
+        i=i+1;
+    }
+    return ordinal;
+}
+pub fn check_expression(s:&Input,b:&Block,owner:u64,start:u64,end:u64,expected:u64)->CheckResult{
+    return typed_span(&s,&b,owner,start,end,expected);
+}
+pub fn bind_local(s:&Input,b:&mut Block,owner:u64,start:u64,end:u64,ty:u64,mutable:u64,depth:u64)->CheckResult{
+    if ty!=1&&ty!=2{return bad(5,start,end);}
+    if record_field(&b,owner,0)!=1||depth==0||mutable>1{return bad(11,start,end);}
+    let existing:u64=local_lookup(&s,&b,owner,start,end);
+    if existing!=missing()&&record_field(&b,existing,5)==depth{return bad(3,start,end);}
+    if !insert_local(&mut b,start,end,ty,mutable,depth,owner){return bad(11,start,end);}
+    return good(local_lookup(&s,&b,owner,start,end));
+}
+pub fn leave_scope(b:&mut Block,owner:u64,depth:u64)->bool{
+    if depth==0{return false;}
+    return exit_scope(&mut b,owner,depth);
+}
+
+// Emitter needs the pre-context type (0 for unresolved numeric) and the
+// already-checked scalar syntax code without inventing a second type system.
+pub fn known_expression(s:&Input,b:&Block,owner:u64,start:u64,end:u64)->CheckResult{return known_span(&s,&b,owner,start,end);}
+pub fn scalar_type(s:&Input,t:SyntaxNode)->CheckResult{return scalar(&s,t);}

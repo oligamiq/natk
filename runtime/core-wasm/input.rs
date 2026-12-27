@@ -48,6 +48,9 @@ pub(super) fn verify_imports(bytes: &[u8], host: HostKind) -> Result<(), String>
                         (host_storage::ABI, "block_set") if host.storage() => {
                             (vec![V::I64; 3], vec![V::I64; 3])
                         }
+                        (host_storage::OUTPUT_ABI, "block_publish") if host.output() => {
+                            (vec![V::I64], vec![V::I64; 2])
+                        }
                         (host_storage::ABI, "block_close") if host.storage() => {
                             (vec![V::I64], vec![])
                         }
@@ -63,7 +66,11 @@ pub(super) fn verify_imports(bytes: &[u8], host: HostKind) -> Result<(), String>
             _ => {}
         }
     }
-    if names.len() != 4 * usize::from(host.input()) + 8 * usize::from(host.storage()) {
+    if names.len()
+        != 4 * usize::from(host.input())
+            + 8 * usize::from(host.storage())
+            + usize::from(host.output())
+    {
         return Err("incomplete explicit backing owner protocol".into());
     }
     Ok(())
@@ -99,10 +106,12 @@ pub(super) fn execute(
     fuel: u64,
     bytes: Option<Vec<u8>>,
     words: Option<usize>,
-) -> Result<Value, String> {
+    output: bool,
+) -> Result<(Value, Option<PublishedBytes>), String> {
     if !artifact.host.backing()
         || artifact.host.input() != bytes.is_some()
         || artifact.host.storage() != words.is_some()
+        || artifact.host.output() != output
     {
         return Err("explicit input/storage authorizations must match the artifact".into());
     }
@@ -261,6 +270,21 @@ pub(super) fn execute(
             },
         )
         .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap(
+            host_storage::OUTPUT_ABI,
+            "block_publish",
+            move |mut c: Caller<'_, State>, block: i64| -> Result<(i64, i64), Error> {
+                if !output {
+                    return Err(Error::new("artifact output not authorized"));
+                }
+                c.data_mut()
+                    .storage_mut()?
+                    .publish(block)
+                    .map_err(Error::new)
+            },
+        )
+        .map_err(|e| e.to_string())?;
     let instance = linker
         .instantiate_and_start(&mut store, &module)
         .map_err(|e| e.to_string())?;
@@ -272,5 +296,12 @@ pub(super) fn execute(
     if store.data().live || store.data().storage.as_ref().is_some_and(|s| !s.settled()) {
         return Err("explicit backing owner/domain was not settled".into());
     }
-    Ok(Value::U64(result as u64))
+    let publication = store
+        .data_mut()
+        .storage
+        .as_mut()
+        .map(host_storage::Storage::take_publication)
+        .transpose()?
+        .flatten();
+    Ok((Value::U64(result as u64), publication))
 }

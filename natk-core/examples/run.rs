@@ -1,7 +1,7 @@
 //! Compile strict memoryless Core Wasm and drive the entry and explicit host interests.
 use natk_core::{
-    MAX_INPUT_BYTES, MAX_STORAGE_WORDS, execute_with_input, execute_with_input_and_storage,
-    execute_with_storage,
+    MAX_INPUT_BYTES, MAX_STORAGE_WORDS, execute_with_artifact_output, execute_with_input,
+    execute_with_input_and_storage, execute_with_storage,
 };
 use natk_core::{
     OptimizationEvidence, OptimizationStatus, STANDARD_MODULES, SourceModule, Value,
@@ -63,7 +63,7 @@ fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
     let Some(source_path) = args.next() else {
         eprintln!(
-            "Usage: cargo run -p natk-core --example run -- <source.nk> [--target core-memoryless|wasi-p1|wasi-p2|wasi-p3] [--emit-wasm <file.wasm>] [--file-dir <authorized-directory>] [--optimization-report] [--module <path> <file.nk>]... [--input-file <authorized-file>] [--arena-words <budget>] [--fuel <limit>]"
+            "Usage: cargo run -p natk-core --example run -- <source.nk> [--target core-memoryless|wasi-p1|wasi-p2|wasi-p3] [--emit-wasm <file.wasm>] [--file-dir <authorized-directory>] [--optimization-report] [--module <path> <file.nk>]... [--input-file <authorized-file>] [--arena-words <budget>] [--fuel <limit>] [--output-file <authorized-new-artifact>]"
         );
         return ExitCode::from(2);
     };
@@ -72,6 +72,7 @@ fn main() -> ExitCode {
     let mut file_dir = None;
     let mut input_file = None;
     let mut arena_words = None;
+    let mut output_file = None;
     let mut fuel = None;
     let mut optimization_report = false;
     let mut module_files = Vec::new();
@@ -101,6 +102,12 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             };
             out = Some(std::path::PathBuf::from(path));
+        } else if flag == "--output-file" && output_file.is_none() {
+            let Some(path) = args.next() else {
+                eprintln!("--output-file requires one explicit path");
+                return ExitCode::from(2);
+            };
+            output_file = Some(std::path::PathBuf::from(path));
         } else if flag == "--arena-words" && arena_words.is_none() {
             let Some(n) = args
                 .next()
@@ -157,7 +164,9 @@ fn main() -> ExitCode {
     let p3 = target.as_deref().is_some_and(|value| value == "wasi-p3");
     let p1 = target.as_deref().is_some_and(|value| value == "wasi-p1");
     let p2 = target.as_deref().is_some_and(|value| value == "wasi-p2");
-    if (input_file.is_some() || arena_words.is_some()) && (p1 || p2 || p3 || file_dir.is_some()) {
+    if (input_file.is_some() || arena_words.is_some() || output_file.is_some())
+        && (p1 || p2 || p3 || file_dir.is_some())
+    {
         eprintln!(
             "initial backing capabilities are only supported by the explicit Core backing runner"
         );
@@ -240,6 +249,7 @@ fn main() -> ExitCode {
     }
     if compiled.requires_input() != input_file.is_some()
         || compiled.requires_storage() != arena_words.is_some()
+        || compiled.requires_artifact_output() != output_file.is_some()
     {
         eprintln!("explicit input/storage authorizations must match the artifact");
         return ExitCode::from(2);
@@ -260,25 +270,47 @@ fn main() -> ExitCode {
         }
         authorized_bytes = Some(bytes);
     }
-    let result = match (authorized_bytes, arena_words, file_dir) {
-        (Some(bytes), Some(words), None) => {
-            execute_with_input_and_storage(&compiled, fuel.unwrap_or(100_000_000), bytes, words)
-        }
-        (Some(bytes), None, None) => {
-            execute_with_input(&compiled, fuel.unwrap_or(100_000_000), bytes)
-        }
-        (None, Some(words), None) => {
-            execute_with_storage(&compiled, fuel.unwrap_or(100_000_000), words)
-        }
-        (None, None, Some(dir)) => execute_with_directory(
+    let result = if let Some(path) = output_file {
+        execute_with_artifact_output(
             &compiled,
-            fuel.unwrap_or(1_000_000),
-            &dir,
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fuel.unwrap_or(100_000_000),
+            authorized_bytes,
+            arena_words.expect("validated storage authority"),
         )
-        .map(|(v, _)| v),
-        (None, None, None) => execute(&compiled, fuel.unwrap_or(1_000_000)),
-        _ => Err("unsupported combined backing/output target".into()),
+        .and_then(|(value, publication)| {
+            let publication = publication.ok_or("source did not publish an artifact")?;
+            let mut output = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .map_err(|e| format!("Cannot create authorized artifact {path:?}: {e}"))?;
+            publication
+                .write_to(&mut output)
+                .and_then(|_| output.sync_all())
+                .map_err(|e| format!("Artifact output failed at {path:?}: {e}"))?;
+            Ok(value)
+        })
+    } else {
+        match (authorized_bytes, arena_words, file_dir) {
+            (Some(bytes), Some(words), None) => {
+                execute_with_input_and_storage(&compiled, fuel.unwrap_or(100_000_000), bytes, words)
+            }
+            (Some(bytes), None, None) => {
+                execute_with_input(&compiled, fuel.unwrap_or(100_000_000), bytes)
+            }
+            (None, Some(words), None) => {
+                execute_with_storage(&compiled, fuel.unwrap_or(100_000_000), words)
+            }
+            (None, None, Some(dir)) => execute_with_directory(
+                &compiled,
+                fuel.unwrap_or(1_000_000),
+                &dir,
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            )
+            .map(|(v, _)| v),
+            (None, None, None) => execute(&compiled, fuel.unwrap_or(1_000_000)),
+            _ => Err("unsupported combined backing/output target".into()),
+        }
     };
     match result {
         Ok(Value::U64(n)) => {

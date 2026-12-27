@@ -1,0 +1,9 @@
+// Transfer a fully initialized byte block to the caller as an artifact.
+// No filesystem path or write authority exists in the guest. On failure
+// the original nonCopy block is returned with ownership intact.
+use alloc::words::Block;
+#[noncopy]
+pub enum Publication{Ok,Err(Block)}
+#[host(block_publish)]
+extern fn publish_host(block:Block)->Publication;
+pub fn publish(block:Block)->Publication{return publish_host(block);}

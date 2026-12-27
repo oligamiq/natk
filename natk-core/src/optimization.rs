@@ -361,8 +361,12 @@ pub(super) fn verify(
                 scope_span: request.scope,
                 target: match host {
                     HostKind::Input => "core-memoryless+explicit-input",
-                    HostKind::Storage => "core-memoryless+explicit-storage",
-                    HostKind::InputStorage => "core-memoryless+explicit-input-storage",
+                    HostKind::Storage | HostKind::StorageOutput => {
+                        "core-memoryless+explicit-storage"
+                    }
+                    HostKind::InputStorage | HostKind::InputStorageOutput => {
+                        "core-memoryless+explicit-input-storage"
+                    }
                     _ => "core-memoryless",
                 }
                 .into(),

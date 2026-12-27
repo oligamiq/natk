@@ -34,6 +34,10 @@ pub const STANDARD_MODULES: &[SourceModule<'static>] = &[
         source: include_str!("../../library/std/io/mod.nk"),
     },
     SourceModule {
+        path: "alloc::publish",
+        source: include_str!("../../library/alloc/publish.nk"),
+    },
+    SourceModule {
         path: "alloc::words",
         source: include_str!("../../library/alloc/words.nk"),
     },

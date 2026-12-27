@@ -20,7 +20,7 @@ mod host_async;
 mod host_input;
 #[path = "../../runtime/core-wasm/storage.rs"]
 mod host_storage;
-pub use host_storage::MAX_STORAGE_WORDS;
+pub use host_storage::{MAX_STORAGE_WORDS, PublishedBytes};
 #[path = "../../runtime/core-wasm/stdout.rs"]
 mod host_stdout;
 pub use host_input::MAX_INPUT_BYTES;
@@ -46,6 +46,8 @@ enum HostKind {
     Input,
     Storage,
     InputStorage,
+    StorageOutput,
+    InputStorageOutput,
     Stdout {
         success: u64,
         residual: u64,
@@ -55,10 +57,19 @@ enum HostKind {
 
 impl HostKind {
     fn input(self) -> bool {
-        matches!(self, Self::Input | Self::InputStorage)
+        matches!(
+            self,
+            Self::Input | Self::InputStorage | Self::InputStorageOutput
+        )
     }
     fn storage(self) -> bool {
-        matches!(self, Self::Storage | Self::InputStorage)
+        matches!(
+            self,
+            Self::Storage | Self::InputStorage | Self::StorageOutput | Self::InputStorageOutput
+        )
+    }
+    fn output(self) -> bool {
+        matches!(self, Self::StorageOutput | Self::InputStorageOutput)
     }
     fn backing(self) -> bool {
         self.input() || self.storage()
@@ -130,6 +141,9 @@ impl Artifact {
     }
     pub fn requires_input(&self) -> bool {
         self.host.input()
+    }
+    pub fn requires_artifact_output(&self) -> bool {
+        self.host.output()
     }
     pub fn requires_storage(&self) -> bool {
         self.host.storage()
@@ -491,6 +505,24 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 span,
                 "live nonCopy owner: consume or return explicitly; branch-sensitive ownership not yet supported",
             );
+        }
+        Ok(())
+    }
+    fn join_owners(
+        &self,
+        left: &[HashMap<&'src str, Binding>],
+        right: &[HashMap<&'src str, Binding>],
+        span: Span,
+    ) -> CResult<()> {
+        for (a, b) in left.iter().zip(right) {
+            for (name, old) in a {
+                if self.noncopy(old.ty) && b.get(name).is_none_or(|new| new.moved != old.moved) {
+                    return fail(
+                        span,
+                        format!("owner {name} has inconsistent consumption at control-flow join"),
+                    );
+                }
+            }
         }
         Ok(())
     }
@@ -1201,13 +1233,16 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 let Some(id) = ty.enum_id() else {
                     return fail(value.span, "match requires a nominal enum");
                 };
-                self.no_live_owned(span)?;
+                let entry = self.scopes.clone();
+                let mut reachable: Option<Vec<HashMap<&'src str, Binding>>> = None;
+                let mut terminal = None;
                 let count = self.enums[id as usize].variants.len();
                 let local = self.fresh_local(ty);
                 self.store(local, ty);
                 let mut seen = vec![false; count];
                 let mut terminates = true;
                 for arm in arms {
+                    self.scopes = entry.clone();
                     let arm = &arm.value;
                     let (arm_ty, tag, payload) = self.enum_variant(
                         arm.enum_name.value,
@@ -1243,14 +1278,28 @@ impl<'src, 'sig> Body<'src, 'sig> {
                             },
                         )?;
                     }
-                    terminates &= self.block(&arm.body, None)?;
+                    let returned = self.block(&arm.body, None)?;
+                    terminates &= returned;
+                    // Arm payload is a real owner in this scope, not a
+                    // hidden discard when the arm falls through.
+                    self.finish_scope(arm.body.span)?;
                     self.scopes.pop();
+                    if returned {
+                        terminal = Some(self.scopes.clone());
+                    } else {
+                        if let Some(ref other) = reachable {
+                            self.join_owners(other, &self.scopes, span)?;
+                        } else {
+                            reachable = Some(self.scopes.clone());
+                        }
+                    }
                     self.depth -= 1;
                     self.push(I::End);
                 }
                 if seen.iter().any(|s| !s) {
                     return fail(span, "non-exhaustive match");
                 }
+                self.scopes = reachable.or(terminal).unwrap_or(entry);
                 return Ok(terminates);
             }
             Statement::Block(block) => return self.block(block, None),
@@ -1275,13 +1324,15 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 then_block,
                 otherwise,
             } => {
-                self.no_live_owned(span)?;
                 let start = self.code.len();
                 self.expr(condition, Some(ScalarType::Bool))?;
+                let entry = self.scopes.clone();
                 self.push(I::If(BlockType::Empty));
                 let then_start = self.code.len();
                 self.depth += 1;
                 let a = self.block(then_block, None)?;
+                let true_state = self.scopes.clone();
+                self.scopes = entry;
                 let then_end = self.code.len();
                 let mut else_start = then_end;
                 let b = if let Some(otherwise) = otherwise {
@@ -1291,12 +1342,23 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 } else {
                     false
                 };
+                let false_state = self.scopes.clone();
                 let else_end = self.code.len();
                 self.depth -= 1;
                 self.push(I::End);
-                if let Some(optimization::Constant::Bool(selected)) =
-                    optimization::constant(condition)
-                {
+                let selected = optimization::constant(condition);
+                match selected {
+                    Some(optimization::Constant::Bool(true)) => self.scopes = true_state,
+                    Some(optimization::Constant::Bool(false)) => self.scopes = false_state,
+                    _ if a && !b => self.scopes = false_state,
+                    _ if b && !a => self.scopes = true_state,
+                    _ if a && b => self.scopes = true_state,
+                    _ => {
+                        self.join_owners(&true_state, &false_state, span)?;
+                        self.scopes = true_state;
+                    }
+                }
+                if let Some(optimization::Constant::Bool(selected)) = selected {
                     // Retain an unconditional block to keep existing nested
                     // break/continue label depths. Both source branches were
                     // checked; only the actual branch is left in the artifact.
@@ -1622,6 +1684,7 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
     let mut roles: [Option<ScalarType>; 3] = [None, None, None]; // input, provider, block
     let mut has_input = false;
     let mut has_storage = false;
+    let mut has_output = false;
     let mut names = std::collections::HashSet::new();
     for h in &host_decls {
         let [attr] = h.attributes.as_slice() else {
@@ -1632,12 +1695,15 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
         };
         if attr.value.name.value != "host"
             || h.is_async
-            || (!host_input::primitive(kind.value) && !storage_primitive(kind.value))
+            || (!host_input::primitive(kind.value)
+                && !storage_primitive(kind.value)
+                && kind.value != "block_publish")
         {
             return fail(attr.span, "unsupported host backing primitive");
         }
         has_input |= host_input::primitive(kind.value);
         has_storage |= storage_primitive(kind.value);
+        has_output |= kind.value == "block_publish";
         if !names.insert(kind.value) {
             return fail(h.name.span, "duplicate host backing primitive");
         }
@@ -1673,7 +1739,9 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
             roles[role] = Some(resource);
         }
     }
-    if names.len() != 4 * usize::from(has_input) + 8 * usize::from(has_storage)
+    if names.len()
+        != 4 * usize::from(has_input) + 8 * usize::from(has_storage) + usize::from(has_output)
+        || has_output && !has_storage
         || has_input && roles[0].is_none()
         || has_storage && (roles[1].is_none() || roles[2].is_none())
     {
@@ -1754,6 +1822,9 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
                     && variant_pair(unit, word, false)
             }
             "block_close" => parameters == [block] && refs == [None] && result == unit,
+            "block_publish" => {
+                parameters == [block] && refs == [None] && variant_pair(unit, block, true)
+            }
             "provider_close" => {
                 parameters == [provider] && refs == [None] && variant_pair(unit, provider, true)
             }
@@ -1793,6 +1864,8 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
         );
         let abi = if host_input::primitive(primitive) {
             host_input::ABI
+        } else if primitive == "block_publish" {
+            host_storage::OUTPUT_ABI
         } else {
             host_storage::ABI
         };
@@ -1900,11 +1973,14 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
     }
     module.section(&funcs).section(&exports).section(&code);
     let wasm = module.finish();
-    let host = match (has_input, has_storage) {
-        (true, true) => HostKind::InputStorage,
-        (true, false) => HostKind::Input,
-        (false, true) => HostKind::Storage,
-        (false, false) => HostKind::Pure,
+    let host = match (has_input, has_storage, has_output) {
+        (true, true, true) => HostKind::InputStorageOutput,
+        (false, true, true) => HostKind::StorageOutput,
+        (true, true, false) => HostKind::InputStorage,
+        (true, false, false) => HostKind::Input,
+        (false, true, false) => HostKind::Storage,
+        (false, false, false) => HostKind::Pure,
+        _ => return fail(module_span, "artifact publication requires storage"),
     };
     let optimization = optimization::verify(&wasm, &traces, host, imported)?;
     Ok(Artifact {
@@ -1932,7 +2008,7 @@ fn compile_module(
     // Only the bounded effect lowerers lack scope provenance; their
     // annotations must become explicit Unknown reports, never disappear.
     let (effect_module, opaque) = optimization::effect_source(module).map_err(|e| vec![e])?;
-    let input_mode=module.items.iter().any(|i|matches!(&i.value,Item::Host(h) if h.attributes.iter().any(|a|a.value.name.value=="host"&&a.value.arguments.first().is_some_and(|p|host_input::primitive(p.value)||storage_primitive(p.value)))));
+    let input_mode=module.items.iter().any(|i|matches!(&i.value,Item::Host(h) if h.attributes.iter().any(|a|a.value.name.value=="host"&&a.value.arguments.first().is_some_and(|p|host_input::primitive(p.value)||storage_primitive(p.value)||p.value=="block_publish"))));
     let mut artifact = if input_mode {
         lower(module, (0..source_len).into())
     } else {
@@ -1975,7 +2051,11 @@ pub fn verify_memoryless(bytes: &[u8]) -> Result<(), String> {
 pub fn verify_artifact(artifact: &Artifact) -> Result<(), String> {
     match artifact.host {
         HostKind::Pure => verify_memoryless(artifact.wasm()),
-        HostKind::Input | HostKind::Storage | HostKind::InputStorage => {
+        HostKind::Input
+        | HostKind::Storage
+        | HostKind::InputStorage
+        | HostKind::StorageOutput
+        | HostKind::InputStorageOutput => {
             verify_inner(artifact.wasm(), true)?;
             host_input::verify_imports(artifact.wasm(), artifact.host)
         }
@@ -2088,9 +2168,11 @@ pub fn execute_with_report(artifact: &Artifact, fuel: u64) -> Result<(Value, Asy
     verify_artifact(artifact)?;
     match artifact.host {
         HostKind::PendingTest => host_async::execute(artifact, fuel),
-        HostKind::Input | HostKind::Storage | HostKind::InputStorage => {
-            Err("explicit authorized input/backing required".into())
-        }
+        HostKind::Input
+        | HostKind::Storage
+        | HostKind::InputStorage
+        | HostKind::StorageOutput
+        | HostKind::InputStorageOutput => Err("explicit authorized input/backing required".into()),
         HostKind::Stdout { file: true, .. } => {
             Err("file output requires explicit authorized directory".into())
         }
@@ -2107,12 +2189,12 @@ pub fn execute_with_report(artifact: &Artifact, fuel: u64) -> Result<(Value, Asy
 /// Execute with exactly one caller-provided owned input byte buffer.
 pub fn execute_with_input(artifact: &Artifact, fuel: u64, bytes: Vec<u8>) -> Result<Value, String> {
     verify_artifact(artifact)?;
-    host_input::execute(artifact, fuel, Some(bytes), None)
+    host_input::execute(artifact, fuel, Some(bytes), None, false).map(|(v, _)| v)
 }
 /// Execute with an explicit caller-provided word budget, no input file.
 pub fn execute_with_storage(artifact: &Artifact, fuel: u64, words: usize) -> Result<Value, String> {
     verify_artifact(artifact)?;
-    host_input::execute(artifact, fuel, None, Some(words))
+    host_input::execute(artifact, fuel, None, Some(words), false).map(|(v, _)| v)
 }
 /// Execute with independent authorized input bytes and storage word budget.
 pub fn execute_with_input_and_storage(
@@ -2122,7 +2204,18 @@ pub fn execute_with_input_and_storage(
     words: usize,
 ) -> Result<Value, String> {
     verify_artifact(artifact)?;
-    host_input::execute(artifact, fuel, Some(bytes), Some(words))
+    host_input::execute(artifact, fuel, Some(bytes), Some(words), false).map(|(v, _)| v)
+}
+/// Execute a compiler program that explicitly transfers an owned byte
+/// artifact to its caller. No filesystem path or write is performed by guest.
+pub fn execute_with_artifact_output(
+    artifact: &Artifact,
+    fuel: u64,
+    bytes: Option<Vec<u8>>,
+    words: usize,
+) -> Result<(Value, Option<PublishedBytes>), String> {
+    verify_artifact(artifact)?;
+    host_input::execute(artifact, fuel, bytes, Some(words), true)
 }
 /// Run the explicit stdout ABI with a caller-authorized bounded writer.
 pub fn execute_with_output(

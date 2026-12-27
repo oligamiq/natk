@@ -833,3 +833,43 @@ work; this finite word backing is a useful host domain, not a claim
 those full abstractions are implemented. Optimization evidence distinguishes
 retained semantic allocation via actual final call graph to block_alloc
 from verified absence of guest allocation/memory.
+
+### Compiler byte artifact publication
+
+`alloc::publish` is separate from ordinary storage so storage-only source
+does not request artifact output authority. Publication consumes a fully
+initialized validated-byte Block and transfers its physical backing to
+the caller-owned artifact result. Invalid byte values or a second
+publication return the original block owner. Published backing still
+counts against the provider's explicit budget until provider closure;
+the settled result then belongs to the caller. No guest-visible path or
+OS write is introduced. The runner's explicit `--output-file <new-path>`
+serializes the actual transferred bytes with create-new semantics, never
+overwriting an existing path. This is compiler artifact transport, not
+a general synchronous source-language file write primitive.
+
+```sh
+cargo run -p natk-core --example run -- examples/codes/publish-bytes.nk \
+  --arena-words 4 --output-file /tmp/natk-bytes.bin
+```
+
+Conditionals and exhaustive match now merge checked owner-flow states:
+independent returning branches may settle the same original owner,
+fallthrough branches must agree on consumption, and arm payloads must
+be accounted for at scope exit. Existing loop/short-circuit restrictions
+on live owners remain conservative.
+
+### Initial natk semantic pass
+
+`bootstrap/semantic.nk` implements two-pass scalar function/parameter
+declaration collection and source-backed lexical symbol/type checking
+using the caller-authorized Block. It checks forward references,
+ordinary scalar local bindings/assignment mutability, exact u64 literal
+range and context, function arity/types, control conditions, return
+types, lexical scopes and loop control. Diagnostic codes carry exact
+source byte spans. The symbol table retains nine-word function/parameter
+records, and reuses inactive local records without copying names.
+Unsupported aggregate, resource, host, async, attribute and module
+semantics are explicit errors in this first semantic subset, not
+silently accepted. The separate native stage0 implementation remains
+untouched as an independent oracle.
