@@ -167,6 +167,25 @@ impl Storage {
         }
     }
 
+    /// Shorten the initialized prefix of an owned block. Its reserved
+    /// capacity and opaque identity remain unchanged; discarded words
+    /// cannot be accessed again until explicitly overwritten by a push.
+    pub(super) fn block_truncate(
+        &mut self,
+        block: i64,
+        len: i64,
+    ) -> Result<(i64, i64, i64), String> {
+        let b = self.block_mut(block)?;
+        let Ok(len) = usize::try_from(len as u64) else {
+            return Ok((1, FAIL, block));
+        };
+        if len > b.words.len() {
+            return Ok((1, FAIL, block));
+        }
+        b.words.truncate(len);
+        Ok((0, 0, block))
+    }
+
     pub(super) fn block_close(&mut self, block: i64) -> Result<(), String> {
         let capacity = self.block(block)?.words.capacity();
         let reserved = self
@@ -331,6 +350,52 @@ mod tests {
         s.block_close(h).unwrap();
         assert_eq!(s.provider_close(PROVIDER).unwrap(), (0, 0));
         assert!(s.settled());
+    }
+
+    #[test]
+    fn truncate_only_shrinks_initialized_prefix_and_keeps_reservation() {
+        let mut s = Storage::new(4).unwrap();
+        let (_, p) = s.provider_open();
+        let (_, a, _) = s.block_alloc(p, 3).unwrap();
+        let (_, b, _) = s.block_alloc(p, 1).unwrap();
+        s.block_push(a, 65).unwrap();
+        s.block_push(a, 999).unwrap(); // discarded non-byte cannot poison publication
+        s.block_push(b, 17).unwrap();
+        let reserved = s.reserved;
+        let capacity = s.block(a).unwrap().words.capacity();
+        for len in [-1, 3, 4] {
+            assert_eq!(s.block_truncate(a, len).unwrap(), (1, FAIL, a));
+            assert_eq!(s.block_len(a).unwrap(), (2, a));
+            assert_eq!(s.block_get(a, 1).unwrap(), (0, 999, a));
+        }
+        assert_eq!(s.block_truncate(a, 2).unwrap(), (0, 0, a));
+        assert_eq!(s.block_truncate(a, 1).unwrap(), (0, 0, a));
+        assert_eq!(s.block_get(a, 1).unwrap(), (1, FAIL, a));
+        assert_eq!(s.block_set(a, 1, 66).unwrap(), (1, FAIL, a));
+        assert_eq!(s.block_get(b, 0).unwrap(), (0, 17, b));
+        assert_eq!(s.reserved, reserved);
+        assert_eq!(s.block(a).unwrap().words.capacity(), capacity);
+        assert_eq!(s.block_alloc(p, 1).unwrap(), (1, FAIL, p));
+        assert_eq!(s.block_truncate(a, 0).unwrap(), (0, 0, a));
+        assert_eq!(s.block_len(a).unwrap(), (0, a));
+        assert_eq!(s.block_get(a, 0).unwrap(), (1, FAIL, a));
+        assert_eq!(s.block_push(a, 42).unwrap(), (0, 0, a));
+        assert_eq!(s.block_push(a, 43).unwrap(), (0, 0, a));
+        assert_eq!(s.block_push(a, 44).unwrap(), (0, 0, a));
+        assert_eq!(s.block_push(a, 45).unwrap(), (1, FAIL, a));
+        assert_eq!(s.block_truncate(a, 2).unwrap(), (0, 0, a));
+        assert_eq!(s.publish(a).unwrap(), (0, 0));
+        assert!(s.block_truncate(a, 0).is_err());
+        assert!(s.block_truncate(p, 0).is_err());
+        assert_eq!(s.provider_close(p).unwrap(), (1, p));
+        s.block_close(b).unwrap();
+        assert!(s.block_truncate(b, 0).is_err());
+        assert_eq!(s.provider_close(p).unwrap(), (0, 0));
+        assert!(s.settled());
+        assert_eq!(
+            s.take_publication().unwrap().unwrap().into_bytes(),
+            vec![42, 43]
+        );
     }
 
     #[test]

@@ -101,3 +101,60 @@ fn semantic_allocation_is_retained_even_when_guest_alloc_is_absent() {
     );
     assert!(compile(&source.replace("expect(no_alloc)", "require(no_alloc)")).is_err());
 }
+
+const TRUNCATE_DECL: &str =
+    "#[host(block_truncate)] extern fn truncate(b:&mut Block,len:u64)->Status;";
+const TRUNCATE_FILL: &str = r#"
+#[require(no_alloc)]
+fn fill(b:&mut Block)->u64{
+    match push(&mut b,11){Status::Ok=>{},Status::Err(e)=>{return 100+e;},}
+    match push(&mut b,22){Status::Ok=>{},Status::Err(e)=>{return 200+e;},}
+    match truncate(&mut b,3){Status::Ok=>{return 300;},Status::Err(e)=>{},}
+    match truncate(&mut b,1){Status::Ok=>{},Status::Err(e)=>{return 400+e;},}
+    match get(&b,1){Word::Ok(v)=>{return 500+v;},Word::Err(e)=>{},}
+    match set(&mut b,1,31){Status::Ok=>{return 600;},Status::Err(e)=>{},}
+    match push(&mut b,42){Status::Ok=>{},Status::Err(e)=>{return 700+e;},}
+    match truncate(&mut b,18446744073709551615){Status::Ok=>{return 800;},Status::Err(e)=>{},}
+    match get(&b,1){Word::Ok(v)=>{return v;},Word::Err(e)=>{return 900+e;},}
+}
+"#;
+
+#[test]
+fn bounded_truncate_preserves_owner_and_optional_exact_contract() {
+    use natk_core::{OptimizationStatus, load_bootstrap_artifact, verify_artifact};
+    let rest = PROGRAM.split_once("fn work(").unwrap().1;
+    let source = format!("{DECLS}{TRUNCATE_DECL}{TRUNCATE_FILL}fn work({rest}");
+    let artifact = compile(&source).unwrap();
+    verify_artifact(&artifact).unwrap();
+    let loaded = load_bootstrap_artifact(artifact.wasm().to_vec()).unwrap();
+    assert_eq!(
+        execute_with_storage(&loaded, 1_000_000, 3).unwrap(),
+        Value::U64(42)
+    );
+    assert_eq!(
+        execute_with_storage(&loaded, 1_000_000, 2).unwrap(),
+        Value::U64(1001)
+    );
+    assert!(
+        artifact
+            .optimization_report()
+            .iter()
+            .any(|proof| proof.function == "fill"
+                && proof.property == "no_alloc"
+                && proof.status == OptimizationStatus::Verified)
+    );
+    for bad in [
+        source.replace("truncate(b:&mut Block,len:u64)","truncate(b:&Block,len:u64)"),
+        source.replace("#[host(block_len)] extern fn length(b:&Block)->u64;",""),
+        source.replace(TRUNCATE_DECL,&format!("{TRUNCATE_DECL} #[host(block_truncate)] extern fn second(b:&mut Block,len:u64)->Status;")),
+    ] {
+        assert!(compile(&bad).is_err(),"{bad}");
+    }
+    // The original eight-member ABI remains accepted by the loader.
+    let legacy = compile(&format!("{DECLS}{PROGRAM}")).unwrap();
+    let legacy = load_bootstrap_artifact(legacy.wasm().to_vec()).unwrap();
+    assert_eq!(
+        execute_with_storage(&legacy, 1_000_000, 3).unwrap(),
+        Value::U64(33)
+    );
+}

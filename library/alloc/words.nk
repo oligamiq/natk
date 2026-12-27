@@ -24,6 +24,8 @@ extern fn get_host(b:&Block,index:u64)->Word;
 extern fn push_host(b:&mut Block,value:u64)->Status;
 #[host(block_set)]
 extern fn set_host(b:&mut Block,index:u64,value:u64)->Status;
+#[host(block_truncate)]
+extern fn truncate_host(b:&mut Block,length:u64)->Status;
 #[host(block_close)]
 extern fn close_host(b:Block);
 #[host(provider_close)]
@@ -35,5 +37,7 @@ pub fn length(b:&Block)->u64{return len_host(&b);}
 pub fn get(b:&Block,index:u64)->Word{return get_host(&b,index);}
 pub fn push(b:&mut Block,value:u64)->Status{return push_host(&mut b,value);}
 pub fn set(b:&mut Block,index:u64,value:u64)->Status{return set_host(&mut b,index,value);}
+// Discard initialized suffix without changing owner or reserved capacity.
+pub fn truncate(b:&mut Block,length:u64)->Status{return truncate_host(&mut b,length);}
 pub fn close(b:Block){close_host(b);}
 pub fn finish(p:Provider)->Closing{return finish_host(p);}

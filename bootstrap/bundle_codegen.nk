@@ -5,12 +5,14 @@
 // after the ordinary results. No guest memory/table/global/data sections.
 use std::io::input::Input;
 use std::io::input::byte as source_byte;
+use std::io::input::length as input_length;
 use alloc::words::Block;
 use alloc::words::length;
 use alloc::words::get;
 use alloc::words::push;
 use alloc::words::Word;
 use alloc::words::Status;
+use alloc::words::truncate;
 use bootstrap::lexer::Token;
 use bootstrap::lexer::Span;
 use bootstrap::lexer_input::next;
@@ -386,15 +388,47 @@ fn emit_slice(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Bloc
     return 0;
 }
 
-pub fn compile_bundle(s:&Input,symbols:&mut Block,layout:&mut Block,sigs:&mut Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block)->u64{
-    if length(&symbols)!=0||length(&layout)!=0||length(&sigs)!=0||length(&locals)!=0||length(&states)!=0||length(&decls)!=0||length(&code)!=0||length(&out)!=0{return 100;}
+// The global tables survive each body. body_span is a measured source
+// extent, not a theorem about emitted size; the caller chooses explicit
+// scratch reservations and may retry under its own provider budget.
+#[copy]
+pub struct Prepared{pub code:u64,pub body_span:u64}
+fn preparation(code:u64,span:u64)->Prepared{return Prepared{code:code,body_span:span};}
+pub fn prepare_bundle(s:&Input,symbols:&mut Block,layout:&mut Block,sigs:&mut Block)->Prepared{
+    if length(&symbols)!=0||length(&layout)!=0||length(&sigs)!=0{return preparation(100,0);}
     let r:Resolution=build(&s,&mut symbols);
-    if r.code!=0{return pack_status(110+r.code,r.start,r.end);}
+    if r.code!=0{return preparation(pack_status(110+r.code,r.start,r.end),0);}
     let l:LayoutResult=collect_resolved_layouts(&s,&symbols,&mut layout);
-    if l.code!=0{return pack_status(130+l.code,l.start,l.end);}
+    if l.code!=0{return preparation(pack_status(130+l.code,l.start,l.end),0);}
     let sig:SignatureResult=collect(&s,&symbols,&layout,&mut sigs);
-    if sig.code!=0{return pack_status(150+sig.code,sig.start,sig.end);}
-    if !supported(&s,&symbols,&sigs){return 101;}
+    if sig.code!=0{return preparation(pack_status(150+sig.code,sig.start,sig.end),0);}
+    if !supported(&s,&symbols,&sigs){return preparation(101,0);}
+    let n:u64=input_length(&s);let mut max_span:u64=0;let mut i:u64=0;
+    while i<record_count(&sigs){
+        if record_field(&sigs,i,0)==1&&record_field(&sigs,i,10)==0{
+            let a:u64=record_field(&sigs,i,8);let b:u64=record_field(&sigs,i,9);
+            if a>=b||b>n{return preparation(100,0);}
+            if b-a>max_span{max_span=b-a;}
+        }
+        i=i+1;
+    }
+    if max_span==0{return preparation(100,0);}
+    return preparation(0,max_span);
+}
+fn clear_scratch(b:&mut Block)->bool{
+    match truncate(&mut b,0){Status::Ok=>{return true;},Status::Err(e)=>{return false;},}
+}
+pub fn compile_bundle(s:&Input,symbols:&mut Block,layout:&mut Block,sigs:&mut Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block)->u64{
+    if length(&locals)!=0||length(&states)!=0||length(&decls)!=0||length(&code)!=0||length(&out)!=0{return 100;}
+    let prepared:Prepared=prepare_bundle(&s,&mut symbols,&mut layout,&mut sigs);
+    if prepared.code!=0{return prepared.code;}
+    return compile_prepared(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out);
+}
+// Precondition: tables were produced by successful prepare_bundle for the
+// same immutable Input and have not been altered. This entrypoint accepts
+// compiler-owned prepared metadata, not arbitrary validated external data.
+pub fn compile_prepared(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block)->u64{
+    if length(&symbols)==0||length(&sigs)==0||length(&locals)!=0||length(&states)!=0||length(&decls)!=0||length(&code)!=0||length(&out)!=0{return 100;}
     let plan:PendingPlan=pending_plan(&s,&symbols,&sigs);
     if plan.code==2{return pack_status(202,plan.arg_start,plan.arg_end);}
     if plan.code==1{return emit_pending(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,plan);}
@@ -415,6 +449,9 @@ pub fn compile_bundle(s:&Input,symbols:&mut Block,layout:&mut Block,sigs:&mut Bl
         if record_field(&sigs,i,0)==1&&record_field(&sigs,i,10)==0{
             let emitted:CheckResult=emit_function_result(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,i);
             if emitted.code!=0{return pack_status(200+emitted.code,emitted.start,emitted.end);}
+            // Body bytes are now in out; discard initialized scratch suffixes
+            // while retaining the exact reserved owner/capacity for reuse.
+            if !clear_scratch(&mut locals)||!clear_scratch(&mut states)||!clear_scratch(&mut decls)||!clear_scratch(&mut code){return 105;}
         }
         i=i+1;
     }

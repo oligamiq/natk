@@ -1443,3 +1443,56 @@ An independent replay of stage 1 compiling the same bundle with
 exactly 7,794,854 authorized words produced the identical artifact;
 7,794,853 words returned status 802 and published nothing. The
 configured maximum remains 8,388,608 words.
+
+### Explicit per-function compiler scratch reuse
+
+The storage backing now has an optional exact `block_truncate` host
+primitive exposed as an ordinary `truncate(&mut Block, length)` library
+operation. It only shrinks the initialized prefix; requesting an
+uninitialized index or a larger prefix fails while returning the same
+owner. Reserved capacity and provider budget are unchanged. Removed
+words cannot be read or published; future pushes initialize them
+again. Legacy complete eight-operation storage artifacts remain valid,
+and the exact extended group may additionally include the same Input
+and publication authorities. An incomplete or mismatched primitive
+group is rejected.
+
+After preparing immutable global symbol/layout/signature tables, the
+compiler computes the largest actual defined-function source body span
+`B` in its input of length `L`. Ordinary code generation serializes each
+body into the output and then explicitly truncates locals, snapshots,
+declarations, and instruction scratch before reusing their owners.
+The finite Pending path retains all of its body ranges until it has
+serialized the complete continuation sequence. No implicit resizing is
+introduced. The driver now requests `6*L + 7*B + floor(B/2) + 8192`
+simultaneously live words (or one input-length fewer if the explicit
+compact output reservation is needed). The body-derived ratios are
+heuristics, not mathematical maximum expansion proofs; when a
+scratch-emission failure coincides with actual scratch saturation, the
+driver releases the entire failed attempt and tries the previous
+full-input sizing under the same provider budget. Invalid-source or
+output failures do not by themselves authorize such retry, and no
+partial output is published.
+
+Independent testing compiled 65 ordinary functions with explicit
+declaration/code capacities of merely 8/128 words. Actual cumulative
+declarations/instructions were 192/2055, individual maxima 3/32;
+the previous append-only implementation failed the same fixture,
+whereas the new artifact validates and returns 42. Exact storage
+bounds, failed saturation retry, full retry resulting in identical
+output, invalid-source rejection, and legacy artifact execution were
+also independently exercised.
+
+The actual 627,091-byte, 23-unit source bundle (SHA-256
+`089820ec311e2d5bcbdb0bce73dc30715c0d78c92dda9359569df79c9f9225c4`)
+has a measured maximum body span of 162,787 bytes. Its previous full
+reservation would be 8,473,920 words (over the unchanged ceiling);
+the previous compact reservation was 7,846,829. The new full
+reservation is 4,991,640 and the new compact reservation 4,364,549
+words. Independently replaying stage 1 at exactly 4,364,549 words
+produced the same validated compiler; one word less returned status
+802 with no publication. The stage1/2/3 artifacts are all 226,010
+bytes, SHA-256
+`3fc4cf756e1c0163277856c909a0401985ae484d847920a927128fbc1426ad9b`.
+All eighteen independent fixtures and seven invalid-source cases
+were rechecked across all three stages.

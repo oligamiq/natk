@@ -105,6 +105,7 @@ fn storage_primitive(name: &str) -> bool {
             | "block_get"
             | "block_push"
             | "block_set"
+            | "block_truncate"
             | "block_close"
             | "provider_close"
     )
@@ -1845,7 +1846,10 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
         }
     }
     if names.len()
-        != 4 * usize::from(has_input) + 8 * usize::from(has_storage) + usize::from(has_output)
+        != 4 * usize::from(has_input)
+            + 8 * usize::from(has_storage)
+            + usize::from(names.contains("block_truncate"))
+            + usize::from(has_output)
         || has_output && !has_storage
         || has_input && roles[0].is_none()
         || has_storage && (roles[1].is_none() || roles[2].is_none())
@@ -1916,7 +1920,7 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
                     && refs == [Some(false), None]
                     && variant_pair(word, word, false)
             }
-            "block_push" => {
+            "block_push" | "block_truncate" => {
                 parameters == [block, word]
                     && refs == [Some(true), None]
                     && variant_pair(unit, word, false)
@@ -2360,7 +2364,13 @@ pub fn load_bootstrap_artifact(bytes: Vec<u8>) -> Result<Artifact, String> {
                         _ => return Err("unrecognized bootstrap backing capability import".into()),
                     }
                     imports.push((imp.module, imp.name));
-                    if imports.len() > 13 {
+                    // Legacy complete backing: input4 + storage8 + output1.
+                    // Only the optional exact truncate extension adds a slot;
+                    // the full signature/group verifier below still rejects
+                    // incomplete, duplicate or mixed Pending protocols.
+                    let max_imports =
+                        13 + usize::from(imports.contains(&(host_storage::ABI, "block_truncate")));
+                    if imports.len() > max_imports {
                         return Err("too many bootstrap backing capability imports".into());
                     }
                 }

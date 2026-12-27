@@ -376,7 +376,7 @@ pub(super) fn verify(
                             | (
                                 host_storage::ABI,
                                 "provider_open" | "block_len" | "block_get" | "block_push"
-                                | "block_set" | "block_close" | "provider_close",
+                                | "block_set" | "block_truncate" | "block_close" | "provider_close",
                             )
                             | (host_storage::OUTPUT_ABI, "block_publish") => {}
                             _ => {

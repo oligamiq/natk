@@ -1472,10 +1472,11 @@ fn explicit_output_reservation_compacts_without_changing_artifact_or_budget_ceil
     let c = compiler();
     let source = framed("fn main()->u64{return 42;}", &[]);
     let len = source.len();
-    // All eight explicit scratch blocks are simultaneously live. The final
-    // output reservation may retry with one input-length fewer words.
-    let full = 13 * len + len / 2 + 8192;
-    let compact = 12 * len + len / 2 + 8192;
+    // Full table/output blocks are sized by bundle length; the four
+    // reusable per-function scratch blocks are sized by max body span.
+    let body = "{return 42;}".len();
+    let full = 6 * len + 7 * body + body / 2 + 8192;
+    let compact = full - len;
     let mut expected = None;
     for cap in [full, full - 1, compact] {
         let (status, bytes) =
@@ -1492,4 +1493,57 @@ fn explicit_output_reservation_compacts_without_changing_artifact_or_budget_ceil
         execute_with_artifact_output(&c, 2_000_000_000, Some(source), compact - 1).unwrap();
     assert_eq!(status, Value::U64(802));
     assert!(bytes.is_none());
+}
+
+#[test]
+fn explicit_scratch_retry_rebuilds_only_after_failed_saturated_attempt() {
+    // Force the initial scratch estimator to zero in the test driver only;
+    // production still measures the maximum body. The unchanged compiler
+    // must settle that failed attempt, then reserve full-size scratch and
+    // publish exactly the same artifact. Disable retry as a control.
+    let mut registry = STANDARD_MODULES.to_vec();
+    registry.extend_from_slice(MODULES);
+    let driver = include_str!("../../examples/codes/bootstrap-compile-bundle.nk");
+    let small = driver.replace("prepared.body_span", "0");
+    assert_ne!(small, driver);
+    let no_retry = small.replace("first.retry==1&&span<length(&s)", "false");
+    assert_ne!(small, no_retry);
+    let forced = compile_with_modules(&small, &registry).unwrap();
+    let control = compile_with_modules(&no_retry, &registry).unwrap();
+    let normal = compiler();
+    let mut source = "fn main()->u64{let mut x:u64=0;".to_owned();
+    for _ in 0..160 {
+        source.push_str("x=x+1;");
+    }
+    source.push_str(&" ".repeat(4096));
+    source.push_str("return x;}");
+    let bundle = framed(&source, &[]);
+    let (first, partial) = output(&control, bundle.clone());
+    let Value::U64(failure) = first else {
+        panic!("unexpected status")
+    };
+    assert!(matches!(failure & 1023, 211 | 301), "{failure}");
+    assert!(partial.is_none(), "failed attempt must not publish");
+    let (normal_status, expected) = output(&normal, bundle.clone());
+    assert_eq!(normal_status, Value::U64(0));
+    let expected = expected.unwrap();
+    assert_eq!(run(&expected), 160);
+    let (retry_status, actual) = output(&forced, bundle.clone());
+    assert_eq!(retry_status, Value::U64(0), "full-size explicit retry");
+    assert_eq!(actual.as_deref(), Some(expected.as_slice()));
+    // Exactly enough reservation for the forced-small first attempt, but
+    // not the explicit full-source retry: no effective budget increase.
+    let cap = 6 * bundle.len() + 8192;
+    let (denied, artifact) =
+        execute_with_artifact_output(&forced, 2_000_000_000, Some(bundle), cap).unwrap();
+    assert_eq!(denied, Value::U64(failure));
+    assert!(artifact.is_none());
+    // A semantic failure with unsaturated scratch is not a retry reason.
+    let bad = framed("fn main()->u64{return true;}", &[]);
+    let (invalid, a) = output(&control, bad.clone());
+    assert_ne!(invalid, Value::U64(0));
+    assert!(a.is_none());
+    let (invalid_retry, b) = output(&forced, bad);
+    assert_eq!(invalid, invalid_retry);
+    assert!(b.is_none());
 }

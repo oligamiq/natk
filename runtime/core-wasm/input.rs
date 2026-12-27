@@ -37,11 +37,10 @@ pub(super) fn verify_imports(bytes: &[u8], host: HostKind) -> Result<(), String>
                         (host_storage::ABI, "provider_open") if host.storage() => {
                             (vec![], vec![V::I64; 2])
                         }
-                        (host_storage::ABI, "block_alloc" | "block_get" | "block_push")
-                            if host.storage() =>
-                        {
-                            (vec![V::I64; 2], vec![V::I64; 3])
-                        }
+                        (
+                            host_storage::ABI,
+                            "block_alloc" | "block_get" | "block_push" | "block_truncate",
+                        ) if host.storage() => (vec![V::I64; 2], vec![V::I64; 3]),
                         (host_storage::ABI, "block_len" | "provider_close") if host.storage() => {
                             (vec![V::I64], vec![V::I64; 2])
                         }
@@ -69,6 +68,7 @@ pub(super) fn verify_imports(bytes: &[u8], host: HostKind) -> Result<(), String>
     if names.len()
         != 4 * usize::from(host.input())
             + 8 * usize::from(host.storage())
+            + usize::from(names.contains(&(host_storage::ABI, "block_truncate")))
             + usize::from(host.output())
     {
         return Err("incomplete explicit backing owner protocol".into());
@@ -285,6 +285,18 @@ pub(super) fn execute(
                 c.data_mut()
                     .storage_mut()?
                     .block_set(b, i, v)
+                    .map_err(Error::new)
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap(
+            abi,
+            "block_truncate",
+            |mut c: Caller<'_, State>, b: i64, len: i64| -> Result<(i64, i64, i64), Error> {
+                c.data_mut()
+                    .storage_mut()?
+                    .block_truncate(b, len)
                     .map_err(Error::new)
             },
         )
