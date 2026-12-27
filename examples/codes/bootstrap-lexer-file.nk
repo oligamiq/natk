@@ -1,0 +1,12 @@
+use std::io::input::Input;
+use std::io::input::Open;
+use std::io::input::acquire;
+use std::io::input::release;
+use bootstrap::lexer_input::digest;
+
+fn main()->u64 {
+    match acquire() {
+        Open::Ok(input)=>{let result:u64=digest(&input);release(input);return result;},
+        Open::Err(error)=>{return error;},
+    }
+}

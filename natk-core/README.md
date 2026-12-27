@@ -695,3 +695,32 @@ This is Core memoryless explicit host backing, not a general guest
 Provider/Domain allocator, async streaming read, or unrestricted
 filesystem interface. Native WASI input and combined arbitrary output
 remain separate upcoming work.
+
+### File-sized natk lexer
+
+`bootstrap/lexer_input.nk` now reads actual caller-provided bytes through
+ordinary `&Input` operations, without the 16-byte source limit. It shares
+the bounded lexer's token types and lexical classifiers, returns typed
+`Token(Span)` one at a time, scans full source lengths (within the explicit
+64 MiB input cap), supports radix integers, decimal and hexadecimal
+floating literal spellings, comments, ASCII identifiers/keywords,
+strings and longest-match symbols. Before the full-source digest test
+it validates the actual UTF-8 bytes (invalid continuation, overlong,
+surrogate, truncation and out-of-range codepoints fail). Non-ASCII
+identifiers/whitespace are not yet implemented; Unicode string/comment
+bytes remain supported. The digest encodes token kinds and exact byte
+spans only as a differential-test fingerprint; the parser consumes
+ordinary typed tokens, not the fingerprint.
+
+```sh
+cargo run -p natk-core --example run -- examples/codes/bootstrap-lexer-file.nk \
+  --module bootstrap::lexer bootstrap/lexer.nk \
+  --module bootstrap::lexer_input bootstrap/lexer_input.nk \
+  --input-file your-file.nk
+```
+
+The actual Wasm lexer runs over independent full-source inputs and compares
+all token/span sequences via a digest to stage0 Chumsky, plus individual
+selected token spans beyond 16 bytes and malformed UTF-8/source cases.
+This is still the lexical self-host dependency; no parser/compiler stage1
+claim yet.
