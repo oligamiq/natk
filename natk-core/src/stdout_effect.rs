@@ -3,7 +3,27 @@
 //! remain in a plan and are never executed at compilation time.
 use super::*;
 
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Destination {
+    Stdout,
+    File { path: [u8; 16], len: usize },
+}
+impl Destination {
+    pub(super) fn is_file(self) -> bool {
+        matches!(self, Self::File { .. })
+    }
+}
+pub(super) fn valid_filename(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= 16
+        && path != "."
+        && path != ".."
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
 pub(super) struct StdoutPlan {
+    pub(super) destination: Destination,
     pub(super) bytes: [u8; 16],
     pub(super) len: usize,
     pub(super) ok: usize,
@@ -57,6 +77,7 @@ struct Eval<'a> {
     enums: HashMap<&'a str, &'a crate::EnumDecl<'a>>,
     resources: std::collections::HashSet<&'a str>,
     owner_created: Option<&'a str>,
+    destination: Option<Destination>,
     transfer: Option<([u8; 16], usize, TransferPolicy)>,
     depth: usize,
 }
@@ -161,11 +182,12 @@ impl<'a> Eval<'a> {
         })?;
         let spec = self.spec(result, span)?;
         match kind.value {
-            "stdout_open" => {
+            "stdout_open" | "file_create" => {
                 if !rest.is_empty()
                     || h.is_async
-                    || !h.parameters.is_empty()
-                    || !args.is_empty()
+                    || (kind.value == "stdout_open"
+                        && (!h.parameters.is_empty() || !args.is_empty()))
+                    || (kind.value == "file_create" && (h.parameters.len() != 1 || args.len() != 1))
                     || self.owner_created.is_some()
                 {
                     return fail(
@@ -179,6 +201,28 @@ impl<'a> Eval<'a> {
                 if !self.resources.contains(resource) {
                     return fail(span, "open success must be declared resource");
                 }
+                self.destination = Some(if kind.value == "file_create" {
+                    let [Sym::Text(path, len)] = args.as_slice() else {
+                        return fail(span, "file create requires explicitly typed str16 filename");
+                    };
+                    let name = std::str::from_utf8(&path[..*len]).map_err(|_| Diagnostic {
+                        phase: Phase::Type,
+                        span,
+                        message: "invalid filename".into(),
+                    })?;
+                    if !valid_filename(name) {
+                        return fail(
+                            span,
+                            "filename must be a bounded single relative component: ASCII alphanumeric, dot, underscore or hyphen",
+                        );
+                    }
+                    Destination::File {
+                        path: *path,
+                        len: *len,
+                    }
+                } else {
+                    Destination::Stdout
+                });
                 self.owner_created = Some(resource);
                 Ok(Sym::Outcome {
                     ty: spec.name,
@@ -598,6 +642,7 @@ pub(super) fn plan(module: &crate::Module<'_>) -> Option<CResult<StdoutPlan>> {
             enums: HashMap::new(),
             resources: std::collections::HashSet::new(),
             owner_created: None,
+            destination: None,
             transfer: None,
             depth: 0,
         };
@@ -661,6 +706,9 @@ pub(super) fn plan(module: &crate::Module<'_>) -> Option<CResult<StdoutPlan>> {
             message: "no explicit transfer operation".into(),
         })?;
         Ok(StdoutPlan {
+            destination: evaluator
+                .destination
+                .expect("validated transfer requires acquisition"),
             bytes,
             len,
             ok: spec.ok,

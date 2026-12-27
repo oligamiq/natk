@@ -161,10 +161,10 @@ pub(super) fn verify_imports(bytes: &[u8], kind: HostKind) -> Result<(), String>
             _ => {}
         }
     }
-    if matches!(kind, HostKind::Stdout { .. }) {
+    if let HostKind::Stdout { file, .. } = kind {
         let scalar = V::I64;
         let mut expected_types = vec![
-            (vec![], vec![scalar; 2]),
+            (if file { vec![scalar; 3] } else { vec![] }, vec![scalar; 2]),
             (vec![scalar; 4], vec![scalar; 2]),
             (vec![scalar], vec![scalar]),
             (vec![], vec![scalar; 3]),
@@ -178,12 +178,17 @@ pub(super) fn verify_imports(bytes: &[u8], kind: HostKind) -> Result<(), String>
         expected_types.push((vec![scalar; 2], vec![scalar]));
         expected_functions.push(5);
         expected_exports.push(("__natk_policy", ExternalKind::Func, 5));
+        let abi = if file {
+            super::host_stdout::FILE_ABI
+        } else {
+            super::host_stdout::ABI
+        };
         if types != expected_types
             || imports
                 != [
-                    (super::host_stdout::ABI, "open", TypeRef::Func(0)),
-                    (super::host_stdout::ABI, "begin_write", TypeRef::Func(1)),
-                    (super::host_stdout::ABI, "resume_write", TypeRef::Func(2)),
+                    (abi, "open", TypeRef::Func(0)),
+                    (abi, "begin_write", TypeRef::Func(1)),
+                    (abi, "resume_write", TypeRef::Func(2)),
                 ]
             || functions != expected_functions
             || exports != expected_exports

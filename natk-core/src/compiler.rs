@@ -34,7 +34,11 @@ pub use wasi_p3::{WasiP3Artifact, compile_wasi_p3, compile_wasi_p3_with_modules,
 enum HostKind {
     Pure,
     PendingTest,
-    Stdout { success: u64, residual: u64 },
+    Stdout {
+        success: u64,
+        residual: u64,
+        file: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +69,9 @@ pub struct Artifact {
 impl Artifact {
     pub fn wasm(&self) -> &[u8] {
         &self.wasm
+    }
+    pub fn is_file_output(&self) -> bool {
+        matches!(self.host, HostKind::Stdout { file: true, .. })
     }
     pub fn stdout_success_tag(&self) -> Option<u64> {
         if let HostKind::Stdout { success, .. } = self.host {
@@ -1384,10 +1391,14 @@ pub fn execute_with_report(artifact: &Artifact, fuel: u64) -> Result<(Value, Asy
     verify_artifact(artifact)?;
     match artifact.host {
         HostKind::PendingTest => host_async::execute(artifact, fuel),
+        HostKind::Stdout { file: true, .. } => {
+            Err("file output requires explicit authorized directory".into())
+        }
         HostKind::Stdout { .. } => host_stdout::execute(
             artifact,
             fuel,
             Some(Box::new(std::io::stdout())),
+            None,
             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         ),
         HostKind::Pure => execute_pure(artifact, fuel).map(|v| (v, AsyncReport::default())),
@@ -1401,7 +1412,37 @@ pub fn execute_with_output(
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<(Value, AsyncReport), String> {
     verify_artifact(artifact)?;
-    host_stdout::execute(artifact, fuel, writer, cancel)
+    if artifact.is_file_output() {
+        return Err("file output requires explicit authorized directory".into());
+    }
+    host_stdout::execute(artifact, fuel, writer, None, cancel)
+}
+/// Execute file-output artifact with explicitly authorized directory only.
+/// File names are validated single relative components and opened create-new.
+pub fn execute_with_directory(
+    artifact: &Artifact,
+    fuel: u64,
+    directory: &std::path::Path,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Result<(Value, AsyncReport), String> {
+    verify_artifact(artifact)?;
+    if !artifact.is_file_output() {
+        return Err("artifact does not request a file capability".into());
+    }
+    let directory = directory.to_path_buf();
+    let opener = Box::new(
+        move |name: &str| -> std::io::Result<Box<dyn std::io::Write + Send>> {
+            if !stdout_effect::valid_filename(name) {
+                return Err(std::io::Error::other("invalid file capability name"));
+            }
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(directory.join(name))?;
+            Ok(Box::new(host_stdout::FileWriter(file)))
+        },
+    );
+    host_stdout::execute(artifact, fuel, None, Some(opener), cancel)
 }
 pub fn execute(artifact: &Artifact, fuel: u64) -> Result<Value, String> {
     execute_with_report(artifact, fuel).map(|(v, _)| v)

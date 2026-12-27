@@ -1,5 +1,8 @@
 //! Compile strict memoryless Core Wasm and drive the entry and explicit host interests.
-use natk_core::{Value, compile, compile_wasi_p1, compile_wasi_p2, compile_wasi_p3, execute};
+use natk_core::{
+    Value, compile, compile_wasi_p1, compile_wasi_p2, compile_wasi_p3, execute,
+    execute_with_directory,
+};
 use std::{env, fs, path::Path, process::ExitCode};
 
 fn emit(path: &Path, wasm: &[u8]) -> std::io::Result<()> {
@@ -23,12 +26,13 @@ fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
     let Some(source_path) = args.next() else {
         eprintln!(
-            "Usage: cargo run -p natk-core --example run -- <source.nk> [--target core-memoryless|wasi-p1|wasi-p2|wasi-p3] [--emit-wasm <file.wasm>]"
+            "Usage: cargo run -p natk-core --example run -- <source.nk> [--target core-memoryless|wasi-p1|wasi-p2|wasi-p3] [--emit-wasm <file.wasm>] [--file-dir <authorized-directory>]"
         );
         return ExitCode::from(2);
     };
     let mut out = None;
     let mut target = None;
+    let mut file_dir = None;
     while let Some(flag) = args.next() {
         if flag == "--emit-wasm" && out.is_none() {
             let Some(path) = args.next() else {
@@ -36,6 +40,12 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             };
             out = Some(std::path::PathBuf::from(path));
+        } else if flag == "--file-dir" && file_dir.is_none() {
+            let Some(path) = args.next() else {
+                eprintln!("--file-dir requires explicit directory");
+                return ExitCode::from(2);
+            };
+            file_dir = Some(std::path::PathBuf::from(path));
         } else if flag == "--target" && target.is_none() {
             let Some(value) = args.next() else {
                 eprintln!("--target requires core-memoryless, wasi-p1, wasi-p2 or wasi-p3");
@@ -58,6 +68,10 @@ fn main() -> ExitCode {
     let p3 = target.as_deref().is_some_and(|value| value == "wasi-p3");
     let p1 = target.as_deref().is_some_and(|value| value == "wasi-p1");
     let p2 = target.as_deref().is_some_and(|value| value == "wasi-p2");
+    if (p1 || p2 || p3) && file_dir.is_some() {
+        eprintln!("authorize WASI directory via the runtime --dir option");
+        return ExitCode::from(2);
+    }
     if (p1 || p2 || p3) && out.is_none() {
         eprintln!(
             "WASI target requires --emit-wasm; run the emitted artifact with wasmtime run <file>"
@@ -120,7 +134,18 @@ fn main() -> ExitCode {
         eprintln!("Cannot create {:?}: {e}", path);
         return ExitCode::FAILURE;
     }
-    match execute(&compiled, 1_000_000) {
+    let result = if let Some(dir) = file_dir {
+        execute_with_directory(
+            &compiled,
+            1_000_000,
+            &dir,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .map(|(v, _)| v)
+    } else {
+        execute(&compiled, 1_000_000)
+    };
+    match result {
         Ok(Value::U64(n)) => {
             println!("{n}");
             ExitCode::SUCCESS

@@ -31,6 +31,13 @@ pub fn compile_wasi_p3_with_modules(
             })
             .map_err(|e| vec![e])
     })?;
+    if plan.destination.is_file() {
+        return Err(vec![Diagnostic {
+            phase: Phase::Type,
+            span,
+            message: "selected WASI file capability backend not yet implemented".into(),
+        }]);
+    }
     let error = |message: String| {
         vec![Diagnostic {
             phase: Phase::Verify,

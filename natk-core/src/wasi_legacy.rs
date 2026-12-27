@@ -32,6 +32,13 @@ fn assemble(
         })
         .map_err(|e| vec![e])
     })?;
+    if plan.destination.is_file() && target != "WASI P1" {
+        return Err(vec![Diagnostic {
+            phase: Phase::Type,
+            span,
+            message: "selected WASI file capability backend not yet implemented".into(),
+        }]);
+    }
     let error = |message: String| {
         vec![Diagnostic {
             phase: Phase::Verify,
@@ -71,6 +78,35 @@ pub(super) fn emit_template(
                 include_str!("../../runtime/wasi/p2/write_body.wat"),
                 plan,
             )?,
+            "P1_FILE_IMPORTS" => {
+                if plan.destination.is_file() {
+                    assembly.push_str(r#"(import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+(import "wasi_snapshot_preview1" "fd_sync" (func $sync (param i32) (result i32)))
+(import "wasi_snapshot_preview1" "fd_close" (func $close (param i32) (result i32)))"#);
+                }
+            }
+            "P1_FILE_DATA" => {
+                if let stdout_effect::Destination::File { path, len } = plan.destination {
+                    assembly.push_str("(data (i32.const 128) \"");
+                    for byte in &path[..len] {
+                        write!(assembly, "\\{byte:02x}").expect("String write");
+                    }
+                    assembly.push_str("\")");
+                }
+            }
+            "P1_ENTRY" => {
+                if let stdout_effect::Destination::File { len, .. } = plan.destination {
+                    assembly
+                        .push_str("(local $fd i32) (local $failed i32) (local $close-error i32)");
+                    write!(assembly, "(if (call $open (i32.const 3) (i32.const 0) (i32.const 128) (i32.const {len}) (i32.const 5) (i64.const 134217808) (i64.const 0) (i32.const 0) (i32.const 144)) (then (call $exit (i32.const 1)) unreachable))").expect("String write");
+                    assembly.push_str("(local.set $fd (i32.load (i32.const 144))) (local.set $failed (call $write-all (local.get $fd))) (if (i32.eqz (local.get $failed)) (then (local.set $failed (call $sync (local.get $fd))))) (local.set $close-error (call $close (local.get $fd))) (local.set $failed (i32.or (local.get $failed) (local.get $close-error)))");
+                }
+            }
+            "P1_RESULT" => assembly.push_str(if plan.destination.is_file() {
+                "(local.get $failed)"
+            } else {
+                "(call $write-all (i32.const 1))"
+            }),
             "POLICY" => assembly.push_str(&plan.policy.wat),
             "P1_LOCALS" | "P2_LOCALS" => assembly.push_str("(local $requested i64)"),
             "P1_NEXT" | "P2_NEXT" => {
@@ -188,7 +224,14 @@ pub fn verify_wasi_p1(bytes: &[u8]) -> Result<(), String> {
             }
             Payload::DataSection(s) => {
                 for d in s {
-                    verify_data(d.map_err(|e| e.to_string())?)?;
+                    let d = d.map_err(|e| e.to_string())?;
+                    if data == 0 {
+                        verify_data(d)?;
+                    } else if data == 1 {
+                        verify_file_data(d)?;
+                    } else {
+                        return Err("unexpected extra P1 data".into());
+                    }
                     data += 1;
                 }
             }
@@ -256,27 +299,51 @@ pub fn verify_wasi_p1(bytes: &[u8]) -> Result<(), String> {
             other => return Err(format!("unverified P1 section {other:?}")),
         }
     }
-    if imports.len() != 3
-        || imports.iter().map(|(m, n, _)| (*m, *n)).ne([
-            ("wasi_snapshot_preview1", "fd_write"),
-            ("wasi_snapshot_preview1", "poll_oneoff"),
-            ("wasi_snapshot_preview1", "proc_exit"),
-        ])
-        || imports.iter().enumerate().any(|(i, (_, _, idx))| {
-            types.get(*idx as usize)
-                != Some(&if i < 2 {
-                    (vec![V::I32; 4], vec![V::I32])
-                } else {
-                    (vec![V::I32], vec![])
-                })
-        })
+    let base = ["fd_write", "poll_oneoff", "proc_exit"];
+    let file = ["path_open", "fd_sync", "fd_close"];
+    let expected: Vec<_> = base
+        .into_iter()
+        .chain(
+            if data == 2 { file.as_slice() } else { &[] }
+                .iter()
+                .copied(),
+        )
+        .collect();
+    if imports.len() != expected.len()
+        || imports
+            .iter()
+            .zip(expected)
+            .any(|((module, name, idx), expected)| {
+                *module != "wasi_snapshot_preview1"
+                    || *name != expected
+                    || types.get(*idx as usize)
+                        != Some(&match expected {
+                            "fd_write" | "poll_oneoff" => (vec![V::I32; 4], vec![V::I32]),
+                            "proc_exit" => (vec![V::I32], vec![]),
+                            "path_open" => (
+                                vec![
+                                    V::I32,
+                                    V::I32,
+                                    V::I32,
+                                    V::I32,
+                                    V::I32,
+                                    V::I64,
+                                    V::I64,
+                                    V::I32,
+                                    V::I32,
+                                ],
+                                vec![V::I32],
+                            ),
+                            _ => (vec![V::I32], vec![V::I32]),
+                        })
+            })
         || exports
             != [
                 ("memory", ExternalKind::Memory),
                 ("_start", ExternalKind::Func),
             ]
         || memory != 1
-        || data != 1
+        || !matches!(data, 1 | 2)
         || funcs != 5
     {
         return Err("unexpected P1 command ABI layout".into());
@@ -285,6 +352,27 @@ pub fn verify_wasi_p1(bytes: &[u8]) -> Result<(), String> {
 }
 fn fixed_memory(m: wasmparser::MemoryType) -> bool {
     !m.memory64 && !m.shared && m.initial == 1 && m.maximum == Some(1) && m.page_size_log2.is_none()
+}
+fn verify_file_data(d: wasmparser::Data<'_>) -> Result<(), String> {
+    use wasmparser::{DataKind, Operator as O};
+    let DataKind::Active {
+        memory_index: 0,
+        offset_expr,
+    } = d.kind
+    else {
+        return Err("invalid file path data placement".into());
+    };
+    let mut r = offset_expr.get_operators_reader();
+    if !matches!(
+        r.read().map_err(|e| e.to_string())?,
+        O::I32Const { value: 128 }
+    ) || !matches!(r.read().map_err(|e| e.to_string())?, O::End)
+        || !r.eof()
+        || !std::str::from_utf8(d.data).is_ok_and(stdout_effect::valid_filename)
+    {
+        return Err("invalid bounded file path data".into());
+    }
+    Ok(())
 }
 fn verify_data(d: wasmparser::Data<'_>) -> Result<(), String> {
     use wasmparser::{DataKind, Operator as O};

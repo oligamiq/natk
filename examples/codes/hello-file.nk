@@ -1,0 +1,8 @@
+use core::result::IoResult;
+use std::fs::create;
+use std::io::write_all;
+
+async fn main() -> IoResult {
+    let out = create("output.txt")?;
+    return await write_all(out, "Hello, world!\n");
+}

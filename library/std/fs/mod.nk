@@ -1,0 +1,10 @@
+use std::io::error::OpenResult;
+
+// A fresh single-component relative name in the explicitly authorized
+// output directory. The selected backend never silently uses the cwd.
+#[host(file_create)]
+extern fn create_file(path: str16) -> OpenResult;
+
+pub fn create(path: str16) -> OpenResult {
+    return create_file(path);
+}

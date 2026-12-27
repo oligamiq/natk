@@ -9,11 +9,12 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
-use stdout_effect::StdoutPlan;
+use stdout_effect::{Destination, StdoutPlan};
 use wasm_encoder::{EntityType, ImportSection};
 use wasmi::{Caller, Config, Engine, Error, Linker, Store};
 
 pub(super) const ABI: &str = "natk.stdout.v1";
+pub(super) const FILE_ABI: &str = "natk.file.v1";
 const CAP: i64 = 1;
 const TOKEN: i64 = 2;
 // Finite error payload: upper 32 bits kind, low 32 bits confirmed byte count.
@@ -26,6 +27,7 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
     stdout_effect::stdout_plan(module).map(|result| {
         result.map(
             |StdoutPlan {
+                 destination,
                  bytes,
                  len,
                  ok,
@@ -36,6 +38,15 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
                 let mut body = Body::new(&sigs, &[], None);
                 let value = body.fresh_local(ScalarType::U64);
                 let status = body.fresh_local(ScalarType::U64);
+                if let Destination::File { path, len } = destination {
+                    body.push(I::I64Const(len as i64));
+                    body.push(I::I64Const(i64::from_le_bytes(
+                        path[..8].try_into().unwrap(),
+                    )));
+                    body.push(I::I64Const(i64::from_le_bytes(
+                        path[8..].try_into().unwrap(),
+                    )));
+                }
                 body.push(I::Call(0)); // open -> status, capability/error
                 body.push(I::LocalSet(value));
                 body.push(I::LocalSet(status));
@@ -81,16 +92,21 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
                 let resume = resume_body.finish();
                 let mut types = TypeSection::new();
                 let i = ValType::I64;
-                types.ty().function([], [i, i]); // open
+                if destination.is_file() {
+                    types.ty().function([i; 3], [i, i]);
+                } else {
+                    types.ty().function([], [i, i]);
+                } // open
                 types.ty().function([i; 4], [i, i]); // cap,length,lo,hi
                 types.ty().function([i], [i]); // resume import
                 types.ty().function([], [i, i, i]); // start
                 types.ty().function([i], [i, i]); // resume export
                 types.ty().function([i, i], [i]);
                 let mut imports = ImportSection::new();
-                imports.import(ABI, "open", EntityType::Function(0));
-                imports.import(ABI, "begin_write", EntityType::Function(1));
-                imports.import(ABI, "resume_write", EntityType::Function(2));
+                let abi = if destination.is_file() { FILE_ABI } else { ABI };
+                imports.import(abi, "open", EntityType::Function(0));
+                imports.import(abi, "begin_write", EntityType::Function(1));
+                imports.import(abi, "resume_write", EntityType::Function(2));
                 let mut functions = FunctionSection::new();
                 functions.function(3);
                 functions.function(4);
@@ -116,6 +132,7 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
                     host: HostKind::Stdout {
                         success: ok as u64,
                         residual: err as u64,
+                        file: destination.is_file(),
                     },
                 }
             },
@@ -242,8 +259,20 @@ fn drive_write(
     }
     0
 }
+pub(super) struct FileWriter(pub(super) std::fs::File);
+impl Write for FileWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.write(bytes)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()?;
+        self.0.sync_all()
+    }
+}
+pub(super) type Opener = Box<dyn FnOnce(&str) -> io::Result<Box<dyn Write + Send>>>;
 struct State {
     writer: Option<Box<dyn Write + Send>>,
+    opener: Option<Opener>,
     opened: bool,
     slot: Option<Slot>,
     report: AsyncReport,
@@ -255,9 +284,15 @@ pub(super) fn execute(
     artifact: &Artifact,
     fuel: u64,
     writer: Option<Box<dyn Write + Send>>,
+    opener: Option<Opener>,
     cancel: Arc<AtomicBool>,
 ) -> Result<(Value, AsyncReport), String> {
-    let HostKind::Stdout { success, residual } = artifact.host else {
+    let HostKind::Stdout {
+        success,
+        residual,
+        file,
+    } = artifact.host
+    else {
         return Err("not a stdout artifact".into());
     };
     let mut config = Config::default();
@@ -268,6 +303,7 @@ pub(super) fn execute(
         &engine,
         State {
             writer,
+            opener,
             opened: false,
             slot: None,
             report: AsyncReport::default(),
@@ -278,26 +314,69 @@ pub(super) fn execute(
     );
     store.set_fuel(fuel).map_err(|e| e.to_string())?;
     let mut linker = Linker::<State>::new(&engine);
+    let abi = if file { FILE_ABI } else { ABI };
+    if file {
+        linker
+            .func_wrap(
+                abi,
+                "open",
+                |mut ctx: Caller<'_, State>,
+                 len: i64,
+                 lo: i64,
+                 hi: i64|
+                 -> Result<(i64, i64), Error> {
+                    let state = ctx.data_mut();
+                    if state.opened
+                        || state.writer.is_some()
+                        || state.slot.is_some()
+                        || !(1..=16).contains(&len)
+                    {
+                        return Err(Error::new("invalid file acquisition"));
+                    }
+                    let mut bytes = [0; 16];
+                    bytes[..8].copy_from_slice(&lo.to_le_bytes());
+                    bytes[8..].copy_from_slice(&hi.to_le_bytes());
+                    let name = std::str::from_utf8(&bytes[..len as usize])
+                        .map_err(|e| Error::new(e.to_string()))?;
+                    if !stdout_effect::valid_filename(name) {
+                        return Err(Error::new("invalid filename"));
+                    }
+                    let Some(open) = state.opener.take() else {
+                        return Ok((1, io_error(1, 0) as i64));
+                    };
+                    match open(name) {
+                        Ok(writer) => {
+                            state.writer = Some(writer);
+                            state.opened = true;
+                            Ok((0, CAP))
+                        }
+                        Err(_) => Ok((1, io_error(1, 0) as i64)),
+                    }
+                },
+            )
+            .map_err(|e| e.to_string())?;
+    } else {
+        linker
+            .func_wrap(
+                ABI,
+                "open",
+                |mut ctx: Caller<'_, State>| -> Result<(i64, i64), Error> {
+                    let state = ctx.data_mut();
+                    if state.opened || state.slot.is_some() || state.report.pending != 0 {
+                        return Err(Error::new("duplicate stdout owner"));
+                    }
+                    if state.writer.is_none() {
+                        return Ok((1, io_error(1, 0) as i64));
+                    }
+                    state.opened = true;
+                    Ok((0, CAP))
+                },
+            )
+            .map_err(|e| e.to_string())?;
+    }
     linker
         .func_wrap(
-            ABI,
-            "open",
-            |mut ctx: Caller<'_, State>| -> Result<(i64, i64), Error> {
-                let state = ctx.data_mut();
-                if state.opened || state.slot.is_some() || state.report.pending != 0 {
-                    return Err(Error::new("duplicate stdout owner"));
-                }
-                if state.writer.is_none() {
-                    return Ok((1, io_error(1, 0) as i64));
-                }
-                state.opened = true;
-                Ok((0, CAP))
-            },
-        )
-        .map_err(|e| e.to_string())?;
-    linker
-        .func_wrap(
-            ABI,
+            abi,
             "begin_write",
             |mut ctx: Caller<'_, State>,
              cap: i64,
@@ -353,7 +432,7 @@ pub(super) fn execute(
         .map_err(|e| e.to_string())?;
     linker
         .func_wrap(
-            ABI,
+            abi,
             "resume_write",
             |mut ctx: Caller<'_, State>, token: i64| -> Result<i64, Error> {
                 let state = ctx.data_mut();
