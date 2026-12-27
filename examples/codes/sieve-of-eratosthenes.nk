@@ -1,0 +1,22 @@
+#[require(no_alloc, no_suspend)]
+fn sieve() -> u64 {
+    let mut primes: u64 = !3;
+    let mut p: u64 = 2;
+
+    while p * p < 64 {
+        if (primes & (1 << p)) != 0 {
+            let mut j = p * p;
+
+            while j < 64 {
+                primes = primes & !(1 << j);
+                j = j + p;
+            }
+        }
+
+        p = p + 1;
+    }
+
+    primes
+}
+
+let primes = sieve();
