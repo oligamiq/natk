@@ -1,0 +1,8 @@
+#[copy] struct Pair { a:u64,b:u64 }
+fn sum(p:Pair)->u64{return p.a+p.b;}
+async fn step(x:u64)->u64{return await test::pending_once(x);}
+async fn main()->u64 {
+    let p:Pair=Pair{a:3,b:4};
+    let n=await step(10);
+    return p.a+n;
+}

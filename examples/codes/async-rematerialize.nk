@@ -1,0 +1,7 @@
+async fn main()->u64{
+        let keep:u64=6*7;
+        let flag:bool=!false;
+        let first:u64=await test::pending_once(1);
+        let second:u64=await test::pending_once(first+2);
+        if flag {return keep+second;} else {return 0;}
+    }

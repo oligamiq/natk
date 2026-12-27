@@ -1,0 +1,202 @@
+//! Backward source-demand analysis for the finite straight-line inline subset.
+//! Field names stay borrowed until a concrete typed product layout is known.
+use super::*;
+use std::collections::HashSet;
+
+#[derive(Debug)]
+enum Demand<'src> {
+    Only(HashSet<&'src str>),
+    AllExcept(HashSet<&'src str>),
+}
+
+impl<'src> Demand<'src> {
+    fn union(&mut self, rhs: Self) {
+        match (self, rhs) {
+            (Self::Only(a), Self::Only(b)) => a.extend(b),
+            (Self::AllExcept(a), Self::Only(b)) => a.retain(|f| !b.contains(f)),
+            (Self::AllExcept(a), Self::AllExcept(b)) => a.retain(|f| b.contains(f)),
+            (slot @ Self::Only(_), Self::AllExcept(mut b)) => {
+                let Self::Only(a) = slot else { unreachable!() };
+                b.retain(|f| !a.contains(f));
+                *slot = Self::AllExcept(b);
+            }
+        }
+    }
+    fn kill(&mut self, field: &'src str) {
+        match self {
+            Self::Only(fields) => {
+                fields.remove(field);
+            }
+            Self::AllExcept(fields) => {
+                fields.insert(field);
+            }
+        }
+    }
+    fn empty(&self) -> bool {
+        matches!(self, Self::Only(fields) if fields.is_empty())
+    }
+    fn wants(&self, field: &str) -> bool {
+        match self {
+            Self::Only(fields) => fields.contains(field),
+            Self::AllExcept(fields) => !fields.contains(field),
+        }
+    }
+    fn names(&self) -> &HashSet<&'src str> {
+        match self {
+            Self::Only(fields) | Self::AllExcept(fields) => fields,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Live<'src>(HashMap<&'src str, Demand<'src>>);
+impl<'src> Live<'src> {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+    pub(super) fn remove(&mut self, name: &str) {
+        self.0.remove(name);
+    }
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+    fn read(&mut self, name: &'src str, demand: Demand<'src>) {
+        if let Some(old) = self.0.get_mut(name) {
+            old.union(demand);
+        } else {
+            self.0.insert(name, demand);
+        }
+    }
+    fn kill_field(&mut self, name: &str, field: &'src str) {
+        if let Some(demand) = self.0.get_mut(name) {
+            demand.kill(field);
+            if demand.empty() {
+                self.0.remove(name);
+            }
+        }
+    }
+    /// Resolve the demand using the actual declaration-order lane layout.
+    /// Only explicit Copy products have independently addressable fields.
+    /// Other values (str16, enums, resources) remain whole, not guessed.
+    pub(super) fn lanes(&self, name: &str, ty: ScalarType, enums: &[EnumDef<'_>]) -> Vec<u32> {
+        let Some(demand) = self.0.get(name) else {
+            return Vec::new();
+        };
+        let all = || (0..ty.layout().len() as u32).collect();
+        let ScalarType::Product { id, .. } = ty else {
+            return all();
+        };
+        let Some(fields) = enums[id as usize].fields.as_ref() else {
+            return all();
+        };
+        if demand.names().iter().any(|field| !fields.contains(field)) {
+            // Ordinary type checker will diagnose invalid field names.
+            return all();
+        }
+        fields
+            .iter()
+            .enumerate()
+            .filter_map(|(index, field)| demand.wants(field).then_some(index as u32))
+            .collect()
+    }
+}
+
+pub(super) fn collect_reads<'src>(expr: &Expr<'src>, live: &mut Live<'src>) {
+    match expr {
+        Expr::Name(name) => {
+            live.read(name, Demand::AllExcept(HashSet::new()));
+        }
+        Expr::Unary { operand, .. } | Expr::Group(operand) | Expr::Try(operand) => {
+            collect_reads(&operand.value, live);
+        }
+        Expr::Binary { op, lhs, rhs } => {
+            collect_reads(&lhs.value, live);
+            let selected = optimization::constant(lhs);
+            if !matches!(
+                (op, selected),
+                (BinaryOp::And, Some(optimization::Constant::Bool(false)))
+                    | (BinaryOp::Or, Some(optimization::Constant::Bool(true)))
+            ) {
+                collect_reads(&rhs.value, live);
+            }
+        }
+        Expr::Call { callee, arguments } => {
+            collect_reads(&callee.value, live);
+            for a in arguments {
+                collect_reads(&a.value, live);
+            }
+        }
+        Expr::Member { value, name } => {
+            if let Expr::Name(owner) = value.value {
+                live.read(owner, Demand::Only(HashSet::from([name.value])));
+            } else {
+                collect_reads(&value.value, live);
+            }
+        }
+        Expr::Index { value, index } => {
+            collect_reads(&value.value, live);
+            collect_reads(&index.value, live);
+        }
+        Expr::StructLiteral { fields, .. } => {
+            for (_, v) in fields {
+                collect_reads(&v.value, live);
+            }
+        }
+        _ => {}
+    }
+}
+
+// Every accepted region is straight-line. A future assignment kills its old
+// scalar value, but the RHS is always considered (even a dead result can
+// trap). A future let shadows a parameter/local only after its initializer.
+pub(super) fn suffix_live<'src>(
+    statements: &[Spanned<Statement<'src>>],
+    tail: Option<&Spanned<Expr<'src>>>,
+) -> CResult<Live<'src>> {
+    let mut live = Live::new();
+    if let Some(t) = tail {
+        collect_reads(&t.value, &mut live);
+    }
+    for statement in statements.iter().rev() {
+        match &statement.value {
+            Statement::Let { name, value, .. } => {
+                live.remove(name.value);
+                collect_reads(&value.value, &mut live);
+            }
+            Statement::Assign { target, value } => {
+                match &target.value {
+                    Expr::Name(name) => {
+                        live.remove(name);
+                    }
+                    Expr::Member { value: owner, name } if matches!(owner.value, Expr::Name(_)) => {
+                        let Expr::Name(binding) = owner.value else {
+                            unreachable!()
+                        };
+                        // Product field assignment defines only that lane.
+                        // Non-product owners still retain their complete value.
+                        live.kill_field(binding, name.value);
+                    }
+                    _ => {
+                        return fail(
+                            target.span,
+                            "inline continuation requires named assignment or member",
+                        );
+                    }
+                }
+                collect_reads(&value.value, &mut live);
+            }
+            Statement::Expr(e) => collect_reads(&e.value, &mut live),
+            Statement::Return(Some(e)) => {
+                live.clear();
+                collect_reads(&e.value, &mut live);
+            }
+            _ => {
+                return fail(
+                    statement.span,
+                    "unsupported non-tail async continuation control",
+                );
+            }
+        }
+    }
+    Ok(live)
+}

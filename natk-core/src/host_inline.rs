@@ -12,10 +12,15 @@ use super::*;
 use std::collections::HashSet;
 use std::ops::Range;
 
+#[path = "host_inline_proof.rs"]
+mod extra_proof;
+
 const MAX_LIVE: usize = 16;
 
 type Scopes<'src> = Vec<HashMap<&'src str, Binding>>;
-type Live<'src> = HashSet<&'src str>;
+#[path = "host_inline_liveness.rs"]
+pub(super) mod liveness;
+use liveness::{Live, suffix_live};
 
 #[derive(Clone, Copy)]
 enum Await<'a, 'src> {
@@ -40,97 +45,6 @@ fn awaited<'a, 'src>(expr: &'a Spanned<Expr<'src>>) -> Option<Await<'a, 'src>> {
         return None;
     };
     Some(Await::Named(name, arguments))
-}
-
-fn collect_reads<'src>(expr: &Expr<'src>, live: &mut Live<'src>) {
-    match expr {
-        Expr::Name(name) => {
-            live.insert(name);
-        }
-        Expr::Unary { operand, .. } | Expr::Group(operand) | Expr::Try(operand) => {
-            collect_reads(&operand.value, live);
-        }
-        Expr::Binary { op, lhs, rhs } => {
-            collect_reads(&lhs.value, live);
-            let selected = optimization::constant(lhs);
-            if !matches!(
-                (op, selected),
-                (BinaryOp::And, Some(optimization::Constant::Bool(false)))
-                    | (BinaryOp::Or, Some(optimization::Constant::Bool(true)))
-            ) {
-                collect_reads(&rhs.value, live);
-            }
-        }
-        Expr::Call { callee, arguments } => {
-            collect_reads(&callee.value, live);
-            for a in arguments {
-                collect_reads(&a.value, live);
-            }
-        }
-        Expr::Member { value, .. } => collect_reads(&value.value, live),
-        Expr::Index { value, index } => {
-            collect_reads(&value.value, live);
-            collect_reads(&index.value, live);
-        }
-        Expr::StructLiteral { fields, .. } => {
-            for (_, v) in fields {
-                collect_reads(&v.value, live);
-            }
-        }
-        _ => {}
-    }
-}
-
-// Every accepted region is straight-line. A future assignment kills its old
-// scalar value, but the RHS is always considered (even a dead result can
-// trap). A future let shadows a parameter/local only after its initializer.
-fn suffix_live<'src>(
-    statements: &[Spanned<Statement<'src>>],
-    tail: Option<&Spanned<Expr<'src>>>,
-) -> CResult<Live<'src>> {
-    let mut live = Live::new();
-    if let Some(t) = tail {
-        collect_reads(&t.value, &mut live);
-    }
-    for statement in statements.iter().rev() {
-        match &statement.value {
-            Statement::Let { name, value, .. } => {
-                live.remove(name.value);
-                collect_reads(&value.value, &mut live);
-            }
-            Statement::Assign { target, value } => {
-                match &target.value {
-                    Expr::Name(name) => {
-                        live.remove(name);
-                    }
-                    // Changing one member preserves the other lanes of its
-                    // nominal value; never kill the whole binding here.
-                    Expr::Member { value: owner, .. } if matches!(owner.value, Expr::Name(_)) => {
-                        collect_reads(&owner.value, &mut live);
-                    }
-                    _ => {
-                        return fail(
-                            target.span,
-                            "inline continuation requires named assignment or member",
-                        );
-                    }
-                }
-                collect_reads(&value.value, &mut live);
-            }
-            Statement::Expr(e) => collect_reads(&e.value, &mut live),
-            Statement::Return(Some(e)) => {
-                live.clear();
-                collect_reads(&e.value, &mut live);
-            }
-            _ => {
-                return fail(
-                    statement.span,
-                    "unsupported non-tail async continuation control",
-                );
-            }
-        }
-    }
-    Ok(live)
 }
 
 // A physically emitted Return from ordinary Try would bypass the suspended
@@ -270,6 +184,8 @@ pub(crate) struct InlineTrace<'src> {
     input: bool,
     // Actual final origin IDs in operator order, one row per Wasm body.
     ids: Vec<Vec<usize>>,
+    checked: Vec<Vec<usize>>,
+    bounds: Vec<Vec<usize>>,
     // Every invocation, including repeated expansion of the same source site.
     scopes: Vec<EmittedScope<'src>>,
     // Actual lowered begin/resume origin IDs, one pair per suspension.
@@ -288,16 +204,21 @@ struct Inline<'src, 'sig> {
     trace: InlineTrace<'src>,
 }
 
-// Copy captures follow lexical visibility and suffix reads; unique owners
-// remain obligations even under shadowing or syntactically dead names. A
-// moved source binding is metadata only, never another captured owner.
+struct Capture {
+    binding: Binding,
+    lanes: Vec<u32>,
+}
+
+// Copy captures follow lexical visibility and suffix reads, down to each
+// explicit product field; unique owners remain complete obligations even
+// under shadowing or dead names. Moved bindings are only metadata.
 fn visible_captures(
     body: &Body<'_, '_>,
     scopes: &Scopes<'_>,
     live: &Live<'_>,
     input_owner: Option<ScalarType>,
     span: Span,
-    out: &mut Vec<Binding>,
+    out: &mut Vec<Capture>,
 ) -> CResult<()> {
     let mut seen = HashSet::new();
     for scope in scopes.iter().rev() {
@@ -307,8 +228,18 @@ fn visible_captures(
             if b.borrowed.is_some() {
                 return fail(span, "borrowed owner cannot cross an inline suspension");
             }
-            if !b.moved && (body.noncopy(b.ty) || visible && live.contains(name)) {
-                out.push(b);
+            if b.moved {
+                continue;
+            }
+            let lanes = if body.noncopy(b.ty) {
+                (0..b.ty.layout().len() as u32).collect()
+            } else if visible {
+                live.lanes(name, b.ty, body.enums)
+            } else {
+                Vec::new()
+            };
+            if !lanes.is_empty() {
+                out.push(Capture { binding: b, lanes });
             }
         }
     }
@@ -322,16 +253,29 @@ fn remap_scopes<'src>(
     scopes: &mut Scopes<'src>,
     body: &mut Body<'src, '_>,
     captured: &HashMap<u32, u32>,
+    restores: &mut Vec<(u32, u32)>,
 ) {
     for scope in scopes {
         let mut names: Vec<_> = scope.iter().map(|(&name, b)| (name, b.index)).collect();
         names.sort_unstable_by_key(|(_, index)| *index);
         for (name, old) in names {
             let b = scope.get_mut(name).unwrap();
-            b.index = captured
-                .get(&old)
-                .copied()
-                .unwrap_or_else(|| body.fresh_local(b.ty));
+            let width = b.ty.layout().len() as u32;
+            if let Some(first) = captured.get(&old).copied().filter(|&first| {
+                (0..width).all(|lane| captured.get(&(old + lane)) == Some(&(first + lane)))
+            }) {
+                // Whole contiguous values can use the actual resume parameters.
+                b.index = first;
+            } else {
+                // A sparse product still has normal contiguous guest locals,
+                // but only its live fields cross the explicit suspension ABI.
+                b.index = body.fresh_local(b.ty);
+                for lane in 0..width {
+                    if let Some(&param) = captured.get(&(old + lane)) {
+                        restores.push((param, b.index + lane));
+                    }
+                }
+            }
         }
     }
 }
@@ -402,16 +346,19 @@ impl<'src, 'sig> Inline<'src, 'sig> {
             arg.span,
             &mut bindings,
         )?;
-        bindings.sort_unstable_by_key(|b| b.index);
-        if bindings
-            .windows(2)
-            .any(|w| w[0].index + w[0].ty.layout().len() as u32 > w[1].index)
-        {
+        bindings.sort_unstable_by_key(|b| b.binding.index);
+        if bindings.windows(2).any(|w| {
+            w[0].binding.index + w[0].binding.ty.layout().len() as u32 > w[1].binding.index
+        }) {
             return fail(arg.span, "duplicate or overlapping inline capture");
         }
         let lanes: Vec<_> = bindings
             .iter()
-            .flat_map(|b| b.ty.layout().iter().copied())
+            .flat_map(|b| {
+                b.lanes
+                    .iter()
+                    .map(|&lane| b.binding.ty.layout()[lane as usize])
+            })
             .collect();
         if lanes.len() > MAX_LIVE {
             return fail(
@@ -430,18 +377,22 @@ impl<'src, 'sig> Inline<'src, 'sig> {
         let mut captured = HashMap::new();
         let mut offset = 1;
         for b in &bindings {
-            self.body.load(b.index, b.ty);
-            captured.insert(b.index, offset);
-            offset += b.ty.layout().len() as u32;
+            for &lane in &b.lanes {
+                let local = b.binding.index + lane;
+                self.body.push(I::LocalGet(local));
+                captured.insert(local, offset);
+                offset += 1;
+            }
         }
         let mut current = std::mem::take(&mut self.body.scopes);
         let mut resumed = Body::new(self.body.signatures, self.body.enums, self.body.result);
         resumed.is_async = true;
         resumed.params = 1 + self.widths[stage] as u32;
+        let mut restores = Vec::new();
         for frame in &mut self.frozen {
-            remap_scopes(&mut frame.scopes, &mut resumed, &captured);
+            remap_scopes(&mut frame.scopes, &mut resumed, &captured, &mut restores);
         }
-        remap_scopes(&mut current, &mut resumed, &captured);
+        remap_scopes(&mut current, &mut resumed, &captured, &mut restores);
         resumed.scopes = current;
         resumed.push(I::LocalGet(0));
         let resume = Point {
@@ -449,10 +400,16 @@ impl<'src, 'sig> Inline<'src, 'sig> {
             id: resumed.next_origin,
         };
         resumed.push(I::Call(1)); // settle generation before user continuation
+        for (param, local) in restores {
+            resumed.push(I::LocalGet(param));
+            resumed.push(I::LocalSet(local));
+        }
         let finished = std::mem::replace(&mut self.body, resumed);
         let (wasm, trace) = finished.finish_traced();
         self.bodies.push(wasm);
         self.trace.ids.push(trace.ids);
+        self.trace.checked.push(trace.checked);
+        self.trace.bounds.push(trace.bounds);
         self.trace.suspensions.push((begin, resume));
         Ok(ScalarType::U64)
     }
@@ -781,6 +738,8 @@ pub(super) fn try_lower<'src>(
         let (body, terminal_trace) = inline.body.finish_traced();
         inline.bodies.push(body);
         inline.trace.ids.push(terminal_trace.ids);
+        inline.trace.checked.push(terminal_trace.checked);
+        inline.trace.bounds.push(terminal_trace.bounds);
         let i = ValType::I64;
         let mut start = vec![i; 2];
         start.extend(lane_types(widths[0], bools[0]));
@@ -851,6 +810,7 @@ struct FinalOperator {
     point: Point,
     range: Range<usize>,
     effect: FinalEffect,
+    facts: extra_proof::OpFacts,
 }
 fn contains(scope: &EmittedScope<'_>, point: Point) -> bool {
     scope.start <= point && point < scope.end
@@ -890,7 +850,12 @@ pub(super) fn verify_trace(
         return Ok(Vec::new());
     }
     let count = trace.suspensions.len();
-    if count == 0 || count > MAX_PENDING_STAGES || trace.ids.len() != count + 1 {
+    if count == 0
+        || count > MAX_PENDING_STAGES
+        || trace.ids.len() != count + 1
+        || trace.checked.len() != trace.ids.len()
+        || trace.bounds.len() != trace.ids.len()
+    {
         return Err(proof_error("invalid emitted inline stage count"));
     }
     let mut operators = Vec::new();
@@ -903,12 +868,14 @@ pub(super) fn verify_trace(
         );
     }
     let helper_end = (expected_imports.len() + trace.helpers) as u32;
+    let mut helper_graph = extra_proof::HelperGraph::new(expected_imports.len() as u32);
     let synchronous = |index: u32| index >= 2 && index < helper_end;
     let mut ordinal = 0;
     let mut stage = 0;
     for payload in Parser::new(0).parse_all(bytes) {
         match payload.map_err(|e| proof_error(e.to_string()))? {
             Payload::ImportSection(section) => {
+                helper_graph.imports(section.range());
                 for imp in section.into_imports() {
                     let imp = imp.map_err(|e| proof_error(e.to_string()))?;
                     if !matches!(imp.ty, TypeRef::Func(_)) {
@@ -927,9 +894,12 @@ pub(super) fn verify_trace(
                     // No stage-relative ID trace exists for helpers. They
                     // execute synchronously and cannot reach begin/resume or
                     // any continuation function, even via another helper.
+                    let mut calls = Vec::new();
                     while !reader.eof() {
                         match reader.read().map_err(|e| proof_error(e.to_string()))? {
-                            Operator::Call { function_index } if synchronous(function_index) => {}
+                            Operator::Call { function_index } if synchronous(function_index) => {
+                                calls.push(function_index)
+                            }
                             Operator::Call { .. }
                             | Operator::CallIndirect { .. }
                             | Operator::ReturnCall { .. }
@@ -943,6 +913,7 @@ pub(super) fn verify_trace(
                             _ => {}
                         }
                     }
+                    helper_graph.helper(body.range(), calls);
                     continue;
                 }
                 let ids = trace
@@ -959,6 +930,11 @@ pub(super) fn verify_trace(
                     let point = Point { stage, id };
                     let start = reader.original_position();
                     let op = reader.read().map_err(|e| proof_error(e.to_string()))?;
+                    let facts = extra_proof::classify(
+                        &op,
+                        trace.checked[stage].contains(&id),
+                        trace.bounds[stage].contains(&id),
+                    )?;
                     let effect = match op {
                         Operator::Call { function_index: 0 } => {
                             if began.replace(point).is_some() {
@@ -993,6 +969,7 @@ pub(super) fn verify_trace(
                         point,
                         range: start..reader.original_position(),
                         effect,
+                        facts,
                     });
                 }
                 if !reader.eof() {
@@ -1094,20 +1071,23 @@ pub(super) fn verify_trace(
             "async_restore" => Some(FinalEffect::Resume),
             _ => None,
         };
-        // A function-level call assertion describes more than one source
-        // boundary; only an exact local awaited statement is certified here.
-        // Never infer computation/alloc/copy elimination from inlining.
-        if (call && !matches!(kind, ScopeKind::NamedAwait | ScopeKind::TestAwait))
-            || (!call && effect.is_none())
-        {
-            proofs.push(None);
-            continue;
-        }
         let selected: Vec<_> = operators
             .iter()
             .filter(|op| matches.iter().any(|scope| contains(scope, op.point)))
             .collect();
         if selected.is_empty() {
+            proofs.push(None);
+            continue;
+        }
+        if let Some(proof) = extra_proof::prove_extra(request, &selected, &helper_graph, target)? {
+            proofs.push(Some(proof));
+            continue;
+        }
+        // A function-level call assertion describes more than one source
+        // boundary; only an exact local awaited statement is certified here.
+        if (call && !matches!(kind, ScopeKind::NamedAwait | ScopeKind::TestAwait))
+            || (!call && effect.is_none())
+        {
             proofs.push(None);
             continue;
         }

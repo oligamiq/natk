@@ -27,11 +27,11 @@ fn both_pending_branches_reconverge_without_parking_branch_or_overwritten_value(
             (report.pending, report.resumes, report.registrations),
             (2, 2, 2)
         );
-        // keep is live across both operations. Old answer and branch selector
-        // are not part of either continuation's result environment.
+        // keep is live across both operations but is rematerialized.
+        // Old answer and branch selector are not part of either continuation.
         assert_eq!(
             (report.saved_scalar_lanes, report.restored_scalar_lanes),
-            (2, 2)
+            (0, 0)
         );
         let mut signatures = Vec::new();
         let mut begins = 0;
@@ -65,7 +65,7 @@ fn both_pending_branches_reconverge_without_parking_branch_or_overwritten_value(
                 _ => {}
             }
         }
-        assert_eq!(signatures, [(1, 1), (0, 3), (2, 3), (2, 1)]);
+        assert_eq!(signatures, [(1, 1), (0, 2), (1, 2), (1, 1)]);
         assert_eq!((begins, resumes), (2, 2)); // one begin after argument branch, one common resume
         assert_eq!(exports, ["_start", "__natk_resume", "__natk_resume_1"]);
     }
@@ -170,8 +170,9 @@ fn proven_constant_branch_drops_choice_and_untaken_checked_argument_but_checks_t
 #[test]
 fn proven_dead_branch_argument_is_not_parked_at_previous_pending() {
     let src = r#"async fn main()->u64{
-        let dead:u64=99;
-        let keep:u64=5;
+        let seed:u64=await test::pending_once(5);
+        let dead:u64=seed+94;
+        let keep:u64=seed;
         let mut answer:u64=0;
         let n:u64=await test::pending_once(37);
         if true {answer=await test::pending_once(n);}
@@ -188,6 +189,6 @@ fn proven_dead_branch_argument_is_not_parked_at_previous_pending() {
             r.saved_scalar_lanes,
             r.restored_scalar_lanes
         ),
-        (2, 2, 2, 2)
+        (3, 3, 2, 2)
     );
 }

@@ -106,7 +106,7 @@ fn hard_pending_and_unrelated_properties_fail_at_the_exact_annotation() {
     for (source,property,reason) in [
         (SOURCE.replace("let p=await test::pending_once(x);","#[require_eliminated(call)] let p=await test::pending_once(x);"),"call","retained"),
         (SOURCE.replace("return c;","#[require_eliminated(call)] let unrelated:u64=1+2;return c;"),"call","unknown"),
-        (SOURCE.replace("#[expect(no_suspend,async_save,async_restore)] #[require_eliminated(call)] let b","#[expect(no_suspend,async_save,async_restore)] #[require_eliminated(computation)] let b"),"computation","unknown"),
+        (SOURCE.replace("#[expect(no_suspend,async_save,async_restore)] #[require_eliminated(call)] let b","#[expect(no_suspend,async_save,async_restore)] #[require_eliminated(computation)] let b"), "computation","retained"),
     ]{
         let err=compile(&source).unwrap_err().remove(0);
         assert_eq!(err.phase,Phase::Verify);

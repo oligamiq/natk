@@ -1,0 +1,8 @@
+fn helper(n:u64)->u64{return n+1;}
+async fn ready(n:u64)->u64{return helper(n);}
+async fn leaf(n:u64)->u64{return await test::pending_once(n);}
+async fn main()->u64{
+    #[require(no_alloc,allocation)] let a=await ready(2);
+    #[expect(no_alloc,allocation)] let b=await leaf(a);
+    return b+1;
+}

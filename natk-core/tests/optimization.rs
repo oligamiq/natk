@@ -353,9 +353,15 @@ fn p3_async_evidence_points_to_real_continuation_phase_save_and_callback_restore
 fn finite_pending_scalar_save_and_restore_evidence_uses_actual_lane_transfers() {
     use natk_core::OptimizationStatus::*;
     let source = r#"#[expect_eliminated(async_save,async_restore,async_state_transition)] async fn main()->u64 {
-        let a:u64=10;let dead:u64=20;let value:u64=await test::pending_once(2);return a+value;
+        let a:u64=await test::pending_once(10);let dead:u64=20;let value:u64=await test::pending_once(2);return a+value;
     }"#;
     let a = compile(source).unwrap();
+    let (value, report) = natk_core::execute_with_report(&a, 100_000).unwrap();
+    assert_eq!(value, Value::U64(12));
+    assert_eq!(
+        (report.saved_scalar_lanes, report.restored_scalar_lanes),
+        (1, 1)
+    );
     let mut saves = Vec::new();
     let mut restores = Vec::new();
     let mut body_index = 0;
@@ -369,10 +375,10 @@ fn finite_pending_scalar_save_and_restore_evidence_uses_actual_lane_transfers() 
                 if matches!(op, Operator::Call { function_index: 0 }) {
                     begin = true;
                 }
-                if matches!(op, Operator::LocalGet { .. }) && body_index == 0 && begin {
+                if matches!(op, Operator::LocalGet { .. }) && body_index == 1 && begin {
                     saves.push(start..r.original_position());
                 }
-                if matches!(op, Operator::LocalGet { local_index: 1 }) && body_index == 1 {
+                if matches!(op, Operator::LocalGet { local_index: 1 }) && body_index == 2 {
                     restores.push(start..r.original_position());
                 }
             }

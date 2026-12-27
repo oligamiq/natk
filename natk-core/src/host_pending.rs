@@ -9,6 +9,97 @@ use super::*;
 use std::collections::HashSet;
 
 const MAX_LIVE: usize = 16;
+// Only immutable, closed, nontrapping scalar initializers qualify. Tracking
+// begins after ordinary Body::stmt has checked and emitted the initializer;
+// it is never an alternative evaluation or a new source type rule.
+type KnownScalars<'src> = HashMap<&'src str, optimization::Constant>;
+type Rematerialized<'src> = Vec<(&'src str, optimization::Constant)>;
+
+fn known_scalar<'src>(
+    known: &KnownScalars<'src>,
+    name: &'src str,
+    binding: Binding,
+) -> Option<optimization::Constant> {
+    if binding.mutable || binding.moved || binding.borrowed.is_some() {
+        return None;
+    }
+    let value = *known.get(name)?;
+    match (binding.ty, value) {
+        (ScalarType::U64, optimization::Constant::U64(_))
+        | (ScalarType::Bool, optimization::Constant::Bool(_)) => Some(value),
+        _ => None,
+    }
+}
+fn tracked_stmt<'src>(
+    body: &mut Body<'src, '_>,
+    stmt: &Spanned<Statement<'src>>,
+    known: &mut KnownScalars<'src>,
+) -> CResult<()> {
+    body.stmt(stmt)?;
+    if let Statement::Let {
+        mutable: false,
+        name,
+        value,
+        ..
+    } = &stmt.value
+        && let Some(value) = optimization::constant(value)
+    {
+        let binding = body.lookup(name.value, name.span)?;
+        // Match the actual type selected by ordinary typing, not just the
+        // syntactic shape. Immutable Copy scalar locals cannot later mutate.
+        if matches!(
+            (binding.ty, value),
+            (ScalarType::U64, optimization::Constant::U64(_))
+                | (ScalarType::Bool, optimization::Constant::Bool(_))
+        ) && !binding.mutable
+            && !binding.moved
+            && binding.borrowed.is_none()
+        {
+            known.insert(name.value, value);
+        }
+    }
+    Ok(())
+}
+fn rematerialized_live<'src>(
+    bindings: &[(&'src str, Binding)],
+    live: &HashSet<&'src str>,
+    known: &KnownScalars<'src>,
+) -> Rematerialized<'src> {
+    bindings
+        .iter()
+        .filter_map(|&(name, binding)| {
+            live.contains(name)
+                .then(|| known_scalar(known, name, binding))
+                .flatten()
+                .map(|value| (name, value))
+        })
+        .collect()
+}
+fn restore_constants<'src>(
+    body: &mut Body<'src, '_>,
+    values: &Rematerialized<'src>,
+    span: Span,
+) -> CResult<()> {
+    // Executed only after the real Pending token is resumed. No host lane,
+    // transfer, snapshot or guest memory participates in this reconstruction.
+    for &(name, value) in values {
+        let binding = body.lookup(name, span)?;
+        match (binding.ty, value) {
+            (ScalarType::U64, optimization::Constant::U64(v)) => body.push(I::I64Const(v as i64)),
+            (ScalarType::Bool, optimization::Constant::Bool(v)) => {
+                body.push(I::I32Const(i32::from(v)))
+            }
+            _ => return fail(span, "inconsistent rematerialized scalar type"),
+        }
+        body.store(binding.index, binding.ty);
+    }
+    Ok(())
+}
+struct OptionalBindings<'src> {
+    bindings: Vec<(&'src str, Binding)>,
+    rematerialized: Rematerialized<'src>,
+}
+
 struct PendingBinding<'a, 'src> {
     name: &'a Spanned<&'src str>,
     mutable: bool,
@@ -366,7 +457,8 @@ fn emit_optional_branch<'src>(
     body: &mut Body<'src, '_>,
     branch: &OptionalBranchAssignment<'_, 'src>,
     suffix: &PureSuffix<'_, 'src>,
-) -> CResult<Vec<(&'src str, Binding)>> {
+    known: &KnownScalars<'src>,
+) -> CResult<OptionalBindings<'src>> {
     let binding = body.lookup(branch.target.value, branch.target.span)?;
     require_type(branch.target.span, binding.ty, ScalarType::U64)?;
     if !binding.mutable || binding.borrowed.is_some() {
@@ -420,7 +512,10 @@ fn emit_optional_branch<'src>(
     let mut live = suffix_live(suffix.prefix, Some(suffix.result))?;
     live.remove(branch.target.value);
     if bindings.iter().any(|(name, b)| {
-        b.borrowed.is_some() || (!b.moved && (live.contains(name) || body.noncopy(b.ty)))
+        b.borrowed.is_some()
+            || (!b.moved
+                && (body.noncopy(b.ty)
+                    || (live.contains(name) && known_scalar(known, name, *b).is_none())))
     }) {
         return fail(
             branch.condition.span,
@@ -443,7 +538,11 @@ fn emit_optional_branch<'src>(
             "optional branch contains unsupported reachable Pending",
         );
     }
-    Ok(bindings)
+    let rematerialized = rematerialized_live(&bindings, &live, known);
+    Ok(OptionalBindings {
+        bindings,
+        rematerialized,
+    })
 }
 
 fn collect_reads<'src>(e: &Expr<'src>, live: &mut HashSet<&'src str>) {
@@ -842,6 +941,7 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
         let sigs = &prep.sigs;
         let mut body = Body::new(sigs, &enums, Some(ScalarType::U64));
         body.is_async = true;
+        let mut known = KnownScalars::new();
         for (caller, callee, prefix, args) in &chain {
             if !caller.is_async || !callee.is_async || !caller.attributes.is_empty() {
                 return fail(caller.body.span, "unsupported tail-await source contract");
@@ -867,7 +967,7 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
                         );
                     }
                 }
-                body.stmt(stmt)?;
+                tracked_stmt(&mut body, stmt, &mut known)?;
             }
             if body
                 .scopes
@@ -909,6 +1009,7 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
             body.no_live_owned(caller.body.span)?;
             body.scopes.clear();
             body.scopes.push(HashMap::new());
+            known.clear(); // name identity belongs to the replaced lexical frame
             for (name, binding) in parameters {
                 body.bind(name, binding)?;
             }
@@ -934,7 +1035,7 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
                         );
                     }
                 }
-                body.stmt(stmt)?;
+                tracked_stmt(&mut body, stmt, &mut known)?;
             }
             body.push(I::I64Const(1));
             match &plan {
@@ -974,10 +1075,15 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
                 // Keep its declaration metadata, never park its previous value.
                 live.remove(answer.value);
             }
+            let rematerialized = rematerialized_live(&bindings, &live, &known);
             let captures: Vec<_> = bindings
                 .iter()
                 .copied()
-                .filter(|(name, b)| !b.moved && (live.contains(name) || body.noncopy(b.ty)))
+                .filter(|(name, b)| {
+                    !b.moved
+                        && (body.noncopy(b.ty)
+                            || (live.contains(name) && known_scalar(&known, name, *b).is_none()))
+                })
                 .collect();
             let lanes: Vec<_> = captures
                 .iter()
@@ -1051,6 +1157,7 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
                     },
                 )?;
             }
+            restore_constants(&mut body, &rematerialized, answer.span)?;
             begin = split + 1;
         }
         let optional_final = branch.as_ref().is_some_and(|b| b.optional)
@@ -1067,14 +1174,17 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
                         );
                     }
                 }
-                body.stmt(stmt)?;
+                tracked_stmt(&mut body, stmt, &mut known)?;
             }
             let suffix = pure_suffix(
                 &statements[*split + 1..],
                 f.body.value.tail.as_deref(),
                 statements[*split].span,
             )?;
-            let bindings = emit_optional_branch(&mut body, plan, &suffix)?;
+            let OptionalBindings {
+                bindings,
+                rematerialized,
+            } = emit_optional_branch(&mut body, plan, &suffix, &known)?;
             // All prior values are dead here; the actual Pending result
             // defines the target and the lexical declarations alone survive.
             bodies.push(body.finish());
@@ -1095,6 +1205,7 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
             terminal.push(I::Call(1));
             let binding = terminal.lookup(plan.target.value, plan.target.span)?;
             terminal.store(binding.index, binding.ty);
+            restore_constants(&mut terminal, &rematerialized, plan.target.span)?;
             emit_pure_suffix(&mut terminal, &suffix, false)?;
             bodies.push(terminal.finish());
         } else if let Some(branch) = branch {
@@ -1112,7 +1223,7 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
                         );
                     }
                 }
-                body.stmt(stmt)?;
+                tracked_stmt(&mut body, stmt, &mut known)?;
             }
             body.no_live_owned(branch.condition.span)?;
             body.expr(branch.condition, Some(ScalarType::Bool))?;
@@ -1145,7 +1256,7 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
                     _ if proven_ready_assignment(&stmt.value) => {}
                     _ => return fail(stmt.span, "unsupported control before direct Pending tail"),
                 }
-                body.stmt(stmt)?;
+                tracked_stmt(&mut body, stmt, &mut known)?;
             }
             body.no_live_owned(direct.span)?;
             emit_tail_arm(&mut body, direct)?;

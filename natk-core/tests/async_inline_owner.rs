@@ -117,7 +117,7 @@ async fn main()->u64{
     assert_eq!(v, Value::U64(10));
     assert_eq!(
         (report.saved_scalar_lanes, report.restored_scalar_lanes),
-        (4, 4)
+        (2, 2)
     );
 }
 
@@ -253,7 +253,7 @@ async fn main()->u64{
     assert_eq!(v, Value::U64(16));
     assert_eq!(
         (report.saved_scalar_lanes, report.restored_scalar_lanes),
-        (2, 2)
+        (1, 1)
     );
 }
 

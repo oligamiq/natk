@@ -22,10 +22,11 @@ fn sequential_pending_interests_each_save_only_their_own_live_values() {
         (report.pending, report.registrations, report.resumes),
         (2, 2, 2)
     );
-    // a is live at first suspension, x at second. dead and old y are not.
+    // a is rematerialized at first suspension; dynamic x is live at second.
+    // dead and old y are not.
     assert_eq!(
         (report.saved_scalar_lanes, report.restored_scalar_lanes),
-        (2, 2)
+        (1, 1)
     );
     let mut sigs = Vec::new();
     let mut exports = Vec::new();
@@ -48,15 +49,15 @@ fn sequential_pending_interests_each_save_only_their_own_live_values() {
             _ => {}
         }
     }
-    assert_eq!(sigs, [(1, 1), (0, 3), (2, 3), (2, 1)]);
+    assert_eq!(sigs, [(1, 1), (0, 2), (1, 3), (2, 1)]);
     assert_eq!(exports, ["_start", "__natk_resume", "__natk_resume_1"]);
 }
 #[test]
 fn sixteen_live_values_fit_the_explicit_continuation_bound() {
     fn source(count: usize) -> String {
-        let mut s = String::from("async fn main()->u64{");
+        let mut s = String::from("async fn main()->u64{let seed:u64=await test::pending_once(0);");
         for i in 0..count {
-            s += &format!("let v{i}:u64={i};");
+            s += &format!("let v{i}:u64=seed+{i};");
         }
         s += "let result:u64=await test::pending_once(1);return result";
         for i in 0..count {
@@ -77,7 +78,7 @@ fn sixteen_live_values_fit_the_explicit_continuation_bound() {
 
 #[test]
 fn eliminated_short_circuit_has_no_saved_scalar_and_unknown_attributes_are_rejected() {
-    let source = "async fn main()->u64{let x:u64=5;let a:u64=await test::pending_once(7);let b:bool=false && (x==5);return a;}";
+    let source = "async fn main()->u64{let x:u64=await test::pending_once(5);let a:u64=await test::pending_once(7);let b:bool=false && (x==5);return a;}";
     let a = compile(source).unwrap();
     let (v, report) = execute_with_report(&a, 100_000).unwrap();
     assert_eq!(v, Value::U64(7));
@@ -91,8 +92,9 @@ fn eliminated_short_circuit_has_no_saved_scalar_and_unknown_attributes_are_rejec
 #[test]
 fn finite_text_and_bool_lanes_cross_pending_and_drive_an_ordinary_dynamic_branch() {
     let source = r#"async fn main()->u64{
+        let seed:u64=await test::pending_once(1);
         let text:str16="abc";
-        let choose:bool=true;
+        let choose:bool=seed==1;
         let unused:str16="dead";
         let n:u64=await test::pending_once(5);
         if choose && n==5 {return text[1]+n;} else {return 0;}
@@ -101,7 +103,7 @@ fn finite_text_and_bool_lanes_cross_pending_and_drive_an_ordinary_dynamic_branch
     let (v, r) = execute_with_report(&a, 100_000).unwrap();
     assert_eq!(v, Value::U64(103));
     assert_eq!((r.saved_scalar_lanes, r.restored_scalar_lanes), (4, 4));
-    let source = source.replace("true;", "false;");
+    let source = source.replace("pending_once(1)", "pending_once(0)");
     let b = compile(&source).unwrap();
     assert_eq!(execute_with_report(&b, 100_000).unwrap().0, Value::U64(0));
     let mut found = false;
@@ -109,7 +111,7 @@ fn finite_text_and_bool_lanes_cross_pending_and_drive_an_ordinary_dynamic_branch
         if let Payload::TypeSection(s) = p.unwrap() {
             for t in s.into_iter_err_on_gc_types() {
                 let t = t.unwrap();
-                if t.params().is_empty() && t.results().len() == 6 {
+                if t.params() == [wasmparser::ValType::I64] && t.results().len() == 6 {
                     assert_eq!(
                         t.results(),
                         [
@@ -167,7 +169,7 @@ fn tail_await_chain_fuses_intermediate_coroutine_boundaries_into_real_pending_st
     let a = compile(source).unwrap();
     let (v, r) = execute_with_report(&a, 100_000).unwrap();
     assert_eq!(v, Value::U64(42));
-    assert_eq!((r.pending, r.resumes, r.saved_scalar_lanes), (1, 1, 1));
+    assert_eq!((r.pending, r.resumes, r.saved_scalar_lanes), (1, 1, 0));
     let source = r#"async fn leaf(x:u64)->u64{return await test::pending_once(x+2);}async fn main()->u64{return await leaf(40);}"#;
     let a = compile(source).unwrap();
     let (v, r) = execute_with_report(&a, 100_000).unwrap();
@@ -208,7 +210,7 @@ fn intrinsic_test_pending_never_shadows_an_ordinary_nominal_namespace() {
 
 #[test]
 fn proven_dead_nested_branch_does_not_force_scalar_continuation_save() {
-    let source = "async fn main()->u64{let x:u64=5;let a:u64=await test::pending_once(7);if false{return x;}else{return a;}}";
+    let source = "async fn main()->u64{let x:u64=await test::pending_once(5);let a:u64=await test::pending_once(7);if false{return x;}else{return a;}}";
     let a = compile(source).unwrap();
     let (v, report) = execute_with_report(&a, 100_000).unwrap();
     assert_eq!(v, Value::U64(7));

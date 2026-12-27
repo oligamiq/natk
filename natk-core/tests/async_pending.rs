@@ -53,7 +53,7 @@ fn explicit_abi_validation_and_registered_wake_are_observed() {
 }
 
 #[test]
-fn one_pending_suspension_saves_only_live_scalar_values() {
+fn one_pending_suspension_rematerializes_live_closed_value_and_omits_dead_values() {
     let src = r#"
         async fn main()->u64 {
             let unused:u64=20*3;
@@ -74,7 +74,7 @@ fn one_pending_suspension_saves_only_live_scalar_values() {
     );
     assert_eq!(
         (report.saved_scalar_lanes, report.restored_scalar_lanes),
-        (1, 1)
+        (0, 0)
     );
     let mut signature_lens = Vec::new();
     for p in wasmparser::Parser::new(0).parse_all(a.wasm()) {
@@ -91,8 +91,8 @@ fn one_pending_suspension_saves_only_live_scalar_values() {
             _ => {}
         }
     }
-    // Existing begin/resume import type + start(status,token,carry), resume(token,carry).
-    assert_eq!(signature_lens, [(1, 1), (0, 3), (2, 1)]);
+    // Closed immutable carry is rematerialized; only the actual token crosses.
+    assert_eq!(signature_lens, [(1, 1), (0, 2), (1, 1)]);
     let dead_src = src.replace(
         "return carry+answer+overwritten",
         "return answer+overwritten",

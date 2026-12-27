@@ -161,10 +161,7 @@ fn optional_final_shape_rejects_capture_owner_later_await_and_type_mismatch() {
         SOURCE.replace("answer=6;", "answer=false;"),
         SOURCE.replace("answer=6;", "choice=6;"),
         SOURCE
-            .replace(
-                "let mut answer:u64=99;",
-                "let keep:u64=2;let mut answer:u64=99;",
-            )
+            .replace("if choice==1", "let keep:u64=choice+2;if choice==1")
             .replace("return result;", "return result+keep;"),
         SOURCE.replace(
             "return result;",
