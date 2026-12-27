@@ -17,10 +17,10 @@ fn eval(src: &str) -> Value {
 
 #[test]
 fn typed_calls_scope_assignment_and_boolean_control() {
-    let src = "fn f(x: u64, enabled: bool) -> u64 { let mut a: u64 = x; if enabled { let x: u64 = 2; a = a + x; } else { a = a - 1; } a } let r = f(9, true);";
+    let src = "fn f(x: u64, enabled: bool) -> u64 { let mut a: u64 = x; if enabled { let x: u64 = 2; a = a + x; } else { a = a - 1; } a } fn main() -> u64 { return f(9, true); }";
     assert_eq!(eval(src), Value::U64(11));
     assert_eq!(
-        eval("let a: u64 = 1; let r: bool = false && (a / 0 == 1) || true;"),
+        eval("fn main() -> bool { let a: u64 = 1; return false && (a / 0 == 1) || true; }"),
         Value::Bool(true)
     );
 }
@@ -28,50 +28,53 @@ fn typed_calls_scope_assignment_and_boolean_control() {
 #[test]
 fn checked_unsigned_arithmetic_and_shift_contract() {
     for src in [
-        "let a: u64 = 18446744073709551615 + 1;",
-        "let a: u64 = 0 - 1;",
-        "let a: u64 = 18446744073709551615 * 2;",
-        "let a: u64 = 1 / 0;",
-        "let a: u64 = 1 % 0;",
+        "fn main() -> u64 { return 18446744073709551615 + 1; }",
+        "fn main() -> u64 { return 0 - 1; }",
+        "fn main() -> u64 { return 18446744073709551615 * 2; }",
+        "fn main() -> u64 { return 1 / 0; }",
+        "fn main() -> u64 { return 1 % 0; }",
     ] {
         let artifact = compile(src).unwrap();
         assert!(execute(&artifact, 10_000).is_err(), "{src}");
     }
     assert_eq!(
-        eval("let a: u64 = 18446744073709551615 * 0;"),
+        eval("fn main() -> u64 { return 18446744073709551615 * 0; }"),
         Value::U64(0)
     );
-    assert_eq!(eval("let a: u64 = 1 << 64;"), Value::U64(1));
-    assert_eq!(eval("let a: u64 = 128 >> 65;"), Value::U64(64));
+    assert_eq!(eval("fn main() -> u64 { return 1 << 64; }"), Value::U64(1));
     assert_eq!(
-        eval("let a: u64 = 18446744073709551615 / 3;"),
+        eval("fn main() -> u64 { return 128 >> 65; }"),
+        Value::U64(64)
+    );
+    assert_eq!(
+        eval("fn main() -> u64 { return 18446744073709551615 / 3; }"),
         Value::U64(u64::MAX / 3)
     );
 }
 
 #[test]
 fn return_break_continue() {
-    let src = "fn f(n: u64) -> u64 { let mut i: u64 = 0; let mut total: u64 = 0; while i < n { i = i + 1; if i == 2 { continue; } if i == 5 { break; } total = total + i; } if total == 8 { return total; } 0 } let r = f(20);";
+    let src = "fn f(n: u64) -> u64 { let mut i: u64 = 0; let mut total: u64 = 0; while i < n { i = i + 1; if i == 2 { continue; } if i == 5 { break; } total = total + i; } if total == 8 { return total; } 0 } fn main() -> u64 { return f(20); }";
     assert_eq!(eval(src), Value::U64(8));
 }
 
 #[test]
 fn unsupported_or_ill_typed_programs_fail_before_emission() {
     for src in [
-        "let a: u64 = true;",
-        "let a: u64 = 1; a = 2;",
-        "let a: u64 = 18446744073709551616;",
-        "let a = 1;",
-        "let a: u64 = missing;",
-        "let a: u64 = 1.5;",
-        "let a: u64 = 1; let b: bool = a;",
-        "fn f(x: u64) -> u64 { x } let x = f(true);",
-        "fn f() -> u64 { }",
-        "fn f(x: &mut u64) -> u64 { 1 }",
-        "fn f() -> u64 { #[require_eliminated(branch)] if true { return 1; } 0 }",
-        "fn f() -> u64 { #[require(no_alloc, invented)] let x: u64 = 1; x }",
-        "let x = \"text\";",
-        "break;",
+        "fn main() -> u64 { let a: u64 = true; return a; }",
+        "fn main() -> u64 { let a: u64 = 1; a = 2; return a; }",
+        "fn main() -> u64 { return 18446744073709551616; }",
+        "fn main() -> u64 { let a = 1; return a; }",
+        "fn main() -> u64 { return missing; }",
+        "fn main() -> u64 { return 1.5; }",
+        "fn main() -> bool { let a: u64 = 1; let b: bool = a; return b; }",
+        "fn f(x: u64) -> u64 { x } fn main() -> u64 { return f(true); }",
+        "fn main() -> u64 { }",
+        "fn f(x: &mut u64) -> u64 { 1 } fn main() -> u64 { return 0; }",
+        "fn main() -> u64 { #[require_eliminated(branch)] if true { return 1; } 0 }",
+        "fn main() -> u64 { #[require(no_alloc, invented)] let x: u64 = 1; x }",
+        "fn main() { let x = \"text\"; }",
+        "fn main() { break; }",
     ] {
         assert!(compile(src).is_err(), "{src}");
     }
@@ -79,7 +82,7 @@ fn unsupported_or_ill_typed_programs_fail_before_emission() {
 
 #[test]
 fn fuel_limits_unbounded_guest_work() {
-    let module = compile("while true { }").unwrap();
+    let module = compile("fn main() { while true { } }").unwrap();
     assert!(execute(&module, 100).is_err());
 }
 
@@ -113,18 +116,72 @@ fn final_artifact_verifier_rejects_memory_and_opaque_imports() {
 
 #[test]
 fn nested_arithmetic_and_explicit_return_paths() {
-    assert_eq!(eval("let a: u64 = (4 + 5) * (2 + 3);"), Value::U64(45));
     assert_eq!(
-        eval("fn f(b: bool) -> u64 { if b { return 1; } else { return 2; } } let r = f(false);"),
+        eval("fn main() -> u64 { return (4 + 5) * (2 + 3); }"),
+        Value::U64(45)
+    );
+    assert_eq!(
+        eval(
+            "fn f(b: bool) -> u64 { if b { return 1; } else { return 2; } } fn main() -> u64 { return f(false); }"
+        ),
         Value::U64(2)
     );
     assert_eq!(
-        eval("let a: u64 = 0 * 18446744073709551615;"),
+        eval("fn main() -> u64 { return 0 * 18446744073709551615; }"),
         Value::U64(0)
     );
-    assert_eq!(eval("let a: u64 = 0 - 0;"), Value::U64(0));
-    assert_eq!(eval("let a: u64 = -0;"), Value::U64(0));
-    assert!(execute(&compile("let a: u64 = -1;").unwrap(), 1000).is_err());
-    let src = "fn f(x: u64) -> u64 { if x == 0 { return 1; } x * f(x - 1) } let r = f(5);";
+    assert_eq!(eval("fn main() -> u64 { return 0 - 0; }"), Value::U64(0));
+    assert_eq!(eval("fn main() -> u64 { return -0; }"), Value::U64(0));
+    assert!(execute(&compile("fn main() -> u64 { return -1; }").unwrap(), 1000).is_err());
+    let src = "fn f(x: u64) -> u64 { if x == 0 { return 1; } x * f(x - 1) } fn main() -> u64 { return f(5); }";
     assert_eq!(eval(src), Value::U64(120));
+}
+
+#[test]
+fn main_is_the_only_entry_and_returns_its_value() {
+    use wasmparser::{ExternalKind, Parser, Payload};
+    let source =
+        "fn helper() -> u64 { 99 } fn main() -> u64 { let unused: u64 = helper(); return 17; }";
+    let artifact = compile(source).unwrap();
+    assert_eq!(execute(&artifact, 1000).unwrap(), Value::U64(17));
+    let mut entries = Vec::new();
+    for section in Parser::new(0).parse_all(artifact.wasm()) {
+        if let Payload::ExportSection(exports) = section.unwrap() {
+            entries.extend(exports.into_iter().map(|e| e.unwrap()));
+        }
+    }
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].name, "_start");
+    assert_eq!(entries[0].kind, ExternalKind::Func);
+    assert_eq!(entries[0].index, 1); // directly exports source main, not a wrapper
+    assert_eq!(eval("fn main() -> u64 { 42 }"), Value::U64(42));
+    assert_eq!(
+        eval("fn main() -> bool { return true; }"),
+        Value::Bool(true)
+    );
+    assert_eq!(eval("fn main() { return; }"), Value::Unit);
+}
+
+#[test]
+fn invalid_executable_entries_are_diagnosed() {
+    for (source, reason) in [
+        ("", "missing main"),
+        ("fn sieve() -> u64 { 5 }", "missing main"),
+        (
+            "fn main(x: u64) -> u64 { x }",
+            "main must have no parameters",
+        ),
+        ("fn main() {} fn main() {}", "duplicate function"),
+        (
+            "fn main() -> u64 { return 7; } let old: u64 = 99;",
+            "top-level executable statements",
+        ),
+        ("let old: u64 = 99;", "top-level executable statements"),
+    ] {
+        let errors = compile(source).unwrap_err();
+        assert!(
+            errors.iter().any(|e| e.message.contains(reason)),
+            "{source}: {errors:?}"
+        );
+    }
 }

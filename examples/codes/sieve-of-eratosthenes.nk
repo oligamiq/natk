@@ -19,4 +19,6 @@ fn sieve() -> u64 {
     primes
 }
 
-let primes = sieve();
+fn main() -> u64 {
+    return sieve();
+}

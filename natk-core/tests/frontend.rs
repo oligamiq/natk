@@ -35,11 +35,19 @@ fn actual_sieve_source_parses() {
         func.body.value.tail.as_ref().unwrap().value,
         Expr::Name("primes")
     ));
-    let Item::Statement(Statement::Let { name, value, .. }) = &module.items[1].value else {
-        panic!("expected let")
+    let Item::Function(main) = &module.items[1].value else {
+        panic!("expected main function")
     };
-    assert_eq!(name.value, "primes");
-    assert!(matches!(value.value, Expr::Call { .. }));
+    assert_eq!(main.name.value, "main");
+    assert!(main.parameters.is_empty());
+    let Statement::Return(Some(value)) = &main.body.value.statements[0].value else {
+        panic!("expected explicit return")
+    };
+    let Expr::Call { callee, arguments } = &value.value else {
+        panic!("expected sieve call")
+    };
+    assert!(matches!(callee.value, Expr::Name("sieve")));
+    assert!(arguments.is_empty());
 }
 
 #[test]

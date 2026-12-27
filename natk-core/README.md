@@ -75,15 +75,33 @@ cargo run --offline --locked -p natk-core --example run -- examples/codes/sieve-
 
 cargo run --offline --locked -p natk-core --example run -- examples/codes/sieve-of-eratosthenes.nk --emit-wasm target/sieve.natk.wasm
 wasm-tools validate target/sieve.natk.wasm
-wasmtime run --invoke __natk_entry target/sieve.natk.wasm
+wasmtime run target/sieve.natk.wasm
 ```
 
-The optional output path must be new; it is not overwritten. The entry
-function executes top-level statements in order and returns the last
-top-level let binding's current value (or unit if none). This is a temporary
-runner convention, not a newly ratified module or entrypoint specification.
-There is no implicit call to a function named main or implicit global capture
-of top-level values. User functions are internal direct Wasm calls.
+The optional output path must be new; it is not overwritten. Executable
+source requires exactly one parameterless `fn main()`; its ordinary typed
+return value is the executable result. For example:
+
+```rust
+fn main() -> u64 {
+    return sieve();
+}
+```
+
+The already supported function tail-expression return is also accepted,
+and omitting the return type gives unit. Missing/duplicate/parameterized
+main and top-level executable statements receive diagnostics: there is no
+implicit result selected from top-level bindings, no automatic global
+capture, and no fabricated top-level execution.
+
+For this strict Core Wasm target, the actual source main function is exported
+directly as `_start` so that Wasmtime can run it without `--invoke`.
+No extra wrapper function, Wasm start section, WASI dependency, guest memory
+or output import is needed. The export preserves the typed underlying i64,
+i32, or unit return. The natk runner prints u64/bool using source types;
+external Wasmtime displays its raw Wasm integer result, and its current
+CLI may print its own experimental-result warning even without `--invoke`.
+This is not a promised WASI command ABI.
 
 ### Implemented semantics
 

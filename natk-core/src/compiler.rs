@@ -10,7 +10,10 @@ use wasm_encoder::{
     TypeSection, ValType,
 };
 
-const ENTRY: &str = "__natk_entry";
+// Wasmtime runs the conventional _start export without an explicit invoke.
+// This aliases the real typed source function directly, not a wrapper or a
+// Wasm start section (which cannot return a value).
+const ENTRY: &str = "_start";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScalarType {
@@ -568,13 +571,6 @@ impl<'src, 'sig> Body<'src, 'sig> {
         func
     }
 }
-fn direct_let<'src>(node: &Statement<'src>) -> Option<&'src str> {
-    match node {
-        Statement::Let { name, .. } => Some(name.value),
-        Statement::Attributed { statement, .. } => direct_let(&statement.value),
-        _ => None,
-    }
-}
 fn lower_function<'src>(
     function: &Function<'src>,
     signatures: &HashMap<&'src str, Signature>,
@@ -596,68 +592,61 @@ fn lower_function<'src>(
     body.block(&function.body, Some(sig.result))?;
     Ok(body.finish())
 }
-fn lower(module: &crate::Module<'_>) -> CResult<Artifact> {
+fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
     let mut sigs = HashMap::new();
     let mut types = TypeSection::new();
     let mut funcs = FunctionSection::new();
     let mut code = CodeSection::new();
     for item in &module.items {
-        if let Item::Function(f) = &item.value {
-            let parameters = f
-                .parameters
-                .iter()
-                .map(|p| scalar(&p.value.ty))
-                .collect::<CResult<Vec<_>>>()?;
-            let result = f
-                .result
-                .as_ref()
-                .map(scalar)
-                .transpose()?
-                .unwrap_or(ScalarType::Unit);
-            let index = sigs.len() as u32;
-            let sig = Signature {
-                index,
-                parameters,
-                result,
-            };
-            if sigs.contains_key(f.name.value) {
-                return fail(f.name.span, "duplicate function");
-            }
-            types.ty().function(
-                sig.parameters
-                    .iter()
-                    .map(|p| p.wasm().expect("parameter is non-unit")),
-                sig.result.wasm(),
+        let Item::Function(f) = &item.value else {
+            return fail(
+                item.span,
+                "top-level executable statements are unsupported; put them in fn main",
             );
-            funcs.function(index);
-            sigs.insert(f.name.value, sig);
+        };
+        let parameters = f
+            .parameters
+            .iter()
+            .map(|p| scalar(&p.value.ty))
+            .collect::<CResult<Vec<_>>>()?;
+        let result = f
+            .result
+            .as_ref()
+            .map(scalar)
+            .transpose()?
+            .unwrap_or(ScalarType::Unit);
+        let index = sigs.len() as u32;
+        let sig = Signature {
+            index,
+            parameters,
+            result,
+        };
+        if sigs.contains_key(f.name.value) {
+            return fail(f.name.span, "duplicate function");
         }
+        if f.name.value == "main" && !sig.parameters.is_empty() {
+            return fail(f.name.span, "main must have no parameters");
+        }
+        types.ty().function(
+            sig.parameters
+                .iter()
+                .map(|p| p.wasm().expect("parameter is non-unit")),
+            sig.result.wasm(),
+        );
+        funcs.function(index);
+        sigs.insert(f.name.value, sig);
     }
-    let mut entry = Body::new(&sigs, None);
-    let mut last = None;
+    let Some(main) = sigs.get("main") else {
+        return fail(module_span, "missing main: executable requires fn main()");
+    };
     for item in &module.items {
-        match &item.value {
-            Item::Function(function) => {
-                code.function(&lower_function(function, &sigs)?);
-            }
-            Item::Statement(stmt) => {
-                entry.stmt_value(stmt, item.span)?;
-                if let Some(name) = direct_let(stmt) {
-                    last = Some(entry.lookup(name, item.span)?);
-                }
-            }
+        if let Item::Function(function) = &item.value {
+            code.function(&lower_function(function, &sigs)?);
         }
     }
-    let entry_type = last.map_or(ScalarType::Unit, |binding| {
-        entry.push(I::LocalGet(binding.index));
-        binding.ty
-    });
-    let index = sigs.len() as u32;
-    types.ty().function([], entry_type.wasm());
-    funcs.function(index);
-    code.function(&entry.finish());
+    let entry_type = main.result;
     let mut exports = ExportSection::new();
-    exports.export(ENTRY, ExportKind::Func, index);
+    exports.export(ENTRY, ExportKind::Func, main.index);
     let mut module = Module::new();
     module
         .section(&types)
@@ -669,7 +658,7 @@ fn lower(module: &crate::Module<'_>) -> CResult<Artifact> {
 }
 pub fn compile(source: &str) -> Result<Artifact, Vec<Diagnostic>> {
     let module = crate::parse(source)?;
-    let artifact = lower(&module).map_err(|e| vec![e])?;
+    let artifact = lower(&module, (0..source.len()).into()).map_err(|e| vec![e])?;
     verify_memoryless(&artifact.wasm).map_err(|message| {
         vec![Diagnostic {
             phase: Phase::Verify,
