@@ -24,6 +24,8 @@ impl fmt::Display for Token<'_> {
 fn lexer<'src>()
 -> impl Parser<'src, &'src str, Vec<Spanned<Token<'src>>>, extra::Err<Rich<'src, char>>> {
     let ident = text::unicode::ident().map(|s: &str| match s {
+        "enum" => Token::Keyword("enum"),
+        "match" => Token::Keyword("match"),
         "fn" => Token::Keyword("fn"),
         "let" => Token::Keyword("let"),
         "mut" => Token::Keyword("mut"),
@@ -102,6 +104,8 @@ fn lexer<'src>()
     // Longest spelling first; unlike a free-form operator run, a succession
     // such as `&!` becomes two tokens, and `!=` one token.
     let multi = choice((
+        just("::").to("::"),
+        just("=>").to("=>"),
         just("->").to("->"),
         just("<<").to("<<"),
         just(">>").to(">>"),
@@ -113,7 +117,7 @@ fn lexer<'src>()
         just("||").to("||"),
     ))
     .map(Token::Symbol);
-    let single = one_of("(){}[];,:.#=+-*%<>!~&|^").map(|c| {
+    let single = one_of("(){}[];,:.#=+-*%<>!~&|^?").map(|c| {
         Token::Symbol(match c {
             '(' => "(",
             ')' => ")",
@@ -138,6 +142,7 @@ fn lexer<'src>()
             '&' => "&",
             '|' => "|",
             '^' => "^",
+            '?' => "?",
             _ => unreachable!(),
         })
     });

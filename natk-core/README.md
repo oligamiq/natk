@@ -154,3 +154,17 @@ specification.
 
 The tracked runner is a core-crate example; the pre-existing untracked
 `natk/` CLI scaffold is deliberately unchanged.
+
+### Stage 1: finite nominal enums and residual propagation
+
+`examples/codes/result.nk` runs on the strict memoryless target. User-defined
+enums have arbitrary names, unit or full-width u64 variant payloads, and
+exhaustive statement match. The provisional explicit
+`#[try(SuccessVariant, ResidualVariant)]` enum contract designates exactly
+two variants; `?` evaluates once and returns the same nominal enum on failure.
+No built-in Result-name privilege. Full generic enums, generalized public Try
+interface implementations and cross-type residual conversions remain future
+work; this annotation is a temporary restricted implementation spelling.
+Wasm represents these values with two i64 values, not guest memory or a
+packed/truncated integer. The executable runner reports enum results as raw
+tag/payload, with ordinary scalar output unchanged.

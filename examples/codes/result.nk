@@ -1,0 +1,19 @@
+#[try(Ok, Err)]
+enum Result { Ok(u64), Err(u64) }
+
+fn checked(good: bool) -> Result {
+    if good { return Result::Ok(42); }
+    return Result::Err(7);
+}
+
+fn propagate(good: bool) -> Result {
+    let value = checked(good)?;
+    return Result::Ok(value + 1);
+}
+
+fn main() -> u64 {
+    match propagate(true) {
+        Result::Ok(value) => { return value; },
+        Result::Err(error) => { return error; },
+    }
+}

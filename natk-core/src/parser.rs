@@ -37,13 +37,14 @@ where
     .boxed();
 
     let expr = recursive(|expr| {
-        let atom = select! {
+        let atom = ident.then_ignore(sym("::")).then(ident).map_with(|(namespace,name),e| Spanned {value:Expr::Path{namespace:namespace.value,name},span:e.span()}).or(select! {
             Token::Ident(s) => Expr::Name(s),
             Token::Number(v) => Expr::Number(v),
             Token::StringLiteral(s) => Expr::StringLiteral(s),
             Token::Keyword("true") => Expr::Bool(true),
             Token::Keyword("false") => Expr::Bool(false),
         }.map_with(|value, e| Spanned { value, span: e.span() })
+)
             .or(expr.clone().delimited_by(sym("("), sym(")"))
                 .map_with(|node: Spanned<Expr<'src>>, e| Spanned { value: Expr::Group(Box::new(node)), span: e.span() }))
             .boxed();
@@ -52,13 +53,16 @@ where
             Call(Vec<Spanned<Expr<'src>>>),
             Index(Spanned<Expr<'src>>),
             Member(Spanned<&'src str>),
+            Try,
         }
         let postfix = expr.clone().separated_by(sym(",")).allow_trailing().collect()
             .delimited_by(sym("("), sym(")")).map(Postfix::Call)
             .or(expr.clone().delimited_by(sym("["), sym("]")).map(Postfix::Index))
-            .or(sym(".").ignore_then(ident).map(Postfix::Member));
+            .or(sym(".").ignore_then(ident).map(Postfix::Member))
+            .or(sym("?").map(|_| Postfix::Try));
         let call = atom.foldl_with(postfix.repeated(), |base, post, e| {
             let value = match post {
+                Postfix::Try => Expr::Try(Box::new(base)),
                 Postfix::Call(arguments) => Expr::Call { callee: Box::new(base), arguments },
                 Postfix::Index(index) => Expr::Index { value: Box::new(base), index: Box::new(index) },
                 Postfix::Member(name) => Expr::Member { value: Box::new(base), name },
@@ -165,7 +169,33 @@ where
             },
             span: e.span(),
         });
+    let match_arm = ident
+        .then_ignore(sym("::"))
+        .then(ident)
+        .then(ident.delimited_by(sym("("), sym(")")).or_not())
+        .then_ignore(sym("=>"))
+        .then(block.clone())
+        .map_with(|(((enum_name, variant), binding), body), e| Spanned {
+            value: MatchArm {
+                enum_name,
+                variant,
+                binding,
+                body,
+            },
+            span: e.span(),
+        });
+    let match_stmt = kw("match")
+        .ignore_then(expr.clone())
+        .then(
+            match_arm
+                .separated_by(sym(","))
+                .allow_trailing()
+                .collect()
+                .delimited_by(sym("{"), sym("}")),
+        )
+        .map(|(value, arms)| Statement::Match { value, arms });
     let stmt_core = choice((
+        match_stmt,
         let_stmt,
         while_stmt,
         kw("return")
@@ -234,7 +264,7 @@ where
                 .collect()
                 .delimited_by(sym("("), sym(")")),
         )
-        .then(sym("->").ignore_then(ty).or_not())
+        .then(sym("->").ignore_then(ty.clone()).or_not())
         .then(block)
         .map(|((((attributes, name), parameters), result), body)| {
             Item::Function(Function {
@@ -249,7 +279,34 @@ where
             value,
             span: e.span(),
         });
+    let variant = ident
+        .then(ty.clone().delimited_by(sym("("), sym(")")).or_not())
+        .map_with(|(name, payload), e| Spanned {
+            value: Variant { name, payload },
+            span: e.span(),
+        });
+    let enum_decl = attr
+        .repeated()
+        .collect()
+        .then_ignore(kw("enum"))
+        .then(ident)
+        .then(
+            variant
+                .separated_by(sym(","))
+                .allow_trailing()
+                .collect()
+                .delimited_by(sym("{"), sym("}")),
+        )
+        .map_with(|((attributes, name), variants), e| Spanned {
+            value: Item::Enum(EnumDecl {
+                attributes,
+                name,
+                variants,
+            }),
+            span: e.span(),
+        });
     function
+        .or(enum_decl)
         .or(stmt.map(|s| Spanned {
             value: Item::Statement(s.value),
             span: s.span,

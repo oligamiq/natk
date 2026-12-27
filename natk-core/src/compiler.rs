@@ -18,15 +18,17 @@ const ENTRY: &str = "_start";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScalarType {
     U64,
+    Enum(u32),
     Bool,
     Unit,
 }
 impl ScalarType {
-    fn wasm(self) -> Option<ValType> {
+    fn layout(self) -> &'static [ValType] {
         match self {
-            Self::U64 => Some(ValType::I64),
-            Self::Bool => Some(ValType::I32),
-            Self::Unit => None,
+            Self::U64 => &[ValType::I64],
+            Self::Bool => &[ValType::I32],
+            Self::Unit => &[],
+            Self::Enum(_) => &[ValType::I64, ValType::I64],
         }
     }
 }
@@ -46,6 +48,7 @@ impl Artifact {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Value {
     U64(u64),
+    Enum { tag: u64, payload: u64 },
     Bool(bool),
     Unit,
 }
@@ -58,10 +61,19 @@ fn fail<T>(span: Span, message: impl Into<String>) -> CResult<T> {
         message: message.into(),
     })
 }
-fn scalar(ty: &Spanned<Type<'_>>) -> CResult<ScalarType> {
+#[derive(Debug)]
+struct EnumDef<'src> {
+    name: &'src str,
+    variants: Vec<(&'src str, ScalarType)>,
+    try_tags: Option<(usize, usize)>,
+}
+fn scalar(ty: &Spanned<Type<'_>>, enums: &[EnumDef<'_>]) -> CResult<ScalarType> {
     match ty.value {
         Type::Named("u64") => Ok(ScalarType::U64),
         Type::Named("bool") => Ok(ScalarType::Bool),
+        Type::Named(name) if enums.iter().any(|e| e.name == name) => Ok(ScalarType::Enum(
+            enums.iter().position(|e| e.name == name).unwrap() as u32,
+        )),
         _ => fail(
             ty.span,
             "unsupported type in the initial scalar Wasm target",
@@ -122,6 +134,7 @@ struct Binding {
 }
 struct Body<'src, 'sig> {
     signatures: &'sig HashMap<&'src str, Signature>,
+    enums: &'sig [EnumDef<'src>],
     scopes: Vec<HashMap<&'src str, Binding>>,
     locals: Vec<ValType>,
     params: u32,
@@ -132,9 +145,14 @@ struct Body<'src, 'sig> {
     result: Option<ScalarType>,
 }
 impl<'src, 'sig> Body<'src, 'sig> {
-    fn new(signatures: &'sig HashMap<&'src str, Signature>, result: Option<ScalarType>) -> Self {
+    fn new(
+        signatures: &'sig HashMap<&'src str, Signature>,
+        enums: &'sig [EnumDef<'src>],
+        result: Option<ScalarType>,
+    ) -> Self {
         Self {
             signatures,
+            enums,
             scopes: vec![HashMap::new()],
             locals: Vec::new(),
             params: 0,
@@ -150,8 +168,62 @@ impl<'src, 'sig> Body<'src, 'sig> {
     }
     fn fresh_local(&mut self, ty: ScalarType) -> u32 {
         let index = self.params + self.locals.len() as u32;
-        self.locals.push(ty.wasm().expect("unit cannot be a local"));
+        self.locals.extend_from_slice(ty.layout());
         index
+    }
+    fn load(&mut self, index: u32, ty: ScalarType) {
+        for i in 0..ty.layout().len() as u32 {
+            self.push(I::LocalGet(index + i));
+        }
+    }
+    fn store(&mut self, index: u32, ty: ScalarType) {
+        for i in (0..ty.layout().len() as u32).rev() {
+            self.push(I::LocalSet(index + i));
+        }
+    }
+    fn discard(&mut self, ty: ScalarType) {
+        for _ in ty.layout() {
+            self.push(I::Drop);
+        }
+    }
+    fn enum_variant(
+        &self,
+        namespace: &str,
+        name: &str,
+        span: Span,
+    ) -> CResult<(ScalarType, usize, ScalarType)> {
+        let Some((id, def)) = self
+            .enums
+            .iter()
+            .enumerate()
+            .find(|(_, e)| e.name == namespace)
+        else {
+            return fail(span, "unknown enum");
+        };
+        let Some((tag, (_, payload))) = def.variants.iter().enumerate().find(|(_, v)| v.0 == name)
+        else {
+            return fail(span, "unknown enum variant");
+        };
+        Ok((ScalarType::Enum(id as u32), tag, *payload))
+    }
+    fn try_info(
+        &self,
+        operand: &Spanned<Expr<'src>>,
+    ) -> CResult<(ScalarType, usize, usize, ScalarType)> {
+        let Some(ty @ ScalarType::Enum(id)) = self.known(operand)? else {
+            return fail(operand.span, "? requires an explicitly declared Try enum");
+        };
+        let def = &self.enums[id as usize];
+        let Some((success, error)) = def.try_tags else {
+            return fail(operand.span, "enum lacks explicit Try branch contract");
+        };
+        if self.result != Some(ty) {
+            return fail(
+                operand.span,
+                "incompatible Try residual: this subset requires the same nominal return enum",
+            );
+        }
+        Ok((ty, success, error, def.variants[success].1))
     }
     fn scratch(&mut self) -> (u32, u32) {
         if let Some(pair) = self.scratch {
@@ -206,7 +278,17 @@ impl<'src, 'sig> Body<'src, 'sig> {
             Expr::Group(inner) => self.known(inner)?,
             Expr::Number(_) => None,
             Expr::Bool(_) => Some(ScalarType::Bool),
-            Expr::Call { callee, .. } => Some(self.signature(callee)?.result),
+            Expr::Path { namespace, name } => {
+                Some(self.enum_variant(namespace, name.value, expr.span)?.0)
+            }
+            Expr::Call { callee, .. } => {
+                Some(if let Expr::Path { namespace, name } = &callee.value {
+                    self.enum_variant(namespace, name.value, callee.span)?.0
+                } else {
+                    self.signature(callee)?.result
+                })
+            }
+            Expr::Try(operand) => Some(self.try_info(operand)?.3),
             Expr::Unary { op, operand } => match op {
                 UnaryOp::Neg | UnaryOp::Not | UnaryOp::BitNot => self.known(operand)?,
                 _ => return fail(expr.span, "ownership/reference lowering not implemented"),
@@ -257,11 +339,51 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 self.push(I::I64Const(bits as i64));
             }
             Expr::Bool(value) => self.push(I::I32Const(i32::from(*value))),
-            Expr::Name(name) => self.push(I::LocalGet(self.lookup(name, node.span)?.index)),
+            Expr::Name(name) => {
+                let b = self.lookup(name, node.span)?;
+                self.load(b.index, b.ty);
+            }
+            Expr::Path { namespace, name } => {
+                let (_, tag, payload) = self.enum_variant(namespace, name.value, node.span)?;
+                if payload != ScalarType::Unit {
+                    return fail(node.span, "variant requires payload");
+                }
+                self.push(I::I64Const(tag as i64));
+                self.push(I::I64Const(0));
+            }
+            Expr::Try(operand) => {
+                let (enum_ty, _, error, payload) = self.try_info(operand)?;
+                self.expr(operand, Some(enum_ty))?;
+                let local = self.fresh_local(enum_ty);
+                self.store(local, enum_ty);
+                self.push(I::LocalGet(local));
+                self.push(I::I64Const(error as i64));
+                self.push(I::I64Eq);
+                self.push(I::If(BlockType::Empty));
+                self.load(local, enum_ty);
+                self.push(I::Return);
+                self.push(I::End);
+                if payload != ScalarType::Unit {
+                    self.push(I::LocalGet(local + 1));
+                }
+            }
             Expr::Group(inner) => {
                 self.expr(inner, Some(ty))?;
             }
             Expr::Call { callee, arguments } => {
+                if let Expr::Path { namespace, name } = &callee.value {
+                    let (_, tag, payload) = self.enum_variant(namespace, name.value, node.span)?;
+                    if arguments.len() != usize::from(payload != ScalarType::Unit) {
+                        return fail(node.span, "incorrect enum constructor payload count");
+                    }
+                    self.push(I::I64Const(tag as i64));
+                    if payload == ScalarType::Unit {
+                        self.push(I::I64Const(0));
+                    } else {
+                        self.expr(&arguments[0], Some(payload))?;
+                    }
+                    return Ok(ty);
+                }
                 let sig = self.signature(callee)?;
                 if sig.parameters.len() != arguments.len() {
                     return fail(node.span, "wrong argument count");
@@ -449,7 +571,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 ty,
                 value,
             } => {
-                let expected = ty.as_ref().map(scalar).transpose()?;
+                let expected = ty.as_ref().map(|t| scalar(t, self.enums)).transpose()?;
                 let actual = self.expr(value, expected)?;
                 if actual == ScalarType::Unit {
                     return fail(value.span, "unit cannot be stored in this scalar subset");
@@ -459,7 +581,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
                     ty: actual,
                     mutable: *mutable,
                 };
-                self.push(I::LocalSet(binding.index));
+                self.store(binding.index, binding.ty);
                 self.bind(name, binding)?;
             }
             Statement::Assign { target, value } => {
@@ -471,12 +593,11 @@ impl<'src, 'sig> Body<'src, 'sig> {
                     return fail(target.span, "assignment to immutable binding");
                 }
                 self.expr(value, Some(bind.ty))?;
-                self.push(I::LocalSet(bind.index));
+                self.store(bind.index, bind.ty);
             }
             Statement::Expr(expr) => {
-                if self.expr(expr, None)? != ScalarType::Unit {
-                    self.push(I::Drop);
-                }
+                let ty = self.expr(expr, None)?;
+                self.discard(ty);
             }
             Statement::Return(value) => {
                 let Some(expected) = self.result else {
@@ -497,6 +618,60 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 let offset = u32::from(matches!(statement, Statement::Break));
                 self.push(I::Br(self.depth - loop_depth + offset));
                 return Ok(true);
+            }
+            Statement::Match { value, arms } => {
+                let ty = self.expr(value, None)?;
+                let ScalarType::Enum(id) = ty else {
+                    return fail(value.span, "match requires a nominal enum");
+                };
+                let count = self.enums[id as usize].variants.len();
+                let local = self.fresh_local(ty);
+                self.store(local, ty);
+                let mut seen = vec![false; count];
+                let mut terminates = true;
+                for arm in arms {
+                    let arm = &arm.value;
+                    let (arm_ty, tag, payload) = self.enum_variant(
+                        arm.enum_name.value,
+                        arm.variant.value,
+                        arm.variant.span,
+                    )?;
+                    require_type(arm.variant.span, arm_ty, ty)?;
+                    if seen[tag] {
+                        return fail(arm.variant.span, "duplicate match arm");
+                    }
+                    seen[tag] = true;
+                    if arm.binding.is_some() != (payload != ScalarType::Unit) {
+                        return fail(arm.variant.span, "pattern payload mismatch");
+                    }
+                    self.push(I::LocalGet(local));
+                    self.push(I::I64Const(tag as i64));
+                    self.push(I::I64Eq);
+                    self.push(I::If(BlockType::Empty));
+                    self.depth += 1;
+                    self.scopes.push(HashMap::new());
+                    if let Some(name) = &arm.binding {
+                        let index = self.fresh_local(payload);
+                        self.push(I::LocalGet(local + 1));
+                        self.store(index, payload);
+                        self.bind(
+                            name,
+                            Binding {
+                                index,
+                                ty: payload,
+                                mutable: false,
+                            },
+                        )?;
+                    }
+                    terminates &= self.block(&arm.body, None)?;
+                    self.scopes.pop();
+                    self.depth -= 1;
+                    self.push(I::End);
+                }
+                if seen.iter().any(|s| !s) {
+                    return fail(span, "non-exhaustive match");
+                }
+                return Ok(terminates);
             }
             Statement::Block(block) => return self.block(block, None),
             Statement::While { condition, body } => {
@@ -544,8 +719,8 @@ impl<'src, 'sig> Body<'src, 'sig> {
         }
         if let Some(expr) = &block.value.tail {
             let ty = self.expr(expr, result)?;
-            if result.is_none() && ty != ScalarType::Unit {
-                self.push(I::Drop);
+            if result.is_none() {
+                self.discard(ty);
             }
         } else if let Some(ty) = result
             && ty != ScalarType::Unit
@@ -574,30 +749,95 @@ impl<'src, 'sig> Body<'src, 'sig> {
 fn lower_function<'src>(
     function: &Function<'src>,
     signatures: &HashMap<&'src str, Signature>,
+    enums: &[EnumDef<'src>],
 ) -> CResult<wasm_encoder::Function> {
     let sig = &signatures[function.name.value];
-    let mut body = Body::new(signatures, Some(sig.result));
+    let mut body = Body::new(signatures, enums, Some(sig.result));
     body.attributes(&function.attributes)?;
-    body.params = sig.parameters.len() as u32;
+    body.params = sig.parameters.iter().map(|t| t.layout().len() as u32).sum();
+    let mut offset = 0;
     for (index, param) in function.parameters.iter().enumerate() {
         body.bind(
             &param.value.name,
             Binding {
-                index: index as u32,
+                index: offset,
                 ty: sig.parameters[index],
                 mutable: false,
             },
         )?;
+        offset += sig.parameters[index].layout().len() as u32;
     }
     body.block(&function.body, Some(sig.result))?;
     Ok(body.finish())
 }
 fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
+    let mut enums: Vec<EnumDef<'_>> = Vec::new();
+    for item in &module.items {
+        if let Item::Enum(e) = &item.value {
+            if enums.iter().any(|d| d.name == e.name.value)
+                || matches!(e.name.value, "u64" | "bool")
+            {
+                return fail(e.name.span, "duplicate/reserved type name");
+            }
+            let mut variants = Vec::new();
+            for v in &e.variants {
+                if variants.iter().any(|(name, _)| *name == v.value.name.value) {
+                    return fail(v.span, "duplicate enum variant");
+                }
+                let payload = v
+                    .value
+                    .payload
+                    .as_ref()
+                    .map(|t| scalar(t, &[]))
+                    .transpose()?
+                    .unwrap_or(ScalarType::Unit);
+                if !matches!(payload, ScalarType::Unit | ScalarType::U64) {
+                    return fail(v.span, "initial enum payload must be unit or u64");
+                }
+                variants.push((v.value.name.value, payload));
+            }
+            if variants.is_empty() {
+                return fail(item.span, "empty enums unsupported");
+            }
+            let mut try_tags = None;
+            for attr in &e.attributes {
+                if attr.value.name.value != "try"
+                    || attr.value.arguments.len() != 2
+                    || try_tags.is_some()
+                    || variants.len() != 2
+                {
+                    return fail(
+                        attr.span,
+                        "supported enum contract is #[try(success,residual)] for two variants",
+                    );
+                }
+                let tag = |n| variants.iter().position(|v| v.0 == n);
+                let Some(a) = tag(attr.value.arguments[0].value) else {
+                    return fail(attr.span, "unknown Try success variant");
+                };
+                let Some(b) = tag(attr.value.arguments[1].value) else {
+                    return fail(attr.span, "unknown Try residual variant");
+                };
+                if a == b {
+                    return fail(attr.span, "Try success and residual must differ");
+                }
+                try_tags = Some((a, b));
+            }
+            enums.push(EnumDef {
+                name: e.name.value,
+                variants,
+                try_tags,
+            });
+        }
+    }
     let mut sigs = HashMap::new();
     let mut types = TypeSection::new();
     let mut funcs = FunctionSection::new();
     let mut code = CodeSection::new();
     for item in &module.items {
+        if matches!(item.value, Item::Enum(_)) {
+            continue;
+        }
         let Item::Function(f) = &item.value else {
             return fail(
                 item.span,
@@ -607,12 +847,12 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
         let parameters = f
             .parameters
             .iter()
-            .map(|p| scalar(&p.value.ty))
+            .map(|p| scalar(&p.value.ty, &enums))
             .collect::<CResult<Vec<_>>>()?;
         let result = f
             .result
             .as_ref()
-            .map(scalar)
+            .map(|t| scalar(t, &enums))
             .transpose()?
             .unwrap_or(ScalarType::Unit);
         let index = sigs.len() as u32;
@@ -630,8 +870,9 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
         types.ty().function(
             sig.parameters
                 .iter()
-                .map(|p| p.wasm().expect("parameter is non-unit")),
-            sig.result.wasm(),
+                .flat_map(|p| p.layout().iter().copied())
+                .collect::<Vec<_>>(),
+            sig.result.layout().iter().copied(),
         );
         funcs.function(index);
         sigs.insert(f.name.value, sig);
@@ -641,7 +882,7 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
     };
     for item in &module.items {
         if let Item::Function(function) = &item.value {
-            code.function(&lower_function(function, &sigs)?);
+            code.function(&lower_function(function, &sigs, &enums)?);
         }
     }
     let entry_type = main.result;
@@ -698,7 +939,7 @@ pub fn verify_memoryless(bytes: &[u8]) -> Result<(), String> {
                         .chain(ty.results())
                         .copied()
                         .all(allowed_type)
-                        || ty.results().len() > 1
+                        || ty.results().len() > 2
                     {
                         return Err(
                             "non-scalar Wasm signature is outside the verified subset".into()
@@ -784,6 +1025,15 @@ pub fn execute(artifact: &Artifact, fuel: u64) -> Result<Value, String> {
         .instantiate_and_start(&mut store, &module)
         .map_err(|e| e.to_string())?;
     match artifact.entry_type {
+        ScalarType::Enum(_) => instance
+            .get_typed_func::<(), (i64, i64)>(&store, ENTRY)
+            .map_err(|e| e.to_string())?
+            .call(&mut store, ())
+            .map(|(tag, payload)| Value::Enum {
+                tag: tag as u64,
+                payload: payload as u64,
+            })
+            .map_err(|e| e.to_string()),
         ScalarType::U64 => instance
             .get_typed_func::<(), i64>(&store, ENTRY)
             .map_err(|e| e.to_string())?

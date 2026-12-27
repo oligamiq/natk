@@ -16,9 +16,28 @@ pub struct Module<'src> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Item<'src> {
     Function(Function<'src>),
+    Enum(EnumDecl<'src>),
     Statement(Statement<'src>),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnumDecl<'src> {
+    pub attributes: Vec<Spanned<Attribute<'src>>>,
+    pub name: Spanned<&'src str>,
+    pub variants: Vec<Spanned<Variant<'src>>>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Variant<'src> {
+    pub name: Spanned<&'src str>,
+    pub payload: Option<Spanned<Type<'src>>>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchArm<'src> {
+    pub enum_name: Spanned<&'src str>,
+    pub variant: Spanned<&'src str>,
+    pub binding: Option<Spanned<&'src str>>,
+    pub body: Spanned<Block<'src>>,
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Attribute<'src> {
     pub name: Spanned<&'src str>,
@@ -82,6 +101,10 @@ pub enum Statement<'src> {
         then_block: Spanned<Block<'src>>,
         otherwise: Option<Box<Spanned<Statement<'src>>>>,
     },
+    Match {
+        value: Spanned<Expr<'src>>,
+        arms: Vec<Spanned<MatchArm<'src>>>,
+    },
     Block(Spanned<Block<'src>>),
     Return(Option<Spanned<Expr<'src>>>),
     Break,
@@ -91,6 +114,11 @@ pub enum Statement<'src> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Expr<'src> {
     Name(&'src str),
+    Path {
+        namespace: &'src str,
+        name: Spanned<&'src str>,
+    },
+    Try(Box<Spanned<Self>>),
     Group(Box<Spanned<Self>>),
     /// Keep the original literal text: no premature size/rounding decision.
     Number(&'src str),

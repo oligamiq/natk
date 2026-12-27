@@ -66,6 +66,10 @@ fn main() -> ExitCode {
             println!("{b}");
             ExitCode::SUCCESS
         }
+        Ok(Value::Enum { tag, payload }) => {
+            println!("enum({tag}, {payload})");
+            ExitCode::SUCCESS
+        }
         Ok(Value::Unit) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("Execution failed: {e}");
