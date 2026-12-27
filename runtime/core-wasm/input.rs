@@ -50,6 +50,9 @@ pub(super) fn verify_imports(bytes: &[u8], host: HostKind) -> Result<(), String>
                         (host_storage::OUTPUT_ABI, "block_publish") if host.output() => {
                             (vec![V::I64], vec![V::I64; 2])
                         }
+                        (host_storage::DIAG_ABI, "block_report") if host.diagnostics() => {
+                            (vec![V::I64], vec![V::I64; 2])
+                        }
                         (host_storage::ABI, "block_close") if host.storage() => {
                             (vec![V::I64], vec![])
                         }
@@ -70,6 +73,13 @@ pub(super) fn verify_imports(bytes: &[u8], host: HostKind) -> Result<(), String>
             + 8 * usize::from(host.storage())
             + usize::from(names.contains(&(host_storage::ABI, "block_truncate")))
             + usize::from(host.output())
+            + usize::from(host.diagnostics())
+        || host.diagnostics()
+            && (!host.input()
+                || !host.storage()
+                || !host.output()
+                || !names.contains(&(host_storage::DIAG_ABI, "block_report"))
+                || !names.contains(&(host_storage::OUTPUT_ABI, "block_publish")))
     {
         return Err("incomplete explicit backing owner protocol".into());
     }
@@ -106,6 +116,11 @@ impl InputOwner {
     }
     pub(super) fn settled(&self) -> bool {
         !self.live
+    }
+    // Retain only an authorized source length for diagnostic span validation;
+    // a settled Input no longer exposes bytes through the guest ABI.
+    fn authorized_len(&self) -> Option<usize> {
+        self.bytes.as_ref().map(Vec::len)
     }
     fn check(&self, handle: i64) -> Result<&[u8], Error> {
         if !self.live || handle != HANDLE {
@@ -207,7 +222,7 @@ pub(super) fn execute(
     bytes: Option<Vec<u8>>,
     words: Option<usize>,
     output: bool,
-) -> Result<(Value, Option<PublishedBytes>), String> {
+) -> Result<(Value, Option<PublishedBytes>, Option<PublishedDiagnostics>), String> {
     if !artifact.host.backing()
         || artifact.host.input() != bytes.is_some()
         || artifact.host.storage() != words.is_some()
@@ -340,6 +355,27 @@ pub(super) fn execute(
             },
         )
         .map_err(|e| e.to_string())?;
+    let diagnostics = artifact.host.diagnostics() && output;
+    linker
+        .func_wrap(
+            host_storage::DIAG_ABI,
+            "block_report",
+            move |mut c: Caller<'_, State>, block: i64| -> Result<(i64, i64), Error> {
+                if !diagnostics {
+                    return Err(Error::new("diagnostic output not authorized"));
+                }
+                let input_len = c
+                    .data()
+                    .input
+                    .authorized_len()
+                    .ok_or_else(|| Error::new("diagnostic source input not authorized"))?;
+                c.data_mut()
+                    .storage_mut()?
+                    .publish_diagnostics(block, input_len)
+                    .map_err(Error::new)
+            },
+        )
+        .map_err(|e| e.to_string())?;
     let instance = linker
         .instantiate_and_start(&mut store, &module)
         .map_err(|e| e.to_string())?;
@@ -359,7 +395,14 @@ pub(super) fn execute(
         .map(host_storage::Storage::take_publication)
         .transpose()?
         .flatten();
-    Ok((Value::U64(result as u64), publication))
+    let diagnostics = store
+        .data_mut()
+        .storage
+        .as_mut()
+        .map(host_storage::Storage::take_diagnostics)
+        .transpose()?
+        .flatten();
+    Ok((Value::U64(result as u64), publication, diagnostics))
 }
 
 #[cfg(test)]

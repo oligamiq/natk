@@ -1,6 +1,6 @@
 //! Compile strict memoryless Core Wasm and drive the entry and explicit host interests.
 use natk_core::{
-    MAX_INPUT_BYTES, MAX_STORAGE_WORDS, execute_with_artifact_output, execute_with_input,
+    MAX_INPUT_BYTES, MAX_STORAGE_WORDS, execute_with_artifact_and_diagnostics, execute_with_input,
     execute_with_input_and_storage, execute_with_storage, load_bootstrap_artifact,
 };
 use natk_core::{
@@ -306,13 +306,28 @@ fn main() -> ExitCode {
         authorized_bytes = Some(bytes);
     }
     let result = if let Some(path) = output_file {
-        execute_with_artifact_output(
+        execute_with_artifact_and_diagnostics(
             &compiled,
             fuel.unwrap_or(100_000_000),
             authorized_bytes,
             arena_words.expect("validated storage authority"),
         )
-        .and_then(|(value, publication)| {
+        .and_then(|(value, publication, diagnostics)| {
+            if let Some(diagnostics) = diagnostics {
+                for row in diagnostics.rows() {
+                    let status = if row.status == 106 {
+                        "retained"
+                    } else {
+                        "unproved"
+                    };
+                    eprintln!(
+                        "warning: optimization expectation {} {status} at source bytes {}..{}",
+                        row.property_name(),
+                        row.start,
+                        row.end
+                    );
+                }
+            }
             let publication = publication.ok_or_else(|| {
                 format!("source did not publish an artifact (entry returned {value:?})")
             })?;

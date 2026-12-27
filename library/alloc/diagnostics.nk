@@ -1,0 +1,7 @@
+// Transfer an explicitly allocated initialized diagnostic record block to
+// the caller. No guest filesystem authority; failure preserves the owner.
+use alloc::words::Block;
+use alloc::publish::Publication;
+#[host(block_report)]
+extern fn report_host(block:Block)->Publication;
+pub fn report(block:Block)->Publication{return report_host(block);}

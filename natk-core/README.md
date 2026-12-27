@@ -1934,3 +1934,52 @@ assertions, retained async-save evidence, unknown logical allocation,
 and a retained dynamic branch. The independently generated raw Wasm
 proof tests distinguish decoded operation masks 0, 1, 3, 13 and 15,
 rather than counting branch-looking immediate bytes.
+
+### Explicit diagnostic publication capability
+
+The optional `natk.diag.v1/block_report` host primitive requires the
+complete existing input, storage and artifact-publication protocol
+(with or without the existing truncate extension). Its exact ABI
+consumes an owned Block and returns the same nominal nonCopy
+Publication completion used by artifact publication; a rejected report
+returns that original owner. The ordinary Natk `alloc::diagnostics`
+module exposes this explicit primitive. Merely adding this standard
+module does not import the capability into unrelated programs.
+
+A diagnostic Block contains initialized four-word records:
+`[one-hot property bit, status, source start, source end]`.
+Status 106 denotes retained evidence and 107 unknown/unproved evidence.
+The host validates known properties, source offsets within the exact
+authorized input, record width, source/bit ordering and duplicate
+records. There is no implicit diagnostic growth or extra guest data
+memory. Both published owners remain accounted against the same
+explicit provider capacity until settlement, then transfer directly
+to the caller without copying the underlying word vectors.
+
+The new `execute_with_artifact_and_diagnostics` API returns the
+ordinary value, optional owned artifact, and optional owned diagnostic
+report. The legacy pair API still works for absent/empty diagnostics
+but rejects a nonempty report rather than losing warnings. The
+standard runner uses the triple API, prints canonical property/status
+and exact source byte ranges to stderr, and independently writes the
+authorized ordinary artifact; stdout's existing value is unchanged.
+The input source remains caller-owned and no new guest filesystem
+authority is introduced.
+
+This stage implements and verifies the diagnostic transport, not yet
+automatic `#[expect]` compilation. An actual Natk-written compiler
+generated a diagnostic-capable program using the ordinary standard
+module; loading and executing it produced the validated warning
+and independent expected artifact bytes. Independent integration
+also publishes a valid Wasm artifact alongside warning rows, validates
+it, and runs it under stock Wasmtime.
+
+The 697,935-byte, 23-unit source bundle (SHA-256
+`3fdcfef25e5278fe68feddf91c24f44713dc48b9681dc802d24b1695faabc579`)
+generated identical 257,447-byte stage1/2/3 compiler artifacts, SHA-256
+`fc92dd5b0d97941e2886e4dd76c8c7e35ff34055936f5075e2f4faa65ecd0e92`.
+The earlier 43 positive and 18 negative inputs passed all three stages.
+The source compiler's new exact optional host declaration and the
+existing 13/14-import backing group are independently tested; the
+diagnostic extension is the exact optional additional import, not a
+requirement on earlier artifacts.

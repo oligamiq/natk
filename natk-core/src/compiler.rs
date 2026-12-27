@@ -20,7 +20,7 @@ mod host_async;
 mod host_input;
 #[path = "../../runtime/core-wasm/storage.rs"]
 mod host_storage;
-pub use host_storage::{MAX_STORAGE_WORDS, PublishedBytes};
+pub use host_storage::{DiagnosticRecord, MAX_STORAGE_WORDS, PublishedBytes, PublishedDiagnostics};
 #[path = "../../runtime/core-wasm/stdout.rs"]
 mod host_stdout;
 pub use host_input::MAX_INPUT_BYTES;
@@ -64,6 +64,7 @@ enum HostKind {
     InputStorage,
     StorageOutput,
     InputStorageOutput,
+    InputStorageOutputDiagnostics,
     Stdout {
         success: u64,
         residual: u64,
@@ -79,6 +80,7 @@ impl HostKind {
             Self::Input
                 | Self::InputStorage
                 | Self::InputStorageOutput
+                | Self::InputStorageOutputDiagnostics
                 | Self::PendingSlice { input: true, .. }
                 | Self::PendingSequence { input: true, .. }
         )
@@ -86,11 +88,21 @@ impl HostKind {
     fn storage(self) -> bool {
         matches!(
             self,
-            Self::Storage | Self::InputStorage | Self::StorageOutput | Self::InputStorageOutput
+            Self::Storage
+                | Self::InputStorage
+                | Self::StorageOutput
+                | Self::InputStorageOutput
+                | Self::InputStorageOutputDiagnostics
         )
     }
     fn output(self) -> bool {
-        matches!(self, Self::StorageOutput | Self::InputStorageOutput)
+        matches!(
+            self,
+            Self::StorageOutput | Self::InputStorageOutput | Self::InputStorageOutputDiagnostics
+        )
+    }
+    fn diagnostics(self) -> bool {
+        matches!(self, Self::InputStorageOutputDiagnostics)
     }
     fn backing(self) -> bool {
         self.input() || self.storage()
@@ -166,6 +178,9 @@ impl Artifact {
     }
     pub fn requires_artifact_output(&self) -> bool {
         self.host.output()
+    }
+    pub fn requires_diagnostic_output(&self) -> bool {
+        self.host.diagnostics()
     }
     pub fn requires_storage(&self) -> bool {
         self.host.storage()
@@ -1860,6 +1875,7 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
     let mut has_input = false;
     let mut has_storage = false;
     let mut has_output = false;
+    let mut has_diagnostics = false;
     let mut names = std::collections::HashSet::new();
     for h in &host_decls {
         let [attr] = h.attributes.as_slice() else {
@@ -1872,13 +1888,15 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
             || h.is_async
             || (!host_input::primitive(kind.value)
                 && !storage_primitive(kind.value)
-                && kind.value != "block_publish")
+                && kind.value != "block_publish"
+                && kind.value != "block_report")
         {
             return fail(attr.span, "unsupported host backing primitive");
         }
         has_input |= host_input::primitive(kind.value);
         has_storage |= storage_primitive(kind.value);
         has_output |= kind.value == "block_publish";
+        has_diagnostics |= kind.value == "block_report";
         if !names.insert(kind.value) {
             return fail(h.name.span, "duplicate host backing primitive");
         }
@@ -1919,6 +1937,8 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
             + 8 * usize::from(has_storage)
             + usize::from(names.contains("block_truncate"))
             + usize::from(has_output)
+            + usize::from(has_diagnostics)
+        || has_diagnostics && !(has_input && has_storage && has_output)
         || has_output && !has_storage
         || has_input && roles[0].is_none()
         || has_storage && (roles[1].is_none() || roles[2].is_none())
@@ -1939,6 +1959,8 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
             "host backing resource roles must be nominally distinct",
         );
     }
+    let mut publication_type = None;
+    let mut report_type = None;
     for h in host_decls {
         let primitive = h.attributes[0].value.arguments[0].value;
         let mut parameters = Vec::new();
@@ -2000,7 +2022,7 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
                     && variant_pair(unit, word, false)
             }
             "block_close" => parameters == [block] && refs == [None] && result == unit,
-            "block_publish" => {
+            "block_publish" | "block_report" => {
                 parameters == [block] && refs == [None] && variant_pair(unit, block, true)
             }
             "provider_close" => {
@@ -2013,6 +2035,12 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
                 h.name.span,
                 "host backing signature or ownership mode mismatch",
             );
+        }
+        if primitive == "block_publish" {
+            publication_type = Some(result);
+        }
+        if primitive == "block_report" {
+            report_type = Some(result);
         }
         let index = sigs.len() as u32;
         let sig = Signature {
@@ -2044,11 +2072,19 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
             host_input::ABI
         } else if primitive == "block_publish" {
             host_storage::OUTPUT_ABI
+        } else if primitive == "block_report" {
+            host_storage::DIAG_ABI
         } else {
             host_storage::ABI
         };
         imports.import(abi, primitive, wasm_encoder::EntityType::Function(index));
         sigs.insert(h.name.value, sig);
+    }
+    if has_diagnostics && report_type != publication_type {
+        return fail(
+            module_span,
+            "diagnostic and artifact publication require the same nominal completion type",
+        );
     }
     let imported = sigs.len() as u32;
     for item in &module.items {
@@ -2163,6 +2199,7 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
     module.section(&funcs).section(&exports).section(&code);
     let wasm = module.finish();
     let host = match (has_input, has_storage, has_output) {
+        (true, true, true) if has_diagnostics => HostKind::InputStorageOutputDiagnostics,
         (true, true, true) => HostKind::InputStorageOutput,
         (false, true, true) => HostKind::StorageOutput,
         (true, true, false) => HostKind::InputStorage,
@@ -2197,7 +2234,7 @@ fn compile_module(
     // Only the bounded effect lowerers lack scope provenance; their
     // annotations must become explicit Unknown reports, never disappear.
     let (effect_module, opaque) = optimization::effect_source(module).map_err(|e| vec![e])?;
-    let input_mode=module.items.iter().any(|i|matches!(&i.value,Item::Host(h) if h.attributes.iter().any(|a|a.value.name.value=="host"&&a.value.arguments.first().is_some_and(|p|host_input::primitive(p.value)||storage_primitive(p.value)||p.value=="block_publish"))));
+    let input_mode=module.items.iter().any(|i|matches!(&i.value,Item::Host(h) if h.attributes.iter().any(|a|a.value.name.value=="host"&&a.value.arguments.first().is_some_and(|p|host_input::primitive(p.value)||storage_primitive(p.value)||p.value=="block_publish"||p.value=="block_report"))));
     let mut inline_trace = None;
     let mut artifact = match host_async::try_lower(&effect_module)
         .or_else(|| {
@@ -2411,7 +2448,7 @@ pub fn load_bootstrap_artifact(bytes: Vec<u8>) -> Result<Artifact, String> {
     let mut imports = Vec::new();
     let mut exports = Vec::new();
     let mut pending = false;
-    let (mut input, mut storage, mut output) = (false, false, false);
+    let (mut input, mut storage, mut output, mut diagnostics) = (false, false, false, false);
     for payload in Parser::new(0).parse_all(&bytes) {
         match payload.map_err(|e| e.to_string())? {
             Payload::TypeSection(section) => {
@@ -2429,16 +2466,19 @@ pub fn load_bootstrap_artifact(bytes: Vec<u8>) -> Result<Artifact, String> {
                         (host_input::ABI, name) if host_input::primitive(name) => input = true,
                         (host_storage::ABI, name) if storage_primitive(name) => storage = true,
                         (host_storage::OUTPUT_ABI, "block_publish") => output = true,
+                        (host_storage::DIAG_ABI, "block_report") => diagnostics = true,
                         (host_async::ABI, "begin" | "resume" | "begin_final") => pending = true,
                         _ => return Err("unrecognized bootstrap backing capability import".into()),
                     }
                     imports.push((imp.module, imp.name));
                     // Legacy complete backing: input4 + storage8 + output1.
-                    // Only the optional exact truncate extension adds a slot;
-                    // the full signature/group verifier below still rejects
-                    // incomplete, duplicate or mixed Pending protocols.
-                    let max_imports =
-                        13 + usize::from(imports.contains(&(host_storage::ABI, "block_truncate")));
+                    // The exact optional truncate and diagnostic report
+                    // extensions add at most two slots. The full signature/
+                    // group verifier rejects incomplete, duplicate or mixed
+                    // Pending protocols.
+                    let max_imports = 13
+                        + usize::from(imports.contains(&(host_storage::ABI, "block_truncate")))
+                        + usize::from(imports.contains(&(host_storage::DIAG_ABI, "block_report")));
                     if imports.len() > max_imports {
                         return Err("too many bootstrap backing capability imports".into());
                     }
@@ -2464,6 +2504,11 @@ pub fn load_bootstrap_artifact(bytes: Vec<u8>) -> Result<Artifact, String> {
             _ => {}
         }
     }
+    if diagnostics && (pending || !input || !storage || !output) {
+        return Err(
+            "diagnostic publication requires the complete input/storage/artifact protocol".into(),
+        );
+    }
     let host = if pending {
         infer_pending_kind(&bytes, &imports, &exports, &types, &functions)?
     } else {
@@ -2486,6 +2531,7 @@ pub fn load_bootstrap_artifact(bytes: Vec<u8>) -> Result<Artifact, String> {
             (false, true, false) => HostKind::Storage,
             (true, true, false) => HostKind::InputStorage,
             (false, true, true) => HostKind::StorageOutput,
+            (true, true, true) if diagnostics => HostKind::InputStorageOutputDiagnostics,
             (true, true, true) => HostKind::InputStorageOutput,
             (_, false, true) => {
                 return Err("publication requires the complete storage protocol".into());
@@ -2517,7 +2563,8 @@ pub fn verify_artifact(artifact: &Artifact) -> Result<(), String> {
         | HostKind::Storage
         | HostKind::InputStorage
         | HostKind::StorageOutput
-        | HostKind::InputStorageOutput => {
+        | HostKind::InputStorageOutput
+        | HostKind::InputStorageOutputDiagnostics => {
             verify_inner(artifact.wasm(), true, 16)?;
             host_input::verify_imports(artifact.wasm(), artifact.host)
         }
@@ -2647,7 +2694,10 @@ pub fn execute_with_report(artifact: &Artifact, fuel: u64) -> Result<(Value, Asy
         | HostKind::Storage
         | HostKind::InputStorage
         | HostKind::StorageOutput
-        | HostKind::InputStorageOutput => Err("explicit authorized input/backing required".into()),
+        | HostKind::InputStorageOutput
+        | HostKind::InputStorageOutputDiagnostics => {
+            Err("explicit authorized input/backing required".into())
+        }
         HostKind::Stdout { file: true, .. } => {
             Err("file output requires explicit authorized directory".into())
         }
@@ -2678,13 +2728,13 @@ pub fn execute_with_input_and_report(
         host_async::execute_input(artifact, fuel, bytes)
     } else {
         host_input::execute(artifact, fuel, Some(bytes), None, false)
-            .map(|(v, _)| (v, AsyncReport::default()))
+            .map(|(v, _, _)| (v, AsyncReport::default()))
     }
 }
 /// Execute with an explicit caller-provided word budget, no input file.
 pub fn execute_with_storage(artifact: &Artifact, fuel: u64, words: usize) -> Result<Value, String> {
     verify_artifact(artifact)?;
-    host_input::execute(artifact, fuel, None, Some(words), false).map(|(v, _)| v)
+    host_input::execute(artifact, fuel, None, Some(words), false).map(|(v, _, _)| v)
 }
 /// Execute with independent authorized input bytes and storage word budget.
 pub fn execute_with_input_and_storage(
@@ -2694,7 +2744,7 @@ pub fn execute_with_input_and_storage(
     words: usize,
 ) -> Result<Value, String> {
     verify_artifact(artifact)?;
-    host_input::execute(artifact, fuel, Some(bytes), Some(words), false).map(|(v, _)| v)
+    host_input::execute(artifact, fuel, Some(bytes), Some(words), false).map(|(v, _, _)| v)
 }
 /// Execute a compiler program that explicitly transfers an owned byte
 /// artifact to its caller. No filesystem path or write is performed by guest.
@@ -2704,6 +2754,26 @@ pub fn execute_with_artifact_output(
     bytes: Option<Vec<u8>>,
     words: usize,
 ) -> Result<(Value, Option<PublishedBytes>), String> {
+    let (value, publication, diagnostics) =
+        execute_with_artifact_and_diagnostics(artifact, fuel, bytes, words)?;
+    if diagnostics
+        .as_ref()
+        .is_some_and(|report| !report.is_empty())
+    {
+        return Err(
+            "artifact has optimization warnings; use execute_with_artifact_and_diagnostics".into(),
+        );
+    }
+    Ok((value, publication))
+}
+/// Execute with explicit backing and independently owned artifact and
+/// diagnostic results. No file path or implicit storage is authorized.
+pub fn execute_with_artifact_and_diagnostics(
+    artifact: &Artifact,
+    fuel: u64,
+    bytes: Option<Vec<u8>>,
+    words: usize,
+) -> Result<(Value, Option<PublishedBytes>, Option<PublishedDiagnostics>), String> {
     verify_artifact(artifact)?;
     host_input::execute(artifact, fuel, bytes, Some(words), true)
 }

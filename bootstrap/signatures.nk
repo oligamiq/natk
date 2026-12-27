@@ -4,7 +4,7 @@
 // 2 owner module ID; 3/4 name span; 5 nominal result/parameter type;
 // 6 callable public/async flags, or param mode: 0 value, 1 &, 2 &mut;
 // 7 arity/parameter ordinal; 8/9 implementation body/type source span;
-// 10 primitive ID (0 ordinary, 1..14 explicit backing ABI); 11 Wasm function
+// 10 primitive ID (0 ordinary, 1..15 explicit backing ABI); 11 Wasm function
 // index (all hosts first). Parameters are contiguous after each callable.
 // Code 1 malformed, 2 type/reference, 3 duplicate parameter/main,
 // 4 unsupported host primitive/attribute, 5 incomplete/duplicate capability,
@@ -97,12 +97,12 @@ pub fn primitive_name(id:u64)->str16{
     if id==1{return "input_open";}if id==2{return "input_len";}if id==3{return "input_byte";}if id==4{return "input_close";}
     if id==5{return "provider_open";}if id==6{return "block_alloc";}if id==7{return "block_len";}if id==8{return "block_get";}
     if id==9{return "block_push";}if id==10{return "block_set";}if id==11{return "block_close";}if id==12{return "provider_close";}
-    if id==13{return "block_publish";}if id==14{return "block_truncate";}return "";
+    if id==13{return "block_publish";}if id==14{return "block_truncate";}if id==15{return "block_report";}return "";
 }
 pub fn primitive_abi(id:u64)->str16{
     if id>=1&&id<=4{return "natk.input.v1";}
     if (id>=5&&id<=12)||id==14{return "natk.storage.v1";}
-    if id==13{return "natk.output.v1";}return "";
+    if id==13{return "natk.output.v1";}if id==15{return "natk.diag.v1";}return "";
 }
 fn host_id(s:&Input,n:SyntaxNode)->u64{
     if (n.aux&2)!=0{return 0;}
@@ -116,7 +116,7 @@ fn host_id(s:&Input,n:SyntaxNode)->u64{
     let rb:Token=next(&s,token_span(rp).end);if symbol(&s,rb)!=93{return 0;}
     let after:Token=next(&s,token_span(rb).end);if symbol(&s,after)==35{return 0;}
     let mut id:u64=1;
-    while id<=14{if word(&s,p.start,p.end,primitive_name(id)){return id;}id=id+1;}
+    while id<=15{if word(&s,p.start,p.end,primitive_name(id)){return id;}id=id+1;}
     return 0;
 }
 fn ty_at(s:&Input,types:&Block,scope:u64,at:u64,limit:u64,reference:bool)->ParsedType{
@@ -220,11 +220,11 @@ fn host_valid(types:&Block,t:&Block,id:u64,inp:u64,provider:u64,block:u64)->bool
     if prim==10{return count==3&&param(&t,id,0,block,2)&&param(&t,id,1,1,0)&&param(&t,id,2,1,0)&&pair(&types,r,3,1,false);}
     if prim==11{return count==1&&param(&t,id,0,block,0)&&r==3;}
     if prim==12{return count==1&&param(&t,id,0,provider,0)&&pair(&types,r,3,provider,true);}
-    if prim==13{return count==1&&param(&t,id,0,block,0)&&pair(&types,r,3,block,true);}
+    if prim==13||prim==15{return count==1&&param(&t,id,0,block,0)&&pair(&types,r,3,block,true);}
     return false;
 }
 fn check_hosts(types:&Block,t:&mut Block)->SignatureResult{
-    let mut mask:u64=0;let mut inp:u64=0;let mut provider:u64=0;let mut block:u64=0;
+    let mut mask:u64=0;let mut inp:u64=0;let mut provider:u64=0;let mut block:u64=0;let mut publication:u64=0;
     let mut i:u64=0;let mut count:u64=0;
     while i<record_count(&t){
         if record_field(&t,i,0)==1{
@@ -239,6 +239,7 @@ fn check_hosts(types:&Block,t:&mut Block)->SignatureResult{
                     if role==0{return bad(6,a,b);}
                     if prim==1{inp=role;}if prim==5{provider=role;}if prim==6{block=role;}
                 }
+                if prim==13{publication=record_field(&t,i,5);}
                 if !change(&mut t,i,11,count){return bad(7,a,b);}
                 count=count+1;
             }
@@ -248,6 +249,9 @@ fn check_hosts(types:&Block,t:&mut Block)->SignatureResult{
     let input_mask:u64=mask&15;
     let store_mask:u64=mask&4080;
     if (input_mask!=0&&input_mask!=15)||(store_mask!=0&&store_mask!=4080)||((mask&12288)!=0&&store_mask==0){return bad(5,0,0);}
+    // Diagnostics is an optional companion to full input/storage/output,
+    // never a standalone backing authority. Truncate remains independent.
+    if (mask&16384)!=0&&(mask&8191)!=8191{return bad(5,0,0);}
     if (inp!=0&&(inp==provider||inp==block))||(provider!=0&&provider==block){return bad(6,0,0);}
     i=0;
         while i<record_count(&t){
@@ -255,7 +259,7 @@ fn check_hosts(types:&Block,t:&mut Block)->SignatureResult{
             let prim:u64=record_field(&t,i,10);
             let a:u64=record_field(&t,i,3);let b:u64=record_field(&t,i,4);
             if prim!=0{
-                if !host_valid(&types,&t,i,inp,provider,block){return bad(6,a,b);}
+                if !host_valid(&types,&t,i,inp,provider,block)||(prim==15&&record_field(&t,i,5)!=publication){return bad(6,a,b);}
             }else{
                 if !change(&mut t,i,11,count){return bad(7,a,b);}
                 count=count+1;

@@ -222,3 +222,88 @@ fn actual_bootstrap_backing_signatures_and_host_indices() {
     ]);
     assert_eq!(run(&a, &sources), 0);
 }
+
+#[test]
+fn optional_diagnostics_capability_requires_full_backing_and_same_publication_owner() {
+    let a = artifact(
+        "let mut i:u64=0;let mut n:u64=0;let mut mask:u64=0;while i<record_count(&sigs){if record_field(&sigs,i,0)==1{let prim:u64=record_field(&sigs,i,10);if prim!=0{if prim>15||record_field(&sigs,i,11)!=n{return 99;}mask=mask|(1<<prim);n=n+1;}}i=i+1;}let name:str16=primitive_name(15);let abi:str16=primitive_abi(15);let expected:str16=\"block_report\";let ns:str16=\"natk.diag.v1\";if name.byte_len!=expected.byte_len||abi.byte_len!=ns.byte_len{return 98;}let mut k:u64=0;while k<name.byte_len{if name[k]!=expected[k]{return 97;}k=k+1;}k=0;while k<abi.byte_len{if abi[k]!=ns[k]{return 96;}k=k+1;}return mask;",
+    );
+    let checker = artifact("return 0;");
+    let input = include_str!("../../library/std/io/input.nk");
+    let words = include_str!("../../library/alloc/words.nk");
+    let publication = include_str!("../../library/alloc/publish.nk");
+    let diag = include_str!("../../library/alloc/diagnostics.nk");
+    let root = "fn main()->u64{return 0;}";
+    let full = [
+        ("", root),
+        ("std::io::input", input),
+        ("alloc::words", words),
+        ("alloc::publish", publication),
+        ("alloc::diagnostics", diag),
+    ];
+    assert_eq!(run(&a, &full), 65534);
+    // Optional truncate can be omitted from the original storage ABI.
+    let old_words = words
+        .lines()
+        .filter(|line| !line.contains("truncate"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let base = [
+        ("", root),
+        ("std::io::input", input),
+        ("alloc::words", &old_words),
+        ("alloc::publish", publication),
+        ("alloc::diagnostics", diag),
+    ];
+    assert_eq!(run(&a, &base), 49150);
+    for incomplete in [
+        vec![
+            ("", root),
+            ("alloc::words", words),
+            ("alloc::publish", publication),
+            ("alloc::diagnostics", diag),
+        ],
+        vec![
+            ("", root),
+            ("std::io::input", input),
+            ("alloc::words", words),
+            (
+                "alloc::diagnostics",
+                "use alloc::words::Block; #[noncopy] enum Publication{Ok,Err(Block)} #[host(block_report)] extern fn report_host(block:Block)->Publication;",
+            ),
+        ],
+    ] {
+        assert_eq!(run(&checker, &incomplete), 5);
+    }
+    for (wrong, expected) in [
+        (
+            diag.replace("block:Block)->Publication;", "block:&Block)->Publication;"),
+            6,
+        ),
+        (
+            diag.replace("block:Block)->Publication;", "block:Block)->u64;"),
+            6,
+        ),
+        (diag.replace("extern fn", "extern async fn"), 4),
+        (
+            diag.replace(
+                "use alloc::publish::Publication;",
+                "#[noncopy] enum Publication{Ok,Err(Block)}",
+            ),
+            6,
+        ),
+        (
+            format!("{diag}\n#[host(block_report)] extern fn other(b:Block)->Publication;"),
+            5,
+        ),
+    ] {
+        let invalid = [
+            ("", root),
+            ("std::io::input", input),
+            ("alloc::words", words),
+            ("alloc::publish", publication),
+            ("alloc::diagnostics", &wrong),
+        ];
+        assert_eq!(run(&checker, &invalid), expected, "{wrong}");
+    }
+}

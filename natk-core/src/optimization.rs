@@ -379,7 +379,8 @@ pub(super) fn verify(
                                 "provider_open" | "block_len" | "block_get" | "block_push"
                                 | "block_set" | "block_truncate" | "block_close" | "provider_close",
                             )
-                            | (host_storage::OUTPUT_ABI, "block_publish") => {}
+                            | (host_storage::OUTPUT_ABI, "block_publish")
+                            | (host_storage::DIAG_ABI, "block_report") => {}
                             _ => {
                                 opaque.insert(import_index);
                             }
@@ -644,7 +645,9 @@ pub(super) fn verify(
                     HostKind::Storage | HostKind::StorageOutput => {
                         "core-memoryless+explicit-storage"
                     }
-                    HostKind::InputStorage | HostKind::InputStorageOutput => {
+                    HostKind::InputStorage
+                    | HostKind::InputStorageOutput
+                    | HostKind::InputStorageOutputDiagnostics => {
                         "core-memoryless+explicit-input-storage"
                     }
                     _ => "core-memoryless",

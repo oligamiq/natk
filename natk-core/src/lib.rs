@@ -9,11 +9,12 @@ mod parser;
 
 pub use ast::*;
 pub use compiler::{
-    Artifact, AsyncReport, MAX_INPUT_BYTES, MAX_STORAGE_WORDS, OptimizationEvidence,
-    OptimizationStatus, PublishedBytes, ScalarType, Value, WasiLegacyArtifact, WasiP3Artifact,
-    compile, compile_wasi_p1, compile_wasi_p1_with_modules, compile_wasi_p2,
-    compile_wasi_p2_with_modules, compile_wasi_p3, compile_wasi_p3_with_modules,
-    compile_with_modules, execute, execute_with_artifact_output, execute_with_directory,
+    Artifact, AsyncReport, DiagnosticRecord, MAX_INPUT_BYTES, MAX_STORAGE_WORDS,
+    OptimizationEvidence, OptimizationStatus, PublishedBytes, PublishedDiagnostics, ScalarType,
+    Value, WasiLegacyArtifact, WasiP3Artifact, compile, compile_wasi_p1,
+    compile_wasi_p1_with_modules, compile_wasi_p2, compile_wasi_p2_with_modules, compile_wasi_p3,
+    compile_wasi_p3_with_modules, compile_with_modules, execute,
+    execute_with_artifact_and_diagnostics, execute_with_artifact_output, execute_with_directory,
     execute_with_input, execute_with_input_and_report, execute_with_input_and_storage,
     execute_with_output, execute_with_report, execute_with_storage, load_bootstrap_artifact,
     verify_artifact, verify_memoryless, verify_wasi_p1, verify_wasi_p2, verify_wasi_p3,
