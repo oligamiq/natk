@@ -9,10 +9,11 @@ fn natk_next(source: &str, at: usize) -> (u64, usize, usize) {
         "use bootstrap::lexer::next; use bootstrap::lexer::Token; fn main()->Token{{return next({source:?},{at});}}"
     );
     let artifact = compile_with_modules(&src, &module).unwrap();
-    let Value::Enum { tag, payload } = execute(&artifact, 1_000_000).unwrap() else {
+    let Value::EnumWide { tag, payload, len } = execute(&artifact, 1_000_000).unwrap() else {
         panic!("bad token");
     };
-    (tag, (payload >> 8) as usize, (payload & 255) as usize)
+    assert_eq!(len, 2);
+    (tag, payload[0] as usize, payload[1] as usize)
 }
 #[test]
 fn natk_written_lexer_matches_stage0_ascii_token_and_span_subset() {
@@ -26,6 +27,7 @@ fn natk_written_lexer_matches_stage0_ascii_token_and_span_subset() {
         "\"竹\\n\";",
         "0b101_01 0o7",
         "fn f()->u64",
+        "struct S{x:u64}",
     ] {
         let tokens = lex(source).unwrap();
         let mut at = 0;

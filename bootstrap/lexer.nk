@@ -1,12 +1,14 @@
 // Natk-written bounded lexical scanner. This is the first bootstrap slice,
 // not a self-hosted compiler. Byte offsets reference the source, not copies.
+#[copy]
+pub struct Span {pub start:u64,pub end:u64}
 pub enum Token {
-    End(u64), Identifier(u64), Keyword(u64), Number(u64),
-    String(u64), Symbol(u64), Error(u64)
+    End(Span), Identifier(Span), Keyword(Span), Number(Span),
+    String(Span), Symbol(Span), Error(Span)
 }
 
-fn span(start:u64,end:u64)->u64 {
-    return (start << 8) | end;
+fn span(start:u64,end:u64)->Span {
+    return Span{start:start,end:end};
 }
 fn space(b:u64)->bool {
     return b==32 || b==9 || b==10 || b==13;

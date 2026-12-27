@@ -629,7 +629,7 @@ Final-byte `bounds_check` assertions track these exact scalar byte checks;
 general arrays, backing domains and refinement proofs remain unimplemented.
 
 `bootstrap/lexer.nk` is ordinary natk source with a nominal token kind and
-packed bounded start/end byte offsets. It implements whitespace/trivia,
+ordinary typed Span product containing start/end byte offsets. It implements whitespace/trivia,
 ASCII identifiers and keywords, integers in decimal/hex/bin/oct with digit
 separators, quoted strings, longest-match operators and malformed input.
 It is a provisional bounded lexical subset (16-byte input, not streaming
@@ -659,3 +659,11 @@ ABI lanes in declaration order. No field can be duplicated, omitted,
 mistyped or accessed by an unrelated nominal type. Products use Wasm
 locals/multi-value, not guest linear memory. NonCopy aggregate fields,
 general generic layouts and backing-place initialization are future work.
+
+Nominal enums now carry the same explicit Copy scalar products (up to
+15 payload lanes, plus a tag). Pattern matching and the existing explicit
+Try contract preserve the typed payload and zero-pad unused ABI lanes,
+including error propagation. The original one-lane enum ABI is unchanged.
+The bootstrap lexer uses ordinary `Token::Identifier(Span)` etc.,
+not an integer-encoded span. NonCopy aggregate ownership and generic
+enum payloads remain separate future work.

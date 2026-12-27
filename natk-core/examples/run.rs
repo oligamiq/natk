@@ -239,6 +239,10 @@ fn main() -> ExitCode {
             println!("enum({tag}, {payload})");
             ExitCode::SUCCESS
         }
+        Ok(Value::EnumWide { tag, payload, len }) => {
+            println!("enum({tag}, {:?})", &payload[..len as usize]);
+            ExitCode::SUCCESS
+        }
         Ok(Value::Product { fields, len }) => {
             println!("{:?}", &fields[..len as usize]);
             ExitCode::SUCCESS

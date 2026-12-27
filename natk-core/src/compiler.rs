@@ -48,18 +48,29 @@ enum HostKind {
 pub enum ScalarType {
     U64,
     Enum(u32),
+    EnumWide { id: u32, payload: u8 },
     Product { id: u32, fields: u8 },
     Str16,
     Bool,
     Unit,
 }
 impl ScalarType {
+    fn enum_id(self) -> Option<u32> {
+        match self {
+            Self::Enum(id) | Self::EnumWide { id, .. } => Some(id),
+            _ => None,
+        }
+    }
     fn layout(self) -> &'static [ValType] {
         match self {
             Self::U64 => &[ValType::I64],
             Self::Bool => &[ValType::I32],
             Self::Unit => &[],
             Self::Enum(_) => &[ValType::I64, ValType::I64],
+            Self::EnumWide { payload, .. } => {
+                const LANES: [ValType; 16] = [ValType::I64; 16];
+                &LANES[..(payload as usize + 1)]
+            }
             Self::Product { fields, .. } => {
                 const LANES: [ValType; 16] = [ValType::I64; 16];
                 &LANES[..fields as usize]
@@ -99,9 +110,23 @@ impl Artifact {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Value {
     U64(u64),
-    Enum { tag: u64, payload: u64 },
-    Product { fields: [u64; 16], len: u8 },
-    Str16 { bytes: [u8; 16], len: u8 },
+    Enum {
+        tag: u64,
+        payload: u64,
+    },
+    EnumWide {
+        tag: u64,
+        payload: [u64; 15],
+        len: u8,
+    },
+    Product {
+        fields: [u64; 16],
+        len: u8,
+    },
+    Str16 {
+        bytes: [u8; 16],
+        len: u8,
+    },
     Bool(bool),
     Unit,
 }
@@ -122,6 +147,22 @@ struct EnumDef<'src> {
     noncopy: bool,
     fields: Option<Vec<&'src str>>,
 }
+fn enum_type(id: u32, def: &EnumDef<'_>) -> ScalarType {
+    let n = def
+        .variants
+        .iter()
+        .map(|(_, t)| t.layout().len())
+        .max()
+        .unwrap_or(0);
+    if n <= 1 {
+        ScalarType::Enum(id)
+    } else {
+        ScalarType::EnumWide {
+            id,
+            payload: n as u8,
+        }
+    }
+}
 fn scalar(ty: &Spanned<Type<'_>>, enums: &[EnumDef<'_>]) -> CResult<ScalarType> {
     match ty.value {
         Type::Named("u64") => Ok(ScalarType::U64),
@@ -135,7 +176,7 @@ fn scalar(ty: &Spanned<Type<'_>>, enums: &[EnumDef<'_>]) -> CResult<ScalarType> 
                     fields: fields.len() as u8,
                 }
             } else {
-                ScalarType::Enum(id as u32)
+                enum_type(id as u32, &enums[id])
             })
         }
         _ => fail(
@@ -350,13 +391,16 @@ impl<'src, 'sig> Body<'src, 'sig> {
         else {
             return fail(span, "unknown enum variant");
         };
-        Ok((ScalarType::Enum(id as u32), tag, *payload))
+        Ok((enum_type(id as u32, def), tag, *payload))
     }
     fn try_info(
         &self,
         operand: &Spanned<Expr<'src>>,
     ) -> CResult<(ScalarType, usize, usize, ScalarType)> {
-        let Some(ty @ ScalarType::Enum(id)) = self.known(operand)? else {
+        let Some(ty) = self.known(operand)? else {
+            return fail(operand.span, "? requires an explicitly declared Try enum");
+        };
+        let Some(id) = ty.enum_id() else {
             return fail(operand.span, "? requires an explicitly declared Try enum");
         };
         let def = &self.enums[id as usize];
@@ -384,7 +428,8 @@ impl<'src, 'sig> Body<'src, 'sig> {
         }
     }
     fn noncopy(&self, ty: ScalarType) -> bool {
-        matches!(ty,ScalarType::Enum(id) if self.enums[id as usize].noncopy)
+        ty.enum_id()
+            .is_some_and(|id| self.enums[id as usize].noncopy)
     }
     fn live_owned(&self, b: &Binding) -> bool {
         self.noncopy(b.ty) && !b.moved && b.borrowed.is_none()
@@ -730,7 +775,9 @@ impl<'src, 'sig> Body<'src, 'sig> {
                     return fail(node.span, "variant requires payload");
                 }
                 self.push(I::I64Const(tag as i64));
-                self.push(I::I64Const(0));
+                for _ in 1..ty.layout().len() {
+                    self.push(I::I64Const(0));
+                }
             }
             Expr::Try(operand) => {
                 let (enum_ty, _, error, payload) = self.try_info(operand)?;
@@ -750,7 +797,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 self.push(I::Return);
                 self.push(I::End);
                 if payload != ScalarType::Unit {
-                    self.push(I::LocalGet(local + 1));
+                    self.load(local + 1, payload);
                 }
             }
             Expr::Group(inner) => {
@@ -763,10 +810,11 @@ impl<'src, 'sig> Body<'src, 'sig> {
                         return fail(node.span, "incorrect enum constructor payload count");
                     }
                     self.push(I::I64Const(tag as i64));
-                    if payload == ScalarType::Unit {
-                        self.push(I::I64Const(0));
-                    } else {
+                    if payload != ScalarType::Unit {
                         self.expr(&arguments[0], Some(payload))?;
+                    }
+                    for _ in (1 + payload.layout().len())..ty.layout().len() {
+                        self.push(I::I64Const(0));
                     }
                     return Ok(ty);
                 }
@@ -1104,7 +1152,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
             }
             Statement::Match { value, arms } => {
                 let ty = self.expr(value, None)?;
-                let ScalarType::Enum(id) = ty else {
+                let Some(id) = ty.enum_id() else {
                     return fail(value.span, "match requires a nominal enum");
                 };
                 self.no_live_owned(span)?;
@@ -1136,7 +1184,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
                     self.scopes.push(HashMap::new());
                     if let Some(name) = &arm.binding {
                         let index = self.fresh_local(payload);
-                        self.push(I::LocalGet(local + 1));
+                        self.load(local + 1, payload);
                         self.store(index, payload);
                         self.bind(
                             name,
@@ -1390,6 +1438,8 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
                 fields: Some(fields),
             });
         }
+    }
+    for item in &module.items {
         if let Item::Enum(e) = &item.value {
             if enums.iter().any(|d| d.name == e.name.value)
                 || matches!(e.name.value, "u64" | "bool" | "str16")
@@ -1405,11 +1455,18 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
                     .value
                     .payload
                     .as_ref()
-                    .map(|t| scalar(t, &[]))
+                    .map(|t| scalar(t, &enums))
                     .transpose()?
                     .unwrap_or(ScalarType::Unit);
-                if !matches!(payload, ScalarType::Unit | ScalarType::U64) {
-                    return fail(v.span, "initial enum payload must be unit or u64");
+                if !matches!(
+                    payload,
+                    ScalarType::Unit | ScalarType::U64 | ScalarType::Product { .. }
+                ) || payload.layout().len() > 15
+                {
+                    return fail(
+                        v.span,
+                        "initial enum payload must be unit, u64, or explicit Copy scalar product of <=15 fields",
+                    );
                 }
                 variants.push((v.value.name.value, payload));
             }
@@ -1445,6 +1502,16 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
                     return fail(attr.span, "Try success and residual must differ");
                 }
                 try_tags = Some((a, b));
+            }
+            if noncopy
+                && variants
+                    .iter()
+                    .any(|(_, p)| matches!(p, ScalarType::Product { .. }))
+            {
+                return fail(
+                    item.span,
+                    "nonCopy aggregate payload handling not yet supported",
+                );
             }
             if noncopy && try_tags.is_some() {
                 return fail(
@@ -1819,6 +1886,29 @@ fn execute_pure(artifact: &Artifact, fuel: u64) -> Result<Value, String> {
                 payload: payload as u64,
             })
             .map_err(|e| e.to_string()),
+        ScalarType::EnumWide { payload: count, .. } => {
+            let mut raw = vec![wasmi::Val::I64(0); count as usize + 1];
+            instance
+                .get_func(&store, ENTRY)
+                .ok_or("missing wide enum entry")?
+                .call(&mut store, &[], &mut raw)
+                .map_err(|e| e.to_string())?;
+            let wasmi::Val::I64(tag) = raw[0] else {
+                return Err("invalid wide enum tag".into());
+            };
+            let mut payload = [0; 15];
+            for (i, value) in raw.into_iter().skip(1).enumerate() {
+                let wasmi::Val::I64(v) = value else {
+                    return Err("invalid wide enum ABI lane".into());
+                };
+                payload[i] = v as u64;
+            }
+            Ok(Value::EnumWide {
+                tag: tag as u64,
+                payload,
+                len: count,
+            })
+        }
         ScalarType::Product { fields: count, .. } => {
             let mut raw = vec![wasmi::Val::I64(0); count as usize];
             instance
