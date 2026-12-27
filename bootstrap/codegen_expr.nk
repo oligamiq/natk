@@ -6,6 +6,7 @@ use alloc::words::Block;
 use alloc::words::Status;
 use alloc::words::length;
 use alloc::words::push;
+use alloc::words::truncate;
 use bootstrap::lexer::Token;
 use bootstrap::lexer::Span;
 use bootstrap::lexer_input::next;
@@ -16,6 +17,8 @@ use bootstrap::parser::token_span;
 use bootstrap::parser::symbol;
 use bootstrap::semantic::CheckResult;
 use bootstrap::semantic::TextValue;
+use bootstrap::semantic::ScalarConstant;
+use bootstrap::semantic::closed_scalar;
 use bootstrap::semantic::number_value;
 use bootstrap::semantic::string_value;
 use bootstrap::type_checker::known_span;
@@ -185,6 +188,23 @@ pub fn emit_expr(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut B
     let t:CheckResult=typed(&s,&symbols,&layout,&sigs,&locals,owner,n,expected);
     if t.code!=0{return false;}
     let ty:u64=t.value;
+    if (ty==1||ty==2)&&(n.kind==7||n.kind==8){
+        let candidate:ScalarConstant=closed_scalar(&s,n);
+        if candidate.ty==ty{
+            let before_code:u64=length(&out);let before_decls:u64=length(&decls);
+            // Never use constant evaluation instead of ordinary lowering.
+            // The strict literal tree cannot touch lexical owners, and this
+            // exact newly emitted scratch suffix has no external references.
+            if !emit_expr_raw(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n,ty){return false;}
+            match truncate(&mut out,before_code){Status::Ok=>{},Status::Err(e)=>{return false;},}
+            match truncate(&mut decls,before_decls){Status::Ok=>{},Status::Err(e)=>{return false;},}
+            if ty==1{return i64_const(&mut out,candidate.value);}
+            return i32_const(&mut out,candidate.value);
+        }
+    }
+    return emit_expr_raw(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n,ty);
+}
+fn emit_expr_raw(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,decls:&mut Block,out:&mut Block,owner:u64,base:u64,start:u64,n:ExprNode,ty:u64)->bool{
     let sc:u64=scope(&sigs,owner);
     if n.kind==1{return i64_const(&mut out,number_value(&s,n.start,n.end).value);}
     if n.kind==2{

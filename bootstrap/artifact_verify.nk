@@ -240,6 +240,71 @@ pub fn pure_scalar_wasm(out:&Block)->bool{
 }
 
 
+// Actual defined-function ordinal (pure modules have no imports). This is
+// retained-operator evidence, not a source mapping or Wasm stack validator.
+// Bits: computation=1, branch=2, direct call=4 (transitive effects unknown).
+// Unknown/malformed/unsupported => missing().
+// Never scan operands as opcodes; the whole-module structural proof must
+// succeed first, including all sibling bodies and nested control boundaries.
+fn retained_operations(b:&Block,at:u64,limit:u64)->u64{
+    let mut p:u64=body_declarations(&b,at,limit);
+    if p==missing(){return missing();}
+    let mut mask:u64=0;
+    while p<limit{
+        let op:u64=byte(&b,p,limit);
+        p=p+1;
+        // Match the Rust final-target retained computation predicate.
+        if op!=65&&op!=66&&op!=33&&op!=2&&op!=11&&op!=15&&op!=26{mask=mask|1;}
+        if op==4||op==13{mask=mask|2;}
+        if op==16{mask=mask|4;}
+        if op==2||op==3||op==4{
+            let t:u64=byte(&b,p,limit);
+            if t!=64&&!valtype(t){return missing();}
+            p=p+1;
+        }else{
+            if op==12||op==13||op==16||op==32||op==33{
+                let idx:Decoded=u32_leb(&b,p,limit);
+                if idx.next==missing(){return missing();}
+                p=idx.next;
+            }else{
+                if op==65||op==66{
+                    let mut width:u64=64;
+                    if op==65{width=32;}
+                    p=sleb_end(&b,p,limit,width);
+                    if p==missing(){return missing();}
+                }else{
+                    // br_table and other unsupported operators already cause
+                    // pure_scalar_wasm to fail; cannot prove their absence
+                    // merely by omitting them from the mask.
+                    if op!=5&&op!=11&&!no_immediate(op){return missing();}
+                }
+            }
+        }
+    }
+    if p!=limit{return missing();}
+    return mask;
+}
+pub fn function_operations(out:&Block,index:u64)->u64{
+    if !pure_scalar_wasm(&out){return missing();}
+    let end:u64=length(&out);
+    let t:Section=section(&out,8,end,1);
+    let f:Section=section(&out,t.end,end,3);
+    let e:Section=section(&out,f.end,end,7);
+    let c:Section=section(&out,e.end,end,10);
+    let count:Decoded=u32_leb(&out,c.start,c.end);
+    if count.next==missing()||index>=count.value{return missing();}
+    let mut p:u64=count.next;let mut i:u64=0;
+    while i<count.value{
+        let size:Decoded=u32_leb(&out,p,c.end);
+        if size.next==missing()||size.next>c.end{return missing();}
+        if size.value>c.end-size.next{return missing();}
+        let limit:u64=size.next+size.value;
+        if i==index{return retained_operations(&out,size.next,limit);}
+        i=i+1;p=limit;
+    }
+    return missing();
+}
+
 // This effect-aware verifier proves the exact finite terminal-interest
 // protocol and scalar/memoryless shape. It never treats Pending as Ready or
 // makes a semantic allocation proof. Independent Wasm type/stack validation

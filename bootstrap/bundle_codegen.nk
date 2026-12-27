@@ -61,8 +61,9 @@ use bootstrap::codegen_body::tail_target;
 use bootstrap::codegen_body::emit_named_terminal_pending;
 use bootstrap::type_checker::grouped_expression;
 use bootstrap::semantic::CheckResult;
-use bootstrap::semantic::require_attributes;
+use bootstrap::semantic::bundle_require_attributes;
 use bootstrap::artifact_verify::pure_scalar_wasm;
+use bootstrap::artifact_verify::function_operations;
 use bootstrap::artifact_verify::pending_test_wasm;
 use bootstrap::artifact_verify::pending_slice_wasm;
 use bootstrap::artifact_verify::pending_sequence_wasm;
@@ -135,9 +136,9 @@ fn main_index(s:&Input,sigs:&Block)->u64{
     return missing();
 }
 // Root executable statements are not a language entry point; ordinary
-// Module-wide absence proves function-level hard requirements only for the
-// pure artifact, after independent pure_scalar_wasm verification below.
-// Backing effect and local operation-level assertions remain unsupported.
+// Module-wide absence and exact attributed function-body operation checks
+// apply only to the final independently verified pure scalar artifact.
+// Backing effects, statement and unknown assertions remain unsupported.
 // The ordinary closed target admits only Ready calls. A separate finite
 // terminal-effect plan is checked before ordinary emission.
 fn supported(s:&Input,symbols:&Block,sigs:&Block)->bool{
@@ -154,7 +155,7 @@ fn supported(s:&Input,symbols:&Block,sigs:&Block)->bool{
                     let end:u64=symbol_field(&symbols,owner,5);
                     match attributes(&s,st,end){
                         Parsed::Ok(a)=>{
-                            let checked:CheckResult=require_attributes(&s,a);
+                            let checked:CheckResult=bundle_require_attributes(&s,a);
                             if a.count==0||checked.code!=0{return false;}
                         },
                         Parsed::Err(e)=>{return false;},
@@ -183,6 +184,41 @@ fn supported(s:&Input,symbols:&Block,sigs:&Block)->bool{
         }
     }
     return true;
+}
+// Proofs use only the actual final validated Wasm body of the source
+// function's stable signature index. No source/IR guess or sibling result
+// is evidence. In the closed target there are no imported function indices.
+fn final_function_requirements(s:&Input,symbols:&Block,sigs:&Block,out:&Block)->u64{
+    if host_count(&sigs)!=0{return 107;}
+    let mut i:u64=0;
+    while i<record_count(&sigs){
+        if record_field(&sigs,i,0)==1&&record_field(&sigs,i,10)==0{
+            let owner:u64=record_field(&sigs,i,1);
+            let start:u64=symbol_field(&symbols,owner,4);let end:u64=symbol_field(&symbols,owner,5);
+            let first:Token=next(&s,start);
+            if symbol(&s,first)==35{
+                match attributes(&s,start,end){
+                    Parsed::Ok(a)=>{
+                        let required:CheckResult=bundle_require_attributes(&s,a);
+                        if required.code!=0||a.count==0{return pack_status(107,a.start,a.end);}
+                        if required.value!=0{
+                            let index:u64=record_field(&sigs,i,11);
+                            let retained:u64=function_operations(&out,index);
+                            if retained==missing(){return pack_status(107,a.start,a.end);}
+                            if (required.value&retained)!=0{return pack_status(106,a.start,a.end);}
+                            // A direct call is definite computation, but its
+                            // callee's branch behavior has not yet been proved
+                            // transitively for the attributed source scope.
+                            if (required.value&2)!=0&&(retained&4)!=0{return pack_status(107,a.start,a.end);}
+                        }
+                    },
+                    Parsed::Err(e)=>{return pack_status(107,e.start,e.end);},
+                }
+            }
+        }
+        i=i+1;
+    }
+    return 0;
 }
 pub fn emit_header(s:&Input,layout:&Block,sigs:&Block,out:&mut Block)->bool{
     if length(&out)!=0{return false;}
@@ -528,7 +564,10 @@ pub fn compile_prepared(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals
     // For pure scalar artifacts the existing strict absence proof applies.
     // Backing imports are neither heap-free nor effect-free proofs; body and
     // exact signature restrictions are checked separately by the caller.
-    if imports==0&&!pure_scalar_wasm(&out){return 104;}
+    if imports==0{
+        if !pure_scalar_wasm(&out){return 104;}
+        return final_function_requirements(&s,&symbols,&sigs,&out);
+    }
     return 0;
 }
 

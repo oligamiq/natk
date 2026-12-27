@@ -1603,3 +1603,46 @@ Only the necessary earlier resume remains exported. Tests compare
 the actual export count (two instead of three), real generation
 count and result; mutable or actually selected Pending choices keep
 their later continuation and runtime behavior.
+
+### Closed scalar folding and exact function-operation proof in Natk
+
+The Natk-written ordinary expression compiler uses a shared checked
+u64/bool evaluator for strict closed literal trees and existing
+continuation rematerialization. It does not treat names, opaque calls,
+awaits or owners as closed syntax. Ordinary source typing and
+emission are first performed; only an actually proven nontrapping
+closed scalar expression can have its newly emitted code and
+temporary declaration suffix explicitly truncated and replaced by
+the exact scalar constant. Checked overflow, division by zero,
+invalid dead operands and unproved runtime expressions are not
+optimized into a fabricated value. Short-circuit evaluation respects
+the original selected operand, and the same evaluator semantics are
+used for proven continuation values.
+
+Pure ordinary functions now accept function-level
+`#[require(computation,branch)]` (also `require_eliminated`) for
+these concrete operation properties. The compiler maps the actual
+source signature index to the corresponding final serialized Wasm
+function body, validates the entire pure scalar module structurally,
+and independently reads actual instruction boundaries and operands.
+It refuses retained operation evidence (status 106) and unknown or
+unresolved-call branch evidence (status 107), with the source
+attribute span, rather than publishing an unproved artifact. Actual
+direct calls retain computation; a branch request that depends on
+a retained call is conservatively unknown absent a transitive proof.
+A non-called sibling's actual computation does not contaminate the
+marked function's body. Independent standard Wasm validation remains
+required. General statement-range assertions, warning expectations,
+opaque backing and true Pending proof cases are not claimed by
+this initial function-level profile.
+
+The 652,906-byte, 23-unit source bundle (SHA-256
+`b782e388613cd7a7fa8c132af4ece704714943b02c4eeea8109354eda0b89c40`)
+compiled into identical 238,268-byte stage1/2/3 artifacts, SHA-256
+`457873eda10b12f715753d09e5b589e2ac38e33cbc630b3a89d7d81f2b80a037`.
+All twenty-six independent fixture sources compiled identically and
+ran in each stage. The actual 59-byte hard-requirement artifact for
+`2*3+36` has a sole `i64.const 42` result, and the 119-byte
+function-scoped sample with an unrelated dynamic sibling returns
+42 as well. All nine negative fixtures reject without publication,
+including actual retained computation and unresolved branch-through-call.

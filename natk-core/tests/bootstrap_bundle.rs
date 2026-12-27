@@ -1855,3 +1855,218 @@ fn selfhost_named_leaf_sequence_preserves_traps_and_rejects_unsupported_mixed_sc
         assert!(bytes.is_none(), "{source}");
     }
 }
+
+#[test]
+fn selfhost_function_operation_requirements_inspect_final_body_not_siblings() {
+    use wasmparser::{Operator, Parser, Payload};
+    let compiler = compiler();
+    let source = "#[require(computation,branch)]fn folded()->u64{(2+3)*4}fn dynamic(x:u64)->u64{x+1}fn main()->u64{return dynamic(folded());}";
+    let (status, bytes) = output(&compiler, framed(source, &[]));
+    assert_eq!(status, Value::U64(0), "{source}");
+    let bytes = bytes.unwrap();
+    assert_eq!(run(&bytes), 21);
+    let mut add_or_mul = Vec::new();
+    for p in Parser::new(0).parse_all(&bytes) {
+        if let Payload::CodeSectionEntry(b) = p.unwrap() {
+            let mut count = 0;
+            for op in b.get_operators_reader().unwrap() {
+                if matches!(op.unwrap(), Operator::I64Add | Operator::I64Mul) {
+                    count += 1;
+                }
+            }
+            add_or_mul.push(count);
+        }
+    }
+    assert_eq!(add_or_mul[0], 0);
+    assert!(
+        add_or_mul[1] > 0,
+        "dynamic sibling remains independently emitted"
+    );
+}
+
+#[test]
+fn selfhost_strict_closed_scalar_fold_eliminates_real_emitted_computations() {
+    use wasmparser::{Operator, Parser, Payload};
+    let c = compiler();
+    for (source, expected) in [
+        ("fn main()->u64{2*3+36}", 42),
+        ("fn main()->u64{((7+5)*3-2)/2%7}", 3),
+        ("fn main()->u64{(1<<64)+(8>>66)}", 3),
+        ("fn main()->u64{(~0)>>63}", 1),
+        ("fn main()->u64{18446744073709551615|0}", u64::MAX),
+        ("fn main()->u64{-0}", 0),
+    ] {
+        let (status, bytes) = output(&c, framed(source, &[]));
+        assert_eq!(status, Value::U64(0), "{source}");
+        let bytes = bytes.unwrap();
+        assert_eq!(run(&bytes), expected);
+        let mut count = 0;
+        for p in Parser::new(0).parse_all(&bytes) {
+            if let Payload::CodeSectionEntry(b) = p.unwrap() {
+                assert_eq!(b.get_locals_reader().unwrap().get_count(), 0, "{source}");
+                let ops = b
+                    .get_operators_reader()
+                    .unwrap()
+                    .into_iter()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap();
+                assert!(
+                    matches!(ops.as_slice(),[Operator::I64Const{value},Operator::End] if *value as u64==expected),
+                    "{source}: {ops:?}"
+                );
+                count += 1;
+            }
+        }
+        assert_eq!(count, 1);
+    }
+}
+
+#[test]
+fn selfhost_closed_fold_preserves_checked_traps_and_nonclosed_operands() {
+    use natk_core::{execute, load_bootstrap_artifact};
+    use wasmparser::{Operator, Parser, Payload};
+    let c = compiler();
+    for expr in [
+        "18446744073709551615+1",
+        "0-1",
+        "18446744073709551615*2",
+        "1/0",
+        "1%0",
+        "-1",
+    ] {
+        let source = format!("fn main()->u64{{{expr}}}");
+        let (status, bytes) = output(&c, framed(&source, &[]));
+        assert_eq!(status, Value::U64(0), "{source}");
+        let bytes = bytes.unwrap();
+        assert!(
+            execute(&load_bootstrap_artifact(bytes).unwrap(), 100_000).is_err(),
+            "{source}"
+        );
+    }
+    let source = "fn flag()->bool{(true&&false)||!false} fn main()->u64{if flag(){return 42;}else{return 0;}}";
+    let (status, bytes) = output(&c, framed(source, &[]));
+    assert_eq!(status, Value::U64(0));
+    let bytes = bytes.unwrap();
+    assert_eq!(run(&bytes), 42);
+    let ops = Parser::new(0)
+        .parse_all(&bytes)
+        .find_map(|p| match p.unwrap() {
+            Payload::CodeSectionEntry(b) => Some(
+                b.get_operators_reader()
+                    .unwrap()
+                    .into_iter()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap(),
+            ),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        matches!(
+            ops.as_slice(),
+            [Operator::I32Const { value: 1 }, Operator::End]
+        ),
+        "{ops:?}"
+    );
+    let dynamic = "fn main()->u64{let x:u64=2;let b:bool=false&&((x/0)>0);return x*21;}";
+    let (status, bytes) = output(&c, framed(dynamic, &[]));
+    assert_eq!(status, Value::U64(0));
+    let bytes = bytes.unwrap();
+    assert_eq!(run(&bytes), 42);
+    assert!(Parser::new(0).parse_all(&bytes).any(|p| {
+        match p.unwrap() {
+            Payload::CodeSectionEntry(b) => b
+                .get_operators_reader()
+                .unwrap()
+                .into_iter()
+                .any(|op| matches!(op.unwrap(), Operator::I64DivU)),
+            _ => false,
+        }
+    }));
+    for invalid in [
+        "fn main()->u64{let b:bool=false&&missing;return 0;}",
+        "fn main()->u64{let b:bool=false&&(true+false);return 0;}",
+    ] {
+        let (status, bytes) = output(&c, framed(invalid, &[]));
+        assert_ne!(status, Value::U64(0), "{invalid}");
+        assert!(bytes.is_none());
+    }
+}
+
+#[test]
+fn selfhost_hard_operation_requirements_reject_retained_or_unsupported_evidence() {
+    let compiler = compiler();
+    // All supported operation failures must identify the original annotation
+    // extent and leave no published artifact.
+    for source in [
+        "#[require(computation)]fn f(x:u64)->u64{x+1}fn main()->u64{f(41)}",
+        "#[require(branch)]fn f(x:u64)->u64{x+1}fn main()->u64{f(41)}",
+        "#[require(branch)]fn main()->u64{if true{return 42;}else{return 0;}}",
+        "#[require(computation)]fn main()->u64{return 42;}",
+        "#[require(computation)]fn main()->u64{18446744073709551615+1}",
+        "#[require(computation)]fn f()->u64{4}#[require(computation)]fn main()->u64{f()}",
+    ] {
+        let bundle = framed(source, &[]);
+        let (status, bytes) = output(&compiler, bundle.clone());
+        let Value::U64(code) = status else {
+            panic!("invalid status")
+        };
+        assert_eq!(code & 1023, 106, "{source}: {code}");
+        let start = ((code >> 10) & ((1 << 27) - 1)) as usize;
+        let end = (code >> 37) as usize;
+        assert!(
+            bundle[start..end].starts_with(b"#[require("),
+            "{source}: {start}..{end}"
+        );
+        assert!(bytes.is_none(), "{source}");
+    }
+    let opaque = "#[require(branch)]fn f()->u64{g()}fn g()->u64{if true{return 1;}else{return 2;}}fn main()->u64{f()}";
+    let (status, bytes) = output(&compiler, framed(opaque, &[]));
+    let Value::U64(code) = status else {
+        panic!("invalid status")
+    };
+    assert_eq!(code & 1023, 107, "{opaque}");
+    assert!(bytes.is_none());
+    for source in [
+        "#[require(call)]fn main()->u64{42}",
+        "#[expect(computation)]fn main()->u64{42}",
+        "#[require(unrecognized)]fn main()->u64{42}",
+        "fn main()->u64{#[require(computation)]let x:u64=42;return x;}",
+        "#[require(computation)]async fn main()->u64{return await test::pending_once(42);}",
+    ] {
+        let (status, bytes) = output(&compiler, framed(source, &[]));
+        assert_ne!(status, Value::U64(0), "{source}");
+        assert!(bytes.is_none());
+    }
+}
+#[test]
+fn selfhost_hard_operation_requirements_admit_only_actual_eliminated_body_ops() {
+    let compiler = compiler();
+    for (source, value) in [
+        ("#[require(computation,branch)]fn main()->u64{42}", 42),
+        (
+            "fn dynamic(x:u64)->u64{x+1}#[require_eliminated(computation,branch)]fn folded()->u64{(6*7)+0}fn main()->u64{folded()}",
+            42,
+        ),
+        (
+            "#[require(branch)]fn f(x:u64)->u64{x&63}fn main()->u64{f(42)}",
+            42,
+        ),
+        (
+            "#[require(computation,branch)]fn flag()->bool{(true&&false)||!false}fn main()->u64{if flag(){return 42;}else{return 0;}}",
+            42,
+        ),
+        (
+            "#[require(no_alloc,branch)]#[require(computation,no_suspend)]fn main()->u64{6*7}",
+            42,
+        ),
+        (
+            "#[require(computation,branch)]async fn f()->u64{42}async fn main()->u64{return await f();}",
+            42,
+        ),
+    ] {
+        let (status, bytes) = output(&compiler, framed(source, &[]));
+        assert_eq!(status, Value::U64(0), "{source}");
+        assert_eq!(run(&bytes.unwrap()), value);
+    }
+}

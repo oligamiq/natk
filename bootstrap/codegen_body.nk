@@ -25,7 +25,12 @@ use bootstrap::syntax::block;
 use bootstrap::syntax::type_parse;
 use bootstrap::syntax::empty;
 use bootstrap::semantic::CheckResult;
-use bootstrap::semantic::number_value;
+use bootstrap::semantic::ScalarConstant;
+use bootstrap::semantic::constant_unknown;
+use bootstrap::semantic::constant_literal;
+use bootstrap::semantic::constant_unary;
+use bootstrap::semantic::constant_decisive;
+use bootstrap::semantic::constant_binary;
 use bootstrap::type_checker::typed_span;
 use bootstrap::type_checker::grouped_expression;
 use bootstrap::type_checker::awaited_function;
@@ -321,75 +326,37 @@ pub fn emit_terminal_pending(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,l
 // Known immutable scalar metadata is entirely compile-time, indexed by
 // reserved binding field9. The ordinary initializer is always typechecked and
 // emitted first. These exact values can be rebuilt after real completion.
-#[copy]
-struct RematValue{ty:u64,value:u64}
-fn remat_unknown()->RematValue{return RematValue{ty:0,value:0};}
-fn remat_u(v:u64)->RematValue{return RematValue{ty:1,value:v};}
-fn remat_b(v:bool)->RematValue{
-    if v{return RematValue{ty:2,value:1};}
-    return RematValue{ty:2,value:0};
-}
-fn remat_local_value(locals:&Block,states:&Block,row:u64)->RematValue{
-    if row==missing()||local_state(&locals,row)!=1||local_mutable(&locals,row)!=0||local_mode(&locals,row)!=0||local_noncopy(&locals,row)!=0{return remat_unknown();}
+fn remat_local_value(locals:&Block,states:&Block,row:u64)->ScalarConstant{
+    if row==missing()||local_state(&locals,row)!=1||local_mutable(&locals,row)!=0||local_mode(&locals,row)!=0||local_noncopy(&locals,row)!=0{return constant_unknown();}
     let marker:u64=local_constant(&locals,row);
-    if marker==0||marker==missing(){return remat_unknown();}
+    if marker==0||marker==missing(){return constant_unknown();}
     let at:u64=marker-1;
-    if at>=length(&states)||length(&states)-at<2{return remat_unknown();}
+    if at>=length(&states)||length(&states)-at<2{return constant_unknown();}
     let ty:u64=local_type(&locals,row);
-    if (ty!=1&&ty!=2)||read_word(&states,at)!=ty{return remat_unknown();}
+    if (ty!=1&&ty!=2)||read_word(&states,at)!=ty{return constant_unknown();}
     match get(&states,at+1){
-        Word::Ok(v)=>{if ty==2&&v>1{return remat_unknown();}return RematValue{ty:ty,value:v};},
-        Word::Err(e)=>{return remat_unknown();},
+        Word::Ok(v)=>{if ty==2&&v>1{return constant_unknown();}return ScalarConstant{ty:ty,value:v};},
+        Word::Err(e)=>{return constant_unknown();},
     }
 }
-fn remat_eval_span(s:&Input,locals:&Block,states:&Block,a:u64,b:u64)->RematValue{
+fn remat_eval_span(s:&Input,locals:&Block,states:&Block,a:u64,b:u64)->ScalarConstant{
     match expression(&s,a,1,b){
-        Parse::Ok(n)=>{if n.start!=a||n.end!=b{return remat_unknown();}return remat_eval(&s,&locals,&states,n);},
-        Parse::Err(e)=>{return remat_unknown();},
+        Parse::Ok(n)=>{if n.start!=a||n.end!=b{return constant_unknown();}return remat_eval(&s,&locals,&states,n);},
+        Parse::Err(e)=>{return constant_unknown();},
     }
 }
-fn remat_eval(s:&Input,locals:&Block,states:&Block,n:ExprNode)->RematValue{
-    if n.kind==1{let r:CheckResult=number_value(&s,n.start,n.end);if r.code==0{return remat_u(r.value);}return remat_unknown();}
-    if n.kind==4&&n.op<=1{return remat_b(n.op==1);}
+fn remat_eval(s:&Input,locals:&Block,states:&Block,n:ExprNode)->ScalarConstant{
+    if n.kind==1||n.kind==4{return constant_literal(&s,n);}
     if n.kind==3{let row:u64=find_local(&s,&locals,n.start,n.end);return remat_local_value(&locals,&states,row);}
     if n.kind==6{return remat_eval_span(&s,&locals,&states,n.left_start,n.left_end);}
-    if n.kind!=7&&n.kind!=8{return remat_unknown();}
-    let a:RematValue=remat_eval_span(&s,&locals,&states,n.left_start,n.left_end);
-    if a.ty==0{return remat_unknown();}
-    if n.kind==7{
-        if n.op==45&&a.ty==1&&a.value==0{return remat_u(0);}
-        if n.op==33&&a.ty==2{return remat_b(a.value==0);}
-        if (n.op==33||n.op==126)&&a.ty==1{return remat_u(a.value^missing());}
-        return remat_unknown();
-    }
-    if n.op==9766&&a.ty==2&&a.value==0{return remat_b(false);}
-    if n.op==31868&&a.ty==2&&a.value==1{return remat_b(true);}
-    let b:RematValue=remat_eval_span(&s,&locals,&states,n.right_start,n.right_end);
-    if a.ty!=b.ty||b.ty==0{return remat_unknown();}
-    if n.op==15677{return remat_b(a.value==b.value);}
-    if n.op==15649{return remat_b(a.value!=b.value);}
-    if a.ty==2{
-        if n.op==9766{return remat_b(a.value==1&&b.value==1);}
-        if n.op==31868{return remat_b(a.value==1||b.value==1);}
-        return remat_unknown();
-    }
-    if a.ty!=1{return remat_unknown();}
-    let x:u64=a.value;let y:u64=b.value;let op:u64=n.op;
-    if op==43{if x<=missing()-y{return remat_u(x+y);}return remat_unknown();}
-    if op==45{if x>=y{return remat_u(x-y);}return remat_unknown();}
-    if op==42{if y==0{return remat_u(0);}if x<=missing()/y{return remat_u(x*y);}return remat_unknown();}
-    if op==47{if y!=0{return remat_u(x/y);}return remat_unknown();}
-    if op==37{if y!=0{return remat_u(x%y);}return remat_unknown();}
-    if op==38{return remat_u(x&y);}
-    if op==124{return remat_u(x|y);}
-    if op==94{return remat_u(x^y);}
-    if op==15420{return remat_u(x<<(y&63));}
-    if op==15934{return remat_u(x>>(y&63));}
-    if op==60{return remat_b(x<y);}
-    if op==62{return remat_b(x>y);}
-    if op==15676{return remat_b(x<=y);}
-    if op==15678{return remat_b(x>=y);}
-    return remat_unknown();
+    if n.kind!=7&&n.kind!=8{return constant_unknown();}
+    let a:ScalarConstant=remat_eval_span(&s,&locals,&states,n.left_start,n.left_end);
+    if a.ty==0{return constant_unknown();}
+    if n.kind==7{return constant_unary(n.op,a);}
+    let decisive:ScalarConstant=constant_decisive(n.op,a);
+    if decisive.ty!=0{return decisive;}
+    let b:ScalarConstant=remat_eval_span(&s,&locals,&states,n.right_start,n.right_end);
+    return constant_binary(n.op,a,b);
 }
 fn tracked_flat_stmt(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,owner:u64,base:u64,decl_start:u64,n:SyntaxNode)->CheckResult{
     let before:u64=length(&states);
@@ -399,13 +366,13 @@ fn tracked_flat_stmt(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&m
     if n.kind!=31||n.aux!=0{return r;}
     let row:u64=find_local(&s,&locals,n.name_start,n.name_end);
     if row==missing()||local_mutable(&locals,row)!=0||local_mode(&locals,row)!=0||local_noncopy(&locals,row)!=0{return r;}
-    let v:RematValue=remat_eval_span(&s,&locals,&states,n.body_start,n.body_end);
+    let v:ScalarConstant=remat_eval_span(&s,&locals,&states,n.body_start,n.body_end);
     if v.ty==0||v.ty!=local_type(&locals,row){return r;}
     if !capture_word(&mut states,v.ty)||!capture_word(&mut states,v.value)||!mark_local_constant(&mut locals,row,before){return bad(11,n.start,n.end);}
     return r;
 }
 fn restore_remat_value(locals:&Block,states:&Block,code:&mut Block,row:u64)->bool{
-    let v:RematValue=remat_local_value(&locals,&states,row);
+    let v:ScalarConstant=remat_local_value(&locals,&states,row);
     if v.ty==0{return true;}
     if v.ty==1{if !i64_const(&mut code,v.value){return false;}}
     else{if !i32_const(&mut code,v.value){return false;}}
@@ -1119,7 +1086,7 @@ fn tail_transfer(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut B
                 if track{
                     // Provenance describes only already-evaluated scalar
                     // operands. It must never replace their original evaluation.
-                    let known:RematValue=remat_eval_span(&s,&locals,&states,a.start,a.end);
+                    let known:ScalarConstant=remat_eval_span(&s,&locals,&states,a.start,a.end);
                     if known.ty!=0&&known.ty!=ty{return bad(5,a.start,a.end);}
                     if !capture_word(&mut states,known.ty)||!capture_word(&mut states,known.value){return bad(11,a.start,a.end);}
                 }
