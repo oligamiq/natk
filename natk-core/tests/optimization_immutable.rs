@@ -129,3 +129,62 @@ fn known_ready_final_choice_after_real_pending_has_no_unused_resume_stage() {
         assert_eq!((v, r.pending, r.resumes), (Value::U64(99), 2, 2));
     }
 }
+
+#[test]
+fn selected_static_pending_tail_keeps_one_real_interest_without_dynamic_choice() {
+    use natk_core::execute_with_report;
+    for source in [
+        "async fn main()->u64{if true{return await test::pending_once(42);}else{return 99;}}",
+        "async fn main()->u64{if false{return 99;}else{return await test::pending_once(42);}}",
+        "async fn main()->u64{if true{return await test::pending_once(42);}else{return await test::pending_once(99);}}",
+        "async fn main()->u64{let base:u64=6;let choose:bool=base==6;if choose{return await test::pending_once(42);}else{return 99;}}",
+    ] {
+        let a = compile(source).unwrap();
+        verify_artifact(&a).unwrap();
+        let (v, r) = execute_with_report(&a, 100_000).unwrap();
+        assert_eq!((v, r.pending, r.resumes), (Value::U64(42), 1, 1));
+        let calls: Vec<_> = Parser::new(0)
+            .parse_all(a.wasm())
+            .filter_map(|p| match p.unwrap() {
+                Payload::CodeSectionEntry(body) => Some(
+                    body.get_operators_reader()
+                        .unwrap()
+                        .into_iter()
+                        .collect::<Result<Vec<_>, _>>()
+                        .unwrap(),
+                ),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert!(
+            !calls
+                .iter()
+                .any(|op| matches!(op, Operator::If { .. } | Operator::Else))
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|op| matches!(op, Operator::Call { function_index: 0 }))
+                .count(),
+            1
+        );
+        let proof = compile(&format!("#[require_eliminated(branch)]{source}")).unwrap();
+        assert_eq!(
+            proof.optimization_report()[0].status,
+            OptimizationStatus::Verified
+        );
+        assert!(compile(&format!("#[require(no_suspend)]{source}")).is_err());
+    }
+    assert!(
+        compile(
+            "async fn main()->u64{if true{return await test::pending_once(42);}else{return false;}}"
+        )
+        .is_err()
+    );
+    let trap = compile(
+        "async fn main()->u64{if true{return await test::pending_once(1/0);}else{return 99;}}",
+    )
+    .unwrap();
+    assert!(execute_with_report(&trap, 100_000).is_err());
+}

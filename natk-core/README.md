@@ -1646,3 +1646,13 @@ ran in each stage. The actual 59-byte hard-requirement artifact for
 function-scoped sample with an unrelated dynamic sibling returns
 42 as well. All nine negative fixtures reject without publication,
 including actual retained computation and unresolved branch-through-call.
+
+A literal or proven immutable terminal choice that actually selects
+Pending is no longer mistaken for pure Ready lowering or left as an
+unnecessary dynamic optional choice. Rust verifies both source arms
+and the typed selection, then keeps only the protected selected host
+interest. The final artifact lacks the unselected conditional
+instructions and verifies the hard branch-elimination property,
+while the real pending/resume effect remains and a hard no-suspend
+requirement still fails. Invalid dead arms and selected argument
+traps remain checked.

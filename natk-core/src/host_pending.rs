@@ -779,6 +779,7 @@ struct TailBranch<'a, 'src> {
     yes: &'a Spanned<Expr<'src>>,
     no: &'a Spanned<Expr<'src>>,
     optional: bool,
+    selected: Option<bool>,
 }
 fn direct_return<'a, 'src>(b: &'a Block<'src>) -> Option<&'a Spanned<Expr<'src>>> {
     if b.tail.is_some() {
@@ -854,11 +855,6 @@ fn tail_branch<'a, 'src>(f: &'a Function<'src>) -> Option<TailBranch<'a, 'src>> 
     else {
         return None;
     };
-    // Leave fully constant branches to the ordinary optimizer. In particular
-    // it can prove a dead Pending branch has no residual in the pure artifact.
-    if optimization::constant(condition).is_some() {
-        return None;
-    }
     let Statement::Block(no) = &other.value else {
         return None;
     };
@@ -869,11 +865,23 @@ fn tail_branch<'a, 'src>(f: &'a Function<'src>) -> Option<TailBranch<'a, 'src>> 
     if !a && !b {
         return None;
     }
+    let selected = match optimization::constant(condition) {
+        Some(optimization::Constant::Bool(value)) => {
+            // A proven Ready arm belongs to ordinary lowering; a proven
+            // Pending arm still needs its actual host interest and token.
+            if if value { !a } else { !b } {
+                return None;
+            }
+            Some(value)
+        }
+        _ => None,
+    };
     Some(TailBranch {
         condition,
         yes,
         no,
-        optional: a != b,
+        optional: selected.is_none() && a != b,
+        selected,
     })
 }
 fn emit_tail_arm<'src>(body: &mut Body<'src, '_>, e: &Spanned<Expr<'src>>) -> CResult<()> {
@@ -988,6 +996,15 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
         })
         .collect();
     let mut branch = tail_branch(f);
+    if chain.is_empty()
+        && let Some(b) = &mut branch
+        && b.selected.is_none()
+        && let Some(taken) = immutable_prefix_bool(&statements[..statements.len() - 1], b.condition)
+        && awaited_test(if taken { b.yes } else { b.no }).is_some()
+    {
+        b.selected = Some(taken);
+        b.optional = false;
+    }
     let direct = tail_expr(f).filter(|(_, e)| awaited_test(e).is_some());
     let mut folded_final_choice = false;
     if chain.is_empty() && !splits.is_empty() && direct.is_none() {
@@ -1470,13 +1487,50 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
                 tracked_stmt(&mut body, stmt, &mut known)?;
             }
             body.no_live_owned(branch.condition.span)?;
+            if branch.selected.is_some() {
+                body.folded_scalars = Some(
+                    body.scopes[0]
+                        .iter()
+                        .filter_map(|(&name, &binding)| {
+                            known_scalar(&known, name, binding).map(|value| (binding.index, value))
+                        })
+                        .collect(),
+                );
+            }
+            let start = body.code.len();
             body.expr(branch.condition, Some(ScalarType::Bool))?;
+            if let Some(selected) = branch.selected
+                && body.constant_candidate(branch.condition)
+                    != Some(optimization::Constant::Bool(selected))
+            {
+                return fail(branch.condition.span, "unproved static Pending tail choice");
+            }
             body.push(I::If(BlockType::Empty));
+            let yes_start = body.code.len();
             emit_tail_arm(&mut body, branch.yes)?;
+            let yes_end = body.code.len();
             body.push(I::Else);
+            let no_start = body.code.len();
             emit_tail_arm(&mut body, branch.no)?;
+            let no_end = body.code.len();
             body.push(I::End);
             body.push(I::Unreachable);
+            if let Some(selected) = branch.selected {
+                // Both branches were ordinarily checked. Preserve the real
+                // selected protected host begin/result and discard only the
+                // proven unexecuted choice and its dead branch.
+                let range = if selected {
+                    yes_start..yes_end
+                } else {
+                    no_start..no_end
+                };
+                let origins: Vec<_> = body.origins.drain(range.clone()).collect();
+                let emitted: Vec<_> = body.code.drain(range).collect();
+                body.code.truncate(start);
+                body.origins.truncate(start);
+                body.code.extend(emitted);
+                body.origins.extend(origins);
+            }
             if body
                 .unresolved_pending
                 .iter()
