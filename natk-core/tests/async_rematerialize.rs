@@ -113,7 +113,8 @@ fn more_than_sixteen_proven_constants_need_no_parked_lanes_and_keep_exact_bits()
     assert_eq!((r.saved_scalar_lanes, r.restored_scalar_lanes), (0, 0));
 }
 #[test]
-fn optional_final_suffix_can_use_closed_constants_but_not_dynamic_captures() {
+fn optional_final_suffix_rematerializes_closed_constants_and_only_parks_dynamic_values_on_pending()
+{
     let src = r#"async fn main()->u64{
         let keep:u64=4+2;
         let mut answer:u64=0;
@@ -137,13 +138,19 @@ fn optional_final_suffix_can_use_closed_constants_but_not_dynamic_captures() {
             (count, count, count, 0, 0)
         );
     }
-    assert!(
-        compile(
-            &src.replace("let keep:u64=4+2;", "")
-                .replace("if choice==1", "let keep:u64=choice+5;if choice==1")
-        )
-        .is_err()
-    );
+    let dynamic = src
+        .replace("let keep:u64=4+2;", "")
+        .replace("if choice==1", "let keep:u64=choice+5;if choice==1");
+    for (choice, value, count, lanes) in [(1, 42, 2, 1), (0, 7, 1, 0)] {
+        let a = compile(&dynamic.replace("pending_once(1)", &format!("pending_once({choice})")))
+            .unwrap();
+        let (v, r) = execute_with_report(&a, 100_000).unwrap();
+        assert_eq!(v, Value::U64(value));
+        assert_eq!(
+            (r.pending, r.saved_scalar_lanes, r.restored_scalar_lanes),
+            (count, lanes, lanes)
+        );
+    }
 }
 #[test]
 fn constant_tracking_never_reuses_a_caller_name_in_tail_frame() {

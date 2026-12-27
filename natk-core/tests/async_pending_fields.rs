@@ -165,17 +165,33 @@ fn thirty_two_dynamic_fields_sparse_capture_two_true_lanes_and_reject_seventeen(
     assert!(compile(&bad).is_err());
 }
 #[test]
-fn optional_final_accepts_only_dead_old_fields_and_noncopy_stays_whole() {
+fn optional_final_captures_only_live_old_fields_and_noncopy_stays_whole() {
     for choice in [1, 0] {
         let source = format!(
-            "{PREFIX} async fn main()->u64{{let mut p:Pair=Pair{{a:3,b:4}};let mut answer:u64=0;let flag=await test::pending_once({choice});if flag==1{{answer=await test::pending_once(40);}}else{{answer=6;}}p.a=answer;p.b=2;return p.a+p.b;}}"
+            "#[copy] struct Pair{{a:u64,b:u64}} async fn main()->u64{{let mut p:Pair=Pair{{a:3,b:4}};let mut answer:u64=0;let flag=await test::pending_once({choice});if flag==1{{answer=await test::pending_once(40);}}else{{answer=6;}}p.a=answer;p.b=2;return p.a+p.b;}}"
         );
         let a = compile(&source).unwrap();
         let (v, r) = execute_with_report(&a, 100_000).unwrap();
         assert_eq!(v, Value::U64(if choice == 1 { 42 } else { 8 }));
         assert_eq!((r.saved_scalar_lanes, r.restored_scalar_lanes), (0, 0));
-        assert!(compile(&source.replace("p.b=2;", "")).is_err());
-        assert!(compile(&source.replace("p.a=answer;p.b=2;", "p.a=p.b;p.b=answer;")).is_err());
+        for (modified, expected) in [
+            (
+                source.replace("p.b=2;", ""),
+                if choice == 1 { 44 } else { 10 },
+            ),
+            (
+                source.replace("p.a=answer;p.b=2;", "p.a=p.b;p.b=answer;"),
+                if choice == 1 { 44 } else { 10 },
+            ),
+        ] {
+            let (v, r) = execute_with_report(&compile(&modified).unwrap(), 100_000).unwrap();
+            assert_eq!(v, Value::U64(expected));
+            let lanes = if choice == 1 { 2 } else { 1 };
+            assert_eq!(
+                (r.saved_scalar_lanes, r.restored_scalar_lanes),
+                (lanes, lanes)
+            );
+        }
         let overwrite =
             compile(&source.replace("p.a=answer;p.b=2;", "p.a=answer;p.b=p.a;")).unwrap();
         let (v, r) = execute_with_report(&overwrite, 100_000).unwrap();

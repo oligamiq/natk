@@ -160,9 +160,6 @@ fn optional_final_shape_rejects_capture_owner_later_await_and_type_mismatch() {
         SOURCE.replace("answer:u64=99", "answer:bool=true"),
         SOURCE.replace("answer=6;", "answer=false;"),
         SOURCE.replace("answer=6;", "choice=6;"),
-        SOURCE
-            .replace("if choice==1", "let keep:u64=choice+2;if choice==1")
-            .replace("return result;", "return result+keep;"),
         SOURCE.replace(
             "return result;",
             "let later:u64=await test::pending_once(result);return later;",

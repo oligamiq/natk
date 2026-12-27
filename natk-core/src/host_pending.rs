@@ -1,7 +1,7 @@
 //! One genuine asynchronous interest with an explicit finite live-scalar
 //! continuation. This local-liveness slice supports sequential top-level
 //! awaited test operations, same-target two-Pending branch joins, and a
-//! zero-capture final Ready/Pending assignment with a pure scalar suffix
+//! final Ready/Pending assignment with a pure scalar suffix
 //! in a finite u64 function. All
 //! source statements go through the ordinary typed Body lowering. Unsupported
 //! effects/control-flow are errors, never fabricated Ready results.
@@ -122,6 +122,7 @@ fn restore_constants<'src>(
 struct OptionalBindings<'src> {
     bindings: Vec<(&'src str, Binding)>,
     rematerialized: Rematerialized<'src>,
+    captures: Vec<Capture>,
 }
 
 struct PendingBinding<'a, 'src> {
@@ -422,6 +423,7 @@ fn emit_pure_suffix<'src>(
     body: &mut Body<'src, '_>,
     suffix: &PureSuffix<'_, 'src>,
     tagged_ready: bool,
+    terminal_return: bool,
 ) -> CResult<()> {
     for stmt in suffix.prefix {
         if let Statement::Assign { target, .. } = &stmt.value
@@ -448,7 +450,9 @@ fn emit_pure_suffix<'src>(
     }
     body.expr(suffix.result, Some(ScalarType::U64))?;
     body.no_live_owned(suffix.result.span)?;
-    body.push(I::Return);
+    if terminal_return {
+        body.push(I::Return);
+    }
     Ok(())
 }
 
@@ -458,13 +462,25 @@ fn emit_optional_arm<'src>(
     branch: &OptionalBranchAssignment<'_, 'src>,
     pending: bool,
     suffix: &PureSuffix<'_, 'src>,
+    captures: &[Capture],
 ) -> CResult<OwnerScopes<'src>> {
     if pending {
         let [arg] = branch.pending else {
             return fail(branch.condition.span, "pending_once takes exactly one u64");
         };
+        if !captures.is_empty() && !pure_suffix_expr(&arg.value) {
+            return fail(arg.span, "nonzero optional frame requires pure argument");
+        }
         body.push(I::I64Const(1));
+        if !captures.is_empty() {
+            body.push(I::Block(BlockType::Result(ValType::I64)));
+            body.depth += 1;
+        }
         body.expr(arg, Some(ScalarType::U64))?;
+        if !captures.is_empty() {
+            body.depth -= 1;
+            body.push(I::End);
+        }
         if body.active_transfers != 0 {
             return fail(
                 arg.span,
@@ -472,11 +488,21 @@ fn emit_optional_arm<'src>(
             );
         }
         body.no_live_owned(arg.span)?;
-        body.push(I::Call(0));
+        for capture in captures {
+            for &lane in &capture.lanes {
+                body.push(I::LocalGet(capture.binding.index + lane));
+            }
+        }
+        body.push(I::Call(if captures.is_empty() { 0 } else { 2 }));
         body.push(I::Return);
         Ok(body.scopes.clone())
     } else {
         let binding = body.lookup(branch.target.value, branch.target.span)?;
+        if !captures.is_empty() {
+            body.push(I::I64Const(0));
+            body.push(I::Block(BlockType::Result(ValType::I64)));
+            body.depth += 1;
+        }
         body.expr(branch.ready, Some(ScalarType::U64))?;
         if body.active_transfers != 0 {
             return fail(
@@ -486,7 +512,12 @@ fn emit_optional_arm<'src>(
         }
         body.store(binding.index, binding.ty);
         let state = body.scopes.clone();
-        emit_pure_suffix(body, suffix, true)?;
+        emit_pure_suffix(body, suffix, captures.is_empty(), captures.is_empty())?;
+        if !captures.is_empty() {
+            body.depth -= 1;
+            body.push(I::End);
+            body.push(I::Return);
+        }
         Ok(state)
     }
 }
@@ -495,6 +526,7 @@ fn emit_optional_branch<'src>(
     branch: &OptionalBranchAssignment<'_, 'src>,
     suffix: &PureSuffix<'_, 'src>,
     known: &KnownScalars<'src>,
+    allow_frame: bool,
 ) -> CResult<OptionalBindings<'src>> {
     let binding = body.lookup(branch.target.value, branch.target.span)?;
     require_type(branch.target.span, binding.ty, ScalarType::U64)?;
@@ -513,15 +545,53 @@ fn emit_optional_branch<'src>(
         );
     }
     let entry = body.scopes.clone();
+    let mut bindings: Vec<_> = entry[0].iter().map(|(&name, &b)| (name, b)).collect();
+    bindings.sort_by_key(|(_, b)| b.index);
+    let mut live = suffix_live(suffix.prefix, Some(suffix.result))?;
+    live.remove(branch.target.value);
+    let captures: Vec<_> = bindings
+        .iter()
+        .filter_map(|&(name, b)| {
+            let lanes = capture_lanes(body, &live, known, name, b);
+            (!lanes.is_empty()).then_some(Capture { binding: b, lanes })
+        })
+        .collect();
+    let width: usize = captures.iter().map(|c| c.lanes.len()).sum();
+    if bindings.iter().any(|(_, b)| {
+        b.borrowed.is_some()
+            || (width > 0 && (body.noncopy(b.ty) || matches!(b.ty, ScalarType::Resource(_))))
+    }) {
+        return fail(
+            branch.condition.span,
+            "optional continuation requires ordinary Copy values",
+        );
+    }
+    if width > MAX_LIVE {
+        return fail(
+            branch.condition.span,
+            "explicit optional continuation exceeds 16 live scalar lanes",
+        );
+    }
+    if width > 0
+        && (!allow_frame
+            || branch.selects_pending().is_some()
+            || !pure_suffix_expr(&branch.ready.value)
+            || !pure_suffix_expr(&branch.condition.value))
+    {
+        return fail(
+            branch.condition.span,
+            "nonzero optional continuation requires direct dynamic main without input or synchronous helpers",
+        );
+    }
     body.push(I::If(BlockType::Empty));
     body.depth += 1;
     let then_start = body.code.len();
-    let yes = emit_optional_arm(body, branch, branch.pending_when_true, suffix)?;
+    let yes = emit_optional_arm(body, branch, branch.pending_when_true, suffix, &captures)?;
     let then_end = body.code.len();
     body.scopes = entry;
     body.push(I::Else);
     let else_start = body.code.len();
-    let no = emit_optional_arm(body, branch, !branch.pending_when_true, suffix)?;
+    let no = emit_optional_arm(body, branch, !branch.pending_when_true, suffix, &captures)?;
     let else_end = body.code.len();
     body.depth -= 1;
     body.push(I::End);
@@ -544,18 +614,6 @@ fn emit_optional_branch<'src>(
         body.push(I::Unreachable);
     }
     body.scopes = if branch.pending_when_true { yes } else { no };
-    let mut bindings: Vec<_> = body.scopes[0].iter().map(|(&name, &b)| (name, b)).collect();
-    bindings.sort_by_key(|(_, b)| b.index);
-    let mut live = suffix_live(suffix.prefix, Some(suffix.result))?;
-    live.remove(branch.target.value);
-    if bindings.iter().any(|(name, b)| {
-        b.borrowed.is_some() || !capture_lanes(body, &live, known, name, *b).is_empty()
-    }) {
-        return fail(
-            branch.condition.span,
-            "optional final Pending branch requires zero continuation lanes",
-        );
-    }
     if bindings.iter().any(|(_, b)| b.ty.layout().is_empty()) {
         return fail(
             branch.condition.span,
@@ -576,6 +634,7 @@ fn emit_optional_branch<'src>(
     Ok(OptionalBindings {
         bindings,
         rematerialized,
+        captures,
     })
 }
 
@@ -1200,15 +1259,50 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
             let OptionalBindings {
                 bindings,
                 rematerialized,
-            } = emit_optional_branch(&mut body, plan, &suffix, &known)?;
-            // All prior values are dead here; the actual Pending result
-            // defines the target and the lexical declarations alone survive.
+                captures,
+            } = emit_optional_branch(
+                &mut body,
+                plan,
+                &suffix,
+                &known,
+                chain.is_empty() && !prep.input && prep.next_function == 2,
+            )?;
+            let stage = stage_count - 1;
+            let mut captured = HashMap::new();
+            let mut offset = 1u32;
+            for capture in &captures {
+                for &lane in &capture.lanes {
+                    let old = capture.binding.index + lane;
+                    if captured.insert(old, offset).is_some() {
+                        return fail(plan.target.span, "duplicate optional continuation lane");
+                    }
+                    if capture.binding.ty.layout()[lane as usize] == ValType::I32 {
+                        masks[stage] |= 1 << (offset - 1);
+                    }
+                    offset += 1;
+                }
+            }
+            widths[stage] = (offset - 1) as u8;
             bodies.push(body.finish());
             let mut terminal = Body::new(sigs, &enums, Some(ScalarType::U64));
             terminal.is_async = true;
-            terminal.params = 1;
+            terminal.params = offset;
+            let mut restores = Vec::new();
             for (name, b) in bindings {
-                let index = terminal.fresh_local(b.ty);
+                let width = b.ty.layout().len() as u32;
+                let index = if let Some(first) = captured.get(&b.index).copied().filter(|&first| {
+                    (0..width).all(|lane| captured.get(&(b.index + lane)) == Some(&(first + lane)))
+                }) {
+                    first
+                } else {
+                    let local = terminal.fresh_local(b.ty);
+                    for lane in 0..width {
+                        if let Some(&param) = captured.get(&(b.index + lane)) {
+                            restores.push((param, local + lane));
+                        }
+                    }
+                    local
+                };
                 terminal.bind(
                     &Spanned {
                         value: name,
@@ -1221,8 +1315,12 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
             terminal.push(I::Call(1));
             let binding = terminal.lookup(plan.target.value, plan.target.span)?;
             terminal.store(binding.index, binding.ty);
+            for (param, local) in restores {
+                terminal.push(I::LocalGet(param));
+                terminal.push(I::LocalSet(local));
+            }
             restore_constants(&mut terminal, &rematerialized, plan.target.span)?;
-            emit_pure_suffix(&mut terminal, &suffix, false)?;
+            emit_pure_suffix(&mut terminal, &suffix, false, true)?;
             bodies.push(terminal.finish());
         } else if let Some(branch) = branch {
             // A single final dynamic choice; both outcomes are typed before
@@ -1319,14 +1417,28 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
         }
         let count = stage_count;
         let i = ValType::I64;
+        let frame = optional_final && widths[count - 1] > 0;
+        if frame {
+            let mut params = vec![i];
+            params.extend(lane_types(widths[count - 1], masks[count - 1]));
+            prep.types.ty().function(params, [i]);
+            prep.imports
+                .import(ABI, "begin_final", wasm_encoder::EntityType::Function(1));
+            prep.next_type += 1;
+            prep.next_function += 1;
+        }
         let mut start = vec![i; 2];
-        start.extend(lane_types(widths[0], masks[0]));
+        if !(frame && count == 1) {
+            start.extend(lane_types(widths[0], masks[0]));
+        }
         prep.types.ty().function([], start);
         for (stage, &live) in widths[..count].iter().enumerate() {
             let results = if stage + 1 < count {
                 {
                     let mut v = vec![i; 2];
-                    v.extend(lane_types(widths[stage + 1], masks[stage + 1]));
+                    if !(frame && stage + 2 == count) {
+                        v.extend(lane_types(widths[stage + 1], masks[stage + 1]));
+                    }
                     v
                 }
             } else {
@@ -1351,14 +1463,21 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
             prep.code.function(body);
         }
         let input = prep.input;
-        let helpers =
-            u16::try_from(prep.next_function - (if input { 6 } else { 2 })).map_err(|_| {
-                Diagnostic {
-                    phase: Phase::Type,
-                    span: item_span,
-                    message: "too many synchronous helpers".into(),
-                }
-            })?;
+        let helpers = u16::try_from(
+            prep.next_function
+                - (if input {
+                    6
+                } else if frame {
+                    3
+                } else {
+                    2
+                }),
+        )
+        .map_err(|_| Diagnostic {
+            phase: Phase::Type,
+            span: item_span,
+            message: "too many synchronous helpers".into(),
+        })?;
         let mut module = Module::new();
         module
             .section(&prep.types)

@@ -53,6 +53,25 @@ pub(super) fn sequence_shape(
         _ => None,
     }
 }
+fn has_final_host_frame(count: usize, widths: &[u8; MAX_PENDING_STAGES], optional: bool) -> bool {
+    optional
+        && count
+            .checked_sub(1)
+            .and_then(|i| widths.get(i))
+            .is_some_and(|&n| n > 0)
+}
+fn returned_lanes(
+    count: usize,
+    widths: &[u8; MAX_PENDING_STAGES],
+    frame: bool,
+    stage: usize,
+) -> usize {
+    if frame && stage + 1 == count {
+        0
+    } else {
+        widths[stage] as usize
+    }
+}
 fn lane_types(width: u8, bools: u16) -> Vec<ValType> {
     (0..width)
         .map(|i| {
@@ -194,14 +213,28 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
 
 pub(super) fn verify_imports(bytes: &[u8], kind: HostKind) -> Result<(), String> {
     use wasmparser::{ExternalKind, Operator, Payload, TypeRef, ValType as V};
+    let shape = sequence_shape(kind);
+    let frame = shape
+        .is_some_and(|(count, widths, _, optional)| has_final_host_frame(count, &widths, optional));
+    let final_stage = shape
+        .filter(|_| frame)
+        .and_then(|(count, _, _, _)| count.checked_sub(1));
     let finite = match kind {
         HostKind::PendingSlice { input, helpers, .. }
         | HostKind::PendingSequence { input, helpers, .. } => Some((
             helpers as usize,
-            u32::from(helpers) + if input { 6 } else { 2 },
+            u32::from(helpers)
+                + if input {
+                    6
+                } else if frame {
+                    3
+                } else {
+                    2
+                },
         )),
         _ => None,
     };
+    let mut frame_calls = 0;
     let mut body_index = 0;
     let mut types = Vec::new();
     let mut imports = Vec::new();
@@ -234,8 +267,27 @@ pub(super) fn verify_imports(bytes: &[u8], kind: HostKind) -> Result<(), String>
             }
             Payload::CodeSectionEntry(body) if finite.is_some() => {
                 let (helpers, first_stage) = finite.unwrap();
+                if final_stage.is_some_and(|stage| body_index == helpers + stage) {
+                    let (count, widths, _, _) = shape.unwrap();
+                    verify_final_frame_arms(&body, widths[count - 1] as usize, count > 1)?;
+                }
                 for op in body.get_operators_reader().map_err(|e| e.to_string())? {
                     match op.map_err(|e| e.to_string())? {
+                        Operator::Call { function_index: 2 } if frame => {
+                            if !final_stage.is_some_and(|stage| body_index == helpers + stage) {
+                                return Err(
+                                    "final host frame call outside its designated stage".into()
+                                );
+                            }
+                            frame_calls += 1;
+                        }
+                        Operator::Call { function_index: 0 }
+                            if final_stage.is_some_and(|stage| body_index == helpers + stage) =>
+                        {
+                            return Err(
+                                "ordinary begin cannot start a final host-frame interest".into()
+                            );
+                        }
                         Operator::Call { function_index } if function_index >= first_stage => {
                             return Err("a finite continuation body cannot directly call a continuation entry".into());
                         }
@@ -328,13 +380,12 @@ pub(super) fn verify_imports(bytes: &[u8], kind: HostKind) -> Result<(), String>
         }
         return Ok(());
     }
-    if let Some((count, widths, bools, optional_final)) = sequence_shape(kind) {
+    if let Some((count, widths, bools, _optional_final)) = sequence_shape(kind) {
         if count == 0
             || count > MAX_PENDING_STAGES
             || widths[..count].iter().any(|n| *n > 16)
             || widths[count..].iter().any(|n| *n != 0)
             || bools[count..].iter().any(|n| *n != 0)
-            || optional_final && widths[count - 1] != 0
             || widths[..count]
                 .iter()
                 .zip(&bools)
@@ -350,7 +401,9 @@ pub(super) fn verify_imports(bytes: &[u8], kind: HostKind) -> Result<(), String>
                 .collect::<Vec<_>>()
         };
         let mut start = vec![i; 2];
-        start.extend(lanes(0));
+        if !(frame && count == 1) {
+            start.extend(lanes(0));
+        }
         let (input, helpers) = match kind {
             HostKind::PendingSlice { input, helpers, .. }
             | HostKind::PendingSequence { input, helpers, .. } => (input, helpers as usize),
@@ -361,6 +414,15 @@ pub(super) fn verify_imports(bytes: &[u8], kind: HostKind) -> Result<(), String>
             (ABI, "begin", TypeRef::Func(0)),
             (ABI, "resume", TypeRef::Func(0)),
         ];
+        if frame {
+            if input || helpers != 0 || frame_calls != 1 {
+                return Err("unsupported final host-frame authority or call count".into());
+            }
+            let mut args = vec![i];
+            args.extend(lanes(count - 1));
+            want_types.push((args, vec![i]));
+            want_imports.push((ABI, "begin_final", TypeRef::Func(1)));
+        }
         if input {
             for (name, params, results) in [
                 ("input_open", vec![], vec![i, i]),
@@ -394,7 +456,9 @@ pub(super) fn verify_imports(bytes: &[u8], kind: HostKind) -> Result<(), String>
         for (stage, _) in widths[..count].iter().enumerate() {
             let results = if stage + 1 < count {
                 let mut v = vec![i; 2];
-                v.extend(lanes(stage + 1));
+                if !(frame && stage + 2 == count) {
+                    v.extend(lanes(stage + 1));
+                }
                 v
             } else {
                 vec![i]
@@ -429,6 +493,168 @@ pub(super) fn verify_imports(bytes: &[u8], kind: HostKind) -> Result<(), String>
         return Err("unexpected typed single-interest host ABI".into());
     }
     verify_terminal_pending_code(bytes)
+}
+
+// Optional nonzero final captures travel as arguments to the one actual
+// host begin, rather than as equally wide return payloads on the Ready arm.
+// Each arm protects its status beneath an independent typed scalar block.
+fn verify_final_frame_arms(
+    body: &wasmparser::FunctionBody<'_>,
+    width: usize,
+    needs_resume: bool,
+) -> Result<(), String> {
+    use wasmparser::{BlockType as B, Operator as O};
+    let ops = body
+        .get_operators_reader()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    let mut depth = 0usize;
+    let mut last_if = None;
+    for (index, op) in ops.iter().enumerate() {
+        match op {
+            O::If { blockty } => {
+                if depth == 0 && *blockty == B::Empty {
+                    last_if = Some(index);
+                }
+                depth += 1;
+            }
+            O::Block { .. } | O::Loop { .. } => depth += 1,
+            O::End if depth > 0 => depth -= 1,
+            _ => {}
+        }
+    }
+    let start = last_if.ok_or("missing final host-frame conditional")?;
+    let prefix = &ops[..start];
+    // The final initiating continuation must settle the previous generation
+    // before any ordinary work or selection. No control transfer can bypass
+    // the protected terminal choice. Checked expression blocks/traps remain.
+    if needs_resume
+        && !matches!(
+            prefix.get(..2),
+            Some([
+                O::LocalGet { local_index: 0 },
+                O::Call { function_index: 1 }
+            ])
+        )
+    {
+        return Err(
+            "final host-frame source prefix must first settle the previous generation".into(),
+        );
+    }
+    let skip = if needs_resume { 2 } else { 0 };
+    for op in &prefix[skip..] {
+        if matches!(
+            op,
+            O::Return
+                | O::Br { .. }
+                | O::BrIf { .. }
+                | O::BrTable { .. }
+                | O::Loop { .. }
+                | O::Call { .. }
+                | O::CallIndirect { .. }
+                | O::ReturnCall { .. }
+                | O::ReturnCallIndirect { .. }
+                | O::CallRef { .. }
+                | O::ReturnCallRef { .. }
+        ) {
+            return Err("final host-frame prefix cannot bypass its terminal choice".into());
+        }
+    }
+
+    let end = ops
+        .len()
+        .checked_sub(3)
+        .ok_or("short final host-frame body")?;
+    if start >= end || !matches!(&ops[end..], [O::End, O::Unreachable, O::End]) {
+        return Err("final host-frame conditional must be terminal".into());
+    }
+    let mut depth = 0usize;
+    let mut split = None;
+    for (offset, op) in ops[start + 1..end].iter().enumerate() {
+        match op {
+            O::Block { .. } | O::If { .. } | O::Loop { .. } => depth += 1,
+            O::End => {
+                depth = depth
+                    .checked_sub(1)
+                    .ok_or("unbalanced final host-frame arm")?;
+            }
+            O::Else if depth == 0 && split.is_some() => {
+                return Err("duplicate final host-frame else".into());
+            }
+            O::Else if depth == 0 => split = Some(start + 1 + offset),
+            _ => {}
+        }
+    }
+    let split = split.ok_or("missing final host-frame Ready arm")?;
+    let yes = verify_host_frame_arm(&ops[start + 1..split], width)?;
+    let no = verify_host_frame_arm(&ops[split + 1..end], width)?;
+    if yes == no {
+        return Err("final host-frame arms must be one Ready and one Pending".into());
+    }
+    Ok(())
+}
+fn verify_host_frame_arm(ops: &[wasmparser::Operator<'_>], width: usize) -> Result<bool, String> {
+    use wasmparser::{BlockType as B, Operator as O, ValType as V};
+    let pending = match ops.first() {
+        Some(O::I64Const { value: 1 }) => true,
+        Some(O::I64Const { value: 0 }) => false,
+        _ => return Err("invalid final host-frame discriminator".into()),
+    };
+    if !matches!(
+        ops.get(1),
+        Some(O::Block {
+            blockty: B::Type(V::I64)
+        })
+    ) {
+        return Err("final host-frame result must protect its discriminator".into());
+    }
+    let mut depth = 1usize;
+    let mut index = 2;
+    while depth > 0 {
+        match ops
+            .get(index)
+            .ok_or("unterminated final host-frame result")?
+        {
+            O::If { .. } => depth += 1,
+            O::End => depth -= 1,
+            O::Call { .. }
+            | O::Block { .. }
+            | O::Loop { .. }
+            | O::Br { .. }
+            | O::BrIf { .. }
+            | O::BrTable { .. }
+            | O::Return
+            | O::ReturnCall { .. }
+            | O::CallIndirect { .. }
+            | O::ReturnCallIndirect { .. }
+            | O::CallRef { .. }
+            | O::ReturnCallRef { .. } => {
+                return Err(
+                    "unsupported effect/control in protected final host-frame result".into(),
+                );
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    let suffix = &ops[index..];
+    if pending {
+        if suffix.len() != width + 2
+            || !suffix[..width]
+                .iter()
+                .all(|o| matches!(o, O::LocalGet { .. }))
+            || !matches!(&suffix[width..], [O::Call { function_index: 2 }, O::Return])
+        {
+            return Err(
+                "final Pending frame must transfer exactly its explicit lanes and return".into(),
+            );
+        }
+    } else if !matches!(suffix, [O::Return]) {
+        return Err("final Ready arm must return without frame traffic".into());
+    }
+    Ok(pending)
 }
 
 // Independent structural check for the terminal PendingTest ABI. Only
@@ -630,7 +856,16 @@ impl Drop for Slot {
         }
     }
 }
+// A final optional interest's explicit typed continuation is installed only
+// on its Pending arm. The bounded backing is host-owned, never guest memory,
+// and consumed once together with the matching generation.
+struct FinalFrame {
+    token: i64,
+    width: usize,
+    args: [wasmi::Val; 17],
+}
 struct HostState {
+    final_frame: Option<FinalFrame>,
     input: host_input::InputOwner,
     slot: Option<Slot>,
     report: AsyncReport,
@@ -661,6 +896,7 @@ fn execute_pending(
         &engine,
         HostState {
             input: host_input::InputOwner::optional(bytes)?,
+            final_frame: None,
             slot: None,
             report: AsyncReport::default(),
         },
@@ -668,6 +904,8 @@ fn execute_pending(
     store.set_fuel(fuel).map_err(|e| e.to_string())?;
     let sequence = sequence_shape(artifact.host);
     let max_stages = sequence.map_or(1, |(count, _, _, _)| count);
+    let frame = sequence
+        .is_some_and(|(count, widths, _, optional)| has_final_host_frame(count, &widths, optional));
     let mut linker = Linker::<HostState>::new(&engine);
     linker
         .func_wrap(
@@ -676,8 +914,10 @@ fn execute_pending(
             move |mut ctx: Caller<'_, HostState>, value: i64| -> Result<i64, Error> {
                 let state = ctx.data_mut();
                 if state.slot.is_some()
+                    || state.final_frame.is_some()
                     || state.report.pending != state.report.resumes
                     || state.report.pending >= max_stages
+                    || (frame && state.report.pending + 1 == max_stages)
                 {
                     return Err(Error::new("bounded interest exhausted"));
                 }
@@ -687,6 +927,72 @@ fn execute_pending(
             },
         )
         .map_err(|e| e.to_string())?;
+    if frame {
+        let (count, widths, bools, _) = sequence.expect("finite final frame");
+        let width = widths[count - 1] as usize;
+        let mask = bools[count - 1];
+        let mut params = vec![wasmi::ValType::I64];
+        params.extend(lane_types(width as u8, mask).iter().map(|v| {
+            if *v == ValType::I32 {
+                wasmi::ValType::I32
+            } else {
+                wasmi::ValType::I64
+            }
+        }));
+        linker
+            .func_new(
+                ABI,
+                "begin_final",
+                wasmi::FuncType::new(params, [wasmi::ValType::I64]),
+                move |mut ctx: Caller<'_, HostState>,
+                      args: &[wasmi::Val],
+                      results: &mut [wasmi::Val]|
+                      -> Result<(), Error> {
+                    let state = ctx.data_mut();
+                    if state.slot.is_some()
+                        || state.final_frame.is_some()
+                        || state.report.pending != state.report.resumes
+                        || state.report.pending + 1 != count
+                        || args.len() != width + 1
+                        || results.len() != 1
+                    {
+                        return Err(Error::new("invalid final host-frame generation or width"));
+                    }
+                    let wasmi::Val::I64(value) = args[0] else {
+                        return Err(Error::new("invalid final interest value"));
+                    };
+                    let mut saved: [wasmi::Val; 17] = std::array::from_fn(|_| wasmi::Val::I64(0));
+                    let token = count as i64;
+                    saved[0] = wasmi::Val::I64(token);
+                    for (index, v) in args[1..].iter().enumerate() {
+                        let valid = if mask & (1 << index) != 0 {
+                            matches!(v, wasmi::Val::I32(0 | 1))
+                        } else {
+                            matches!(v, wasmi::Val::I64(_))
+                        };
+                        if !valid {
+                            return Err(Error::new("invalid typed final host-frame lane"));
+                        }
+                        saved[index + 1] = v.clone();
+                    }
+                    // Commit the one actual interest and its bounded frame only
+                    // after all typed arguments were checked. The worker remains
+                    // cold until the ordinary registration/recheck path.
+                    let slot = Slot::new(value as u64).map_err(Error::new)?;
+                    state.slot = Some(slot);
+                    state.final_frame = Some(FinalFrame {
+                        token,
+                        width,
+                        args: saved,
+                    });
+                    state.report.pending += 1;
+                    state.report.saved_scalar_lanes += width;
+                    results[0] = wasmi::Val::I64(token);
+                    Ok(())
+                },
+            )
+            .map_err(|e| e.to_string())?;
+    }
     linker
         .func_wrap(
             ABI,
@@ -694,6 +1000,7 @@ fn execute_pending(
             |mut ctx: Caller<'_, HostState>, token: i64| -> Result<i64, Error> {
                 let state = ctx.data_mut();
                 if token <= 0
+                    || state.final_frame.is_some()
                     || token != state.report.pending as i64
                     || state.report.resumes + 1 != state.report.pending
                 {
@@ -723,13 +1030,18 @@ fn execute_pending(
         let mut parked: [wasmi::Val; 18] = std::array::from_fn(|_| wasmi::Val::I64(0));
         let mut next: [wasmi::Val; 18] = std::array::from_fn(|_| wasmi::Val::I64(0));
         start
-            .call(&mut store, &[], &mut parked[..2 + widths[0] as usize])
+            .call(
+                &mut store,
+                &[],
+                &mut parked[..2 + returned_lanes(count, &widths, frame, 0)],
+            )
             .map_err(|e| e.to_string())?;
         for (stage, &live) in widths[..count].iter().enumerate() {
             if optional_final && stage + 1 == count && matches!(parked[0], wasmi::Val::I64(0)) {
                 let state = store.data();
                 if !state.input.settled()
                     || state.slot.is_some()
+                    || state.final_frame.is_some()
                     || state.report.pending != stage
                     || state.report.resumes != stage
                 {
@@ -750,7 +1062,21 @@ fn execute_pending(
                 if state.report.pending != stage + 1 || state.report.resumes != stage {
                     return Err("invalid pending sequence progress".into());
                 }
-                state.report.saved_scalar_lanes += live as usize;
+                let final_transfer = frame && stage + 1 == count;
+                if !final_transfer {
+                    if state.final_frame.is_some() {
+                        return Err("unexpected parked final host frame".into());
+                    }
+                    state.report.saved_scalar_lanes += live as usize;
+                } else {
+                    let saved = state
+                        .final_frame
+                        .as_ref()
+                        .ok_or("missing final host frame")?;
+                    if saved.token != stage as i64 + 1 || saved.width != live as usize {
+                        return Err("final host frame generation mismatch".into());
+                    }
+                }
                 state
                     .slot
                     .as_mut()
@@ -761,16 +1087,28 @@ fn execute_pending(
                 .get_func(&store, RESUME_NAMES[stage])
                 .ok_or("missing resume")?;
             let next_len = if stage + 1 < count {
-                2 + widths[stage + 1] as usize
+                2 + returned_lanes(count, &widths, frame, stage + 1)
             } else {
                 1
             };
-            resume
-                .call(
-                    &mut store,
-                    &parked[1..2 + live as usize],
-                    &mut next[..next_len],
+            let final_frame = if frame && stage + 1 == count {
+                Some(
+                    store
+                        .data_mut()
+                        .final_frame
+                        .take()
+                        .ok_or("missing settled final transfer frame")?,
                 )
+            } else {
+                None
+            };
+            let args = if let Some(ref saved) = final_frame {
+                &saved.args[..1 + saved.width]
+            } else {
+                &parked[1..2 + live as usize]
+            };
+            resume
+                .call(&mut store, args, &mut next[..next_len])
                 .map_err(|e| e.to_string())?;
             let state = store.data_mut();
             state.report.restored_scalar_lanes += live as usize;
@@ -782,6 +1120,7 @@ fn execute_pending(
         let state = store.data();
         if !state.input.settled()
             || state.slot.is_some()
+            || state.final_frame.is_some()
             || state.report.resumes != count
             || state.report.pending != count
         {
@@ -898,5 +1237,129 @@ mod tests {
             verify_inner(invalid.wasm(), true, 18).unwrap();
             assert!(verify_artifact(&invalid).is_err());
         }
+    }
+    fn optional_frame_artifact(choose: bool) -> Artifact {
+        optional_frame_with_prefix(choose, "")
+    }
+    fn optional_frame_with_prefix(choose: bool, prefix: &str) -> Artifact {
+        let wasm = wat::parse_str(format!(
+            r#"(module
+            (type (func (param i64) (result i64)))
+            (type (func (param i64 i64) (result i64)))
+            (type (func (result i64 i64)))
+            (type (func (param i64 i64) (result i64)))
+            (import "natk.test.v1" "begin" (func (type 0)))
+            (import "natk.test.v1" "resume" (func (type 0)))
+            (import "natk.test.v1" "begin_final" (func (type 1)))
+            (func (export "_start") (type 2) (local i64)
+              i64.const 5 local.set 0
+              {prefix}
+              i32.const {} if
+                i64.const 1 block (result i64) i64.const 37 end
+                local.get 0 call 2 return
+              else
+                i64.const 0 block (result i64) i64.const 12 end return
+              end unreachable)
+            (func (export "__natk_resume") (type 3)
+              local.get 0 call 1 local.get 1 i64.add))"#,
+            i32::from(choose)
+        ))
+        .unwrap();
+        Artifact {
+            wasm,
+            entry_type: ScalarType::U64,
+            host: HostKind::PendingSequence {
+                count: 1,
+                widths: [1, 0, 0, 0, 0, 0, 0, 0],
+                bools: [0; 8],
+                optional_final: true,
+                input: false,
+                helpers: 0,
+                inline_non_tail: false,
+            },
+            optimization: vec![],
+        }
+    }
+    #[test]
+    fn optional_final_host_frame_only_exists_when_real_pending_is_selected() {
+        let pending = optional_frame_artifact(true);
+        verify_artifact(&pending).unwrap();
+        let (v, r) = execute(&pending, 100_000).unwrap();
+        assert_eq!(v, Value::U64(42));
+        assert_eq!(
+            (
+                r.pending,
+                r.resumes,
+                r.saved_scalar_lanes,
+                r.restored_scalar_lanes
+            ),
+            (1, 1, 1, 1)
+        );
+        let ready = optional_frame_artifact(false);
+        verify_artifact(&ready).unwrap();
+        let (v, r) = execute(&ready, 100_000).unwrap();
+        assert_eq!(v, Value::U64(12));
+        assert_eq!(r, AsyncReport::default());
+    }
+    #[test]
+    fn final_host_frame_cannot_have_an_early_ready_return_bypassing_its_choice() {
+        let invalid = optional_frame_with_prefix(true, "i64.const 0 i64.const 12 return");
+        verify_inner(invalid.wasm(), true, 18).unwrap();
+        assert!(verify_artifact(&invalid).is_err());
+    }
+    #[test]
+    fn dynamic_host_frame_bool_lane_requires_normalized_bool_value() {
+        fn make(value: i32, choose: bool) -> Artifact {
+            let wasm = wat::parse_str(format!(
+                r#"(module
+                (type (func (param i64) (result i64)))
+                (type (func (param i64 i32) (result i64)))
+                (type (func (result i64 i64)))
+                (type (func (param i64 i32) (result i64)))
+                (import "natk.test.v1" "begin" (func (type 0)))
+                (import "natk.test.v1" "resume" (func (type 0)))
+                (import "natk.test.v1" "begin_final" (func (type 1)))
+                (func (export "_start") (type 2) (local i32)
+                  i32.const {value} local.set 0 i32.const {} if
+                    i64.const 1 block (result i64) i64.const 37 end
+                    local.get 0 call 2 return
+                  else
+                    i64.const 0 block (result i64) i64.const 12 end return
+                  end unreachable)
+                (func (export "__natk_resume") (type 3)
+                  local.get 0 call 1 local.get 1 if (result i64)
+                    i64.const 5 else i64.const 0 end i64.add))"#,
+                i32::from(choose)
+            ))
+            .unwrap();
+            Artifact {
+                wasm,
+                entry_type: ScalarType::U64,
+                host: HostKind::PendingSequence {
+                    count: 1,
+                    widths: [1, 0, 0, 0, 0, 0, 0, 0],
+                    bools: [1, 0, 0, 0, 0, 0, 0, 0],
+                    optional_final: true,
+                    input: false,
+                    helpers: 0,
+                    inline_non_tail: false,
+                },
+                optimization: vec![],
+            }
+        }
+        let bad = make(2, true);
+        verify_artifact(&bad).unwrap();
+        assert!(
+            execute(&bad, 100_000)
+                .unwrap_err()
+                .contains("typed final host-frame lane")
+        );
+        let (v, r) = execute(&make(2, false), 100_000).unwrap();
+        assert_eq!((v, r), (Value::U64(12), AsyncReport::default()));
+        let (v, r) = execute(&make(1, true), 100_000).unwrap();
+        assert_eq!(
+            (v, r.saved_scalar_lanes, r.restored_scalar_lanes),
+            (Value::U64(42), 1, 1)
+        );
     }
 }

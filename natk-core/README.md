@@ -1166,8 +1166,8 @@ settlement of a live owner. Bare unsupported resource layouts and borrowed
 continuations are rejected rather than manufacturing a value. Dead
 initializer evaluation (including possible checked traps) is not silently
 discarded. A dynamic conditional that returns Ready creates no new pending
-interest; its other path can perform the actual operation, preserve its generation and settle on
-resume. Actual final byte evidence identifies scalar transfer lanes;
+interest; its other path can perform the actual operation, preserve its
+generation and settle on resume. Actual final byte evidence identifies scalar transfer lanes;
 whole-function no-suspend requests across a verified fused tail chain
 are transitive. A source-local direct tail-call assertion can verify
 elimination of that call boundary while the real begin/resume operation
@@ -1176,8 +1176,7 @@ product and nominal nonCopy values are statically expanded: caller and
 callee lexical scopes are distinct, and only their live typed lanes are
 carried over a true suspension. A Copy product now contributes only the
 fields demanded by actual suffix reads across inline frames or the bounded
-sequence; assignment
-kills the overwritten field, while whole-value use retains its required
+sequence; assignment kills the overwritten field, while whole-value use retains its required
 lanes. A sparse product reconstructs only its actual captured scalar lanes
 in ordinary Wasm locals, with no additional host or guest storage. There
 is no extra coroutine stack for the expanded call. A real authorized Input
@@ -1197,8 +1196,8 @@ checked arithmetic and bounds traps, branches and computation. Closed Ready
 scopes with the independently checked synchronous backing call graph can
 prove no language allocation; semantic host-slot allocation for real Pending
 remains Unknown rather than conflating absent guest memory with no allocation.
-Other unsupported properties remain Unknown. This does not cover arbitrary non-tail suspended expressions, loops
-containing await, general branching state graphs, arbitrary owner/lease
+Other unsupported properties remain Unknown. This does not cover arbitrary
+non-tail suspended expressions, loops containing await, general branching state graphs, arbitrary owner/lease
 layouts, or multi-operation co-drive composition.
 Try `examples/codes/async-pending-non-tail.nk` with the Core runner (17)
 and `examples/codes/async-pending-input.nk --input-file <authorized-file>`
@@ -1212,9 +1211,20 @@ with a pure straight-line checked suffix and zero live captured lanes
 computes that suffix directly on Ready (no new interest or resume); the
 Pending arm resumes before computing it. `async-optional-branch.nk` returns
 42 on the Pending arm or 8 on the Ready arm, whose earlier Pending is the
-only runtime interest. Nonzero capture or further suspension in this
-optional shape is still explicitly unsupported (closed immutable scalar
-constants can be reconstructed without any capture).
+only runtime interest. Nonzero runtime Copy captures in a final dynamic
+optional assignment are also supported with the exact typed
+`begin_final(value, live_lanes...)->token` host ABI. Both arms return two
+i64s (status/value or status/token) without padding. Only the actual
+Pending arm transfers its live lane values to the bounded host-owned
+frame; the runner waits and consumes that generation and frame before
+resuming. The Ready arm creates neither a new slot nor a frame. Protected
+scalar result blocks retain the explicit discriminator; the verifier
+checks the actual terminal choice and typed capture ABI. Further
+suspension, nonzero constant-selected framing, backing/helper calls or
+nonCopy/borrowed capture in this frame slice remain unsupported.
+`async-optional-frame.nk` returns42 (3 interests, 2 saved/restored lanes
+in total), or with choice0 returns8 (2 interests, 1 lane from earlier
+work only).
 `async-sparse-fields.nk` (13, one saved lane), `async-rematerialize.nk`
 (45, two real interests and zero saved lanes), and
 `async-inline-extra-proof.nk` (4, use `--optimization-report`) show these

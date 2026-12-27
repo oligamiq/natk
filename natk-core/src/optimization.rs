@@ -803,6 +803,8 @@ struct EffectFacts {
     continuation_write: Option<Fact>,
     scalar_save: Option<Fact>,
     scalar_restore: Option<Fact>,
+    final_frame_save: Option<Fact>,
+    final_frame_restore: Option<Fact>,
     indirect: Option<Fact>,
     branch: Option<Fact>,
     callback: Option<Fact>,
@@ -821,11 +823,25 @@ fn effect_facts(bytes: &[u8], host: Option<HostKind>) -> Result<EffectFacts, Str
     let mut callback_index = None;
     let mut pending_body = 0usize;
     let pending_shape = host.and_then(host_async::sequence_shape);
+    // The independently verified optional-final frame ABI has one extra
+    // import only when its final stage carries actual typed scalar lanes.
+    let final_frame = pending_shape.is_some_and(|(count, widths, _, optional)| {
+        optional && count > 0 && count <= widths.len() && widths[count - 1] > 0
+    });
     let (pending_helpers, pending_imports) = match host {
         Some(
             HostKind::PendingSlice { helpers, input, .. }
             | HostKind::PendingSequence { helpers, input, .. },
-        ) => (helpers as usize, if input { 6 } else { 2 }),
+        ) => (
+            helpers as usize,
+            if input {
+                6
+            } else if final_frame {
+                3
+            } else {
+                2
+            },
+        ),
         _ => (0, 2),
     };
     for section in Parser::new(0).parse_all(bytes) {
@@ -887,6 +903,7 @@ fn effect_facts(bytes: &[u8], host: Option<HostKind>) -> Result<EffectFacts, Str
                 let mut previous = [None; 3];
                 let mut previous_i32 = None;
                 let mut began = false;
+                let mut resumed = false;
                 let pending_body_index = pending_body
                     .checked_sub(pending_helpers)
                     .unwrap_or(usize::MAX);
@@ -929,6 +946,22 @@ fn effect_facts(bytes: &[u8], host: Option<HostKind>) -> Result<EffectFacts, Str
                             O::Call { function_index: 0 } if pending_body_index < count => {
                                 began = true
                             }
+                            O::Call { function_index: 1 } if pending_body_index > 0 => {
+                                resumed = true;
+                            }
+                            O::Call { function_index: 2 }
+                                if final_frame && pending_body_index == count - 1 =>
+                            {
+                                // The validated begin_final signature takes
+                                // (value, exact typed captures...) and returns
+                                // the token. The Ready arm does not call it.
+                                facts.final_frame_save = Some(Fact {
+                                    range: range.clone(),
+                                    detail: format!(
+                                        "final Pending frame transfers {outgoing} typed live scalar lanes via begin_final at byte {start}"
+                                    ),
+                                });
+                            }
                             O::LocalGet { .. }
                                 if pending_body_index < count
                                     && began
@@ -939,6 +972,21 @@ fn effect_facts(bytes: &[u8], host: Option<HostKind>) -> Result<EffectFacts, Str
                                     range: range.clone(),
                                     detail: format!(
                                         "live scalar returned with Pending token at byte {start}"
+                                    ),
+                                });
+                            }
+                            O::LocalGet { local_index }
+                                if final_frame
+                                    && pending_body_index == count
+                                    && resumed
+                                    && local_index >= 1
+                                    && local_index <= incoming as u32
+                                    && facts.final_frame_restore.is_none() =>
+                            {
+                                facts.final_frame_restore = Some(Fact {
+                                    range: range.clone(),
+                                    detail: format!(
+                                        "final Pending frame restores live continuation lane {local_index} at byte {start}"
                                     ),
                                 });
                             }
@@ -1011,7 +1059,15 @@ fn effect_facts(bytes: &[u8], host: Option<HostKind>) -> Result<EffectFacts, Str
                                 HostKind::PendingTest
                                 | HostKind::PendingSlice { .. }
                                 | HostKind::PendingSequence { .. },
-                            ) if function_index == 0 => Some(&mut facts.begin),
+                            ) if function_index == 0
+                                || (function_index == 2
+                                    && final_frame
+                                    && pending_shape.is_some_and(|(count, _, _, _)| {
+                                        pending_body_index == count - 1
+                                    })) =>
+                            {
+                                Some(&mut facts.begin)
+                            }
                             Some(
                                 HostKind::PendingTest
                                 | HostKind::PendingSlice { .. }
@@ -1200,12 +1256,16 @@ pub(super) fn verify_effect_backend(
                 "async_state_transition" => facts.pending.as_ref(),
                 "async_save" if facts.callback.is_some() => facts.continuation_write.as_ref(),
                 "async_restore" if facts.callback.is_some() => facts.continuation_read.as_ref(),
-                "async_save" if facts.pending.is_some() => {
-                    facts.scalar_save.as_ref().or(facts.begin.as_ref())
-                }
-                "async_restore" if facts.pending.is_some() => {
-                    facts.scalar_restore.as_ref().or(facts.resume.as_ref())
-                }
+                "async_save" if facts.pending.is_some() => facts
+                    .final_frame_save
+                    .as_ref()
+                    .or(facts.scalar_save.as_ref())
+                    .or(facts.begin.as_ref()),
+                "async_restore" if facts.pending.is_some() => facts
+                    .final_frame_restore
+                    .as_ref()
+                    .or(facts.scalar_restore.as_ref())
+                    .or(facts.resume.as_ref()),
                 _ => absence_fact.flatten(),
             }
         } else {
