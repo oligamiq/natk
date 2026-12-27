@@ -1,0 +1,7 @@
+// Initial finite nominal Result specializations, not compiler-reserved names.
+// General generic Result<T,E> and public Try implementations remain future work.
+#[try(Ok, Err)]
+pub enum IoResult { Ok, Err(u64) }
+
+#[try(Ok, Err)]
+pub enum U64Result { Ok(u64), Err(u64) }

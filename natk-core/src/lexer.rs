@@ -24,6 +24,9 @@ impl fmt::Display for Token<'_> {
 fn lexer<'src>()
 -> impl Parser<'src, &'src str, Vec<Spanned<Token<'src>>>, extra::Err<Rich<'src, char>>> {
     let ident = text::unicode::ident().map(|s: &str| match s {
+        "use" => Token::Keyword("use"),
+        "as" => Token::Keyword("as"),
+        "pub" => Token::Keyword("pub"),
         "enum" => Token::Keyword("enum"),
         "match" => Token::Keyword("match"),
         "async" => Token::Keyword("async"),

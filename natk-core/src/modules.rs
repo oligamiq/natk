@@ -1,0 +1,335 @@
+//! Explicit, bounded source module resolution. Canonical names are interned
+//! once per declaration; source lexemes/spans remain borrowed.
+use crate::*;
+use std::collections::{HashMap, HashSet};
+
+#[derive(Debug, Clone, Copy)]
+pub struct SourceModule<'src> {
+    pub path: &'src str,
+    pub source: &'src str,
+}
+pub const STANDARD_MODULES: &[SourceModule<'static>] = &[SourceModule {
+    path: "core::result",
+    source: include_str!("../../library/core/result.nk"),
+}];
+fn error(span: Span, message: impl Into<String>) -> Vec<Diagnostic> {
+    vec![Diagnostic {
+        phase: Phase::Resolve,
+        span,
+        message: message.into(),
+    }]
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Function,
+    Type,
+}
+struct Decl<'src> {
+    name: &'src str,
+    qualified: Option<String>,
+    public: bool,
+    kind: Kind,
+}
+impl Decl<'_> {
+    fn canonical(&self) -> &str {
+        self.qualified.as_deref().unwrap_or(self.name)
+    }
+}
+
+fn module_index(path: &[Spanned<&str>], registry: &[SourceModule<'_>]) -> Option<usize> {
+    let (_, prefix) = path.split_last()?;
+    registry
+        .iter()
+        .position(|m| m.path.split("::").eq(prefix.iter().map(|s| s.value)))
+        .map(|idx| idx + 1)
+}
+
+/// Parse and resolve exactly the reachable explicit imports, before running any
+/// target lowering. Library and user source use the same registry/visibility
+/// rules, with no hardcoded module or function privileges.
+pub(crate) fn with_linked<R>(
+    source: &str,
+    registry: &[SourceModule<'_>],
+    run: impl FnOnce(&Module<'_>) -> Result<R, Vec<Diagnostic>>,
+) -> Result<R, Vec<Diagnostic>> {
+    let root = parse(source)?;
+    if !root.items.iter().any(|i| matches!(i.value, Item::Use(_))) {
+        return run(&root);
+    }
+    let mut paths = HashSet::new();
+    for m in registry {
+        if m.path.is_empty() || m.path.split("::").any(str::is_empty) || !paths.insert(m.path) {
+            return Err(error(
+                (0..0).into(),
+                "invalid/duplicate registered module path",
+            ));
+        }
+    }
+    let mut units: Vec<Option<Module<'_>>> = vec![None; registry.len() + 1];
+    units[0] = Some(root);
+    let mut queue = vec![0];
+    let mut cursor = 0;
+    while cursor < queue.len() {
+        let index = queue[cursor];
+        cursor += 1;
+        let uses: Vec<_> = units[index]
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .filter_map(|i| match &i.value {
+                Item::Use(u) => Some((i.span, u.path.clone())),
+                _ => None,
+            })
+            .collect();
+        for (span, path) in uses {
+            let id = module_index(&path, registry)
+                .ok_or_else(|| error(span, "unknown imported module path"))?;
+            if units[id].is_none() {
+                let m = registry[id - 1];
+                units[id] = Some(parse(m.source).map_err(|mut errors| {
+                    for e in &mut errors {
+                        e.message = format!("module {}: {}", m.path, e.message);
+                    }
+                    errors
+                })?);
+                queue.push(id);
+            }
+        }
+    }
+    let mut declarations = Vec::new();
+    let mut own: Vec<HashMap<&str, usize>> = vec![HashMap::new(); units.len()];
+    for &idx in &queue {
+        for item in &units[idx].as_ref().unwrap().items {
+            let (name, public, kind) = match &item.value {
+                Item::Function(f) => (f.name.value, f.public, Kind::Function),
+                Item::Enum(e) => (e.name.value, e.public, Kind::Type),
+                Item::Statement(_) if idx != 0 => {
+                    return Err(error(
+                        item.span,
+                        "imported module cannot execute top-level statements",
+                    ));
+                }
+                _ => continue,
+            };
+            if own[idx].contains_key(name) || matches!(name, "u64" | "bool" | "str16") {
+                return Err(error(item.span, "duplicate/reserved module-level name"));
+            }
+            own[idx].insert(name, declarations.len());
+            declarations.push(Decl {
+                name,
+                public,
+                kind,
+                qualified: if idx == 0 {
+                    None
+                } else {
+                    Some(format!("{}::{name}", registry[idx - 1].path))
+                },
+            });
+        }
+    }
+    let mut bindings = own.clone();
+    for &idx in &queue {
+        for item in &units[idx].as_ref().unwrap().items {
+            let Item::Use(u) = &item.value else {
+                continue;
+            };
+            let id = module_index(&u.path, registry).unwrap();
+            let symbol = u.path.last().unwrap().value;
+            let decl = *own[id]
+                .get(symbol)
+                .ok_or_else(|| error(item.span, "unknown imported symbol"))?;
+            if !declarations[decl].public {
+                return Err(error(item.span, "cannot import private symbol"));
+            }
+            let name = u.alias.as_ref().map(|a| a.value).unwrap_or(symbol);
+            if matches!(name, "u64" | "bool" | "str16")
+                || bindings[idx].insert(name, decl).is_some()
+            {
+                return Err(error(item.span, "duplicate/reserved module binding"));
+            }
+        }
+    }
+    let mut linked = Module { items: Vec::new() };
+    for idx in queue {
+        let mut unit = units[idx].take().unwrap();
+        let resolver = Resolver {
+            bindings: &bindings[idx],
+            declarations: &declarations,
+            errors: std::cell::RefCell::new(Vec::new()),
+            path: if idx == 0 {
+                "<entry>"
+            } else {
+                registry[idx - 1].path
+            },
+        };
+        for mut item in unit.items.drain(..) {
+            match &mut item.value {
+                Item::Use(_) => continue,
+                Item::Function(f) => {
+                    f.name.value = resolver.lookup(f.name.value, Kind::Function).unwrap();
+                    let mut scope = vec![HashSet::new()];
+                    for p in &mut f.parameters {
+                        resolver.ty(&mut p.value.ty);
+                        scope[0].insert(p.value.name.value);
+                    }
+                    if let Some(t) = &mut f.result {
+                        resolver.ty(t);
+                    }
+                    resolver.block(&mut f.body, &mut scope);
+                }
+                Item::Enum(e) => {
+                    e.name.value = resolver.lookup(e.name.value, Kind::Type).unwrap();
+                    for v in &mut e.variants {
+                        if let Some(ty) = &mut v.value.payload {
+                            resolver.ty(ty);
+                        }
+                    }
+                }
+                Item::Statement(s) => resolver.stmt(s, &mut vec![HashSet::new()]),
+            }
+            linked.items.push(item);
+        }
+        if !resolver.errors.borrow().is_empty() {
+            return Err(resolver.errors.into_inner());
+        }
+    }
+    run(&linked)
+}
+
+struct Resolver<'a, 'src> {
+    bindings: &'a HashMap<&'src str, usize>,
+    declarations: &'a [Decl<'src>],
+    errors: std::cell::RefCell<Vec<Diagnostic>>,
+    path: &'src str,
+}
+impl<'a, 'src: 'a> Resolver<'a, 'src> {
+    fn lookup(&self, name: &str, kind: Kind) -> Option<&'a str> {
+        let d = &self.declarations[*self.bindings.get(name)?];
+        (d.kind == kind).then(|| d.canonical())
+    }
+    fn unresolved(&self, span: Span, name: &str) {
+        self.errors.borrow_mut().push(Diagnostic {
+            phase: Phase::Resolve,
+            span,
+            message: format!("module {}: unresolved symbol {name}", self.path),
+        });
+    }
+    fn ty(&self, t: &mut Spanned<Type<'a>>) {
+        match &mut t.value {
+            Type::Named(n) => {
+                if let Some(resolved) = self.lookup(n, Kind::Type) {
+                    *n = resolved;
+                } else if !matches!(*n, "u64" | "bool" | "str16") {
+                    self.unresolved(t.span, n);
+                }
+            }
+            Type::Frozen(inner) | Type::Reference { inner, .. } => self.ty(inner),
+        }
+    }
+    fn block(&self, b: &mut Spanned<Block<'a>>, scope: &mut Vec<HashSet<&'a str>>) {
+        scope.push(HashSet::new());
+        for stmt in &mut b.value.statements {
+            self.stmt(&mut stmt.value, scope);
+        }
+        if let Some(tail) = &mut b.value.tail {
+            self.expr(&mut tail.value, scope);
+        }
+        scope.pop();
+    }
+    fn stmt(&self, s: &mut Statement<'a>, scope: &mut Vec<HashSet<&'a str>>) {
+        match s {
+            Statement::Attributed { statement, .. } => self.stmt(&mut statement.value, scope),
+            Statement::Let {
+                name, ty, value, ..
+            } => {
+                if let Some(t) = ty {
+                    self.ty(t);
+                }
+                self.expr(&mut value.value, scope);
+                scope.last_mut().unwrap().insert(name.value);
+            }
+            Statement::Assign { target, value } => {
+                self.expr(&mut target.value, scope);
+                self.expr(&mut value.value, scope);
+            }
+            Statement::Expr(e) => self.expr(&mut e.value, scope),
+            Statement::While { condition, body } => {
+                self.expr(&mut condition.value, scope);
+                self.block(body, scope);
+            }
+            Statement::If {
+                condition,
+                then_block,
+                otherwise,
+            } => {
+                self.expr(&mut condition.value, scope);
+                self.block(then_block, scope);
+                if let Some(o) = otherwise {
+                    self.stmt(&mut o.value, scope);
+                }
+            }
+            Statement::Match { value, arms } => {
+                self.expr(&mut value.value, scope);
+                for arm in arms {
+                    let a = &mut arm.value;
+                    if let Some(t) = self.lookup(a.enum_name.value, Kind::Type) {
+                        a.enum_name.value = t;
+                    } else {
+                        self.unresolved(a.enum_name.span, a.enum_name.value);
+                    }
+                    scope.push(HashSet::new());
+                    if let Some(b) = &a.binding {
+                        scope.last_mut().unwrap().insert(b.value);
+                    }
+                    self.block(&mut a.body, scope);
+                    scope.pop();
+                }
+            }
+            Statement::Block(b) => self.block(b, scope),
+            Statement::Return(Some(e)) => self.expr(&mut e.value, scope),
+            _ => {}
+        }
+    }
+    fn expr(&self, e: &mut Expr<'a>, scope: &mut Vec<HashSet<&'a str>>) {
+        match e {
+            Expr::Group(x) | Expr::Try(x) | Expr::Unary { operand: x, .. } => {
+                self.expr(&mut x.value, scope)
+            }
+            Expr::Binary { lhs, rhs, .. } => {
+                self.expr(&mut lhs.value, scope);
+                self.expr(&mut rhs.value, scope);
+            }
+            Expr::Call { callee, arguments } => {
+                if let Expr::Name(n) = &mut callee.value {
+                    if !scope.iter().rev().any(|s| s.contains(n)) {
+                        if let Some(f) = self.lookup(n, Kind::Function) {
+                            *n = f;
+                        } else {
+                            self.unresolved(callee.span, n);
+                        }
+                    }
+                } else {
+                    self.expr(&mut callee.value, scope);
+                }
+                for a in arguments {
+                    self.expr(&mut a.value, scope);
+                }
+            }
+            Expr::Path { namespace, name } => {
+                if let Some(t) = self.lookup(namespace, Kind::Type) {
+                    *namespace = t;
+                } else {
+                    self.unresolved(name.span, namespace);
+                }
+            }
+            Expr::Index { value, index } => {
+                self.expr(&mut value.value, scope);
+                self.expr(&mut index.value, scope);
+            }
+            Expr::Member { value, .. } => self.expr(&mut value.value, scope),
+            _ => {}
+        }
+    }
+}

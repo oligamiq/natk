@@ -1234,17 +1234,29 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
     })
 }
 pub fn compile(source: &str) -> Result<Artifact, Vec<Diagnostic>> {
-    let module = crate::parse(source)?;
-    let artifact = match host_async::try_lower(&module).or_else(|| host_stdout::try_lower(&module))
-    {
+    compile_with_modules(source, crate::STANDARD_MODULES)
+}
+pub fn compile_with_modules(
+    source: &str,
+    registry: &[crate::SourceModule<'_>],
+) -> Result<Artifact, Vec<Diagnostic>> {
+    crate::modules::with_linked(source, registry, |module| {
+        compile_module(module, source.len())
+    })
+}
+fn compile_module(
+    module: &crate::Module<'_>,
+    source_len: usize,
+) -> Result<Artifact, Vec<Diagnostic>> {
+    let artifact = match host_async::try_lower(module).or_else(|| host_stdout::try_lower(module)) {
         Some(x) => x,
-        None => lower(&module, (0..source.len()).into()),
+        None => lower(module, (0..source_len).into()),
     }
     .map_err(|e| vec![e])?;
     verify_artifact(&artifact).map_err(|message| {
         vec![Diagnostic {
             phase: Phase::Verify,
-            span: (0..source.len()).into(),
+            span: (0..source_len).into(),
             message,
         }]
     })?;

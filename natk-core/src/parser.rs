@@ -256,6 +256,7 @@ where
     let function = attr
         .repeated()
         .collect()
+        .then(kw("pub").or_not())
         .then(kw("async").or_not())
         .then_ignore(kw("fn"))
         .then(ident)
@@ -269,8 +270,9 @@ where
         .then(sym("->").ignore_then(ty.clone()).or_not())
         .then(block)
         .map(
-            |(((((attributes, is_async), name), parameters), result), body)| {
+            |((((((attributes, public), is_async), name), parameters), result), body)| {
                 Item::Function(Function {
+                    public: public.is_some(),
                     is_async: is_async.is_some(),
                     attributes,
                     name,
@@ -293,6 +295,7 @@ where
     let enum_decl = attr
         .repeated()
         .collect()
+        .then(kw("pub").or_not())
         .then_ignore(kw("enum"))
         .then(ident)
         .then(
@@ -302,16 +305,26 @@ where
                 .collect()
                 .delimited_by(sym("{"), sym("}")),
         )
-        .map_with(|((attributes, name), variants), e| Spanned {
+        .map_with(|(((attributes, public), name), variants), e| Spanned {
             value: Item::Enum(EnumDecl {
+                public: public.is_some(),
                 attributes,
                 name,
                 variants,
             }),
             span: e.span(),
         });
+    let use_decl = kw("use")
+        .ignore_then(ident.separated_by(sym("::")).at_least(2).collect())
+        .then(kw("as").ignore_then(ident).or_not())
+        .then_ignore(sym(";"))
+        .map_with(|(path, alias), e| Spanned {
+            value: Item::Use(ImportDecl { path, alias }),
+            span: e.span(),
+        });
     function
         .or(enum_decl)
+        .or(use_decl)
         .or(stmt.map(|s| Spanned {
             value: Item::Statement(s.value),
             span: s.span,

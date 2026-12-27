@@ -3,14 +3,16 @@
 mod ast;
 mod compiler;
 mod lexer;
+mod modules;
+pub use modules::{STANDARD_MODULES, SourceModule};
 mod parser;
 
 pub use ast::*;
 pub use compiler::{
     Artifact, AsyncReport, ScalarType, Value, WasiLegacyArtifact, WasiP3Artifact, compile,
-    compile_wasi_p1, compile_wasi_p2, compile_wasi_p3, execute, execute_with_output,
-    execute_with_report, verify_artifact, verify_memoryless, verify_wasi_p1, verify_wasi_p2,
-    verify_wasi_p3,
+    compile_wasi_p1, compile_wasi_p2, compile_wasi_p3, compile_with_modules, execute,
+    execute_with_output, execute_with_report, verify_artifact, verify_memoryless, verify_wasi_p1,
+    verify_wasi_p2, verify_wasi_p3,
 };
 pub use lexer::{Token, lex};
 pub use parser::parse;
@@ -19,6 +21,7 @@ pub use parser::parse;
 pub enum Phase {
     Lex,
     Parse,
+    Resolve,
     Type,
     Verify,
 }

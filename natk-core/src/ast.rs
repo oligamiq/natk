@@ -16,12 +16,19 @@ pub struct Module<'src> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Item<'src> {
     Function(Function<'src>),
+    Use(ImportDecl<'src>),
     Enum(EnumDecl<'src>),
     Statement(Statement<'src>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportDecl<'src> {
+    pub path: Vec<Spanned<&'src str>>,
+    pub alias: Option<Spanned<&'src str>>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnumDecl<'src> {
+    pub public: bool,
     pub attributes: Vec<Spanned<Attribute<'src>>>,
     pub name: Spanned<&'src str>,
     pub variants: Vec<Spanned<Variant<'src>>>,
@@ -46,6 +53,7 @@ pub struct Attribute<'src> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Function<'src> {
+    pub public: bool,
     pub is_async: bool,
     pub attributes: Vec<Spanned<Attribute<'src>>>,
     pub name: Spanned<&'src str>,

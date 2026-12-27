@@ -1,0 +1,18 @@
+use core::result::U64Result;
+
+fn value(good: bool) -> U64Result {
+    if good { return U64Result::Ok(42); }
+    return U64Result::Err(7);
+}
+
+fn increment(good: bool) -> U64Result {
+    let v = value(good)?;
+    return U64Result::Ok(v + 1);
+}
+
+fn main() -> u64 {
+    match increment(true) {
+        U64Result::Ok(v) => { return v; },
+        U64Result::Err(e) => { return e; },
+    }
+}

@@ -435,3 +435,21 @@ Official [WASI 0.2.12 streams](https://github.com/WebAssembly/WASI/blob/v0.2.12/
 [run](https://github.com/WebAssembly/WASI/blob/v0.2.12/proposals/cli/wit/run.wit).
 Run external P1/P2 tests with `cargo test --offline --locked -p natk-core
 --test wasi_p1 --test wasi_p2 -- --ignored`.
+
+### Initial source module resolution / standard library
+
+Actual library source starts in `library/core/result.nk`, with ordinary
+public finite Result specializations (generic Result remains unimplemented).
+`use core::result::U64Result;` and `use module::name as alias;` resolve a
+registered source file, and only exported `pub` declarations are imported.
+A custom source registry uses `compile_with_modules(source, &[SourceModule {
+path, source }])` with the same resolver; normal `compile` registers the
+embedded standard source files, not privileged compiler type names.
+Reachable modules parse once, and each declaration has nominal identity
+qualified by its module. Own private helpers, explicit transitive aliases,
+lexical shadowing, duplicate/missing/private import rejection and nominal
+type mismatch are checked. No arbitrary implicit root capture. Imported
+modules cannot contain top-level executable statements. Public reexports,
+wildcards, package loading and complete generic types remain unsupported.
+Run `examples/codes/imported-result.nk` to execute an actual imported
+ordinary Result module under the existing Core target.
