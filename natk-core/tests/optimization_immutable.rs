@@ -97,3 +97,35 @@ fn proven_immutable_ready_choice_does_not_emit_a_phantom_pending_machine() {
         assert!(compile(&source.replace("base==6", "base==7")).is_err());
     }
 }
+
+#[test]
+fn known_ready_final_choice_after_real_pending_has_no_unused_resume_stage() {
+    use natk_core::execute_with_report;
+    for source in [
+        "async fn main()->u64{let base:u64=6;let ready:bool=base==6;let a=await test::pending_once(1);if ready{return a+41;}else{return await test::pending_once(99);}}",
+        "async fn main()->u64{let base:u64=6;let ready:bool=base==6;let a=await test::pending_once(1);let mut n:u64=0;if ready{n=a+41;}else{n=await test::pending_once(99);}return n;}",
+    ] {
+        let a = compile(source).unwrap();
+        let (value, r) = execute_with_report(&a, 100_000).unwrap();
+        assert_eq!((value, r.pending, r.resumes), (Value::U64(42), 1, 1));
+        let exports = |a: &natk_core::Artifact| {
+            Parser::new(0)
+                .parse_all(a.wasm())
+                .filter_map(|p| match p.unwrap() {
+                    Payload::ExportSection(s) => Some(s.count()),
+                    _ => None,
+                })
+                .sum::<u32>()
+        };
+        assert_eq!(exports(&a), 2, "no unused optional final resume");
+        let dynamic = compile(&source.replace("let base:u64=6", "let mut base:u64=6")).unwrap();
+        assert_eq!(exports(&dynamic), 3);
+        assert_eq!(
+            execute_with_report(&dynamic, 100_000).unwrap().0,
+            Value::U64(42)
+        );
+        let pending = compile(&source.replace("base==6", "base==7")).unwrap();
+        let (v, r) = execute_with_report(&pending, 100_000).unwrap();
+        assert_eq!((v, r.pending, r.resumes), (Value::U64(99), 2, 2));
+    }
+}

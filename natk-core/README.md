@@ -1593,3 +1593,13 @@ each stage. New named single/multiple Pending and selected terminal
 choice artifacts were 200/317/297/297 bytes and returned 42/43/42/8
 respectively. All seven invalid source fixtures still rejected without
 publication.
+
+The same proven-Ready choice can be removed after an earlier genuine
+Pending in the root's straight-line sequence, when the final optional
+interest is itself provably unreachable from the immutable prefix.
+The actual final continuation uses the remapped typed binding
+provenance to recheck both arms and fold the unused host operation.
+Only the necessary earlier resume remains exported. Tests compare
+the actual export count (two instead of three), real generation
+count and result; mutable or actually selected Pending choices keep
+their later continuation and runtime behavior.

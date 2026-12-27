@@ -979,7 +979,7 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
         .enumerate()
         .filter_map(|(i, s)| pending_split(&s.value).map(|_| i))
         .collect();
-    let optional_assignments: Vec<_> = statements
+    let mut optional_assignments: Vec<_> = statements
         .iter()
         .enumerate()
         .filter_map(|(i, s)| {
@@ -987,9 +987,38 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
             (branch.selects_pending() != Some(false)).then_some((i, branch))
         })
         .collect();
-    let optional = optional_assignments.first();
-    let branch = tail_branch(f);
+    let mut branch = tail_branch(f);
     let direct = tail_expr(f).filter(|(_, e)| awaited_test(e).is_some());
+    let mut folded_final_choice = false;
+    if chain.is_empty() && !splits.is_empty() && direct.is_none() {
+        // The routing hint can also remove a final optional interest after
+        // previous real waits, but only when no later mandatory stage exists.
+        // The final ordinary body will independently verify that the selected
+        // arm is actually Ready using its typed rematerialization provenance.
+        if optional_assignments.is_empty()
+            && branch.as_ref().is_some_and(|b| {
+                b.optional
+                    && immutable_prefix_bool(&statements[..statements.len() - 1], b.condition)
+                        .is_some_and(|taken| {
+                            awaited_test(if taken { b.yes } else { b.no }).is_none()
+                        })
+            })
+        {
+            branch = None;
+            folded_final_choice = true;
+        } else if branch.is_none()
+            && optional_assignments.len() == 1
+            && optional_assignments.first().is_some_and(|(index, b)| {
+                splits.last().is_some_and(|last| last < index)
+                    && immutable_prefix_bool(&statements[..*index], b.condition)
+                        .is_some_and(|taken| taken != b.pending_when_true)
+            })
+        {
+            optional_assignments.clear();
+            folded_final_choice = true;
+        }
+    }
+    let optional = optional_assignments.first();
     if chain.is_empty() && splits.is_empty() && direct.is_none() {
         let ready_tail = optional.is_none()
             && branch.as_ref().is_some_and(|b| {
@@ -1492,6 +1521,18 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
             terminal.push(I::Call(1));
             bodies.push(terminal.finish());
         } else {
+            if folded_final_choice {
+                // Actual ordinary declarations and remapped local identities,
+                // not the syntactic routing hint, authorize constant folding.
+                body.folded_scalars = Some(
+                    body.scopes[0]
+                        .iter()
+                        .filter_map(|(&name, &binding)| {
+                            known_scalar(&known, name, binding).map(|value| (binding.index, value))
+                        })
+                        .collect(),
+                );
+            }
             let mut terminates = false;
             for stmt in &statements[begin..] {
                 terminates |= body.stmt(stmt)?;
