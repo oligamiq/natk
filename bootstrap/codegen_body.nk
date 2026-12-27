@@ -839,18 +839,33 @@ fn emit_choice_arm(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut
         Parse::Ok(v)=>{
             let actual:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&locals,owner,v.start,v.end,1);
             if actual.code!=0{return actual;}
-            if !byte(&mut code,66)||!byte(&mut code,tag)||!byte(&mut code,2)||!byte(&mut code,126)||!emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,begin_decl,v.start,v.end,1)||!byte(&mut code,11){return emit_error(r);}
+            if !byte(&mut code,66)||!byte(&mut code,tag)||!byte(&mut code,2)||!byte(&mut code,126)||!emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,begin_decl,v.start,v.end,1){return emit_error(r);}
+            // Actual expression bytes end before the protected block End,
+            // optional Begin and paired Return. The full arm is still emitted.
+            let expr_end:u64=length(&code);
+            if !byte(&mut code,11){return emit_error(r);}
             if pending&&(!byte(&mut code,16)||!uleb(&mut code,0)){return emit_error(r);}
             if !slice_scalar_locals(&locals)||!byte(&mut code,15){return emit_error(r);}
-            return good(0);
+            return good(expr_end);
         },
         Parse::Err(e)=>{return bad(1,e.start,e.end);},
     }
 }
-fn emit_terminal_choice(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,decls:&mut Block,code:&mut Block,owner:u64,base:u64,begin_decl:u64,n:SyntaxNode,mode:u64,yes_start:u64,no_start:u64)->CheckResult{
+// A known count-one choice may supply source-backed evidence to the
+// caller, but this emitter always lowers both exact original arms. Success
+// start/end here are scratch operator offsets, value 1=Ready/2=Pending;
+// value 0 has no selection proof. Errors still carry source spans.
+fn emit_terminal_choice(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,decls:&mut Block,code:&mut Block,owner:u64,base:u64,begin_decl:u64,n:SyntaxNode,mode:u64,yes_start:u64,no_start:u64,track:bool)->CheckResult{
     let cond:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&locals,owner,n.name_start,n.name_end,2);
     if cond.code!=0{return cond;}
-    if !emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,begin_decl,n.name_start,n.name_end,2)||!byte(&mut code,4)||!byte(&mut code,64){return emit_error(n);}
+    if !emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,begin_decl,n.name_start,n.name_end,2){return emit_error(n);}
+    let mut selected:u64=2;
+    if track{
+        let v:ScalarConstant=known_scalar_span(&s,&locals,n.name_start,n.name_end);
+        if v.ty==2&&v.value<=1{selected=v.value;}
+    }
+    if !byte(&mut code,4)||!byte(&mut code,64){return emit_error(n);}
+    let mut proof:CheckResult=good(0);
     let mut i:u64=0;
     while i<2{
         let yes:bool=i==0;
@@ -858,15 +873,26 @@ fn emit_terminal_choice(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals
         match choice_return(&s,n,yes){
             Parsed::Ok(r)=>{
                 if (yes&&r.start!=yes_start)||(!yes&&r.start!=no_start){return bad(2,r.start,r.end);}
-                let emitted:CheckResult=emit_choice_arm(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,begin_decl,r,choice_arm_pending(mode,yes));
+                let pending:bool=choice_arm_pending(mode,yes);
+                let arm_start:u64=length(&code);
+                let emitted:CheckResult=emit_choice_arm(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,begin_decl,r,pending);
                 if emitted.code!=0{return emitted;}
+                if (selected==1&&yes)||(selected==0&&!yes){
+                    // tag i64.const + one-byte value + result block + i64
+                    // type are four exact bytes emitted by emit_choice_arm.
+                    let expr_start:u64=arm_start+4;
+                    if emitted.value<=expr_start||emitted.value>length(&code){return emit_error(r);}
+                    let mut selection:u64=1;if pending{selection=2;}
+                    proof=CheckResult{code:0,start:expr_start,end:emitted.value,value:selection};
+                }
             },
             Parsed::Err(e)=>{return bad(1,e.start,e.end);},
         }
         i=i+1;
     }
     if !byte(&mut code,11)||!byte(&mut code,0){return emit_error(n);}
-    return good(0);
+    if selected<=1&&proof.value==0{return emit_error(n);}
+    return proof;
 }
 fn sequence_live(s:&Input,locals:&Block,states:&Block,count:u64,row:u64,start:u64,end:u64)->CheckResult{
     let mut pos:u64=start;
@@ -1036,8 +1062,16 @@ pub fn prepare_sequence_from(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,l
         }
         if choice_mode(mode){
             if stage+1!=count||n.kind!=38||n.name_start!=read_word(&states,rec+3)||n.name_end!=read_word(&states,rec+4){return bad(2,n.start,n.end);}
-            let selected:CheckResult=emit_terminal_choice(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,begin_decl,n,mode,test_start,test_end);
+            let prefix_end:u64=length(&code);
+            let selected:CheckResult=emit_terminal_choice(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,begin_decl,n,mode,test_start,test_end,count==1);
             if selected.code!=0{return selected;}
+            if count==1&&selected.value!=0{
+                if selected.value>2||stage!=0||begin_code!=0||read_word(&states,rec+7)!=0||selected.start<prefix_end+4||selected.end<=selected.start||selected.end>length(&code){return bad(11,n.start,n.end);}
+                let metadata:u64=length(&states);
+                // Four exact proof words precede the usual two resume-body
+                // offsets. No original choice code, signature or mode changes.
+                if metadata==missing()||!capture_word(&mut states,selected.value)||!capture_word(&mut states,prefix_end)||!capture_word(&mut states,selected.start)||!capture_word(&mut states,selected.end)||!sequence_set(&mut states,rec+7,metadata+1){return bad(11,n.start,n.end);}
+            }
         }else{
         if mode==3{
             if n.kind!=31{return bad(2,n.start,n.end);}

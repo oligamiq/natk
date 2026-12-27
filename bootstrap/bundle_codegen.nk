@@ -10,6 +10,7 @@ use alloc::words::Block;
 use alloc::words::length;
 use alloc::words::get;
 use alloc::words::push;
+use alloc::words::set;
 use alloc::words::Word;
 use alloc::words::Status;
 use alloc::words::truncate;
@@ -784,6 +785,91 @@ fn emit_sequence_header(out:&mut Block,states:&Block,count:u64)->bool{
 fn emit_sequence(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,owner:u64,count:u64)->u64{
     return emit_sequence_from(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,owner,count,owner,1);
 }
+// The original optional artifact has already passed the complete sequence
+// verifier. These exact source-emitter offsets refer to the selected checked
+// scalar expression, excluding the status/header, block End, Call and Return.
+// No new backing is reserved and no cold branch can bypass that verification.
+fn choice_store(code:&mut Block,at:u64,value:u64)->bool{
+    match set(&mut code,at,value){Status::Ok=>{return true;},Status::Err(e)=>{return false;},}
+}
+fn compact_selected_choice(code:&mut Block,prefix:u64,first:u64,last:u64,pending:bool)->bool{
+    let old:u64=length(&code);
+    if first<4||prefix>first-4||first>=last||last>=old{return false;}
+    let mut dest:u64=prefix;
+    if pending{
+        // Destination is inside the obsolete condition/arm header. Copy
+        // backwards so shifting the ordinary prefix cannot destroy itself
+        // or any byte of the later selected expression.
+        let mut i:u64=prefix;
+        while i>0{
+            i=i-1;
+            let op:u64=seq_word(&code,i);
+            if op>255||!choice_store(&mut code,i+4,op){return false;}
+        }
+        if !choice_store(&mut code,0,66)||!choice_store(&mut code,1,1)||!choice_store(&mut code,2,2)||!choice_store(&mut code,3,126){return false;}
+        dest=prefix+4;
+    }
+    // The selected expression moves only leftward (or stays in place).
+    // Read each original byte before writing its possibly overlapping target.
+    let size:u64=last-first;let mut i:u64=0;
+    while i<size{
+        let op:u64=seq_word(&code,first+i);
+        if op>255||!choice_store(&mut code,dest+i,op){return false;}
+        i=i+1;
+    }
+    if !choice_store(&mut code,dest+size,11){return false;}
+    let mut end:u64=dest+size+1;
+    if pending{
+        if old-end<3||!choice_store(&mut code,end,16)||!choice_store(&mut code,end+1,0)||!choice_store(&mut code,end+2,11){return false;}
+        end=end+3;
+    }
+    match truncate(&mut code,end){Status::Ok=>{return true;},Status::Err(e)=>{return false;},}
+}
+fn ready_choice_header(out:&mut Block)->bool{
+    if length(&out)!=0||!magic(&mut out){return false;}
+    let t:u64=begin_section(&mut out,1);
+    if t==missing()||!uleb(&mut out,1)||!byte(&mut out,96)||!uleb(&mut out,0)||!uleb(&mut out,1)||!byte(&mut out,126)||!end_section(&mut out,t){return false;}
+    let f:u64=begin_section(&mut out,3);
+    if f==missing()||!uleb(&mut out,1)||!uleb(&mut out,0)||!end_section(&mut out,f){return false;}
+    let e:u64=begin_section(&mut out,7);
+    return e!=missing()&&uleb(&mut out,1)&&emit_name(&mut out,"_start")&&byte(&mut out,0)&&uleb(&mut out,0)&&end_section(&mut out,e);
+}
+fn specialize_one_choice(states:&Block,decls:&Block,code:&mut Block,out:&mut Block,resume:u64)->u64{
+    let pointer:u64=seq_word(&states,7);
+    if pointer==0{return 0;}
+    // Offset+1 denotes an exact four-word selection record immediately
+    // preceding the final resume's two range markers.
+    let n:u64=length(&states);
+    if pointer<15||resume>n||n-resume!=2||pointer>resume||resume-pointer!=3{return 104;}
+    let at:u64=pointer-1;let selected:u64=seq_word(&states,at);
+    let prefix:u64=seq_word(&states,at+1);let first:u64=seq_word(&states,at+2);let last:u64=seq_word(&states,at+3);
+    let mode:u64=seq_word(&states,0);let decl_end:u64=seq_word(&states,11);let old_end:u64=seq_word(&states,13);
+    if mode<4||mode>6||seq_word(&states,8)!=0||seq_word(&states,9)!=0||seq_word(&states,10)!=0||seq_word(&states,12)!=0{return 104;}
+    if selected!=1&&selected!=2{return 104;}
+    if selected==1&&mode==6{return 104;}
+    if decl_end!=seq_word(&states,resume)||decl_end!=length(&decls)||old_end!=seq_word(&states,resume+1)||old_end>length(&code){return 104;}
+    if first<4||prefix>first-4||first>=last||last>=old_end||old_end-last<5{return 104;}
+    let tag:u64=selected-1;
+    if seq_word(&code,first-4)!=66||seq_word(&code,first-3)!=tag||seq_word(&code,first-2)!=2||seq_word(&code,first-1)!=126||seq_word(&code,last)!=11{return 104;}
+    if selected==2{
+        if old_end-last<7||seq_word(&code,last+1)!=16||seq_word(&code,last+2)!=0||seq_word(&code,last+3)!=15{return 104;}
+    }else if seq_word(&code,last+1)!=15{return 104;}
+    let pending:bool=selected==2;
+    if !compact_selected_choice(&mut code,prefix,first,last,pending)||!clear_scratch(&mut out){return 102;}
+    if pending{
+        if !emit_pending_header(&mut out,false,0,0){return 102;}
+    }else if !ready_choice_header(&mut out){return 102;}
+    let bodies:u64=begin_section(&mut out,10);
+    let mut count:u64=1;if pending{count=2;}
+    let end_code:u64=length(&code);
+    if bodies==missing()||!uleb(&mut out,count)||!serialize_body_range(&decls,&code,&mut out,0,decl_end,0,end_code){return 102;}
+    if pending&&(!uleb(&mut out,6)||!uleb(&mut out,0)||!byte(&mut out,32)||!uleb(&mut out,0)||!byte(&mut out,16)||!uleb(&mut out,1)||!byte(&mut out,11)){return 102;}
+    if !end_section(&mut out,bodies){return 102;}
+    if pending{
+        if !pending_test_wasm(&out){return 104;}
+    }else if !pure_scalar_wasm(&out){return 104;}
+    return 0;
+}
 fn emit_sequence_from(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,owner:u64,count:u64,root:u64,chain_count:u64)->u64{
     if !sequence_records(&s,&symbols,&sigs,&mut states,owner,count){return 102;}
     let prepared:CheckResult=prepare_sequence_from(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,count,root,chain_count);
@@ -800,5 +886,10 @@ fn emit_sequence_from(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&
     let end_decl:u64=length(&decls);let end_code:u64=length(&code);
     if !serialize_body_range(&decls,&code,&mut out,seq_word(&states,prepared.value),end_decl,seq_word(&states,prepared.value+1),end_code)||!end_section(&mut out,bodies){return 102;}
     if !pending_sequence_wasm(&out,&states,count){return 104;}
+    // Only this one-prospective-interest slice may remove the complete
+    // optional ABI. Earlier real suspensions retain the existing path.
+    if count==1&&seq_word(&states,0)>=4&&seq_word(&states,0)<=6{
+        return specialize_one_choice(&states,&decls,&mut code,&mut out,prepared.value);
+    }
     return 0;
 }

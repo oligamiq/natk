@@ -1771,7 +1771,7 @@ fn selfhost_named_leaf_one_wait_and_choices_keep_typed_source_semantics() {
             42,
             0,
             0,
-            2,
+            1,
         ),
         (
             "async fn leaf(x:u64)->u64{let n=await test::pending_once(x);if n>2{return await test::pending_once(n+1);}else{return 42;}}async fn main()->u64{return await leaf(3);}",

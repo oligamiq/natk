@@ -1814,3 +1814,44 @@ and mixed-typed-slotless inputs with the previous compiler and current
 compiler yielded 184→176 bytes and 278→266 bytes, respectively.
 Both current artifacts validate and return 43 and 40 with unchanged
 actual Pending protocol and ordered dynamic capture counts.
+
+### Known terminal choices before the first actual wait
+
+The Natk compiler's one-prospective-interest root and named-tail
+choice now specializes its existing optional Pending artifact when
+the ordinarily checked condition is a proven closed boolean value.
+The source emitter still typechecks and lowers both arms, records the
+exact selected expression boundaries, and retains the entire original
+ordinary prefix. The complete existing independent optional-artifact
+verifier checks both actual branch bodies and prefix before any
+compaction, so an unsupported or invalid cold arm cannot disappear
+into a successful artifact.
+
+The selected Ready value is emitted as one pure `_start` function,
+with no import section, host begin/resume call, or resume export.
+The selected Pending value is emitted using the existing exact direct
+Pending ABI: status plus actual protected result expression, one begin,
+and a raw resume consuming its token. The independent final pure or
+direct Pending verifier checks the newly emitted bytes. The ordinary
+prefix is preserved, including actual runtime-dependent checked
+arithmetic and selected traps. Unselected operand evaluation does
+not remain in the runtime bytes; a condition that might trap or a
+mutable/unknown condition keeps the original optional shape.
+
+Compaction reuses the same explicit initialized code/output Blocks
+using bounded moves and truncation, without allocating another output
+buffer. It conservatively retains declaration slots that might be
+needed to preserve selected physical indices. Choices following
+earlier genuine waits still use their existing optional shape in
+this milestone.
+
+The 684,217-byte, 23-unit source bundle (SHA-256
+`e5fda4eb50bc5a096c3ea14ec470e2e0347b67f1d92822be330f5be979a2acf5`)
+produced identical 251,976-byte stage1/2/3 artifacts, SHA-256
+`b8bb3c4fd27bfaf0a59ac3d9afcbccb837a148c03e7496b45d397ebe706b3276`.
+Thirty-seven independent positive and fourteen negative sources passed
+each stage. Recompiling the exact same inputs with the previous and
+current Natk compilers changed selected Pending from 186 to 158 bytes,
+selected Ready from 184 to 71 bytes, and the named Ready example
+from 183 to 71 bytes. The new selected Ready modules execute under
+stock Wasmtime without a custom host, and all three sources return 42.

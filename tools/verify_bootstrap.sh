@@ -81,6 +81,10 @@ write("named_multi", "async fn leaf(n:u64,b:bool)->u64{let a=await test::pending
 named_choice = "pub async fn step(n:u64)->u64{return await leaf(n);}async fn leaf(n:u64)->u64{let v=await test::pending_once(n);let k:u64=6;if v==1{return await test::pending_once(v+41);}else{return v+k;}}"
 write("named_choice_pending", "use worker::step as run;async fn main()->u64{return await run(1);}", [("worker",named_choice)])
 write("named_choice_ready", "use worker::step as run;async fn main()->u64{return await run(2);}", [("worker",named_choice)])
+write("known_choice_pending", "async fn main()->u64{let k:u64=42;let r:bool=k==42;if r{return await test::pending_once(k);}else{return 1/0;}}")
+write("known_choice_ready", "async fn main()->u64{let k:u64=42;let r:bool=k==42;if r{return k;}else{return await test::pending_once(99);}}")
+write("known_named_ready", "async fn leaf(k:u64,flag:bool)->u64{if flag{return await test::pending_once(k);}else{return k;}}async fn main()->u64{return await leaf(42,false);}")
+write("invalid_choice_dead_arm", "async fn main()->u64{if true{return await test::pending_once(42);}else{return false;}}")
 write("fold_ops", "#[require_eliminated(computation,branch)] fn main()->u64{2*3+36}")
 write("fold_scoped", "#[require(computation,branch)] fn folded()->u64{2*3+36} fn sibling(x:u64)->u64{return x+1;} fn main()->u64{return folded();}")
 write("fold_if", "#[require(branch)] fn main()->u64{let mut n:u64=1;if (true&&true)==true{n=42;}else{n=1/0;}return n;}")
@@ -110,7 +114,7 @@ write("input", "use std::io::input::Input;use std::io::input::Open;use std::io::
 PY
 q="$d/samples"
 for n in 1 2 3; do
-    for sample in arith nominal borrow publish input ready_async async_input terminal_pending terminal_pending_tail pending_slice pending_overwrite pending_sequence pending_sequence_tail pending_remat pending_remat_sequence pending_slotless pending_slotless_mixed choice_ready choice_pending choice_both named_tail named_tail_import named_single named_multi named_choice_pending named_choice_ready fold_ops fold_scoped fold_if stmt_fold stmt_return immutable_fold immutable_shadow immutable_branch; do
+    for sample in arith nominal borrow publish input ready_async async_input terminal_pending terminal_pending_tail pending_slice pending_overwrite pending_sequence pending_sequence_tail pending_remat pending_remat_sequence pending_slotless pending_slotless_mixed choice_ready choice_pending choice_both named_tail named_tail_import named_single named_multi named_choice_pending named_choice_ready known_choice_pending known_choice_ready known_named_ready fold_ops fold_scoped fold_if stmt_fold stmt_return immutable_fold immutable_shadow immutable_branch; do
         "$runner" --run-wasm "$d/stage$n.wasm" --input-file "$q/$sample.nkb" \
             --arena-words 131072 --fuel 500000000 --output-file "$q/$sample.stage$n.wasm"
         wasm-tools validate "$q/$sample.stage$n.wasm"
@@ -128,11 +132,11 @@ for n in 1 2 3; do
             pending_overwrite) [[ $("$runner" --run-wasm "$q/$sample.stage$n.wasm") == 24 ]] ;;
             pending_sequence|pending_sequence_tail) [[ $("$runner" --run-wasm "$q/$sample.stage$n.wasm") == 42 ]] ;;
             pending_remat|pending_remat_sequence|pending_slotless) [[ $("$runner" --run-wasm "$q/$sample.stage$n.wasm") == 43 ]] ;;
-            choice_ready|choice_pending|choice_both|named_tail|named_tail_import|named_single|named_choice_pending) [[ $("$runner" --run-wasm "$q/$sample.stage$n.wasm") == 42 ]] ;;
+            choice_ready|choice_pending|choice_both|named_tail|named_tail_import|named_single|named_choice_pending|known_choice_pending) [[ $("$runner" --run-wasm "$q/$sample.stage$n.wasm") == 42 ]] ;;
             pending_slotless_mixed) [[ $("$runner" --run-wasm "$q/$sample.stage$n.wasm") == 40 ]] ;;
             named_multi) [[ $("$runner" --run-wasm "$q/$sample.stage$n.wasm") == 43 ]] ;;
             named_choice_ready) [[ $("$runner" --run-wasm "$q/$sample.stage$n.wasm") == 8 ]] ;;
-            fold_ops|fold_scoped|fold_if|stmt_fold|stmt_return|immutable_fold|immutable_shadow|immutable_branch) [[ $(wasmtime run "$q/$sample.stage$n.wasm") == 42 ]] ;;
+            fold_ops|fold_scoped|fold_if|stmt_fold|stmt_return|immutable_fold|immutable_shadow|immutable_branch|known_choice_ready|known_named_ready) [[ $(wasmtime run "$q/$sample.stage$n.wasm") == 42 ]] ;;
             publish)
                 [[ $("$runner" --run-wasm "$q/$sample.stage$n.wasm" --arena-words 4 --output-file "$q/publish.stage$n.bin") == 0 ]]
                 [[ $(wc -c < "$q/publish.stage$n.bin") == 4 ]]
@@ -141,7 +145,7 @@ for n in 1 2 3; do
         esac
         echo "stage$n $sample verified"
     done
-    for invalid in invalid invalid_pending invalid_pending_sync invalid_pending_require invalid_implicit invalid_sync_await invalid_require_call invalid_require_computation invalid_require_branch_call invalid_require_branch_dynamic invalid_stmt_computation invalid_stmt_branch_call invalid_immutable_trap; do
+    for invalid in invalid invalid_pending invalid_pending_sync invalid_pending_require invalid_implicit invalid_sync_await invalid_require_call invalid_require_computation invalid_require_branch_call invalid_require_branch_dynamic invalid_stmt_computation invalid_stmt_branch_call invalid_immutable_trap invalid_choice_dead_arm; do
         if "$runner" --run-wasm "$d/stage$n.wasm" --input-file "$q/$invalid.nkb" \
                 --arena-words 131072 --fuel 500000000 --output-file "$q/$invalid.stage$n.wasm"; then
             echo "$invalid source unexpectedly succeeded" >&2
