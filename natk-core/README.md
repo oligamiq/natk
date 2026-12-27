@@ -999,11 +999,16 @@ Do not regard this workflow as a verified self-hosting fixed point
 until the generated compiler has actually recompiled itself and the
 resulting subsequent stages are compared.
 
-The current general target covers synchronous scalar and finite UTF-8
+The current general target covers synchronous and Ready-only async scalar and finite UTF-8
 values, ordinary module imports/aliases, Copy u64 products, nominal
 enums and explicit Try, matching, nonCopy owner scope/move checks,
 explicit owner roundtrip references, and the exact authorized Core
-backing imports. General async, external WASI components, arbitrary
+backing imports. The source compiler recognizes explicit direct await in
+an ordinary async function; a closed, synchronous backing call graph
+lowers this Ready-only subset to ordinary checked Wasm calls without any
+continuation state. Async call without await, await in a synchronous
+function, actual Pending, borrowed async parameters and async host
+imports are rejected. General async, external WASI components, arbitrary
 generics, frozen/refinement and general optimization assertions remain
 outside this source compiler's supported subset, and are not silently
 compiled. Match currently allows at most 64 variants. These limits
@@ -1037,6 +1042,20 @@ was rejected by all three without publishing output. This establishes
 self-hosting for the implemented synchronous Core bootstrap subset;
 it does not establish full-language, WASI-target, async-runtime or
 optimization-specification coverage.
+
+The updated Ready-only source compiler was independently recompiled at
+stages 1, 2 and 3 from the same 538,047-byte, 23-unit source bundle
+(SHA-256 `b23a433df5dce0c580ab0238a45a0c556539b0f55f130b4a02b47e52f378367a`).
+All three outputs were byte-identical, 177,639 bytes, SHA-256
+`749a63ff6b9fa244b199a6dd3d2e01bb3211e3d0cf65f7a3322f3e342faf51b3`.
+Besides the five previous independent fixtures, each stage compiled and
+executed the imported Ready-only async call chain (42, 115-byte Wasm)
+and a Ready-only async function consuming a real authorized input owner
+(5 for the four-byte fixture, 413-byte Wasm). All seven source fixtures
+produced identical artifacts at all stages. Invalid typed source, genuine
+Pending, implicit async calls and await in synchronous functions were
+rejected without publishing output. This is a Ready-only extension of
+the self-hosted subset, not full async self-hosting or native WASI codegen.
 
 ### Async optimization of the current Rust bootstrap targets
 
@@ -1079,7 +1098,11 @@ u64 from the same Pending primitive, the condition and selected checked
 argument execute before one common begin/resume boundary. Neither the branch
 selector nor the overwritten destination is parked. Constant conditions
 are eliminated only after both arms are type checked; runtime traps remain
-on the selected path. Liveness in other nested scopes is conservative.
+on the selected path. Liveness in other nested scopes is conservative. Proven immutable closed
+u64/bool initializers are reconstructed after a real resume in the bounded
+sequence backend rather than occupying a saved lane. Dynamic, mutable and
+nonCopy values are not assumed constant. This reduces runtime state, not
+necessarily emitted code size.
 
 A nonCopy nominal owner remains live even when ordinary scalar data-flow
 would mark it unused. Moved bindings are not captured, and all normally
@@ -1100,7 +1123,11 @@ elimination of that call boundary while the real begin/resume operation
 remains. Acyclic non-tail named let-await calls with finite scalar, Copy
 product and nominal nonCopy values are statically expanded: caller and
 callee lexical scopes are distinct, and only their live typed lanes are
-carried over a true suspension. There
+carried over a true suspension. A Copy product now contributes only the
+fields demanded by actual suffix reads across inline frames; assignment
+kills the overwritten field, while whole-value use retains its required
+lanes. A sparse product reconstructs only its actual captured scalar lanes
+in ordinary Wasm locals, with no additional host or guest storage. There
 is no extra coroutine stack for the expanded call. A real authorized Input
 acquisition owner may survive in a frozen caller, move into a suspended
 callee or return to its caller. Moved source bindings do not produce
@@ -1113,8 +1140,12 @@ final Wasm operators and exact ABI. Ready-only helpers/awaits have local
 no-suspend/save/restore/state-transition evidence even when neighboring code
 contains a real Pending. Retained witnesses point to real begin/resume
 instructions. A local named call can be eliminated without eliminating its
-transitive host interest; assertions for unsupported properties remain
-Unknown. This does not cover arbitrary non-tail suspended expressions, loops
+transitive host interest. The final scoped proof also distinguishes actual
+checked arithmetic and bounds traps, branches and computation. Closed Ready
+scopes with the independently checked synchronous backing call graph can
+prove no language allocation; semantic host-slot allocation for real Pending
+remains Unknown rather than conflating absent guest memory with no allocation.
+Other unsupported properties remain Unknown. This does not cover arbitrary non-tail suspended expressions, loops
 containing await, general branching state graphs, arbitrary owner/lease
 layouts, or multi-operation co-drive composition.
 Try `examples/codes/async-pending-non-tail.nk` with the Core runner (17)
@@ -1130,7 +1161,12 @@ computes that suffix directly on Ready (no new interest or resume); the
 Pending arm resumes before computing it. `async-optional-branch.nk` returns
 42 on the Pending arm or 8 on the Ready arm, whose earlier Pending is the
 only runtime interest. Nonzero capture or further suspension in this
-optional shape is still explicitly unsupported.
+optional shape is still explicitly unsupported (closed immutable scalar
+constants can be reconstructed without any capture).
+`async-sparse-fields.nk` (13, one saved lane), `async-rematerialize.nk`
+(45, two real interests and zero saved lanes), and
+`async-inline-extra-proof.nk` (4, use `--optimization-report`) show these
+three independent optimization paths.
 
 Native WASI P3 retains the actual stream/future and asynchronous file
 subtask protocol. Stream/future handles, sent progress, failure and file

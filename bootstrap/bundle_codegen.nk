@@ -107,16 +107,28 @@ fn main_index(s:&Input,sigs:&Block)->u64{
     return missing();
 }
 // Root executable statements are not a language entry point; ordinary
-// function attributes/async are deliberately rejected until the compiler has
-// an exact effect proof and async lowering (not merely an ignored annotation).
+// Function assertions remain rejected until exact source-scope proof exists.
+// Async ordinary functions are Ready-only in this closed target: all host
+// primitives remain explicit synchronous backing; no Pending ABI is admitted.
 fn supported(s:&Input,symbols:&Block,sigs:&Block)->bool{
     let mut i:u64=0;
     while i<record_count(&sigs){
-        if record_field(&sigs,i,0)==1&&record_field(&sigs,i,10)==0{
-            let owner:u64=record_field(&sigs,i,1);
-            let st:u64=symbol_field(&symbols,owner,4);
-            let t:Token=next(&s,st);
-            if (record_field(&sigs,i,6)&2)!=0||symbol(&s,t)==35{return false;}
+        if record_field(&sigs,i,0)==1{
+            let asynchronous:bool=(record_field(&sigs,i,6)&2)!=0;
+            if record_field(&sigs,i,10)==0{
+                let owner:u64=record_field(&sigs,i,1);
+                let st:u64=symbol_field(&symbols,owner,4);
+                let t:Token=next(&s,st);
+                if symbol(&s,t)==35{return false;}
+                if asynchronous{
+                    let mut param:u64=0;
+                    while param<record_field(&sigs,i,7){
+                        let row:u64=parameter_at(&sigs,i,param);
+                        if record_field(&sigs,row,6)!=0{return false;}
+                        param=param+1;
+                    }
+                }
+            }else if asynchronous{return false;}
         }
         i=i+1;
     }

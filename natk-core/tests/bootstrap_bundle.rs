@@ -211,3 +211,132 @@ fn invalid_nominal_and_owner_cases_have_no_output() {
         assert!(bytes.is_none());
     }
 }
+
+#[test]
+fn selfhost_ready_async_calls_are_explicit_and_emit_no_continuation() {
+    use wasmparser::{Operator, Parser, Payload};
+    let a = compiler();
+    for (source, modules, expected, calls) in [
+        (
+            "async fn step(x:u64)->u64{return x+1;}async fn main()->u64{let n:u64=await step(40);return n+1;}",
+            &[][..],
+            42,
+            1,
+        ),
+        (
+            "async fn step(x:u64)->u64{return x+1;}async fn main()->u64{let n:u64=await step(2);return await step(n);}",
+            &[][..],
+            4,
+            2,
+        ),
+        (
+            "use m::step;async fn main()->u64{return await step(40);}",
+            &[("m", "pub async fn step(x:u64)->u64{return x+2;}")][..],
+            42,
+            1,
+        ),
+        ("async fn main()->u64{return 7;}", &[][..], 7, 0),
+    ] {
+        let (status, bytes) = output(&a, framed(source, modules));
+        assert_eq!(status, Value::U64(0), "{source}");
+        let bytes = bytes.unwrap();
+        assert_eq!(run(&bytes), expected);
+        let mut actual_calls = 0;
+        let mut names = Vec::new();
+        for p in Parser::new(0).parse_all(&bytes) {
+            match p.unwrap() {
+                Payload::ImportSection(_)
+                | Payload::MemorySection(_)
+                | Payload::DataSection(_)
+                | Payload::GlobalSection(_) => panic!("Ready-only async emitted hidden state"),
+                Payload::ExportSection(section) => {
+                    for e in section {
+                        names.push(e.unwrap().name)
+                    }
+                }
+                Payload::CodeSectionEntry(body) => {
+                    for op in body.get_operators_reader().unwrap() {
+                        if matches!(op.unwrap(), Operator::Call { .. }) {
+                            actual_calls += 1;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(names, ["_start"]);
+        assert_eq!(actual_calls, calls);
+    }
+    let trap = "async fn step(x:u64)->u64{return x+1;}async fn main()->u64{return await step(18446744073709551615);}";
+    let (status, bytes) = output(&a, framed(trap, &[]));
+    assert_eq!(status, Value::U64(0));
+    let artifact = natk_core::load_bootstrap_artifact(bytes.unwrap()).unwrap();
+    assert!(execute(&artifact, 100_000).is_err());
+}
+
+#[test]
+fn selfhost_ready_async_requires_cold_explicit_await_and_rejects_real_pending() {
+    let a = compiler();
+    for source in [
+        "async fn leaf(x:u64)->u64{return x;}async fn main()->u64{return leaf(1);}",
+        "async fn leaf(x:u64)->u64{return x;}fn main()->u64{return await leaf(1);}",
+        "fn leaf(x:u64)->u64{return x;}async fn main()->u64{return await leaf(1);}",
+        "async fn main()->u64{return await 1;}",
+        "async fn main()->u64{return await test::pending_once(42);}",
+        "async fn leaf(x:u64)->u64{return x;}async fn main()->u64{return await leaf(true);}",
+        "async fn leaf(x:u64)->u64{return x;}async fn main()->u64{return await leaf();}",
+        "#[noncopy] enum E{Owned(u64)}async fn leaf(e:&E)->u64{return e.payload;}async fn main()->u64{return 0;}",
+        "#[noncopy] enum E{Owned(u64)}async fn take(e:E)->u64{match e{E::Owned(n)=>{return n;},}}async fn main()->u64{let e:E=E::Owned(2);let n:u64=await take(e);return n+await take(e);}",
+    ] {
+        let (status, bytes) = output(&a, framed(source, &[]));
+        assert_ne!(status, Value::U64(0), "{source}");
+        assert!(bytes.is_none(), "{source}");
+    }
+}
+
+#[test]
+fn selfhost_ready_async_moves_and_settles_explicit_input_ownership() {
+    let a = compiler();
+    let source = r#"
+use std::io::input::Open;
+use std::io::input::acquire;
+use std::io::input::length;
+use std::io::input::byte;
+use std::io::input::release;
+async fn consume(acquired:Open)->u64{
+    match acquired{
+        Open::Ok(input)=>{
+            let n:u64=length(&input);
+            let x:u64=byte(&input,0);
+            release(input);
+            return n+x;
+        },
+        Open::Err(e)=>{return e;},
+    }
+}
+async fn main()->u64{
+    let owner:Open=acquire();
+    return await consume(owner);
+}
+"#;
+    let mods = [(
+        "std::io::input",
+        include_str!("../../library/std/io/input.nk"),
+    )];
+    let (status, bytes) = output(&a, framed(source, &mods));
+    assert_eq!(status, Value::U64(0));
+    let artifact = natk_core::load_bootstrap_artifact(bytes.unwrap()).unwrap();
+    assert!(artifact.requires_input());
+    assert!(execute(&artifact, 100_000).is_err());
+    assert_eq!(
+        natk_core::execute_with_input(&artifact, 100_000, vec![7, 8, 9]).unwrap(),
+        Value::U64(10)
+    );
+    assert_eq!(
+        natk_core::execute_with_input(&artifact, 100_000, vec![19, 20]).unwrap(),
+        Value::U64(21)
+    );
+    let (status, bytes) = output(&a, framed(&source.replace("release(input);", ""), &mods));
+    assert_ne!(status, Value::U64(0));
+    assert!(bytes.is_none());
+}

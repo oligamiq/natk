@@ -58,6 +58,28 @@ pub fn function_at(s:&Input,symbols:&Block,sigs:&Block,locals:&Block,owner:u64,s
     if sym==missing(){return missing();}
     return find_callable(&sigs,sym);
 }
+// Only an explicit direct await in an async body may enter an async
+// callable. This bootstrap subset has no Pending host primitive or opaque
+// effects; all admitted functions therefore complete their await inline as
+// ordinary checked calls (including explicit synchronous backing effects).
+pub fn awaited_function(s:&Input,symbols:&Block,sigs:&Block,locals:&Block,owner:u64,n:ExprNode)->u64{
+    if n.kind!=7||n.op!=1001||(signature_field(&sigs,owner,6)&2)==0{return missing();}
+    match expression(&s,n.left_start,1,n.left_end){
+        Parse::Ok(call)=>{
+            if call.kind!=9||call.start!=n.left_start||call.end!=n.left_end{return missing();}
+            let f:u64=function_at(&s,&symbols,&sigs,&locals,owner,call.left_start,call.left_end);
+            if f==missing()||(signature_field(&sigs,f,6)&2)==0||signature_field(&sigs,f,10)!=0{return missing();}
+            let mut i:u64=0;
+            while i<signature_field(&sigs,f,7){
+                let param:u64=parameter_at(&sigs,f,i);
+                if signature_field(&sigs,param,6)!=0{return missing();}
+                i=i+1;
+            }
+            return f;
+        },
+        Parse::Err(e)=>{return missing();},
+    }
+}
 pub fn variant_at(s:&Input,layout:&Block,sc:u64,n:ExprNode)->Variant{
     if n.kind!=5{return Variant{code:2,ty:0,member:missing(),payload:0};}
     let ty:u64=type_lookup(&s,&layout,sc,n.left_start,n.left_end);
@@ -102,6 +124,11 @@ pub fn known(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&Block,own
         if f==missing(){return bad(4,n.left_start,n.left_end);}
         return good(signature_field(&sigs,f,5));
     }
+    if n.kind==7&&n.op==1001{
+        let f:u64=awaited_function(&s,&symbols,&sigs,&locals,owner,n);
+        if f==missing(){return bad(2,n.start,n.end);}
+        return good(signature_field(&sigs,f,5));
+    }
     if n.kind==6||n.kind==7{
         if n.kind==7&&n.op!=45&&n.op!=33&&n.op!=126{return bad(2,n.start,n.end);}
         return known_span(&s,&symbols,&layout,&sigs,&locals,owner,n.left_start,n.left_end);
@@ -136,6 +163,29 @@ pub fn reference_row(s:&Input,locals:&Block,n:ExprNode,expect:u64,mode:u64)->u64
     if mode==2&&local_mutable(&locals,row)!=1{return missing();}
     return row;
 }
+fn typed_callable(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&Block,owner:u64,n:ExprNode,f:u64,ty:u64)->CheckResult{
+    if n.arity!=signature_field(&sigs,f,7){return bad(6,n.start,n.end);}
+    let mut i:u64=0;let mut pos:u64=n.right_start;
+    while i<n.arity{
+        let param:u64=parameter_at(&sigs,f,i);
+        let expected:u64=signature_field(&sigs,param,5);
+        let mode:u64=signature_field(&sigs,param,6);
+        match expression(&s,pos,1,n.right_end){
+            Parse::Ok(arg)=>{
+                if mode==0{
+                    let r:CheckResult=typed(&s,&symbols,&layout,&sigs,&locals,owner,arg,expected);
+                    if r.code!=0{return r;}
+                }else{
+                    if reference_row(&s,&locals,arg,expected,mode)==missing(){return bad(5,arg.start,arg.end);}
+                }
+                let sep:Token=next(&s,arg.end);pos=token_span(sep).end;
+            },
+            Parse::Err(e)=>{return bad(1,e.start,e.end);},
+        }
+        i=i+1;
+    }
+    return good(ty);
+}
 pub fn typed(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&Block,owner:u64,n:ExprNode,expect:u64)->CheckResult{
     let k:CheckResult=known(&s,&symbols,&layout,&sigs,&locals,owner,n);
     if k.code!=0{return k;}
@@ -154,6 +204,14 @@ pub fn typed(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&Block,own
     if n.kind==3||n.kind==4{return good(ty);}
     if n.kind==6{return typed_span(&s,&symbols,&layout,&sigs,&locals,owner,n.left_start,n.left_end,ty);}
     if n.kind==7{
+        if n.op==1001{
+            let f:u64=awaited_function(&s,&symbols,&sigs,&locals,owner,n);
+            if f==missing(){return bad(2,n.start,n.end);}
+            match expression(&s,n.left_start,1,n.left_end){
+                Parse::Ok(call)=>{return typed_callable(&s,&symbols,&layout,&sigs,&locals,owner,call,f,ty);},
+                Parse::Err(e)=>{return bad(1,e.start,e.end);},
+            }
+        }
         if (n.op==45||n.op==126)&&ty!=1{return bad(5,n.start,n.end);}
         if n.op==33&&ty!=1&&ty!=2{return bad(5,n.start,n.end);}
         return typed_span(&s,&symbols,&layout,&sigs,&locals,owner,n.left_start,n.left_end,ty);
@@ -245,27 +303,7 @@ pub fn typed(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&Block,own
         let f:u64=function_at(&s,&symbols,&sigs,&locals,owner,n.left_start,n.left_end);
         if f==missing(){return bad(4,n.left_start,n.left_end);}
         if (signature_field(&sigs,f,6)&2)!=0{return bad(2,n.start,n.end);}
-        if n.arity!=signature_field(&sigs,f,7){return bad(6,n.start,n.end);}
-        let mut i:u64=0;let mut pos:u64=n.right_start;
-        while i<n.arity{
-            let param:u64=parameter_at(&sigs,f,i);
-            let expected:u64=signature_field(&sigs,param,5);
-            let mode:u64=signature_field(&sigs,param,6);
-            match expression(&s,pos,1,n.right_end){
-                Parse::Ok(arg)=>{
-                    if mode==0{
-                        let r:CheckResult=typed(&s,&symbols,&layout,&sigs,&locals,owner,arg,expected);
-                        if r.code!=0{return r;}
-                    }else{
-                        if reference_row(&s,&locals,arg,expected,mode)==missing(){return bad(5,arg.start,arg.end);}
-                    }
-                    let sep:Token=next(&s,arg.end);pos=token_span(sep).end;
-                },
-                Parse::Err(e)=>{return bad(1,e.start,e.end);},
-            }
-            i=i+1;
-        }
-        return good(ty);
+        return typed_callable(&s,&symbols,&layout,&sigs,&locals,owner,n,f,ty);
     }
     if n.kind==12{
         let a:CheckResult=known_span(&s,&symbols,&layout,&sigs,&locals,owner,n.left_start,n.left_end);

@@ -28,6 +28,7 @@ use bootstrap::type_checker::Variant;
 use bootstrap::type_checker::variant_at;
 use bootstrap::type_checker::call_variant;
 use bootstrap::type_checker::function_at;
+use bootstrap::type_checker::awaited_function;
 use bootstrap::type_checker::reference_row;
 use bootstrap::layout::type_kind;
 use bootstrap::layout::type_lanes;
@@ -137,6 +138,48 @@ fn nth_arg(s:&Input,start:u64,end:u64,index:u64)->Parse{
     }
     return Parse::Err(Span{start:pos,end:pos});
 }
+fn emit_callable(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,decls:&mut Block,out:&mut Block,owner:u64,base:u64,start:u64,n:ExprNode,f:u64)->bool{
+    let mut i:u64=0;let mut pos:u64=n.right_start;
+    while i<n.arity{
+        let p:u64=parameter_at(&sigs,f,i);
+        let pty:u64=sig_field(&sigs,p,5);let mode:u64=sig_field(&sigs,p,6);
+        match expression(&s,pos,1,n.right_end){
+            Parse::Ok(arg)=>{
+                if mode==0{
+                    if !emit_expr(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,arg,pty){return false;}
+                }else{
+                    let row:u64=reference_row(&s,&locals,arg,pty,mode);
+                    if row==missing(){return false;}
+                    let r:OwnerResult=borrow_local(&mut locals,row,mode);
+                    if r.code!=0{return false;}
+                    if !load(&layout,&mut out,local_index(&locals,row),pty){return false;}
+                }
+                let sep:Token=next(&s,arg.end);pos=token_span(sep).end;
+            },
+            Parse::Err(e)=>{return false;},
+        }
+        i=i+1;
+    }
+    let fidx:u64=sig_field(&sigs,f,11);
+    if !byte(&mut out,16)||!uleb(&mut out,fidx){return false;}
+    while i>0{
+        i=i-1;let p:u64=parameter_at(&sigs,f,i);
+        let pty:u64=sig_field(&sigs,p,5);let mode:u64=sig_field(&sigs,p,6);
+        if mode!=0{
+            match nth_arg(&s,n.right_start,n.right_end,i){
+                Parse::Ok(arg)=>{
+                    let row:u64=reference_row(&s,&locals,arg,pty,mode);
+                    if row==missing(){return false;}
+                    if !store(&layout,&mut out,local_index(&locals,row),pty){return false;}
+                    let r:OwnerResult=restore_local(&mut locals,row,mode);
+                    if r.code!=0{return false;}
+                },
+                Parse::Err(e)=>{return false;},
+            }
+        }
+    }
+    return true;
+}
 pub fn emit_expr(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,decls:&mut Block,out:&mut Block,owner:u64,base:u64,start:u64,n:ExprNode,expected:u64)->bool{
     let t:CheckResult=typed(&s,&symbols,&layout,&sigs,&locals,owner,n,expected);
     if t.code!=0{return false;}
@@ -158,6 +201,14 @@ pub fn emit_expr(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut B
     }
     if n.kind==6{return emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n.left_start,n.left_end,ty);}
     if n.kind==7{
+        if n.op==1001{
+            let f:u64=awaited_function(&s,&symbols,&sigs,&locals,owner,n);
+            if f==missing(){return false;}
+            match expression(&s,n.left_start,1,n.left_end){
+                Parse::Ok(call)=>{return emit_callable(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,call,f);},
+                Parse::Err(e)=>{return false;},
+            }
+        }
         if !emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n.left_start,n.left_end,ty){return false;}
         if n.op==45{return byte(&mut out,80)&&byte(&mut out,69)&&trap_if(&mut out)&&i64_const(&mut out,0);}
         if ty==2&&n.op==33{return byte(&mut out,69);}
@@ -257,46 +308,7 @@ pub fn emit_expr(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut B
         }
         let f:u64=function_at(&s,&symbols,&sigs,&locals,owner,n.left_start,n.left_end);
         if f==missing(){return false;}
-        let mut i:u64=0;let mut pos:u64=n.right_start;
-        while i<n.arity{
-            let p:u64=parameter_at(&sigs,f,i);
-            let pty:u64=sig_field(&sigs,p,5);let mode:u64=sig_field(&sigs,p,6);
-            match expression(&s,pos,1,n.right_end){
-                Parse::Ok(arg)=>{
-                    if mode==0{
-                        if !emit_expr(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,arg,pty){return false;}
-                    }else{
-                        let row:u64=reference_row(&s,&locals,arg,pty,mode);
-                        if row==missing(){return false;}
-                        let r:OwnerResult=borrow_local(&mut locals,row,mode);
-                        if r.code!=0{return false;}
-                        if !load(&layout,&mut out,local_index(&locals,row),pty){return false;}
-                    }
-                    let sep:Token=next(&s,arg.end);pos=token_span(sep).end;
-                },
-                Parse::Err(e)=>{return false;},
-            }
-            i=i+1;
-        }
-        let fidx:u64=sig_field(&sigs,f,11);
-        if !byte(&mut out,16)||!uleb(&mut out,fidx){return false;}
-        while i>0{
-            i=i-1;let p:u64=parameter_at(&sigs,f,i);
-            let pty:u64=sig_field(&sigs,p,5);let mode:u64=sig_field(&sigs,p,6);
-            if mode!=0{
-                match nth_arg(&s,n.right_start,n.right_end,i){
-                    Parse::Ok(arg)=>{
-                        let row:u64=reference_row(&s,&locals,arg,pty,mode);
-                        if row==missing(){return false;}
-                        if !store(&layout,&mut out,local_index(&locals,row),pty){return false;}
-                        let r:OwnerResult=restore_local(&mut locals,row,mode);
-                        if r.code!=0{return false;}
-                    },
-                    Parse::Err(e)=>{return false;},
-                }
-            }
-        }
-        return true;
+        return emit_callable(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n,f);
     }
     if n.kind==12{
         let a:CheckResult=known_span(&s,&symbols,&layout,&sigs,&locals,owner,n.left_start,n.left_end);
