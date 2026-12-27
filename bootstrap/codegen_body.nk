@@ -28,7 +28,6 @@ use bootstrap::syntax::empty;
 use bootstrap::semantic::CheckResult;
 use bootstrap::semantic::bundle_require_attributes;
 use bootstrap::semantic::ScalarConstant;
-use bootstrap::semantic::closed_scalar;
 use bootstrap::semantic::constant_unknown;
 use bootstrap::semantic::constant_literal;
 use bootstrap::semantic::constant_unary;
@@ -55,7 +54,7 @@ use bootstrap::ownership::local_count;
 use bootstrap::ownership::local_state;
 use bootstrap::ownership::local_mode;
 use bootstrap::ownership::local_mutable;
-use bootstrap::ownership::local_constant;
+use bootstrap::ownership::local_known;
 use bootstrap::ownership::mark_local_constant;
 use bootstrap::ownership::local_noncopy;
 use bootstrap::ownership::remap_copy_index;
@@ -76,6 +75,9 @@ use bootstrap::codegen_expr::store;
 use bootstrap::codegen_expr::discard;
 use bootstrap::codegen_expr::return_owners;
 use bootstrap::codegen_expr::emit_span;
+use bootstrap::codegen_expr::binding_constant;
+use bootstrap::codegen_expr::known_scalar;
+use bootstrap::codegen_expr::known_scalar_span;
 use bootstrap::codegen_match::emit_match;
 use bootstrap::emitter::local_set;
 use bootstrap::emitter::local_get;
@@ -242,11 +244,17 @@ fn emit_stmt(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block
         if actual.code!=0{return actual;}
         if actual.value==3{return bad(5,n.body_start,n.body_end);}
         if !emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,decl_start,n.body_start,n.body_end,expected.value){return emit_error(n);}
+        // Capture the already checked/evaluated initializer in the old
+        // lexical scope before a same-name new binding becomes visible.
+        let mut known:ScalarConstant=constant_unknown();
+        if n.aux==0&&(actual.value==1||actual.value==2){known=known_scalar_span(&s,&locals,n.body_start,n.body_end);}
         let index:u64=fresh(&layout,&mut decls,base,decl_start,actual.value);
         if index==missing()||!store(&layout,&mut code,index,actual.value){return emit_error(n);}
         let nc:u64=noncopy_flag(&layout,actual.value);
         let bound:OwnerResult=bind_local(&s,&mut locals,n.name_start,n.name_end,actual.value,0,n.aux,scope,index,nc);
-        if bound.code!=0{return owner_error(bound);}return good(0);
+        if bound.code!=0{return owner_error(bound);}
+        if known.ty==actual.value&&!mark_local_constant(&mut locals,bound.value,known.ty,known.value){return bad(11,n.start,n.end);}
+        return good(0);
     }
     if n.kind==32{
         match expression(&s,n.name_start,1,n.name_end){
@@ -310,13 +318,13 @@ fn emit_stmt(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block
     if n.kind==38{
         let code_start:u64=length(&code);
         if !emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,decl_start,n.name_start,n.name_end,2)||!byte(&mut code,4)||!byte(&mut code,64){return emit_error(n);}
-        // Only the strict, typed literal tree with a nontrapping boolean
+        // Only the strict, typed scalar tree with a nontrapping boolean
         // result permits selecting an arm. Original expression lowering
         // has already checked the whole condition.
         let mut selected:u64=2;
         match grouped_expression(&s,n.name_start,n.name_end){
             Parse::Ok(c)=>{
-                let v:ScalarConstant=closed_scalar(&s,c);
+                let v:ScalarConstant=known_scalar(&s,&locals,c);
                 if v.ty==2&&v.value<=1{selected=v.value;}
             },
             Parse::Err(e)=>{return bad(1,e.start,e.end);},
@@ -445,65 +453,54 @@ pub fn emit_terminal_pending(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,l
     return good(0);
 }
 
-// Known immutable scalar metadata is entirely compile-time, indexed by
-// reserved binding field9. The ordinary initializer is always typechecked and
-// emitted first. These exact values can be rebuilt after real completion.
-fn remat_local_value(locals:&Block,states:&Block,row:u64)->ScalarConstant{
-    if row==missing()||local_state(&locals,row)!=1||local_mutable(&locals,row)!=0||local_mode(&locals,row)!=0||local_noncopy(&locals,row)!=0{return constant_unknown();}
-    let marker:u64=local_constant(&locals,row);
-    if marker==0||marker==missing(){return constant_unknown();}
-    let at:u64=marker-1;
-    if at>=length(&states)||length(&states)-at<2{return constant_unknown();}
-    let ty:u64=local_type(&locals,row);
-    if (ty!=1&&ty!=2)||read_word(&states,at)!=ty{return constant_unknown();}
-    match get(&states,at+1){
-        Word::Ok(v)=>{if ty==2&&v>1{return constant_unknown();}return ScalarConstant{ty:ty,value:v};},
-        Word::Err(e)=>{return constant_unknown();},
-    }
-}
-fn remat_eval_span(s:&Input,locals:&Block,states:&Block,a:u64,b:u64)->ScalarConstant{
+// Inline immutable row provenance is compile-time only. For the finite
+// Pending planner, preserve proven decisive logical results after ordinary
+// lowering even when the dead RHS is nonclosed; this is a binding fact,
+// not permission to erase the original source operation.
+fn remat_eval_span(s:&Input,locals:&Block,a:u64,b:u64)->ScalarConstant{
     match expression(&s,a,1,b){
-        Parse::Ok(n)=>{if n.start!=a||n.end!=b{return constant_unknown();}return remat_eval(&s,&locals,&states,n);},
+        Parse::Ok(n)=>{if n.start!=a||n.end!=b{return constant_unknown();}return remat_eval(&s,&locals,n);},
         Parse::Err(e)=>{return constant_unknown();},
     }
 }
-fn remat_eval(s:&Input,locals:&Block,states:&Block,n:ExprNode)->ScalarConstant{
+fn remat_eval(s:&Input,locals:&Block,n:ExprNode)->ScalarConstant{
     if n.kind==1||n.kind==4{return constant_literal(&s,n);}
-    if n.kind==3{let row:u64=find_local(&s,&locals,n.start,n.end);return remat_local_value(&locals,&states,row);}
-    if n.kind==6{return remat_eval_span(&s,&locals,&states,n.left_start,n.left_end);}
+    if n.kind==3{let row:u64=find_local(&s,&locals,n.start,n.end);return binding_constant(&locals,row);}
+    if n.kind==6{return remat_eval_span(&s,&locals,n.left_start,n.left_end);}
     if n.kind!=7&&n.kind!=8{return constant_unknown();}
-    let a:ScalarConstant=remat_eval_span(&s,&locals,&states,n.left_start,n.left_end);
+    let a:ScalarConstant=remat_eval_span(&s,&locals,n.left_start,n.left_end);
     if a.ty==0{return constant_unknown();}
     if n.kind==7{return constant_unary(n.op,a);}
     let decisive:ScalarConstant=constant_decisive(n.op,a);
     if decisive.ty!=0{return decisive;}
-    let b:ScalarConstant=remat_eval_span(&s,&locals,&states,n.right_start,n.right_end);
+    let b:ScalarConstant=remat_eval_span(&s,&locals,n.right_start,n.right_end);
     return constant_binary(n.op,a,b);
 }
 fn tracked_flat_stmt(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,owner:u64,base:u64,decl_start:u64,n:SyntaxNode)->CheckResult{
     let before:u64=length(&states);
+    let mut known:ScalarConstant=constant_unknown();
+    if n.kind==31&&n.aux==0{known=remat_eval_span(&s,&locals,n.body_start,n.body_end);}
     let r:CheckResult=emit_stmt(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,decl_start,n,1,0,missing());
     if r.code!=0{return r;}
     if length(&states)!=before{return bad(11,n.start,n.end);}
-    if n.kind!=31||n.aux!=0{return r;}
+    if n.kind!=31||n.aux!=0||known.ty==0{return r;}
     let row:u64=find_local(&s,&locals,n.name_start,n.name_end);
-    if row==missing()||local_mutable(&locals,row)!=0||local_mode(&locals,row)!=0||local_noncopy(&locals,row)!=0{return r;}
-    let v:ScalarConstant=remat_eval_span(&s,&locals,&states,n.body_start,n.body_end);
-    if v.ty==0||v.ty!=local_type(&locals,row){return r;}
-    if !capture_word(&mut states,v.ty)||!capture_word(&mut states,v.value)||!mark_local_constant(&mut locals,row,before){return bad(11,n.start,n.end);}
+    if row==missing()||local_mutable(&locals,row)!=0||local_mode(&locals,row)!=0||local_noncopy(&locals,row)!=0||local_known(&locals,row)||known.ty!=local_type(&locals,row){return r;}
+    if !mark_local_constant(&mut locals,row,known.ty,known.value){return bad(11,n.start,n.end);}
     return r;
 }
-fn restore_remat_value(locals:&Block,states:&Block,code:&mut Block,row:u64)->bool{
-    let v:ScalarConstant=remat_local_value(&locals,&states,row);
+fn restore_remat_value(locals:&Block,code:&mut Block,row:u64)->bool{
+    let v:ScalarConstant=binding_constant(&locals,row);
     if v.ty==0{return true;}
+    // Retain explicit restoration until every alternative local-read path
+    // is independently proven reconstructed at use sites.
     if v.ty==1{if !i64_const(&mut code,v.value){return false;}}
     else{if !i32_const(&mut code,v.value){return false;}}
     return local_set(&mut code,local_index(&locals,row));
 }
 
-// Single-interest scalar continuation state: caller-provided states Block is
-// initially empty; known scalar records precede trailing capture triples
-// (binding row, old local, type). This flat slice never invokes snapshots.
+// Single-interest scalar continuation state holds capture triples only;
+// known immutable values reside in the binding rows.
 fn slice_scalar_locals(locals:&Block)->bool{
     let mut row:u64=0;
     while row<local_count(&locals){
@@ -622,7 +619,7 @@ pub fn prepare_pending_slice(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,l
     while row<local_count(&locals){
         let live:CheckResult=live_in_suffix(&s,&locals,row,await_node.end,end);
         if live.code!=0{return live;}
-        if live.value!=0&&remat_local_value(&locals,&states,row).ty==0{
+        if live.value!=0&&binding_constant(&locals,row).ty==0{
             let idx:u64=local_index(&locals,row);let ty:u64=local_type(&locals,row);
             if width>=16||(width>0&&idx<=previous){return bad(11,await_node.start,await_node.end);}
             if !capture_word(&mut states,row)||!capture_word(&mut states,idx)||!capture_word(&mut states,ty)||!local_get(&mut code,idx){return bad(11,await_node.start,await_node.end);}
@@ -675,7 +672,7 @@ pub fn emit_pending_slice_resume(s:&Input,symbols:&Block,layout:&Block,sigs:&Blo
     while row<prior{
         let live:CheckResult=live_in_suffix(&s,&locals,row,await_node.end,end);
         if live.code!=0{return live;}
-        if live.value!=0&&!restore_remat_value(&locals,&states,&mut code,row){return bad(101,split,end);}
+        if live.value!=0&&!restore_remat_value(&locals,&mut code,row){return bad(101,split,end);}
         row=row+1;
     }
     let mut pos:u64=await_node.end;
@@ -950,7 +947,7 @@ fn sequence_capture(s:&Input,locals:&Block,states:&mut Block,code:&mut Block,cou
         if best==missing(){break;}
         let live:CheckResult=sequence_live(&s,&locals,&states,count,best,start,end,false);
         if live.code!=0{return live;}
-        if live.value!=0&&remat_local_value(&locals,&states,best).ty==0{
+        if live.value!=0&&binding_constant(&locals,best).ty==0{
             let ty:u64=local_type(&locals,best);
             if width>=16||!capture_word(&mut states,best)||!capture_word(&mut states,best_index)||!capture_word(&mut states,ty)||!local_get(&mut code,best_index){return bad(11,start,end);}
             if ty==2{mask=mask|(1<<width);}
@@ -998,10 +995,10 @@ fn sequence_resume(s:&Input,layout:&Block,locals:&mut Block,states:&Block,decls:
 fn sequence_restore_known(s:&Input,locals:&Block,states:&Block,code:&mut Block,count:u64,start:u64,end:u64)->CheckResult{
     let mut row:u64=0;
     while row<local_count(&locals){
-        if remat_local_value(&locals,&states,row).ty!=0{
+        if binding_constant(&locals,row).ty!=0{
             let live:CheckResult=sequence_live(&s,&locals,&states,count,row,start,end,true);
             if live.code!=0{return live;}
-            if live.value!=0&&!restore_remat_value(&locals,&states,&mut code,row){return bad(101,start,end);}
+            if live.value!=0&&!restore_remat_value(&locals,&mut code,row){return bad(101,start,end);}
         }
         row=row+1;
     }
@@ -1227,7 +1224,7 @@ fn tail_transfer(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut B
                 if track{
                     // Provenance describes only already-evaluated scalar
                     // operands. It must never replace their original evaluation.
-                    let known:ScalarConstant=remat_eval_span(&s,&locals,&states,a.start,a.end);
+                    let known:ScalarConstant=remat_eval_span(&s,&locals,a.start,a.end);
                     if known.ty!=0&&known.ty!=ty{return bad(5,a.start,a.end);}
                     if !capture_word(&mut states,known.ty)||!capture_word(&mut states,known.value){return bad(11,a.start,a.end);}
                 }
@@ -1249,9 +1246,15 @@ fn tail_transfer(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut B
         if idx==missing(){return bad(11,a,b);}
         let bound:OwnerResult=bind_local(&s,&mut locals,a,b,ty,0,0,0,idx,0);
         if bound.code!=0{return owner_error(bound);}
-        if track&&read_word(&states,at+1)!=0&&!mark_local_constant(&mut locals,bound.value,at+1){return bad(11,a,b);}
+        if track{
+            let known_ty:u64=read_word(&states,at+1);let value:u64=read_word(&states,at+2);
+            if known_ty!=0&&!mark_local_constant(&mut locals,bound.value,known_ty,value){return bad(11,a,b);}
+        }
         i=i+1;
     }
+    // The typed argument slots and inline metadata are already installed;
+    // only our own staging suffix may be discarded.
+    match truncate(&mut states,offset){Status::Ok=>{},Status::Err(e)=>{return bad(11,n.start,n.end);},}
     return good(0);
 }
 pub fn emit_named_terminal_pending(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,root:u64,leaf:u64,count:u64,terminal:u64,arg_start:u64,arg_end:u64,test_start:u64,test_end:u64)->CheckResult{

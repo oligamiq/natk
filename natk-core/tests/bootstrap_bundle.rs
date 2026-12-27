@@ -560,7 +560,7 @@ fn natk_final_pending_byte_verifier_rejects_tampered_protocol() {
     };
 
     let compiler = compiler();
-    let src = "async fn main()->u64{let x:u64=7;return await test::pending_once(x+2);}";
+    let src = "async fn main()->u64{let mut x:u64=7;return await test::pending_once(x+2);}";
     let (result, bytes) = output(&compiler, framed(src, &[]));
     assert_eq!(result, Value::U64(0));
     let bytes = bytes.unwrap();
@@ -1139,8 +1139,12 @@ fn selfhost_remat_exact_restore_and_trap_semantics() {
     assert!(
         bodies[0][..begin]
             .iter()
-            .any(|op| matches!(op, Operator::I64Mul))
+            .all(|op| !matches!(op, Operator::I64Mul))
     );
+    assert!(bodies[0][..begin].windows(2).any(|w| matches!(
+        w,
+        [Operator::I64Const { value: 42 }, Operator::LocalSet { .. }]
+    )));
     assert!(
         bodies[0][begin + 1..]
             .iter()
@@ -1243,7 +1247,10 @@ fn selfhost_only_restores_known_values_in_the_region_that_reads_them() {
         "pending_once(a);return b+k+m;",
         "pending_once(a+k);return b+m;",
     );
-    for (source, middle, final_count) in [(late, 0usize, 1usize), (argument.as_str(), 1, 0)] {
+    // A region that reads k currently contains one explicit rematerialization
+    // and one use-site constant staged for checked arithmetic. Neither may
+    // be emitted in a region that never reads k.
+    for (source, middle, final_count) in [(late, 0usize, 2usize), (argument.as_str(), 2, 0)] {
         let (status, bytes) = output(&c, framed(source, &[]));
         assert_eq!(status, Value::U64(0), "{source}");
         let bytes = bytes.unwrap();
@@ -1968,7 +1975,7 @@ fn selfhost_closed_fold_preserves_checked_traps_and_nonclosed_operands() {
         ),
         "{ops:?}"
     );
-    let dynamic = "fn main()->u64{let x:u64=2;let b:bool=false&&((x/0)>0);return x*21;}";
+    let dynamic = "fn main()->u64{let mut x:u64=2;let b:bool=false&&((x/0)>0);return x*21;}";
     let (status, bytes) = output(&c, framed(dynamic, &[]));
     assert_eq!(status, Value::U64(0));
     let bytes = bytes.unwrap();
@@ -2294,7 +2301,7 @@ fn selfhost_statement_proofs_require_actual_retained_range_and_check_sibling_bod
             107,
         ),
         (
-            "fn main()->u64{let x:u64=3;#[require(computation,branch)]return x+1;}",
+            "fn main()->u64{let mut x:u64=3;#[require(computation,branch)]return x+1;}",
             106,
         ),
     ] {

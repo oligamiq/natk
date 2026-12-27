@@ -1731,3 +1731,45 @@ words: full, full-minus-one and compact budgets publish identical bytes;
 one word below compact fails without publication, and an intentionally
 undersized 11-word evidence reservation fails on the incomplete second
 row without publishing anything.
+
+### Lexically tracked immutable scalar propagation
+
+The Natk compiler now propagates exact initialized immutable owned
+Copy scalar bindings through ordinary code generation as well as the
+finite Pending planner. The explicit owner table stores eleven words
+per binding: an independent known flag and the full-width value replace
+the previous offset into an unrelated snapshot/capture scratch block.
+The flag distinguishes every valid u64 value, including MAX, from
+absence of knowledge. Only live, immutable, owned u64 and normalized
+boolean bindings qualify. Reuse/retirement clears facts; restores and
+joins compare the complete corresponding rows. Named-tail argument
+staging is discarded once the typed argument bindings are installed.
+
+A new initializer's value is determined in its previous lexical scope,
+after ordinary checking and evaluation, before binding the new name.
+Strict literal/known-scalar operator trees may replace their actual
+checked emitted scratch suffix with a typed constant. Substituting a
+known expression is not allowed to bypass ordinary type or ownership
+checks. Mutable values, unknown ordinary parameters, calls, references
+and other nonclosed expressions remain conservative. Selected
+nontrapping scalar branches still check both source bodies and retain
+only the selected ordinary ownership snapshot. Real selected overflow,
+division-by-zero and other checked traps are not converted to constants.
+
+This permits hard function- and root-statement-level elimination
+requirements on actual immutable dependencies. In the true-Pending
+path, the same metadata proves no need to capture immutable exact
+values; those values are used as constants after the real resume. The
+explicit known-value restoration and physical declaration are still
+conservatively retained in regions that read the binding at this stage;
+removing these now-redundant operations is a separate milestone.
+
+The 676,783-byte, 23-unit source bundle (SHA-256
+`f73308751f9eea351138a8e701682d51435ae4e242b7a250c70bb628c50e81bf`)
+produced identical 248,366-byte stage1/2/3 artifacts, SHA-256
+`e60833fc5bf2be217733fa3f69561008301457f03d52474674088cf41e4db23f`.
+Thirty-two independent positive and thirteen negative sources were
+verified in every stage. The direct owner-table tests additionally
+verify a full eleven-word row, a thirteen-word one-row snapshot and
+observable ten-word capacity failure, without increasing the provider
+ceiling.

@@ -18,7 +18,11 @@ use bootstrap::parser::symbol;
 use bootstrap::semantic::CheckResult;
 use bootstrap::semantic::TextValue;
 use bootstrap::semantic::ScalarConstant;
-use bootstrap::semantic::closed_scalar;
+use bootstrap::semantic::constant_unknown;
+use bootstrap::semantic::constant_literal;
+use bootstrap::semantic::constant_unary;
+use bootstrap::semantic::constant_binary;
+use bootstrap::semantic::constant_decisive;
 use bootstrap::semantic::number_value;
 use bootstrap::semantic::string_value;
 use bootstrap::type_checker::known_span;
@@ -54,6 +58,9 @@ use bootstrap::ownership::local_live;
 use bootstrap::ownership::local_count;
 use bootstrap::ownership::local_noncopy;
 use bootstrap::ownership::local_mode;
+use bootstrap::ownership::local_mutable;
+use bootstrap::ownership::local_known;
+use bootstrap::ownership::local_constant_value;
 use bootstrap::ownership::use_value;
 use bootstrap::ownership::borrow_local;
 use bootstrap::ownership::restore_local;
@@ -184,16 +191,68 @@ fn emit_callable(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut B
     }
     return true;
 }
+// Strict scalar expression evidence includes only literal leaves and live,
+// immutable, owned Copy scalar bindings. Keep syntactic closedness separate
+// from a known nontrapping result so a selected logical arm may only skip a
+// *closed* trapping operand after ordinary source checks/emission.
+#[copy]
+struct KnownTree{closed:u64,ty:u64,value:u64}
+fn unknown_tree()->KnownTree{return KnownTree{closed:0,ty:0,value:0};}
+fn closed_tree(v:ScalarConstant)->KnownTree{return KnownTree{closed:1,ty:v.ty,value:v.value};}
+pub fn binding_constant(locals:&Block,row:u64)->ScalarConstant{
+    if row==missing()||local_live(&locals,row)!=1||local_mutable(&locals,row)!=0||local_mode(&locals,row)!=0||local_noncopy(&locals,row)!=0||!local_known(&locals,row){return constant_unknown();}
+    let ty:u64=local_type(&locals,row);let value:u64=local_constant_value(&locals,row);
+    if (ty!=1&&ty!=2)||(ty==2&&value>1){return constant_unknown();}
+    return ScalarConstant{ty:ty,value:value};
+}
+fn known_tree_span(s:&Input,locals:&Block,a:u64,b:u64)->KnownTree{
+    match expression(&s,a,1,b){
+        Parse::Ok(n)=>{if n.start!=a||n.end!=b{return unknown_tree();}return known_tree(&s,&locals,n);},
+        Parse::Err(e)=>{return unknown_tree();},
+    }
+}
+fn known_tree(s:&Input,locals:&Block,n:ExprNode)->KnownTree{
+    if n.kind==1||n.kind==4{return closed_tree(constant_literal(&s,n));}
+    if n.kind==3{
+        let row:u64=find_local(&s,&locals,n.start,n.end);
+        let v:ScalarConstant=binding_constant(&locals,row);
+        if v.ty==0{return unknown_tree();}
+        return closed_tree(v);
+    }
+    if n.kind==6{return known_tree_span(&s,&locals,n.left_start,n.left_end);}
+    if n.kind!=7&&n.kind!=8{return unknown_tree();}
+    if n.kind==7&&n.op!=45&&n.op!=33&&n.op!=126{return unknown_tree();}
+    let a:KnownTree=known_tree_span(&s,&locals,n.left_start,n.left_end);
+    if a.closed==0{return unknown_tree();}
+    let lhs:ScalarConstant=ScalarConstant{ty:a.ty,value:a.value};
+    if n.kind==7{return closed_tree(constant_unary(n.op,lhs));}
+    let b:KnownTree=known_tree_span(&s,&locals,n.right_start,n.right_end);
+    if b.closed==0{return unknown_tree();}
+    let rhs:ScalarConstant=ScalarConstant{ty:b.ty,value:b.value};
+    let decisive:ScalarConstant=constant_decisive(n.op,lhs);
+    if decisive.ty!=0{return closed_tree(decisive);}
+    return closed_tree(constant_binary(n.op,lhs,rhs));
+}
+pub fn known_scalar(s:&Input,locals:&Block,n:ExprNode)->ScalarConstant{
+    let v:KnownTree=known_tree(&s,&locals,n);
+    if v.closed==0{return constant_unknown();}
+    return ScalarConstant{ty:v.ty,value:v.value};
+}
+pub fn known_scalar_span(s:&Input,locals:&Block,a:u64,b:u64)->ScalarConstant{
+    let v:KnownTree=known_tree_span(&s,&locals,a,b);
+    if v.closed==0{return constant_unknown();}
+    return ScalarConstant{ty:v.ty,value:v.value};
+}
 pub fn emit_expr(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,decls:&mut Block,out:&mut Block,owner:u64,base:u64,start:u64,n:ExprNode,expected:u64)->bool{
     let t:CheckResult=typed(&s,&symbols,&layout,&sigs,&locals,owner,n,expected);
     if t.code!=0{return false;}
     let ty:u64=t.value;
-    if (ty==1||ty==2)&&(n.kind==7||n.kind==8){
-        let candidate:ScalarConstant=closed_scalar(&s,n);
+    if (ty==1||ty==2)&&(n.kind==3||n.kind==7||n.kind==8){
+        let candidate:ScalarConstant=known_scalar(&s,&locals,n);
         if candidate.ty==ty{
             let before_code:u64=length(&out);let before_decls:u64=length(&decls);
             // Never use constant evaluation instead of ordinary lowering.
-            // The strict literal tree cannot touch lexical owners, and this
+            // The strict scalar tree cannot change lexical owners, and this
             // exact newly emitted scratch suffix has no external references.
             if !emit_expr_raw(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n,ty){return false;}
             match truncate(&mut out,before_code){Status::Ok=>{},Status::Err(e)=>{return false;},}

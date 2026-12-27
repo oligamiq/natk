@@ -15,6 +15,7 @@ use alloc::words::open;
 use alloc::words::allocate;
 use alloc::words::close;
 use alloc::words::finish;
+use alloc::words::length;
 use bootstrap::ownership::OwnerResult;
 use bootstrap::ownership::bind_local;
 use bootstrap::ownership::find_local;
@@ -26,6 +27,11 @@ use bootstrap::ownership::local_depth;
 use bootstrap::ownership::local_live;
 use bootstrap::ownership::local_state;
 use bootstrap::ownership::local_noncopy;
+use bootstrap::ownership::local_known;
+use bootstrap::ownership::local_constant_value;
+use bootstrap::ownership::mark_local_constant;
+use bootstrap::ownership::local_field;
+use bootstrap::ownership::remap_copy_index;
 use bootstrap::ownership::use_value;
 use bootstrap::ownership::borrow_local;
 use bootstrap::ownership::restore_local;
@@ -58,13 +64,28 @@ fn go(input:&Input)->u64{match open(){ProviderResult::Ok(p)=>{let r:u64=test(&in
 fn main()->u64{match acquire(){Open::Ok(s)=>{let r:u64=go(&s);release(s);return r;},Open::Err(e)=>{return 903;},}}
 "#;
 fn run(query: &str) -> u64 {
+    run_sized(query, 256, 256)
+}
+fn run_sized(query: &str, locals: usize, states: usize) -> u64 {
     let mut registry = STANDARD_MODULES.to_vec();
     registry.push(SourceModule {
         path: "bootstrap::ownership",
         source: include_str!("../../bootstrap/ownership.nk"),
     });
-    let art = compile_with_modules(&DRIVER.replace("QUERY", query), &registry).unwrap();
-    match execute_with_input_and_storage(&art, 100_000_000, b"a a b c d".to_vec(), 512).unwrap() {
+    let source = DRIVER
+        .replace("QUERY", query)
+        .replace(
+            "allocate(&p,256){\n BlockResult::Ok(x)",
+            &format!("allocate(&p,{locals}){{\n BlockResult::Ok(x)"),
+        )
+        .replace(
+            "allocate(&p,256){\n BlockResult::Ok(y)",
+            &format!("allocate(&p,{states}){{\n BlockResult::Ok(y)"),
+        );
+    let art = compile_with_modules(&source, &registry).unwrap();
+    match execute_with_input_and_storage(&art, 100_000_000, b"a a b c d".to_vec(), locals + states)
+        .unwrap()
+    {
         Value::U64(x) => x,
         other => panic!("{other:?}"),
     }
@@ -189,4 +210,99 @@ fn snapshot_regions_reuse_caller_storage_and_reject_stale_checkpoints() {
  "#),
         0
     );
+}
+
+#[test]
+fn immutable_row_constants_preserve_full_width_and_reject_ineligible_values() {
+    assert_eq!(
+        run(r#"
+ let max:u64=18446744073709551615;
+ let a:OwnerResult=bind_local(&s,&mut b,0,1,1,0,0,1,10,0);
+ if a.code!=0||length(&b)!=11||local_known(&b,a.value){return 501;}
+ if mark_local_constant(&mut b,a.value,2,1){return 502;}
+ if !mark_local_constant(&mut b,a.value,1,max){return 503;}
+ if !local_known(&b,a.value)||local_constant_value(&b,a.value)!=max||local_field(&b,a.value,9)!=1||local_field(&b,a.value,10)!=max{return 504;}
+ if mark_local_constant(&mut b,a.value,1,1){return 505;}
+ let copied:OwnerResult=use_value(&mut b,a.value);
+ if copied.code!=0||!local_known(&b,a.value){return 506;}
+ if !remap_copy_index(&mut b,a.value,99)||local_index(&b,a.value)!=99||local_constant_value(&b,a.value)!=max{return 507;}
+ let t:OwnerResult=bind_local(&s,&mut b,4,5,2,0,0,1,11,0);
+ if t.code!=0||mark_local_constant(&mut b,t.value,2,2)||local_known(&b,t.value){return 508;}
+ if !mark_local_constant(&mut b,t.value,2,0)||!local_known(&b,t.value)||local_constant_value(&b,t.value)!=0{return 509;}
+ let m:OwnerResult=bind_local(&s,&mut b,6,7,1,0,1,1,12,0);
+ if m.code!=0||mark_local_constant(&mut b,m.value,1,42)||local_known(&b,m.value){return 510;}
+ let own:OwnerResult=bind_local(&s,&mut b,8,9,1,0,0,1,13,1);
+ if own.code!=0||mark_local_constant(&mut b,own.value,1,42)||local_known(&b,own.value){return 511;}
+ let loan:OwnerResult=borrow_local(&mut b,own.value,1);
+ if loan.code!=0||mark_local_constant(&mut b,own.value,1,42)||local_known(&b,own.value){return 512;}
+ let returned:OwnerResult=restore_local(&mut b,own.value,1);
+ if returned.code!=0{return 513;}
+ let consumed:OwnerResult=use_value(&mut b,own.value);
+ if consumed.code!=0||local_known(&b,own.value)||mark_local_constant(&mut b,own.value,1,42){return 514;}
+ let ref:OwnerResult=bind_local(&s,&mut b,8,9,2,1,0,2,14,1);
+ if ref.code!=0||mark_local_constant(&mut b,ref.value,2,1)||local_known(&b,ref.value){return 515;}
+ if mark_local_constant(&mut b,max,1,max)||local_known(&b,max){return 516;}
+ "#),
+        0
+    );
+}
+#[test]
+fn known_metadata_survives_exact_snapshots_and_clears_on_lexical_reuse() {
+    assert_eq!(
+        run(r#"
+ let max:u64=18446744073709551615;
+ let a:OwnerResult=bind_local(&s,&mut b,0,1,1,0,0,1,10,0);
+ if a.code!=0{return 601;}
+ let initial:OwnerResult=snapshot(&b,&mut state);
+ if initial.code!=0||length(&state)!=13{return 602;}
+ if !mark_local_constant(&mut b,a.value,1,max){return 603;}
+ let bad_flag:OwnerResult=join_snapshot(&b,&state,initial.value);
+ if bad_flag.code==0{return 604;}
+ let known:OwnerResult=snapshot(&b,&mut state);
+ if known.code!=0||length(&state)!=25{return 605;}
+ let restart:OwnerResult=restore_snapshot(&mut b,&state,initial.value);
+ if restart.code!=0||local_known(&b,a.value){return 606;}
+ if !mark_local_constant(&mut b,a.value,1,42){return 607;}
+ let bad_value:OwnerResult=join_snapshot(&b,&state,known.value);
+ if bad_value.code==0{return 608;}
+ let restore:OwnerResult=restore_snapshot(&mut b,&state,known.value);
+ if restore.code!=0||!local_known(&b,a.value)||local_constant_value(&b,a.value)!=max{return 609;}
+ let joined:OwnerResult=join_snapshot(&b,&state,known.value);
+ if joined.code!=0{return 610;}
+ let shadow:OwnerResult=bind_local(&s,&mut b,2,3,2,0,0,2,11,0);
+ if shadow.code!=0||!mark_local_constant(&mut b,shadow.value,2,1){return 611;}
+ if find_local(&s,&b,0,1)!=shadow.value||local_constant_value(&b,shadow.value)!=1{return 612;}
+ let retired:OwnerResult=leave_scope(&mut b,2);
+ if retired.code!=0||local_known(&b,shadow.value)||local_field(&b,shadow.value,9)!=0||local_field(&b,shadow.value,10)!=0{return 613;}
+ if find_local(&s,&b,2,3)!=a.value||local_constant_value(&b,a.value)!=max{return 614;}
+ let reuse:OwnerResult=bind_local(&s,&mut b,4,5,1,0,0,2,12,0);
+ if reuse.code!=0||reuse.value!=shadow.value||local_known(&b,reuse.value){return 615;}
+ if !mark_local_constant(&mut b,reuse.value,1,99){return 616;}
+ let restore2:OwnerResult=restore_snapshot(&mut b,&state,known.value);
+ if restore2.code!=0||local_known(&b,reuse.value)||local_field(&b,reuse.value,9)!=0||local_field(&b,reuse.value,10)!=0{return 617;}
+ if !local_known(&b,a.value)||local_constant_value(&b,a.value)!=max{return 618;}
+ let cleared:OwnerResult=reset(&mut b);
+ if cleared.code!=0||local_known(&b,a.value)||local_field(&b,a.value,9)!=0||local_field(&b,a.value,10)!=0{return 619;}
+ "#),
+        0
+    );
+}
+
+#[test]
+fn row_and_snapshot_require_their_explicit_initialized_capacity() {
+    let insufficient = r#"
+ let a:OwnerResult=bind_local(&s,&mut b,0,1,1,0,0,1,0,0);
+ if a.code!=11||length(&b)!=10||local_known(&b,0)||mark_local_constant(&mut b,0,1,42){return 701;}
+ let snap:OwnerResult=snapshot(&b,&mut state);
+ if snap.code!=1{return 702;}
+ "#;
+    assert_eq!(run_sized(insufficient, 10, 13), 0);
+    let exact = r#"
+ let a:OwnerResult=bind_local(&s,&mut b,0,1,1,0,0,1,0,0);
+ if a.code!=0||length(&b)!=11||!mark_local_constant(&mut b,a.value,1,42){return 703;}
+ let snap:OwnerResult=snapshot(&b,&mut state);
+ if snap.code!=0||length(&state)!=13{return 704;}
+ if !local_known(&b,a.value)||local_constant_value(&b,a.value)!=42{return 705;}
+ "#;
+    assert_eq!(run_sized(exact, 11, 13), 0);
 }
