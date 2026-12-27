@@ -1,0 +1,17 @@
+use bootstrap::lexer::next;
+use bootstrap::lexer::Token;
+fn main()->u64 {
+    // Source bytes are input to ordinary natk code; report end offset of
+    // its third token, "0x2a", after scanning 'let n='.
+    let source:str16="let n=0x2a;";
+    // Start at byte 6, after scanning the preceding punctuation.
+    match next(source,6) {
+        Token::Number(v)=>{return v & 255;},
+        Token::End(v)=>{return 1000+v;},
+        Token::Identifier(v)=>{return 2000+v;},
+        Token::Keyword(v)=>{return 3000+v;},
+        Token::String(v)=>{return 4000+v;},
+        Token::Symbol(v)=>{return 5000+v;},
+        Token::Error(v)=>{return 6000+v;},
+    }
+}

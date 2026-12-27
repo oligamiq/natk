@@ -617,3 +617,34 @@ not the separate transfer arena allocator. No unsupported assertion
 silently passes based on a source symbol, intermediate IR, or nominal
 target support. `examples/codes/optimization-io.nk` demonstrates the
 differences across the four targets.
+
+## Self-host bootstrap milestone 1: bounded natk-written lexical scanner
+
+The Rust compiler now supports byte indexing and explicit `byte_len` on
+the provisional `str16` scalar value. Indexing is checked against UTF-8
+byte length (not codepoint count), uses scalar Wasm locals rather than a
+linear memory spill, and evaluates its operands once in order. A known valid
+literal index can fold to its byte; invalid/dynamic bounds retain the trap.
+Final-byte `bounds_check` assertions track these exact scalar byte checks;
+general arrays, backing domains and refinement proofs remain unimplemented.
+
+`bootstrap/lexer.nk` is ordinary natk source with a nominal token kind and
+packed bounded start/end byte offsets. It implements whitespace/trivia,
+ASCII identifiers and keywords, integers in decimal/hex/bin/oct with digit
+separators, quoted strings, longest-match operators and malformed input.
+It is a provisional bounded lexical subset (16-byte input, not streaming
+arbitrary files; Unicode identifiers and numeric float forms still need
+full source-buffer support). Tests compile this module with Rust stage0,
+execute its Wasm on independent source chunks and compare token kinds/spans
+against stage0's lexer. No hardcoded lexer recognition in the compiler.
+
+```sh
+cargo run -p natk-core --example run -- examples/codes/bootstrap-lexer.nk \
+  --module bootstrap::lexer bootstrap/lexer.nk
+```
+
+The runner accepts repeated `--module <module-path> <file.nk>` pairs via
+the ordinary registry (not an implicit search path). This is only the first
+self-host dependency, not stage1 compiler or self-host completion. The
+remaining roadmap and stage1→2→3 acceptance gate are in
+`docs/superpowers/plans/2026-12-28-self-hosting.md`.

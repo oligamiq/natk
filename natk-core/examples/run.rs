@@ -1,7 +1,8 @@
 //! Compile strict memoryless Core Wasm and drive the entry and explicit host interests.
 use natk_core::{
-    OptimizationEvidence, OptimizationStatus, Value, compile, compile_wasi_p1, compile_wasi_p2,
-    compile_wasi_p3, execute, execute_with_directory,
+    OptimizationEvidence, OptimizationStatus, STANDARD_MODULES, SourceModule, Value,
+    compile_wasi_p1_with_modules, compile_wasi_p2_with_modules, compile_wasi_p3_with_modules,
+    compile_with_modules, execute, execute_with_directory,
 };
 use std::{env, fs, path::Path, process::ExitCode};
 
@@ -58,7 +59,7 @@ fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
     let Some(source_path) = args.next() else {
         eprintln!(
-            "Usage: cargo run -p natk-core --example run -- <source.nk> [--target core-memoryless|wasi-p1|wasi-p2|wasi-p3] [--emit-wasm <file.wasm>] [--file-dir <authorized-directory>] [--optimization-report]"
+            "Usage: cargo run -p natk-core --example run -- <source.nk> [--target core-memoryless|wasi-p1|wasi-p2|wasi-p3] [--emit-wasm <file.wasm>] [--file-dir <authorized-directory>] [--optimization-report] [--module <path> <file.nk>]..."
         );
         return ExitCode::from(2);
     };
@@ -66,8 +67,26 @@ fn main() -> ExitCode {
     let mut target = None;
     let mut file_dir = None;
     let mut optimization_report = false;
+    let mut module_files = Vec::new();
     while let Some(flag) = args.next() {
-        if flag == "--optimization-report" && !optimization_report {
+        if flag == "--module" {
+            let (Some(name), Some(file)) = (args.next(), args.next()) else {
+                eprintln!("--module requires explicit module path and file");
+                return ExitCode::from(2);
+            };
+            let Ok(name) = name.into_string() else {
+                eprintln!("module path must be UTF-8");
+                return ExitCode::from(2);
+            };
+            let source = match fs::read_to_string(&file) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("Cannot read module {:?}: {e}", file);
+                    return ExitCode::FAILURE;
+                }
+            };
+            module_files.push((name, source));
+        } else if flag == "--optimization-report" && !optimization_report {
             optimization_report = true;
         } else if flag == "--emit-wasm" && out.is_none() {
             let Some(path) = args.next() else {
@@ -120,11 +139,17 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let mut registry = STANDARD_MODULES.to_vec();
+    registry.extend(
+        module_files
+            .iter()
+            .map(|(path, source)| SourceModule { path, source }),
+    );
     if p1 || p2 {
         let compiled = match if p1 {
-            compile_wasi_p1(&source)
+            compile_wasi_p1_with_modules(&source, &registry)
         } else {
-            compile_wasi_p2(&source)
+            compile_wasi_p2_with_modules(&source, &registry)
         } {
             Ok(artifact) => artifact,
             Err(errors) => {
@@ -141,7 +166,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if p3 {
-        let compiled = match compile_wasi_p3(&source) {
+        let compiled = match compile_wasi_p3_with_modules(&source, &registry) {
             Ok(artifact) => artifact,
             Err(errors) => {
                 report(errors);
@@ -158,7 +183,7 @@ fn main() -> ExitCode {
         // executes it with an independently installed WASI P3 runtime.
         return ExitCode::SUCCESS;
     }
-    let compiled = match compile(&source) {
+    let compiled = match compile_with_modules(&source, &registry) {
         Ok(artifact) => artifact,
         Err(errors) => {
             report(errors);

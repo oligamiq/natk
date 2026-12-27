@@ -7,12 +7,33 @@ pub(super) enum Constant {
     U64(u64),
     Bool(bool),
 }
+fn literal_bytes(expr: &Spanned<Expr<'_>>) -> Option<([u8; 16], usize)> {
+    match &expr.value {
+        Expr::StringLiteral(raw) => literal_utf8_16(raw, expr.span).ok(),
+        Expr::Group(inner) => literal_bytes(inner),
+        _ => None,
+    }
+}
 pub(super) fn constant(expr: &Spanned<Expr<'_>>) -> Option<Constant> {
     use Constant::*;
     match &expr.value {
         Expr::Number(raw) => literal_u64(raw, expr.span).ok().map(U64),
         Expr::Bool(v) => Some(Bool(*v)),
         Expr::Group(e) => constant(e),
+        Expr::Member { value, name } if name.value == "byte_len" => {
+            Some(U64(literal_bytes(value)?.1 as u64))
+        }
+        Expr::Index { value, index } => {
+            let (bytes, len) = literal_bytes(value)?;
+            let U64(i) = constant(index)? else {
+                return None;
+            };
+            if i < len as u64 {
+                Some(U64(bytes[i as usize] as u64))
+            } else {
+                None
+            }
+        }
         Expr::Unary { op, operand } => match (op, constant(operand)?) {
             (UnaryOp::Not, Bool(v)) => Some(Bool(!v)),
             (UnaryOp::Not | UnaryOp::BitNot, U64(v)) => Some(U64(!v)),
@@ -100,6 +121,7 @@ pub(super) struct Request<'a> {
 pub(super) struct Trace<'a> {
     pub(super) ids: Vec<usize>,
     pub(super) checked: Vec<usize>,
+    pub(super) bounds: Vec<usize>,
     pub(super) requests: Vec<Request<'a>>,
 }
 pub(super) fn requests<'a>(
@@ -189,6 +211,7 @@ pub(super) fn verify(
                     | "guest_global_read"
                     | "guest_global_write"
                     | "overflow_check"
+                    | "bounds_check"
                     | "async_suspend"
                     | "async_save"
                     | "async_restore"
@@ -217,6 +240,7 @@ pub(super) fn verify(
                             | O::Drop
                     ),
                     "overflow_check" => trace.checked.contains(id) && matches!(op, O::Unreachable),
+                    "bounds_check" => trace.bounds.contains(id) && matches!(op, O::Unreachable),
                     // The independent strict module verifier has already excluded
                     // memory, indirect dispatch, imports, any host suspension ABI
                     // and all state save/restore instructions across all functions.
@@ -260,7 +284,7 @@ pub(super) fn verify(
                 module_wide_proof: known
                     && !matches!(
                         request.property,
-                        "branch" | "call" | "computation" | "overflow_check"
+                        "branch" | "call" | "computation" | "overflow_check" | "bounds_check"
                     ),
                 byte_ranges: ranges,
                 witness,

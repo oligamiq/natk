@@ -257,6 +257,7 @@ struct Body<'src, 'sig> {
     origins: Vec<usize>,
     next_origin: usize,
     checked: Vec<usize>,
+    bounds: Vec<usize>,
     assertions: Vec<optimization::Request<'src>>,
     scratch: Option<(u32, u32)>,
     depth: u32,
@@ -283,6 +284,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
             origins: Vec::new(),
             next_origin: 0,
             checked: Vec::new(),
+            bounds: Vec::new(),
             assertions: Vec::new(),
             scratch: None,
             depth: 0,
@@ -484,7 +486,22 @@ impl<'src, 'sig> Body<'src, 'sig> {
             }
             Expr::Try(operand) => Some(self.try_info(operand)?.3),
             Expr::Member { value, name } => {
-                self.projection(value, name.value)?;
+                if name.value == "byte_len" {
+                    if let Some(ty) = self.known(value)? {
+                        require_type(value.span, ty, ScalarType::Str16)?;
+                    }
+                } else {
+                    self.projection(value, name.value)?;
+                }
+                Some(ScalarType::U64)
+            }
+            Expr::Index { value, index } => {
+                if let Some(ty) = self.known(value)? {
+                    require_type(value.span, ty, ScalarType::Str16)?;
+                }
+                if let Some(ty) = self.known(index)? {
+                    require_type(index.span, ty, ScalarType::U64)?;
+                }
                 Some(ScalarType::U64)
             }
             Expr::Unary { op, operand } => match op {
@@ -504,7 +521,6 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 | BinaryOp::Or => Some(ScalarType::Bool),
                 _ => self.common_known(lhs, rhs)?,
             },
-            _ => return fail(expr.span, "expression unsupported by scalar target"),
         })
     }
     fn common_known(
@@ -562,8 +578,48 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 self.load(b.index, b.ty);
             }
             Expr::Member { value, name } => {
-                let b = self.projection(value, name.value)?;
-                self.push(I::LocalGet(b.index + 1));
+                if name.value == "byte_len" {
+                    self.expr(value, Some(ScalarType::Str16))?;
+                    self.push(I::Drop);
+                    self.push(I::Drop);
+                } else {
+                    let b = self.projection(value, name.value)?;
+                    self.push(I::LocalGet(b.index + 1));
+                }
+            }
+            Expr::Index { value, index } => {
+                // Finite scalar UTF-8 bytes. Evaluate value and index once
+                // and in source order. The index is a byte offset, not a
+                // Unicode codepoint or guest address.
+                self.expr(value, Some(ScalarType::Str16))?;
+                let stored = self.fresh_local(ScalarType::Str16);
+                self.store(stored, ScalarType::Str16);
+                self.expr(index, Some(ScalarType::U64))?;
+                let i = self.fresh_local(ScalarType::U64);
+                self.push(I::LocalSet(i));
+                self.push(I::LocalGet(i));
+                self.push(I::LocalGet(stored));
+                self.push(I::I64GeU);
+                self.push(I::If(BlockType::Empty));
+                self.bounds.push(self.next_origin);
+                self.push(I::Unreachable);
+                self.push(I::End);
+                self.push(I::LocalGet(i));
+                self.push(I::I64Const(8));
+                self.push(I::I64LtU);
+                self.push(I::If(BlockType::Result(ValType::I64)));
+                self.push(I::LocalGet(stored + 1));
+                self.push(I::Else);
+                self.push(I::LocalGet(stored + 2));
+                self.push(I::End);
+                self.push(I::LocalGet(i));
+                self.push(I::I64Const(7));
+                self.push(I::I64And);
+                self.push(I::I64Const(3));
+                self.push(I::I64Shl);
+                self.push(I::I64ShrU);
+                self.push(I::I64Const(255));
+                self.push(I::I64And);
             }
             Expr::Path { namespace, name } => {
                 let (_, tag, payload) = self.enum_variant(namespace, name.value, node.span)?;
@@ -698,7 +754,6 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 }
             }
             Expr::Binary { op, lhs, rhs } => self.binary(*op, lhs, rhs, ty, node.span)?,
-            _ => return fail(node.span, "unsupported expression"),
         }
         // Only closed values with no evaluated failure/effect are folded.
         // Keep typing/ownership diagnostics from ordinary lowering first.
@@ -1127,6 +1182,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
             optimization::Trace {
                 ids: self.origins,
                 checked: self.checked,
+                bounds: self.bounds,
                 requests: self.assertions,
             },
         )

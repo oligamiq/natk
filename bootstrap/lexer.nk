@@ -1,0 +1,121 @@
+// Natk-written bounded lexical scanner. This is the first bootstrap slice,
+// not a self-hosted compiler. Byte offsets reference the source, not copies.
+pub enum Token {
+    End(u64), Identifier(u64), Keyword(u64), Number(u64),
+    String(u64), Symbol(u64), Error(u64)
+}
+
+fn span(start:u64,end:u64)->u64 {
+    return (start << 8) | end;
+}
+fn space(b:u64)->bool {
+    return b==32 || b==9 || b==10 || b==13;
+}
+fn alpha(b:u64)->bool {
+    return (b>=65 && b<=90) || (b>=97 && b<=122) || b==95;
+}
+fn digit(b:u64,radix:u64)->bool {
+    if b>=48 && b<=57 { return b-48 < radix; }
+    if b>=65 && b<=70 { return b-65+10 < radix; }
+    if b>=97 && b<=102 { return b-97+10 < radix; }
+    return false;
+}
+fn same(src:str16,start:u64,end:u64,word:str16)->bool {
+    if end-start != word.byte_len { return false; }
+    let mut i:u64=0;
+    while i<word.byte_len {
+        if src[start+i]!=word[i] { return false; }
+        i=i+1;
+    }
+    return true;
+}
+fn keyword(s:str16,start:u64,end:u64)->bool {
+    return same(s,start,end,"extern") || same(s,start,end,"resource") ||
+        same(s,start,end,"use") || same(s,start,end,"as") ||
+        same(s,start,end,"pub") || same(s,start,end,"enum") ||
+        same(s,start,end,"match") || same(s,start,end,"async") ||
+        same(s,start,end,"await") || same(s,start,end,"fn") ||
+        same(s,start,end,"let") || same(s,start,end,"mut") ||
+        same(s,start,end,"while") || same(s,start,end,"if") ||
+        same(s,start,end,"else") || same(s,start,end,"return") ||
+        same(s,start,end,"break") || same(s,start,end,"continue") ||
+        same(s,start,end,"true") || same(s,start,end,"false") ||
+        same(s,start,end,"frozen");
+}
+fn pair(a:u64,b:u64)->bool {
+    return (a==58 && b==58) || (a==61 && b==62) ||
+        (a==45 && b==62) || (a==60 && b==60) || (a==62 && b==62) ||
+        (b==61 && (a==61 || a==33 || a==60 || a==62)) ||
+        (a==38 && b==38) || (a==124 && b==124);
+}
+fn single(b:u64)->bool {
+    return b==40 || b==41 || b==123 || b==125 || b==91 || b==93 ||
+        b==59 || b==44 || b==58 || b==46 || b==35 || b==61 ||
+        b==43 || b==45 || b==42 || b==37 || b==60 || b==62 ||
+        b==33 || b==126 || b==38 || b==124 || b==94 || b==63 || b==47;
+}
+pub fn next(s:str16,offset:u64)->Token {
+    let len:u64=s.byte_len;
+    if offset>len { return Token::Error(span(len,len)); }
+    let mut at:u64=offset;
+    while at<len {
+        if space(s[at]) { at=at+1; continue; }
+        if at+1<len && s[at]==47 && s[at+1]==47 {
+            at=at+2;
+            while at<len && s[at]!=10 { at=at+1; }
+            continue;
+        }
+        if at+1<len && s[at]==47 && s[at+1]==42 {
+            let start:u64=at;
+            at=at+2;
+            while at+1<len && !(s[at]==42 && s[at+1]==47) {at=at+1;}
+            if at+1>=len {return Token::Error(span(start,len));}
+            at=at+2;
+            continue;
+        }
+        break;
+    }
+    if at==len {return Token::End(span(at,at));}
+    let start:u64=at;
+    let b:u64=s[at];
+    if alpha(b) {
+        at=at+1;
+        while at<len && (alpha(s[at])||digit(s[at],10)) {at=at+1;}
+        if keyword(s,start,at) {return Token::Keyword(span(start,at));}
+        return Token::Identifier(span(start,at));
+    }
+    if digit(b,10) {
+        let mut radix:u64=10;
+        if b==48 && at+1<len {
+            let next_b:u64=s[at+1];
+            if next_b==120 || next_b==88 {radix=16;}
+            if next_b==98 || next_b==66 {radix=2;}
+            if next_b==111 || next_b==79 {radix=8;}
+            if radix!=10 {at=at+2;}
+        }
+        if at>=len || !digit(s[at],radix) {return Token::Error(span(start,at));}
+        at=at+1;
+        while at<len {
+            if digit(s[at],radix) {at=at+1;continue;}
+            if s[at]==95 && at+1<len && digit(s[at+1],radix) {at=at+2;continue;}
+            break;
+        }
+        return Token::Number(span(start,at));
+    }
+    if b==34 {
+        at=at+1;
+        while at<len {
+            let c:u64=s[at];
+            if c==34 {return Token::String(span(start,at+1));}
+            if c==10 || c==13 {return Token::Error(span(start,at));}
+            if c==92 {
+                if at+1>=len {return Token::Error(span(start,len));}
+                at=at+2;
+            }else{at=at+1;}
+        }
+        return Token::Error(span(start,len));
+    }
+    if at+1<len && pair(b,s[at+1]) {return Token::Symbol(span(start,at+2));}
+    if single(b) {return Token::Symbol(span(start,at+1));}
+    return Token::Error(span(start,at+1));
+}
