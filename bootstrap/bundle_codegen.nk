@@ -7,6 +7,10 @@ use std::io::input::Input;
 use std::io::input::byte as source_byte;
 use alloc::words::Block;
 use alloc::words::length;
+use alloc::words::get;
+use alloc::words::push;
+use alloc::words::Word;
+use alloc::words::Status;
 use bootstrap::lexer::Token;
 use bootstrap::lexer::Span;
 use bootstrap::lexer_input::next;
@@ -47,12 +51,15 @@ use bootstrap::codegen_body::emit_terminal_pending;
 use bootstrap::codegen_body::prepare_pending_slice;
 use bootstrap::codegen_body::serialize_slice_start;
 use bootstrap::codegen_body::emit_pending_slice_resume;
+use bootstrap::codegen_body::prepare_pending_sequence;
+use bootstrap::codegen_body::serialize_body_range;
 use bootstrap::type_checker::grouped_expression;
 use bootstrap::semantic::CheckResult;
 use bootstrap::semantic::require_attributes;
 use bootstrap::artifact_verify::pure_scalar_wasm;
 use bootstrap::artifact_verify::pending_test_wasm;
 use bootstrap::artifact_verify::pending_slice_wasm;
+use bootstrap::artifact_verify::pending_sequence_wasm;
 
 fn missing()->u64{return 18446744073709551615;}
 // Nonzero result encodes stage/detail code in low 10 bits, then start and
@@ -373,7 +380,12 @@ pub fn compile_bundle(s:&Input,symbols:&mut Block,layout:&mut Block,sigs:&mut Bl
     let plan:PendingPlan=pending_plan(&s,&symbols,&sigs);
     if plan.code==2{return pack_status(202,plan.arg_start,plan.arg_end);}
     if plan.code==1{return emit_pending(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,plan);}
-    if plan.code==3{return emit_slice(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,plan);}
+    if plan.code==3{
+        let count:u64=sequence_count(&s,&symbols,&sigs,plan.owner);
+        if count==missing()||count>8{return pack_status(202,plan.arg_start,plan.arg_end);}
+        if count>1{return emit_sequence(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,plan.owner,count);}
+        return emit_slice(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,plan);
+    }
     if !emit_header(&s,&layout,&sigs,&mut out){return 102;}
     let bodies:u64=begin_section(&mut out,10);
     let count:u64=callable_count(&sigs);
@@ -392,5 +404,117 @@ pub fn compile_bundle(s:&Input,symbols:&mut Block,layout:&mut Block,sigs:&mut Bl
     // Backing imports are neither heap-free nor effect-free proofs; body and
     // exact signature restrictions are checked separately by the caller.
     if imports==0&&!pure_scalar_wasm(&out){return 104;}
+    return 0;
+}
+
+// Enumerate source-planned direct interests without changing ordinary
+// binding or lowering rules. A terminal interest must be the actual tail.
+fn sequence_count(s:&Input,symbols:&Block,sigs:&Block,owner:u64)->u64{
+    let end:u64=record_field(&sigs,owner,9);
+    let open:Token=next(&s,record_field(&sigs,owner,8));
+    let mut pos:u64=token_span(open).end;let mut count:u64=0;
+    while pos<end{
+        let t:Token=next(&s,pos);
+        if symbol(&s,t)==125{return count;}
+        match statement(&s,pos,end,true){
+            Parsed::Ok(n)=>{
+                let plan:PendingPlan=intrinsic_plan(&s,&symbols,&sigs,owner,n);
+                if plan.code==2{return missing();}
+                if plan.code==1||plan.code==3{
+                    count=count+1;
+                    let following:Token=next(&s,n.end);
+                    if plan.code==1&&(symbol(&s,following)!=125||token_span(following).end!=end){return missing();}
+                    if plan.code==3&&symbol(&s,following)==125{return missing();}
+                    if count>8{return missing();}
+                }
+                if n.end<=pos{return missing();}pos=n.end;
+            },
+            Parsed::Err(e)=>{return missing();},
+        }
+    }
+    return count;
+}
+fn seq_word(b:&Block,index:u64)->u64{
+    match get(&b,index){Word::Ok(v)=>{return v;},Word::Err(e)=>{return missing();},}
+}
+fn seq_push(b:&mut Block,v:u64)->bool{
+    match push(&mut b,v){Status::Ok=>{return true;},Status::Err(e)=>{return false;},}
+}
+fn sequence_records(s:&Input,symbols:&Block,sigs:&Block,states:&mut Block,owner:u64,count:u64)->bool{
+    let end:u64=record_field(&sigs,owner,9);
+    let open:Token=next(&s,record_field(&sigs,owner,8));
+    let mut pos:u64=token_span(open).end;
+    while pos<end{
+        let t:Token=next(&s,pos);
+        if symbol(&s,t)==125{break;}
+        match statement(&s,pos,end,true){
+            Parsed::Ok(n)=>{
+                let plan:PendingPlan=intrinsic_plan(&s,&symbols,&sigs,owner,n);
+                if plan.code==2{return false;}
+                if plan.code==1||plan.code==3{
+                    if !seq_push(&mut states,plan.code)||!seq_push(&mut states,n.start)||!seq_push(&mut states,n.end)||!seq_push(&mut states,plan.arg_start)||!seq_push(&mut states,plan.arg_end)||!seq_push(&mut states,plan.test_start)||!seq_push(&mut states,plan.test_end){return false;}
+                    let mut i:u64=0;while i<7{if !seq_push(&mut states,0){return false;}i=i+1;}
+                }
+                if n.end<=pos{return false;}pos=n.end;
+            },
+            Parsed::Err(e)=>{return false;},
+        }
+    }
+    return length(&states)==count*14;
+}
+fn emit_sequence_name(out:&mut Block,stage:u64)->bool{
+    if stage==0{return emit_name(&mut out,"__natk_resume");}
+    if stage>7||!uleb(&mut out,15){return false;}
+    let stem:str16="__natk_resume_";
+    let mut i:u64=0;while i<stem.byte_len{if !byte(&mut out,stem[i]){return false;}i=i+1;}
+    return byte(&mut out,48+stage);
+}
+fn emit_sequence_header(out:&mut Block,states:&Block,count:u64)->bool{
+    if length(&out)!=0||count<2||count>8||length(&states)<count*14||!magic(&mut out){return false;}
+    let t:u64=begin_section(&mut out,1);
+    if t==missing()||!uleb(&mut out,count+2)||!byte(&mut out,96)||!uleb(&mut out,1)||!byte(&mut out,126)||!uleb(&mut out,1)||!byte(&mut out,126){return false;}
+    let mut stage:u64=0;
+    while stage<=count{
+        if !byte(&mut out,96){return false;}
+        if stage==0{if !uleb(&mut out,0){return false;}}
+        else{
+            let prev:u64=(stage-1)*14;let width:u64=seq_word(&states,prev+8);let mask:u64=seq_word(&states,prev+9);
+            if width>16||(mask>>width)!=0||!uleb(&mut out,1+width)||!byte(&mut out,126)||!emit_capture_types(&mut out,width,mask){return false;}
+        }
+        if stage==count{if !uleb(&mut out,1)||!byte(&mut out,126){return false;}}
+        else{
+            let rec:u64=stage*14;let width:u64=seq_word(&states,rec+8);let mask:u64=seq_word(&states,rec+9);
+            if width>16||(mask>>width)!=0||!uleb(&mut out,2+width)||!byte(&mut out,126)||!byte(&mut out,126)||!emit_capture_types(&mut out,width,mask){return false;}
+        }
+        stage=stage+1;
+    }
+    if !end_section(&mut out,t){return false;}
+    let imp:u64=begin_section(&mut out,2);
+    if imp==missing()||!uleb(&mut out,2)||!emit_name(&mut out,"natk.test.v1")||!emit_name(&mut out,"begin")||!byte(&mut out,0)||!uleb(&mut out,0)||!emit_name(&mut out,"natk.test.v1")||!emit_name(&mut out,"resume")||!byte(&mut out,0)||!uleb(&mut out,0)||!end_section(&mut out,imp){return false;}
+    let f:u64=begin_section(&mut out,3);
+    if f==missing()||!uleb(&mut out,count+1){return false;}
+    stage=0;while stage<=count{if !uleb(&mut out,stage+1){return false;}stage=stage+1;}
+    if !end_section(&mut out,f){return false;}
+    let e:u64=begin_section(&mut out,7);
+    if e==missing()||!uleb(&mut out,count+1)||!emit_name(&mut out,"_start")||!byte(&mut out,0)||!uleb(&mut out,2){return false;}
+    stage=0;while stage<count{if !emit_sequence_name(&mut out,stage)||!byte(&mut out,0)||!uleb(&mut out,stage+3){return false;}stage=stage+1;}
+    return end_section(&mut out,e);
+}
+fn emit_sequence(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,owner:u64,count:u64)->u64{
+    if !sequence_records(&s,&symbols,&sigs,&mut states,owner,count){return 102;}
+    let prepared:CheckResult=prepare_pending_sequence(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,count);
+    if prepared.code!=0{return pack_status(200+prepared.code,prepared.start,prepared.end);}
+    if !emit_sequence_header(&mut out,&states,count){return 102;}
+    let bodies:u64=begin_section(&mut out,10);
+    if bodies==missing()||!uleb(&mut out,count+1){return 102;}
+    let mut stage:u64=0;
+    while stage<count{
+        let p:u64=stage*14;
+        if !serialize_body_range(&decls,&code,&mut out,seq_word(&states,p+10),seq_word(&states,p+11),seq_word(&states,p+12),seq_word(&states,p+13)){return 102;}
+        stage=stage+1;
+    }
+    let end_decl:u64=length(&decls);let end_code:u64=length(&code);
+    if !serialize_body_range(&decls,&code,&mut out,seq_word(&states,prepared.value),end_decl,seq_word(&states,prepared.value+1),end_code)||!end_section(&mut out,bodies){return 102;}
+    if !pending_sequence_wasm(&out,&states,count){return 104;}
     return 0;
 }

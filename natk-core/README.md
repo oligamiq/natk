@@ -1310,3 +1310,40 @@ borrow, wrong type or checked trap is not treated as known. A
 zero-scalar-lane continuation is **not** proof that host suspension,
 token save, or token restore has disappeared: those requirements
 remain retained when a real host interest remains.
+
+### Sequential Pending in the Natk-written compiler
+
+The bounded scalar effect slice additionally accepts two to eight
+explicit sequential `let` awaits of the same typed test operation;
+the final site can instead be a terminal explicit return or a tail
+await. Each intermediate stage consumes exactly one incoming host
+generation, binds its completed value, executes the actual checked
+ordinary source prefix and argument, and starts the next interest.
+Source read-before-overwrite analysis includes later await arguments
+and preserves only live u64/bool fields. Captures are ordered by their
+current remapped physical local indices, independently of declaration
+row order. Each stage has its own width and type mask (at most 16
+lanes), with no artificial pending lane for an overwritten value.
+
+The compiler uses the existing explicitly authorized scratch provider
+for its compile-time stage records and emits ordinary Core Wasm
+function boundaries. The independent Natk byte verifier checks the
+ordered imports, type vectors, exports and section bounds; checks
+protected status/result regions; verifies one resume before each
+intermediate operation; rejects reusing the consumed token or duplicate
+and reversed captures; and checks the final continuation shape. The
+Rust loader independently reopens the emitted bytes, performs full Wasm
+validation and enforces generation and settlement in the actual host
+runtime. Nine or more interests, nested Pending expressions, non-scalar
+owners, unsupported control flow and unproved hard requirements
+remain rejected by this Natk source-compiler profile. These are
+sequential interests, not a general multi-interest execution scheduler.
+
+Verified fixed point: the 602,294-byte, 23-unit compiler source bundle
+(SHA-256 `db42d6bf03529c7de51b2983cc33b13ed9bf8f4c0c9d682a76ee8f22c61db925`)
+yielded identical stage 1–3 artifacts of 212,452 bytes, SHA-256
+`1369bfb0e06203c6139f89cb8d5d806abaa9a37f0748f234ea975af2da9b7c42`.
+All thirteen independent samples compiled identically and ran at each
+stage. The two new sequential examples returned 42 from 268-byte and
+231-byte artifacts; the nine-Pending negative sample and all six other
+invalid cases did not publish.

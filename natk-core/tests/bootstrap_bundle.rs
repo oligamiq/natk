@@ -288,7 +288,7 @@ fn selfhost_ready_async_requires_cold_explicit_await_and_rejects_unsupported_pen
         "async fn leaf(x:u64)->u64{return x;}fn main()->u64{return await leaf(1);}",
         "fn leaf(x:u64)->u64{return x;}async fn main()->u64{return await leaf(1);}",
         "async fn main()->u64{return await 1;}",
-        "async fn main()->u64{let n:u64=await test::pending_once(42);return await test::pending_once(n+1);}",
+        "async fn main()->u64{let n:u64=await test::pending_once(42);return 1+await test::pending_once(n+1);}",
         "async fn leaf(x:u64)->u64{return x;}async fn main()->u64{return await leaf(true);}",
         "async fn leaf(x:u64)->u64{return x;}async fn main()->u64{return await leaf();}",
         "#[noncopy] enum E{Owned(u64)}async fn leaf(e:&E)->u64{return e.payload;}async fn main()->u64{return 0;}",
@@ -489,7 +489,7 @@ fn selfhost_terminal_pending_rejects_unproved_effect_scope_and_namespace() {
         "async fn main()->u64{let test:u64=3;return await test::pending_once(2);}",
         "enum test{pending_once(u64)} async fn main()->u64{return await test::pending_once(2);}",
         "#[copy] struct test{x:u64} async fn main()->u64{return await test::pending_once(2);}",
-        "async fn main()->u64{let n:u64=await test::pending_once(1);return await test::pending_once(n);}",
+        "async fn main()->u64{let n:u64=await test::pending_once(1);return (await test::pending_once(n))+1;}",
         "async fn main()->u64{return await test::pending_once(1);let n:u64=2;return n;}",
         "async fn main()->u64{if true{return 1;}return await test::pending_once(2);}",
         "#[require(no_suspend)] async fn main()->u64{return await test::pending_once(2);}",
@@ -749,7 +749,7 @@ fn selfhost_single_pending_slice_preserves_traps_and_rejects_unsupported_livenes
     for source in [
         "async fn main()->u64{let n:bool=await test::pending_once(3);return 1;}",
         "async fn main()->u64{let n=await test::pending_once(true);return n;}",
-        "async fn main()->u64{let n=await test::pending_once(3);let k=await test::pending_once(n);return k;}",
+        "async fn main()->u64{let n=await test::pending_once(3);let k=1+await test::pending_once(n);return k;}",
         "async fn main()->u64{let n=await test::pending_once(3);if true{return n;}return 1;}",
         "async fn main()->u64{let n=await test::pending_once(3);return n;let z:u64=1;return z;}",
         "async fn main()->u64{let n:u64=7;let n=await test::pending_once(3);return n;}",
@@ -858,5 +858,181 @@ fn natk_slice_final_byte_verifier_rejects_corrupted_capture_and_token_protocol()
         let mut altered = bytes.clone();
         altered[at] = replacement;
         assert_eq!(prove(altered), Value::U64(0), "tamper at {at}");
+    }
+}
+
+#[test]
+fn selfhost_sequential_pending_preserves_typed_stage_liveness() {
+    use natk_core::{execute_with_report, load_bootstrap_artifact};
+    let compiler = compiler();
+    let source = "async fn main()->u64{let mut dead:u64=7;let x:u64=9;let b:bool=x>0;let a=await test::pending_once(3);dead=1;let c=await test::pending_once(a+x);let k:bool=b && dead>0;return c+dead;}";
+    let (status, bytes) = output(&compiler, framed(source, &[]));
+    assert_eq!(status, Value::U64(0), "{source}");
+    let a = load_bootstrap_artifact(bytes.unwrap()).unwrap();
+    let (v, r) = execute_with_report(&a, 100_000).unwrap();
+    assert_eq!(v, Value::U64(13));
+    assert_eq!((r.pending, r.registrations, r.resumes), (2, 2, 2));
+    assert_eq!((r.saved_scalar_lanes, r.restored_scalar_lanes), (4, 4));
+}
+
+#[test]
+fn selfhost_sequential_pending_terminal_and_stage_limits() {
+    use natk_core::{execute_with_report, load_bootstrap_artifact};
+    use wasmparser::{Parser, Payload, ValType};
+    let compiler = compiler();
+    for (source, value, lanes) in [
+        (
+            "async fn main()->u64{let n=await test::pending_once(1);return await test::pending_once(n+2);}",
+            3,
+            0,
+        ),
+        (
+            "async fn main()->u64{let n=await test::pending_once(1);(await(test::pending_once(n+3)))}",
+            4,
+            0,
+        ),
+        (
+            "async fn main()->u64{let x:u64=7;let n=await test::pending_once(1);return await test::pending_once(n+x);}",
+            8,
+            1,
+        ),
+        (
+            "async fn main()->u64{let x:u64=7;let n=await test::pending_once(1);let m=await test::pending_once(n);return m+x+n;}",
+            9,
+            3,
+        ),
+    ] {
+        let (status, bytes) = output(&compiler, framed(source, &[]));
+        assert_eq!(status, Value::U64(0), "{source}");
+        let bytes = bytes.unwrap();
+        wasmparser::Validator::new().validate_all(&bytes).unwrap();
+        let a = load_bootstrap_artifact(bytes).unwrap();
+        let (v, r) = execute_with_report(&a, 100_000).unwrap();
+        assert_eq!(v, Value::U64(value), "{source}");
+        assert_eq!((r.pending, r.registrations, r.resumes), (2, 2, 2));
+        assert_eq!(
+            (r.saved_scalar_lanes, r.restored_scalar_lanes),
+            (lanes, lanes),
+            "{source}"
+        );
+    }
+    for count in [8, 9] {
+        let mut source = "async fn main()->u64{let a0=await test::pending_once(1);".to_owned();
+        for i in 1..count {
+            source.push_str(&format!("let a{i}=await test::pending_once(a{}+1);", i - 1));
+        }
+        source.push_str(&format!("return a{};}}", count - 1));
+        let (status, bytes) = output(&compiler, framed(&source, &[]));
+        if count == 9 {
+            assert_ne!(status, Value::U64(0));
+            assert!(bytes.is_none());
+            continue;
+        }
+        assert_eq!(status, Value::U64(0));
+        let bytes = bytes.unwrap();
+        let mut types = Vec::new();
+        let mut names = Vec::new();
+        for p in Parser::new(0).parse_all(&bytes) {
+            match p.unwrap() {
+                Payload::TypeSection(sec) => {
+                    for t in sec.into_iter_err_on_gc_types() {
+                        let t = t.unwrap();
+                        types.push((t.params().to_vec(), t.results().to_vec()));
+                    }
+                }
+                Payload::ExportSection(sec) => {
+                    for e in sec {
+                        names.push(e.unwrap().name);
+                    }
+                }
+                Payload::MemorySection(_)
+                | Payload::GlobalSection(_)
+                | Payload::TableSection(_)
+                | Payload::DataSection(_) => panic!("hidden state"),
+                _ => {}
+            }
+        }
+        assert_eq!(types.len(), count + 2);
+        assert_eq!(types[0], (vec![ValType::I64], vec![ValType::I64]));
+        assert_eq!(types[1], (vec![], vec![ValType::I64; 2]));
+        for t in &types[2..count + 1] {
+            assert_eq!(*t, (vec![ValType::I64], vec![ValType::I64; 2]));
+        }
+        assert_eq!(types[count + 1], (vec![ValType::I64], vec![ValType::I64]));
+        assert_eq!(
+            names,
+            [
+                "_start",
+                "__natk_resume",
+                "__natk_resume_1",
+                "__natk_resume_2",
+                "__natk_resume_3",
+                "__natk_resume_4",
+                "__natk_resume_5",
+                "__natk_resume_6",
+                "__natk_resume_7"
+            ]
+        );
+        let a = load_bootstrap_artifact(bytes).unwrap();
+        let (v, r) = execute_with_report(&a, 100_000).unwrap();
+        assert_eq!(v, Value::U64(count as u64));
+        assert_eq!(
+            (r.pending, r.resumes, r.saved_scalar_lanes),
+            (count, count, 0)
+        );
+    }
+}
+#[test]
+fn selfhost_sequential_pending_checks_traps_names_and_width() {
+    let compiler = compiler();
+    for source in [
+        "async fn main()->u64{let a=await test::pending_once(1);let q:u64=18446744073709551615+a;let b=await test::pending_once(q);return b;}",
+        "async fn main()->u64{let a=await test::pending_once(1);let b=await test::pending_once(a);return 18446744073709551615+b;}",
+        "async fn main()->u64{let a=await test::pending_once(1);let b=await test::pending_once(a+9);return \"abc\"[b];}",
+    ] {
+        let (status, bytes) = output(&compiler, framed(source, &[]));
+        assert_eq!(status, Value::U64(0), "{source}");
+        let a = natk_core::load_bootstrap_artifact(bytes.unwrap()).unwrap();
+        assert!(
+            natk_core::execute_with_report(&a, 100_000).is_err(),
+            "{source}"
+        );
+    }
+    for source in [
+        "async fn main()->u64{let a=await test::pending_once(1);let a=await test::pending_once(2);return a;}",
+        "async fn main()->u64{let a=await test::pending_once(1);let test:u64=a;let b=await test::pending_once(2);return b;}",
+        "async fn main()->u64{let a=await test::pending_once(1);let b:bool=await test::pending_once(a);return a;}",
+        "async fn main()->u64{let a=await test::pending_once(1);let b=await test::pending_once(true);return a+b;}",
+        "async fn main()->u64{let a=await test::pending_once(1);let b=await test::pending_once(a);return a+b;let c=await test::pending_once(3);return c;}",
+        "async fn main()->u64{let a=await test::pending_once(1);let b=await test::pending_once(a);}",
+        "async fn main()->u64{let a=await test::pending_once(1);let b=await test::pending_once(a);let dead:bool=false&&(missing>0);return b;}",
+        "#[noncopy] enum E{V(u64)}async fn main()->u64{let a=await test::pending_once(1);let e:E=E::V(a);let b=await test::pending_once(2);return b;}",
+        "async fn main()->u64{let a=await test::pending_once(1);let b=await test::pending_once(a);let x:str16=\"q\";return b;}",
+    ] {
+        let (status, bytes) = output(&compiler, framed(source, &[]));
+        assert_ne!(status, Value::U64(0), "{source}");
+        assert!(bytes.is_none());
+    }
+    for width in [16, 17] {
+        let mut source = "async fn main()->u64{let a=await test::pending_once(1);".to_owned();
+        for i in 0..width {
+            source.push_str(&format!("let x{i}:u64=1;"));
+        }
+        source.push_str("let b=await test::pending_once(a);return b");
+        for i in 0..width {
+            source.push_str(&format!("+x{i}"));
+        }
+        source.push_str(";}");
+        let (status, bytes) = output(&compiler, framed(&source, &[]));
+        if width == 17 {
+            assert_ne!(status, Value::U64(0));
+            assert!(bytes.is_none());
+        } else {
+            assert_eq!(status, Value::U64(0));
+            let a = natk_core::load_bootstrap_artifact(bytes.unwrap()).unwrap();
+            let (v, r) = natk_core::execute_with_report(&a, 100_000).unwrap();
+            assert_eq!(v, Value::U64(17));
+            assert_eq!(r.saved_scalar_lanes, 16);
+        }
     }
 }

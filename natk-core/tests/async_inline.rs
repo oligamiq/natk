@@ -70,9 +70,11 @@ async fn main()->u64 {
     let (value, report) = execute_with_report(&artifact, 100_000).unwrap();
     assert_eq!(value, Value::U64(29));
     assert_eq!((report.pending, report.resumes), (2, 2));
+    // mid's immutable parameter is proven (4), so its dependent keep
+    // value is reconstructed. Shadowed leaf bindings remain distinct.
     assert_eq!(
         (report.saved_scalar_lanes, report.restored_scalar_lanes),
-        (4, 4)
+        (3, 3)
     );
     assert_eq!(
         artifact.wasm(),

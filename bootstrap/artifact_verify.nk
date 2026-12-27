@@ -422,3 +422,169 @@ pub fn pending_slice_wasm(out:&Block,width:u64,mask:u64)->bool{
     let c:Section=section(&out,e.end,end,10);
     return c.start!=missing()&&c.end==end&&slice_code(&out,c,width);
 }
+
+
+// Sequential finite test interests. The emitter's state table starts with
+// count records of 14 words; only mode (0), lane width (8), and i32 mask (9)
+// are relevant to this independent ABI proof. Source offsets and capture
+// slot metadata cannot excuse a mismatch in the actual final bytes.
+fn sequence_field(states:&Block,stage:u64,field:u64)->u64{
+    match get(&states,stage*14+field){
+        Word::Ok(v)=>{return v;},
+        Word::Err(e)=>{return missing();},
+    }
+}
+fn valid_sequence_shape(states:&Block,count:u64)->bool{
+    if count<2||count>8||length(&states)<count*14{return false;}
+    let mut stage:u64=0;
+    while stage<count{
+        let mode:u64=sequence_field(&states,stage,0);
+        let width:u64=sequence_field(&states,stage,8);
+        let mask:u64=sequence_field(&states,stage,9);
+        if width>16||(mask>>width)!=0{return false;}
+        if mode!=3{
+            if mode!=1||stage+1!=count||width!=0{return false;}
+        }
+        stage=stage+1;
+    }
+    return true;
+}
+fn sequence_vector(b:&Block,at:u64,limit:u64,prefix:u64,width:u64,mask:u64)->u64{
+    let start:u64=exact_u32(&b,at,limit,prefix+width);
+    if start==missing()||start>limit||prefix>limit-start{return missing();}
+    let mut i:u64=0;
+    while i<prefix{
+        if byte(&b,start+i,limit)!=126{return missing();}
+        i=i+1;
+    }
+    return slice_lanes(&b,start+prefix,limit,width,mask);
+}
+fn sequence_types(b:&Block,sec:Section,states:&Block,count:u64)->bool{
+    let mut p:u64=exact_u32(&b,sec.start,sec.end,count+2);
+    if p==missing()||byte(&b,p,sec.end)!=96{return false;}
+    p=i64_vec(&b,p+1,sec.end,1);if p==missing(){return false;}
+    p=i64_vec(&b,p,sec.end,1);if p==missing(){return false;}
+    let mut stage:u64=0;
+    while stage<=count{
+        if byte(&b,p,sec.end)!=96{return false;}
+        if stage==0{
+            p=i64_vec(&b,p+1,sec.end,0);
+        }else{
+            p=sequence_vector(&b,p+1,sec.end,1,sequence_field(&states,stage-1,8),sequence_field(&states,stage-1,9));
+        }
+        if p==missing(){return false;}
+        if stage==count{
+            p=i64_vec(&b,p,sec.end,1);
+        }else{
+            p=sequence_vector(&b,p,sec.end,2,sequence_field(&states,stage,8),sequence_field(&states,stage,9));
+        }
+        if p==missing(){return false;}
+        stage=stage+1;
+    }
+    return p==sec.end;
+}
+fn sequence_functions(b:&Block,sec:Section,count:u64)->bool{
+    let mut p:u64=exact_u32(&b,sec.start,sec.end,count+1);
+    if p==missing(){return false;}
+    let mut stage:u64=0;
+    while stage<=count{
+        p=exact_u32(&b,p,sec.end,stage+1);
+        if p==missing(){return false;}
+        stage=stage+1;
+    }
+    return p==sec.end;
+}
+fn sequence_resume_name(stage:u64)->str16{
+    if stage==0{return "__natk_resume";}
+    if stage==1{return "__natk_resume_1";}
+    if stage==2{return "__natk_resume_2";}
+    if stage==3{return "__natk_resume_3";}
+    if stage==4{return "__natk_resume_4";}
+    if stage==5{return "__natk_resume_5";}
+    if stage==6{return "__natk_resume_6";}
+    return "__natk_resume_7";
+}
+fn sequence_exports(b:&Block,sec:Section,count:u64)->bool{
+    let mut p:u64=exact_u32(&b,sec.start,sec.end,count+1);
+    if p==missing(){return false;}
+    p=pending_export(&b,p,sec.end,"_start",2);
+    if p==missing(){return false;}
+    let mut stage:u64=0;
+    while stage<count{
+        p=pending_export(&b,p,sec.end,sequence_resume_name(stage),stage+3);
+        if p==missing(){return false;}
+        stage=stage+1;
+    }
+    return p==sec.end;
+}
+// A prior generation must be consumed exactly once, before any source
+// computation or new begin. The completed value goes into a fresh local,
+// beyond the token and all incoming capture parameters.
+fn sequence_resume_prefix(b:&Block,at:u64,limit:u64,incoming:u64)->u64{
+    let p:u64=body_declarations(&b,at,limit);
+    if p==missing()||byte(&b,p,limit)!=32{return missing();}
+    let token_end:u64=exact_u32(&b,p+1,limit,0);
+    if token_end==missing()||byte(&b,token_end,limit)!=16{return missing();}
+    let resume_end:u64=exact_u32(&b,token_end+1,limit,1);
+    if resume_end==missing()||byte(&b,resume_end,limit)!=33{return missing();}
+    let result:Decoded=u32_leb(&b,resume_end+1,limit);
+    if result.next==missing()||result.value<1+incoming{return missing();}
+    return result.next;
+}
+fn sequence_intermediate_body(b:&Block,at:u64,limit:u64,incoming:u64,outgoing:u64)->bool{
+    let p:u64=sequence_resume_prefix(&b,at,limit,incoming);
+    if p==missing()||p>limit||limit-p<4{return false;}
+    if byte(&b,p,limit)!=66||byte(&b,p+1,limit)!=1||byte(&b,p+2,limit)!=2||byte(&b,p+3,limit)!=126{return false;}
+    // Region 2 additionally forbids any local.get/set of consumed token 0.
+    let prefix:Flow=instructions(&b,p+4,limit,0,1,false,2);
+    if prefix.next==missing()||prefix.term!=1||byte(&b,prefix.next,limit)!=16{return false;}
+    let mut q:u64=exact_u32(&b,prefix.next+1,limit,0);
+    if q==missing(){return false;}
+    let mut i:u64=0;let mut previous:u64=0;
+    while i<outgoing{
+        if byte(&b,q,limit)!=32{return false;}
+        let index:Decoded=u32_leb(&b,q+1,limit);
+        // Never return the already-consumed token as a capture lane.
+        if index.next==missing()||index.value<=previous{return false;}
+        previous=index.value;q=index.next;i=i+1;
+    }
+    return q<limit&&byte(&b,q,limit)==11&&q+1==limit;
+}
+fn sequence_code(b:&Block,sec:Section,states:&Block,count:u64)->bool{
+    let mut p:u64=exact_u32(&b,sec.start,sec.end,count+1);
+    if p==missing(){return false;}
+    let mut stage:u64=0;
+    while stage<=count{
+        let size:Decoded=u32_leb(&b,p,sec.end);
+        if size.next==missing()||size.next>sec.end||size.value>sec.end-size.next{return false;}
+        let body_end:u64=size.next+size.value;
+        if stage==0{
+            if !pending_start_body(&b,size.next,body_end,sequence_field(&states,0,8)){return false;}
+        }else if stage==count{
+            if sequence_field(&states,stage-1,0)==1{
+                if !pending_resume_body(&b,size.next,body_end){return false;}
+            }else{
+                if !slice_resume_body(&b,size.next,body_end,sequence_field(&states,stage-1,8)){return false;}
+            }
+        }else{
+            if !sequence_intermediate_body(&b,size.next,body_end,sequence_field(&states,stage-1,8),sequence_field(&states,stage,8)){return false;}
+        }
+        p=body_end;stage=stage+1;
+    }
+    return p==sec.end;
+}
+pub fn pending_sequence_wasm(out:&Block,states:&Block,count:u64)->bool{
+    let end:u64=length(&out);
+    if end<8||!valid_sequence_shape(&states,count){return false;}
+    if byte(&out,0,end)!=0||byte(&out,1,end)!=97||byte(&out,2,end)!=115||byte(&out,3,end)!=109||byte(&out,4,end)!=1||byte(&out,5,end)!=0||byte(&out,6,end)!=0||byte(&out,7,end)!=0{return false;}
+    let t:Section=section(&out,8,end,1);
+    if t.start==missing()||!sequence_types(&out,t,&states,count){return false;}
+    let imp:Section=section(&out,t.end,end,2);
+    if imp.start==missing()||!pending_imports(&out,imp){return false;}
+    let f:Section=section(&out,imp.end,end,3);
+    if f.start==missing()||!sequence_functions(&out,f,count){return false;}
+    let e:Section=section(&out,f.end,end,7);
+    if e.start==missing()||!sequence_exports(&out,e,count){return false;}
+    let c:Section=section(&out,e.end,end,10);
+    return c.start!=missing()&&c.end==end&&sequence_code(&out,c,&states,count);
+}
