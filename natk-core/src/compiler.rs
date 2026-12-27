@@ -1371,8 +1371,13 @@ fn compile_module(
         }]
     })?;
     if artifact.host != HostKind::Pure {
-        artifact.optimization =
-            optimization::unknown_backend(opaque, "Core explicit-host").map_err(|e| vec![e])?;
+        artifact.optimization = optimization::verify_effect_backend(
+            opaque,
+            artifact.wasm(),
+            "Core explicit-host",
+            Some(artifact.host),
+        )
+        .map_err(|e| vec![e])?;
     }
     Ok(artifact)
 }

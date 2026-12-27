@@ -593,9 +593,27 @@ function index, selected target, actual final Wasm binary offsets and
 first retained witness where applicable. Removed scopes may have no
 remaining instructions. This is not a claim about an external engine JIT.
 
-General copy elimination, bounds proofs, generic specialization, general
-async/Producer optimization and property provenance in the effect-specialized
-Core host and WASI P1/P2/P3 backends are not yet verified. They report
-Unknown (hard requirement fails, expectation warns). Those backends do
-not silently pass an assertion based on a source symbol, intermediate IR,
-or nominal target support.
+General copy elimination, bounds proofs, generic specialization and general
+async/Producer optimization remain unverified; their Unknown requirements
+fail and expectations warn. Effect-specific code generators have no
+general source-instruction provenance. Their independently validated
+final-byte evidence proves whole-module absence of explicit guest storage,
+growth, global accesses or indirect dispatch as applicable, which is safe
+for any source scope. A retained module-level operation is evidence only
+against a whole main assertion (not arbitrary nested source statements).
+The provisional explicit target properties distinguish
+`guest_memory`, `guest_memory_read/write` (actual guest load/store),
+`guest_memory_growth`, `guest_alloc` (dynamic guest allocation, including
+canonical realloc from a fixed ABI arena), and `guest_global_read/write`.
+Thus P1/P2/P3 fixed transfer memory does not by itself imply guest dynamic
+allocation; the P2/P3 file preopen canonical realloc is retained even
+though memory never grows. Host resource/allocator behavior remains
+Unknown for semantic `no_alloc`. Core's verified nonempty explicit host
+write/PendingTest begin-resume ABI and P3 async lift/callback are actual
+retained potential suspension evidence for whole main. Native P1/P2 host
+blocking behavior remains Unknown for no_suspend. P3 async save/restore
+witnesses are actual global accesses of its callback program core module,
+not the separate transfer arena allocator. No unsupported assertion
+silently passes based on a source symbol, intermediate IR, or nominal
+target support. `examples/codes/optimization-io.nk` demonstrates the
+differences across the four targets.

@@ -49,7 +49,8 @@ pub fn compile_wasi_p3_with_modules(
         .map_err(|e| error(e.into()))?;
     let wasm = wat::parse_str(&assembly).map_err(|e| error(e.to_string()))?;
     verify_wasi_p3(&wasm).map_err(error)?;
-    let optimization = optimization::unknown_backend(opaque, "WASI P3").map_err(|e| vec![e])?;
+    let optimization =
+        optimization::verify_effect_backend(opaque, &wasm, "WASI P3", None).map_err(|e| vec![e])?;
     Ok(WasiP3Artifact { wasm, optimization })
 }
 

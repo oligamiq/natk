@@ -1,0 +1,11 @@
+use core::result::IoResult;
+use std::io::stdout;
+use std::io::write_all;
+
+#[require_eliminated(guest_memory_growth, guest_alloc)]
+#[expect(no_alloc, no_suspend)]
+#[expect_eliminated(guest_memory, guest_global_write)]
+async fn main() -> IoResult {
+    let out = stdout()?;
+    return await write_all(out, "Hello, world!\n");
+}

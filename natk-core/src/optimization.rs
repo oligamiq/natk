@@ -180,6 +180,14 @@ pub(super) fn verify(
                     | "memory"
                     | "memory_read"
                     | "memory_write"
+                    | "guest_memory"
+                    | "guest_memory_growth"
+                    | "guest_alloc"
+                    | "guest_dynamic_alloc"
+                    | "guest_memory_read"
+                    | "guest_memory_write"
+                    | "guest_global_read"
+                    | "guest_global_write"
                     | "overflow_check"
                     | "async_suspend"
                     | "async_save"
@@ -275,6 +283,7 @@ pub(super) struct OpaqueRequest {
     required: bool,
     span: Span,
     scope: Span,
+    whole_function: bool,
 }
 fn is_assertion(name: &str) -> bool {
     matches!(
@@ -289,6 +298,7 @@ pub(super) fn effect_source<'a, 'b>(
         attrs: &mut Vec<Spanned<crate::Attribute<'a>>>,
         function: &'a str,
         scope: Span,
+        whole_function: bool,
         out: &mut Vec<OpaqueRequest>,
     ) -> CResult<()> {
         let selected: Vec<_> = attrs
@@ -303,6 +313,7 @@ pub(super) fn effect_source<'a, 'b>(
                 required: request.required,
                 span: request.span,
                 scope: request.scope,
+                whole_function,
             });
         }
         attrs.retain(|a| !is_assertion(a.value.name.value));
@@ -328,7 +339,7 @@ pub(super) fn effect_source<'a, 'b>(
                 attributes,
                 statement: inner,
             } => {
-                extract(attributes, function, inner.span, out)?;
+                extract(attributes, function, inner.span, false, out)?;
                 statement(&mut inner.value, function, out)?;
                 if attributes.is_empty() {
                     *s = inner.value.clone();
@@ -388,18 +399,183 @@ pub(super) fn effect_source<'a, 'b>(
     let mut out = Vec::new();
     for item in &mut source.items {
         if let Item::Function(f) = &mut item.value {
-            extract(&mut f.attributes, f.name.value, f.body.span, &mut out)?;
+            extract(&mut f.attributes, f.name.value, f.body.span, true, &mut out)?;
             block(&mut f.body.value, f.name.value, &mut out)?;
         }
     }
     Ok((std::borrow::Cow::Owned(source), out))
 }
-pub(super) fn unknown_backend(
+#[derive(Clone)]
+struct Fact {
+    range: Range<usize>,
+    detail: String,
+}
+#[derive(Default)]
+struct EffectFacts {
+    memory: Option<Fact>,
+    read: Option<Fact>,
+    write: Option<Fact>,
+    grow: Option<Fact>,
+    realloc: Option<Fact>,
+    global_read: Option<Fact>,
+    global_write: Option<Fact>,
+    continuation_read: Option<Fact>,
+    continuation_write: Option<Fact>,
+    indirect: Option<Fact>,
+    branch: Option<Fact>,
+    callback: Option<Fact>,
+    pending: Option<Fact>,
+    begin: Option<Fact>,
+    resume: Option<Fact>,
+    nonempty_begin: bool,
+}
+fn effect_facts(bytes: &[u8], host: Option<HostKind>) -> Result<EffectFacts, String> {
+    use wasmparser::{CanonicalFunction as C, CanonicalOption as Opt};
+    let mut facts = EffectFacts::default();
+    let mut core_module = 0;
+    for section in Parser::new(0).parse_all(bytes) {
+        match section.map_err(|e| e.to_string())? {
+            Payload::Version {
+                encoding: wasmparser::Encoding::Module,
+                ..
+            } => core_module += 1,
+            Payload::MemorySection(s) if s.count() > 0 => {
+                facts.memory = Some(Fact {
+                    range: s.range(),
+                    detail: "defined fixed guest ABI memory".into(),
+                });
+            }
+            Payload::ComponentCanonicalSection(s) => {
+                let range = s.range();
+                for c in s {
+                    let c = c.map_err(|e| e.to_string())?;
+                    let options = match &c {
+                        C::Lower { options, .. }
+                        | C::Lift { options, .. }
+                        | C::FutureRead { options, .. }
+                        | C::StreamWrite { options, .. }
+                        | C::TaskReturn { options, .. } => Some(options.as_ref()),
+                        _ => None,
+                    };
+                    if options.is_some_and(|o| o.iter().any(|x| matches!(x, Opt::Realloc(_)))) {
+                        facts.realloc=Some(Fact{range:range.clone(),detail:"canonical realloc in explicit fixed transfer arena (not memory growth)".into()});
+                    }
+                    if matches!(&c,C::Lift{options,..} if options.contains(&Opt::Async)&&options.iter().any(|x|matches!(x,Opt::Callback(_))))
+                    {
+                        facts.callback = Some(Fact {
+                            range: range.clone(),
+                            detail: "canonical async lift with stackless callback".into(),
+                        });
+                    }
+                }
+            }
+            Payload::CodeSectionEntry(body) => {
+                let mut reader = body.get_operators_reader().map_err(|e| e.to_string())?;
+                let mut previous = [None; 3];
+                while !reader.eof() {
+                    let start = reader.original_position();
+                    let op = reader.read().map_err(|e| e.to_string())?;
+                    let range = start..reader.original_position();
+                    let fact = || Fact {
+                        range: range.clone(),
+                        detail: format!("{op:?} at byte {start}"),
+                    };
+                    if core_module == 2 {
+                        match op {
+                            O::GlobalGet { .. } if facts.continuation_read.is_none() => {
+                                facts.continuation_read = Some(fact())
+                            }
+                            O::GlobalSet { .. } if facts.continuation_write.is_none() => {
+                                facts.continuation_write = Some(fact())
+                            }
+                            _ => {}
+                        }
+                    }
+                    let target = match op {
+                        O::I32Load { .. }
+                        | O::I32Load8U { .. }
+                        | O::I32Load16U { .. }
+                        | O::I64Load { .. } => Some(&mut facts.read),
+                        O::I32Store { .. } | O::I32Store8 { .. } | O::I64Store { .. } => {
+                            Some(&mut facts.write)
+                        }
+                        O::MemoryGrow { .. } => Some(&mut facts.grow),
+                        O::GlobalGet { .. } => Some(&mut facts.global_read),
+                        O::GlobalSet { .. } => Some(&mut facts.global_write),
+                        O::CallIndirect { .. } | O::ReturnCallIndirect { .. } => {
+                            Some(&mut facts.indirect)
+                        }
+                        O::If { .. } | O::BrIf { .. } | O::BrTable { .. } => {
+                            Some(&mut facts.branch)
+                        }
+                        O::Call { function_index } => match host {
+                            Some(HostKind::PendingTest) if function_index == 0 => {
+                                Some(&mut facts.begin)
+                            }
+                            Some(HostKind::PendingTest) if function_index == 1 => {
+                                Some(&mut facts.resume)
+                            }
+                            Some(HostKind::Stdout { file, .. }) if function_index == 1 => {
+                                facts.nonempty_begin =
+                                    file || previous[0].is_some_and(|len| len > 0);
+                                Some(&mut facts.begin)
+                            }
+                            Some(HostKind::Stdout { .. }) if function_index == 2 => {
+                                Some(&mut facts.resume)
+                            }
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some(slot) = target
+                        && slot.is_none()
+                    {
+                        *slot = Some(fact());
+                    }
+                    previous.rotate_left(1);
+                    previous[2] = if let O::I64Const { value } = op {
+                        Some(value)
+                    } else {
+                        None
+                    };
+                }
+            }
+            _ => {}
+        }
+    }
+    if facts.begin.is_some()
+        && facts.resume.is_some()
+        && (host == Some(HostKind::PendingTest) || facts.nonempty_begin)
+    {
+        facts.pending = facts.begin.as_ref().map(|f| Fact {
+            range: f.range.clone(),
+            detail: format!(
+                "verified explicit host begin/resume ABI permits actual Pending: {}",
+                f.detail
+            ),
+        });
+    }
+    Ok(facts)
+}
+
+pub(super) fn verify_effect_backend(
     requests: Vec<OpaqueRequest>,
+    bytes: &[u8],
     target: &str,
+    host: Option<HostKind>,
 ) -> CResult<Vec<OptimizationEvidence>> {
+    if requests.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Caller independently verified exactly this restricted final ABI. These facts
+    // refer to its emitted guest instructions/canonical sections, not host internals.
+    let facts = effect_facts(bytes, host).map_err(|message| Diagnostic {
+        phase: Phase::Verify,
+        span: (0..0).into(),
+        message,
+    })?;
     let reason = format!(
-        "{target} final artifact is validated but this source scope has no verified operation provenance"
+        "{target} final artifact is validated but this source scope has no proven source-operation provenance"
     );
     let mut report = Vec::new();
     for OpaqueRequest {
@@ -408,30 +584,89 @@ pub(super) fn unknown_backend(
         required,
         span,
         scope,
+        whole_function,
     } in requests
     {
-        if required {
+        let entry_scope = whole_function && function == "main";
+        let absence_fact: Option<Option<&Fact>> = match property.as_str() {
+            "guest_memory" => Some(facts.memory.as_ref()),
+            "guest_memory_growth" => Some(facts.grow.as_ref()),
+            "guest_alloc" | "guest_dynamic_alloc" => {
+                Some(facts.realloc.as_ref().or(facts.grow.as_ref()))
+            }
+            "guest_memory_read" => Some(facts.read.as_ref()),
+            "guest_memory_write" => Some(facts.write.as_ref()),
+            "guest_global_read" => Some(facts.global_read.as_ref()),
+            "guest_global_write" => Some(facts.global_write.as_ref()),
+            "memory" | "memory_read" | "memory_write" if facts.memory.is_none() => Some(None),
+            "memory" => Some(facts.memory.as_ref()),
+            "memory_read" if facts.read.is_some() => Some(facts.read.as_ref()),
+            "memory_write" if facts.write.is_some() => Some(facts.write.as_ref()),
+            "dynamic_dispatch" => Some(facts.indirect.as_ref()),
+            "branch" if facts.branch.is_none() => Some(None),
+            _ => None,
+        };
+        let retained = if entry_scope {
+            match property.as_str() {
+                "no_suspend" | "async_suspend" | "async_state_transition" => {
+                    facts.pending.as_ref().or(facts.callback.as_ref())
+                }
+                "async_save" if facts.callback.is_some() => facts.continuation_write.as_ref(),
+                "async_restore" if facts.callback.is_some() => facts.continuation_read.as_ref(),
+                _ => absence_fact.flatten(),
+            }
+        } else {
+            None
+        };
+        let (status, module_wide_proof, byte_ranges, witness) = if let Some(f) = retained {
+            (
+                OptimizationStatus::Retained,
+                false,
+                vec![f.range.clone()],
+                Some(f.detail.clone()),
+            )
+        } else if matches!(absence_fact, Some(None)) {
+            (
+                OptimizationStatus::Verified,
+                true,
+                std::iter::once(0..bytes.len()).collect(),
+                None,
+            )
+        } else {
+            (
+                OptimizationStatus::Unknown,
+                false,
+                vec![],
+                Some(reason.clone()),
+            )
+        };
+        if required && status != OptimizationStatus::Verified {
             return Err(Diagnostic {
                 phase: Phase::Verify,
                 span,
                 message: format!(
-                    "optimization requirement {}: unknown in {function}: {reason}",
-                    property
+                    "optimization requirement {property}: {} in {function}: {}",
+                    if status == OptimizationStatus::Retained {
+                        "retained"
+                    } else {
+                        "unknown"
+                    },
+                    witness.as_deref().unwrap_or("unknown")
                 ),
             });
         }
         report.push(OptimizationEvidence {
             property,
-            required: false,
-            status: OptimizationStatus::Unknown,
+            required,
+            status,
             function,
             function_index: None,
             source_span: span,
             scope_span: scope,
             target: target.into(),
-            module_wide_proof: false,
-            byte_ranges: vec![],
-            witness: Some(reason.clone()),
+            module_wide_proof,
+            byte_ranges,
+            witness,
         });
     }
     Ok(report)

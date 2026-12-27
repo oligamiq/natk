@@ -55,7 +55,8 @@ fn assemble(
     emit_template(&mut assembly, template, &plan).map_err(|message| error(message.into()))?;
     let wasm = wat::parse_str(&assembly).map_err(|e| error(e.to_string()))?;
     verify(&wasm).map_err(error)?;
-    let optimization = optimization::unknown_backend(opaque, target).map_err(|e| vec![e])?;
+    let optimization =
+        optimization::verify_effect_backend(opaque, &wasm, target, None).map_err(|e| vec![e])?;
     Ok(WasiLegacyArtifact { wasm, optimization })
 }
 
