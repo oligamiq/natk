@@ -5,7 +5,7 @@ use wasmparser::{Parser, Payload};
 fn non_tail_await_parks_caller_liveness_and_resumes_real_pending_callee() {
     let source = r#"
 async fn inner(x:u64)->u64 { let n:u64=await test::pending_once(x); return n+1; }
-async fn main()->u64 { let keep:u64=6; let r:u64=await inner(10); return keep+r; }
+async fn main()->u64 { let keep:u64=await test::pending_once(6); let r:u64=await inner(10); return keep+r; }
 "#;
     let artifact = compile(source).unwrap();
     verify_artifact(&artifact).unwrap();
@@ -13,7 +13,7 @@ async fn main()->u64 { let keep:u64=6; let r:u64=await inner(10); return keep+r;
     assert_eq!(value, Value::U64(17));
     assert_eq!(
         (report.pending, report.registrations, report.resumes),
-        (1, 1, 1)
+        (2, 2, 2)
     );
     assert_eq!(
         (report.saved_scalar_lanes, report.restored_scalar_lanes),
@@ -39,7 +39,7 @@ async fn main()->u64 { let keep:u64=6; let r:u64=await inner(10); return keep+r;
             _ => {}
         }
     }
-    assert_eq!(signatures, [(1, 1), (0, 3), (2, 1)]);
+    assert_eq!(signatures, [(1, 1), (0, 2), (1, 3), (2, 1)]);
     assert_eq!(
         imports,
         [("natk.test.v1", "begin"), ("natk.test.v1", "resume")]
@@ -72,7 +72,7 @@ async fn main()->u64 {
     assert_eq!((report.pending, report.resumes), (2, 2));
     assert_eq!(
         (report.saved_scalar_lanes, report.restored_scalar_lanes),
-        (6, 6)
+        (4, 4)
     );
     assert_eq!(
         artifact.wasm(),
@@ -89,7 +89,7 @@ async fn flip(x:bool)->bool {
 }
 async fn main()->u64 {
     let s:str16="ab";
-    let flag:bool=true;
+    let mut flag:bool=true;
     let b:bool=await flip(flag);
     let y:bool=b&&flag;
     return s.byte_len;
@@ -183,9 +183,9 @@ fn explicit_inline_stage_and_cross_frame_lane_bounds_are_enforced() {
             "async fn leaf(x:u64)->u64{let n:u64=await test::pending_once(x);return x+n;} async fn main()->u64{",
         );
         for i in 0..count {
-            s += &format!("let v{i}:u64={i};");
+            s += &format!("let mut v{i}:u64={i};");
         }
-        s += "let r:u64=await leaf(1);return r";
+        s += "let r:u64=await leaf(v0+1);return r";
         for i in 0..count {
             s += &format!("+v{i}");
         }

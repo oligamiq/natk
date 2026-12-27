@@ -5,6 +5,7 @@
 //! in a finite u64 function. All
 //! source statements go through the ordinary typed Body lowering. Unsupported
 //! effects/control-flow are errors, never fabricated Ready results.
+use super::liveness::{Live, collect_reads};
 use super::*;
 use std::collections::HashSet;
 
@@ -62,19 +63,42 @@ fn tracked_stmt<'src>(
 }
 fn rematerialized_live<'src>(
     bindings: &[(&'src str, Binding)],
-    live: &HashSet<&'src str>,
+    live: &Live<'src>,
     known: &KnownScalars<'src>,
+    enums: &[EnumDef<'src>],
 ) -> Rematerialized<'src> {
     bindings
         .iter()
         .filter_map(|&(name, binding)| {
-            live.contains(name)
+            (!live.lanes(name, binding.ty, enums).is_empty())
                 .then(|| known_scalar(known, name, binding))
                 .flatten()
                 .map(|value| (name, value))
         })
         .collect()
 }
+struct Capture {
+    binding: Binding,
+    lanes: Vec<u32>,
+}
+fn capture_lanes<'src>(
+    body: &Body<'src, '_>,
+    live: &Live<'src>,
+    known: &KnownScalars<'src>,
+    name: &'src str,
+    binding: Binding,
+) -> Vec<u32> {
+    if binding.moved {
+        Vec::new()
+    } else if body.noncopy(binding.ty) {
+        (0..binding.ty.layout().len() as u32).collect()
+    } else if known_scalar(known, name, binding).is_some() {
+        Vec::new()
+    } else {
+        live.lanes(name, binding.ty, body.enums)
+    }
+}
+
 fn restore_constants<'src>(
     body: &mut Body<'src, '_>,
     values: &Rematerialized<'src>,
@@ -379,7 +403,9 @@ fn pure_suffix<'a, 'src>(
         let valid = match &stmt.value {
             Statement::Let { value, .. } | Statement::Expr(value) => pure_suffix_expr(&value.value),
             Statement::Assign { target, value } => {
-                matches!(target.value, Expr::Name(_)) && pure_suffix_expr(&value.value)
+                (matches!(target.value, Expr::Name(_))
+                    || matches!(&target.value,Expr::Member{value:owner,..} if matches!(owner.value,Expr::Name(_))))
+                    && pure_suffix_expr(&value.value)
             }
             _ => false,
         };
@@ -404,6 +430,23 @@ fn emit_pure_suffix<'src>(
     tagged_ready: bool,
 ) -> CResult<()> {
     for stmt in suffix.prefix {
+        if let Statement::Assign { target, .. } = &stmt.value
+            && let Expr::Member { value: owner, .. } = &target.value
+        {
+            let Expr::Name(name) = owner.value else {
+                return fail(
+                    target.span,
+                    "optional suffix requires named Copy product field",
+                );
+            };
+            let binding = body.lookup(name, owner.span)?;
+            if !matches!(binding.ty, ScalarType::Product { .. }) {
+                return fail(
+                    target.span,
+                    "optional suffix requires Copy product field assignment",
+                );
+            }
+        }
         body.stmt(stmt)?;
     }
     if tagged_ready {
@@ -512,10 +555,7 @@ fn emit_optional_branch<'src>(
     let mut live = suffix_live(suffix.prefix, Some(suffix.result))?;
     live.remove(branch.target.value);
     if bindings.iter().any(|(name, b)| {
-        b.borrowed.is_some()
-            || (!b.moved
-                && (body.noncopy(b.ty)
-                    || (live.contains(name) && known_scalar(known, name, *b).is_none())))
+        b.borrowed.is_some() || !capture_lanes(body, &live, known, name, *b).is_empty()
     }) {
         return fail(
             branch.condition.span,
@@ -538,53 +578,14 @@ fn emit_optional_branch<'src>(
             "optional branch contains unsupported reachable Pending",
         );
     }
-    let rematerialized = rematerialized_live(&bindings, &live, known);
+    let rematerialized = rematerialized_live(&bindings, &live, known, body.enums);
     Ok(OptionalBindings {
         bindings,
         rematerialized,
     })
 }
 
-fn collect_reads<'src>(e: &Expr<'src>, live: &mut HashSet<&'src str>) {
-    match e {
-        Expr::Name(n) => {
-            live.insert(n);
-        }
-        Expr::StructLiteral { fields, .. } => {
-            for (_, v) in fields {
-                collect_reads(&v.value, live);
-            }
-        }
-        Expr::Try(x) | Expr::Group(x) | Expr::Unary { operand: x, .. } => {
-            collect_reads(&x.value, live)
-        }
-        Expr::Binary { op, lhs, rhs } => {
-            collect_reads(&lhs.value, live);
-            let selected = optimization::constant(lhs);
-            if !matches!(
-                (op, selected),
-                (BinaryOp::And, Some(optimization::Constant::Bool(false)))
-                    | (BinaryOp::Or, Some(optimization::Constant::Bool(true)))
-            ) {
-                collect_reads(&rhs.value, live);
-            }
-        }
-        Expr::Call { callee, arguments } => {
-            collect_reads(&callee.value, live);
-            for a in arguments {
-                collect_reads(&a.value, live);
-            }
-        }
-        Expr::Member { value, .. } => collect_reads(&value.value, live),
-        Expr::Index { value, index } => {
-            collect_reads(&value.value, live);
-            collect_reads(&index.value, live);
-        }
-        _ => {}
-    }
-}
-
-fn collect_scoped_reads<'src>(stmt: &Statement<'src>, live: &mut HashSet<&'src str>) {
+fn collect_scoped_reads<'src>(stmt: &Statement<'src>, live: &mut Live<'src>) {
     match stmt {
         Statement::Attributed { statement, .. } => collect_scoped_reads(&statement.value, live),
         Statement::Let { value, .. } | Statement::Expr(value) => collect_reads(&value.value, live),
@@ -627,7 +628,7 @@ fn collect_scoped_reads<'src>(stmt: &Statement<'src>, live: &mut HashSet<&'src s
         Statement::Break | Statement::Continue => {}
     }
 }
-fn collect_block_reads<'src>(b: &Block<'src>, live: &mut HashSet<&'src str>) {
+fn collect_block_reads<'src>(b: &Block<'src>, live: &mut Live<'src>) {
     for s in &b.statements {
         collect_scoped_reads(&s.value, live);
     }
@@ -639,8 +640,8 @@ fn collect_block_reads<'src>(b: &Block<'src>, live: &mut HashSet<&'src str>) {
 fn suffix_live<'src>(
     statements: &[Spanned<Statement<'src>>],
     tail: Option<&Spanned<Expr<'src>>>,
-) -> CResult<HashSet<&'src str>> {
-    let mut live = HashSet::new();
+) -> CResult<Live<'src>> {
+    let mut live = Live::new();
     if let Some(t) = tail {
         collect_reads(&t.value, &mut live);
     }
@@ -684,13 +685,23 @@ fn suffix_live<'src>(
                 collect_reads(&value.value, &mut live);
             }
             Statement::Assign { target, value } => {
-                let Expr::Name(n) = target.value else {
-                    return fail(
-                        stmt.span,
-                        "one-interest liveness requires named scalar assignment",
-                    );
-                };
-                live.remove(n);
+                match &target.value {
+                    Expr::Name(n) => live.remove(n),
+                    Expr::Member { value: owner, name } if matches!(owner.value, Expr::Name(_)) => {
+                        let Expr::Name(binding) = owner.value else {
+                            unreachable!()
+                        };
+                        live.kill_field(binding, name.value);
+                    }
+                    _ => {
+                        return fail(
+                            target.span,
+                            "continuation requires named assignment or member",
+                        );
+                    }
+                }
+                // Assignment kills only the old destination. A checked RHS
+                // still executes and can demand any field, including that one.
                 collect_reads(&value.value, &mut live);
             }
             Statement::Expr(e) => collect_reads(&e.value, &mut live),
@@ -1075,19 +1086,22 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
                 // Keep its declaration metadata, never park its previous value.
                 live.remove(answer.value);
             }
-            let rematerialized = rematerialized_live(&bindings, &live, &known);
+            let rematerialized = rematerialized_live(&bindings, &live, &known, body.enums);
             let captures: Vec<_> = bindings
                 .iter()
-                .copied()
-                .filter(|(name, b)| {
-                    !b.moved
-                        && (body.noncopy(b.ty)
-                            || (live.contains(name) && known_scalar(&known, name, *b).is_none()))
+                .filter_map(|&(name, b)| {
+                    let lanes = capture_lanes(&body, &live, &known, name, b);
+                    (!lanes.is_empty()).then_some(Capture { binding: b, lanes })
                 })
                 .collect();
             let lanes: Vec<_> = captures
                 .iter()
-                .flat_map(|(_, b)| b.ty.layout().iter().copied())
+                .flat_map(|capture| {
+                    capture
+                        .lanes
+                        .iter()
+                        .map(|&lane| capture.binding.ty.layout()[lane as usize])
+                })
                 .collect();
             if lanes.len() > MAX_LIVE {
                 return fail(
@@ -1102,8 +1116,17 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
                 }
             }
             body.push(I::Call(0)); // start one new cold operation only after prior resume consumed its owner
-            for (_, b) in &captures {
-                body.load(b.index, b.ty);
+            let mut captured = HashMap::new();
+            let mut offset = 1;
+            for capture in &captures {
+                for &lane in &capture.lanes {
+                    let local = capture.binding.index + lane;
+                    body.push(I::LocalGet(local));
+                    if captured.insert(local, offset).is_some() {
+                        return fail(answer.span, "duplicate continuation lane");
+                    }
+                    offset += 1;
+                }
             }
             if body
                 .unresolved_pending
@@ -1119,16 +1142,25 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
             body = Body::new(sigs, &enums, Some(ScalarType::U64));
             body.is_async = true;
             body.params = 1 + widths[stage] as u32;
-            // Dead lexical bindings survive for assignment/type checking but
-            // their previous values never cross a suspension.
+            // Dead declarations survive for type checking. A complete
+            // contiguous capture can be used directly as resume parameters;
+            // a sparse Copy product gets ordinary contiguous locals with
+            // only its demanded fields restored after the actual resume.
+            let mut restores = Vec::new();
             for (name, b) in bindings {
-                let index = if let Some(i) = captures.iter().position(|(n, _)| *n == name) {
-                    1 + captures[..i]
-                        .iter()
-                        .map(|(_, old)| old.ty.layout().len() as u32)
-                        .sum::<u32>()
+                let width = b.ty.layout().len() as u32;
+                let index = if let Some(first) = captured.get(&b.index).copied().filter(|&first| {
+                    (0..width).all(|lane| captured.get(&(b.index + lane)) == Some(&(first + lane)))
+                }) {
+                    first
                 } else {
-                    body.fresh_local(b.ty)
+                    let local = body.fresh_local(b.ty);
+                    for lane in 0..width {
+                        if let Some(&param) = captured.get(&(b.index + lane)) {
+                            restores.push((param, local + lane));
+                        }
+                    }
+                    local
                 };
                 body.bind(
                     &Spanned {
@@ -1156,6 +1188,10 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
                         borrowed: None,
                     },
                 )?;
+            }
+            for (param, local) in restores {
+                body.push(I::LocalGet(param));
+                body.push(I::LocalSet(local));
             }
             restore_constants(&mut body, &rematerialized, answer.span)?;
             begin = split + 1;

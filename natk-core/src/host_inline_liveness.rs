@@ -57,7 +57,7 @@ impl<'src> Live<'src> {
     pub(super) fn remove(&mut self, name: &str) {
         self.0.remove(name);
     }
-    fn clear(&mut self) {
+    pub(super) fn clear(&mut self) {
         self.0.clear();
     }
     fn read(&mut self, name: &'src str, demand: Demand<'src>) {
@@ -67,7 +67,7 @@ impl<'src> Live<'src> {
             self.0.insert(name, demand);
         }
     }
-    fn kill_field(&mut self, name: &str, field: &'src str) {
+    pub(super) fn kill_field(&mut self, name: &str, field: &'src str) {
         if let Some(demand) = self.0.get_mut(name) {
             demand.kill(field);
             if demand.empty() {

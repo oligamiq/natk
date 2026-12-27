@@ -18,9 +18,7 @@ mod extra_proof;
 const MAX_LIVE: usize = 16;
 
 type Scopes<'src> = Vec<HashMap<&'src str, Binding>>;
-#[path = "host_inline_liveness.rs"]
-pub(super) mod liveness;
-use liveness::{Live, suffix_live};
+use super::liveness::{Live, suffix_live};
 
 #[derive(Clone, Copy)]
 enum Await<'a, 'src> {
@@ -195,6 +193,9 @@ struct Inline<'src, 'sig> {
     body: Body<'src, 'sig>,
     functions: &'sig HashMap<&'src str, &'sig Function<'src>>,
     input_owner: Option<ScalarType>,
+    // Body-local scalar identity, never a source name (nested or shadowed
+    // callers may have distinct bindings with the same spelling).
+    known: HashMap<u32, optimization::Constant>,
     frozen: Vec<Frozen<'src>>,
     active: HashSet<&'src str>,
     used: HashSet<&'src str>,
@@ -207,6 +208,18 @@ struct Inline<'src, 'sig> {
 struct Capture {
     binding: Binding,
     lanes: Vec<u32>,
+    rematerialize: Option<optimization::Constant>,
+}
+
+fn compatible_constant(binding: Binding, value: optimization::Constant) -> bool {
+    !binding.mutable
+        && !binding.moved
+        && binding.borrowed.is_none()
+        && matches!(
+            (binding.ty, value),
+            (ScalarType::U64, optimization::Constant::U64(_))
+                | (ScalarType::Bool, optimization::Constant::Bool(_))
+        )
 }
 
 // Copy captures follow lexical visibility and suffix reads, down to each
@@ -216,6 +229,7 @@ fn visible_captures(
     body: &Body<'_, '_>,
     scopes: &Scopes<'_>,
     live: &Live<'_>,
+    known: &HashMap<u32, optimization::Constant>,
     input_owner: Option<ScalarType>,
     span: Span,
     out: &mut Vec<Capture>,
@@ -239,7 +253,20 @@ fn visible_captures(
                 Vec::new()
             };
             if !lanes.is_empty() {
-                out.push(Capture { binding: b, lanes });
+                let rematerialize = known
+                    .get(&b.index)
+                    .copied()
+                    .filter(|&value| compatible_constant(b, value));
+                let lanes = if rematerialize.is_some() {
+                    Vec::new()
+                } else {
+                    lanes
+                };
+                out.push(Capture {
+                    binding: b,
+                    lanes,
+                    rematerialize,
+                });
             }
         }
     }
@@ -253,7 +280,9 @@ fn remap_scopes<'src>(
     scopes: &mut Scopes<'src>,
     body: &mut Body<'src, '_>,
     captured: &HashMap<u32, u32>,
+    rematerialize: &HashMap<u32, optimization::Constant>,
     restores: &mut Vec<(u32, u32)>,
+    constants: &mut Vec<(u32, optimization::Constant)>,
 ) {
     for scope in scopes {
         let mut names: Vec<_> = scope.iter().map(|(&name, b)| (name, b.index)).collect();
@@ -261,7 +290,10 @@ fn remap_scopes<'src>(
         for (name, old) in names {
             let b = scope.get_mut(name).unwrap();
             let width = b.ty.layout().len() as u32;
-            if let Some(first) = captured.get(&old).copied().filter(|&first| {
+            if let Some(&value) = rematerialize.get(&old) {
+                b.index = body.fresh_local(b.ty);
+                constants.push((b.index, value));
+            } else if let Some(first) = captured.get(&old).copied().filter(|&first| {
                 (0..width).all(|lane| captured.get(&(old + lane)) == Some(&(first + lane)))
             }) {
                 // Whole contiguous values can use the actual resume parameters.
@@ -281,6 +313,17 @@ fn remap_scopes<'src>(
 }
 
 impl<'src, 'sig> Inline<'src, 'sig> {
+    // Called only after Body has fully typechecked and emitted evaluation.
+    // Closed nontrapping constants can later be reconstructed, but never
+    // bypass the source evaluation, diagnostics, or ownership checks.
+    fn remember_scalar(&mut self, binding: Binding, value: &Spanned<Expr<'src>>) {
+        if let Some(value) = optimization::constant(value)
+            && compatible_constant(binding, value)
+        {
+            self.known.insert(binding.index, value);
+        }
+    }
+
     fn point(&self) -> Point {
         Point {
             stage: self.bodies.len(),
@@ -333,6 +376,7 @@ impl<'src, 'sig> Inline<'src, 'sig> {
                 &self.body,
                 &frame.scopes,
                 &frame.live,
+                &self.known,
                 self.input_owner,
                 arg.span,
                 &mut bindings,
@@ -342,6 +386,7 @@ impl<'src, 'sig> Inline<'src, 'sig> {
             &self.body,
             &self.body.scopes,
             live,
+            &self.known,
             self.input_owner,
             arg.span,
             &mut bindings,
@@ -375,8 +420,12 @@ impl<'src, 'sig> Inline<'src, 'sig> {
         let begin = self.point();
         self.body.push(I::Call(0));
         let mut captured = HashMap::new();
+        let mut rematerialize = HashMap::new();
         let mut offset = 1;
         for b in &bindings {
+            if let Some(value) = b.rematerialize {
+                rematerialize.insert(b.binding.index, value);
+            }
             for &lane in &b.lanes {
                 let local = b.binding.index + lane;
                 self.body.push(I::LocalGet(local));
@@ -389,10 +438,25 @@ impl<'src, 'sig> Inline<'src, 'sig> {
         resumed.is_async = true;
         resumed.params = 1 + self.widths[stage] as u32;
         let mut restores = Vec::new();
+        let mut constants = Vec::new();
         for frame in &mut self.frozen {
-            remap_scopes(&mut frame.scopes, &mut resumed, &captured, &mut restores);
+            remap_scopes(
+                &mut frame.scopes,
+                &mut resumed,
+                &captured,
+                &rematerialize,
+                &mut restores,
+                &mut constants,
+            );
         }
-        remap_scopes(&mut current, &mut resumed, &captured, &mut restores);
+        remap_scopes(
+            &mut current,
+            &mut resumed,
+            &captured,
+            &rematerialize,
+            &mut restores,
+            &mut constants,
+        );
         resumed.scopes = current;
         resumed.push(I::LocalGet(0));
         let resume = Point {
@@ -404,6 +468,16 @@ impl<'src, 'sig> Inline<'src, 'sig> {
             resumed.push(I::LocalGet(param));
             resumed.push(I::LocalSet(local));
         }
+        // Fresh contiguous locals are reconstructed only after generation
+        // settlement. The resulting scalar occupies no host continuation lane.
+        for &(local, value) in &constants {
+            match value {
+                optimization::Constant::U64(v) => resumed.push(I::I64Const(v as i64)),
+                optimization::Constant::Bool(v) => resumed.push(I::I32Const(i32::from(v))),
+            }
+            resumed.push(I::LocalSet(local));
+        }
+        self.known = constants.into_iter().collect();
         let finished = std::mem::replace(&mut self.body, resumed);
         let (wasm, trace) = finished.finish_traced();
         self.bodies.push(wasm);
@@ -446,16 +520,15 @@ impl<'src, 'sig> Inline<'src, 'sig> {
             self.body.expr(arg, Some(ty))?;
             let index = self.body.fresh_local(ty);
             self.body.store(index, ty);
-            parameters.push((
-                &p.value.name,
-                Binding {
-                    index,
-                    ty,
-                    mutable: false,
-                    moved: false,
-                    borrowed: None,
-                },
-            ));
+            let binding = Binding {
+                index,
+                ty,
+                mutable: false,
+                moved: false,
+                borrowed: None,
+            };
+            self.remember_scalar(binding, arg);
+            parameters.push((&p.value.name, binding));
         }
         if self.body.active_transfers != 0 {
             return fail(span, "borrow transfer must settle before inline await");
@@ -569,6 +642,15 @@ impl<'src, 'sig> Inline<'src, 'sig> {
                         ordinary_expr(value)?;
                         let start = self.point();
                         self.body.stmt(statement)?;
+                        if let Statement::Let {
+                            name,
+                            mutable: false,
+                            ..
+                        } = &statement.value
+                        {
+                            let binding = self.body.lookup(name.value, name.span)?;
+                            self.remember_scalar(binding, value);
+                        }
                         self.record_scope(f, statement.span, ScopeKind::Ordinary, start);
                     }
                     Statement::Assign { target, value } => {
@@ -707,6 +789,7 @@ pub(super) fn try_lower<'src>(
             body,
             functions: &functions,
             input_owner: prepared.input_owner,
+            known: HashMap::new(),
             frozen: Vec::new(),
             active: HashSet::from(["main"]),
             used: HashSet::from(["main"]),

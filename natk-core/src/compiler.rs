@@ -2195,8 +2195,9 @@ fn compile_module(
 }
 
 /// Load already-compiled Core Wasm, without a source file or source metadata.
-/// The bootstrap runner admits only the defined `_start()->i64` entry and the
-/// complete, explicitly authorized backing protocols. The caller supplies no
+/// The bootstrap runner admits a defined scalar entry and the complete,
+/// explicitly authorized synchronous backing protocols, or the exact bounded
+/// terminal test-Pending begin/resume protocol (no mixed authority). The caller supplies no
 /// claimed capability kind: derive it from exact import names/namespaces,
 /// then verify all signatures and the entire final module with the existing
 /// memoryless verifier. This does not reconstruct source optimization proofs.
@@ -2206,6 +2207,8 @@ pub fn load_bootstrap_artifact(bytes: Vec<u8>) -> Result<Artifact, String> {
     let mut functions = Vec::new();
     let mut imported = 0usize;
     let mut entry = None;
+    let mut resume = None;
+    let mut pending = false;
     let (mut input, mut storage, mut output) = (false, false, false);
     for payload in Parser::new(0).parse_all(&bytes) {
         match payload.map_err(|e| e.to_string())? {
@@ -2224,6 +2227,7 @@ pub fn load_bootstrap_artifact(bytes: Vec<u8>) -> Result<Artifact, String> {
                         (host_input::ABI, name) if host_input::primitive(name) => input = true,
                         (host_storage::ABI, name) if storage_primitive(name) => storage = true,
                         (host_storage::OUTPUT_ABI, "block_publish") => output = true,
+                        (host_async::ABI, "begin" | "resume") => pending = true,
                         _ => return Err("unrecognized bootstrap backing capability import".into()),
                     }
                     imported += 1;
@@ -2240,13 +2244,16 @@ pub fn load_bootstrap_artifact(bytes: Vec<u8>) -> Result<Artifact, String> {
             Payload::ExportSection(section) => {
                 for export in section {
                     let export = export.map_err(|e| e.to_string())?;
-                    if export.kind != ExternalKind::Func || export.name != ENTRY || entry.is_some()
-                    {
-                        return Err(
-                            "bootstrap artifact requires exactly one _start function export".into(),
-                        );
+                    if export.kind != ExternalKind::Func {
+                        return Err("bootstrap entry exports must be functions".into());
                     }
-                    entry = Some(export.index as usize);
+                    match export.name {
+                        ENTRY if entry.is_none() => entry = Some(export.index as usize),
+                        host_async::RESUME if pending && resume.is_none() => {
+                            resume = Some(export.index as usize)
+                        }
+                        _ => return Err("unexpected bootstrap entry export".into()),
+                    }
                 }
             }
             _ => {}
@@ -2259,17 +2266,33 @@ pub fn load_bootstrap_artifact(bytes: Vec<u8>) -> Result<Artifact, String> {
         .get(defined)
         .and_then(|ty| types.get(*ty as usize))
         .ok_or("bootstrap entry signature is missing")?;
-    if !signature.params().is_empty() || signature.results() != [V::I64] {
-        return Err("bootstrap artifact requires _start()->i64".into());
+    if pending && (input || storage || output || resume.is_none()) {
+        return Err(
+            "terminal Pending bootstrap ABI cannot mix backing authorities or omit resume".into(),
+        );
     }
-    let host = match (input, storage, output) {
-        (false, false, false) => HostKind::Pure,
-        (true, false, false) => HostKind::Input,
-        (false, true, false) => HostKind::Storage,
-        (true, true, false) => HostKind::InputStorage,
-        (false, true, true) => HostKind::StorageOutput,
-        (true, true, true) => HostKind::InputStorageOutput,
-        (_, false, true) => return Err("publication requires the complete storage protocol".into()),
+    let expected: &[V] = if pending {
+        &[V::I64, V::I64]
+    } else {
+        &[V::I64]
+    };
+    if !signature.params().is_empty() || signature.results() != expected {
+        return Err("bootstrap artifact has invalid defined _start signature".into());
+    }
+    let host = if pending {
+        HostKind::PendingTest
+    } else {
+        match (input, storage, output) {
+            (false, false, false) => HostKind::Pure,
+            (true, false, false) => HostKind::Input,
+            (false, true, false) => HostKind::Storage,
+            (true, true, false) => HostKind::InputStorage,
+            (false, true, true) => HostKind::StorageOutput,
+            (true, true, true) => HostKind::InputStorageOutput,
+            (_, false, true) => {
+                return Err("publication requires the complete storage protocol".into());
+            }
+        }
     };
     let artifact = Artifact {
         wasm: bytes,

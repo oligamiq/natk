@@ -14,7 +14,7 @@ use wasm_encoder::{EntityType, ImportSection};
 use wasmi::{Caller, Config, Engine, Error, Linker, Store};
 
 pub(super) const RESUME: &str = "__natk_resume";
-const ABI: &str = "natk.test.v1";
+pub(super) const ABI: &str = "natk.test.v1";
 const TOKEN: i64 = 1;
 pub(super) const MAX_PENDING_STAGES: usize = 8;
 const RESUME_NAMES: [&str; MAX_PENDING_STAGES] = [
@@ -69,6 +69,8 @@ fn lane_types(width: u8, bools: u16) -> Vec<ValType> {
 mod inline;
 #[path = "host_async_input.rs"]
 mod input_support;
+#[path = "host_inline_liveness.rs"]
+mod liveness;
 #[path = "host_pending.rs"]
 mod pending;
 pub(super) use inline::InlineTrace;
@@ -440,6 +442,94 @@ pub(super) fn verify_imports(bytes: &[u8], kind: HostKind) -> Result<(), String>
             ]
     {
         return Err("unexpected typed single-interest host ABI".into());
+    }
+    verify_terminal_pending_code(bytes)
+}
+
+// Independent structural check for the terminal PendingTest ABI. Only
+// scalar preparation before exactly one begin is accepted. There is no
+// alternative early return, repeated interest, or guest continuation call.
+// Runtime independently confirms status and the actual generation token.
+fn verify_terminal_pending_code(bytes: &[u8]) -> Result<(), String> {
+    use wasmparser::{Operator as O, Payload};
+    let mut body_index = 0;
+    for item in wasmparser::Parser::new(0).parse_all(bytes) {
+        if let Payload::CodeSectionEntry(body) = item.map_err(|e| e.to_string())? {
+            let mut reader = body.get_operators_reader().map_err(|e| e.to_string())?;
+            if body_index == 0 {
+                if !matches!(
+                    reader.read().map_err(|e| e.to_string())?,
+                    O::I64Const { value: 1 }
+                ) {
+                    return Err("terminal Pending start lacks status discriminator".into());
+                }
+                let mut depth = 0usize;
+                let mut began = false;
+                while !reader.eof() {
+                    let op = reader.read().map_err(|e| e.to_string())?;
+                    match op {
+                        O::If { .. } => depth += 1,
+                        O::End if depth > 0 => depth -= 1,
+                        O::Call { function_index: 0 } if depth == 0 && !began => {
+                            began = true;
+                            if !matches!(reader.read().map_err(|e| e.to_string())?, O::End)
+                                || !reader.eof()
+                            {
+                                return Err(
+                                    "terminal Pending begin must be the last top-level operation"
+                                        .into(),
+                                );
+                            }
+                        }
+                        O::Call { .. }
+                        | O::Return
+                        | O::Block { .. }
+                        | O::Loop { .. }
+                        | O::Br { .. }
+                        | O::BrIf { .. }
+                        | O::BrTable { .. }
+                        | O::CallIndirect { .. }
+                        | O::ReturnCall { .. }
+                        | O::ReturnCallIndirect { .. }
+                        | O::CallRef { .. }
+                        | O::ReturnCallRef { .. } => {
+                            return Err("terminal Pending prefix contains a nonterminal effect/control operation".into());
+                        }
+                        _ => {}
+                    }
+                }
+                if !began || depth != 0 {
+                    return Err("terminal Pending start lacks exact begin".into());
+                }
+            } else if body_index == 1 {
+                if body
+                    .get_locals_reader()
+                    .map_err(|e| e.to_string())?
+                    .get_count()
+                    != 0
+                    || !matches!(
+                        reader.read().map_err(|e| e.to_string())?,
+                        O::LocalGet { local_index: 0 }
+                    )
+                    || !matches!(
+                        reader.read().map_err(|e| e.to_string())?,
+                        O::Call { function_index: 1 }
+                    )
+                    || !matches!(reader.read().map_err(|e| e.to_string())?, O::End)
+                    || !reader.eof()
+                {
+                    return Err(
+                        "terminal Pending resume must consume exactly its supplied token".into(),
+                    );
+                }
+            } else {
+                return Err("unexpected terminal Pending body".into());
+            }
+            body_index += 1;
+        }
+    }
+    if body_index != 2 {
+        return Err("missing terminal Pending bodies".into());
     }
     Ok(())
 }

@@ -289,3 +289,63 @@ fn main()->u64{
         );
     }
 }
+
+#[test]
+fn load_exact_terminal_pending_from_generated_bytes_and_validate_call_closure() {
+    use natk_core::{execute_with_report, verify_artifact};
+    let generated = compile("async fn main()->u64{return await test::pending_once(42);}").unwrap();
+    let loaded = load_bootstrap_artifact(generated.wasm().to_vec()).unwrap();
+    verify_artifact(&loaded).unwrap();
+    assert!(loaded.optimization_report().is_empty());
+    let (value, report) = execute_with_report(&loaded, 100_000).unwrap();
+    assert_eq!(value, Value::U64(42));
+    assert_eq!(
+        (
+            report.pending,
+            report.registrations,
+            report.resumes,
+            report.saved_scalar_lanes
+        ),
+        (1, 1, 1, 0)
+    );
+
+    let module = |entry: &str, resume: &str| {
+        format!(
+            r#"(module
+            (type (func (param i64) (result i64)))
+            (type (func (result i64 i64)))
+            (import "natk.test.v1" "begin" (func (type 0)))
+            (import "natk.test.v1" "resume" (func (type 0)))
+            (func (export "_start") (type 1) {entry})
+            (func (export "__natk_resume") (type 0) {resume}))"#
+        )
+    };
+    let entry = "i64.const 1 i64.const 27 call 0";
+    let resume = "local.get 0 call 1";
+    let valid = module(entry, resume);
+    assert_eq!(
+        execute(&load_bootstrap_artifact(wasm(&valid)).unwrap(), 100_000).unwrap(),
+        Value::U64(27)
+    );
+    for bad in [
+        valid.replace("natk.test.v1", "natk.unknown.v1"),
+        valid.replace("call 0", "call 1"),
+        valid.replace("local.get 0 call 1", "i64.const 1 call 1"),
+        module(
+            "i64.const 9 call 0 drop i64.const 1 i64.const 27 call 0",
+            resume,
+        ),
+        module(
+            "i64.const 1 i32.const 1 if (result i64) i64.const 27 call 0 else i64.const 0 end",
+            resume,
+        ),
+        module("i64.const 1 i64.const 27 call 0 return", resume),
+        module(entry, "local.get 0 call 1 i64.const 0 i64.add"),
+        valid.replace(
+            "(export \"_start\")",
+            "(export \"_start\") (export \"also\")",
+        ),
+    ] {
+        assert!(load_bootstrap_artifact(wasm(&bad)).is_err(), "{bad}");
+    }
+}
