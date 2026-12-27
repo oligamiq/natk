@@ -34,6 +34,10 @@ pub const STANDARD_MODULES: &[SourceModule<'static>] = &[
         source: include_str!("../../library/std/io/mod.nk"),
     },
     SourceModule {
+        path: "std::io::input",
+        source: include_str!("../../library/std/io/input.nk"),
+    },
+    SourceModule {
         path: "std::fs",
         source: include_str!("../../library/std/fs/mod.nk"),
     },

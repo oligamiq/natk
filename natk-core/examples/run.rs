@@ -1,4 +1,5 @@
 //! Compile strict memoryless Core Wasm and drive the entry and explicit host interests.
+use natk_core::{MAX_INPUT_BYTES, execute_with_input};
 use natk_core::{
     OptimizationEvidence, OptimizationStatus, STANDARD_MODULES, SourceModule, Value,
     compile_wasi_p1_with_modules, compile_wasi_p2_with_modules, compile_wasi_p3_with_modules,
@@ -59,13 +60,14 @@ fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
     let Some(source_path) = args.next() else {
         eprintln!(
-            "Usage: cargo run -p natk-core --example run -- <source.nk> [--target core-memoryless|wasi-p1|wasi-p2|wasi-p3] [--emit-wasm <file.wasm>] [--file-dir <authorized-directory>] [--optimization-report] [--module <path> <file.nk>]..."
+            "Usage: cargo run -p natk-core --example run -- <source.nk> [--target core-memoryless|wasi-p1|wasi-p2|wasi-p3] [--emit-wasm <file.wasm>] [--file-dir <authorized-directory>] [--optimization-report] [--module <path> <file.nk>]... [--input-file <authorized-file>]"
         );
         return ExitCode::from(2);
     };
     let mut out = None;
     let mut target = None;
     let mut file_dir = None;
+    let mut input_file = None;
     let mut optimization_report = false;
     let mut module_files = Vec::new();
     while let Some(flag) = args.next() {
@@ -94,6 +96,12 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             };
             out = Some(std::path::PathBuf::from(path));
+        } else if flag == "--input-file" && input_file.is_none() {
+            let Some(path) = args.next() else {
+                eprintln!("--input-file requires one explicit file");
+                return ExitCode::from(2);
+            };
+            input_file = Some(std::path::PathBuf::from(path));
         } else if flag == "--file-dir" && file_dir.is_none() {
             let Some(path) = args.next() else {
                 eprintln!("--file-dir requires explicit directory");
@@ -122,6 +130,10 @@ fn main() -> ExitCode {
     let p3 = target.as_deref().is_some_and(|value| value == "wasi-p3");
     let p1 = target.as_deref().is_some_and(|value| value == "wasi-p1");
     let p2 = target.as_deref().is_some_and(|value| value == "wasi-p2");
+    if input_file.is_some() && (p1 || p2 || p3 || file_dir.is_some()) {
+        eprintln!("initial input capability is only supported by the explicit Core input runner");
+        return ExitCode::from(2);
+    }
     if (p1 || p2 || p3) && file_dir.is_some() {
         eprintln!("authorize WASI directory via the runtime --dir option");
         return ExitCode::from(2);
@@ -197,7 +209,27 @@ fn main() -> ExitCode {
         eprintln!("Cannot create {:?}: {e}", path);
         return ExitCode::FAILURE;
     }
-    let result = if let Some(dir) = file_dir {
+    let result = if let Some(path) = input_file {
+        if !compiled.requires_input() {
+            eprintln!("artifact does not request input capability");
+            return ExitCode::from(2);
+        }
+        use std::io::Read as _;
+        let mut bytes = Vec::new();
+        let input = fs::File::open(&path).and_then(|file| {
+            file.take(MAX_INPUT_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+        });
+        if let Err(e) = input {
+            eprintln!("Cannot read authorized input {:?}: {e}", path);
+            return ExitCode::FAILURE;
+        }
+        if bytes.len() > MAX_INPUT_BYTES {
+            eprintln!("authorized input exceeds 64 MiB bound");
+            return ExitCode::FAILURE;
+        }
+        execute_with_input(&compiled, 100_000_000, bytes)
+    } else if let Some(dir) = file_dir {
         execute_with_directory(
             &compiled,
             1_000_000,

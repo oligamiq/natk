@@ -1,0 +1,19 @@
+// Explicit caller-provided bytes, behind an ordinary uniquely owned resource.
+// This slice has no guest-visible path/address and no ambient cwd authority.
+pub resource Input;
+#[noncopy]
+pub enum Open { Ok(Input), Err(u64) }
+
+#[host(input_open)]
+extern fn acquire_host()->Open;
+#[host(input_len)]
+extern fn length_host(input:&Input)->u64;
+#[host(input_byte)]
+extern fn byte_host(input:&Input,at:u64)->u64;
+#[host(input_close)]
+extern fn release_host(input:Input);
+
+pub fn acquire()->Open {return acquire_host();}
+pub fn length(input:&Input)->u64 {return length_host(&input);}
+pub fn byte(input:&Input,at:u64)->u64 {return byte_host(&input,at);}
+pub fn release(input:Input) {release_host(input);}

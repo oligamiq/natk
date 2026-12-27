@@ -159,13 +159,20 @@ pub(super) fn requests<'a>(
 pub(super) fn verify(
     bytes: &[u8],
     traces: &[(&str, Trace<'_>)],
+    host: HostKind,
+    imports: u32,
 ) -> Result<Vec<OptimizationEvidence>, Diagnostic> {
     let internal = |message: String| Diagnostic {
         phase: Phase::Verify,
         span: (0..0).into(),
         message,
     };
-    verify_memoryless(bytes).map_err(internal)?;
+    if host == HostKind::Input {
+        verify_inner(bytes, true).map_err(internal)?;
+        host_input::verify_imports(bytes).map_err(internal)?;
+    } else {
+        verify_memoryless(bytes).map_err(internal)?;
+    }
     let mut reports = Vec::new();
     let mut index = 0;
     for payload in Parser::new(0).parse_all(bytes) {
@@ -190,33 +197,44 @@ pub(super) fn verify(
         for request in &trace.requests {
             let mut ranges: Vec<Range<usize>> = Vec::new();
             let mut witness = None;
-            let known = matches!(
-                request.property,
-                "branch"
-                    | "computation"
-                    | "call"
-                    | "dynamic_dispatch"
-                    | "no_alloc"
-                    | "no_suspend"
-                    | "allocation"
-                    | "memory"
-                    | "memory_read"
-                    | "memory_write"
-                    | "guest_memory"
-                    | "guest_memory_growth"
-                    | "guest_alloc"
-                    | "guest_dynamic_alloc"
-                    | "guest_memory_read"
-                    | "guest_memory_write"
-                    | "guest_global_read"
-                    | "guest_global_write"
-                    | "overflow_check"
-                    | "bounds_check"
-                    | "async_suspend"
-                    | "async_save"
-                    | "async_restore"
-                    | "async_state_transition"
-            );
+            let known = (host != HostKind::Input
+                || !matches!(
+                    request.property,
+                    "no_alloc"
+                        | "allocation"
+                        | "no_suspend"
+                        | "async_suspend"
+                        | "async_save"
+                        | "async_restore"
+                        | "async_state_transition"
+                ))
+                && matches!(
+                    request.property,
+                    "branch"
+                        | "computation"
+                        | "call"
+                        | "dynamic_dispatch"
+                        | "no_alloc"
+                        | "no_suspend"
+                        | "allocation"
+                        | "memory"
+                        | "memory_read"
+                        | "memory_write"
+                        | "guest_memory"
+                        | "guest_memory_growth"
+                        | "guest_alloc"
+                        | "guest_dynamic_alloc"
+                        | "guest_memory_read"
+                        | "guest_memory_write"
+                        | "guest_global_read"
+                        | "guest_global_write"
+                        | "overflow_check"
+                        | "bounds_check"
+                        | "async_suspend"
+                        | "async_save"
+                        | "async_restore"
+                        | "async_state_transition"
+                );
             for (id, range, op) in rows.iter().filter(|(id, _, _)| request.ids.contains(id)) {
                 if let Some(last) = ranges.last_mut().filter(|last| last.end == range.start) {
                     last.end = range.end;
@@ -277,10 +295,15 @@ pub(super) fn verify(
                 required: request.required,
                 status,
                 function: (*function).into(),
-                function_index: Some(index as u32),
+                function_index: Some(index as u32 + imports),
                 source_span: request.span,
                 scope_span: request.scope,
-                target: "core-memoryless".into(),
+                target: if host == HostKind::Input {
+                    "core-memoryless+explicit-input"
+                } else {
+                    "core-memoryless"
+                }
+                .into(),
                 module_wide_proof: known
                     && !matches!(
                         request.property,

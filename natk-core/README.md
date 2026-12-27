@@ -667,3 +667,31 @@ including error propagation. The original one-lane enum ABI is unchanged.
 The bootstrap lexer uses ordinary `Token::Identifier(Span)` etc.,
 not an integer-encoded span. NonCopy aggregate ownership and generic
 enum payloads remain separate future work.
+
+## Explicit arbitrarily sized input backing (first source-file capability)
+
+The ordinary `std::io::input` module now exposes an opaque nonCopy
+`Input` owner, a nonCopy acquisition result, synchronous bounded reads
+of already-provided bytes and explicit release. The guest has no path
+selector or OS/file-discovery capability. The runner accepts exactly one
+caller-selected `--input-file <file>`, reads its bytes once into the
+caller-owned backing (64 MiB maximum), and transfers that backing into
+the runtime without a guest linear-memory buffer or source String copy.
+
+```sh
+cargo run -p natk-core --example run -- examples/codes/input-checksum.nk \
+  --input-file your-file.nk
+```
+
+This program's ordinary natk loop computes a checksum over arbitrary
+authorized bytes. The compiler lowers ordinary typed functions and public
+host declarations, not a special main/lexer AST. The four checked imports
+(`natk.input.v1`) acquire, length, byte and release form the same owner
+protocol in user libraries; `&Input` uses pass-and-return ownership ABI.
+Bounds are checked by the host, no forged/expired owner is accepted, live
+owners cannot normally return, and failed acquisition is an ordinary
+nominal residual. Without explicit input the artifact cannot execute.
+This is Core memoryless explicit host backing, not a general guest
+Provider/Domain allocator, async streaming read, or unrestricted
+filesystem interface. Native WASI input and combined arbitrary output
+remain separate upcoming work.

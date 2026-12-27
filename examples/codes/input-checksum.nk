@@ -1,0 +1,21 @@
+use std::io::input::Input;
+use std::io::input::Open;
+use std::io::input::acquire;
+use std::io::input::length;
+use std::io::input::byte;
+use std::io::input::release;
+
+fn sum(input:&Input)->u64 {
+    let n:u64=length(&input);
+    let mut i:u64=0;
+    let mut total:u64=0;
+    while i<n {total=total+byte(&input,i);i=i+1;}
+    return total;
+}
+#[require_eliminated(guest_memory,guest_alloc)]
+fn main()->u64 {
+    match acquire() {
+        Open::Ok(input)=>{let total:u64=sum(&input); release(input); return total;},
+        Open::Err(error)=>{return error;},
+    }
+}
