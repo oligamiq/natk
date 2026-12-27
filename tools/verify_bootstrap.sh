@@ -69,6 +69,8 @@ write("pending_sequence", "async fn main()->u64{let n:u64=await test::pending_on
 write("pending_sequence_tail", "async fn main()->u64{let n:u64=await test::pending_once(19);return await test::pending_once(n+23);}")
 write("pending_remat", "async fn main()->u64{let base:u64=6;let keep:u64=base*7;let n=await test::pending_once(1);return keep+n;}")
 write("pending_remat_sequence", "async fn main()->u64{let base:u64=7;let a=await test::pending_once(1);let keep:u64=base*6;let b=await test::pending_once(a);return keep+b;}")
+write("pending_slotless", "async fn main()->u64{let x:u64=7;let y:u64=x*6;let n=await test::pending_once(1);return y|n;}")
+write("pending_slotless_mixed", "async fn main()->u64{let mut flag:bool=true;let mut d:u64=8;let k:u64=32;let a=await test::pending_once(d);flag;let b=await test::pending_once(a|k);flag;return d|a|b|k;}")
 write("choice_ready", "async fn main()->u64{let n=await test::pending_once(1);if n==0{return await test::pending_once(99);}else{return n+41;}}")
 write("choice_pending", "async fn main()->u64{let n=await test::pending_once(1);if n==1{return await test::pending_once(n+41);}else{return 99;}}")
 write("choice_both", "async fn main()->u64{let mut n:u64=1;if n==1{return await test::pending_once(42);}else{return await test::pending_once(99);}}")
@@ -108,7 +110,7 @@ write("input", "use std::io::input::Input;use std::io::input::Open;use std::io::
 PY
 q="$d/samples"
 for n in 1 2 3; do
-    for sample in arith nominal borrow publish input ready_async async_input terminal_pending terminal_pending_tail pending_slice pending_overwrite pending_sequence pending_sequence_tail pending_remat pending_remat_sequence choice_ready choice_pending choice_both named_tail named_tail_import named_single named_multi named_choice_pending named_choice_ready fold_ops fold_scoped fold_if stmt_fold stmt_return immutable_fold immutable_shadow immutable_branch; do
+    for sample in arith nominal borrow publish input ready_async async_input terminal_pending terminal_pending_tail pending_slice pending_overwrite pending_sequence pending_sequence_tail pending_remat pending_remat_sequence pending_slotless pending_slotless_mixed choice_ready choice_pending choice_both named_tail named_tail_import named_single named_multi named_choice_pending named_choice_ready fold_ops fold_scoped fold_if stmt_fold stmt_return immutable_fold immutable_shadow immutable_branch; do
         "$runner" --run-wasm "$d/stage$n.wasm" --input-file "$q/$sample.nkb" \
             --arena-words 131072 --fuel 500000000 --output-file "$q/$sample.stage$n.wasm"
         wasm-tools validate "$q/$sample.stage$n.wasm"
@@ -125,8 +127,9 @@ for n in 1 2 3; do
             pending_slice) [[ $("$runner" --run-wasm "$q/$sample.stage$n.wasm") == 42 ]] ;;
             pending_overwrite) [[ $("$runner" --run-wasm "$q/$sample.stage$n.wasm") == 24 ]] ;;
             pending_sequence|pending_sequence_tail) [[ $("$runner" --run-wasm "$q/$sample.stage$n.wasm") == 42 ]] ;;
-            pending_remat|pending_remat_sequence) [[ $("$runner" --run-wasm "$q/$sample.stage$n.wasm") == 43 ]] ;;
+            pending_remat|pending_remat_sequence|pending_slotless) [[ $("$runner" --run-wasm "$q/$sample.stage$n.wasm") == 43 ]] ;;
             choice_ready|choice_pending|choice_both|named_tail|named_tail_import|named_single|named_choice_pending) [[ $("$runner" --run-wasm "$q/$sample.stage$n.wasm") == 42 ]] ;;
+            pending_slotless_mixed) [[ $("$runner" --run-wasm "$q/$sample.stage$n.wasm") == 40 ]] ;;
             named_multi) [[ $("$runner" --run-wasm "$q/$sample.stage$n.wasm") == 43 ]] ;;
             named_choice_ready) [[ $("$runner" --run-wasm "$q/$sample.stage$n.wasm") == 8 ]] ;;
             fold_ops|fold_scoped|fold_if|stmt_fold|stmt_return|immutable_fold|immutable_shadow|immutable_branch) [[ $(wasmtime run "$q/$sample.stage$n.wasm") == 42 ]] ;;

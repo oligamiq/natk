@@ -1154,7 +1154,21 @@ fn selfhost_remat_exact_restore_and_trap_semantics() {
         .iter()
         .position(|op| matches!(op, Operator::Call { function_index: 1 }))
         .unwrap();
+    // The known left operand is emitted directly at its use site, before
+    // reading the actual awaited result; checked addition then stages both
+    // operands. There is no distinct known-binding restoration store.
+    assert_eq!(
+        bodies[1][resumed + 1..]
+            .iter()
+            .filter(|op| matches!(op, Operator::I64Const { value: 42 }))
+            .count(),
+        1
+    );
     assert!(bodies[1][resumed + 1..].windows(2).any(|w| matches!(
+        w,
+        [Operator::I64Const { value: 42 }, Operator::LocalGet { .. }]
+    )));
+    assert!(!bodies[1][resumed + 1..].windows(2).any(|w| matches!(
         w,
         [Operator::I64Const { value: 42 }, Operator::LocalSet { .. }]
     )));
@@ -1238,7 +1252,7 @@ fn selfhost_remat_exact_restore_and_trap_semantics() {
 }
 
 #[test]
-fn selfhost_only_restores_known_values_in_the_region_that_reads_them() {
+fn selfhost_only_materializes_known_values_in_the_region_that_reads_them() {
     use natk_core::{execute_with_report, load_bootstrap_artifact};
     use wasmparser::{Operator, Parser, Payload};
     let c = compiler();
@@ -1247,10 +1261,10 @@ fn selfhost_only_restores_known_values_in_the_region_that_reads_them() {
         "pending_once(a);return b+k+m;",
         "pending_once(a+k);return b+m;",
     );
-    // A region that reads k currently contains one explicit rematerialization
-    // and one use-site constant staged for checked arithmetic. Neither may
-    // be emitted in a region that never reads k.
-    for (source, middle, final_count) in [(late, 0usize, 2usize), (argument.as_str(), 2, 0)] {
+    // A region that reads k contains only its use-site constant staged
+    // for checked arithmetic. No separate rematerialization store remains,
+    // and a region that never reads k must not emit a constant for it.
+    for (source, middle, final_count) in [(late, 0usize, 1usize), (argument.as_str(), 1, 0)] {
         let (status, bytes) = output(&c, framed(source, &[]));
         assert_eq!(status, Value::U64(0), "{source}");
         let bytes = bytes.unwrap();

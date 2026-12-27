@@ -5,6 +5,8 @@
 // mutable (0/1), lexical depth, Wasm lane index, noncopy (0/1),
 // known (0 unknown/1 exact immutable scalar), inline u64 value. The flag
 // is independent of the full-width value, including 18446744073709551615.
+// A missing Wasm lane index denotes only an eligible known Copy row whose
+// value is reconstructed at use sites, not an invalid physical local.
 // State: 0 inactive, 1 available, 2 moved, 3 shared transfer, 4 mut transfer.
 // A loan transfers the named owner's representation to one call and must
 // restore exactly that row and mode before reuse. Snapshot storage is explicit.
@@ -77,6 +79,14 @@ pub fn remap_copy_index(b:&mut Block,row:u64,index:u64)->bool{
     return index!=missing()&&local_state(&b,row)==1&&local_mode(&b,row)==0&&local_noncopy(&b,row)==0&&change(&mut b,row,7,index);
 }
 
+// A proven immutable scalar retains its lexical identity and exact payload
+// across suspension without reserving an otherwise unused Wasm local.
+// Repeated virtualization is safe; ordinary physical remapping remains
+// separate and never accepts the sentinel as a real local index.
+pub fn virtualize_copy_index(b:&mut Block,row:u64)->bool{
+    return local_known(&b,row)&&change(&mut b,row,7,missing());
+}
+
 fn row_error(b:&Block,row:u64,c:u64)->OwnerResult{
     if row>=local_count(&b){return bad(c,0,0);}
     let s:u64=local_name_start(&b,row);
@@ -116,7 +126,7 @@ fn insert(b:&mut Block,row:u64,start:u64,end:u64,ty:u64,mode:u64,mutable:u64,dep
 // 5 readonly, 6 discard/leak, 7 noncopy overwrite, 8 join mismatch,
 // 9 invalid snapshot, 11 explicit storage capacity.
 pub fn bind_local(s:&Input,b:&mut Block,start:u64,end:u64,ty:u64,mode:u64,mutable:u64,depth:u64,index:u64,noncopy:u64)->OwnerResult{
-    if start>=end||end>input_length(&s)||ty==0||ty==3||ty==missing()||mode>2||mutable>1||noncopy>1||length(&b)%11!=0{return bad(1,start,end);}
+    if start>=end||end>input_length(&s)||ty==0||ty==3||ty==missing()||index==missing()||mode>2||mutable>1||noncopy>1||length(&b)%11!=0{return bad(1,start,end);}
     if mode!=0&&(noncopy==0||(mode==1&&mutable!=0)||(mode==2&&mutable!=1)){return bad(4,start,end);}
     let existing:u64=find_local(&s,&b,start,end);
     if existing!=missing()&&local_depth(&b,existing)==depth{return bad(2,start,end);}

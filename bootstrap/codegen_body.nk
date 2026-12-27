@@ -58,6 +58,7 @@ use bootstrap::ownership::local_known;
 use bootstrap::ownership::mark_local_constant;
 use bootstrap::ownership::local_noncopy;
 use bootstrap::ownership::remap_copy_index;
+use bootstrap::ownership::virtualize_copy_index;
 use bootstrap::ownership::bind_local;
 use bootstrap::ownership::leave_scope;
 use bootstrap::ownership::no_live_owned;
@@ -81,8 +82,6 @@ use bootstrap::codegen_expr::known_scalar_span;
 use bootstrap::codegen_match::emit_match;
 use bootstrap::emitter::local_set;
 use bootstrap::emitter::local_get;
-use bootstrap::emitter::i64_const;
-use bootstrap::emitter::i32_const;
 use bootstrap::wasm_writer::byte;
 use bootstrap::wasm_writer::uleb;
 use bootstrap::wasm_writer::u32_patch_slot;
@@ -282,7 +281,7 @@ fn emit_stmt(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block
                     if !emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,decl_start,n.body_start,n.body_end,1){return emit_error(n);}
                     let after:OwnerResult=can_mutate(&locals,row);if after.code!=0{return owner_error(after);}
                     let index:u64=local_index(&locals,row);
-                    if !local_set(&mut code,index+offset){return emit_error(n);}return good(0);
+                    if index==missing()||!local_set(&mut code,index+offset){return emit_error(n);}return good(0);
                 }
                 return bad(2,lhs.start,lhs.end);
             },
@@ -489,16 +488,6 @@ fn tracked_flat_stmt(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&m
     if !mark_local_constant(&mut locals,row,known.ty,known.value){return bad(11,n.start,n.end);}
     return r;
 }
-fn restore_remat_value(locals:&Block,code:&mut Block,row:u64)->bool{
-    let v:ScalarConstant=binding_constant(&locals,row);
-    if v.ty==0{return true;}
-    // Retain explicit restoration until every alternative local-read path
-    // is independently proven reconstructed at use sites.
-    if v.ty==1{if !i64_const(&mut code,v.value){return false;}}
-    else{if !i32_const(&mut code,v.value){return false;}}
-    return local_set(&mut code,local_index(&locals,row));
-}
-
 // Single-interest scalar continuation state holds capture triples only;
 // known immutable values reside in the binding rows.
 fn slice_scalar_locals(locals:&Block)->bool{
@@ -506,6 +495,7 @@ fn slice_scalar_locals(locals:&Block)->bool{
     while row<local_count(&locals){
         let ty:u64=local_type(&locals,row);
         if local_state(&locals,row)!=1||local_mode(&locals,row)!=0||local_noncopy(&locals,row)!=0||(ty!=1&&ty!=2){return false;}
+        if local_index(&locals,row)==missing()&&!local_known(&locals,row){return false;}
         row=row+1;
     }
     return true;
@@ -621,7 +611,7 @@ pub fn prepare_pending_slice(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,l
         if live.code!=0{return live;}
         if live.value!=0&&binding_constant(&locals,row).ty==0{
             let idx:u64=local_index(&locals,row);let ty:u64=local_type(&locals,row);
-            if width>=16||(width>0&&idx<=previous){return bad(11,await_node.start,await_node.end);}
+            if idx==missing()||width>=16||(width>0&&idx<=previous){return bad(11,await_node.start,await_node.end);}
             if !capture_word(&mut states,row)||!capture_word(&mut states,idx)||!capture_word(&mut states,ty)||!local_get(&mut code,idx){return bad(11,await_node.start,await_node.end);}
             if ty==2{mask=mask|(1<<width);}
             previous=idx;width=width+1;
@@ -637,7 +627,7 @@ pub fn serialize_slice_start(decls:&Block,code:&Block,out:&mut Block)->bool{
 pub fn emit_pending_slice_resume(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,owner:u64,split:u64,width:u64)->CheckResult{
     let end:u64=sig_field(&sigs,owner,9);
     if width>16||length(&states)<width*3||!slice_scalar_locals(&locals){return bad(11,split,end);}
-    let kept:u64=length(&states);let capture_base:u64=kept-width*3;let prior:u64=local_count(&locals);
+    let kept:u64=length(&states);let capture_base:u64=kept-width*3;
     let begin_decl:u64=length(&decls);let begin_code:u64=length(&code);
     let base:u64=1+width;
     let mut await_node:SyntaxNode=empty();
@@ -645,8 +635,9 @@ pub fn emit_pending_slice_resume(s:&Input,symbols:&Block,layout:&Block,sigs:&Blo
         Parsed::Ok(n)=>{if n.kind!=31||n.start!=split{return bad(2,n.start,n.end);}await_node=n;},
         Parsed::Err(e)=>{return bad(1,e.start,e.end);},
     }
-    // Captured rows are Wasm parameters; dead rows get fresh declarations,
-    // retaining their original lexical identity/mutability. The source
+    // Captured dynamic rows are Wasm parameters; other unknown rows get fresh declarations.
+    // Known immutable rows retain lexical identity but have no physical local,
+    // and every actual read is checked then represented as a constant. The source
     // read-before-overwrite proof excludes access to an old dead value.
     let mut row:u64=0;let mut cap:u64=0;
     while row<local_count(&locals){
@@ -655,10 +646,15 @@ pub fn emit_pending_slice_resume(s:&Input,symbols:&Block,layout:&Block,sigs:&Blo
         if cap<width&&read_word(&states,capture_base+cap*3)==row{
             let old:u64=read_word(&states,capture_base+cap*3+1);
             let stored_ty:u64=read_word(&states,capture_base+cap*3+2);
-            if old!=local_index(&locals,row)||stored_ty!=ty{return bad(11,split,end);}
+            if old==missing()||old!=local_index(&locals,row)||stored_ty!=ty||local_known(&locals,row){return bad(11,split,end);}
             idx=1+cap;cap=cap+1;
-        }else{idx=fresh(&layout,&mut decls,base,begin_decl,ty);}
-        if idx==missing()||!remap_copy_index(&mut locals,row,idx){return bad(11,split,end);}
+        }
+        if local_known(&locals,row){
+            if idx!=missing()||!virtualize_copy_index(&mut locals,row){return bad(11,split,end);}
+        }else{
+            if idx==missing(){idx=fresh(&layout,&mut decls,base,begin_decl,ty);}
+            if idx==missing()||!remap_copy_index(&mut locals,row,idx){return bad(11,split,end);}
+        }
         row=row+1;
     }
     if cap!=width{return bad(11,split,end);}
@@ -668,13 +664,6 @@ pub fn emit_pending_slice_resume(s:&Input,symbols:&Block,layout:&Block,sigs:&Blo
     if result_idx==missing()||!local_get(&mut code,0)||!byte(&mut code,16)||!uleb(&mut code,1)||!local_set(&mut code,result_idx){return bad(101,split,end);}
     let bound:OwnerResult=bind_local(&s,&mut locals,await_node.name_start,await_node.name_end,1,0,await_node.aux,1,result_idx,0);
     if bound.code!=0{return owner_error(bound);}
-    row=0;
-    while row<prior{
-        let live:CheckResult=live_in_suffix(&s,&locals,row,await_node.end,end);
-        if live.code!=0{return live;}
-        if live.value!=0&&!restore_remat_value(&locals,&mut code,row){return bad(101,split,end);}
-        row=row+1;
-    }
     let mut pos:u64=await_node.end;
     while pos<end{
         match statement(&s,pos,end,true){
@@ -879,7 +868,7 @@ fn emit_terminal_choice(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals
     if !byte(&mut code,11)||!byte(&mut code,0){return emit_error(n);}
     return good(0);
 }
-fn sequence_live(s:&Input,locals:&Block,states:&Block,count:u64,row:u64,start:u64,end:u64,stop_at_interest:bool)->CheckResult{
+fn sequence_live(s:&Input,locals:&Block,states:&Block,count:u64,row:u64,start:u64,end:u64)->CheckResult{
     let mut pos:u64=start;
     while pos<end{
         let tok:Token=next(&s,pos);
@@ -899,20 +888,16 @@ fn sequence_live(s:&Input,locals:&Block,states:&Block,count:u64,row:u64,start:u6
                 if n.kind!=31&&n.kind!=32&&n.kind!=33&&n.kind!=34&&n.kind!=45{return bad(2,n.start,n.end);}
                 if n.kind==34&&n.aux==0{return bad(5,n.start,n.end);}
                 let mut a:u64=n.body_start;let mut b:u64=n.body_end;
-                let mut stage:u64=0;let mut interest:bool=false;
+                let mut stage:u64=0;
                 while stage<count{
                     let rec:u64=stage*14;
                     if read_word(&states,rec+1)==n.start{
-                        a=read_word(&states,rec+3);b=read_word(&states,rec+4);interest=true;break;
+                        a=read_word(&states,rec+3);b=read_word(&states,rec+4);break;
                     }
                     stage=stage+1;
                 }
                 let r:CheckResult=reads_span(&s,&locals,row,a,b);
                 if r.code!=0||r.value!=0{return r;}
-                // Known values can be rebuilt in a later invocation instead;
-                // only the current region through its cold argument reads.
-                // Runtime-dependent captures still scan the full suffix.
-                if stop_at_interest&&interest{return good(0);}
                 if n.kind==32{
                     match expression(&s,n.name_start,1,n.name_end){
                         Parse::Ok(lhs)=>{
@@ -941,11 +926,11 @@ fn sequence_capture(s:&Input,locals:&Block,states:&mut Block,code:&mut Block,cou
         let mut row:u64=0;let mut best:u64=missing();let mut best_index:u64=missing();
         while row<local_count(&locals){
             let idx:u64=local_index(&locals,row);
-            if idx>=next_index&&idx<best_index{best=row;best_index=idx;}
+            if idx!=missing()&&idx>=next_index&&idx<best_index{best=row;best_index=idx;}
             row=row+1;
         }
         if best==missing(){break;}
-        let live:CheckResult=sequence_live(&s,&locals,&states,count,best,start,end,false);
+        let live:CheckResult=sequence_live(&s,&locals,&states,count,best,start,end);
         if live.code!=0{return live;}
         if live.value!=0&&binding_constant(&locals,best).ty==0{
             let ty:u64=local_type(&locals,best);
@@ -974,13 +959,17 @@ fn sequence_resume(s:&Input,layout:&Block,locals:&mut Block,states:&Block,decls:
         while cap<width{
             let p:u64=offset+cap*3;
             if read_word(&states,p)==row{
-                if read_word(&states,p+1)!=local_index(&locals,row)||read_word(&states,p+2)!=ty||idx!=missing(){return bad(11,split,end);}
+                if read_word(&states,p+1)==missing()||read_word(&states,p+1)!=local_index(&locals,row)||read_word(&states,p+2)!=ty||idx!=missing()||local_known(&locals,row){return bad(11,split,end);}
                 idx=1+cap;found=found+1;
             }
             cap=cap+1;
         }
-        if idx==missing(){idx=fresh(&layout,&mut decls,base,begin_decl,ty);}
-        if idx==missing()||!remap_copy_index(&mut locals,row,idx){return bad(11,split,end);}
+        if local_known(&locals,row){
+            if idx!=missing()||!virtualize_copy_index(&mut locals,row){return bad(11,split,end);}
+        }else{
+            if idx==missing(){idx=fresh(&layout,&mut decls,base,begin_decl,ty);}
+            if idx==missing()||!remap_copy_index(&mut locals,row,idx){return bad(11,split,end);}
+        }
         row=row+1;
     }
     if found!=width{return bad(11,split,end);}
@@ -989,20 +978,6 @@ fn sequence_resume(s:&Input,layout:&Block,locals:&mut Block,states:&Block,decls:
     let bound:OwnerResult=bind_local(&s,&mut locals,await_node.name_start,await_node.name_end,1,0,await_node.aux,1,result_idx,0);
     if bound.code!=0{return owner_error(bound);}
     return good(base);
-}
-// The intermediate discriminator must precede the protected result block;
-// restore immutable values inside that block after consuming the prior token.
-fn sequence_restore_known(s:&Input,locals:&Block,states:&Block,code:&mut Block,count:u64,start:u64,end:u64)->CheckResult{
-    let mut row:u64=0;
-    while row<local_count(&locals){
-        if binding_constant(&locals,row).ty!=0{
-            let live:CheckResult=sequence_live(&s,&locals,&states,count,row,start,end,true);
-            if live.code!=0{return live;}
-            if live.value!=0&&!restore_remat_value(&locals,&mut code,row){return bad(101,start,end);}
-        }
-        row=row+1;
-    }
-    return good(0);
 }
 fn sequence_prefix(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,owner:u64,base:u64,begin_decl:u64,start:u64,limit:u64,end:u64)->CheckResult{
     let mut pos:u64=start;
@@ -1048,10 +1023,6 @@ pub fn prepare_sequence_from(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,l
         if stage==0&&chain_count>1{
             let prelude:CheckResult=tail_sequence_prelude(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,root,owner,chain_count);
             if prelude.code!=0{return prelude;}
-        }
-        if stage>0{
-            let restored:CheckResult=sequence_restore_known(&s,&locals,&states,&mut code,count,pos,end);
-            if restored.code!=0{return restored;}
         }
         let split:u64=read_word(&states,rec+1);
         let prefix:CheckResult=sequence_prefix(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,begin_decl,pos,split,end);
@@ -1102,8 +1073,6 @@ pub fn prepare_sequence_from(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,l
     }
     let resumed:CheckResult=sequence_resume(&s,&layout,&mut locals,&states,&mut decls,&mut code,rec,begin_decl,end);
     if resumed.code!=0{return resumed;}
-    let restored:CheckResult=sequence_restore_known(&s,&locals,&states,&mut code,count,pos,end);
-    if restored.code!=0{return restored;}
     let base:u64=resumed.value;let kept:u64=length(&states);
     while pos<end{
         match statement(&s,pos,end,true){

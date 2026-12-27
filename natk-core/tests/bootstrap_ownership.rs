@@ -32,6 +32,7 @@ use bootstrap::ownership::local_constant_value;
 use bootstrap::ownership::mark_local_constant;
 use bootstrap::ownership::local_field;
 use bootstrap::ownership::remap_copy_index;
+use bootstrap::ownership::virtualize_copy_index;
 use bootstrap::ownership::use_value;
 use bootstrap::ownership::borrow_local;
 use bootstrap::ownership::restore_local;
@@ -305,4 +306,67 @@ fn row_and_snapshot_require_their_explicit_initialized_capacity() {
  if !local_known(&b,a.value)||local_constant_value(&b,a.value)!=42{return 705;}
  "#;
     assert_eq!(run_sized(exact, 11, 13), 0);
+}
+
+#[test]
+fn virtual_known_copy_row_preserves_exact_value_and_snapshot_identity() {
+    assert_eq!(
+        run(r#"
+ let max:u64=18446744073709551615;
+ let a:OwnerResult=bind_local(&s,&mut b,0,1,1,0,0,1,10,0);
+ if a.code!=0||virtualize_copy_index(&mut b,a.value){return 801;}
+ if !mark_local_constant(&mut b,a.value,1,max){return 802;}
+ let physical:OwnerResult=snapshot(&b,&mut state);
+ if physical.code!=0{return 803;}
+ if !virtualize_copy_index(&mut b,a.value)||!local_known(&b,a.value)||local_index(&b,a.value)!=max||local_constant_value(&b,a.value)!=max{return 804;}
+ if !virtualize_copy_index(&mut b,a.value)||remap_copy_index(&mut b,a.value,max){return 805;}
+ let used:OwnerResult=use_value(&mut b,a.value);
+ if used.code!=0||local_live(&b,a.value)!=1{return 806;}
+ let virtual_state:OwnerResult=snapshot(&b,&mut state);
+ if virtual_state.code!=0{return 807;}
+ let mismatch:OwnerResult=join_snapshot(&b,&state,physical.value);
+ if mismatch.code==0{return 808;}
+ let restored:OwnerResult=restore_snapshot(&mut b,&state,physical.value);
+ if restored.code!=0||!local_known(&b,a.value)||local_index(&b,a.value)!=10||local_constant_value(&b,a.value)!=max{return 809;}
+ let again:OwnerResult=restore_snapshot(&mut b,&state,virtual_state.value);
+ if again.code!=0||!local_known(&b,a.value)||local_index(&b,a.value)!=max||local_constant_value(&b,a.value)!=max{return 810;}
+ let joined:OwnerResult=join_snapshot(&b,&state,virtual_state.value);
+ if joined.code!=0{return 811;}
+ if !remap_copy_index(&mut b,a.value,99)||local_index(&b,a.value)!=99||local_constant_value(&b,a.value)!=max{return 812;}
+ if !virtualize_copy_index(&mut b,a.value){return 813;}
+ let cleared:OwnerResult=leave_scope(&mut b,1);
+ if cleared.code!=0||virtualize_copy_index(&mut b,a.value)||local_known(&b,a.value){return 814;}
+ let fresh_row:OwnerResult=bind_local(&s,&mut b,4,5,2,0,0,1,0,0);
+ if fresh_row.code!=0||fresh_row.value!=a.value||local_index(&b,fresh_row.value)!=0||virtualize_copy_index(&mut b,fresh_row.value){return 815;}
+ if !mark_local_constant(&mut b,fresh_row.value,2,1)||!virtualize_copy_index(&mut b,fresh_row.value)||local_constant_value(&b,fresh_row.value)!=1{return 816;}
+ "#),
+        0
+    );
+}
+
+#[test]
+fn virtual_index_rejects_unknown_mutable_owned_and_invalid_physical_bindings() {
+    assert_eq!(
+        run(r#"
+ let max:u64=18446744073709551615;
+ let invalid:OwnerResult=bind_local(&s,&mut b,0,1,1,0,0,1,max,0);
+ if invalid.code==0||length(&b)!=0{return 901;}
+ let a:OwnerResult=bind_local(&s,&mut b,0,1,1,0,0,1,7,0);
+ if a.code!=0||virtualize_copy_index(&mut b,a.value)||local_index(&b,a.value)!=7||remap_copy_index(&mut b,a.value,max){return 902;}
+ let m:OwnerResult=bind_local(&s,&mut b,4,5,1,0,1,1,8,0);
+ if m.code!=0||virtualize_copy_index(&mut b,m.value)||local_index(&b,m.value)!=8{return 903;}
+ let e:OwnerResult=bind_local(&s,&mut b,6,7,1,0,0,1,9,1);
+ if e.code!=0||virtualize_copy_index(&mut b,e.value)||local_index(&b,e.value)!=9{return 904;}
+ let loan:OwnerResult=borrow_local(&mut b,e.value,1);
+ if loan.code!=0||virtualize_copy_index(&mut b,e.value){return 905;}
+ let restore:OwnerResult=restore_local(&mut b,e.value,1);
+ if restore.code!=0||virtualize_copy_index(&mut b,e.value){return 906;}
+ let consumed:OwnerResult=use_value(&mut b,e.value);
+ if consumed.code!=0||virtualize_copy_index(&mut b,e.value){return 907;}
+ let ref:OwnerResult=bind_local(&s,&mut b,8,9,2,1,0,1,10,1);
+ if ref.code!=0||virtualize_copy_index(&mut b,ref.value)||local_index(&b,ref.value)!=10{return 908;}
+ if virtualize_copy_index(&mut b,max){return 909;}
+ "#),
+        0
+    );
 }

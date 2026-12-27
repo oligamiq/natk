@@ -108,10 +108,12 @@ pub fn param_lanes(layout:&Block,sigs:&Block,owner:u64)->u64{
     return n;
 }
 pub fn load(layout:&Block,out:&mut Block,index:u64,ty:u64)->bool{
+    if index==missing(){return false;}
     let mut i:u64=0;
     while i<type_lanes(&layout,ty){if !local_get(&mut out,index+i){return false;}i=i+1;}return true;
 }
 pub fn store(layout:&Block,out:&mut Block,index:u64,ty:u64)->bool{
+    if index==missing(){return false;}
     let mut i:u64=type_lanes(&layout,ty);
     while i>0{i=i-1;if !local_set(&mut out,index+i){return false;}}return true;
 }
@@ -247,7 +249,7 @@ pub fn emit_expr(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut B
     let t:CheckResult=typed(&s,&symbols,&layout,&sigs,&locals,owner,n,expected);
     if t.code!=0{return false;}
     let ty:u64=t.value;
-    if (ty==1||ty==2)&&(n.kind==3||n.kind==7||n.kind==8){
+    if (ty==1||ty==2)&&(n.kind==7||n.kind==8){
         let candidate:ScalarConstant=known_scalar(&s,&locals,n);
         if candidate.ty==ty{
             let before_code:u64=length(&out);let before_decls:u64=length(&decls);
@@ -276,6 +278,15 @@ fn emit_expr_raw(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut B
         if row==missing(){return false;}
         let r:OwnerResult=use_value(&mut locals,row);
         if r.code!=0{return false;}
+        // A known immutable scalar needs no physical local in a resumed
+        // invocation. The actual ordinary use_value check ran first; only
+        // its representation is a typed constant rather than a local read.
+        let known:ScalarConstant=binding_constant(&locals,row);
+        if known.ty!=0{
+            if known.ty!=ty{return false;}
+            if ty==1{return i64_const(&mut out,known.value);}
+            return i32_const(&mut out,known.value);
+        }
         let index:u64=local_index(&locals,row);
         return load(&layout,&mut out,index,ty);
     }
@@ -336,7 +347,8 @@ fn emit_expr_raw(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut B
             let ordinal:u64=member_ordinal(&layout,m);
             if row!=missing(){
                 if local_live(&locals,row)!=1{return false;}
-                return local_get(&mut out,local_index(&locals,row)+ordinal);
+                let index:u64=local_index(&locals,row);
+                return index!=missing()&&local_get(&mut out,index+ordinal);
             }
             if !emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n.left_start,n.left_end,a.value){return false;}
             let idx:u64=fresh(&layout,&mut decls,base,start,a.value);
@@ -344,7 +356,8 @@ fn emit_expr_raw(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut B
         }
         if type_kind(&layout,a.value)==4&&type_noncopy(&layout,a.value){
             if row==missing()||local_live(&locals,row)!=1{return false;}
-            return local_get(&mut out,local_index(&locals,row)+1);
+            let index:u64=local_index(&locals,row);
+            return index!=missing()&&local_get(&mut out,index+1);
         }
         return emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n.left_start,n.left_end,4)&&byte(&mut out,26)&&byte(&mut out,26);
     }

@@ -1773,3 +1773,44 @@ verified in every stage. The direct owner-table tests additionally
 verify a full eleven-word row, a thirteen-word one-row snapshot and
 observable ten-word capacity failure, without increasing the provider
 ceiling.
+
+### Slotless known scalar values after real Pending
+
+The finite scalar continuation now eliminates the redundant runtime
+restoration and physical local declaration for each proven immutable
+binding. A checked owner-table operation marks such a row as having
+no physical Wasm index, while independently preserving its full-width
+typed constant. Ordinary binding and physical remapping cannot create
+this sentinel; unknown, mutable, unavailable and non-Copy rows cannot
+be virtualized. Snapshot identity and lexical reuse remain checked.
+
+A source name still runs the ordinary type and value-use checks before
+its representation becomes a typed constant at the actual use site.
+Physical reads/writes and member indexing reject a missing index.
+Continuation capture maps reject known or missing-index entries, and
+subsequent yields skip virtual rows when sorting the real typed
+captures. Resume consumes exactly its actual token and gives the result
+a real local. Dynamic values retain their real ordered parameters and
+locals; no known-binding restoration scan or store remains. Genuine
+checked arithmetic scratch locals are not claimed to be eliminated
+just because one operand is known.
+
+Independent validation checks the actual defined-body local
+declarations and operator indices. The single, sequential, named
+leaf, mixed u64/bool and terminal-choice fixtures still execute their
+real waits; in the bitwise/use-site examples each nonterminal resume
+has exactly its one real u64 result declaration, and a final raw resume
+has none. Selected post-resume checked traps remain errors; unsupported
+effect/ownership/call scopes reject rather than fake a successful
+continuation. This does not claim general arbitrary async CFG support.
+
+The 676,555-byte, 23-unit source bundle (SHA-256
+`83f81a434a2e68256abbd9eaa2d5e03ff93e234d4162c93578bfb0262acb83b8`)
+produced identical 248,105-byte stage1/2/3 artifacts, SHA-256
+`0bd0afda3a1b216a7ad23899079cf9c3cbd87a66ae4b9ab1891b735fc746cedf`.
+Thirty-four independent positive and thirteen negative fixtures were
+verified at each stage. Recompiling exactly the same single-slotless
+and mixed-typed-slotless inputs with the previous compiler and current
+compiler yielded 184→176 bytes and 278→266 bytes, respectively.
+Both current artifacts validate and return 43 and 40 with unchanged
+actual Pending protocol and ordered dynamic capture counts.
