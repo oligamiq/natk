@@ -159,5 +159,19 @@ async fn main()->u64{let c:u64=99;return await leaf(c/3);}"#;
     let a = compile(src).unwrap();
     let (v, r) = execute_with_report(&a, 100_000).unwrap();
     assert_eq!(v, Value::U64(36));
+    assert_eq!((r.saved_scalar_lanes, r.restored_scalar_lanes), (0, 0));
+
+    // A same-name mutable caller binding is not forwarded as a proof. Its
+    // actual argument remains a dynamic capture, not the old caller's value.
+    let dynamic = src.replace("let c:u64=99", "let mut c:u64=99");
+    let (v, r) = execute_with_report(&compile(&dynamic).unwrap(), 100_000).unwrap();
+    assert_eq!(v, Value::U64(36));
     assert_eq!((r.saved_scalar_lanes, r.restored_scalar_lanes), (1, 1));
+
+    let chain = r#"async fn leaf(c:u64)->u64{let n=await test::pending_once(3);return c+n;}
+async fn middle(c:u64)->u64{let q:u64=c/3;return await leaf(q+2);}
+async fn main()->u64{let c:u64=99;return await middle(c);}"#;
+    let (v, r) = execute_with_report(&compile(chain).unwrap(), 100_000).unwrap();
+    assert_eq!(v, Value::U64(38));
+    assert_eq!((r.saved_scalar_lanes, r.restored_scalar_lanes), (0, 0));
 }

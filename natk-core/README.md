@@ -1347,3 +1347,11 @@ All thirteen independent samples compiled identically and ran at each
 stage. The two new sequential examples returned 42 from 268-byte and
 231-byte artifacts; the nine-Pending negative sample and all six other
 invalid cases did not publish.
+
+For the fused tail-await Rust path, a proven scalar argument value now
+moves into the new lexical frame's proof environment only after actual
+argument evaluation and ordinary binding. The previous name environment
+is cleared. Thus an immutable chain such as `99 / 3` passed under the
+same parameter name needs zero captured lanes, while a mutable or
+unproved argument still transfers its actual value. Multi-step tail
+chains propagate the proven values without exposing caller bindings.

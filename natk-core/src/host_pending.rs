@@ -1039,6 +1039,19 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
                 body.expr(arg, Some(ty))?;
                 let idx = body.fresh_local(ty);
                 body.store(idx, ty);
+                // The argument has already been evaluated in the caller.
+                // Transfer a proven value, not a caller name or binding id.
+                let proof = optimization::constant_with(arg, &|dependency| {
+                    let binding = body.lookup(dependency, arg.span).ok()?;
+                    known_scalar(&known, dependency, binding)
+                })
+                .filter(|value| {
+                    matches!(
+                        (ty, value),
+                        (ScalarType::U64, optimization::Constant::U64(_))
+                            | (ScalarType::Bool, optimization::Constant::Bool(_))
+                    )
+                });
                 parameters.push((
                     &p.value.name,
                     Binding {
@@ -1048,6 +1061,7 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
                         moved: false,
                         borrowed: None,
                     },
+                    proof,
                 ));
             }
             if body
@@ -1064,8 +1078,11 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
             body.scopes.clear();
             body.scopes.push(HashMap::new());
             known.clear(); // name identity belongs to the replaced lexical frame
-            for (name, binding) in parameters {
+            for (name, binding, proof) in parameters {
                 body.bind(name, binding)?;
+                if let Some(value) = proof {
+                    known.insert(name.value, value);
+                }
             }
         }
         let mut widths = [0u8; MAX_PENDING_STAGES];
