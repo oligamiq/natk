@@ -311,8 +311,14 @@ impl<'src, 'sig> Inline<'src, 'sig> {
     // Closed nontrapping constants can later be reconstructed, but never
     // bypass the source evaluation, diagnostics, or ownership checks.
     fn remember_scalar(&mut self, binding: Binding, value: &Spanned<Expr<'src>>) {
-        if let Some(value) = optimization::constant(value)
-            && compatible_constant(binding, value)
+        if let Some(value) = optimization::constant_with(value, &|name| {
+            let dependency = self.body.lookup(name, value.span).ok()?;
+            if dependency.index == binding.index {
+                return None;
+            }
+            let known = *self.known.get(&dependency.index)?;
+            compatible_constant(dependency, known).then_some(known)
+        }) && compatible_constant(binding, value)
         {
             self.known.insert(binding.index, value);
         }

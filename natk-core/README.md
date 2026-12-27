@@ -1300,3 +1300,13 @@ Each stage compiled and executed eleven independent samples, including
 the new 202-byte live-capture sample (result 42, one lane) and the
 200-byte overwrite sample (result 24, zero lanes). All seven negative
 fixtures were rejected without publishing.
+
+The Rust frontend can also rematerialize transitive immutable scalar
+dependencies across genuine Pending (including compatible immutable
+inline parameters). The source expression still executes and is fully
+type-checked at its original point; only its proven value is rebuilt
+after the actual resume. An unproved dependency, mutable variable,
+borrow, wrong type or checked trap is not treated as known. A
+zero-scalar-lane continuation is **not** proof that host suspension,
+token save, or token restore has disappeared: those requirements
+remain retained when a real host interest remains.

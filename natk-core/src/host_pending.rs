@@ -10,7 +10,7 @@ use super::*;
 use std::collections::HashSet;
 
 const MAX_LIVE: usize = 16;
-// Only immutable, closed, nontrapping scalar initializers qualify. Tracking
+// Only immutable, proven nontrapping scalar initializers qualify. Tracking
 // begins after ordinary Body::stmt has checked and emitted the initializer;
 // it is never an alternative evaluation or a new source type rule.
 type KnownScalars<'src> = HashMap<&'src str, optimization::Constant>;
@@ -43,7 +43,15 @@ fn tracked_stmt<'src>(
         value,
         ..
     } = &stmt.value
-        && let Some(value) = optimization::constant(value)
+        && let Some(value) = optimization::constant_with(value, &|dependency| {
+            // The new declaration is already in scope. Do not mistake a
+            // shadowed old binding for its newly declared name.
+            if dependency == name.value {
+                return None;
+            }
+            let binding = body.lookup(dependency, value.span).ok()?;
+            known_scalar(known, dependency, binding)
+        })
     {
         let binding = body.lookup(name.value, name.span)?;
         // Match the actual type selected by ordinary typing, not just the

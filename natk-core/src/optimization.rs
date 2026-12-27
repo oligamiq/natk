@@ -15,17 +15,28 @@ fn literal_bytes(expr: &Spanned<Expr<'_>>) -> Option<([u8; 16], usize)> {
     }
 }
 pub(super) fn constant(expr: &Spanned<Expr<'_>>) -> Option<Constant> {
+    constant_with(expr, &|_| None)
+}
+
+// Pure scalar interpretation over a caller-proven immutable lexical
+// environment. Callers must first emit and typecheck the ordinary source;
+// this is only a candidate for rematerialization, not a new type rule.
+pub(super) fn constant_with<'src>(
+    expr: &Spanned<Expr<'src>>,
+    lookup: &impl Fn(&'src str) -> Option<Constant>,
+) -> Option<Constant> {
     use Constant::*;
     match &expr.value {
         Expr::Number(raw) => literal_u64(raw, expr.span).ok().map(U64),
         Expr::Bool(v) => Some(Bool(*v)),
-        Expr::Group(e) => constant(e),
+        Expr::Name(name) => lookup(name),
+        Expr::Group(e) => constant_with(e, lookup),
         Expr::Member { value, name } if name.value == "byte_len" => {
             Some(U64(literal_bytes(value)?.1 as u64))
         }
         Expr::Index { value, index } => {
             let (bytes, len) = literal_bytes(value)?;
-            let U64(i) = constant(index)? else {
+            let U64(i) = constant_with(index, lookup)? else {
                 return None;
             };
             if i < len as u64 {
@@ -34,7 +45,7 @@ pub(super) fn constant(expr: &Spanned<Expr<'_>>) -> Option<Constant> {
                 None
             }
         }
-        Expr::Unary { op, operand } => match (op, constant(operand)?) {
+        Expr::Unary { op, operand } => match (op, constant_with(operand, lookup)?) {
             (UnaryOp::Not, Bool(v)) => Some(Bool(!v)),
             (UnaryOp::Not | UnaryOp::BitNot, U64(v)) => Some(U64(!v)),
             (UnaryOp::Neg, U64(0)) => Some(U64(0)),
@@ -42,7 +53,7 @@ pub(super) fn constant(expr: &Spanned<Expr<'_>>) -> Option<Constant> {
         },
         Expr::Binary { op, lhs, rhs } => {
             use BinaryOp::*;
-            let a = constant(lhs)?;
+            let a = constant_with(lhs, lookup)?;
             // Source short circuit never evaluates the excluded operand.
             if (*op, a) == (And, Bool(false)) {
                 return Some(Bool(false));
@@ -50,7 +61,7 @@ pub(super) fn constant(expr: &Spanned<Expr<'_>>) -> Option<Constant> {
             if (*op, a) == (Or, Bool(true)) {
                 return Some(Bool(true));
             }
-            let b = constant(rhs)?;
+            let b = constant_with(rhs, lookup)?;
             checked_binary(*op, a, b)
         }
         _ => None,
