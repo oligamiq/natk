@@ -49,6 +49,7 @@ use bootstrap::wasm_writer::begin_section;
 use bootstrap::wasm_writer::end_section;
 use bootstrap::wasm_writer::magic;
 use bootstrap::codegen_body::emit_function_result;
+use bootstrap::codegen_body::emit_function_result_with_proofs;
 use bootstrap::codegen_body::emit_terminal_pending;
 use bootstrap::codegen_body::prepare_pending_slice;
 use bootstrap::codegen_body::serialize_slice_start;
@@ -64,6 +65,7 @@ use bootstrap::semantic::CheckResult;
 use bootstrap::semantic::bundle_require_attributes;
 use bootstrap::artifact_verify::pure_scalar_wasm;
 use bootstrap::artifact_verify::function_operations;
+use bootstrap::artifact_verify::function_range_operations;
 use bootstrap::artifact_verify::pending_test_wasm;
 use bootstrap::artifact_verify::pending_slice_wasm;
 use bootstrap::artifact_verify::pending_sequence_wasm;
@@ -138,7 +140,8 @@ fn main_index(s:&Input,sigs:&Block)->u64{
 // Root executable statements are not a language entry point; ordinary
 // Module-wide absence and exact attributed function-body operation checks
 // apply only to the final independently verified pure scalar artifact.
-// Backing effects, statement and unknown assertions remain unsupported.
+// Root statement requirements need an explicitly provided proof Block.
+// Backing effects, nested and unknown assertions remain unsupported.
 // The ordinary closed target admits only Ready calls. A separate finite
 // terminal-effect plan is checked before ordinary emission.
 fn supported(s:&Input,symbols:&Block,sigs:&Block)->bool{
@@ -484,12 +487,95 @@ fn emit_slice(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Bloc
     return 0;
 }
 
+// Count only the actual attributed root statements of defined functions.
+// This preflight is a reservation estimate with exact proof-row cardinality;
+// nested attributes are deliberately not admitted by the root-only emitter.
+fn statement_proof_words(s:&Input,sigs:&Block)->CheckResult{
+    let mut i:u64=0;let mut words:u64=0;
+    while i<record_count(&sigs){
+        if record_field(&sigs,i,0)==1&&record_field(&sigs,i,10)==0{
+            let start:u64=record_field(&sigs,i,8);let end:u64=record_field(&sigs,i,9);
+            let open:Token=next(&s,start);let mut pos:u64=token_span(open).end;
+            if symbol(&s,open)!=123{return CheckResult{code:1,start:start,end:end,value:0};}
+            while pos<end{
+                let t:Token=next(&s,pos);
+                if symbol(&s,t)==125{break;}
+                match statement(&s,pos,end,true){
+                    Parsed::Ok(n)=>{
+                        if n.kind==43{
+                            match attributes(&s,n.start,n.end){
+                                Parsed::Ok(a)=>{
+                                    let checked:CheckResult=bundle_require_attributes(&s,a);
+                                    if a.count==0||checked.code!=0||host_count(&sigs)!=0{return CheckResult{code:2,start:a.start,end:a.end,value:0};}
+                                },
+                                Parsed::Err(e)=>{return CheckResult{code:1,start:e.start,end:e.end,value:0};},
+                            }
+                            if words>missing()-6{return CheckResult{code:11,start:n.start,end:n.end,value:0};}
+                            words=words+6;
+                        }
+                        if n.end<=pos{return CheckResult{code:1,start:pos,end:end,value:0};}
+                        pos=n.end;
+                    },
+                    Parsed::Err(e)=>{return CheckResult{code:1,start:e.start,end:e.end,value:0};},
+                }
+            }
+        }
+        i=i+1;
+    }
+    return CheckResult{code:0,start:0,end:0,value:words};
+}
+// Rewalk source in defined-function order and match every exact proof row.
+// All byte observations use the final already-validated pure scalar module.
+fn final_statement_requirements(s:&Input,sigs:&Block,out:&Block,proofs:&Block)->u64{
+    if host_count(&sigs)!=0||length(&proofs)%6!=0{return 107;}
+    let mut i:u64=0;let mut row:u64=0;
+    while i<record_count(&sigs){
+        if record_field(&sigs,i,0)==1&&record_field(&sigs,i,10)==0{
+            let index:u64=record_field(&sigs,i,11);
+            let start:u64=record_field(&sigs,i,8);let end:u64=record_field(&sigs,i,9);
+            let mut pos:u64=token_span(next(&s,start)).end;
+            let mut previous:u64=0;
+            while pos<end{
+                let t:Token=next(&s,pos);
+                if symbol(&s,t)==125{break;}
+                match statement(&s,pos,end,true){
+                    Parsed::Ok(n)=>{
+                        if n.kind==43{
+                            match attributes(&s,n.start,n.end){
+                                Parsed::Ok(a)=>{
+                                    let required:CheckResult=bundle_require_attributes(&s,a);
+                                    if required.code!=0||a.count==0||row>length(&proofs)||length(&proofs)-row<6{return pack_status(107,a.start,a.end);}
+                                    if seq_word(&proofs,row)!=index||seq_word(&proofs,row+1)!=a.start||seq_word(&proofs,row+2)!=a.end||seq_word(&proofs,row+5)!=required.value{return pack_status(107,a.start,a.end);}
+                                    let first:u64=seq_word(&proofs,row+3);let last:u64=seq_word(&proofs,row+4);
+                                    if first<previous||last<first{return pack_status(107,a.start,a.end);}
+                                    let retained:u64=function_range_operations(&out,index,first,last);
+                                    if retained==missing(){return pack_status(107,a.start,a.end);}
+                                    if (required.value&retained)!=0{return pack_status(106,a.start,a.end);}
+                                    if (required.value&2)!=0&&(retained&4)!=0{return pack_status(107,a.start,a.end);}
+                                    previous=last;row=row+6;
+                                },
+                                Parsed::Err(e)=>{return pack_status(107,e.start,e.end);},
+                            }
+                        }
+                        if n.end<=pos{return pack_status(107,pos,end);}
+                        pos=n.end;
+                    },
+                    Parsed::Err(e)=>{return pack_status(107,e.start,e.end);},
+                }
+            }
+        }
+        i=i+1;
+    }
+    if row!=length(&proofs){return 107;}
+    return 0;
+}
+
 // The global tables survive each body. body_span is a measured source
 // extent, not a theorem about emitted size; the caller chooses explicit
 // scratch reservations and may retry under its own provider budget.
 #[copy]
-pub struct Prepared{pub code:u64,pub body_span:u64}
-fn preparation(code:u64,span:u64)->Prepared{return Prepared{code:code,body_span:span};}
+pub struct Prepared{pub code:u64,pub body_span:u64,pub proof_words:u64}
+fn preparation(code:u64,span:u64)->Prepared{return Prepared{code:code,body_span:span,proof_words:0};}
 pub fn prepare_bundle(s:&Input,symbols:&mut Block,layout:&mut Block,sigs:&mut Block)->Prepared{
     if length(&symbols)!=0||length(&layout)!=0||length(&sigs)!=0{return preparation(100,0);}
     let r:Resolution=build(&s,&mut symbols);
@@ -509,7 +595,9 @@ pub fn prepare_bundle(s:&Input,symbols:&mut Block,layout:&mut Block,sigs:&mut Bl
         i=i+1;
     }
     if max_span==0{return preparation(100,0);}
-    return preparation(0,max_span);
+    let evidence:CheckResult=statement_proof_words(&s,&sigs);
+    if evidence.code!=0{return preparation(pack_status(107,evidence.start,evidence.end),0);}
+    return Prepared{code:0,body_span:max_span,proof_words:evidence.value};
 }
 fn clear_scratch(b:&mut Block)->bool{
     match truncate(&mut b,0){Status::Ok=>{return true;},Status::Err(e)=>{return false;},}
@@ -518,6 +606,7 @@ pub fn compile_bundle(s:&Input,symbols:&mut Block,layout:&mut Block,sigs:&mut Bl
     if length(&locals)!=0||length(&states)!=0||length(&decls)!=0||length(&code)!=0||length(&out)!=0{return 100;}
     let prepared:Prepared=prepare_bundle(&s,&mut symbols,&mut layout,&mut sigs);
     if prepared.code!=0{return prepared.code;}
+    if prepared.proof_words!=0{return 107;}
     return compile_prepared(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out);
 }
 // Precondition: tables were produced by successful prepare_bundle for the
@@ -569,6 +658,33 @@ pub fn compile_prepared(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals
         return final_function_requirements(&s,&symbols,&sigs,&out);
     }
     return 0;
+}
+
+// Same prepared-metadata precondition as compile_prepared, plus a separate
+// initially empty caller-authorized proof Block. No Pending or backing
+// code generation is admitted on this exact root-statement proof path.
+pub fn compile_prepared_with_proofs(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,proofs:&mut Block)->u64{
+    if length(&symbols)==0||length(&sigs)==0||length(&locals)!=0||length(&states)!=0||length(&decls)!=0||length(&code)!=0||length(&out)!=0||length(&proofs)!=0||host_count(&sigs)!=0{return 107;}
+    let evidence:CheckResult=statement_proof_words(&s,&sigs);
+    if evidence.code!=0||evidence.value==0{return pack_status(107,evidence.start,evidence.end);}
+    if !emit_header(&s,&layout,&sigs,&mut out){return 102;}
+    let bodies:u64=begin_section(&mut out,10);let count:u64=callable_count(&sigs);
+    if bodies==missing()||!uleb(&mut out,count){return 102;}
+    let mut i:u64=0;
+    while i<record_count(&sigs){
+        if record_field(&sigs,i,0)==1&&record_field(&sigs,i,10)==0{
+            let emitted:CheckResult=emit_function_result_with_proofs(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,&mut proofs,i);
+            if emitted.code!=0{return pack_status(200+emitted.code,emitted.start,emitted.end);}
+            if !clear_scratch(&mut locals)||!clear_scratch(&mut states)||!clear_scratch(&mut decls)||!clear_scratch(&mut code){return 105;}
+        }
+        i=i+1;
+    }
+    if length(&proofs)!=evidence.value{return 107;}
+    if !end_section(&mut out,bodies){return 102;}
+    if !pure_scalar_wasm(&out){return 104;}
+    let global:u64=final_function_requirements(&s,&symbols,&sigs,&out);
+    if global!=0{return global;}
+    return final_statement_requirements(&s,&sigs,&out,&proofs);
 }
 
 // Enumerate source-planned direct interests without changing ordinary

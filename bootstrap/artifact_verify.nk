@@ -246,17 +246,25 @@ pub fn pure_scalar_wasm(out:&Block)->bool{
 // Unknown/malformed/unsupported => missing().
 // Never scan operands as opcodes; the whole-module structural proof must
 // succeed first, including all sibling bodies and nested control boundaries.
-fn retained_operations(b:&Block,at:u64,limit:u64)->u64{
-    let mut p:u64=body_declarations(&b,at,limit);
-    if p==missing(){return missing();}
+fn retained_operations(b:&Block,start:u64,limit:u64,a:u64,z:u64)->u64{
+    if start>a||a>z||z>limit{return missing();}
+    let mut p:u64=start;
     let mut mask:u64=0;
+    let mut begin_boundary:bool=false;let mut end_boundary:bool=false;
     while p<limit{
+        if p==a{begin_boundary=true;}
+        if p==z{end_boundary=true;}
+        let selected:bool=p>=a&&p<z;
         let op:u64=byte(&b,p,limit);
         p=p+1;
         // Match the Rust final-target retained computation predicate.
-        if op!=65&&op!=66&&op!=33&&op!=2&&op!=11&&op!=15&&op!=26{mask=mask|1;}
-        if op==4||op==13{mask=mask|2;}
-        if op==16{mask=mask|4;}
+        // Decode EVERY operand even outside the requested range, so a
+        // byte inside a LEB/block type cannot masquerade as a boundary.
+        if selected{
+            if op!=65&&op!=66&&op!=33&&op!=2&&op!=11&&op!=15&&op!=26{mask=mask|1;}
+            if op==4||op==13{mask=mask|2;}
+            if op==16{mask=mask|4;}
+        }
         if op==2||op==3||op==4{
             let t:u64=byte(&b,p,limit);
             if t!=64&&!valtype(t){return missing();}
@@ -282,27 +290,49 @@ fn retained_operations(b:&Block,at:u64,limit:u64)->u64{
         }
     }
     if p!=limit{return missing();}
+    if p==a{begin_boundary=true;}
+    if p==z{end_boundary=true;}
+    if !begin_boundary||!end_boundary{return missing();}
     return mask;
 }
-pub fn function_operations(out:&Block,index:u64)->u64{
-    if !pure_scalar_wasm(&out){return missing();}
+fn function_operator_section(out:&Block,index:u64)->Section{
+    if !pure_scalar_wasm(&out){return no_section();}
     let end:u64=length(&out);
     let t:Section=section(&out,8,end,1);
     let f:Section=section(&out,t.end,end,3);
     let e:Section=section(&out,f.end,end,7);
     let c:Section=section(&out,e.end,end,10);
     let count:Decoded=u32_leb(&out,c.start,c.end);
-    if count.next==missing()||index>=count.value{return missing();}
+    if count.next==missing()||index>=count.value{return no_section();}
     let mut p:u64=count.next;let mut i:u64=0;
     while i<count.value{
         let size:Decoded=u32_leb(&out,p,c.end);
-        if size.next==missing()||size.next>c.end{return missing();}
-        if size.value>c.end-size.next{return missing();}
+        if size.next==missing()||size.next>c.end{return no_section();}
+        if size.value>c.end-size.next{return no_section();}
         let limit:u64=size.next+size.value;
-        if i==index{return retained_operations(&out,size.next,limit);}
+        if i==index{
+            let first:u64=body_declarations(&out,size.next,limit);
+            if first==missing()||first>limit{return no_section();}
+            return Section{start:first,end:limit};
+        }
         i=i+1;p=limit;
     }
-    return missing();
+    return no_section();
+}
+pub fn function_operations(out:&Block,index:u64)->u64{
+    let body:Section=function_operator_section(&out,index);
+    if body.start==missing(){return missing();}
+    return retained_operations(&out,body.start,body.end,body.start,body.end);
+}
+// Caller supplies exact source-to-final-body offsets from its emission
+// trace; this public verifier does not infer source provenance from them.
+// Relative offsets are measured after the actual encoded local declarations.
+// A half-open empty range is valid only at a genuine instruction boundary.
+pub fn function_range_operations(out:&Block,index:u64,relative_start:u64,relative_end:u64)->u64{
+    let body:Section=function_operator_section(&out,index);
+    if body.start==missing()||body.start>body.end{return missing();}
+    if relative_start>relative_end||relative_end>body.end-body.start{return missing();}
+    return retained_operations(&out,body.start,body.end,body.start+relative_start,body.start+relative_end);
 }
 
 // This effect-aware verifier proves the exact finite terminal-interest

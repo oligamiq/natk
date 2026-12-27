@@ -23,6 +23,7 @@ use alloc::publish::publish;
 use bootstrap::bundle_codegen::Prepared;
 use bootstrap::bundle_codegen::prepare_bundle;
 use bootstrap::bundle_codegen::compile_prepared;
+use bootstrap::bundle_codegen::compile_prepared_with_proofs;
 
 #[copy]
 struct Attempt{code:u64,retry:u64}
@@ -30,6 +31,15 @@ fn attempt(code:u64)->Attempt{return Attempt{code:code,retry:0};}
 fn compile_out(s:&Input,symbols:&Block,types:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,owned:Block,span:u64)->Attempt{
     let mut out:Block=owned;
     let result:u64=compile_prepared(&s,&symbols,&types,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out);
+    return finish_attempt(&locals,&states,&decls,&code,out,span,result);
+}
+fn compile_out_proven(s:&Input,symbols:&Block,types:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,owned:Block,proof_owner:Block,span:u64)->Attempt{
+    let mut out:Block=owned;let mut proofs:Block=proof_owner;
+    let result:u64=compile_prepared_with_proofs(&s,&symbols,&types,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,&mut proofs);
+    close(proofs);
+    return finish_attempt(&locals,&states,&decls,&code,out,span,result);
+}
+fn finish_attempt(locals:&Block,states:&Block,decls:&Block,code:&Block,out:Block,span:u64,result:u64)->Attempt{
     if result!=0{
         let detail:u64=result&1023;
         // A generic emission failure alone is not a capacity diagnosis.
@@ -42,7 +52,28 @@ fn compile_out(s:&Input,symbols:&Block,types:&Block,sigs:&Block,locals:&mut Bloc
     }
     match publish(out){Publication::Ok=>{return attempt(0);},Publication::Err(owner)=>{close(owner);return attempt(1001);},}
 }
-fn allocate_out(s:&Input,p:&Provider,symbols:&Block,types:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,span:u64)->Attempt{
+fn allocate_proven_out(s:&Input,p:&Provider,symbols:&Block,types:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,span:u64,proofs:Block)->Attempt{
+    let cap:u64=length(&s)*3+2048;
+    match allocate(&p,cap){
+        BlockResult::Ok(b)=>{return compile_out_proven(&s,&symbols,&types,&sigs,&mut locals,&mut states,&mut decls,&mut code,b,proofs,span);},
+        BlockResult::Err(e)=>{
+            let compact:u64=length(&s)*2+2048;
+            match allocate(&p,compact){
+                BlockResult::Ok(b)=>{return compile_out_proven(&s,&symbols,&types,&sigs,&mut locals,&mut states,&mut decls,&mut code,b,proofs,span);},
+                BlockResult::Err(e2)=>{close(proofs);return attempt(801+e2);},
+            }
+        },
+    }
+}
+fn allocate_out(s:&Input,p:&Provider,symbols:&Block,types:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,span:u64,proof_words:u64)->Attempt{
+    // Reserve exact root-proof rows before output: compact output must
+    // remain available under the same fixed provider ceiling.
+    if proof_words!=0{
+        match allocate(&p,proof_words){
+            BlockResult::Ok(proofs)=>{return allocate_proven_out(&s,&p,&symbols,&types,&sigs,&mut locals,&mut states,&mut decls,&mut code,span,proofs);},
+            BlockResult::Err(e)=>{return attempt(791+e);},
+        }
+    }
     let cap:u64=length(&s)*3+2048;
     match allocate(&p,cap){
         BlockResult::Ok(b)=>{return compile_out(&s,&symbols,&types,&sigs,&mut locals,&mut states,&mut decls,&mut code,b,span);},
@@ -57,29 +88,29 @@ fn allocate_out(s:&Input,p:&Provider,symbols:&Block,types:&Block,sigs:&Block,loc
         },
     }
 }
-fn allocate_code(s:&Input,p:&Provider,symbols:&Block,types:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,span:u64)->Attempt{
+fn allocate_code(s:&Input,p:&Provider,symbols:&Block,types:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,span:u64,proof_words:u64)->Attempt{
     let cap:u64=span*3+2048;
-    match allocate(&p,cap){BlockResult::Ok(b)=>{let mut code:Block=b;let r:Attempt=allocate_out(&s,&p,&symbols,&types,&sigs,&mut locals,&mut states,&mut decls,&mut code,span);close(code);return r;},BlockResult::Err(e)=>{return attempt(811+e);},}
+    match allocate(&p,cap){BlockResult::Ok(b)=>{let mut code:Block=b;let r:Attempt=allocate_out(&s,&p,&symbols,&types,&sigs,&mut locals,&mut states,&mut decls,&mut code,span,proof_words);close(code);return r;},BlockResult::Err(e)=>{return attempt(811+e);},}
 }
-fn allocate_decls(s:&Input,p:&Provider,symbols:&Block,types:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,span:u64)->Attempt{
+fn allocate_decls(s:&Input,p:&Provider,symbols:&Block,types:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,span:u64,proof_words:u64)->Attempt{
     let cap:u64=span*2+1024;
-    match allocate(&p,cap){BlockResult::Ok(b)=>{let mut decls:Block=b;let r:Attempt=allocate_code(&s,&p,&symbols,&types,&sigs,&mut locals,&mut states,&mut decls,span);close(decls);return r;},BlockResult::Err(e)=>{return attempt(821+e);},}
+    match allocate(&p,cap){BlockResult::Ok(b)=>{let mut decls:Block=b;let r:Attempt=allocate_code(&s,&p,&symbols,&types,&sigs,&mut locals,&mut states,&mut decls,span,proof_words);close(decls);return r;},BlockResult::Err(e)=>{return attempt(821+e);},}
 }
-fn allocate_states(s:&Input,p:&Provider,symbols:&Block,types:&Block,sigs:&Block,locals:&mut Block,span:u64)->Attempt{
+fn allocate_states(s:&Input,p:&Provider,symbols:&Block,types:&Block,sigs:&Block,locals:&mut Block,span:u64,proof_words:u64)->Attempt{
     let cap:u64=span*2+1024;
-    match allocate(&p,cap){BlockResult::Ok(b)=>{let mut states:Block=b;let r:Attempt=allocate_decls(&s,&p,&symbols,&types,&sigs,&mut locals,&mut states,span);close(states);return r;},BlockResult::Err(e)=>{return attempt(831+e);},}
+    match allocate(&p,cap){BlockResult::Ok(b)=>{let mut states:Block=b;let r:Attempt=allocate_decls(&s,&p,&symbols,&types,&sigs,&mut locals,&mut states,span,proof_words);close(states);return r;},BlockResult::Err(e)=>{return attempt(831+e);},}
 }
-fn allocate_locals(s:&Input,p:&Provider,symbols:&Block,types:&Block,sigs:&Block,span:u64)->Attempt{
+fn allocate_locals(s:&Input,p:&Provider,symbols:&Block,types:&Block,sigs:&Block,span:u64,proof_words:u64)->Attempt{
     let cap:u64=span/2+512;
-    match allocate(&p,cap){BlockResult::Ok(b)=>{let mut locals:Block=b;let r:Attempt=allocate_states(&s,&p,&symbols,&types,&sigs,&mut locals,span);close(locals);return r;},BlockResult::Err(e)=>{return attempt(841+e);},}
+    match allocate(&p,cap){BlockResult::Ok(b)=>{let mut locals:Block=b;let r:Attempt=allocate_states(&s,&p,&symbols,&types,&sigs,&mut locals,span,proof_words);close(locals);return r;},BlockResult::Err(e)=>{return attempt(841+e);},}
 }
-fn prepared_compile(s:&Input,p:&Provider,symbols:&Block,types:&Block,sigs:&Block,span:u64)->u64{
-    let first:Attempt=allocate_locals(&s,&p,&symbols,&types,&sigs,span);
+fn prepared_compile(s:&Input,p:&Provider,symbols:&Block,types:&Block,sigs:&Block,span:u64,proof_words:u64)->u64{
+    let first:Attempt=allocate_locals(&s,&p,&symbols,&types,&sigs,span,proof_words);
     if first.retry==1&&span<length(&s){
         // All first-attempt scratch owners have settled. A full-source
         // estimate is an explicit second reservation, not an added budget.
         let full:u64=length(&s);
-        let retry:Attempt=allocate_locals(&s,&p,&symbols,&types,&sigs,full);
+        let retry:Attempt=allocate_locals(&s,&p,&symbols,&types,&sigs,full,proof_words);
         if retry.code==0{return 0;}
     }
     return first.code;
@@ -91,7 +122,7 @@ fn allocate_sigs(s:&Input,p:&Provider,symbols:&mut Block,types:&mut Block)->u64{
             let mut sigs:Block=b;
             let prepared:Prepared=prepare_bundle(&s,&mut symbols,&mut types,&mut sigs);
             let mut result:u64=prepared.code;
-            if result==0{result=prepared_compile(&s,&p,&symbols,&types,&sigs,prepared.body_span);}
+            if result==0{result=prepared_compile(&s,&p,&symbols,&types,&sigs,prepared.body_span,prepared.proof_words);}
             close(sigs);return result;
         },
         BlockResult::Err(e)=>{return 851+e;},

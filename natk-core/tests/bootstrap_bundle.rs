@@ -2031,7 +2031,7 @@ fn selfhost_hard_operation_requirements_reject_retained_or_unsupported_evidence(
         "#[require(call)]fn main()->u64{42}",
         "#[expect(computation)]fn main()->u64{42}",
         "#[require(unrecognized)]fn main()->u64{42}",
-        "fn main()->u64{#[require(computation)]let x:u64=42;return x;}",
+        "fn main()->u64{if true{#[require(computation)]let x:u64=42;}return 42;}",
         "#[require(computation)]async fn main()->u64{return await test::pending_once(42);}",
     ] {
         let (status, bytes) = output(&compiler, framed(source, &[]));
@@ -2185,6 +2185,140 @@ fn selfhost_literal_statement_if_selects_actual_owner_state_and_checks_dead_arm(
     ] {
         let source = format!("{common}{suffix}");
         let (status, bytes) = output(&compiler, framed(&source, &[]));
+        assert_ne!(status, Value::U64(0), "{source}");
+        assert!(bytes.is_none());
+    }
+}
+
+#[test]
+fn selfhost_statement_range_proofs_are_explicit_and_scope_local() {
+    let compiler = compiler();
+    let source = "fn main()->u64{#[require(computation,branch)]let x:u64=2*3;let mut y:u64=7;y=y+x;#[require(branch)]if true{y=42;}return y;}";
+    let (status, bytes) = output(&compiler, framed(source, &[]));
+    assert_eq!(status, Value::U64(0), "{source}");
+    assert_eq!(run(&bytes.unwrap()), 42);
+}
+
+#[test]
+fn selfhost_statement_proof_capacity_is_exact_and_legacy_api_does_not_guess() {
+    let compiler = compiler();
+    let source = "fn main()->u64{#[require(computation,branch)]let x:u64=2*3;let mut y:u64=7;y=y+x;#[require(branch)]if true{y=42;}return y;}";
+    let bundle = framed(source, &[]);
+    let len = bundle.len();
+    let body = source.len() - source.find('{').unwrap();
+    // 2 statement rows, exactly 6 words each, reserved BEFORE full/compact output.
+    let full = 6 * len + 7 * body + body / 2 + 8192 + 12;
+    let compact = full - len;
+    let mut expected = None;
+    for budget in [full, full - 1, compact] {
+        let (status, bytes) =
+            execute_with_artifact_output(&compiler, 2_000_000_000, Some(bundle.clone()), budget)
+                .unwrap();
+        assert_eq!(status, Value::U64(0), "budget {budget}");
+        let bytes = bytes.unwrap().into_bytes();
+        assert_eq!(run(&bytes), 42);
+        if let Some(ref prior) = expected {
+            assert_eq!(&bytes, prior);
+        }
+        expected = Some(bytes);
+    }
+    let (status, bytes) =
+        execute_with_artifact_output(&compiler, 2_000_000_000, Some(bundle.clone()), compact - 1)
+            .unwrap();
+    assert_eq!(status, Value::U64(802));
+    assert!(bytes.is_none());
+    let mut registry = STANDARD_MODULES.to_vec();
+    registry.extend_from_slice(MODULES);
+    let driver = include_str!("../../examples/codes/bootstrap-compile-bundle.nk");
+    let short_driver = driver.replace("prepared.proof_words", "11");
+    assert_ne!(short_driver, driver);
+    let short = compile_with_modules(&short_driver, &registry).unwrap();
+    let (status, bytes) = output(&short, bundle.clone());
+    let Value::U64(code) = status else {
+        panic!("invalid status")
+    };
+    assert_eq!(code & 1023, 211, "exact incomplete second proof row");
+    assert!(bytes.is_none());
+    // Explicitly route the real same source through the legacy prepared
+    // entrypoint: no proof backing means the annotation is not silently ignored.
+    let old_driver = driver.replace("prepared.proof_words", "0");
+    let old = compile_with_modules(&old_driver, &registry).unwrap();
+    let (status, bytes) = output(&old, bundle);
+    assert_ne!(status, Value::U64(0));
+    assert!(bytes.is_none());
+}
+#[test]
+fn selfhost_statement_proofs_require_actual_retained_range_and_check_sibling_bodies() {
+    let compiler = compiler();
+    for (source, value) in [
+        (
+            "fn main()->u64{#[require(computation,branch)]return 42;}",
+            42,
+        ),
+        (
+            "fn f(x:u64)->u64{#[require(computation)]let a:u64=6*7;return a+x;}fn main()->u64{#[require(branch)]let z:u64=0&0;return f(z);}",
+            42,
+        ),
+        (
+            "fn main()->u64{let mut out:u64=1;#[require(branch)]{if false{out=2;}else{out=42;}}return out;}",
+            42,
+        ),
+        (
+            "fn main()->u64{let x:u64=9;#[require(branch)]let y:u64=x&7;return y;}",
+            1,
+        ),
+        (
+            "fn main()->u64{#[require(no_alloc,no_suspend)]return 42;}",
+            42,
+        ),
+        (
+            "fn f()->u64{#[require_eliminated(computation,branch)]return 42;}fn main()->u64{return f();}",
+            42,
+        ),
+    ] {
+        let (status, bytes) = output(&compiler, framed(source, &[]));
+        assert_eq!(status, Value::U64(0), "{source}");
+        assert_eq!(run(&bytes.unwrap()), value);
+    }
+    for (source, detail) in [
+        (
+            "fn main()->u64{let mut x:u64=1;#[require(computation)]x=x+1;return x;}",
+            106,
+        ),
+        (
+            "fn f(b:bool)->u64{let mut x:u64=1;#[require(branch)]if b{x=42;}return x;}fn main()->u64{f(true)}",
+            106,
+        ),
+        (
+            "fn g()->u64{if true{return 1;}else{return 2;}}fn main()->u64{#[require(branch)]let x:u64=g();return x;}",
+            107,
+        ),
+        (
+            "fn main()->u64{let x:u64=3;#[require(computation,branch)]return x+1;}",
+            106,
+        ),
+    ] {
+        let bundle = framed(source, &[]);
+        let (status, bytes) = output(&compiler, bundle.clone());
+        let Value::U64(code) = status else {
+            panic!("invalid status")
+        };
+        assert_eq!(code & 1023, detail, "{source}");
+        let start = ((code >> 10) & ((1 << 27) - 1)) as usize;
+        let end = (code >> 37) as usize;
+        assert!(bundle[start..end].starts_with(b"#[require"), "{source}");
+        assert!(bytes.is_none());
+    }
+    for source in [
+        "fn main()->u64{if false{#[require(computation)]let x:u64=42;}return 0;}",
+        "fn main()->u64{#[require(branch)]if true{#[require(computation)]let x:u64=7;}return 42;}",
+        "fn main()->u64{#[expect(computation)]return 42;}",
+        "fn main()->u64{#[require(call)]return 42;}",
+        "async fn main()->u64{#[require(no_suspend)]let n=await test::pending_once(1);return n;}",
+        "fn main()->u64{#[require(computation)]let x:u64=42;return missing;}",
+        "fn unused()->u64{return missing;}fn main()->u64{#[require(computation)]return 42;}",
+    ] {
+        let (status, bytes) = output(&compiler, framed(source, &[]));
         assert_ne!(status, Value::U64(0), "{source}");
         assert!(bytes.is_none());
     }

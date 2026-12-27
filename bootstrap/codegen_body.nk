@@ -21,10 +21,12 @@ use bootstrap::parser::symbol;
 use bootstrap::syntax::SyntaxNode;
 use bootstrap::syntax::Parsed;
 use bootstrap::syntax::statement;
+use bootstrap::syntax::attributes;
 use bootstrap::syntax::block;
 use bootstrap::syntax::type_parse;
 use bootstrap::syntax::empty;
 use bootstrap::semantic::CheckResult;
+use bootstrap::semantic::bundle_require_attributes;
 use bootstrap::semantic::ScalarConstant;
 use bootstrap::semantic::closed_scalar;
 use bootstrap::semantic::constant_unknown;
@@ -125,6 +127,28 @@ fn compact_if_arm(code:&mut Block,dest:u64,first:u64,last:u64)->bool{
     if !sequence_set(&mut code,final_end,11){return false;}
     match truncate(&mut code,final_end+1){Status::Ok=>{return true;},Status::Err(e)=>{return false;},}
 }
+// One common lowering step for root and nested blocks. Result flags keep
+// ordinary terminal paths (1) separate from an implicit tail value (2).
+fn emit_block_node(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,owner:u64,base:u64,decl_start:u64,n:SyntaxNode,scope:u64,depth:u64,loop_depth:u64,root:bool)->CheckResult{
+    if n.kind==45{
+        let mut expect:u64=0;if root{expect=sig_field(&sigs,owner,5);}
+        let r:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&locals,owner,n.body_start,n.body_end,expect);
+        if r.code!=0{return r;}
+        if !emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,decl_start,n.body_start,n.body_end,expect){return emit_error(n);}
+        if !root&&!discard(&layout,&mut code,r.value){return emit_error(n);}
+        return good(2);
+    }
+    return emit_stmt(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,decl_start,n,scope,depth,loop_depth);
+}
+fn finish_block(locals:&mut Block,code:&mut Block,start:u64,end:u64,scope:u64,root:bool,ret:u64,terminal:u64,tail:bool)->CheckResult{
+    if root&&!tail&&ret!=3{
+        if terminal==0{return bad(8,start,end);}
+        if !byte(&mut code,0){return bad(101,start,end);}
+    }
+    let r:OwnerResult=leave_scope(&mut locals,scope);
+    if r.code!=0{return owner_error(r);}
+    return good(terminal);
+}
 pub fn emit_block(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,owner:u64,base:u64,decl_start:u64,start:u64,end:u64,scope:u64,depth:u64,loop_depth:u64,root:bool)->CheckResult{
     let t:Token=next(&s,start);
     if symbol(&s,t)!=123{return bad(1,start,end);}
@@ -133,29 +157,74 @@ pub fn emit_block(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut 
     let ret:u64=sig_field(&sigs,owner,5);
     while pos<end{
         let token:Token=next(&s,pos);
-        if symbol(&s,token)==125{
-            if root&&!tail&&ret!=3{
-                if terminal==0{return bad(8,start,end);}
-                if !byte(&mut code,0){return bad(101,start,end);}
-            }
-            let r:OwnerResult=leave_scope(&mut locals,scope);
-            if r.code!=0{return owner_error(r);}
-            return good(terminal);
-        }
+        if symbol(&s,token)==125{return finish_block(&mut locals,&mut code,start,end,scope,root,ret,terminal,tail);}
         match statement(&s,pos,end,true){
             Parsed::Ok(n)=>{
-                if n.kind==45{
-                    let mut expect:u64=0;if root{expect=ret;}
-                    let r:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&locals,owner,n.body_start,n.body_end,expect);
-                    if r.code!=0{return r;}
-                    if !emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,decl_start,n.body_start,n.body_end,expect){return emit_error(n);}
-                    if !root&&!discard(&layout,&mut code,r.value){return emit_error(n);}
-                    tail=true;
-                }else{
-                    let r:CheckResult=emit_stmt(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,decl_start,n,scope,depth,loop_depth);
-                    if r.code!=0{return r;}
-                    if r.value==1{terminal=1;}
-                }
+                let r:CheckResult=emit_block_node(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,decl_start,n,scope,depth,loop_depth,root);
+                if r.code!=0{return r;}
+                if r.value==1{terminal=1;}if r.value==2{tail=true;}
+                if n.end<=pos{return bad(1,pos,pos);}
+                pos=n.end;
+            },
+            Parsed::Err(e)=>{return bad(1,e.start,e.end);},
+        }
+    }
+    return bad(1,start,end);
+}
+
+// Root-only assertion provenance. Nested wrappers still enter the same
+// ordinary emitter (which rejects them), including the unselected arm of a
+// compacted if. A whole attributed if/block is recorded only after all its
+// ordinary lowering and byte compaction finish. No nested rows are moved.
+fn emit_proven_root_node(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,proofs:&mut Block,owner:u64,base:u64,decl_start:u64,code_start:u64,n:SyntaxNode,limit:u64)->CheckResult{
+    if n.kind!=43{return emit_block_node(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,decl_start,n,1,0,missing(),true);}
+    let mut attrs:SyntaxNode=empty();
+    match attributes(&s,n.start,n.body_start){
+        Parsed::Ok(a)=>{
+            if a.count==0||a.count!=n.count||a.start!=n.start||a.end>n.body_start{return bad(2,n.start,n.body_start);}
+            attrs=a;
+        },
+        Parsed::Err(e)=>{return bad(1,e.start,e.end);},
+    }
+    let child_start:Token=next(&s,attrs.end);
+    if token_span(child_start).start!=n.body_start{return bad(2,n.start,n.body_start);}
+    let required:CheckResult=bundle_require_attributes(&s,attrs);
+    if required.code!=0{return required;}
+    let mut child:SyntaxNode=empty();
+    match statement(&s,n.body_start,limit,false){
+        Parsed::Ok(inner)=>{
+            if inner.start!=n.body_start||inner.end!=n.body_end||inner.end!=n.end{return bad(2,n.start,n.end);}
+            if inner.kind!=31&&inner.kind!=32&&inner.kind!=33&&inner.kind!=34&&inner.kind!=37&&inner.kind!=38{return bad(2,inner.start,inner.end);}
+            child=inner;
+        },
+        Parsed::Err(e)=>{return bad(1,e.start,e.end);},
+    }
+    let first:u64=length(&code);
+    if first<code_start||length(&proofs)%6!=0{return bad(11,attrs.start,attrs.end);}
+    let r:CheckResult=emit_stmt(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,decl_start,child,1,0,missing());
+    if r.code!=0{return r;}
+    let last:u64=length(&code);
+    let index:u64=sig_field(&sigs,owner,11);
+    if index==missing()||last<first{return bad(11,attrs.start,attrs.end);}
+    // Relative to the actual scratch body operator start, not source text or
+    // declarations. The final verifier independently relocates into the
+    // serialized code body; previous rows survive scratch block reuse.
+    if !capture_word(&mut proofs,index)||!capture_word(&mut proofs,attrs.start)||!capture_word(&mut proofs,attrs.end)||!capture_word(&mut proofs,first-code_start)||!capture_word(&mut proofs,last-code_start)||!capture_word(&mut proofs,required.value){return bad(11,attrs.start,attrs.end);}
+    return r;
+}
+fn emit_proven_root(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,proofs:&mut Block,owner:u64,base:u64,decl_start:u64,code_start:u64,start:u64,end:u64)->CheckResult{
+    let open:Token=next(&s,start);
+    if symbol(&s,open)!=123{return bad(1,start,end);}
+    let mut pos:u64=token_span(open).end;let mut terminal:u64=0;let mut tail:bool=false;
+    let ret:u64=sig_field(&sigs,owner,5);
+    while pos<end{
+        let token:Token=next(&s,pos);
+        if symbol(&s,token)==125{return finish_block(&mut locals,&mut code,start,end,1,true,ret,terminal,tail);}
+        match statement(&s,pos,end,true){
+            Parsed::Ok(n)=>{
+                let r:CheckResult=emit_proven_root_node(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut proofs,owner,base,decl_start,code_start,n,end);
+                if r.code!=0{return r;}
+                if r.value==1{terminal=1;}if r.value==2{tail=true;}
                 if n.end<=pos{return bad(1,pos,pos);}
                 pos=n.end;
             },
@@ -636,9 +705,8 @@ pub fn emit_pending_slice_resume(s:&Input,symbols:&Block,layout:&Block,sigs:&Blo
     return bad(8,split,end);
 }
 
-pub fn emit_function_result(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,owner:u64)->CheckResult{
+fn begin_function(s:&Input,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,owner:u64)->CheckResult{
     let started:OwnerResult=reset_snapshots(&mut states);if started.code!=0{return owner_error(started);}
-    let begin_decl:u64=length(&decls);let begin_code:u64=length(&code);
     let mut i:u64=0;let mut index:u64=0;
     while i<sig_field(&sigs,owner,7){
         let p:u64=parameter_at(&sigs,owner,i);
@@ -650,14 +718,34 @@ pub fn emit_function_result(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,lo
         if r.code!=0{return owner_error(r);}
         index=index+type_lanes(&layout,ty);i=i+1;
     }
-    let base:u64=param_lanes(&layout,&sigs,owner);
-    let start:u64=sig_field(&sigs,owner,8);let end:u64=sig_field(&sigs,owner,9);
-    let r:CheckResult=emit_block(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,begin_decl,start,end,1,0,missing(),true);
-    if r.code!=0{return r;}
+    return good(param_lanes(&layout,&sigs,owner));
+}
+fn finish_function(layout:&Block,sigs:&Block,locals:&mut Block,decls:&Block,code:&mut Block,out:&mut Block,owner:u64,begin_decl:u64,begin_code:u64,start:u64,end:u64)->CheckResult{
     let remaining:OwnerResult=no_live_owned(&locals);if remaining.code!=0{return owner_error(remaining);}
     if !return_owners(&layout,&sigs,&mut code,owner)||!byte(&mut code,11){return bad(101,start,end);}
     let cleared:OwnerResult=reset(&mut locals);if cleared.code!=0{return owner_error(cleared);}
     if !serialize_body(&decls,&code,&mut out,begin_decl,begin_code){return bad(101,start,end);}return good(0);
+}
+pub fn emit_function_result(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,owner:u64)->CheckResult{
+    let begin_decl:u64=length(&decls);let begin_code:u64=length(&code);
+    let begun:CheckResult=begin_function(&s,&layout,&sigs,&mut locals,&mut states,owner);
+    if begun.code!=0{return begun;}
+    let start:u64=sig_field(&sigs,owner,8);let end:u64=sig_field(&sigs,owner,9);
+    let r:CheckResult=emit_block(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,begun.value,begin_decl,start,end,1,0,missing(),true);
+    if r.code!=0{return r;}
+    return finish_function(&layout,&sigs,&mut locals,&decls,&mut code,&mut out,owner,begin_decl,begin_code,start,end);
+}
+// Explicit caller-owned proof backing. Existing emit_function_result
+// deliberately has no such authority and still rejects statement wrappers.
+pub fn emit_function_result_with_proofs(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,proofs:&mut Block,owner:u64)->CheckResult{
+    let begin_decl:u64=length(&decls);let begin_code:u64=length(&code);
+    let start:u64=sig_field(&sigs,owner,8);let end:u64=sig_field(&sigs,owner,9);
+    if length(&proofs)%6!=0{return bad(11,start,end);}
+    let begun:CheckResult=begin_function(&s,&layout,&sigs,&mut locals,&mut states,owner);
+    if begun.code!=0{return begun;}
+    let r:CheckResult=emit_proven_root(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut proofs,owner,begun.value,begin_decl,begin_code,start,end);
+    if r.code!=0{return r;}
+    return finish_function(&layout,&sigs,&mut locals,&decls,&mut code,&mut out,owner,begin_decl,begin_code,start,end);
 }
 
 pub fn emit_function(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,owner:u64)->bool{
