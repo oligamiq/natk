@@ -110,9 +110,10 @@ fn checked_binary(op: BinaryOp, a: Constant, b: Constant) -> Option<Constant> {
 // executes no body until its explicit await. This pass removes the call only
 // when the actual awaited body reduces to a scalar and no suspend/effect/trap
 // is encountered. The normal lowered bodies remain independently verified.
-pub(super) fn ready_constant<'src>(
+pub(super) fn ready_constant_in<'src>(
     expr: &Spanned<Expr<'src>>,
     functions: &HashMap<&'src str, &Function<'src>>,
+    env: &HashMap<&'src str, Constant>,
 ) -> Option<Constant> {
     if !matches!(
         &expr.value,
@@ -124,7 +125,7 @@ pub(super) fn ready_constant<'src>(
         return None;
     }
     let mut fuel = 256;
-    eval_ready(expr, &HashMap::new(), functions, &mut fuel, 0)
+    eval_ready(expr, env, functions, &mut fuel, 0)
 }
 fn eval_ready<'src>(
     expr: &Spanned<Expr<'src>>,

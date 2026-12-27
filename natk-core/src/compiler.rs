@@ -422,6 +422,10 @@ struct Body<'src, 'sig> {
     is_async: bool,
     awaiting_call: bool,
     ready_functions: Option<&'sig HashMap<&'src str, &'sig Function<'src>>>,
+    // Ordinary lowered functions track source-proven immutable scalar
+    // identities. Specialized Pending emitters keep their explicit
+    // continuation-local provenance and do not use this separate pass.
+    folded_scalars: Option<HashMap<u32, optimization::Constant>>,
     unresolved_pending: Vec<(usize, Span)>,
     code: Vec<I<'static>>,
     origins: Vec<usize>,
@@ -451,6 +455,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
             is_async: false,
             awaiting_call: false,
             ready_functions: None,
+            folded_scalars: None,
             unresolved_pending: Vec::new(),
             code: Vec::new(),
             origins: Vec::new(),
@@ -782,6 +787,53 @@ impl<'src, 'sig> Body<'src, 'sig> {
         }
         Ok(a.or(b))
     }
+    fn immutable_value(&self, binding: Binding) -> Option<optimization::Constant> {
+        if binding.mutable || binding.moved || binding.borrowed.is_some() {
+            return None;
+        }
+        let value = *self.folded_scalars.as_ref()?.get(&binding.index)?;
+        matches!(
+            (binding.ty, value),
+            (ScalarType::U64, optimization::Constant::U64(_))
+                | (ScalarType::Bool, optimization::Constant::Bool(_))
+        )
+        .then_some(value)
+    }
+
+    fn constant_candidate(&self, node: &Spanned<Expr<'src>>) -> Option<optimization::Constant> {
+        optimization::constant_with(node, &|name| {
+            self.immutable_value(self.lookup(name, node.span).ok()?)
+        })
+        .or_else(|| {
+            if !matches!(
+                &node.value,
+                Expr::Unary {
+                    op: UnaryOp::Await,
+                    ..
+                }
+            ) {
+                return None;
+            }
+            let functions = self.ready_functions?;
+            // Resolve only actually visible lexical bindings, not a global
+            // name cache or an entry from a shadowed outer declaration.
+            let mut env = HashMap::new();
+            let mut seen = std::collections::HashSet::new();
+            if self.folded_scalars.is_some() {
+                for scope in self.scopes.iter().rev() {
+                    for (&name, &binding) in scope {
+                        if seen.insert(name)
+                            && let Some(value) = self.immutable_value(binding)
+                        {
+                            env.insert(name, value);
+                        }
+                    }
+                }
+            }
+            optimization::ready_constant_in(node, functions, &env)
+        })
+    }
+
     fn expr(
         &mut self,
         node: &Spanned<Expr<'src>>,
@@ -1066,12 +1118,9 @@ impl<'src, 'sig> Body<'src, 'sig> {
             }
             Expr::Binary { op, lhs, rhs } => self.binary(*op, lhs, rhs, ty, node.span)?,
         }
-        // Only closed values with no evaluated failure/effect are folded.
-        // Keep typing/ownership diagnostics from ordinary lowering first.
-        let known_constant = optimization::constant(node).or_else(|| {
-            self.ready_functions
-                .and_then(|functions| optimization::ready_constant(node, functions))
-        });
+        // Only proven immutable or closed values with no evaluated failure
+        // or effect are folded, after ordinary typing and ownership checks.
+        let known_constant = self.constant_candidate(node);
         let folded = match (ty, known_constant) {
             (ScalarType::U64, Some(optimization::Constant::U64(v))) => Some(I::I64Const(v as i64)),
             (ScalarType::Bool, Some(optimization::Constant::Bool(v))) => {
@@ -1234,6 +1283,20 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 if actual == ScalarType::Unit {
                     return fail(value.span, "unit cannot be stored in this scalar subset");
                 }
+                // Evaluate the proof in the old lexical frame, after the
+                // ordinary typed initializer and before binding a possible
+                // same-name shadow. Unknown/trapping/opaque values stay so.
+                let proof = if !*mutable && self.folded_scalars.is_some() {
+                    self.constant_candidate(value).filter(|value| {
+                        matches!(
+                            (actual, value),
+                            (ScalarType::U64, optimization::Constant::U64(_))
+                                | (ScalarType::Bool, optimization::Constant::Bool(_))
+                        )
+                    })
+                } else {
+                    None
+                };
                 let binding = Binding {
                     index: self.fresh_local(actual),
                     ty: actual,
@@ -1243,6 +1306,11 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 };
                 self.store(binding.index, binding.ty);
                 self.bind(name, binding)?;
+                if let Some(value) = proof
+                    && let Some(known) = &mut self.folded_scalars
+                {
+                    known.insert(binding.index, value);
+                }
             }
             Statement::Assign { target, value } => {
                 if let Expr::Member { value: owner, name } = &target.value {
@@ -1412,6 +1480,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
             } => {
                 let start = self.code.len();
                 self.expr(condition, Some(ScalarType::Bool))?;
+                let selected = self.constant_candidate(condition);
                 let entry = self.scopes.clone();
                 self.push(I::If(BlockType::Empty));
                 let then_start = self.code.len();
@@ -1432,7 +1501,6 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 let else_end = self.code.len();
                 self.depth -= 1;
                 self.push(I::End);
-                let selected = optimization::constant(condition);
                 match selected {
                     Some(optimization::Constant::Bool(true)) => self.scopes = true_state,
                     Some(optimization::Constant::Bool(false)) => self.scopes = false_state,
@@ -1560,6 +1628,7 @@ fn lower_function<'src, 'sig>(
 ) -> CResult<(wasm_encoder::Function, optimization::Trace<'src>)> {
     let sig = &signatures[function.name.value];
     let mut body = Body::new(signatures, enums, Some(sig.result));
+    body.folded_scalars = Some(HashMap::new());
     body.is_async = function.is_async;
     body.ready_functions = Some(ready_functions);
     body.params = sig.parameters.iter().map(|t| t.layout().len() as u32).sum();
