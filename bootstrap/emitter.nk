@@ -1,0 +1,402 @@
+// Actual scalar Core Wasm emitter written in Natk. Independent syntax and
+// semantic preflight; every byte is emitted to caller-budgeted owned storage.
+// This is the first real compiler backend subset, not yet self-hosting itself.
+use std::io::input::Input;
+use std::io::input::length as input_length;
+use std::io::input::byte as source_byte;
+use alloc::words::Block;
+use alloc::words::Status;
+use alloc::words::length as out_length;
+use alloc::words::set;
+use bootstrap::lexer::Token;
+use bootstrap::lexer::Span;
+use bootstrap::lexer_input::next;
+use bootstrap::parser::ExprNode;
+use bootstrap::parser::Parse;
+use bootstrap::parser::expression;
+use bootstrap::parser::token_span;
+use bootstrap::parser::symbol;
+use bootstrap::parser::keyword;
+use bootstrap::syntax::SyntaxNode;
+use bootstrap::syntax::Parsed;
+use bootstrap::syntax::statement;
+use bootstrap::syntax::block;
+use bootstrap::syntax::type_parse;
+use bootstrap::semantic::CheckResult;
+use bootstrap::semantic::check_result;
+use bootstrap::semantic::check_expression;
+use bootstrap::semantic::known_expression;
+use bootstrap::semantic::number_value;
+use bootstrap::semantic::scalar_type;
+use bootstrap::semantic::record_count;
+use bootstrap::semantic::record_field;
+use bootstrap::semantic::find_function;
+use bootstrap::semantic::function_ordinal;
+use bootstrap::semantic::local_lookup;
+use bootstrap::semantic::parameter_type;
+use bootstrap::semantic::bind_local;
+use bootstrap::semantic::leave_scope;
+use bootstrap::wasm_writer::byte as emit8;
+use bootstrap::wasm_writer::uleb;
+use bootstrap::wasm_writer::sleb;
+use bootstrap::wasm_writer::u32_patch_slot;
+use bootstrap::wasm_writer::patch_u32;
+use bootstrap::wasm_writer::begin_section;
+use bootstrap::wasm_writer::end_section;
+use bootstrap::wasm_writer::magic;
+
+#[copy]
+struct Walk {code:u64,next:u64}
+fn ok(n:u64)->Walk{return Walk{code:0,next:n};}
+fn fail()->Walk{return Walk{code:100,next:0};}
+fn missing()->u64{return 18446744073709551615;}
+fn empty_expr()->ExprNode{return ExprNode{kind:0,op:0,start:0,end:0,left_start:0,left_end:0,right_start:0,right_end:0,arity:0,hash:0};}
+fn empty_stmt()->SyntaxNode{return SyntaxNode{kind:0,start:0,end:0,name_start:0,name_end:0,body_start:0,body_end:0,count:0,hash:0,aux:0};}
+fn type_byte(ty:u64)->u64{if ty==1{return 126;}if ty==2{return 127;}return 64;}
+fn local_get(out:&mut Block,index:u64)->bool{return emit8(&mut out,32)&&uleb(&mut out,index);}
+fn local_set(out:&mut Block,index:u64)->bool{return emit8(&mut out,33)&&uleb(&mut out,index);}
+fn i64_const(out:&mut Block,v:u64)->bool{return emit8(&mut out,66)&&sleb(&mut out,v);}
+fn i32_const(out:&mut Block,v:u64)->bool{return emit8(&mut out,65)&&sleb(&mut out,v);}
+fn trap_if(out:&mut Block)->bool{return emit8(&mut out,4)&&emit8(&mut out,64)&&emit8(&mut out,0)&&emit8(&mut out,11);}
+fn op_code(op:u64,operand:u64)->u64{
+    if operand==2{
+        if op==15677{return 70;}
+        if op==15649{return 71;}
+        return 0;
+    }
+    if op==43{return 124;}
+    if op==45{return 125;}
+    if op==42{return 126;}
+    if op==47{return 128;}
+    if op==37{return 130;}
+    if op==38{return 131;}
+    if op==124{return 132;}
+    if op==94{return 133;}
+    if op==15420{return 134;}
+    if op==15934{return 136;}
+    if op==15677{return 81;}
+    if op==15649{return 82;}
+    if op==60{return 84;}
+    if op==62{return 86;}
+    if op==15676{return 88;}
+    if op==15678{return 90;}
+    return 0;
+}
+fn compare(op:u64)->bool{return op==60||op==62||op==15676||op==15678||op==15677||op==15649;}
+fn checked_arithmetic(out:&mut Block,op:u64,a:u64,b:u64)->bool{
+    if !local_set(&mut out,b)||!local_set(&mut out,a){return false;}
+    if op==43{
+        // a <= MAX-b; evaluate both input expressions exactly once.
+        if !local_get(&mut out,a)||!i64_const(&mut out,18446744073709551615)||!local_get(&mut out,b)||!emit8(&mut out,125)||!emit8(&mut out,86)||!trap_if(&mut out){return false;}
+    }
+    if op==45{
+        if !local_get(&mut out,a)||!local_get(&mut out,b)||!emit8(&mut out,84)||!trap_if(&mut out){return false;}
+    }
+    if op==42{
+        // Skip division when the second operand is zero.
+        if !local_get(&mut out,b)||!emit8(&mut out,80)||!emit8(&mut out,69)||!emit8(&mut out,4)||!emit8(&mut out,64){return false;}
+        if !local_get(&mut out,a)||!i64_const(&mut out,18446744073709551615)||!local_get(&mut out,b)||!emit8(&mut out,128)||!emit8(&mut out,86)||!trap_if(&mut out)||!emit8(&mut out,11){return false;}
+    }
+    let code:u64=op_code(op,1);
+    return local_get(&mut out,a)&&local_get(&mut out,b)&&emit8(&mut out,code);
+}
+fn emit_span(s:&Input,table:&Block,out:&mut Block,owner:u64,start:u64,end:u64,expected:u64,a:u64,b:u64)->bool{
+    match expression(&s,start,1,end){
+        Parse::Ok(n)=>{if n.start!=start||n.end!=end{return false;}return emit_expr(&s,&table,&mut out,owner,n,expected,a,b);},
+        Parse::Err(e)=>{return false;},
+    }
+}
+fn emit_expr(s:&Input,table:&Block,out:&mut Block,owner:u64,n:ExprNode,expected:u64,a:u64,b:u64)->bool{
+    let typed:CheckResult=check_expression(&s,&table,owner,n.start,n.end,expected);
+    if typed.code!=0{return false;}
+    let ty:u64=typed.value;
+    if n.kind==1{
+        let v:CheckResult=number_value(&s,n.start,n.end);
+        if v.code!=0{return false;}
+        return i64_const(&mut out,v.value);
+    }
+    if n.kind==4{return i32_const(&mut out,n.op);}
+    if n.kind==3{
+        let row:u64=local_lookup(&s,&table,owner,n.start,n.end);
+        if row==missing(){return false;}
+        let index:u64=record_field(&table,row,7);
+        return local_get(&mut out,index);
+    }
+    if n.kind==6{return emit_span(&s,&table,&mut out,owner,n.left_start,n.left_end,ty,a,b);}
+    if n.kind==7{
+        if !emit_span(&s,&table,&mut out,owner,n.left_start,n.left_end,ty,a,b){return false;}
+        if n.op==45{return emit8(&mut out,80)&&emit8(&mut out,69)&&trap_if(&mut out)&&i64_const(&mut out,0);}
+        if ty==2&&n.op==33{return emit8(&mut out,69);}
+        if ty==1&&(n.op==33||n.op==126){return i64_const(&mut out,18446744073709551615)&&emit8(&mut out,133);}
+        return false;
+    }
+    if n.kind==8{
+        if n.op==9766||n.op==31868{
+            if !emit_span(&s,&table,&mut out,owner,n.left_start,n.left_end,2,a,b)||!emit8(&mut out,4)||!emit8(&mut out,127){return false;}
+            if n.op==9766{
+                if !emit_span(&s,&table,&mut out,owner,n.right_start,n.right_end,2,a,b)||!emit8(&mut out,5)||!i32_const(&mut out,0){return false;}
+            }else{
+                if !i32_const(&mut out,1)||!emit8(&mut out,5)||!emit_span(&s,&table,&mut out,owner,n.right_start,n.right_end,2,a,b){return false;}
+            }
+            return emit8(&mut out,11);
+        }
+        let mut operand:u64=ty;
+        if compare(n.op){
+            let l:CheckResult=known_expression(&s,&table,owner,n.left_start,n.left_end);
+            let r:CheckResult=known_expression(&s,&table,owner,n.right_start,n.right_end);
+            if l.code!=0||r.code!=0{return false;}
+            operand=l.value;
+            if operand==0{operand=r.value;}
+            if operand==0{return false;}
+        }
+        if !emit_span(&s,&table,&mut out,owner,n.left_start,n.left_end,operand,a,b)||!emit_span(&s,&table,&mut out,owner,n.right_start,n.right_end,operand,a,b){return false;}
+        if n.op==43||n.op==45||n.op==42{return checked_arithmetic(&mut out,n.op,a,b);}
+        let code:u64=op_code(n.op,operand);
+        return code!=0&&emit8(&mut out,code);
+    }
+    if n.kind==9{
+        let f:u64=find_function(&s,&table,n.left_start,n.left_end);
+        if f==missing(){return false;}
+        let mut pos:u64=n.right_start;
+        let mut i:u64=0;
+        while i<n.arity{
+            match expression(&s,pos,1,n.right_end){
+                Parse::Ok(arg)=>{
+                    let expected:u64=parameter_type(&table,f,i);
+                    if !emit_expr(&s,&table,&mut out,owner,arg,expected,a,b){return false;}
+                    pos=arg.end;
+                },
+                Parse::Err(e)=>{return false;},
+            }
+            i=i+1;
+            if i<n.arity{
+                let sep:Token=next(&s,pos);
+                if symbol(&s,sep)!=44{return false;}
+                pos=token_span(sep).end;
+            }
+        }
+        let fidx:u64=function_ordinal(&table,f);
+        return fidx!=missing()&&emit8(&mut out,16)&&uleb(&mut out,fidx);
+    }
+    return false;
+}
+fn local_type(s:&Input,table:&Block,owner:u64,n:SyntaxNode)->u64{
+    let mut expected:u64=0;
+    let token:Token=next(&s,n.name_end);
+    if symbol(&s,token)==58{
+        match type_parse(&s,token_span(token).end,n.body_start){
+            Parsed::Ok(t)=>{
+                let result:CheckResult=scalar_type(&s,t);
+                if result.code!=0{return 0;}expected=result.value;
+            },
+            Parsed::Err(e)=>{return 0;},
+        }
+    }
+    let result:CheckResult=check_expression(&s,&table,owner,n.body_start,n.body_end,expected);
+    if result.code!=0{return 0;}
+    return result.value;
+}
+fn bind(s:&Input,table:&mut Block,owner:u64,n:SyntaxNode,ty:u64,depth:u64,index:u64)->bool{
+    let result:CheckResult=bind_local(&s,&mut table,owner,n.name_start,n.name_end,ty,n.aux,depth);
+    if result.code!=0{return false;}
+    match set(&mut table,result.value*9+7,index){Status::Ok=>{return true;},Status::Err(e)=>{return false;},}
+}
+
+fn walk_block(s:&Input,table:&mut Block,out:&mut Block,owner:u64,start:u64,end:u64,scope:u64,mode:u64,index:u64,depth:u64,loop_depth:u64,ret:u64,root:bool)->Walk{
+    let open:Token=next(&s,start);
+    if symbol(&s,open)!=123{return fail();}
+    let mut pos:u64=token_span(open).end;
+    let mut idx:u64=index;
+    let mut tail:bool=false;
+    let arity:u64=record_field(&table,owner,6);
+    while pos<end{
+        let token:Token=next(&s,pos);
+        if symbol(&s,token)==125{
+            if !leave_scope(&mut table,owner,scope){return fail();}
+            if mode==1&&root&&ret!=3&&!tail{
+                if !emit8(&mut out,0){return fail();}
+            }
+            return ok(idx);
+        }
+        match statement(&s,pos,end,true){
+            Parsed::Ok(n)=>{
+                if n.kind==45{
+                    tail=true;
+                    if mode==1{
+                        let mut expected:u64=0;
+                        if root{expected=ret;}
+                        let result:CheckResult=check_expression(&s,&table,owner,n.body_start,n.body_end,expected);
+                        if result.code!=0||!emit_span(&s,&table,&mut out,owner,n.body_start,n.body_end,expected,arity,arity+1){return fail();}
+                        if !root&&result.value!=3&&!emit8(&mut out,26){return fail();}
+                    }
+                }else{
+                    let r:Walk=walk_stmt(&s,&mut table,&mut out,owner,n,scope,mode,idx,depth,loop_depth,ret);
+                    if r.code!=0{return r;}idx=r.next;
+                }
+                if n.end<=pos{return fail();}
+                pos=n.end;
+            },
+            Parsed::Err(e)=>{return fail();},
+        }
+    }
+    return fail();
+}
+
+fn walk_stmt(s:&Input,table:&mut Block,out:&mut Block,owner:u64,n:SyntaxNode,scope:u64,mode:u64,index:u64,depth:u64,loop_depth:u64,ret:u64)->Walk{
+    let arity:u64=record_field(&table,owner,6);
+    if n.kind==31{
+        let ty:u64=local_type(&s,&table,owner,n);
+        if ty!=1&&ty!=2{return fail();}
+        if mode==0{
+            if !uleb(&mut out,1)||!emit8(&mut out,type_byte(ty)){return fail();}
+        }else{
+            if !emit_span(&s,&table,&mut out,owner,n.body_start,n.body_end,ty,arity,arity+1)||!local_set(&mut out,index){return fail();}
+        }
+        if !bind(&s,&mut table,owner,n,ty,scope,index){return fail();}
+        return ok(index+1);
+    }
+    if n.kind==32{
+        if mode==1{
+            let row:u64=local_lookup(&s,&table,owner,n.name_start,n.name_end);
+            if row==missing(){return fail();}
+            let ty:u64=record_field(&table,row,3);
+            let idx:u64=record_field(&table,row,7);
+            if !emit_span(&s,&table,&mut out,owner,n.body_start,n.body_end,ty,arity,arity+1)||!local_set(&mut out,idx){return fail();}
+        }
+        return ok(index);
+    }
+    if n.kind==33{
+        if mode==1{
+            let result:CheckResult=check_expression(&s,&table,owner,n.body_start,n.body_end,0);
+            if result.code!=0||!emit_span(&s,&table,&mut out,owner,n.body_start,n.body_end,0,arity,arity+1){return fail();}
+            if result.value!=3&&!emit8(&mut out,26){return fail();}
+        }
+        return ok(index);
+    }
+    if n.kind==34{
+        if mode==1{
+            if n.aux!=0&&!emit_span(&s,&table,&mut out,owner,n.body_start,n.body_end,ret,arity,arity+1){return fail();}
+            if !emit8(&mut out,15){return fail();}
+        }
+        return ok(index);
+    }
+    if n.kind==35||n.kind==36{
+        if mode==1{
+            if loop_depth==missing()||depth<loop_depth{return fail();}
+            let mut label:u64=depth-loop_depth;
+            if n.kind==35{label=label+1;}
+            if !emit8(&mut out,12)||!uleb(&mut out,label){return fail();}
+        }
+        return ok(index);
+    }
+    if n.kind==37{
+        if mode==1&&(!emit8(&mut out,2)||!emit8(&mut out,64)){return fail();}
+        let r:Walk=walk_block(&s,&mut table,&mut out,owner,n.body_start,n.body_end,scope+1,mode,index,depth+1,loop_depth,ret,false);
+        if r.code!=0{return r;}
+        if mode==1&&!emit8(&mut out,11){return fail();}
+        return r;
+    }
+    if n.kind==38{
+        if mode==1&&(!emit_span(&s,&table,&mut out,owner,n.name_start,n.name_end,2,arity,arity+1)||!emit8(&mut out,4)||!emit8(&mut out,64)){return fail();}
+        let mut yes:SyntaxNode=empty_stmt();
+        match block(&s,n.body_start,n.body_end){Parsed::Ok(body)=>{yes=body;},Parsed::Err(e)=>{return fail();},}
+        let mut r:Walk=walk_block(&s,&mut table,&mut out,owner,yes.start,yes.end,scope+1,mode,index,depth+1,loop_depth,ret,false);
+        if r.code!=0{return r;}
+        if n.aux!=0{
+            if mode==1&&!emit8(&mut out,5){return fail();}
+            let token:Token=next(&s,yes.end);
+            match statement(&s,token_span(token).end,n.end,false){
+                Parsed::Ok(no)=>{r=walk_stmt(&s,&mut table,&mut out,owner,no,scope,mode,r.next,depth+1,loop_depth,ret);},
+                Parsed::Err(e)=>{return fail();},
+            }
+            if r.code!=0{return r;}
+        }
+        if mode==1&&!emit8(&mut out,11){return fail();}
+        return r;
+    }
+    if n.kind==39{
+        if mode==1{
+            if !emit8(&mut out,2)||!emit8(&mut out,64)||!emit8(&mut out,3)||!emit8(&mut out,64){return fail();}
+            if !emit_span(&s,&table,&mut out,owner,n.name_start,n.name_end,2,arity,arity+1)||!emit8(&mut out,69)||!emit8(&mut out,13)||!uleb(&mut out,1){return fail();}
+        }
+        let r:Walk=walk_block(&s,&mut table,&mut out,owner,n.body_start,n.body_end,scope+1,mode,index,depth+2,depth+2,ret,false);
+        if r.code!=0{return r;}
+        if mode==1&&(!emit8(&mut out,12)||!uleb(&mut out,0)||!emit8(&mut out,11)||!emit8(&mut out,11)){return fail();}
+        return r;
+    }
+    return fail();
+}
+
+fn emit_function(s:&Input,table:&mut Block,out:&mut Block,owner:u64)->bool{
+    let start:u64=record_field(&table,owner,7);
+    let end:u64=record_field(&table,owner,8);
+    let ret:u64=record_field(&table,owner,3);
+    let arity:u64=record_field(&table,owner,6);
+    let body_slot:u64=u32_patch_slot(&mut out);
+    let local_slot:u64=u32_patch_slot(&mut out);
+    if body_slot==missing()||local_slot==missing(){return false;}
+    if !uleb(&mut out,1)||!emit8(&mut out,126)||!uleb(&mut out,1)||!emit8(&mut out,126){return false;}
+    let locals:Walk=walk_block(&s,&mut table,&mut out,owner,start,end,1,0,arity+2,0,missing(),ret,true);
+    if locals.code!=0||!patch_u32(&mut out,local_slot,locals.next-arity){return false;}
+    let body:Walk=walk_block(&s,&mut table,&mut out,owner,start,end,1,1,arity+2,0,missing(),ret,true);
+    return body.code==0&&body.next==locals.next&&emit8(&mut out,11)&&end_section(&mut out,body_slot);
+}
+fn is_main(s:&Input,table:&Block,i:u64)->bool{
+    let start:u64=record_field(&table,i,1);
+    let end:u64=record_field(&table,i,2);
+    if end-start!=4{return false;}
+    return source_byte(&s,start)==109&&source_byte(&s,start+1)==97&&source_byte(&s,start+2)==105&&source_byte(&s,start+3)==110;
+}
+pub fn compile_module(s:&Input,table:&mut Block,out:&mut Block)->u64{
+    let checked:CheckResult=check_result(&s,&mut table);
+    if checked.code!=0{return checked.code;}
+    if out_length(&out)!=0{return 100;}
+    let decls:u64=checked.value;
+    let mut count:u64=0;
+    let mut main:u64=missing();
+    let mut i:u64=0;
+    while i<decls{
+        if record_field(&table,i,0)==1{
+            if is_main(&s,&table,i){main=count;}
+            count=count+1;
+        }
+        i=i+1;
+    }
+    if main==missing()||!magic(&mut out){return 100;}
+    let types:u64=begin_section(&mut out,1);
+    if types==missing()||!uleb(&mut out,count){return 100;}
+    i=0;
+    while i<decls{
+        if record_field(&table,i,0)==1{
+            let arity:u64=record_field(&table,i,6);
+            if !emit8(&mut out,96)||!uleb(&mut out,arity){return 100;}
+            let mut p:u64=0;
+            while p<arity{
+                let ty:u64=parameter_type(&table,i,p);
+                if !emit8(&mut out,type_byte(ty)){return 100;}
+                p=p+1;
+            }
+            let ret:u64=record_field(&table,i,3);
+            if ret==3{if !uleb(&mut out,0){return 100;}}
+            else{if !uleb(&mut out,1)||!emit8(&mut out,type_byte(ret)){return 100;}}
+        }
+        i=i+1;
+    }
+    if !end_section(&mut out,types){return 100;}
+    let funcs:u64=begin_section(&mut out,3);
+    if funcs==missing()||!uleb(&mut out,count){return 100;}
+    i=0;
+    while i<count{if !uleb(&mut out,i){return 100;}i=i+1;}
+    if !end_section(&mut out,funcs){return 100;}
+    let exports:u64=begin_section(&mut out,7);
+    if exports==missing()||!uleb(&mut out,1)||!uleb(&mut out,6)||!emit8(&mut out,95)||!emit8(&mut out,115)||!emit8(&mut out,116)||!emit8(&mut out,97)||!emit8(&mut out,114)||!emit8(&mut out,116)||!emit8(&mut out,0)||!uleb(&mut out,main)||!end_section(&mut out,exports){return 100;}
+    let bodies:u64=begin_section(&mut out,10);
+    if bodies==missing()||!uleb(&mut out,count){return 100;}
+    i=0;
+    while i<decls{
+        if record_field(&table,i,0)==1&&!emit_function(&s,&mut table,&mut out,i){return 101;}
+        i=i+1;
+    }
+    if !end_section(&mut out,bodies){return 100;}
+    return 0;
+}

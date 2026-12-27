@@ -873,3 +873,41 @@ Unsupported aggregate, resource, host, async, attribute and module
 semantics are explicit errors in this first semantic subset, not
 silently accepted. The separate native stage0 implementation remains
 untouched as an independent oracle.
+
+### Natk source compiler: scalar code generation
+
+`bootstrap/emitter.nk` invokes the ordinary Natk semantic checker before emitting
+Core Wasm. `bootstrap/wasm_writer.nk` provides checked byte writes, minimal
+signed/unsigned LEB128, and padded u32 section-length fixups over explicit
+owned storage. The compiler emits type/function/export/code sections with
+ordinary direct calls, local scopes and mutation, structured control flow,
+boolean and u64 expressions, and checked arithmetic. The two scratch locals
+are explicit Wasm locals, not guest stack or allocated memory. The output
+artifact is published by moving the initialized byte Block to the caller.
+A failure returns a nonzero diagnostic code and no published artifact.
+
+```sh
+cargo run -p natk-core --example run -- \
+  examples/codes/bootstrap-compile-file.nk \
+  --module bootstrap::unicode bootstrap/unicode.nk \
+  --module bootstrap::lexer bootstrap/lexer.nk \
+  --module bootstrap::lexer_input bootstrap/lexer_input.nk \
+  --module bootstrap::parser bootstrap/parser.nk \
+  --module bootstrap::syntax bootstrap/syntax.nk \
+  --module bootstrap::module_parser bootstrap/module_parser.nk \
+  --module bootstrap::semantic bootstrap/semantic.nk \
+  --module bootstrap::wasm_writer bootstrap/wasm_writer.nk \
+  --module bootstrap::emitter bootstrap/emitter.nk \
+  --input-file source.nk --arena-words 32768 --fuel 500000000 \
+  --output-file /tmp/source.wasm
+wasm-tools validate /tmp/source.wasm
+wasmtime run /tmp/source.wasm
+```
+
+The input subset is synchronous scalar functions, not the complete Natk
+language. Imports, nominal aggregate layout, ownership/borrow ABI,
+async/host effects, and optimization assertions are rejected explicitly
+rather than ignored. The source compiler still needs those features to
+compile its own sources; this is not yet a self-hosted compiler. The emitted
+module is independently validated and executed in tests against the stage0
+compiler over multiple source programs, including deliberate checked traps.

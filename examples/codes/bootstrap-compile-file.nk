@@ -1,0 +1,43 @@
+use std::io::input::Input;
+use std::io::input::Open;
+use std::io::input::acquire;
+use std::io::input::release;
+use std::io::input::length;
+use alloc::words::Provider;
+use alloc::words::Block;
+use alloc::words::ProviderResult;
+use alloc::words::BlockResult;
+use alloc::words::Closing;
+use alloc::words::open;
+use alloc::words::allocate;
+use alloc::words::close;
+use alloc::words::finish;
+use alloc::publish::Publication;
+use alloc::publish::publish;
+use bootstrap::emitter::compile_module;
+fn build_out(input:&Input,p:&Provider,table:&mut Block)->u64{
+    let cap:u64=length(&input)*16+1024;
+    match allocate(&p,cap){
+        BlockResult::Ok(block)=>{
+            let mut out:Block=block;
+            let result:u64=compile_module(&input,&mut table,&mut out);
+            if result!=0{close(out);return result;}
+            match publish(out){Publication::Ok=>{return 0;},Publication::Err(owner)=>{close(owner);return 1001;},}
+        },
+        BlockResult::Err(e)=>{return 200+e;},
+    }
+}
+fn build(input:&Input,p:&Provider)->u64{
+    let cap:u64=length(&input)*12+128;
+    match allocate(&p,cap){
+        BlockResult::Ok(block)=>{let mut table:Block=block;let result:u64=build_out(&input,&p,&mut table);close(table);return result;},
+        BlockResult::Err(e)=>{return 300+e;},
+    }
+}
+fn settle(p:Provider)->u64{match finish(p){Closing::Closed=>{return 0;},Closing::Busy(p)=>{return settle(p);},}}
+fn compile_source(input:&Input)->u64{
+    match open(){ProviderResult::Ok(p)=>{let result:u64=build(&input,&p);return result+settle(p);},ProviderResult::Err(e)=>{return 400+e;},}
+}
+fn main()->u64{
+    match acquire(){Open::Ok(input)=>{let result:u64=compile_source(&input);release(input);return result;},Open::Err(e)=>{return 500+e;},}
+}

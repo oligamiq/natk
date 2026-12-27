@@ -1,0 +1,67 @@
+// Core Wasm byte encoding over an explicit caller-owned initialized Block.
+// Failure leaves any initialized prefix with the caller; no allocation here.
+use alloc::words::Block;
+use alloc::words::Status;
+use alloc::words::push;
+use alloc::words::set;
+use alloc::words::length;
+
+fn missing()->u64{return 18446744073709551615;}
+
+pub fn byte(out:&mut Block,v:u64)->bool{
+    if v>255{return false;}
+    match push(&mut out,v){Status::Ok=>{return true;},Status::Err(e)=>{return false;},}
+}
+pub fn uleb(out:&mut Block,v:u64)->bool{
+    let mut n:u64=v;
+    while n>=128{
+        if !byte(&mut out,(n&127)|128){return false;}
+        n=n>>7;
+    }
+    return byte(&mut out,n);
+}
+pub fn sleb(out:&mut Block,v:u64)->bool{
+    let mut n:u64=v;
+    while true{
+        let low:u64=n&127;
+        let mut next:u64=n>>7;
+        if (n>>63)==1{next=next|18302628885633695744;}
+        let done:bool=(next==0&&(low&64)==0)||(next==missing()&&(low&64)!=0);
+        if done{return byte(&mut out,low);}
+        if !byte(&mut out,low|128){return false;}
+        n=next;
+    }
+    return false;
+}
+pub fn u32_patch_slot(out:&mut Block)->u64{
+    let at:u64=length(&out);
+    if byte(&mut out,128)&&byte(&mut out,128)&&byte(&mut out,128)&&byte(&mut out,128)&&byte(&mut out,0){return at;}
+    return missing();
+}
+fn overwrite(out:&mut Block,at:u64,v:u64)->bool{
+    match set(&mut out,at,v){Status::Ok=>{return true;},Status::Err(e)=>{return false;},}
+}
+pub fn patch_u32(out:&mut Block,at:u64,value:u64)->bool{
+    let len:u64=length(&out);
+    if value>4294967295||at>len{return false;}
+    if len-at<5{return false;}
+    return overwrite(&mut out,at,(value&127)|128)
+        &&overwrite(&mut out,at+1,((value>>7)&127)|128)
+        &&overwrite(&mut out,at+2,((value>>14)&127)|128)
+        &&overwrite(&mut out,at+3,((value>>21)&127)|128)
+        &&overwrite(&mut out,at+4,value>>28);
+}
+pub fn begin_section(out:&mut Block,id:u64)->u64{
+    if !byte(&mut out,id){return missing();}
+    return u32_patch_slot(&mut out);
+}
+pub fn end_section(out:&mut Block,slot:u64)->bool{
+    let len:u64=length(&out);
+    if slot>len{return false;}
+    if len-slot<5{return false;}
+    return patch_u32(&mut out,slot,len-slot-5);
+}
+pub fn magic(out:&mut Block)->bool{
+    return byte(&mut out,0)&&byte(&mut out,97)&&byte(&mut out,115)&&byte(&mut out,109)
+        &&byte(&mut out,1)&&byte(&mut out,0)&&byte(&mut out,0)&&byte(&mut out,0);
+}
