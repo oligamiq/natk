@@ -37,7 +37,11 @@ where
     .boxed();
 
     let expr = recursive(|expr| {
-        let atom = ident.then_ignore(sym("::")).then(ident).map_with(|(namespace,name),e| Spanned {value:Expr::Path{namespace:namespace.value,name},span:e.span()}).or(select! {
+        let literal = ident.then(
+            ident.then_ignore(sym(":")).then(expr.clone()).separated_by(sym(","))
+                .at_least(1).allow_trailing().collect().delimited_by(sym("{"),sym("}"))
+        ).map_with(|(name,fields),e|Spanned{value:Expr::StructLiteral{name,fields},span:e.span()}).boxed();
+        let atom = literal.or(ident.then_ignore(sym("::")).then(ident).map_with(|(namespace,name),e| Spanned {value:Expr::Path{namespace:namespace.value,name},span:e.span()})).or(select! {
             Token::Ident(s) => Expr::Name(s),
             Token::Number(v) => Expr::Number(v),
             Token::StringLiteral(s) => Expr::StringLiteral(s),
@@ -315,6 +319,41 @@ where
             }),
             span: e.span(),
         });
+    let field = kw("pub")
+        .or_not()
+        .then(ident)
+        .then_ignore(sym(":"))
+        .then(ty.clone())
+        .map_with(|((public, name), ty), e| Spanned {
+            value: Field {
+                public: public.is_some(),
+                name,
+                ty,
+            },
+            span: e.span(),
+        });
+    let struct_decl = attr
+        .repeated()
+        .collect()
+        .then(kw("pub").or_not())
+        .then_ignore(kw("struct"))
+        .then(ident)
+        .then(
+            field
+                .separated_by(sym(","))
+                .allow_trailing()
+                .collect()
+                .delimited_by(sym("{"), sym("}")),
+        )
+        .map_with(|(((attributes, public), name), fields), e| Spanned {
+            value: Item::Struct(StructDecl {
+                public: public.is_some(),
+                attributes,
+                name,
+                fields,
+            }),
+            span: e.span(),
+        });
     let resource = kw("pub")
         .or_not()
         .then_ignore(kw("resource"))
@@ -367,6 +406,7 @@ where
         });
     function
         .or(enum_decl)
+        .or(struct_decl)
         .or(resource)
         .or(host)
         .or(use_decl)

@@ -20,6 +20,7 @@ pub enum Item<'src> {
     Resource(ResourceDecl<'src>),
     Host(HostDecl<'src>),
     Enum(EnumDecl<'src>),
+    Struct(StructDecl<'src>),
     Statement(Statement<'src>),
 }
 
@@ -48,6 +49,19 @@ pub struct EnumDecl<'src> {
     pub attributes: Vec<Spanned<Attribute<'src>>>,
     pub name: Spanned<&'src str>,
     pub variants: Vec<Spanned<Variant<'src>>>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StructDecl<'src> {
+    pub public: bool,
+    pub attributes: Vec<Spanned<Attribute<'src>>>,
+    pub name: Spanned<&'src str>,
+    pub fields: Vec<Spanned<Field<'src>>>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Field<'src> {
+    pub public: bool,
+    pub name: Spanned<&'src str>,
+    pub ty: Spanned<Type<'src>>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Variant<'src> {
@@ -139,6 +153,10 @@ pub enum Statement<'src> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Expr<'src> {
     Name(&'src str),
+    StructLiteral {
+        name: Spanned<&'src str>,
+        fields: Vec<(Spanned<&'src str>, Spanned<Self>)>,
+    },
     Path {
         namespace: &'src str,
         name: Spanned<&'src str>,

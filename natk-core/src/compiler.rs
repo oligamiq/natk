@@ -48,6 +48,7 @@ enum HostKind {
 pub enum ScalarType {
     U64,
     Enum(u32),
+    Product { id: u32, fields: u8 },
     Str16,
     Bool,
     Unit,
@@ -59,6 +60,10 @@ impl ScalarType {
             Self::Bool => &[ValType::I32],
             Self::Unit => &[],
             Self::Enum(_) => &[ValType::I64, ValType::I64],
+            Self::Product { fields, .. } => {
+                const LANES: [ValType; 16] = [ValType::I64; 16];
+                &LANES[..fields as usize]
+            }
             Self::Str16 => &[ValType::I64, ValType::I64, ValType::I64],
         }
     }
@@ -95,6 +100,7 @@ impl Artifact {
 pub enum Value {
     U64(u64),
     Enum { tag: u64, payload: u64 },
+    Product { fields: [u64; 16], len: u8 },
     Str16 { bytes: [u8; 16], len: u8 },
     Bool(bool),
     Unit,
@@ -114,15 +120,24 @@ struct EnumDef<'src> {
     variants: Vec<(&'src str, ScalarType)>,
     try_tags: Option<(usize, usize)>,
     noncopy: bool,
+    fields: Option<Vec<&'src str>>,
 }
 fn scalar(ty: &Spanned<Type<'_>>, enums: &[EnumDef<'_>]) -> CResult<ScalarType> {
     match ty.value {
         Type::Named("u64") => Ok(ScalarType::U64),
         Type::Named("bool") => Ok(ScalarType::Bool),
         Type::Named("str16") => Ok(ScalarType::Str16),
-        Type::Named(name) if enums.iter().any(|e| e.name == name) => Ok(ScalarType::Enum(
-            enums.iter().position(|e| e.name == name).unwrap() as u32,
-        )),
+        Type::Named(name) if enums.iter().any(|e| e.name == name) => {
+            let id = enums.iter().position(|e| e.name == name).unwrap();
+            Ok(if let Some(fields) = &enums[id].fields {
+                ScalarType::Product {
+                    id: id as u32,
+                    fields: fields.len() as u8,
+                }
+            } else {
+                ScalarType::Enum(id as u32)
+            })
+        }
         _ => fail(
             ty.span,
             "unsupported type in the initial scalar Wasm target",
@@ -429,6 +444,45 @@ impl<'src, 'sig> Body<'src, 'sig> {
         }
         Ok(binding)
     }
+    fn product(&self, name: &Spanned<&'src str>) -> CResult<ScalarType> {
+        let id = self
+            .enums
+            .iter()
+            .position(|d| d.name == name.value)
+            .ok_or_else(|| Diagnostic {
+                phase: Phase::Type,
+                span: name.span,
+                message: "unknown product".into(),
+            })?;
+        let Some(fields) = &self.enums[id].fields else {
+            return fail(name.span, "not a product type");
+        };
+        Ok(ScalarType::Product {
+            id: id as u32,
+            fields: fields.len() as u8,
+        })
+    }
+    fn product_member(
+        &self,
+        value: &Spanned<Expr<'src>>,
+        field: &Spanned<&'src str>,
+    ) -> CResult<Option<(ScalarType, u32)>> {
+        let Some(ty @ ScalarType::Product { id, .. }) = self.known(value)? else {
+            return Ok(None);
+        };
+        let index = self.enums[id as usize]
+            .fields
+            .as_ref()
+            .unwrap()
+            .iter()
+            .position(|&f| f == field.value)
+            .ok_or_else(|| Diagnostic {
+                phase: Phase::Type,
+                span: field.span,
+                message: "unknown product field".into(),
+            })?;
+        Ok(Some((ty, index as u32)))
+    }
     fn projection(&self, value: &Spanned<Expr<'src>>, field: &str) -> CResult<Binding> {
         let Expr::Name(name) = value.value else {
             return fail(value.span, "projection requires named owner");
@@ -471,6 +525,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
     fn known(&self, expr: &Spanned<Expr<'src>>) -> CResult<Option<ScalarType>> {
         Ok(match &expr.value {
             Expr::Name(name) => Some(self.lookup(name, expr.span)?.ty),
+            Expr::StructLiteral { name, .. } => Some(self.product(name)?),
             Expr::Group(inner) => self.known(inner)?,
             Expr::Number(_) | Expr::StringLiteral(_) => None,
             Expr::Bool(_) => Some(ScalarType::Bool),
@@ -486,14 +541,18 @@ impl<'src, 'sig> Body<'src, 'sig> {
             }
             Expr::Try(operand) => Some(self.try_info(operand)?.3),
             Expr::Member { value, name } => {
-                if name.value == "byte_len" {
-                    if let Some(ty) = self.known(value)? {
-                        require_type(value.span, ty, ScalarType::Str16)?;
-                    }
+                if self.product_member(value, name)?.is_some() {
+                    Some(ScalarType::U64)
                 } else {
-                    self.projection(value, name.value)?;
+                    if name.value == "byte_len" {
+                        if let Some(ty) = self.known(value)? {
+                            require_type(value.span, ty, ScalarType::Str16)?;
+                        }
+                    } else {
+                        self.projection(value, name.value)?;
+                    }
+                    Some(ScalarType::U64)
                 }
-                Some(ScalarType::U64)
             }
             Expr::Index { value, index } => {
                 if let Some(ty) = self.known(value)? {
@@ -577,8 +636,52 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 }
                 self.load(b.index, b.ty);
             }
+            Expr::StructLiteral { name, fields } => {
+                let product = self.product(name)?;
+                require_type(node.span, ty, product)?;
+                let ScalarType::Product { id, fields: count } = product else {
+                    unreachable!()
+                };
+                let local = self.fresh_local(product);
+                let mut seen = 0u32;
+                // Initializers evaluate in written source order, then return
+                // the canonical declaration-order scalar ABI lanes.
+                for (field, value) in fields {
+                    let index = self.enums[id as usize]
+                        .fields
+                        .as_ref()
+                        .unwrap()
+                        .iter()
+                        .position(|&f| f == field.value)
+                        .ok_or_else(|| Diagnostic {
+                            phase: Phase::Type,
+                            span: field.span,
+                            message: "unknown product initializer".into(),
+                        })? as u32;
+                    if seen & (1 << index) != 0 {
+                        return fail(field.span, "duplicate product initializer");
+                    }
+                    seen |= 1 << index;
+                    self.expr(value, Some(ScalarType::U64))?;
+                    self.push(I::LocalSet(local + index));
+                }
+                if seen != (1u32 << count) - 1 {
+                    return fail(node.span, "missing product initializer");
+                }
+                self.load(local, product);
+            }
             Expr::Member { value, name } => {
-                if name.value == "byte_len" {
+                if let Some((product, index)) = self.product_member(value, name)? {
+                    if let Expr::Name(binding) = value.value {
+                        let b = self.lookup(binding, value.span)?;
+                        self.push(I::LocalGet(b.index + index));
+                    } else {
+                        self.expr(value, Some(product))?;
+                        let local = self.fresh_local(product);
+                        self.store(local, product);
+                        self.push(I::LocalGet(local + index));
+                    }
+                } else if name.value == "byte_len" {
                     self.expr(value, Some(ScalarType::Str16))?;
                     self.push(I::Drop);
                     self.push(I::Drop);
@@ -931,6 +1034,21 @@ impl<'src, 'sig> Body<'src, 'sig> {
             }
             Statement::Assign { target, value } => {
                 if let Expr::Member { value: owner, name } = &target.value {
+                    if let Some((_, index)) = self.product_member(owner, name)? {
+                        let Expr::Name(binding) = owner.value else {
+                            return fail(
+                                owner.span,
+                                "product mutation requires a named mutable local",
+                            );
+                        };
+                        let b = self.lookup(binding, owner.span)?;
+                        if !b.mutable {
+                            return fail(target.span, "readonly product field");
+                        }
+                        self.expr(value, Some(ScalarType::U64))?;
+                        self.push(I::LocalSet(b.index + index));
+                        return Ok(false);
+                    }
                     let b = self.projection(owner, name.value)?;
                     if !b.mutable {
                         return fail(target.span, "readonly payload cannot be mutated");
@@ -1227,6 +1345,51 @@ fn lower_function<'src>(
 fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
     let mut enums: Vec<EnumDef<'_>> = Vec::new();
     for item in &module.items {
+        if let Item::Struct(st) = &item.value {
+            if enums.iter().any(|d| d.name == st.name.value)
+                || matches!(st.name.value, "u64" | "bool" | "str16")
+            {
+                return fail(st.name.span, "duplicate/reserved type name");
+            }
+            if st.attributes.len() != 1
+                || st.attributes[0].value.name.value != "copy"
+                || !st.attributes[0].value.arguments.is_empty()
+            {
+                return fail(
+                    st.name.span,
+                    "initial product subset requires explicit #[copy]",
+                );
+            }
+            if st.fields.is_empty() || st.fields.len() > 16 {
+                return fail(item.span, "initial product needs 1..16 scalar fields");
+            }
+            let mut fields = Vec::new();
+            for field in &st.fields {
+                if st.public && !field.value.public {
+                    return fail(
+                        field.span,
+                        "initial public product requires explicitly public fields",
+                    );
+                }
+                if fields.contains(&field.value.name.value) {
+                    return fail(field.span, "duplicate product field");
+                }
+                if scalar(&field.value.ty, &[])? != ScalarType::U64 {
+                    return fail(
+                        field.span,
+                        "initial product fields must be Copy u64 scalars",
+                    );
+                }
+                fields.push(field.value.name.value);
+            }
+            enums.push(EnumDef {
+                name: st.name.value,
+                variants: vec![],
+                try_tags: None,
+                noncopy: false,
+                fields: Some(fields),
+            });
+        }
         if let Item::Enum(e) = &item.value {
             if enums.iter().any(|d| d.name == e.name.value)
                 || matches!(e.name.value, "u64" | "bool" | "str16")
@@ -1294,6 +1457,7 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
                 variants,
                 try_tags,
                 noncopy,
+                fields: None,
             });
         }
     }
@@ -1302,7 +1466,7 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
     let mut funcs = FunctionSection::new();
     let mut code = CodeSection::new();
     for item in &module.items {
-        if matches!(item.value, Item::Enum(_)) {
+        if matches!(item.value, Item::Enum(_) | Item::Struct(_)) {
             continue;
         }
         let Item::Function(f) = &item.value else {
@@ -1655,6 +1819,22 @@ fn execute_pure(artifact: &Artifact, fuel: u64) -> Result<Value, String> {
                 payload: payload as u64,
             })
             .map_err(|e| e.to_string()),
+        ScalarType::Product { fields: count, .. } => {
+            let mut raw = vec![wasmi::Val::I64(0); count as usize];
+            instance
+                .get_func(&store, ENTRY)
+                .ok_or("missing product entry")?
+                .call(&mut store, &[], &mut raw)
+                .map_err(|e| e.to_string())?;
+            let mut fields = [0; 16];
+            for (i, value) in raw.into_iter().enumerate() {
+                let wasmi::Val::I64(v) = value else {
+                    return Err("invalid product ABI lane".into());
+                };
+                fields[i] = v as u64;
+            }
+            Ok(Value::Product { fields, len: count })
+        }
         ScalarType::U64 => instance
             .get_typed_func::<(), i64>(&store, ENTRY)
             .map_err(|e| e.to_string())?

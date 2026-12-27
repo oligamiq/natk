@@ -131,6 +131,7 @@ pub(crate) fn with_linked<R>(
             let (name, public, kind) = match &item.value {
                 Item::Function(f) => (f.name.value, f.public, Kind::Function),
                 Item::Enum(e) => (e.name.value, e.public, Kind::Type),
+                Item::Struct(s) => (s.name.value, s.public, Kind::Type),
                 Item::Resource(r) => (r.name.value, r.public, Kind::Type),
                 Item::Host(h) => (h.name.value, h.public, Kind::Function),
                 Item::Statement(_) if idx != 0 => {
@@ -235,6 +236,12 @@ pub(crate) fn with_linked<R>(
                         if let Some(ty) = &mut v.value.payload {
                             resolver.ty(ty);
                         }
+                    }
+                }
+                Item::Struct(s) => {
+                    s.name.value = resolver.lookup(s.name.value, Kind::Type).unwrap();
+                    for f in &mut s.fields {
+                        resolver.ty(&mut f.value.ty);
                     }
                 }
                 Item::Statement(s) => resolver.stmt(s, &mut vec![HashSet::new()]),
@@ -365,6 +372,16 @@ impl<'a, 'src: 'a> Resolver<'a, 'src> {
                 }
                 for a in arguments {
                     self.expr(&mut a.value, scope);
+                }
+            }
+            Expr::StructLiteral { name, fields } => {
+                if let Some(t) = self.lookup(name.value, Kind::Type) {
+                    name.value = t;
+                } else {
+                    self.unresolved(name.span, name.value);
+                }
+                for (_, v) in fields {
+                    self.expr(&mut v.value, scope);
                 }
             }
             Expr::Path { namespace, name } => {

@@ -32,7 +32,7 @@ fn same(src:str16,start:u64,end:u64,word:str16)->bool {
 fn keyword(s:str16,start:u64,end:u64)->bool {
     return same(s,start,end,"extern") || same(s,start,end,"resource") ||
         same(s,start,end,"use") || same(s,start,end,"as") ||
-        same(s,start,end,"pub") || same(s,start,end,"enum") ||
+        same(s,start,end,"pub") || same(s,start,end,"enum") || same(s,start,end,"struct") ||
         same(s,start,end,"match") || same(s,start,end,"async") ||
         same(s,start,end,"await") || same(s,start,end,"fn") ||
         same(s,start,end,"let") || same(s,start,end,"mut") ||

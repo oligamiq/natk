@@ -648,3 +648,14 @@ the ordinary registry (not an implicit search path). This is only the first
 self-host dependency, not stage1 compiler or self-host completion. The
 remaining roadmap and stage1→2→3 acceptance gate are in
 `docs/superpowers/plans/2026-12-28-self-hosting.md`.
+
+The next bootstrap building block is nominal Copy scalar products:
+provisional `#[copy] struct Span { start:u64, end:u64 }` with named
+construction, read projection, mutable local field update and ordinary
+function/module ABI. The initial subset requires an explicit Copy marker,
+1–16 structurally Copy u64 fields, with exported products requiring public
+fields. Construction evaluates fields once in written order but arranges
+ABI lanes in declaration order. No field can be duplicated, omitted,
+mistyped or accessed by an unrelated nominal type. Products use Wasm
+locals/multi-value, not guest linear memory. NonCopy aggregate fields,
+general generic layouts and backing-place initialization are future work.

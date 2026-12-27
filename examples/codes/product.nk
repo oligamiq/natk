@@ -1,0 +1,9 @@
+#[copy]
+struct Span { start:u64, end:u64 }
+
+fn span(a:u64,b:u64)->Span { return Span { end:b, start:a }; }
+fn main()->u64 {
+    let mut s:Span=span(2,7);
+    s.end=9;
+    return s.end-s.start;
+}

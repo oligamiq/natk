@@ -30,6 +30,7 @@ fn lexer<'src>()
         "as" => Token::Keyword("as"),
         "pub" => Token::Keyword("pub"),
         "enum" => Token::Keyword("enum"),
+        "struct" => Token::Keyword("struct"),
         "match" => Token::Keyword("match"),
         "async" => Token::Keyword("async"),
         "await" => Token::Keyword("await"),
