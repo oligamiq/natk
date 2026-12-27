@@ -756,3 +756,92 @@ pub fn pending_sequence_wasm(out:&Block,states:&Block,count:u64)->bool{
     let c:Section=section(&out,e.end,end,10);
     return c.start!=missing()&&c.end==end&&sequence_code(&out,c,&states,count);
 }
+
+// Root-wide operation evidence for the closed finite effect backend. The
+// caller's source-to-root closure is checked separately by the compiler.
+// Reidentify the final artifact's actual shape rather than trusting a
+// prospective source interest count. All accepted modules are memoryless,
+// contain no indirect/opaque guest call, and have the exact entry/export ABI.
+fn effect_code_operations(b:&Block,sec:Section,wanted:u64)->u64{
+    let mut p:u64=exact_u32(&b,sec.start,sec.end,wanted);
+    if p==missing()||wanted==0||wanted>9{return missing();}
+    let mut i:u64=0;let mut mask:u64=0;
+    while i<wanted{
+        let size:Decoded=u32_leb(&b,p,sec.end);
+        if size.next==missing()||size.next>sec.end||size.value>sec.end-size.next{return missing();}
+        let limit:u64=size.next+size.value;
+        let start:u64=body_declarations(&b,size.next,limit);
+        if start==missing()||start>limit{return missing();}
+        let retained:u64=retained_operations(&b,start,limit,start,limit);
+        if retained==missing(){return missing();}
+        mask=mask|retained;
+        p=limit;i=i+1;
+    }
+    if p!=sec.end{return missing();}
+    return mask;
+}
+fn closed_ready_operations(out:&Block)->u64{
+    // A fused Ready result has the exact scalar _start interface and one
+    // reachable body. Ordinary multi-function pure proofs use their
+    // separate source-specific function verifier instead.
+    if !pure_scalar_wasm(&out){return missing();}
+    let end:u64=length(&out);let t:Section=section(&out,8,end,1);
+    let mut p:u64=exact_u32(&out,t.start,t.end,1);
+    if p==missing()||byte(&out,p,t.end)!=96{return missing();}
+    p=i64_vec(&out,p+1,t.end,0);
+    if p==missing()||i64_vec(&out,p,t.end,1)!=t.end{return missing();}
+    let f:Section=section(&out,t.end,end,3);
+    p=exact_u32(&out,f.start,f.end,1);
+    if p==missing()||exact_u32(&out,p,f.end,0)!=f.end{return missing();}
+    let e:Section=section(&out,f.end,end,7);
+    p=exact_u32(&out,e.start,e.end,1);
+    if p==missing()||pending_export(&out,p,e.end,"_start",0)!=e.end{return missing();}
+    let c:Section=section(&out,e.end,end,10);
+    let retained:u64=effect_code_operations(&out,c,1);
+    if retained==missing()||(retained&4)!=0{return missing();}
+    return retained;
+}
+// Independently derive a single nonterminal slice's capture width and
+// lane mask from the final type section, then use its exact verifier.
+fn actual_slice(out:&Block,t:Section)->bool{
+    let mut p:u64=exact_u32(&out,t.start,t.end,3);
+    if p==missing()||byte(&out,p,t.end)!=96{return false;}
+    p=i64_vec(&out,p+1,t.end,1);if p==missing(){return false;}
+    p=i64_vec(&out,p,t.end,1);if p==missing()||byte(&out,p,t.end)!=96{return false;}
+    p=i64_vec(&out,p+1,t.end,0);if p==missing(){return false;}
+    let result:Decoded=u32_leb(&out,p,t.end);
+    if result.next==missing()||result.value<2||result.value>18||result.next>t.end||result.value>t.end-result.next{return false;}
+    if byte(&out,result.next,t.end)!=126||byte(&out,result.next+1,t.end)!=126{return false;}
+    let width:u64=result.value-2;let mut mask:u64=0;let mut i:u64=0;
+    while i<width{
+        let lane:u64=byte(&out,result.next+2+i,t.end);
+        if lane==127{mask=mask|(1<<i);}else if lane!=126{return false;}
+        i=i+1;
+    }
+    return pending_slice_wasm(&out,width,mask);
+}
+pub fn closed_effect_operations(out:&Block,states:&Block)->u64{
+    let ready:u64=closed_ready_operations(&out);
+    if ready!=missing(){return ready;}
+    let end:u64=length(&out);
+    if end<8{return missing();}
+    let t:Section=section(&out,8,end,1);
+    if t.start==missing(){return missing();}
+    let imp:Section=section(&out,t.end,end,2);
+    if imp.start==missing()||!pending_imports(&out,imp){return missing();}
+    let f:Section=section(&out,imp.end,end,3);
+    if f.start==missing(){return missing();}
+    let actual:Decoded=u32_leb(&out,f.start,f.end);
+    if actual.next==missing()||actual.value<2||actual.value>9{return missing();}
+    let verified:bool=pending_test_wasm(&out)||actual_slice(&out,t)||pending_sequence_wasm(&out,&states,actual.value-1);
+    if !verified{return missing();}
+    let e:Section=section(&out,f.end,end,7);
+    let c:Section=section(&out,e.end,end,10);
+    if c.start==missing()||c.end!=end{return missing();}
+    let retained:u64=effect_code_operations(&out,c,actual.value);
+    if retained==missing()||(retained&4)==0{return missing();}
+    // A real or possible Begin/Resume protocol is retained in these
+    // exact final bytes, even if the scalar capture width is zero.
+    // This says nothing about the host's semantic allocation behavior.
+    return retained|8;
+}

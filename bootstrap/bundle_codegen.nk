@@ -64,12 +64,14 @@ use bootstrap::codegen_body::emit_named_terminal_pending;
 use bootstrap::type_checker::grouped_expression;
 use bootstrap::semantic::CheckResult;
 use bootstrap::semantic::bundle_require_attributes;
+use bootstrap::semantic::bundle_effect_requirements;
 use bootstrap::artifact_verify::pure_scalar_wasm;
 use bootstrap::artifact_verify::function_operations;
 use bootstrap::artifact_verify::function_range_operations;
 use bootstrap::artifact_verify::pending_test_wasm;
 use bootstrap::artifact_verify::pending_slice_wasm;
 use bootstrap::artifact_verify::pending_sequence_wasm;
+use bootstrap::artifact_verify::closed_effect_operations;
 
 fn missing()->u64{return 18446744073709551615;}
 // Nonzero result encodes stage/detail code in low 10 bits, then start and
@@ -343,11 +345,10 @@ fn planned_interest(mode:u64)->bool{return mode==1||mode==3||(mode>=4&&mode<=6);
 fn terminal_interest(mode:u64)->bool{return mode==1||(mode>=4&&mode<=6);}
 // Candidate planning only resolves lexical names against the empty caller
 // table. Actual lowering re-resolves with each real caller's bindings.
-fn tail_allowed(s:&Input,symbols:&Block,sigs:&Block,owner:u64)->bool{
+fn tail_allowed(sigs:&Block,owner:u64)->bool{
     if owner==missing()||record_field(&sigs,owner,10)!=0||(record_field(&sigs,owner,6)&2)==0||record_field(&sigs,owner,5)!=1{return false;}
-    let sym:u64=record_field(&sigs,owner,1);
-    let first:Token=next(&s,symbol_field(&symbols,sym,4));
-    if symbol(&s,first)==35{return false;}
+    // Attribute scope is checked only once a closed finite path is found;
+    // no non-root assertion is silently fused into another source scope.
     let mut i:u64=0;
     while i<record_field(&sigs,owner,7){
         let p:u64=parameter_at(&sigs,owner,i);let ty:u64=record_field(&sigs,p,5);
@@ -391,7 +392,7 @@ fn named_tail_plan(s:&Input,symbols:&Block,sigs:&Block,locals:&Block)->PendingPl
     if root==missing()||count<2||count>8||host_count(&sigs)!=0||record_field(&sigs,root,7)!=0{return no_pending();}
     let mut owner:u64=root;let mut step:u64=0;
     while step<count{
-        if !tail_allowed(&s,&symbols,&sigs,owner){return no_pending();}
+        if !tail_allowed(&sigs,owner){return no_pending();}
         let p:PendingPlan=first_interest(&s,&symbols,&sigs,owner);
         if p.code==2{return p;}
         if planned_interest(p.code){
@@ -417,11 +418,55 @@ fn pending_plan(s:&Input,symbols:&Block,sigs:&Block)->PendingPlan{
     if owner==missing()||(record_field(&sigs,owner,6)&2)==0{return no_pending();}
     let plan:PendingPlan=first_interest(&s,&symbols,&sigs,owner);
     if planned_interest(plan.code){
-        let sym:u64=record_field(&sigs,owner,1);
-        let first:Token=next(&s,symbol_field(&symbols,sym,4));
-        if callable_count(&sigs)!=1||host_count(&sigs)!=0||record_field(&sigs,owner,7)!=0||record_field(&sigs,owner,5)!=1||symbol(&s,first)==35{return bad_pending(owner,plan.terminal,plan.arg_end);}
+        if callable_count(&sigs)!=1||host_count(&sigs)!=0||record_field(&sigs,owner,7)!=0||record_field(&sigs,owner,5)!=1{return bad_pending(owner,plan.terminal,plan.arg_end);}
     }
     return plan;
+}
+// Detailed finite-effect assertions are admitted at exactly the executable
+// root source function, never a fused callee or statement subrange.
+fn function_effect_requirements(s:&Input,symbols:&Block,sigs:&Block,owner:u64,allow:bool)->CheckResult{
+    let sym:u64=record_field(&sigs,owner,1);
+    let start:u64=symbol_field(&symbols,sym,4);let end:u64=symbol_field(&symbols,sym,5);
+    let first:Token=next(&s,start);
+    if symbol(&s,first)!=35{return CheckResult{code:0,start:0,end:0,value:0};}
+    match attributes(&s,start,end){
+        Parsed::Ok(a)=>{
+            let checked:CheckResult=bundle_effect_requirements(&s,a);
+            if !allow||a.count==0||checked.code!=0{return CheckResult{code:2,start:a.start,end:a.end,value:0};}
+            return CheckResult{code:0,start:a.start,end:a.end,value:checked.value};
+        },
+        Parsed::Err(e)=>{return CheckResult{code:1,start:e.start,end:e.end,value:0};},
+    }
+}
+fn effect_scope_requirements(s:&Input,symbols:&Block,sigs:&Block)->CheckResult{
+    let root:u64=entry_owner(&s,&sigs);
+    if root==missing()||host_count(&sigs)!=0{return CheckResult{code:2,start:0,end:0,value:0};}
+    let mut result:CheckResult=CheckResult{code:0,start:0,end:0,value:0};
+    let mut i:u64=0;
+    while i<record_count(&sigs){
+        if record_field(&sigs,i,0)==1&&record_field(&sigs,i,10)==0{
+            let r:CheckResult=function_effect_requirements(&s,&symbols,&sigs,i,i==root);
+            if r.code!=0{return r;}
+            if i==root{result=r;}
+        }
+        i=i+1;
+    }
+    return result;
+}
+fn finish_effect_requirements(required:CheckResult,out:&Block,states:&Block,emitted:u64)->u64{
+    if emitted!=0{return emitted;}
+    if required.value==0{return 0;}
+    // The effect emitter already independently verified its original/final
+    // exact protocol. Re-identify the actual FINAL shape and retained ops;
+    // a source Await is not proof that suspension survived specialization.
+    let retained:u64=closed_effect_operations(&out,&states);
+    if retained==missing(){return pack_status(107,required.start,required.end);}
+    let pending:bool=(retained&8)!=0;
+    if ((required.value&3)&retained)!=0||(pending&&(required.value&120)!=0){return pack_status(106,required.start,required.end);}
+    // The closed memoryless guest ABI proves guest physical absence, but
+    // not whether its real Pending host op performs semantic allocation.
+    if pending&&(required.value&4)!=0{return pack_status(107,required.start,required.end);}
+    return 0;
 }
 fn emit_capture_types(out:&mut Block,width:u64,mask:u64)->bool{
     let mut i:u64=0;
@@ -491,7 +536,40 @@ fn emit_slice(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Bloc
 // Count only the actual attributed root statements of defined functions.
 // This preflight is a reservation estimate with exact proof-row cardinality;
 // nested attributes are deliberately not admitted by the root-only emitter.
-fn statement_proof_words(s:&Input,sigs:&Block)->CheckResult{
+// Inspect root statements only when a statement proof is requested. A
+// marked concrete finite effect (or another concrete effect in this same
+// module/closed chain) must not enter the pure statement-proof compiler.
+fn finite_statement_effect(s:&Input,symbols:&Block,sigs:&Block)->bool{
+    let mut i:u64=0;
+    while i<record_count(&sigs){
+        if record_field(&sigs,i,0)==1&&record_field(&sigs,i,10)==0&&(record_field(&sigs,i,6)&2)!=0{
+            let start:u64=record_field(&sigs,i,8);let end:u64=record_field(&sigs,i,9);
+            let open:Token=next(&s,start);let mut pos:u64=token_span(open).end;
+            while pos<end{
+                let t:Token=next(&s,pos);
+                if symbol(&s,t)==125{break;}
+                match statement(&s,pos,end,true){
+                    Parsed::Ok(n)=>{
+                        let mut child:SyntaxNode=n;
+                        if n.kind==43{
+                            match statement(&s,n.body_start,n.end,false){
+                                Parsed::Ok(inner)=>{child=inner;},
+                                Parsed::Err(e)=>{return true;},
+                            }
+                        }
+                        let plan:PendingPlan=statement_pending_plan(&s,&symbols,&sigs,i,child);
+                        if planned_interest(plan.code)||plan.code==2{return true;}
+                        if n.end<=pos{return true;}pos=n.end;
+                    },
+                    Parsed::Err(e)=>{return true;},
+                }
+            }
+        }
+        i=i+1;
+    }
+    return false;
+}
+fn statement_proof_words(s:&Input,symbols:&Block,sigs:&Block)->CheckResult{
     let mut i:u64=0;let mut words:u64=0;
     while i<record_count(&sigs){
         if record_field(&sigs,i,0)==1&&record_field(&sigs,i,10)==0{
@@ -508,6 +586,7 @@ fn statement_proof_words(s:&Input,sigs:&Block)->CheckResult{
                                 Parsed::Ok(a)=>{
                                     let checked:CheckResult=bundle_require_attributes(&s,a);
                                     if a.count==0||checked.code!=0||host_count(&sigs)!=0{return CheckResult{code:2,start:a.start,end:a.end,value:0};}
+                                    if words==0&&finite_statement_effect(&s,&symbols,&sigs){return CheckResult{code:2,start:a.start,end:a.end,value:0};}
                                 },
                                 Parsed::Err(e)=>{return CheckResult{code:1,start:e.start,end:e.end,value:0};},
                             }
@@ -585,6 +664,11 @@ pub fn prepare_bundle(s:&Input,symbols:&mut Block,layout:&mut Block,sigs:&mut Bl
     if l.code!=0{return preparation(pack_status(130+l.code,l.start,l.end),0);}
     let sig:SignatureResult=collect(&s,&symbols,&layout,&mut sigs);
     if sig.code!=0{return preparation(pack_status(150+sig.code,sig.start,sig.end),0);}
+    let root:u64=entry_owner(&s,&sigs);
+    if root!=missing()&&(record_field(&sigs,root,6)&2)!=0{
+        let required:CheckResult=function_effect_requirements(&s,&symbols,&sigs,root,true);
+        if required.code!=0{return preparation(pack_status(107,required.start,required.end),0);}
+    }
     if !supported(&s,&symbols,&sigs){return preparation(101,0);}
     let n:u64=input_length(&s);let mut max_span:u64=0;let mut i:u64=0;
     while i<record_count(&sigs){
@@ -596,7 +680,7 @@ pub fn prepare_bundle(s:&Input,symbols:&mut Block,layout:&mut Block,sigs:&mut Bl
         i=i+1;
     }
     if max_span==0{return preparation(100,0);}
-    let evidence:CheckResult=statement_proof_words(&s,&sigs);
+    let evidence:CheckResult=statement_proof_words(&s,&symbols,&sigs);
     if evidence.code!=0{return preparation(pack_status(107,evidence.start,evidence.end),0);}
     return Prepared{code:0,body_span:max_span,proof_words:evidence.value};
 }
@@ -617,22 +701,37 @@ pub fn compile_prepared(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals
     if length(&symbols)==0||length(&sigs)==0||length(&locals)!=0||length(&states)!=0||length(&decls)!=0||length(&code)!=0||length(&out)!=0{return 100;}
     let chain:PendingPlan=named_tail_plan(&s,&symbols,&sigs,&locals);
     if chain.code==2{return pack_status(202,chain.arg_start,chain.arg_end);}
-    if chain.code==7{return emit_named_pending(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,chain);}
-    if chain.code==8{
-        let count:u64=sequence_count(&s,&symbols,&sigs,chain.owner);
-        if count==missing()||count==0||count>8{return pack_status(202,chain.arg_start,chain.arg_end);}
-        let root:u64=entry_owner(&s,&sigs);let chain_count:u64=callable_count(&sigs);
-        return emit_sequence_from(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,chain.owner,count,root,chain_count);
+    if chain.code==7||chain.code==8{
+        let required:CheckResult=effect_scope_requirements(&s,&symbols,&sigs);
+        if required.code!=0{return pack_status(107,required.start,required.end);}
+        let mut emitted:u64=0;
+        if chain.code==7{
+            emitted=emit_named_pending(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,chain);
+        }else{
+            let count:u64=sequence_count(&s,&symbols,&sigs,chain.owner);
+            if count==missing()||count==0||count>8{return pack_status(202,chain.arg_start,chain.arg_end);}
+            let root:u64=entry_owner(&s,&sigs);let chain_count:u64=callable_count(&sigs);
+            emitted=emit_sequence_from(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,chain.owner,count,root,chain_count);
+        }
+        return finish_effect_requirements(required,&out,&states,emitted);
     }
     let plan:PendingPlan=pending_plan(&s,&symbols,&sigs);
     if plan.code==2{return pack_status(202,plan.arg_start,plan.arg_end);}
-    if plan.code==1{return emit_pending(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,plan);}
-    if plan.code>=4&&plan.code<=6{return emit_sequence(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,plan.owner,1);}
-    if plan.code==3{
-        let count:u64=sequence_count(&s,&symbols,&sigs,plan.owner);
-        if count==missing()||count>8{return pack_status(202,plan.arg_start,plan.arg_end);}
-        if count>1{return emit_sequence(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,plan.owner,count);}
-        return emit_slice(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,plan);
+    if planned_interest(plan.code){
+        let required:CheckResult=effect_scope_requirements(&s,&symbols,&sigs);
+        if required.code!=0{return pack_status(107,required.start,required.end);}
+        let mut emitted:u64=0;
+        if plan.code==1{
+            emitted=emit_pending(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,plan);
+        }else if plan.code>=4&&plan.code<=6{
+            emitted=emit_sequence(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,plan.owner,1);
+        }else{
+            let count:u64=sequence_count(&s,&symbols,&sigs,plan.owner);
+            if count==missing()||count>8{return pack_status(202,plan.arg_start,plan.arg_end);}
+            if count>1{emitted=emit_sequence(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,plan.owner,count);}
+            else{emitted=emit_slice(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,plan);}
+        }
+        return finish_effect_requirements(required,&out,&states,emitted);
     }
     if !emit_header(&s,&layout,&sigs,&mut out){return 102;}
     let bodies:u64=begin_section(&mut out,10);
@@ -666,7 +765,7 @@ pub fn compile_prepared(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals
 // code generation is admitted on this exact root-statement proof path.
 pub fn compile_prepared_with_proofs(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,proofs:&mut Block)->u64{
     if length(&symbols)==0||length(&sigs)==0||length(&locals)!=0||length(&states)!=0||length(&decls)!=0||length(&code)!=0||length(&out)!=0||length(&proofs)!=0||host_count(&sigs)!=0{return 107;}
-    let evidence:CheckResult=statement_proof_words(&s,&sigs);
+    let evidence:CheckResult=statement_proof_words(&s,&symbols,&sigs);
     if evidence.code!=0||evidence.value==0{return pack_status(107,evidence.start,evidence.end);}
     if !emit_header(&s,&layout,&sigs,&mut out){return 102;}
     let bodies:u64=begin_section(&mut out,10);let count:u64=callable_count(&sigs);

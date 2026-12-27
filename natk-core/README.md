@@ -1888,3 +1888,49 @@ for selected Ready after a true wait was 236→176 bytes,
 selected Pending after a true wait was 235→215 bytes, and named
 selected Ready after two true waits was 287→227 bytes. All three
 validate and execute their real remaining interests and return 43.
+
+### Exact hard effect requirements on the closed executable root
+
+The finite scalar effect compiler now accepts the supported hard
+requirements on the entire executable root, including a closed named
+tail chain whose other functions carry no requirements. Parsing
+distinguishes 18 property bits (21 accepted spellings) rather than
+discarding the effect category. Existing pure/direct parser and
+statement proof masks retain their original meaning.
+
+After successful exact emission, the independent verifier reidentifies
+the **final** module as the exact fused Ready one-function interface,
+the exact legacy direct Pending interface, a single nonterminal slice
+with its width and types derived from actual bytes, or an exact finite
+sequence with its actual defined-function count. It checks the entire
+artifact's known import/export and protocol shape again, then decodes
+every actual body instruction and immediate for operation evidence.
+An unfamiliar or malformed artifact never establishes absence.
+
+A specialized pure Ready result proves the supported physical and
+semantic absence properties. In an actual Pending artifact, the
+guest-only memory, allocation, global and dispatch absence requirements
+can be proved from its verified genuinely memoryless protocol; logical
+allocation through the opaque host effect remains unknown. Actual
+begin/resume is retained even when zero scalar lanes are captured: this
+retains the supported suspension/save/restore/state-transition
+requirements, rather than pretending the token itself vanished.
+Branch and computation checks refer to the retained actual final
+operations, not which arm happened to run in one test. Any retained hard
+requirement returns status detail 106; unknown hard evidence returns
+107. Both include the original attribute span and prevent publication.
+The source scope cannot be widened to an unrelated leaf or a marked
+statement in the finite effect path. Warning expectations are not yet
+a supported output channel and are explicitly rejected rather than
+silently treated as successful proof.
+
+The 697,512-byte, 23-unit bundle (SHA-256
+`a822810cbe578d31def947005030b646d999aba2b0f720bba51426ec1fe9e4b6`)
+produced identical 257,279-byte stage1/2/3 artifacts, SHA-256
+`aa6463bbcd1164b10a6e4077f263a9870393691bb68f51333041f638a15db243`.
+Forty-three independent positive and eighteen negative inputs were
+verified in each stage, including hard selected Ready and Pending
+assertions, retained async-save evidence, unknown logical allocation,
+and a retained dynamic branch. The independently generated raw Wasm
+proof tests distinguish decoded operation masks 0, 1, 3, 13 and 15,
+rather than counting branch-looking immediate bytes.
