@@ -69,6 +69,7 @@ struct EnumDef<'src> {
     name: &'src str,
     variants: Vec<(&'src str, ScalarType)>,
     try_tags: Option<(usize, usize)>,
+    noncopy: bool,
 }
 fn scalar(ty: &Spanned<Type<'_>>, enums: &[EnumDef<'_>]) -> CResult<ScalarType> {
     match ty.value {
@@ -186,6 +187,7 @@ fn literal_u64(raw: &str, span: Span) -> CResult<u64> {
 struct Signature {
     index: u32,
     parameters: Vec<ScalarType>,
+    refs: Vec<Option<bool>>,
     result: ScalarType,
 }
 #[derive(Debug, Clone, Copy)]
@@ -193,6 +195,8 @@ struct Binding {
     index: u32,
     ty: ScalarType,
     mutable: bool,
+    moved: bool,
+    borrowed: Option<bool>,
 }
 struct Body<'src, 'sig> {
     signatures: &'sig HashMap<&'src str, Signature>,
@@ -200,6 +204,8 @@ struct Body<'src, 'sig> {
     scopes: Vec<HashMap<&'src str, Binding>>,
     locals: Vec<ValType>,
     params: u32,
+    returned_owners: Vec<(u32, ScalarType)>,
+    active_transfers: usize,
     code: Vec<I<'static>>,
     scratch: Option<(u32, u32)>,
     depth: u32,
@@ -218,6 +224,8 @@ impl<'src, 'sig> Body<'src, 'sig> {
             scopes: vec![HashMap::new()],
             locals: Vec::new(),
             params: 0,
+            returned_owners: Vec::new(),
+            active_transfers: 0,
             code: Vec::new(),
             scratch: None,
             depth: 0,
@@ -299,8 +307,54 @@ impl<'src, 'sig> Body<'src, 'sig> {
             pair
         }
     }
-    fn lookup(&self, name: &str, span: Span) -> CResult<Binding> {
+    fn noncopy(&self, ty: ScalarType) -> bool {
+        matches!(ty,ScalarType::Enum(id) if self.enums[id as usize].noncopy)
+    }
+    fn live_owned(&self, b: &Binding) -> bool {
+        self.noncopy(b.ty) && !b.moved && b.borrowed.is_none()
+    }
+    fn no_live_owned(&self, span: Span) -> CResult<()> {
+        if self
+            .scopes
+            .iter()
+            .flat_map(|s| s.values())
+            .any(|b| self.live_owned(b))
+        {
+            return fail(
+                span,
+                "live nonCopy owner: consume or return explicitly; branch-sensitive ownership not yet supported",
+            );
+        }
+        Ok(())
+    }
+    fn finish_scope(&self, span: Span) -> CResult<()> {
+        if self
+            .scopes
+            .last()
+            .unwrap()
+            .values()
+            .any(|b| self.live_owned(b))
+        {
+            return fail(span, "unconsumed nonCopy owner at scope exit");
+        }
+        Ok(())
+    }
+    fn append_owners(&mut self) {
+        for (i, ty) in self.returned_owners.clone() {
+            self.load(i, ty);
+        }
+    }
+    fn set_moved(&mut self, name: &str, moved: bool) {
         self.scopes
+            .iter_mut()
+            .rev()
+            .find_map(|s| s.get_mut(name))
+            .unwrap()
+            .moved = moved;
+    }
+    fn lookup(&self, name: &str, span: Span) -> CResult<Binding> {
+        let binding = self
+            .scopes
             .iter()
             .rev()
             .find_map(|s| s.get(name).copied())
@@ -308,7 +362,26 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 phase: Phase::Type,
                 span,
                 message: format!("unknown binding {name}"),
-            })
+            })?;
+        if binding.moved {
+            return fail(span, "use of moved or currently transferred owner");
+        }
+        Ok(binding)
+    }
+    fn projection(&self, value: &Spanned<Expr<'src>>, field: &str) -> CResult<Binding> {
+        let Expr::Name(name) = value.value else {
+            return fail(value.span, "projection requires named owner");
+        };
+        let b = self.lookup(name, value.span)?;
+        if field != "payload"
+            || !matches!(b.ty,ScalarType::Enum(id) if self.enums[id as usize].noncopy && self.enums[id as usize].variants.len()==1 && self.enums[id as usize].variants[0].1==ScalarType::U64)
+        {
+            return fail(
+                value.span,
+                "projection limited to single-variant nonCopy u64 payload",
+            );
+        }
+        Ok(b)
     }
     fn bind(&mut self, name: &Spanned<&'src str>, binding: Binding) -> CResult<()> {
         let scope = self.scopes.last_mut().unwrap();
@@ -351,6 +424,10 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 })
             }
             Expr::Try(operand) => Some(self.try_info(operand)?.3),
+            Expr::Member { value, name } => {
+                self.projection(value, name.value)?;
+                Some(ScalarType::U64)
+            }
             Expr::Unary { op, operand } => match op {
                 UnaryOp::Neg | UnaryOp::Not | UnaryOp::BitNot => self.known(operand)?,
                 _ => return fail(expr.span, "ownership/reference lowering not implemented"),
@@ -414,7 +491,17 @@ impl<'src, 'sig> Body<'src, 'sig> {
             }
             Expr::Name(name) => {
                 let b = self.lookup(name, node.span)?;
+                if self.noncopy(b.ty) {
+                    if b.borrowed.is_some() {
+                        return fail(node.span, "borrowed owner cannot be consumed");
+                    }
+                    self.set_moved(name, true);
+                }
                 self.load(b.index, b.ty);
+            }
+            Expr::Member { value, name } => {
+                let b = self.projection(value, name.value)?;
+                self.push(I::LocalGet(b.index + 1));
             }
             Expr::Path { namespace, name } => {
                 let (_, tag, payload) = self.enum_variant(namespace, name.value, node.span)?;
@@ -427,6 +514,10 @@ impl<'src, 'sig> Body<'src, 'sig> {
             Expr::Try(operand) => {
                 let (enum_ty, _, error, payload) = self.try_info(operand)?;
                 self.expr(operand, Some(enum_ty))?;
+                self.no_live_owned(node.span)?;
+                if self.active_transfers != 0 {
+                    return fail(node.span, "? cannot abandon a transferred owner");
+                }
                 let local = self.fresh_local(enum_ty);
                 self.store(local, enum_ty);
                 self.push(I::LocalGet(local));
@@ -434,6 +525,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 self.push(I::I64Eq);
                 self.push(I::If(BlockType::Empty));
                 self.load(local, enum_ty);
+                self.append_owners();
                 self.push(I::Return);
                 self.push(I::End);
                 if payload != ScalarType::Unit {
@@ -461,10 +553,43 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 if sig.parameters.len() != arguments.len() {
                     return fail(node.span, "wrong argument count");
                 }
-                for (arg, arg_ty) in arguments.iter().zip(&sig.parameters) {
-                    self.expr(arg, Some(*arg_ty))?;
+                let mut returned = Vec::new();
+                for ((arg, arg_ty), mode) in arguments.iter().zip(&sig.parameters).zip(&sig.refs) {
+                    if let Some(mutable) = mode {
+                        let Expr::Unary { op, operand } = &arg.value else {
+                            return fail(arg.span, "owner roundtrip requires explicit & or &mut");
+                        };
+                        if *op
+                            != if *mutable {
+                                UnaryOp::RefMut
+                            } else {
+                                UnaryOp::Ref
+                            }
+                        {
+                            return fail(arg.span, "owner loan mode mismatch");
+                        }
+                        let Expr::Name(name) = operand.value else {
+                            return fail(arg.span, "owner roundtrip requires named owner");
+                        };
+                        let b = self.lookup(name, arg.span)?;
+                        require_type(arg.span, b.ty, *arg_ty)?;
+                        if *mutable && !b.mutable {
+                            return fail(arg.span, "mutable transfer requires mutable owner");
+                        }
+                        self.load(b.index, b.ty);
+                        self.set_moved(name, true);
+                        self.active_transfers += 1;
+                        returned.push((name, b));
+                    } else {
+                        self.expr(arg, Some(*arg_ty))?;
+                    }
                 }
                 self.push(I::Call(sig.index));
+                for (name, b) in returned.into_iter().rev() {
+                    self.store(b.index, b.ty);
+                    self.set_moved(name, false);
+                    self.active_transfers -= 1;
+                }
             }
             Expr::Unary { op, operand } => {
                 self.expr(operand, Some(ty))?;
@@ -504,6 +629,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
     ) -> CResult<()> {
         use BinaryOp::*;
         if matches!(op, And | Or) {
+            self.no_live_owned(span)?;
             require_type(span, result, ScalarType::Bool)?;
             self.expr(lhs, Some(ScalarType::Bool))?;
             self.push(I::If(BlockType::Result(ValType::I32)));
@@ -653,11 +779,24 @@ impl<'src, 'sig> Body<'src, 'sig> {
                     index: self.fresh_local(actual),
                     ty: actual,
                     mutable: *mutable,
+                    moved: false,
+                    borrowed: None,
                 };
                 self.store(binding.index, binding.ty);
                 self.bind(name, binding)?;
             }
             Statement::Assign { target, value } => {
+                if let Expr::Member { value: owner, name } = &target.value {
+                    let b = self.projection(owner, name.value)?;
+                    if !b.mutable {
+                        return fail(target.span, "readonly payload cannot be mutated");
+                    }
+                    self.expr(value, Some(ScalarType::U64))?;
+                    // RHS cannot consume the projected owner.
+                    self.projection(owner, name.value)?;
+                    self.push(I::LocalSet(b.index + 1));
+                    return Ok(false);
+                }
                 let Expr::Name(name) = target.value else {
                     return fail(target.span, "only named local assignments supported");
                 };
@@ -665,11 +804,17 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 if !bind.mutable {
                     return fail(target.span, "assignment to immutable binding");
                 }
+                if self.noncopy(bind.ty) {
+                    return fail(target.span, "cannot replace a live nonCopy owner");
+                }
                 self.expr(value, Some(bind.ty))?;
                 self.store(bind.index, bind.ty);
             }
             Statement::Expr(expr) => {
                 let ty = self.expr(expr, None)?;
+                if self.noncopy(ty) {
+                    return fail(expr.span, "cannot discard nonCopy owner");
+                }
                 self.discard(ty);
             }
             Statement::Return(value) => {
@@ -681,10 +826,13 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 } else {
                     require_type(span, ScalarType::Unit, expected)?;
                 }
+                self.no_live_owned(span)?;
+                self.append_owners();
                 self.push(I::Return);
                 return Ok(true);
             }
             Statement::Break | Statement::Continue => {
+                self.no_live_owned(span)?;
                 let Some(&loop_depth) = self.loops.last() else {
                     return fail(span, "break/continue outside a loop");
                 };
@@ -697,6 +845,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 let ScalarType::Enum(id) = ty else {
                     return fail(value.span, "match requires a nominal enum");
                 };
+                self.no_live_owned(span)?;
                 let count = self.enums[id as usize].variants.len();
                 let local = self.fresh_local(ty);
                 self.store(local, ty);
@@ -733,6 +882,8 @@ impl<'src, 'sig> Body<'src, 'sig> {
                                 index,
                                 ty: payload,
                                 mutable: false,
+                                moved: false,
+                                borrowed: None,
                             },
                         )?;
                     }
@@ -748,6 +899,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
             }
             Statement::Block(block) => return self.block(block, None),
             Statement::While { condition, body } => {
+                self.no_live_owned(span)?;
                 self.push(I::Block(BlockType::Empty));
                 self.push(I::Loop(BlockType::Empty));
                 self.depth += 2;
@@ -767,6 +919,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 then_block,
                 otherwise,
             } => {
+                self.no_live_owned(span)?;
                 self.expr(condition, Some(ScalarType::Bool))?;
                 self.push(I::If(BlockType::Empty));
                 self.depth += 1;
@@ -793,6 +946,9 @@ impl<'src, 'sig> Body<'src, 'sig> {
         if let Some(expr) = &block.value.tail {
             let ty = self.expr(expr, result)?;
             if result.is_none() {
+                if self.noncopy(ty) {
+                    return fail(expr.span, "cannot discard nonCopy owner");
+                }
                 self.discard(ty);
             }
         } else if let Some(ty) = result
@@ -807,6 +963,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
             // Structured Wasm validation need not infer both if paths return.
             self.push(I::Unreachable);
         }
+        self.finish_scope(block.span)?;
         self.scopes.pop();
         Ok(terminates)
     }
@@ -835,12 +992,19 @@ fn lower_function<'src>(
             Binding {
                 index: offset,
                 ty: sig.parameters[index],
-                mutable: false,
+                mutable: sig.refs[index] == Some(true),
+                moved: false,
+                borrowed: sig.refs[index],
             },
         )?;
+        if sig.refs[index].is_some() {
+            body.returned_owners.push((offset, sig.parameters[index]));
+        }
         offset += sig.parameters[index].layout().len() as u32;
     }
     body.block(&function.body, Some(sig.result))?;
+    body.no_live_owned(function.body.span)?;
+    body.append_owners();
     Ok(body.finish())
 }
 fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
@@ -873,7 +1037,13 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
                 return fail(item.span, "empty enums unsupported");
             }
             let mut try_tags = None;
+            let mut noncopy = false;
             for attr in &e.attributes {
+                if attr.value.name.value == "noncopy" && attr.value.arguments.is_empty() && !noncopy
+                {
+                    noncopy = true;
+                    continue;
+                }
                 if attr.value.name.value != "try"
                     || attr.value.arguments.len() != 2
                     || try_tags.is_some()
@@ -896,10 +1066,17 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
                 }
                 try_tags = Some((a, b));
             }
+            if noncopy && try_tags.is_some() {
+                return fail(
+                    item.span,
+                    "Try enum ownership protocol not yet supported for nonCopy payload",
+                );
+            }
             enums.push(EnumDef {
                 name: e.name.value,
                 variants,
                 try_tags,
+                noncopy,
             });
         }
     }
@@ -917,11 +1094,19 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
                 "top-level executable statements are unsupported; put them in fn main",
             );
         };
-        let parameters = f
-            .parameters
-            .iter()
-            .map(|p| scalar(&p.value.ty, &enums))
-            .collect::<CResult<Vec<_>>>()?;
+        let mut refs = Vec::new();
+        let mut parameters = Vec::new();
+        for p in &f.parameters {
+            let (ty, mode) = match &p.value.ty.value {
+                Type::Reference { mutable, inner } => (scalar(inner, &enums)?, Some(*mutable)),
+                _ => (scalar(&p.value.ty, &enums)?, None),
+            };
+            if mode.is_some() && !matches!(ty,ScalarType::Enum(id) if enums[id as usize].noncopy) {
+                return fail(p.span, "owner roundtrip limited to explicit nonCopy enum");
+            }
+            refs.push(mode);
+            parameters.push(ty);
+        }
         let result = f
             .result
             .as_ref()
@@ -932,6 +1117,7 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
         let sig = Signature {
             index,
             parameters,
+            refs,
             result,
         };
         if sigs.contains_key(f.name.value) {
@@ -945,7 +1131,18 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
                 .iter()
                 .flat_map(|p| p.layout().iter().copied())
                 .collect::<Vec<_>>(),
-            sig.result.layout().iter().copied(),
+            sig.result
+                .layout()
+                .iter()
+                .copied()
+                .chain(
+                    sig.parameters
+                        .iter()
+                        .zip(&sig.refs)
+                        .filter(|(_, m)| m.is_some())
+                        .flat_map(|(t, _)| t.layout().iter().copied()),
+                )
+                .collect::<Vec<_>>(),
         );
         funcs.function(index);
         sigs.insert(f.name.value, sig);
@@ -1012,7 +1209,7 @@ pub fn verify_memoryless(bytes: &[u8]) -> Result<(), String> {
                         .chain(ty.results())
                         .copied()
                         .all(allowed_type)
-                        || ty.results().len() > 3
+                        || ty.results().len() > 16
                     {
                         return Err(
                             "non-scalar Wasm signature is outside the verified subset".into()

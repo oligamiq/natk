@@ -180,3 +180,20 @@ No dynamic String, guest data/memory, ambient allocator, or host handle.
 This finite sample representation is not the normative general string API.
 `examples/codes/string.nk` tests a value returned through a typed call;
 output in its example runner is display of the returned value, not guest I/O.
+
+### Stage 3: bounded owner roundtrip
+
+`examples/codes/ownership.nk` uses an explicitly nonCopy nominal enum
+(`#[noncopy]`, provisional spelling). By-value use moves the owner; explicit
+match consumes it. A function parameter of `&T` or `&mut T` accepts a named
+owner with the matching explicit call argument; lowering passes the whole
+scalar owner and returns it once, together with the function result. The
+caller reinstates the owner only after the call. There are no guest pointers.
+The single-variant u64 payload projection is provisional, with writes
+permitted only for mutable owners. Duplicate/consumed/overwritten/abandoned
+owners, mutable transfer of readonly owners, and aliasing two borrowed
+parameters are rejected. This is a deliberately conservative subset: any
+live by-value nonCopy owner across a branch, loop, early residual exit, or
+scope exit is rejected rather than unsoundly assuming branch-sensitive joins.
+General Drop/MustSettle, arbitrary field borrowing and aggregate ownership
+remain unimplemented; nonCopy in this subset requires explicit consumption.
