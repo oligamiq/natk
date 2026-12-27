@@ -51,7 +51,7 @@ fn invalid_p2_source_is_rejected() {
     for src in [
         "fn main()->u64{return 42;}".to_owned(),
         SOURCE.replace("await ", ""),
-        SOURCE.replace("let mut out", "let out"),
+        SOURCE.replace("stdout()?", "stdout()"),
         SOURCE.replace("Hello, world!", "12345678901234567"),
     ] {
         assert!(compile_wasi_p2(&src).is_err(), "{src}");
@@ -60,6 +60,9 @@ fn invalid_p2_source_is_rejected() {
 
 #[test]
 fn actual_lowered_core_permit_wait_flush_and_resource_settlement() {
+    guest_permit_scenarios(false);
+}
+fn guest_permit_scenarios(empty: bool) {
     use wasmi::{Caller, Config, Engine, Linker, Memory, Module, Store};
     #[derive(Default)]
     struct State {
@@ -98,7 +101,12 @@ fn actual_lowered_core_permit_wait_flush_and_resource_settlement() {
         }
         memory.write(ctx, ptr as usize, &data).unwrap();
     }
-    let art = compile_wasi_p2(SOURCE).unwrap();
+    let source = if empty {
+        SOURCE.replace("Hello, world!\\n", "")
+    } else {
+        SOURCE.to_owned()
+    };
+    let art = compile_wasi_p2(&source).unwrap();
     let modules: Vec<_> = Parser::new(0)
         .parse_all(art.wasm())
         .filter_map(|p| match p.unwrap() {
@@ -109,32 +117,39 @@ fn actual_lowered_core_permit_wait_flush_and_resource_settlement() {
         })
         .collect();
     assert_eq!(modules.len(), 2);
-    for (permits, fail_write, fail_flush, expected, failed, polls, flushes, error_drops) in [
-        (
-            vec![0, 3, 2, 9],
-            None,
-            false,
-            b"Hello, world!\n".as_slice(),
-            0,
-            1,
-            1,
-            0,
-        ),
-        (vec![3, -1], None, false, b"Hel".as_slice(), 1, 0, 0, 1),
-        (vec![3, 11], Some(2), false, b"Hel".as_slice(), 1, 0, 0, 1),
-        (
-            vec![14],
-            None,
-            true,
-            b"Hello, world!\n".as_slice(),
-            1,
-            0,
-            1,
-            1,
-        ),
-        (vec![3, -2], None, false, b"Hel".as_slice(), 1, 0, 0, 0),
-        (vec![0, 0], None, false, b"".as_slice(), 1, 1, 1, 0),
-    ] {
+    let scenarios = if empty {
+        vec![(vec![], None, false, b"".as_slice(), 0, 0, 0, 0)]
+    } else {
+        vec![
+            (
+                vec![0, 3, 2, 9],
+                None,
+                false,
+                b"Hello, world!\n".as_slice(),
+                0,
+                1,
+                1,
+                0,
+            ),
+            (vec![3, -1], None, false, b"Hel".as_slice(), 1, 0, 0, 1),
+            (vec![3, 11], Some(2), false, b"Hel".as_slice(), 1, 0, 0, 1),
+            (
+                vec![14],
+                None,
+                true,
+                b"Hello, world!\n".as_slice(),
+                1,
+                0,
+                1,
+                1,
+            ),
+            (vec![3, -2], None, false, b"Hel".as_slice(), 1, 0, 0, 0),
+            (vec![0, 0], None, false, b"".as_slice(), 1, 1, 1, 0),
+        ]
+    };
+    for (permits, fail_write, fail_flush, expected, failed, polls, flushes, error_drops) in
+        scenarios
+    {
         let mut config = Config::default();
         config.consume_fuel(true);
         let engine = Engine::new(&config);
@@ -314,9 +329,7 @@ fn real_p2_default_run_output_and_failure() {
     for (src, expected) in [
         (SOURCE.to_owned(), b"Hello, world!\n".to_vec()),
         (
-            SOURCE
-                .replace("Hello, world!", "竹")
-                .replace("Ok, Err(u64)", "Err(u64), Ok"),
+            SOURCE.replace("Hello, world!", "竹"),
             "竹\n".as_bytes().to_vec(),
         ),
         (SOURCE.replace("Hello, world!\\n", ""), vec![]),
@@ -370,28 +383,5 @@ fn p2_and_p1_p3_core_profiles_do_not_validate_as_each_other() {
 
 #[test]
 fn empty_p2_source_uses_no_write_permit_or_flush() {
-    // Verify the compiler specializes the known empty input to an early
-    // success before check/write/flush in the actual core body.
-    let art = compile_wasi_p2(&SOURCE.replace("Hello, world!\\n", "")).unwrap();
-    let mut early_return = false;
-    for p in Parser::new(0).parse_all(art.wasm()) {
-        if let Payload::CodeSectionEntry(body) = p.unwrap() {
-            let ops: Vec<_> = body
-                .get_operators_reader()
-                .unwrap()
-                .into_iter()
-                .map(Result::unwrap)
-                .collect();
-            if matches!(
-                ops.as_slice(),
-                [
-                    wasmparser::Operator::I32Const { value: 0 },
-                    wasmparser::Operator::End
-                ]
-            ) {
-                early_return = true;
-            }
-        }
-    }
-    assert!(early_return, "empty operation must omit write/flush body");
+    guest_permit_scenarios(true);
 }

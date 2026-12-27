@@ -1,8 +1,8 @@
-#[try(Ok, Err)]
-enum IoResult { Ok, Err(u64) }
+use core::result::IoResult;
+use std::io::stdout;
+use std::io::write_all;
 
 async fn main() -> IoResult {
-    let mut out = io::stdout()?;
-    (await out.write_all("Hello, world!\n"))?;
-    return IoResult::Ok;
+    let out = stdout()?;
+    return await write_all(out, "Hello, world!\n");
 }

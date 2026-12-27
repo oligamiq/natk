@@ -155,9 +155,7 @@ fn real_p1_default_run_output_and_failure() {
     for (src, expected) in [
         (SOURCE.to_owned(), b"Hello, world!\n".to_vec()),
         (
-            SOURCE
-                .replace("Hello, world!", "竹")
-                .replace("Ok, Err(u64)", "Err(u64), Ok"),
+            SOURCE.replace("Hello, world!", "竹"),
             "竹\n".as_bytes().to_vec(),
         ),
         (SOURCE.replace("Hello, world!\\n", ""), vec![]),

@@ -27,7 +27,7 @@ fn p3_target_rejects_unsupported_or_invalid_programs() {
         "fn main()->u64{return 42;}".to_string(),
         SOURCE.replace("async fn", "fn"),
         SOURCE.replace("await ", ""),
-        SOURCE.replace("let mut out", "let out"),
+        SOURCE.replace("stdout()?", "stdout()"),
         SOURCE.replace("Hello, world!", "12345678901234567"),
     ] {
         assert!(compile_wasi_p3(&src).is_err(), "{src}");
@@ -92,10 +92,7 @@ fn real_wasmtime_default_run_variable_output_and_error() {
     for (src, expected) in [
         (SOURCE.to_owned(), b"Hello, world!\n".to_vec()),
         (
-            SOURCE
-                .replace("Hello, world!", "竹")
-                .replace("IoResult", "Outcome")
-                .replace("Ok, Err(u64)", "Err(u64), Ok"),
+            SOURCE.replace("Hello, world!", "竹"),
             "竹\n".as_bytes().to_vec(),
         ),
         (SOURCE.replace("Hello, world!\\n", ""), vec![]),

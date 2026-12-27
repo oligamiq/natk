@@ -26,8 +26,11 @@ fn rejects_sync_unsettled_and_unsupported_source() {
     for src in [
         src.replace("async fn", "fn"),
         src.replace("await ", ""),
-        src.replace("let mut out", "let out"),
-        src.replace("return IoResult::Ok;", "return IoResult::Err(1);"),
+        src.replace("stdout()?", "stdout()"),
+        src.replace(
+            "return await write_all(out, \"Hello, world!\\n\");",
+            "return IoResult::Ok;",
+        ),
         src.replace("Hello, world!", "12345678901234567"),
     ] {
         assert!(compile(&src).is_err(), "{src}");
@@ -131,10 +134,21 @@ fn actual_guest_output_partial_progress_and_settlement() {
 #[test]
 fn output_content_and_result_tags_come_from_the_source() {
     let src = SRC
-        .replace("IoResult", "Outcome")
-        .replace("Ok, Err(u64)", "Err(u64), Ok")
+        .replace(
+            "use core::result::IoResult;",
+            "use core::result::IoResult as Outcome;",
+        )
+        .replace("-> IoResult", "-> Outcome")
         .replace("Hello, world!", "竹");
-    let art = compile(&src).unwrap();
+    let source = include_str!("../../library/core/result.nk")
+        .replace("IoResult { Ok, Err(u64) }", "IoResult { Err(u64), Ok }");
+    let mut modules = natk_core::STANDARD_MODULES.to_vec();
+    modules
+        .iter_mut()
+        .find(|m| m.path == "core::result")
+        .unwrap()
+        .source = &source;
+    let art = natk_core::compile_with_modules(&src, &modules).unwrap();
     let observed = Observed::default();
     let (value, _) =
         execute_with_output(&art, 100_000, Some(Box::new(sink(&observed))), flags()).unwrap();

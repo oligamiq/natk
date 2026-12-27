@@ -8,10 +8,32 @@ pub struct SourceModule<'src> {
     pub path: &'src str,
     pub source: &'src str,
 }
-pub const STANDARD_MODULES: &[SourceModule<'static>] = &[SourceModule {
-    path: "core::result",
-    source: include_str!("../../library/core/result.nk"),
-}];
+pub const STANDARD_MODULES: &[SourceModule<'static>] = &[
+    SourceModule {
+        path: "core::result",
+        source: include_str!("../../library/core/result.nk"),
+    },
+    SourceModule {
+        path: "std::io::error",
+        source: include_str!("../../library/std/io/error.nk"),
+    },
+    SourceModule {
+        path: "std::io::buffer",
+        source: include_str!("../../library/std/io/buffer.nk"),
+    },
+    SourceModule {
+        path: "std::io::stdio",
+        source: include_str!("../../library/std/io/stdio.nk"),
+    },
+    SourceModule {
+        path: "std::io::writer",
+        source: include_str!("../../library/std/io/writer.nk"),
+    },
+    SourceModule {
+        path: "std::io",
+        source: include_str!("../../library/std/io/mod.nk"),
+    },
+];
 fn error(span: Span, message: impl Into<String>) -> Vec<Diagnostic> {
     vec![Diagnostic {
         phase: Phase::Resolve,
@@ -105,6 +127,8 @@ pub(crate) fn with_linked<R>(
             let (name, public, kind) = match &item.value {
                 Item::Function(f) => (f.name.value, f.public, Kind::Function),
                 Item::Enum(e) => (e.name.value, e.public, Kind::Type),
+                Item::Resource(r) => (r.name.value, r.public, Kind::Type),
+                Item::Host(h) => (h.name.value, h.public, Kind::Function),
                 Item::Statement(_) if idx != 0 => {
                     return Err(error(
                         item.span,
@@ -167,6 +191,28 @@ pub(crate) fn with_linked<R>(
         for mut item in unit.items.drain(..) {
             match &mut item.value {
                 Item::Use(_) => continue,
+                Item::Resource(r) => {
+                    r.name.value = resolver.lookup(r.name.value, Kind::Type).unwrap()
+                }
+                Item::Host(h) => {
+                    h.name.value = resolver.lookup(h.name.value, Kind::Function).unwrap();
+                    for p in &mut h.parameters {
+                        resolver.ty(&mut p.value.ty);
+                    }
+                    if let Some(result) = &mut h.result {
+                        resolver.ty(result);
+                    }
+                    for attr in &mut h.attributes {
+                        if attr.value.name.value == "host" && attr.value.arguments.len() == 2 {
+                            let callback = &mut attr.value.arguments[1];
+                            if let Some(f) = resolver.lookup(callback.value, Kind::Function) {
+                                callback.value = f;
+                            } else {
+                                resolver.unresolved(callback.span, callback.value);
+                            }
+                        }
+                    }
+                }
                 Item::Function(f) => {
                     f.name.value = resolver.lookup(f.name.value, Kind::Function).unwrap();
                     let mut scope = vec![HashSet::new()];

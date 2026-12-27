@@ -25,13 +25,14 @@
       (i32.or
         (i32.ne (i32.load16_u (i32.const 88)) (i32.const 0))
         (i32.ne (i32.load8_u (i32.const 90)) (i32.const 2)))))
+  {{POLICY}}
   (func $write-all (result i32)
-    (local $sent i32) (local $errno i32) (local $count i32) (local $retried i32)
+    (local $sent i32) (local $errno i32) (local $count i32) (local $retried i32) {{P1_LOCALS}}
     (block $done
       (loop $again
-        (br_if $done (i32.eq (local.get $sent) (i32.const {{LEN}})))
+        {{P1_NEXT}}
         (i32.store (i32.const 16) (local.get $sent))
-        (i32.store (i32.const 20) (i32.sub (i32.const {{LEN}}) (local.get $sent)))
+        (i32.store (i32.const 20) {{P1_COUNT}})
         (i32.store (i32.const 24) (i32.const 0))
         (local.set $errno (call $write (i32.const 1) (i32.const 16) (i32.const 1) (i32.const 24)))
         (if (i32.eq (local.get $errno) (i32.const 6))
@@ -46,7 +47,7 @@
         (if (local.get $errno) (then (return (i32.const 1))))
         (local.set $count (i32.load (i32.const 24)))
         (if (i32.or (i32.eqz (local.get $count))
-                (i32.gt_u (local.get $count) (i32.sub (i32.const {{LEN}}) (local.get $sent))))
+                (i32.gt_u (local.get $count) {{P1_COUNT}}))
           (then (return (i32.const 1))))
         (local.set $sent (i32.add (local.get $sent) (local.get $count)))
         (local.set $retried (i32.const 0))

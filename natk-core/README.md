@@ -453,3 +453,64 @@ modules cannot contain top-level executable statements. Public reexports,
 wildcards, package loading and complete generic types remain unsupported.
 Run `examples/codes/imported-result.nk` to execute an actual imported
 ordinary Result module under the existing Core target.
+
+## Current standard library stdout entry
+
+The current `examples/codes/hello-world.nk` imports ordinary natk source:
+
+```rust
+use core::result::IoResult;
+use std::io::stdout;
+use std::io::write_all;
+
+async fn main() -> IoResult {
+    let out = stdout()?;
+    return await write_all(out, "Hello, world!\n");
+}
+```
+
+The former direct `io::stdout()` / `out.write_all(...)` prototype is
+historical only (`hello-world-legacy.nk`); its dedicated AST recognizer has
+been removed and that historical source is rejected by the current compiler.
+The earlier stage-6/P1/P2/P3 descriptions record the ABI progression; the
+source-level entry and transfer loop have now been replaced by this library.
+No changes to the scalar/Ready/test-Pending compiler.
+
+Library files: `library/core/result.nk` (finite ordinary public nominal
+Result specializations), `library/std/io/mod.nk` (ordinary facade),
+`error.nk` (opaque nonCopy resource and acquisition Result),
+`stdio.nk` (ordinary acquisition wrapper over an explicitly declared
+`#[host(stdout_open)] extern fn`), `writer.nk` (ordinary cold terminal
+transfer that consumes the output owner) and `buffer.nk` (typed transfer
+policy). All can be resolved through the same source module registry as user
+libraries. No std-only names privileged by the compiler. Importing explicit
+extern contracts requests the selected target's stdout capability; an unknown
+contract, incorrect signature, owner duplication/abandonment, missing await
+or incompatible residual is rejected.
+
+In this bounded slice a `#[host(stdout_transfer, policy)] extern async fn`
+selects an ordinary typed pure source function `fn(offset:u64,total:u64)->u64`.
+The driver calls the **compiled source policy** after actual accepted progress
+to obtain the next requested byte count. A zero request ends transfer and
+settles the owner. The driver enforces request <= remaining; an invalid
+request produces a typed terminal failure, rather than reading outside the
+explicit buffer. In the Core host runtime, the actual emitted import-free
+policy body is run in an isolated worker-local Wasm instance with bounded
+fuel; the generic driver handles one requested write at a time, accumulates
+actual accepted bytes, and flushes/joins before completion. This does not
+allocate guest linear memory. In the native WASI profiles the actual policy
+function is linked into the generated core module and called in the transfer
+driver. Each target's runtime contains only the concrete ABI operations and
+readiness/settlement machinery (P3 uses its native stream/future callback,
+with seven scalar fields including failure state). No backend computes the
+remaining length as a default substitute for the source policy. Source
+changes to a custom policy demonstrably change accepted write chunks and
+finish position across all four targets. The generic driver has one live
+interest and bounded 16-byte representation, not a general async CFG,
+function-value/generic callback interface, Drop/MustSettle checker, or
+multi-operation I/O scheduler. Core output owner is terminal/consumed;
+general reopen/reuse and file/network/tasks/alloc are not yet implemented.
+The provisional explicit host declaration and policy syntax is not a
+ratification of the general public API. Target selection is explicit with
+`--target core-memoryless|wasi-p1|wasi-p2|wasi-p3`. Runtime implementation
+lives under `runtime/core-wasm` and `runtime/wasi/{p1,p2,p3}`.

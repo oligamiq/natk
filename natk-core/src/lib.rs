@@ -10,7 +10,8 @@ mod parser;
 pub use ast::*;
 pub use compiler::{
     Artifact, AsyncReport, ScalarType, Value, WasiLegacyArtifact, WasiP3Artifact, compile,
-    compile_wasi_p1, compile_wasi_p2, compile_wasi_p3, compile_with_modules, execute,
+    compile_wasi_p1, compile_wasi_p1_with_modules, compile_wasi_p2, compile_wasi_p2_with_modules,
+    compile_wasi_p3, compile_wasi_p3_with_modules, compile_with_modules, execute,
     execute_with_output, execute_with_report, verify_artifact, verify_memoryless, verify_wasi_p1,
     verify_wasi_p2, verify_wasi_p3,
 };

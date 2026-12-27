@@ -262,6 +262,7 @@ where
         .then(ident)
         .then(
             parameter
+                .clone()
                 .separated_by(sym(","))
                 .allow_trailing()
                 .collect()
@@ -314,6 +315,48 @@ where
             }),
             span: e.span(),
         });
+    let resource = kw("pub")
+        .or_not()
+        .then_ignore(kw("resource"))
+        .then(ident)
+        .then_ignore(sym(";"))
+        .map_with(|(public, name), e| Spanned {
+            value: Item::Resource(ResourceDecl {
+                public: public.is_some(),
+                name,
+            }),
+            span: e.span(),
+        });
+    let host = attr
+        .repeated()
+        .collect()
+        .then(kw("pub").or_not())
+        .then_ignore(kw("extern"))
+        .then(kw("async").or_not())
+        .then_ignore(kw("fn"))
+        .then(ident)
+        .then(
+            parameter
+                .separated_by(sym(","))
+                .allow_trailing()
+                .collect()
+                .delimited_by(sym("("), sym(")")),
+        )
+        .then(sym("->").ignore_then(ty.clone()).or_not())
+        .then_ignore(sym(";"))
+        .map_with(
+            |(((((attributes, public), is_async), name), parameters), result), e| Spanned {
+                value: Item::Host(HostDecl {
+                    attributes,
+                    public: public.is_some(),
+                    is_async: is_async.is_some(),
+                    name,
+                    parameters,
+                    result,
+                }),
+                span: e.span(),
+            },
+        );
     let use_decl = kw("use")
         .ignore_then(ident.separated_by(sym("::")).at_least(2).collect())
         .then(kw("as").ignore_then(ident).or_not())
@@ -324,6 +367,8 @@ where
         });
     function
         .or(enum_decl)
+        .or(resource)
+        .or(host)
         .or(use_decl)
         .or(stmt.map(|s| Spanned {
             value: Item::Statement(s.value),

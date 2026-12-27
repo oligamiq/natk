@@ -1,0 +1,13 @@
+use core::result::IoResult;
+use std::io::error::Output;
+use std::io::buffer::remaining;
+
+// Explicit public host primitive contract selects a normal typed source
+// function as its compile-time transfer policy. Ownership is consumed on
+// all outcomes. The selected target performs one requested I/O step at a time.
+#[host(stdout_transfer, remaining)]
+extern async fn transfer(out: Output, text: str16) -> IoResult;
+
+pub async fn write_all(out: Output, text: str16) -> IoResult {
+    return await transfer(out, text);
+}

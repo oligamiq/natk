@@ -1,0 +1,5 @@
+// Ordinary terminal output capability and fallible acquisition result.
+// Output cannot be copied or constructed except through an explicit host declaration.
+pub resource Output;
+#[try(Ok, Err)]
+pub enum OpenResult { Ok(Output), Err(u64) }

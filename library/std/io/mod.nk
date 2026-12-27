@@ -1,0 +1,14 @@
+// Ordinary source facade; no compiler-recognized std namespace.
+use core::result::IoResult;
+use std::io::error::Output;
+use std::io::error::OpenResult;
+use std::io::stdio::stdout as acquire;
+use std::io::writer::write_all as transfer;
+
+pub fn stdout() -> OpenResult {
+    return acquire();
+}
+
+pub async fn write_all(out: Output, text: str16) -> IoResult {
+    return await transfer(out, text);
+}

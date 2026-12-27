@@ -1,0 +1,7 @@
+// Source-defined bounded transfer policy. The driver supplies the actual
+// accepted offset; each request must fit the remaining finite buffer.
+// A request of 0 finishes the transfer and settles its owner.
+pub fn remaining(offset: u64, total: u64) -> u64 {
+    if offset >= total { return 0; }
+    return total - offset;
+}

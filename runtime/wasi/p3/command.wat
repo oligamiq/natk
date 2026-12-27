@@ -62,6 +62,8 @@
     (global $sent (mut i32) (i32.const 0))
     (global $phase (mut i32) (i32.const 0))
     (global $cancelled (mut i32) (i32.const 0))
+    {{P3_GLOBAL}}
+    {{POLICY}}
     ;; Source Result tags are resolved from its ordinary nominal Try declaration.
     ;; Only the unit-result discriminator is observable at the WASI command boundary.
     (func $source-tag (param $failed i32) (result i32)
@@ -78,7 +80,7 @@
       (global.set $future (i32.const 0))
       (if (global.get $set) (then (call $drop-set (global.get $set)) (global.set $set (i32.const 0))))
       (local.set $err (i32.or (i32.ne (local.get $copy) (i32.const 0))
-         (i32.or (i32.ne (global.get $sent) (i32.const {{LEN}})) (i32.ne (i32.load8_u (i32.const 16)) (i32.const 0)))))
+         (i32.or {{P3_FAILED}} (i32.ne (i32.load8_u (i32.const 16)) (i32.const 0)))))
       (global.set $phase (i32.const 0))
       (if (global.get $cancelled)
         (then (call $task-cancel))
@@ -95,28 +97,14 @@
         (then (call $wait (global.get $future)))
         (else (call $finish (local.get $copy)))))
     (func $drive (param $copy i32) (param $event i32) (result i32)
-      (local $count i32)
-      (loop $again
-        (if (local.get $event) (then
-          (local.set $count (i32.shr_u (local.get $copy) (i32.const 4)))
-          (global.set $sent (i32.add (global.get $sent) (local.get $count)))
-          (if (i32.or (i32.ne (i32.and (local.get $copy) (i32.const 15)) (i32.const 0))
-             (i32.eqz (local.get $count)))
-             (then (return (call $start-future))))))
-        (if (i32.ge_u (global.get $sent) (i32.const {{LEN}}))
-          (then (return (call $start-future))))
-        (local.set $copy (call $write (global.get $stream) (global.get $sent) (i32.sub (i32.const {{LEN}}) (global.get $sent))))
-        (if (i32.eq (local.get $copy) (i32.const -1))
-          (then (return (call $wait (global.get $stream)))))
-        (local.set $event (i32.const 1))
-        (br $again))
-      unreachable)
+      {{P3_DRIVE}})
     (func (export "run") (result i32)
       (local $pair i64)
       (call $bp-inc)
       (global.set $phase (i32.const 1))
       (global.set $sent (i32.const 0))
       (global.set $cancelled (i32.const 0))
+      {{P3_RESET}}
       (i32.store8 (i32.const 16) (i32.const 0))
       (local.set $pair (call $new))
       (global.set $stream (i32.wrap_i64 (i64.shr_u (local.get $pair) (i64.const 32))))

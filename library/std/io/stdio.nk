@@ -1,0 +1,7 @@
+use std::io::error::OpenResult;
+#[host(stdout_open)]
+extern fn acquire() -> OpenResult;
+
+pub fn stdout() -> OpenResult {
+    return acquire();
+}

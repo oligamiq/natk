@@ -14,13 +14,14 @@ impl WasiLegacyArtifact {
 
 fn assemble(
     source: &str,
+    registry: &[crate::SourceModule<'_>],
     template: &str,
     target: &str,
     verify: fn(&[u8]) -> Result<(), String>,
 ) -> Result<WasiLegacyArtifact, Vec<Diagnostic>> {
-    let module = crate::parse(source)?;
     let span = (0..source.len()).into();
-    let plan = host_stdout::plan(&module)
+    let plan = crate::modules::with_linked(source, registry, |module| {
+        stdout_effect::stdout_plan(module)
         .unwrap_or_else(|| {
             fail(
                 span,
@@ -29,7 +30,8 @@ fn assemble(
                 ),
             )
         })
-        .map_err(|e| vec![e])?;
+        .map_err(|e| vec![e])
+    })?;
     let error = |message: String| {
         vec![Diagnostic {
             phase: Phase::Verify,
@@ -44,10 +46,10 @@ fn assemble(
     Ok(WasiLegacyArtifact { wasm })
 }
 
-fn emit_template(
+pub(super) fn emit_template(
     assembly: &mut String,
     template: &str,
-    plan: &host_stdout::StdoutPlan,
+    plan: &stdout_effect::StdoutPlan,
 ) -> Result<(), &'static str> {
     let mut rest = template;
     while let Some((prefix, tail)) = rest.split_once("{{") {
@@ -64,10 +66,45 @@ fn emit_template(
             "LEN" => write!(assembly, "{}", plan.len).expect("String write"),
             "OK" => write!(assembly, "{}", plan.ok).expect("String write"),
             "ERR" => write!(assembly, "{}", plan.err).expect("String write"),
-            "P2_WRITE_BODY" if plan.len == 0 => assembly.push_str("(i32.const 0)"),
-            "P2_WRITE_BODY" => {
-                emit_template(assembly, include_str!("wasi_p2_write_body.wat"), plan)?
+            "P2_WRITE_BODY" => emit_template(
+                assembly,
+                include_str!("../../runtime/wasi/p2/write_body.wat"),
+                plan,
+            )?,
+            "POLICY" => assembly.push_str(&plan.policy.wat),
+            "P1_LOCALS" | "P2_LOCALS" => assembly.push_str("(local $requested i64)"),
+            "P1_NEXT" | "P2_NEXT" => {
+                emit_template(
+                    assembly,
+                    "(local.set $requested (call $policy (i64.extend_i32_u (local.get $sent)) (i64.const {{LEN}}))) (br_if $done (i64.eqz (local.get $requested)))",
+                    plan,
+                )?;
+                if key == "P2_NEXT" {
+                    emit_template(
+                        assembly,
+                        "(if (i64.gt_u (local.get $requested) (i64.extend_i32_u (i32.sub (i32.const {{LEN}}) (local.get $sent)))) (then (call $flush (local.get $out) (i32.const 16)) (drop (call $failed-unit)) (return (i32.const 1))))",
+                        plan,
+                    )?;
+                } else {
+                    emit_template(
+                        assembly,
+                        "(if (i64.gt_u (local.get $requested) (i64.extend_i32_u (i32.sub (i32.const {{LEN}}) (local.get $sent)))) (then (return (i32.const 1))))",
+                        plan,
+                    )?;
+                }
             }
+            "P1_COUNT" | "P2_COUNT" => assembly.push_str("(i32.wrap_i64 (local.get $requested))"),
+            "P2_END" => {
+                assembly.push_str("(if (i32.eqz (local.get $sent)) (then (return (i32.const 0))))")
+            }
+            "P3_GLOBAL" => assembly.push_str("(global $failed (mut i32) (i32.const 0))"),
+            "P3_RESET" => assembly.push_str("(global.set $failed (i32.const 0))"),
+            "P3_FAILED" => assembly.push_str("(global.get $failed)"),
+            "P3_DRIVE" => emit_template(
+                assembly,
+                include_str!("../../runtime/wasi/p3/policy_drive.wat"),
+                plan,
+            )?,
             _ => return Err("unknown lowering substitution"),
         }
         rest = next;
@@ -77,9 +114,16 @@ fn emit_template(
 }
 
 pub fn compile_wasi_p1(source: &str) -> Result<WasiLegacyArtifact, Vec<Diagnostic>> {
+    compile_wasi_p1_with_modules(source, crate::STANDARD_MODULES)
+}
+pub fn compile_wasi_p1_with_modules(
+    source: &str,
+    registry: &[crate::SourceModule<'_>],
+) -> Result<WasiLegacyArtifact, Vec<Diagnostic>> {
     assemble(
         source,
-        include_str!("wasi_p1_command.wat"),
+        registry,
+        include_str!("../../runtime/wasi/p1/command.wat"),
         "WASI P1",
         verify_wasi_p1,
     )
@@ -156,7 +200,27 @@ pub fn verify_wasi_p1(bytes: &[u8]) -> Result<(), String> {
                 }
                 for op in body.get_operators_reader().map_err(|e| e.to_string())? {
                     match op.map_err(|e| e.to_string())? {
-                        O::I32Const { .. }
+                        O::I64Add
+                        | O::I64Sub
+                        | O::I64Mul
+                        | O::I64DivU
+                        | O::I64RemU
+                        | O::I64Eq
+                        | O::I64Eqz
+                        | O::I64GtU
+                        | O::I64GeU
+                        | O::I64LtU
+                        | O::I64LeU
+                        | O::I64And
+                        | O::I64Or
+                        | O::I64Xor
+                        | O::I64Shl
+                        | O::I64ShrU
+                        | O::I32And
+                        | O::I32WrapI64
+                        | O::I64ExtendI32U
+                        | O::Drop
+                        | O::I32Const { .. }
                         | O::I64Const { .. }
                         | O::LocalGet { .. }
                         | O::LocalSet { .. }
@@ -213,7 +277,7 @@ pub fn verify_wasi_p1(bytes: &[u8]) -> Result<(), String> {
             ]
         || memory != 1
         || data != 1
-        || funcs != 4
+        || funcs != 5
     {
         return Err("unexpected P1 command ABI layout".into());
     }
@@ -246,9 +310,16 @@ fn verify_data(d: wasmparser::Data<'_>) -> Result<(), String> {
 }
 
 pub fn compile_wasi_p2(source: &str) -> Result<WasiLegacyArtifact, Vec<Diagnostic>> {
+    compile_wasi_p2_with_modules(source, crate::STANDARD_MODULES)
+}
+pub fn compile_wasi_p2_with_modules(
+    source: &str,
+    registry: &[crate::SourceModule<'_>],
+) -> Result<WasiLegacyArtifact, Vec<Diagnostic>> {
     assemble(
         source,
-        include_str!("wasi_p2_command.wat"),
+        registry,
+        include_str!("../../runtime/wasi/p2/command.wat"),
         "WASI P2",
         verify_wasi_p2,
     )
@@ -359,7 +430,24 @@ pub fn verify_wasi_p2(bytes: &[u8]) -> Result<(), String> {
                 }
                 for op in body.get_operators_reader().map_err(|e| e.to_string())? {
                     match op.map_err(|e| e.to_string())? {
-                        O::I32Const { .. }
+                        O::I64Const { .. }
+                        | O::I64Add
+                        | O::I64Sub
+                        | O::I64Mul
+                        | O::I64DivU
+                        | O::I64RemU
+                        | O::I64Eq
+                        | O::I64Ne
+                        | O::I64GtU
+                        | O::I64GeU
+                        | O::I64LeU
+                        | O::I64And
+                        | O::I64Or
+                        | O::I64Xor
+                        | O::I64Shl
+                        | O::I64ShrU
+                        | O::I32And
+                        | O::I32Const { .. }
                         | O::LocalGet { .. }
                         | O::LocalSet { .. }
                         | O::Call { .. }

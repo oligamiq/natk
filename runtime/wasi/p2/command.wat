@@ -78,6 +78,7 @@
           (then (call $err-drop (i32.load (i32.const 24)))))
           (return (i32.const 1))))
       (i32.const 0))
+    {{POLICY}}
     (func $write-all (param $out i32) (result i32)
       {{P2_WRITE_BODY}})
     (func $source-tag (param $failed i32) (result i32)

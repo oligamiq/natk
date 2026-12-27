@@ -9,6 +9,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
+use stdout_effect::StdoutPlan;
 use wasm_encoder::{EntityType, ImportSection};
 use wasmi::{Caller, Config, Engine, Error, Linker, Store};
 
@@ -21,174 +22,15 @@ fn io_error(kind: u64, written: usize) -> u64 {
     (kind << 32) | written as u64
 }
 
-fn ungroup<'a, 'src>(mut expr: &'a Spanned<Expr<'src>>) -> &'a Spanned<Expr<'src>> {
-    while let Expr::Group(inner) = &expr.value {
-        expr = inner;
-    }
-    expr
-}
-
-pub(super) struct StdoutPlan {
-    pub(super) bytes: [u8; 16],
-    pub(super) len: usize,
-    pub(super) ok: usize,
-    pub(super) err: usize,
-}
-pub(super) fn plan(module: &crate::Module<'_>) -> Option<CResult<StdoutPlan>> {
-    let [enum_item, fn_item] = module.items.as_slice() else {
-        return None;
-    };
-    let (Item::Enum(decl), Item::Function(f)) = (&enum_item.value, &fn_item.value) else {
-        return None;
-    };
-    let [open, write, ret] = f.body.value.statements.as_slice() else {
-        return None;
-    };
-    let Statement::Let {
-        mutable,
-        name,
-        ty,
-        value,
-    } = &open.value
-    else {
-        return None;
-    };
-    let Expr::Try(call) = &ungroup(value).value else {
-        return None;
-    };
-    let Expr::Call { callee, arguments } = &ungroup(call).value else {
-        return None;
-    };
-    let Expr::Path {
-        namespace: "io",
-        name: open_name,
-    } = &callee.value
-    else {
-        return None;
-    };
-    if open_name.value != "stdout" {
-        return None;
-    }
-    Some((|| {
-        if !f.is_async
-            || f.name.value != "main"
-            || !f.parameters.is_empty()
-            || !f.attributes.is_empty()
-            || f.body.value.tail.is_some()
-            || !mutable
-            || ty.is_some()
-            || !arguments.is_empty()
-        {
-            return fail(
-                fn_item.span,
-                "stdout subset requires async main and one explicit mutable stdout owner",
-            );
-        }
-        if !matches!(&f.result,Some(t) if t.value==Type::Named(decl.name.value)) {
-            return fail(
-                fn_item.span,
-                "main must return its declared nominal IoResult enum",
-            );
-        }
-        let [attr] = decl.attributes.as_slice() else {
-            return fail(enum_item.span, "explicit Try contract required");
-        };
-        let [success, residual] = attr.value.arguments.as_slice() else {
-            return fail(attr.span, "Try requires success and residual");
-        };
-        if attr.value.name.value != "try"
-            || decl.variants.len() != 2
-            || success.value == residual.value
-            || matches!(decl.name.value, "u64" | "bool" | "str16")
-        {
-            return fail(attr.span, "invalid nominal stdout Try contract");
-        }
-        let Some(ok) = decl
-            .variants
-            .iter()
-            .position(|v| v.value.name.value == success.value && v.value.payload.is_none())
-        else {
-            return fail(success.span, "stdout success must be unit");
-        };
-        let Some(err) = decl.variants.iter().position(|v| {
-            v.value.name.value == residual.value
-                && matches!(&v.value.payload,Some(t) if t.value==Type::Named("u64"))
-        }) else {
-            return fail(
-                residual.span,
-                "stdout residual must carry u64 IoError representation",
-            );
-        };
-        let Statement::Expr(expr) = &write.value else {
-            return fail(write.span, "await write_all must propagate its residual");
-        };
-        let Expr::Try(awaited) = &ungroup(expr).value else {
-            return fail(write.span, "write_all result requires explicit ?");
-        };
-        let Expr::Unary {
-            op: UnaryOp::Await,
-            operand,
-        } = &ungroup(awaited).value
-        else {
-            return fail(write.span, "write_all is cold and must be awaited");
-        };
-        let Expr::Call { callee, arguments } = &ungroup(operand).value else {
-            return fail(write.span, "expected write_all operation");
-        };
-        let Expr::Member {
-            value: owner,
-            name: method,
-        } = &callee.value
-        else {
-            return fail(callee.span, "write_all requires explicit stdout owner");
-        };
-        if !matches!(owner.value,Expr::Name(n) if n==name.value) || method.value != "write_all" {
-            return fail(
-                callee.span,
-                "write_all owner does not match acquired stdout",
-            );
-        }
-        let [arg] = arguments.as_slice() else {
-            return fail(expr.span, "write_all takes one finite UTF-8 value");
-        };
-        let Statement::Return(Some(result)) = &ret.value else {
-            return fail(
-                ret.span,
-                "main must explicitly return success after settled output",
-            );
-        };
-        if !matches!(&ungroup(result).value,Expr::Path{namespace,name} if *namespace==decl.name.value&&name.value==success.value)
-        {
-            return fail(
-                ret.span,
-                "stdout subset returns the declared unit success variant after settled output",
-            );
-        }
-        let arg = ungroup(arg);
-        let Expr::StringLiteral(raw) = arg.value else {
-            return fail(
-                arg.span,
-                "initial stdout supports a finite UTF-8 literal argument",
-            );
-        };
-        let (bytes, len) = literal_utf8_16(raw, arg.span)?;
-        Ok(StdoutPlan {
-            bytes,
-            len,
-            ok,
-            err,
-        })
-    })())
-}
-
 pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>> {
-    plan(module).map(|result| {
+    stdout_effect::stdout_plan(module).map(|result| {
         result.map(
             |StdoutPlan {
                  bytes,
                  len,
                  ok,
                  err,
+                 policy,
              }| {
                 let sigs = HashMap::new();
                 let mut body = Body::new(&sigs, &[], None);
@@ -244,6 +86,7 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
                 types.ty().function([i], [i]); // resume import
                 types.ty().function([], [i, i, i]); // start
                 types.ty().function([i], [i, i]); // resume export
+                types.ty().function([i, i], [i]);
                 let mut imports = ImportSection::new();
                 imports.import(ABI, "open", EntityType::Function(0));
                 imports.import(ABI, "begin_write", EntityType::Function(1));
@@ -251,12 +94,15 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
                 let mut functions = FunctionSection::new();
                 functions.function(3);
                 functions.function(4);
+                functions.function(5);
                 let mut exports = ExportSection::new();
                 exports.export(ENTRY, ExportKind::Func, 3);
                 exports.export(RESUME, ExportKind::Func, 4);
+                exports.export("__natk_policy", ExportKind::Func, 5);
                 let mut code = CodeSection::new();
                 code.function(&start);
                 code.function(&resume);
+                code.function(&policy.function);
                 let mut module = Module::new();
                 module
                     .section(&types)
@@ -286,21 +132,103 @@ fn append_result(body: &mut Body<'_, '_>, value: u32, success: usize, residual: 
     body.push(I::End);
     body.push(I::LocalGet(value));
 }
+struct PolicyRunner {
+    store: Store<()>,
+    function: wasmi::TypedFunc<(i64, i64), i64>,
+}
+impl PolicyRunner {
+    fn new(wasm: &[u8], fuel: u64) -> Result<Self, String> {
+        let mut config = Config::default();
+        config.consume_fuel(true);
+        let engine = Engine::new(&config);
+        let module = wasmi::Module::new(&engine, wasm).map_err(|e| e.to_string())?;
+        let mut store = Store::new(&engine, ());
+        store.set_fuel(fuel).map_err(|e| e.to_string())?;
+        let instance = Linker::<()>::new(&engine)
+            .instantiate_and_start(&mut store, &module)
+            .map_err(|e| e.to_string())?;
+        let function = instance
+            .get_typed_func::<(i64, i64), i64>(&store, "policy")
+            .map_err(|e| e.to_string())?;
+        Ok(Self { store, function })
+    }
+    fn request(&mut self, offset: usize, total: usize) -> Result<u64, String> {
+        self.function
+            .call(&mut self.store, (offset as i64, total as i64))
+            .map(|n| n as u64)
+            .map_err(|e| e.to_string())
+    }
+}
+fn extract_policy(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    // The actual emitted guest policy is the third core function body, exported
+    // in the verified module. Isolate exactly those bytes in an import-free
+    // policy instance for worker-local calls (no guest source re-interpretation).
+    let mut bodies = Vec::new();
+    for part in wasmparser::Parser::new(0).parse_all(bytes) {
+        if let wasmparser::Payload::CodeSectionEntry(body) = part.map_err(|e| e.to_string())? {
+            bodies.push(body);
+        }
+    }
+    let [_, _, body] = bodies.as_slice() else {
+        return Err("invalid policy body count".into());
+    };
+    for op in body.get_operators_reader().map_err(|e| e.to_string())? {
+        if matches!(
+            op.map_err(|e| e.to_string())?,
+            wasmparser::Operator::Call { .. }
+        ) {
+            return Err("effectful policy call".into());
+        }
+    }
+    let mut types = TypeSection::new();
+    types.ty().function([ValType::I64; 2], [ValType::I64]);
+    let mut functions = FunctionSection::new();
+    functions.function(0);
+    let mut exports = ExportSection::new();
+    exports.export("policy", ExportKind::Func, 0);
+    let mut code = CodeSection::new();
+    code.raw(body.as_bytes());
+    let mut module = Module::new();
+    module
+        .section(&types)
+        .section(&functions)
+        .section(&exports)
+        .section(&code);
+    let bytes = module.finish();
+    verify_memoryless(&bytes)?;
+    Ok(bytes)
+}
 fn drive_write(
     mut writer: Box<dyn Write + Send>,
     bytes: [u8; 16],
     len: usize,
     external: &AtomicBool,
     local: &AtomicBool,
+    policy: Vec<u8>,
+    fuel: u64,
 ) -> u64 {
     let mut written = 0;
-    while written < len {
+    let mut policy = match PolicyRunner::new(&policy, fuel) {
+        Ok(p) => p,
+        Err(_) => return io_error(6, 0),
+    };
+    loop {
         if external.load(Ordering::Acquire) || local.load(Ordering::Acquire) {
             return io_error(4, written);
         }
-        match writer.write(&bytes[written..len]) {
+        let request = match policy.request(written, len) {
+            Ok(n) => n,
+            Err(_) => return io_error(6, written),
+        };
+        if request == 0 {
+            break;
+        }
+        if request > (len - written) as u64 {
+            return io_error(6, written);
+        }
+        match writer.write(&bytes[written..written + request as usize]) {
             Ok(0) => return io_error(3, written),
-            Ok(n) if n <= len - written => written += n,
+            Ok(n) if n as u64 <= request => written += n,
             Ok(_) => return io_error(2, written),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => return io_error(2, written),
@@ -320,6 +248,8 @@ struct State {
     slot: Option<Slot>,
     report: AsyncReport,
     cancel: Arc<AtomicBool>,
+    policy: Option<Vec<u8>>,
+    fuel: u64,
 }
 pub(super) fn execute(
     artifact: &Artifact,
@@ -342,6 +272,8 @@ pub(super) fn execute(
             slot: None,
             report: AsyncReport::default(),
             cancel,
+            policy: Some(extract_policy(artifact.wasm())?),
+            fuel,
         },
     );
     store.set_fuel(fuel).map_err(|e| e.to_string())?;
@@ -391,12 +323,22 @@ pub(super) fn execute(
                 if state.cancel.load(Ordering::Acquire) {
                     return Ok((0, io_error(4, 0) as i64));
                 }
+                let policy = state
+                    .policy
+                    .take()
+                    .ok_or_else(|| Error::new("missing source transfer policy"))?;
+                let fuel = state.fuel;
                 if len == 0 {
+                    let request =
+                        PolicyRunner::new(&policy, fuel).and_then(|mut p| p.request(0, 0));
+                    if request != Ok(0) {
+                        return Ok((0, io_error(6, 0) as i64));
+                    }
                     return Ok((0, 0));
                 } // Ready; no worker, no pending slot.
                 let cancel = Arc::clone(&state.cancel);
                 let slot = Slot::new_work(move |local| {
-                    drive_write(writer, bytes, len as usize, &cancel, local)
+                    drive_write(writer, bytes, len as usize, &cancel, local, policy, fuel)
                 });
                 match slot {
                     Ok(slot) => {

@@ -17,10 +17,26 @@ pub struct Module<'src> {
 pub enum Item<'src> {
     Function(Function<'src>),
     Use(ImportDecl<'src>),
+    Resource(ResourceDecl<'src>),
+    Host(HostDecl<'src>),
     Enum(EnumDecl<'src>),
     Statement(Statement<'src>),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourceDecl<'src> {
+    pub public: bool,
+    pub name: Spanned<&'src str>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostDecl<'src> {
+    pub public: bool,
+    pub is_async: bool,
+    pub attributes: Vec<Spanned<Attribute<'src>>>,
+    pub name: Spanned<&'src str>,
+    pub parameters: Vec<Spanned<Parameter<'src>>>,
+    pub result: Option<Spanned<Type<'src>>>,
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportDecl<'src> {
     pub path: Vec<Spanned<&'src str>>,

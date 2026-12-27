@@ -16,17 +16,20 @@ use wasm_encoder::{
 const ENTRY: &str = "_start";
 #[path = "host_async.rs"]
 mod host_async;
-#[path = "host_stdout.rs"]
+#[path = "../../runtime/core-wasm/stdout.rs"]
 mod host_stdout;
+#[path = "stdout_effect.rs"]
+mod stdout_effect;
 #[path = "wasi_p3.rs"]
 mod wasi_p3;
 pub use host_async::AsyncReport;
 #[path = "wasi_legacy.rs"]
 mod wasi_legacy;
 pub use wasi_legacy::{
-    WasiLegacyArtifact, compile_wasi_p1, compile_wasi_p2, verify_wasi_p1, verify_wasi_p2,
+    WasiLegacyArtifact, compile_wasi_p1, compile_wasi_p1_with_modules, compile_wasi_p2,
+    compile_wasi_p2_with_modules, verify_wasi_p1, verify_wasi_p2,
 };
-pub use wasi_p3::{WasiP3Artifact, compile_wasi_p3, verify_wasi_p3};
+pub use wasi_p3::{WasiP3Artifact, compile_wasi_p3, compile_wasi_p3_with_modules, verify_wasi_p3};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HostKind {
     Pure,

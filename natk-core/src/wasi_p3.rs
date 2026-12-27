@@ -1,7 +1,6 @@
 //! Initial native WASI 0.3.0 command target. This is separate from the
 //! strict import-free/explicit-host Core Wasm profile.
 use super::*;
-use std::fmt::Write as _;
 
 #[derive(Debug)]
 pub struct WasiP3Artifact {
@@ -12,66 +11,38 @@ impl WasiP3Artifact {
         &self.wasm
     }
 }
-const TEMPLATE: &str = include_str!("wasi_p3_command.wat");
+const TEMPLATE: &str = include_str!("../../runtime/wasi/p3/command.wat");
 
 pub fn compile_wasi_p3(source: &str) -> Result<WasiP3Artifact, Vec<Diagnostic>> {
-    let module = crate::parse(source)?;
+    compile_wasi_p3_with_modules(source, crate::STANDARD_MODULES)
+}
+pub fn compile_wasi_p3_with_modules(
+    source: &str,
+    registry: &[crate::SourceModule<'_>],
+) -> Result<WasiP3Artifact, Vec<Diagnostic>> {
     let span = (0..source.len()).into();
-    let plan = host_stdout::plan(&module)
-        .unwrap_or_else(|| {
-            fail(
-                span,
-                "WASI P3 currently supports the explicit single stdout async command subset",
-            )
-        })
-        .map_err(|e| vec![e])?;
-    // Emit one host-side assembly buffer. Source lexemes remain borrowed;
-    // all injected literal bytes use numeric WAT escapes, not raw source text.
-    let mut assembly = String::with_capacity(TEMPLATE.len() + 48);
-    let mut rest = TEMPLATE;
-    while let Some((prefix, tail)) = rest.split_once("{{") {
-        assembly.push_str(prefix);
-        let Some((key, next)) = tail.split_once("}}") else {
-            return Err(vec![Diagnostic {
-                phase: Phase::Verify,
-                span,
-                message: "invalid P3 lowering template".into(),
-            }]);
-        };
-        match key {
-            "DATA" => {
-                for byte in &plan.bytes[..plan.len] {
-                    write!(assembly, "\\{byte:02x}").expect("String write");
-                }
-            }
-            "LEN" => write!(assembly, "{}", plan.len).expect("String write"),
-            "OK" => write!(assembly, "{}", plan.ok).expect("String write"),
-            "ERR" => write!(assembly, "{}", plan.err).expect("String write"),
-            _ => {
-                return Err(vec![Diagnostic {
-                    phase: Phase::Verify,
+    let plan = crate::modules::with_linked(source, registry, |module| {
+        stdout_effect::stdout_plan(module)
+            .unwrap_or_else(|| {
+                fail(
                     span,
-                    message: "unknown P3 lowering substitution".into(),
-                }]);
-            }
-        }
-        rest = next;
-    }
-    assembly.push_str(rest);
-    let wasm = wat::parse_str(&assembly).map_err(|e| {
-        vec![Diagnostic {
-            phase: Phase::Verify,
-            span,
-            message: e.to_string(),
-        }]
+                    "WASI P3 currently supports the explicit single stdout async command subset",
+                )
+            })
+            .map_err(|e| vec![e])
     })?;
-    verify_wasi_p3(&wasm).map_err(|message| {
+    let error = |message: String| {
         vec![Diagnostic {
             phase: Phase::Verify,
             span,
             message,
         }]
-    })?;
+    };
+    let mut assembly = String::with_capacity(TEMPLATE.len() + 48);
+    super::wasi_legacy::emit_template(&mut assembly, TEMPLATE, &plan)
+        .map_err(|e| error(e.into()))?;
+    let wasm = wat::parse_str(&assembly).map_err(|e| error(e.to_string()))?;
+    verify_wasi_p3(&wasm).map_err(error)?;
     Ok(WasiP3Artifact { wasm })
 }
 
@@ -250,7 +221,24 @@ pub fn verify_wasi_p3(bytes: &[u8]) -> Result<(), String> {
                         {
                             0
                         }
-                        O::I32Const { .. }
+                        O::I64Add
+                        | O::I64Sub
+                        | O::I64Mul
+                        | O::I64DivU
+                        | O::I64RemU
+                        | O::I64Eq
+                        | O::I64Ne
+                        | O::I64Eqz
+                        | O::I64GtU
+                        | O::I64GeU
+                        | O::I64LtU
+                        | O::I64LeU
+                        | O::I64And
+                        | O::I64Or
+                        | O::I64Xor
+                        | O::I64Shl
+                        | O::I64ExtendI32U
+                        | O::I32Const { .. }
                         | O::I64Const { .. }
                         | O::I32Eq
                         | O::I32Eqz
@@ -325,7 +313,7 @@ pub fn verify_wasi_p3(bytes: &[u8]) -> Result<(), String> {
         || modules != 2
         || memory != 1
         || data != 1
-        || globals != 6
+        || globals != 7
         || canon_seen != 0x7fff
     {
         return Err("unexpected native P3 command layout".into());

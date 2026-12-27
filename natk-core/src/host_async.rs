@@ -163,26 +163,30 @@ pub(super) fn verify_imports(bytes: &[u8], kind: HostKind) -> Result<(), String>
     }
     if matches!(kind, HostKind::Stdout { .. }) {
         let scalar = V::I64;
-        if types
-            != [
-                (vec![], vec![scalar; 2]),
-                (vec![scalar; 4], vec![scalar; 2]),
-                (vec![scalar], vec![scalar]),
-                (vec![], vec![scalar; 3]),
-                (vec![scalar], vec![scalar; 2]),
-            ]
+        let mut expected_types = vec![
+            (vec![], vec![scalar; 2]),
+            (vec![scalar; 4], vec![scalar; 2]),
+            (vec![scalar], vec![scalar]),
+            (vec![], vec![scalar; 3]),
+            (vec![scalar], vec![scalar; 2]),
+        ];
+        let mut expected_functions = vec![3, 4];
+        let mut expected_exports = vec![
+            (ENTRY, ExternalKind::Func, 3),
+            (RESUME, ExternalKind::Func, 4),
+        ];
+        expected_types.push((vec![scalar; 2], vec![scalar]));
+        expected_functions.push(5);
+        expected_exports.push(("__natk_policy", ExternalKind::Func, 5));
+        if types != expected_types
             || imports
                 != [
                     (super::host_stdout::ABI, "open", TypeRef::Func(0)),
                     (super::host_stdout::ABI, "begin_write", TypeRef::Func(1)),
                     (super::host_stdout::ABI, "resume_write", TypeRef::Func(2)),
                 ]
-            || functions != [3, 4]
-            || exports
-                != [
-                    (ENTRY, ExternalKind::Func, 3),
-                    (RESUME, ExternalKind::Func, 4),
-                ]
+            || functions != expected_functions
+            || exports != expected_exports
         {
             return Err("unexpected typed stdout host ABI".into());
         }
