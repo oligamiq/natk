@@ -26,13 +26,7 @@ enum Await<'a, 'src> {
     Named(&'src str, &'a [Spanned<Expr<'src>>]),
 }
 fn awaited<'a, 'src>(expr: &'a Spanned<Expr<'src>>) -> Option<Await<'a, 'src>> {
-    let Expr::Unary {
-        op: UnaryOp::Await,
-        operand,
-    } = &expr.value
-    else {
-        return None;
-    };
+    let operand = awaited_operand(expr)?;
     if let Some(args) = pending_test_arguments(operand) {
         return Some(Await::Test(args));
     }

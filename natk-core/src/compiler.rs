@@ -378,10 +378,27 @@ struct Binding {
     moved: bool,
     borrowed: Option<bool>,
 }
+fn ungroup<'a, 'src>(mut expr: &'a Spanned<Expr<'src>>) -> &'a Spanned<Expr<'src>> {
+    while let Expr::Group(inner) = &expr.value {
+        expr = inner;
+    }
+    expr
+}
+fn awaited_operand<'a, 'src>(expr: &'a Spanned<Expr<'src>>) -> Option<&'a Spanned<Expr<'src>>> {
+    if let Expr::Unary {
+        op: UnaryOp::Await,
+        operand,
+    } = &ungroup(expr).value
+    {
+        Some(ungroup(operand))
+    } else {
+        None
+    }
+}
 fn pending_test_arguments<'a, 'src>(
     expr: &'a Spanned<Expr<'src>>,
 ) -> Option<&'a [Spanned<Expr<'src>>]> {
-    let Expr::Call { callee, arguments } = &expr.value else {
+    let Expr::Call { callee, arguments } = &ungroup(expr).value else {
         return None;
     };
     let Expr::Path {

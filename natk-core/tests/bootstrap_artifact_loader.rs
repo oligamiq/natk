@@ -320,7 +320,7 @@ fn load_exact_terminal_pending_from_generated_bytes_and_validate_call_closure() 
             (func (export "__natk_resume") (type 0) {resume}))"#
         )
     };
-    let entry = "i64.const 1 i64.const 27 call 0";
+    let entry = "i64.const 1 block (result i64) i64.const 27 end call 0";
     let resume = "local.get 0 call 1";
     let valid = module(entry, resume);
     assert_eq!(
@@ -331,6 +331,15 @@ fn load_exact_terminal_pending_from_generated_bytes_and_validate_call_closure() 
         valid.replace("natk.test.v1", "natk.unknown.v1"),
         valid.replace("call 0", "call 1"),
         valid.replace("local.get 0 call 1", "i64.const 1 call 1"),
+        module("i64.const 1 drop i64.const 0 i64.const 27 call 0", resume),
+        module(
+            "i64.const 1 block (result i64) drop i64.const 0 i64.const 27 end call 0",
+            resume,
+        ),
+        module(
+            "i64.const 1 block (result i64) i64.const 27 end drop drop i64.const 0 i64.const 27 call 0",
+            resume,
+        ),
         module(
             "i64.const 9 call 0 drop i64.const 1 i64.const 27 call 0",
             resume,

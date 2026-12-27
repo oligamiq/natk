@@ -140,13 +140,7 @@ fn pending_let<'a, 'src>(statement: &'a Statement<'src>) -> Option<PendingBindin
     else {
         return None;
     };
-    let Expr::Unary {
-        op: UnaryOp::Await,
-        operand,
-    } = &value.value
-    else {
-        return None;
-    };
+    let operand = awaited_operand(value)?;
     Some(PendingBinding {
         name,
         mutable: *mutable,
@@ -745,15 +739,7 @@ fn direct_return<'a, 'src>(b: &'a Block<'src>) -> Option<&'a Spanned<Expr<'src>>
     }
 }
 fn awaited_test<'a, 'src>(e: &'a Spanned<Expr<'src>>) -> Option<&'a [Spanned<Expr<'src>>]> {
-    if let Expr::Unary {
-        op: UnaryOp::Await,
-        operand,
-    } = &e.value
-    {
-        pending_test_arguments(operand)
-    } else {
-        None
-    }
+    pending_test_arguments(awaited_operand(e)?)
 }
 fn tail_branch<'a, 'src>(f: &'a Function<'src>) -> Option<TailBranch<'a, 'src>> {
     if f.body.value.tail.is_some() {
@@ -820,13 +806,7 @@ fn tail_expr<'a, 'src>(f: &'a Function<'src>) -> Option<(usize, &'a Spanned<Expr
 type TailNamed<'a, 'src> = (usize, &'src str, &'a [Spanned<Expr<'src>>]);
 fn tail_named<'a, 'src>(f: &'a Function<'src>) -> Option<TailNamed<'a, 'src>> {
     let (idx, e) = tail_expr(f)?;
-    let Expr::Unary {
-        op: UnaryOp::Await,
-        operand,
-    } = &e.value
-    else {
-        return None;
-    };
+    let operand = awaited_operand(e)?;
     let Expr::Call { callee, arguments } = &operand.value else {
         return None;
     };

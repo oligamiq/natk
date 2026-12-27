@@ -118,26 +118,7 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
     let Statement::Return(Some(expr)) = &stmt.value else {
         return None;
     };
-    let Expr::Unary {
-        op: UnaryOp::Await,
-        operand,
-    } = &expr.value
-    else {
-        return None;
-    };
-    let Expr::Call { callee, arguments } = &operand.value else {
-        return None;
-    };
-    let Expr::Path {
-        namespace: "test",
-        name,
-    } = &callee.value
-    else {
-        return None;
-    };
-    if name.value != "pending_once" {
-        return None;
-    }
+    let arguments = pending_test_arguments(awaited_operand(expr)?)?;
     Some((|| {
         if !f.is_async
             || f.name.value != "main"
@@ -162,13 +143,17 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
             .transpose()?
             .unwrap_or(ScalarType::Unit);
         require_type(item.span, result, ScalarType::U64)?;
-        let [arg] = arguments.as_slice() else {
+        let [arg] = arguments else {
             return fail(expr.span, "pending_once takes exactly one u64");
         };
         let sigs = HashMap::new();
         let mut body = Body::new(&sigs, &[], Some(ScalarType::U64));
-        body.push(I::I64Const(1)); // Pending discriminator.
+        body.push(I::I64Const(1)); // Pending discriminator, protected below the block height.
+        body.push(I::Block(BlockType::Result(ValType::I64)));
+        body.depth += 1;
         body.expr(arg, Some(ScalarType::U64))?;
+        body.depth -= 1;
+        body.push(I::End);
         body.push(I::Call(0)); // test op start; token is sole residual.
         let start = body.finish();
         let mut resume = wasm_encoder::Function::new([]);
@@ -449,7 +434,9 @@ pub(super) fn verify_imports(bytes: &[u8], kind: HostKind) -> Result<(), String>
 // Independent structural check for the terminal PendingTest ABI. Only
 // scalar preparation before exactly one begin is accepted. There is no
 // alternative early return, repeated interest, or guest continuation call.
-// Runtime independently confirms status and the actual generation token.
+// The argument block has no parameters and yields one i64. The standard
+// Wasm stack validator prevents its instructions consuming the discriminator
+// beneath the block height. Runtime independently checks the actual token.
 fn verify_terminal_pending_code(bytes: &[u8]) -> Result<(), String> {
     use wasmparser::{Operator as O, Payload};
     let mut body_index = 0;
@@ -463,24 +450,23 @@ fn verify_terminal_pending_code(bytes: &[u8]) -> Result<(), String> {
                 ) {
                     return Err("terminal Pending start lacks status discriminator".into());
                 }
-                let mut depth = 0usize;
-                let mut began = false;
-                while !reader.eof() {
+                if !matches!(
+                    reader.read().map_err(|e| e.to_string())?,
+                    O::Block {
+                        blockty: wasmparser::BlockType::Type(wasmparser::ValType::I64)
+                    }
+                ) {
+                    return Err(
+                        "terminal Pending argument must be isolated in a scalar result block"
+                            .into(),
+                    );
+                }
+                let mut depth = 1usize;
+                while depth > 0 {
                     let op = reader.read().map_err(|e| e.to_string())?;
                     match op {
                         O::If { .. } => depth += 1,
-                        O::End if depth > 0 => depth -= 1,
-                        O::Call { function_index: 0 } if depth == 0 && !began => {
-                            began = true;
-                            if !matches!(reader.read().map_err(|e| e.to_string())?, O::End)
-                                || !reader.eof()
-                            {
-                                return Err(
-                                    "terminal Pending begin must be the last top-level operation"
-                                        .into(),
-                                );
-                            }
-                        }
+                        O::End => depth -= 1,
                         O::Call { .. }
                         | O::Return
                         | O::Block { .. }
@@ -493,13 +479,20 @@ fn verify_terminal_pending_code(bytes: &[u8]) -> Result<(), String> {
                         | O::ReturnCallIndirect { .. }
                         | O::CallRef { .. }
                         | O::ReturnCallRef { .. } => {
-                            return Err("terminal Pending prefix contains a nonterminal effect/control operation".into());
+                            return Err("terminal Pending argument contains a nonterminal effect/control operation".into());
                         }
                         _ => {}
                     }
                 }
-                if !began || depth != 0 {
-                    return Err("terminal Pending start lacks exact begin".into());
+                if !matches!(
+                    reader.read().map_err(|e| e.to_string())?,
+                    O::Call { function_index: 0 }
+                ) || !matches!(reader.read().map_err(|e| e.to_string())?, O::End)
+                    || !reader.eof()
+                {
+                    return Err(
+                        "terminal Pending begin must be the last top-level operation".into(),
+                    );
                 }
             } else if body_index == 1 {
                 if body
