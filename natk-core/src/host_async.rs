@@ -17,7 +17,7 @@ pub(super) const RESUME: &str = "__natk_resume";
 pub(super) const ABI: &str = "natk.test.v1";
 const TOKEN: i64 = 1;
 pub(super) const MAX_PENDING_STAGES: usize = 8;
-const RESUME_NAMES: [&str; MAX_PENDING_STAGES] = [
+pub(super) const RESUME_NAMES: [&str; MAX_PENDING_STAGES] = [
     RESUME,
     "__natk_resume_1",
     "__natk_resume_2",
@@ -380,7 +380,7 @@ pub(super) fn verify_imports(bytes: &[u8], kind: HostKind) -> Result<(), String>
         }
         return Ok(());
     }
-    if let Some((count, widths, bools, _optional_final)) = sequence_shape(kind) {
+    if let Some((count, widths, bools, optional_final)) = sequence_shape(kind) {
         if count == 0
             || count > MAX_PENDING_STAGES
             || widths[..count].iter().any(|n| *n > 16)
@@ -475,6 +475,12 @@ pub(super) fn verify_imports(bytes: &[u8], kind: HostKind) -> Result<(), String>
         if types[prefix + helpers..] != want_stages || exports != want_exports {
             return Err("unexpected exact finite continuation sequence ABI".into());
         }
+        if !frame
+            && widths[count - 1] == 0
+            && infer_zero_optional(bytes, count, helpers, base)? != optional_final
+        {
+            return Err("final continuation discriminator profile mismatch".into());
+        }
         return Ok(());
     }
     if types != [(vec![V::I64], vec![V::I64]), (vec![], vec![V::I64, V::I64])]
@@ -503,7 +509,53 @@ fn verify_final_frame_arms(
     width: usize,
     needs_resume: bool,
 ) -> Result<(), String> {
+    let (yes, no) = protected_terminal_choice(body, width, 2, 3, needs_resume)?
+        .ok_or("missing final host-frame conditional")?;
+    if yes == no {
+        return Err("final host-frame arms must be one Ready and one Pending".into());
+    }
+    Ok(())
+}
+
+// Classify from the actual final initiating stage, never from a guessed result
+// signature or an arbitrary constant inside a scalar expression.
+pub(super) fn infer_zero_optional(
+    bytes: &[u8],
+    count: usize,
+    helpers: usize,
+    first_stage: u32,
+) -> Result<bool, String> {
+    if !(1..=MAX_PENDING_STAGES).contains(&count) {
+        return Err("invalid continuation stage count".into());
+    }
+    let index = helpers
+        .checked_add(count - 1)
+        .ok_or("stage index overflow")?;
+    let mut bodies = 0;
+    for item in wasmparser::Parser::new(0).parse_all(bytes) {
+        if let wasmparser::Payload::CodeSectionEntry(body) = item.map_err(|e| e.to_string())? {
+            if bodies == index {
+                return match protected_terminal_choice(&body, 0, 0, first_stage, count > 1)? {
+                    None | Some((true, true)) => Ok(false),
+                    Some((false, false)) => Err("final conditional has no Pending arm".into()),
+                    Some(_) => Ok(true),
+                };
+            }
+            bodies += 1;
+        }
+    }
+    Err("missing final initiating continuation body".into())
+}
+
+fn protected_terminal_choice(
+    body: &wasmparser::FunctionBody<'_>,
+    width: usize,
+    begin: u32,
+    first_stage: u32,
+    needs_resume: bool,
+) -> Result<Option<(bool, bool)>, String> {
     use wasmparser::{BlockType as B, Operator as O};
+    let sync_first = if begin == 2 { 3 } else { 2 };
     let ops = body
         .get_operators_reader()
         .map_err(|e| e.to_string())?
@@ -525,7 +577,15 @@ fn verify_final_frame_arms(
             _ => {}
         }
     }
-    let start = last_if.ok_or("missing final host-frame conditional")?;
+    let Some(start) = last_if else {
+        return Ok(None);
+    };
+    let Some(end) = ops.len().checked_sub(3) else {
+        return Ok(None);
+    };
+    if start >= end || !matches!(&ops[end..], [O::End, O::Unreachable, O::End]) {
+        return Ok(None);
+    }
     let prefix = &ops[..start];
     // The final initiating continuation must settle the previous generation
     // before any ordinary work or selection. No control transfer can bypass
@@ -545,6 +605,10 @@ fn verify_final_frame_arms(
     }
     let skip = if needs_resume { 2 } else { 0 };
     for op in &prefix[skip..] {
+        if matches!(op, O::Call { function_index } if (sync_first..first_stage).contains(function_index))
+        {
+            continue;
+        }
         if matches!(
             op,
             O::Return
@@ -563,13 +627,6 @@ fn verify_final_frame_arms(
         }
     }
 
-    let end = ops
-        .len()
-        .checked_sub(3)
-        .ok_or("short final host-frame body")?;
-    if start >= end || !matches!(&ops[end..], [O::End, O::Unreachable, O::End]) {
-        return Err("final host-frame conditional must be terminal".into());
-    }
     let mut depth = 0usize;
     let mut split = None;
     for (offset, op) in ops[start + 1..end].iter().enumerate() {
@@ -588,14 +645,17 @@ fn verify_final_frame_arms(
         }
     }
     let split = split.ok_or("missing final host-frame Ready arm")?;
-    let yes = verify_host_frame_arm(&ops[start + 1..split], width)?;
-    let no = verify_host_frame_arm(&ops[split + 1..end], width)?;
-    if yes == no {
-        return Err("final host-frame arms must be one Ready and one Pending".into());
-    }
-    Ok(())
+    let yes = verify_host_frame_arm(&ops[start + 1..split], width, begin, first_stage)?;
+    let no = verify_host_frame_arm(&ops[split + 1..end], width, begin, first_stage)?;
+    Ok(Some((yes, no)))
 }
-fn verify_host_frame_arm(ops: &[wasmparser::Operator<'_>], width: usize) -> Result<bool, String> {
+fn verify_host_frame_arm(
+    ops: &[wasmparser::Operator<'_>],
+    width: usize,
+    begin: u32,
+    first_stage: u32,
+) -> Result<bool, String> {
+    let sync_first = if begin == 2 { 3 } else { 2 };
     use wasmparser::{BlockType as B, Operator as O, ValType as V};
     let pending = match ops.first() {
         Some(O::I64Const { value: 1 }) => true,
@@ -619,6 +679,7 @@ fn verify_host_frame_arm(ops: &[wasmparser::Operator<'_>], width: usize) -> Resu
         {
             O::If { .. } => depth += 1,
             O::End => depth -= 1,
+            O::Call { function_index } if (sync_first..first_stage).contains(function_index) => {}
             O::Call { .. }
             | O::Block { .. }
             | O::Loop { .. }
@@ -645,7 +706,7 @@ fn verify_host_frame_arm(ops: &[wasmparser::Operator<'_>], width: usize) -> Resu
             || !suffix[..width]
                 .iter()
                 .all(|o| matches!(o, O::LocalGet { .. }))
-            || !matches!(&suffix[width..], [O::Call { function_index: 2 }, O::Return])
+            || !matches!(&suffix[width..], [O::Call { function_index }, O::Return] if *function_index == begin)
         {
             return Err(
                 "final Pending frame must transfer exactly its explicit lanes and return".into(),

@@ -4,6 +4,8 @@
 use std::io::input::Input;
 use alloc::words::Block;
 use alloc::words::Word;
+use alloc::words::Status;
+use alloc::words::push;
 use alloc::words::length;
 use alloc::words::get;
 use bootstrap::lexer::Token;
@@ -22,6 +24,7 @@ use bootstrap::syntax::type_parse;
 use bootstrap::syntax::empty;
 use bootstrap::semantic::CheckResult;
 use bootstrap::type_checker::typed_span;
+use bootstrap::type_checker::grouped_expression;
 use bootstrap::type_checker::typed;
 use bootstrap::type_checker::scope as function_scope;
 use bootstrap::layout::type_lookup;
@@ -36,6 +39,11 @@ use bootstrap::ownership::OwnerResult;
 use bootstrap::ownership::find_local;
 use bootstrap::ownership::local_type;
 use bootstrap::ownership::local_index;
+use bootstrap::ownership::local_count;
+use bootstrap::ownership::local_state;
+use bootstrap::ownership::local_mode;
+use bootstrap::ownership::local_noncopy;
+use bootstrap::ownership::remap_copy_index;
 use bootstrap::ownership::bind_local;
 use bootstrap::ownership::leave_scope;
 use bootstrap::ownership::no_live_owned;
@@ -55,6 +63,7 @@ use bootstrap::codegen_expr::return_owners;
 use bootstrap::codegen_expr::emit_span;
 use bootstrap::codegen_match::emit_match;
 use bootstrap::emitter::local_set;
+use bootstrap::emitter::local_get;
 use bootstrap::wasm_writer::byte;
 use bootstrap::wasm_writer::uleb;
 use bootstrap::wasm_writer::u32_patch_slot;
@@ -294,6 +303,203 @@ pub fn emit_terminal_pending(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,l
     if !byte(&mut code,11)||!byte(&mut code,16)||!uleb(&mut code,0)||!byte(&mut code,11){return bad(101,arg_start,arg_end);}
     if !serialize_body(&decls,&code,&mut out,begin_decl,begin_code){return bad(101,start,end);}
     return good(0);
+}
+
+// Single-interest scalar continuation state: caller-provided states Block is
+// an initially empty capture table, with triples (binding row, old local,
+// type). This flat source slice never invokes the snapshot arena, and no
+// snapshot/reset routine touches states until the capture map has been read.
+fn slice_scalar_locals(locals:&Block)->bool{
+    let mut row:u64=0;
+    while row<local_count(&locals){
+        let ty:u64=local_type(&locals,row);
+        if local_state(&locals,row)!=1||local_mode(&locals,row)!=0||local_noncopy(&locals,row)!=0||(ty!=1&&ty!=2){return false;}
+        row=row+1;
+    }
+    return true;
+}
+fn reads_span(s:&Input,locals:&Block,row:u64,a:u64,b:u64)->CheckResult{
+    match expression(&s,a,1,b){
+        Parse::Ok(n)=>{if n.start!=a||n.end!=b{return bad(1,a,b);}return reads_expr(&s,&locals,row,n);},
+        Parse::Err(e)=>{return bad(1,e.start,e.end);},
+    }
+}
+fn reads_expr(s:&Input,locals:&Block,row:u64,n:ExprNode)->CheckResult{
+    if n.kind==1||n.kind==2||n.kind==4{return good(0);}
+    if n.kind==3{if find_local(&s,&locals,n.start,n.end)==row{return good(1);}return good(0);}
+    if n.kind==6||n.kind==11{return reads_span(&s,&locals,row,n.left_start,n.left_end);}
+    if n.kind==7{
+        if n.op!=45&&n.op!=33&&n.op!=126{return bad(2,n.start,n.end);}
+        return reads_span(&s,&locals,row,n.left_start,n.left_end);
+    }
+    if n.kind==8||n.kind==10{
+        let a:CheckResult=reads_span(&s,&locals,row,n.left_start,n.left_end);
+        if a.code!=0||a.value!=0{return a;}
+        // A literal short-circuit excludes RHS runtime reads. Ordinary
+        // typechecking/emission still checks that RHS (even when dead).
+        if n.kind==8&&(n.op==9766||n.op==31868){
+            match grouped_expression(&s,n.left_start,n.left_end){
+                Parse::Ok(lhs)=>{if lhs.kind==4&&((n.op==9766&&lhs.op==0)||(n.op==31868&&lhs.op==1)){return good(0);}},
+                Parse::Err(e)=>{return bad(1,e.start,e.end);},
+            }
+        }
+        return reads_span(&s,&locals,row,n.right_start,n.right_end);
+    }
+    return bad(2,n.start,n.end);
+}
+// Does a prefix binding's current value reach any runtime read before a
+// definite scalar overwrite in the flat suffix? RHS evaluation precedes
+// assignment. This never eliminates an expression, including checked traps.
+fn live_in_suffix(s:&Input,locals:&Block,row:u64,start:u64,end:u64)->CheckResult{
+    let mut pos:u64=start;
+    while pos<end{
+        let tok:Token=next(&s,pos);
+        if symbol(&s,tok)==125{return good(0);}
+        match statement(&s,pos,end,true){
+            Parsed::Ok(n)=>{
+                if n.kind!=31&&n.kind!=32&&n.kind!=33&&n.kind!=34&&n.kind!=45{return bad(2,n.start,n.end);}
+                if n.kind==34&&n.aux==0{return bad(5,n.start,n.end);}
+                let r:CheckResult=reads_span(&s,&locals,row,n.body_start,n.body_end);
+                if r.code!=0||r.value!=0{return r;}
+                if n.kind==32{
+                    match expression(&s,n.name_start,1,n.name_end){
+                        Parse::Ok(lhs)=>{
+                            if lhs.kind!=3{return bad(2,lhs.start,lhs.end);}
+                            if find_local(&s,&locals,lhs.start,lhs.end)==row{return good(0);}
+                        },
+                        Parse::Err(e)=>{return bad(1,e.start,e.end);},
+                    }
+                }
+                if n.kind==34||n.kind==45{return good(0);}
+                if n.end<=pos{return bad(1,pos,end);}
+                pos=n.end;
+            },
+            Parsed::Err(e)=>{return bad(1,e.start,e.end);},
+        }
+    }
+    return bad(1,start,end);
+}
+fn capture_word(states:&mut Block,v:u64)->bool{
+    match push(&mut states,v){Status::Ok=>{return true;},Status::Err(e)=>{return false;},}
+}
+// Compile the ordinary prefix and real argument, then return precisely the
+// source-proven live lanes after begin. Result value packs width | bools<<8.
+pub fn prepare_pending_slice(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,owner:u64,split:u64,arg_start:u64,arg_end:u64,test_start:u64,test_end:u64)->CheckResult{
+    let start:u64=sig_field(&sigs,owner,8);let end:u64=sig_field(&sigs,owner,9);
+    if length(&locals)!=0||length(&states)!=0||length(&decls)!=0||length(&code)!=0{return bad(11,start,end);}
+    let open:Token=next(&s,start);
+    if symbol(&s,open)!=123||sig_field(&sigs,owner,7)!=0||sig_field(&sigs,owner,5)!=1{return bad(2,start,end);}
+    if !byte(&mut code,66)||!byte(&mut code,1)||!byte(&mut code,2)||!byte(&mut code,126){return bad(101,start,end);}
+    let mut pos:u64=token_span(open).end;
+    while pos<split{
+        let tok:Token=next(&s,pos);let q:Span=token_span(tok);
+        if q.start==split{break;}
+        if q.start>split{return bad(1,pos,split);}
+        match statement(&s,pos,end,true){
+            Parsed::Ok(n)=>{
+                if n.kind!=31&&n.kind!=32&&n.kind!=33{return bad(2,n.start,n.end);}
+                if n.end<=pos||n.end>split{return bad(1,pos,split);}
+                let r:CheckResult=emit_stmt(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,0,0,n,1,0,missing());
+                if r.code!=0{return r;}
+                if r.value!=0||!slice_scalar_locals(&locals){return bad(2,n.start,n.end);}
+                pos=n.end;
+            },
+            Parsed::Err(e)=>{return bad(1,e.start,e.end);},
+        }
+    }
+    if find_local(&s,&locals,test_start,test_end)!=missing(){return bad(2,test_start,test_end);}
+    let mut await_node:SyntaxNode=empty();
+    match statement(&s,split,end,true){
+        Parsed::Ok(n)=>{if n.start!=split||n.kind!=31{return bad(2,n.start,n.end);}await_node=n;},
+        Parsed::Err(e)=>{return bad(1,e.start,e.end);},
+    }
+    let expect:CheckResult=expected_local_type(&s,&layout,&sigs,owner,await_node);
+    if expect.code!=0{return expect;}
+    if expect.value!=0&&expect.value!=1{return bad(5,await_node.start,await_node.end);}
+    if find_local(&s,&locals,await_node.name_start,await_node.name_end)!=missing(){return bad(3,await_node.name_start,await_node.name_end);}
+    let actual:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&locals,owner,arg_start,arg_end,1);
+    if actual.code!=0{return actual;}
+    if !emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,0,0,arg_start,arg_end,1){return bad(101,arg_start,arg_end);}
+    if !slice_scalar_locals(&locals)||length(&states)!=0{return bad(2,start,end);}
+    if !byte(&mut code,11)||!byte(&mut code,16)||!uleb(&mut code,0){return bad(101,arg_start,arg_end);}
+    let mut row:u64=0;let mut width:u64=0;let mut mask:u64=0;
+    let mut previous:u64=0;
+    while row<local_count(&locals){
+        let live:CheckResult=live_in_suffix(&s,&locals,row,await_node.end,end);
+        if live.code!=0{return live;}
+        if live.value!=0{
+            let idx:u64=local_index(&locals,row);let ty:u64=local_type(&locals,row);
+            if width>=16||(width>0&&idx<=previous){return bad(11,await_node.start,await_node.end);}
+            if !capture_word(&mut states,row)||!capture_word(&mut states,idx)||!capture_word(&mut states,ty)||!local_get(&mut code,idx){return bad(11,await_node.start,await_node.end);}
+            if ty==2{mask=mask|(1<<width);}
+            previous=idx;width=width+1;
+        }
+        row=row+1;
+    }
+    if !byte(&mut code,11){return bad(101,start,end);}
+    return good(width|(mask<<8));
+}
+pub fn serialize_slice_start(decls:&Block,code:&Block,out:&mut Block)->bool{
+    return serialize_body(&decls,&code,&mut out,0,0);
+}
+pub fn emit_pending_slice_resume(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,owner:u64,split:u64,width:u64)->CheckResult{
+    let end:u64=sig_field(&sigs,owner,9);
+    if width>16||length(&states)!=width*3||!slice_scalar_locals(&locals){return bad(11,split,end);}
+    let begin_decl:u64=length(&decls);let begin_code:u64=length(&code);
+    let base:u64=1+width;
+    let mut await_node:SyntaxNode=empty();
+    match statement(&s,split,end,true){
+        Parsed::Ok(n)=>{if n.kind!=31||n.start!=split{return bad(2,n.start,n.end);}await_node=n;},
+        Parsed::Err(e)=>{return bad(1,e.start,e.end);},
+    }
+    // Captured rows are Wasm parameters; dead rows get fresh declarations,
+    // retaining their original lexical identity/mutability. The source
+    // read-before-overwrite proof excludes access to an old dead value.
+    let mut row:u64=0;let mut cap:u64=0;
+    while row<local_count(&locals){
+        let mut idx:u64=missing();
+        let ty:u64=local_type(&locals,row);
+        if cap<width&&read_word(&states,cap*3)==row{
+            let old:u64=read_word(&states,cap*3+1);
+            let stored_ty:u64=read_word(&states,cap*3+2);
+            if old!=local_index(&locals,row)||stored_ty!=ty{return bad(11,split,end);}
+            idx=1+cap;cap=cap+1;
+        }else{idx=fresh(&layout,&mut decls,base,begin_decl,ty);}
+        if idx==missing()||!remap_copy_index(&mut locals,row,idx){return bad(11,split,end);}
+        row=row+1;
+    }
+    if cap!=width{return bad(11,split,end);}
+    // The real completion is consumed once before any resumed source work.
+    // Only now does the destination binding actually exist.
+    let result_idx:u64=fresh(&layout,&mut decls,base,begin_decl,1);
+    if result_idx==missing()||!local_get(&mut code,0)||!byte(&mut code,16)||!uleb(&mut code,1)||!local_set(&mut code,result_idx){return bad(101,split,end);}
+    let bound:OwnerResult=bind_local(&s,&mut locals,await_node.name_start,await_node.name_end,1,0,await_node.aux,1,result_idx,0);
+    if bound.code!=0{return owner_error(bound);}
+    let mut pos:u64=await_node.end;
+    while pos<end{
+        match statement(&s,pos,end,true){
+            Parsed::Ok(n)=>{
+                if n.kind==34||n.kind==45{
+                    let next_token:Token=next(&s,n.end);
+                    if (n.kind==34&&n.aux==0)||symbol(&s,next_token)!=125||token_span(next_token).end!=end{return bad(2,n.start,n.end);}
+                    let actual:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&locals,owner,n.body_start,n.body_end,1);
+                    if actual.code!=0{return actual;}
+                    if !emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,begin_decl,n.body_start,n.body_end,1)||!byte(&mut code,11){return emit_error(n);}
+                    let cleared:OwnerResult=reset(&mut locals);if cleared.code!=0{return owner_error(cleared);}
+                    if !serialize_body(&decls,&code,&mut out,begin_decl,begin_code){return emit_error(n);}
+                    return good(0);
+                }
+                if n.kind!=31&&n.kind!=32&&n.kind!=33{return bad(2,n.start,n.end);}
+                let r:CheckResult=emit_stmt(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,begin_decl,n,1,0,missing());
+                if r.code!=0{return r;}
+                if r.value!=0||!slice_scalar_locals(&locals)||length(&states)!=width*3{return bad(2,n.start,n.end);}
+                if n.end<=pos{return bad(1,pos,end);}
+                pos=n.end;
+            },
+            Parsed::Err(e)=>{return bad(1,e.start,e.end);},
+        }
+    }
+    return bad(8,split,end);
 }
 
 pub fn emit_function_result(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,owner:u64)->CheckResult{

@@ -422,7 +422,6 @@ fn pure_suffix<'a, 'src>(
 fn emit_pure_suffix<'src>(
     body: &mut Body<'src, '_>,
     suffix: &PureSuffix<'_, 'src>,
-    tagged_ready: bool,
     terminal_return: bool,
 ) -> CResult<()> {
     for stmt in suffix.prefix {
@@ -444,9 +443,6 @@ fn emit_pure_suffix<'src>(
             }
         }
         body.stmt(stmt)?;
-    }
-    if tagged_ready {
-        body.push(I::I64Const(0));
     }
     body.expr(suffix.result, Some(ScalarType::U64))?;
     body.no_live_owned(suffix.result.span)?;
@@ -472,15 +468,11 @@ fn emit_optional_arm<'src>(
             return fail(arg.span, "nonzero optional frame requires pure argument");
         }
         body.push(I::I64Const(1));
-        if !captures.is_empty() {
-            body.push(I::Block(BlockType::Result(ValType::I64)));
-            body.depth += 1;
-        }
+        body.push(I::Block(BlockType::Result(ValType::I64)));
+        body.depth += 1;
         body.expr(arg, Some(ScalarType::U64))?;
-        if !captures.is_empty() {
-            body.depth -= 1;
-            body.push(I::End);
-        }
+        body.depth -= 1;
+        body.push(I::End);
         if body.active_transfers != 0 {
             return fail(
                 arg.span,
@@ -498,11 +490,9 @@ fn emit_optional_arm<'src>(
         Ok(body.scopes.clone())
     } else {
         let binding = body.lookup(branch.target.value, branch.target.span)?;
-        if !captures.is_empty() {
-            body.push(I::I64Const(0));
-            body.push(I::Block(BlockType::Result(ValType::I64)));
-            body.depth += 1;
-        }
+        body.push(I::I64Const(0));
+        body.push(I::Block(BlockType::Result(ValType::I64)));
+        body.depth += 1;
         body.expr(branch.ready, Some(ScalarType::U64))?;
         if body.active_transfers != 0 {
             return fail(
@@ -512,12 +502,10 @@ fn emit_optional_arm<'src>(
         }
         body.store(binding.index, binding.ty);
         let state = body.scopes.clone();
-        emit_pure_suffix(body, suffix, captures.is_empty(), captures.is_empty())?;
-        if !captures.is_empty() {
-            body.depth -= 1;
-            body.push(I::End);
-            body.push(I::Return);
-        }
+        emit_pure_suffix(body, suffix, false)?;
+        body.depth -= 1;
+        body.push(I::End);
+        body.push(I::Return);
         Ok(state)
     }
 }
@@ -836,16 +824,24 @@ fn tail_branch<'a, 'src>(f: &'a Function<'src>) -> Option<TailBranch<'a, 'src>> 
     })
 }
 fn emit_tail_arm<'src>(body: &mut Body<'src, '_>, e: &Spanned<Expr<'src>>) -> CResult<()> {
-    if let Some(args) = awaited_test(e) {
+    // The scalar computation is inside its own typed result block. Its
+    // stack effects cannot consume or fabricate the ABI discriminator.
+    let (tag, value) = if let Some(args) = awaited_test(e) {
         let [arg] = args else {
             return fail(e.span, "pending_once takes exactly one u64");
         };
-        body.push(I::I64Const(1));
-        body.expr(arg, Some(ScalarType::U64))?;
-        body.push(I::Call(0));
+        (1, arg)
     } else {
-        body.push(I::I64Const(0));
-        body.expr(e, Some(ScalarType::U64))?;
+        (0, e)
+    };
+    body.push(I::I64Const(tag));
+    body.push(I::Block(BlockType::Result(ValType::I64)));
+    body.depth += 1;
+    body.expr(value, Some(ScalarType::U64))?;
+    body.depth -= 1;
+    body.push(I::End);
+    if tag == 1 {
+        body.push(I::Call(0));
     }
     body.push(I::Return);
     Ok(())
@@ -1320,7 +1316,7 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
                 terminal.push(I::LocalSet(local));
             }
             restore_constants(&mut terminal, &rematerialized, plan.target.span)?;
-            emit_pure_suffix(&mut terminal, &suffix, false, true)?;
+            emit_pure_suffix(&mut terminal, &suffix, true)?;
             bodies.push(terminal.finish());
         } else if let Some(branch) = branch {
             // A single final dynamic choice; both outcomes are typed before

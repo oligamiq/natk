@@ -44,11 +44,15 @@ use bootstrap::wasm_writer::end_section;
 use bootstrap::wasm_writer::magic;
 use bootstrap::codegen_body::emit_function_result;
 use bootstrap::codegen_body::emit_terminal_pending;
+use bootstrap::codegen_body::prepare_pending_slice;
+use bootstrap::codegen_body::serialize_slice_start;
+use bootstrap::codegen_body::emit_pending_slice_resume;
 use bootstrap::type_checker::grouped_expression;
 use bootstrap::semantic::CheckResult;
 use bootstrap::semantic::require_attributes;
 use bootstrap::artifact_verify::pure_scalar_wasm;
 use bootstrap::artifact_verify::pending_test_wasm;
+use bootstrap::artifact_verify::pending_slice_wasm;
 
 fn missing()->u64{return 18446744073709551615;}
 // Nonzero result encodes stage/detail code in low 10 bits, then start and
@@ -218,7 +222,7 @@ pub fn emit_header(s:&Input,layout:&Block,sigs:&Block,out:&mut Block)->bool{
 }
 // Source-backed explicit effect plan. Code 0 = no admitted effect; 1 =
 // terminal single-interest plan; 2 = recognized but unsupported placement or
-// contract. No source text pattern-matching outside the intrinsic path.
+// contract; 3 = one nonterminal direct let-await followed by flat suffix. No source text pattern-matching outside the intrinsic path.
 #[copy]
 struct PendingPlan{code:u64,owner:u64,terminal:u64,arg_start:u64,arg_end:u64,test_start:u64,test_end:u64}
 fn no_pending()->PendingPlan{return PendingPlan{code:0,owner:0,terminal:0,arg_start:0,arg_end:0,test_start:0,test_end:0};}
@@ -239,7 +243,9 @@ fn entry_owner(s:&Input,sigs:&Block)->u64{
     return missing();
 }
 fn intrinsic_plan(s:&Input,symbols:&Block,sigs:&Block,owner:u64,n:SyntaxNode)->PendingPlan{
-    if n.kind!=45&&(n.kind!=34||n.aux==0){return no_pending();}
+    if n.kind!=31&&n.kind!=45&&(n.kind!=34||n.aux==0){return no_pending();}
+    let mut mode:u64=1;
+    if n.kind==31{mode=3;}
     match grouped_expression(&s,n.body_start,n.body_end){
         Parse::Ok(awaited)=>{
             if awaited.kind!=7||awaited.op!=1001{return no_pending();}
@@ -252,7 +258,7 @@ fn intrinsic_plan(s:&Input,symbols:&Block,sigs:&Block,owner:u64,n:SyntaxNode)->P
                             let sc:u64=record_field(&sigs,owner,2);
                             if lookup(&s,&symbols,sc,path.left_start,path.left_end)!=missing()||call.arity!=1{return bad_pending(owner,n.start,n.end);}
                             match expression(&s,call.right_start,1,call.right_end){
-                                Parse::Ok(arg)=>{return PendingPlan{code:1,owner:owner,terminal:n.start,arg_start:arg.start,arg_end:arg.end,test_start:path.left_start,test_end:path.left_end};},
+                                Parse::Ok(arg)=>{return PendingPlan{code:mode,owner:owner,terminal:n.start,arg_start:arg.start,arg_end:arg.end,test_start:path.left_start,test_end:path.left_end};},
                                 Parse::Err(e)=>{return bad_pending(owner,e.start,e.end);},
                             }
                         },
@@ -280,14 +286,16 @@ fn pending_plan(s:&Input,symbols:&Block,sigs:&Block)->PendingPlan{
             Parsed::Ok(n)=>{
                 let plan:PendingPlan=intrinsic_plan(&s,&symbols,&sigs,owner,n);
                 if plan.code==2{return plan;}
-                if plan.code==1{
+                if plan.code==1||plan.code==3{
                     let following:Token=next(&s,n.end);
                     let sym:u64=record_field(&sigs,owner,1);
                     let item_start:u64=symbol_field(&symbols,sym,4);
                     let first:Token=next(&s,item_start);
                     // No optimistic effect assumptions: one direct entry,
                     // no other callables/backing, no source proof assertion.
-                    if !ordinary||symbol(&s,following)!=125||token_span(following).end!=end||callable_count(&sigs)!=1||host_count(&sigs)!=0||record_field(&sigs,owner,7)!=0||record_field(&sigs,owner,5)!=1||symbol(&s,first)==35{return bad_pending(owner,n.start,n.end);}
+                    if plan.code==1&&(symbol(&s,following)!=125||token_span(following).end!=end){return bad_pending(owner,n.start,n.end);}
+                    if plan.code==3&&symbol(&s,following)==125{return bad_pending(owner,n.start,n.end);}
+                    if !ordinary||callable_count(&sigs)!=1||host_count(&sigs)!=0||record_field(&sigs,owner,7)!=0||record_field(&sigs,owner,5)!=1||symbol(&s,first)==35{return bad_pending(owner,n.start,n.end);}
                     return plan;
                 }
                 if n.kind!=31&&n.kind!=32&&n.kind!=33{ordinary=false;}
@@ -299,20 +307,33 @@ fn pending_plan(s:&Input,symbols:&Block,sigs:&Block)->PendingPlan{
     }
     return no_pending();
 }
-fn emit_pending_header(out:&mut Block)->bool{
-    if length(&out)!=0||!magic(&mut out){return false;}
+fn emit_capture_types(out:&mut Block,width:u64,mask:u64)->bool{
+    let mut i:u64=0;
+    while i<width{
+        let mut ty:u64=126;if (mask&(1<<i))!=0{ty=127;}
+        if !byte(&mut out,ty){return false;}i=i+1;
+    }
+    return true;
+}
+fn emit_pending_header(out:&mut Block,slice:bool,width:u64,mask:u64)->bool{
+    if length(&out)!=0||width>16||(!slice&&width!=0)||(mask>>width)!=0||!magic(&mut out){return false;}
     let t:u64=begin_section(&mut out,1);
-    // type0: i64 -> i64; type1: () -> (Pending discriminator, token)
-    if t==missing()||!uleb(&mut out,2)||!byte(&mut out,96)||!uleb(&mut out,1)||!byte(&mut out,126)||!uleb(&mut out,1)||!byte(&mut out,126)||!byte(&mut out,96)||!uleb(&mut out,0)||!uleb(&mut out,2)||!byte(&mut out,126)||!byte(&mut out,126)||!end_section(&mut out,t){return false;}
+    let mut types:u64=2;if slice{types=3;}
+    // type0: i64 -> i64; type1: () -> (status,token,actual capture lanes)
+    if t==missing()||!uleb(&mut out,types)||!byte(&mut out,96)||!uleb(&mut out,1)||!byte(&mut out,126)||!uleb(&mut out,1)||!byte(&mut out,126)||!byte(&mut out,96)||!uleb(&mut out,0)||!uleb(&mut out,2+width)||!byte(&mut out,126)||!byte(&mut out,126)||!emit_capture_types(&mut out,width,mask){return false;}
+    // A nonterminal resume has its own type even with zero saved lanes.
+    if slice&&(!byte(&mut out,96)||!uleb(&mut out,1+width)||!byte(&mut out,126)||!emit_capture_types(&mut out,width,mask)||!uleb(&mut out,1)||!byte(&mut out,126)){return false;}
+    if !end_section(&mut out,t){return false;}
     let imp:u64=begin_section(&mut out,2);
     if imp==missing()||!uleb(&mut out,2)||!emit_name(&mut out,"natk.test.v1")||!emit_name(&mut out,"begin")||!byte(&mut out,0)||!uleb(&mut out,0)||!emit_name(&mut out,"natk.test.v1")||!emit_name(&mut out,"resume")||!byte(&mut out,0)||!uleb(&mut out,0)||!end_section(&mut out,imp){return false;}
     let f:u64=begin_section(&mut out,3);
-    if f==missing()||!uleb(&mut out,2)||!uleb(&mut out,1)||!uleb(&mut out,0)||!end_section(&mut out,f){return false;}
+    let mut resume_type:u64=0;if slice{resume_type=2;}
+    if f==missing()||!uleb(&mut out,2)||!uleb(&mut out,1)||!uleb(&mut out,resume_type)||!end_section(&mut out,f){return false;}
     let e:u64=begin_section(&mut out,7);
     return e!=missing()&&uleb(&mut out,2)&&emit_name(&mut out,"_start")&&byte(&mut out,0)&&uleb(&mut out,2)&&emit_name(&mut out,"__natk_resume")&&byte(&mut out,0)&&uleb(&mut out,3)&&end_section(&mut out,e);
 }
 fn emit_pending(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,plan:PendingPlan)->u64{
-    if !emit_pending_header(&mut out){return 102;}
+    if !emit_pending_header(&mut out,false,0,0){return 102;}
     let bodies:u64=begin_section(&mut out,10);
     if bodies==missing()||!uleb(&mut out,2){return 102;}
     let emitted:CheckResult=emit_terminal_pending(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,plan.owner,plan.terminal,plan.arg_start,plan.arg_end,plan.test_start,plan.test_end);
@@ -321,6 +342,22 @@ fn emit_pending(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Bl
     // No source local is live after this terminal await.
     if !uleb(&mut out,6)||!uleb(&mut out,0)||!byte(&mut out,32)||!uleb(&mut out,0)||!byte(&mut out,16)||!uleb(&mut out,1)||!byte(&mut out,11)||!end_section(&mut out,bodies){return 102;}
     if !pending_test_wasm(&out){return 104;}
+    return 0;
+}
+
+fn emit_slice(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,plan:PendingPlan)->u64{
+    // Compute the checked prefix and exact source liveness before committing
+    // the typed continuation signature to the output.
+    let prepared:CheckResult=prepare_pending_slice(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,plan.owner,plan.terminal,plan.arg_start,plan.arg_end,plan.test_start,plan.test_end);
+    if prepared.code!=0{return pack_status(200+prepared.code,prepared.start,prepared.end);}
+    let width:u64=prepared.value&255;let mask:u64=prepared.value>>8;
+    if !emit_pending_header(&mut out,true,width,mask){return 102;}
+    let bodies:u64=begin_section(&mut out,10);
+    if bodies==missing()||!uleb(&mut out,2)||!serialize_slice_start(&decls,&code,&mut out){return 102;}
+    let resumed:CheckResult=emit_pending_slice_resume(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,plan.owner,plan.terminal,width);
+    if resumed.code!=0{return pack_status(200+resumed.code,resumed.start,resumed.end);}
+    if !end_section(&mut out,bodies){return 102;}
+    if !pending_slice_wasm(&out,width,mask){return 104;}
     return 0;
 }
 
@@ -336,6 +373,7 @@ pub fn compile_bundle(s:&Input,symbols:&mut Block,layout:&mut Block,sigs:&mut Bl
     let plan:PendingPlan=pending_plan(&s,&symbols,&sigs);
     if plan.code==2{return pack_status(202,plan.arg_start,plan.arg_end);}
     if plan.code==1{return emit_pending(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,plan);}
+    if plan.code==3{return emit_slice(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,plan);}
     if !emit_header(&s,&layout,&sigs,&mut out){return 102;}
     let bodies:u64=begin_section(&mut out,10);
     let count:u64=callable_count(&sigs);

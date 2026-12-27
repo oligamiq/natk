@@ -50,6 +50,12 @@ pub fn local_depth(b:&Block,row:u64)->u64{return local_field(&b,row,6);}
 pub fn local_index(b:&Block,row:u64)->u64{return local_field(&b,row,7);}
 pub fn local_noncopy(b:&Block,row:u64)->u64{return local_field(&b,row,8);}
 pub fn local_live(b:&Block,row:u64)->u64{if local_state(&b,row)==1{return 1;}return 0;}
+// Only an initialized Copy binding may change its physical local slot when
+// re-entering a finite continuation; identity/type/mutability stay intact.
+pub fn remap_copy_index(b:&mut Block,row:u64,index:u64)->bool{
+    return index!=missing()&&local_state(&b,row)==1&&local_mode(&b,row)==0&&local_noncopy(&b,row)==0&&change(&mut b,row,7,index);
+}
+
 fn row_error(b:&Block,row:u64,c:u64)->OwnerResult{
     if row>=local_count(&b){return bad(c,0,0);}
     let s:u64=local_name_start(&b,row);

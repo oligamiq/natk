@@ -288,7 +288,7 @@ fn selfhost_ready_async_requires_cold_explicit_await_and_rejects_unsupported_pen
         "async fn leaf(x:u64)->u64{return x;}fn main()->u64{return await leaf(1);}",
         "fn leaf(x:u64)->u64{return x;}async fn main()->u64{return await leaf(1);}",
         "async fn main()->u64{return await 1;}",
-        "async fn main()->u64{let n:u64=await test::pending_once(42);return n+1;}",
+        "async fn main()->u64{let n:u64=await test::pending_once(42);return await test::pending_once(n+1);}",
         "async fn leaf(x:u64)->u64{return x;}async fn main()->u64{return await leaf(true);}",
         "async fn leaf(x:u64)->u64{return x;}async fn main()->u64{return await leaf();}",
         "#[noncopy] enum E{Owned(u64)}async fn leaf(e:&E)->u64{return e.payload;}async fn main()->u64{return 0;}",
@@ -501,11 +501,7 @@ fn selfhost_terminal_pending_rejects_unproved_effect_scope_and_namespace() {
     }
 }
 
-#[test]
-fn natk_final_pending_byte_verifier_rejects_tampered_protocol() {
-    use natk_core::execute_with_input_and_storage;
-    use wasmparser::{Operator, Parser, Payload};
-    const VERIFY_PENDING: &str = r#"
+const VERIFY_PENDING: &str = r#"
 use std::io::input::Input;
 use std::io::input::Open;
 use std::io::input::acquire;
@@ -542,12 +538,22 @@ fn run_input(s:&Input)->u64{
 }
 fn main()->u64{match acquire(){Open::Ok(s)=>{let result:u64=run_input(&s);release(s);return result;},Open::Err(e)=>{return 970+e;},}}
 "#;
+
+fn natk_pending_verifier(source: &str) -> Artifact {
     let mut modules = STANDARD_MODULES.to_vec();
     modules.push(SourceModule {
         path: "bootstrap::artifact_verify",
         source: include_str!("../../bootstrap/artifact_verify.nk"),
     });
-    let verifier = compile_with_modules(VERIFY_PENDING, &modules).unwrap();
+    compile_with_modules(source, &modules).unwrap()
+}
+
+#[test]
+fn natk_final_pending_byte_verifier_rejects_tampered_protocol() {
+    use natk_core::execute_with_input_and_storage;
+    use wasmparser::{Operator, Parser, Payload};
+
+    let verifier = natk_pending_verifier(VERIFY_PENDING);
     let prove = |bytes: Vec<u8>| {
         let budget = bytes.len() + 1;
         execute_with_input_and_storage(&verifier, 100_000_000, bytes, budget).unwrap()
@@ -604,4 +610,253 @@ fn main()->u64{match acquire(){Open::Ok(s)=>{let result:u64=run_input(&s);releas
     }
     let (_, pure) = output(&compiler, framed("fn main()->u64{return 9;}", &[]));
     assert_eq!(prove(pure.unwrap()), Value::U64(0));
+}
+
+#[test]
+fn selfhost_single_pending_slice_preserves_only_read_before_overwrite_scalar_lanes() {
+    use natk_core::{execute_with_report, load_bootstrap_artifact};
+    use wasmparser::{Operator, Parser, Payload, ValType};
+    let compiler = compiler();
+    let cases = [
+        (
+            "async fn main()->u64{let mut x:u64=7;let n:u64=await test::pending_once(3);x=x+n;return x;}",
+            10,
+            vec![ValType::I64],
+        ),
+        (
+            "async fn main()->u64{let mut x:u64=7;let n:u64=await test::pending_once(3);x=9;return x+n;}",
+            12,
+            vec![],
+        ),
+        (
+            "async fn main()->u64{let x:u64=7;let b:bool=x<9;let n:u64=(await (test::pending_once(3)));let checked:bool=b && ((x+1)>0);return x+n;}",
+            10,
+            vec![ValType::I64, ValType::I32],
+        ),
+        (
+            "async fn main()->u64{let x:u64=7;let n=await test::pending_once(3);let y:u64=(x+n)*2;return y;}",
+            20,
+            vec![ValType::I64],
+        ),
+        (
+            "async fn main()->u64{let x:u64=7;let mut n:u64=await test::pending_once(3);n=n+2;let q:u64=x+n;q}",
+            12,
+            vec![ValType::I64],
+        ),
+        (
+            "async fn main()->u64{let x:u64=7;let n=await test::pending_once(3);let y:u64=(x)+n;return y;}",
+            10,
+            vec![ValType::I64],
+        ),
+        (
+            "async fn main()->u64{let x:u64=18446744073709551615;let n=await test::pending_once(3);let z:bool=(false) && ((x+1)>0);return n;}",
+            3,
+            vec![],
+        ),
+    ];
+    let mut old = None;
+    for (source, expected, lanes) in cases {
+        let (status, bytes) = output(&compiler, framed(source, &[]));
+        assert_eq!(status, Value::U64(0), "{source}");
+        let bytes = bytes.unwrap();
+        if let Some(prior) = old.replace(bytes.clone()) {
+            assert_ne!(bytes, prior);
+        }
+        wasmparser::Validator::new().validate_all(&bytes).unwrap();
+        let mut types = Vec::new();
+        let mut calls = Vec::new();
+        let mut start_tail = Vec::new();
+        let mut body = 0;
+        for payload in Parser::new(0).parse_all(&bytes) {
+            match payload.unwrap() {
+                Payload::TypeSection(sec) => {
+                    for t in sec.into_iter_err_on_gc_types() {
+                        let t = t.unwrap();
+                        types.push((t.params().to_vec(), t.results().to_vec()));
+                    }
+                }
+                Payload::CodeSectionEntry(b) => {
+                    let mut began = false;
+                    for op in b.get_operators_reader().unwrap() {
+                        let op = op.unwrap();
+                        match op {
+                            Operator::Call { function_index } => {
+                                calls.push(function_index);
+                                if body == 0 && function_index == 0 {
+                                    began = true;
+                                }
+                            }
+                            Operator::LocalGet { local_index } if body == 0 && began => {
+                                start_tail.push(local_index)
+                            }
+                            _ => {}
+                        }
+                    }
+                    body += 1;
+                }
+                Payload::MemorySection(_)
+                | Payload::GlobalSection(_)
+                | Payload::TableSection(_)
+                | Payload::DataSection(_) => panic!("hidden state"),
+                _ => {}
+            }
+        }
+        let mut outgoing = vec![ValType::I64, ValType::I64];
+        outgoing.extend_from_slice(&lanes);
+        let mut incoming = vec![ValType::I64];
+        incoming.extend_from_slice(&lanes);
+        assert_eq!(
+            types,
+            vec![
+                (vec![ValType::I64], vec![ValType::I64]),
+                (vec![], outgoing),
+                (incoming, vec![ValType::I64])
+            ]
+        );
+        assert_eq!(calls, [0, 1]);
+        assert_eq!(start_tail.len(), lanes.len());
+        assert!(start_tail.windows(2).all(|w| w[0] < w[1]));
+        let a = load_bootstrap_artifact(bytes).unwrap();
+        let (value, report) = execute_with_report(&a, 100_000).unwrap();
+        assert_eq!(value, Value::U64(expected));
+        assert_eq!(
+            (report.pending, report.registrations, report.resumes),
+            (1, 1, 1)
+        );
+        assert_eq!(
+            (report.saved_scalar_lanes, report.restored_scalar_lanes),
+            (lanes.len(), lanes.len())
+        );
+    }
+}
+
+#[test]
+fn selfhost_single_pending_slice_preserves_traps_and_rejects_unsupported_liveness() {
+    let a = compiler();
+    for source in [
+        "async fn main()->u64{let x:u64=18446744073709551615;let bad:u64=x+1;let n=await test::pending_once(3);return n;}",
+        "async fn main()->u64{let x:u64=18446744073709551615;let n=await test::pending_once(3);let bad:u64=x+1;return n;}",
+        "async fn main()->u64{let x:u64=9;let n=await test::pending_once(3);return \"abc\"[x]+n;}",
+    ] {
+        let (status, bytes) = output(&a, framed(source, &[]));
+        assert_eq!(status, Value::U64(0), "{source}");
+        let art = natk_core::load_bootstrap_artifact(bytes.unwrap()).unwrap();
+        assert!(
+            natk_core::execute_with_report(&art, 100_000).is_err(),
+            "{source}"
+        );
+    }
+    for source in [
+        "async fn main()->u64{let n:bool=await test::pending_once(3);return 1;}",
+        "async fn main()->u64{let n=await test::pending_once(true);return n;}",
+        "async fn main()->u64{let n=await test::pending_once(3);let k=await test::pending_once(n);return k;}",
+        "async fn main()->u64{let n=await test::pending_once(3);if true{return n;}return 1;}",
+        "async fn main()->u64{let n=await test::pending_once(3);return n;let z:u64=1;return z;}",
+        "async fn main()->u64{let n:u64=7;let n=await test::pending_once(3);return n;}",
+        "async fn main()->u64{let x:u64=7;let n=await test::pending_once(3);let x:u64=9;return x+n;}",
+        "async fn main()->u64{let n=await test::pending_once(3);let x:u64=missing;return n+x;}",
+        "async fn main()->u64{let n=await test::pending_once(3);let z:bool=false && (missing>0);return n;}",
+        "async fn main()->u64{let test:u64=2;let n=await test::pending_once(3);return n;}",
+        "async fn main()->u64{let x:str16=\"hello\";let n=await test::pending_once(3);return x.byte_len+n;}",
+        "async fn main()->u64{let n=await test::pending_once(3);let x:str16=\"hello\";return x.byte_len+n;}",
+        "#[noncopy] enum E{V(u64)}async fn main()->u64{let x:E=E::V(7);let n=await test::pending_once(3);return n;}",
+        "fn helper()->u64{return 3;}async fn main()->u64{let n=await test::pending_once(3);return n;}",
+        "#[require(no_suspend)]async fn main()->u64{let n=await test::pending_once(3);return n;}",
+        "async fn main()->u64{let n=await test::pending_once(3);}",
+    ] {
+        let (status, bytes) = output(&a, framed(source, &[]));
+        assert_ne!(status, Value::U64(0), "{source}");
+        assert!(bytes.is_none(), "{source}");
+    }
+    for count in [16, 17] {
+        let mut source = "async fn main()->u64{".to_owned();
+        for i in 0..count {
+            source.push_str(&format!("let a{i}:u64=1;"));
+        }
+        source.push_str("let n=await test::pending_once(3);return n");
+        for i in 0..count {
+            source.push_str(&format!("+a{i}"));
+        }
+        source.push_str(";}");
+        let (status, bytes) = output(&a, framed(&source, &[]));
+        if count == 16 {
+            assert_eq!(status, Value::U64(0));
+            let art = natk_core::load_bootstrap_artifact(bytes.unwrap()).unwrap();
+            let (value, r) = natk_core::execute_with_report(&art, 100_000).unwrap();
+            assert_eq!(value, Value::U64(19));
+            assert_eq!(r.saved_scalar_lanes, 16);
+        } else {
+            assert_ne!(status, Value::U64(0));
+            assert!(bytes.is_none());
+        }
+    }
+}
+
+#[test]
+fn natk_slice_final_byte_verifier_rejects_corrupted_capture_and_token_protocol() {
+    use natk_core::execute_with_input_and_storage;
+    use wasmparser::{Operator, Parser, Payload};
+    let source = VERIFY_PENDING
+        .replace("::pending_test_wasm;", "::pending_slice_wasm;")
+        .replace("pending_test_wasm(&b)", "pending_slice_wasm(&b,2,2)");
+    let verifier = natk_pending_verifier(&source);
+    let prove = |bytes: Vec<u8>| {
+        let budget = bytes.len() + 1;
+        execute_with_input_and_storage(&verifier, 100_000_000, bytes, budget).unwrap()
+    };
+    let a = compiler();
+    let src = "async fn main()->u64{let x:u64=7;let b:bool=x<9;let n=await test::pending_once(3);let c:bool=b && (x>0);return x+n;}";
+    let (status, bytes) = output(&a, framed(src, &[]));
+    assert_eq!(status, Value::U64(0));
+    let bytes = bytes.unwrap();
+    assert_eq!(prove(bytes.clone()), Value::U64(1));
+    let mut body = 0;
+    let mut capture_positions = Vec::new();
+    let mut resume_call = None;
+    let mut suffix_read = None;
+    for payload in Parser::new(0).parse_all(&bytes) {
+        if let Payload::CodeSectionEntry(entry) = payload.unwrap() {
+            let mut r = entry.get_operators_reader().unwrap();
+            let mut after_call = false;
+            while !r.eof() {
+                let pos = r.original_position();
+                match r.read().unwrap() {
+                    Operator::Call { function_index: 0 } if body == 0 => after_call = true,
+                    Operator::Call { function_index: 1 } if body == 1 => {
+                        after_call = true;
+                        resume_call = Some(pos);
+                    }
+                    Operator::LocalGet { local_index } if body == 0 && after_call => {
+                        assert_eq!(r.original_position() - pos, 2);
+                        capture_positions.push((pos, local_index));
+                    }
+                    Operator::LocalGet { local_index }
+                        if body == 1 && after_call && suffix_read.is_none() =>
+                    {
+                        assert_ne!(local_index, 0);
+                        assert_eq!(r.original_position() - pos, 2);
+                        suffix_read = Some(pos);
+                    }
+                    _ => {}
+                }
+            }
+            body += 1;
+        }
+    }
+    assert_eq!(capture_positions.len(), 2);
+    let type_bool = bytes
+        .windows(7)
+        .position(|v| v == [96, 0, 4, 126, 126, 126, 127])
+        .unwrap()
+        + 6;
+    for (at, replacement) in [
+        (type_bool, 126), // actual signature's saved lane wrong type
+        (capture_positions[1].0 + 1, capture_positions[0].1 as u8), // duplicate capture
+        (resume_call.unwrap() + 1, 0), // replace real resume with begin
+        (suffix_read.unwrap() + 1, 0), // illegally reread generation token
+    ] {
+        let mut altered = bytes.clone();
+        altered[at] = replacement;
+        assert_eq!(prove(altered), Value::U64(0), "tamper at {at}");
+    }
 }

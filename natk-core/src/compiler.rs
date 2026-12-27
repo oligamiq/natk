@@ -2211,20 +2211,132 @@ fn compile_module(
     Ok(artifact)
 }
 
+// Finite continuations encode their execution shape in the actual ordered
+// Core ABI. Derive only runtime capabilities; source provenance (including
+// inline/fused boundaries and optimization assertions) is not recoverable.
+fn infer_pending_kind(
+    bytes: &[u8],
+    imports: &[(&str, &str)],
+    exports: &[(&str, u32)],
+    types: &[wasmparser::FuncType],
+    functions: &[u32],
+) -> Result<HostKind, String> {
+    use wasmparser::ValType as V;
+    let base = [(host_async::ABI, "begin"), (host_async::ABI, "resume")];
+    let (input, frame) = if imports == base {
+        (false, false)
+    } else if imports == [base[0], base[1], (host_async::ABI, "begin_final")] {
+        (false, true)
+    } else if imports
+        == [
+            base[0],
+            base[1],
+            (host_input::ABI, "input_open"),
+            (host_input::ABI, "input_len"),
+            (host_input::ABI, "input_byte"),
+            (host_input::ABI, "input_close"),
+        ]
+    {
+        (true, false)
+    } else {
+        return Err("unexpected or mixed finite Pending backing authority".into());
+    };
+    let count = exports
+        .len()
+        .checked_sub(1)
+        .ok_or("missing finite Pending exports")?;
+    if count == 0 || count > host_async::MAX_PENDING_STAGES {
+        return Err("finite Pending requires one to eight ordered resume exports".into());
+    }
+    let (entry_name, first_stage) = exports[0];
+    if entry_name != ENTRY {
+        return Err("finite Pending requires _start as its first export".into());
+    }
+    let helpers = (first_stage as usize)
+        .checked_sub(imports.len())
+        .ok_or("finite Pending entry must be a defined function")?;
+    let helper_count = u16::try_from(helpers).map_err(|_| "too many finite Pending helpers")?;
+    if functions.len() != helpers + count + 1 {
+        return Err("finite Pending body count does not match ordered entry exports".into());
+    }
+    for (stage, &name) in host_async::RESUME_NAMES[..count].iter().enumerate() {
+        let index = first_stage
+            .checked_add(stage as u32 + 1)
+            .ok_or("finite Pending export index overflow")?;
+        if exports[stage + 1] != (name, index) {
+            return Err("finite Pending resume exports must be contiguous and ordered".into());
+        }
+    }
+    // The historical terminal ABI uses precisely two type entries and shares
+    // its import type with the resume. Never reinterpret a malformed instance
+    // of that format as a more permissive finite sequence.
+    if types.len() == 2 {
+        if input || frame || helpers != 0 || count != 1 || functions != [1, 0] {
+            return Err("invalid terminal Pending bootstrap layout".into());
+        }
+        return Ok(HostKind::PendingTest);
+    }
+
+    let mut widths = [0u8; host_async::MAX_PENDING_STAGES];
+    let mut bools = [0u16; host_async::MAX_PENDING_STAGES];
+    for stage in 0..count {
+        let ty = types
+            .get(functions[helpers + stage + 1] as usize)
+            .ok_or("finite Pending resume type is missing")?;
+        let Some((&V::I64, lanes)) = ty.params().split_first() else {
+            return Err("finite Pending resume must start with an i64 token".into());
+        };
+        if lanes.len() > 16 {
+            return Err("finite Pending resume exceeds 16 typed scalar lanes".into());
+        }
+        widths[stage] = lanes.len() as u8;
+        for (index, lane) in lanes.iter().enumerate() {
+            match lane {
+                V::I32 => bools[stage] |= 1 << index,
+                V::I64 => {}
+                _ => return Err("unsupported finite Pending lane type".into()),
+            }
+        }
+    }
+    if frame && (widths[count - 1] == 0 || helpers != 0) {
+        return Err("final host frame requires nonzero typed lanes and no helpers".into());
+    }
+    // The protected optional-arm classifier only examines a fully validated
+    // scalar module. Complete exact cross-stage signatures, imports and
+    // helper call closure are independently verified again after deriving
+    // the final HostKind.
+    let optional_final = if frame {
+        true
+    } else if widths[count - 1] == 0 {
+        verify_inner(bytes, true, 18)?;
+        host_async::infer_zero_optional(bytes, count, helpers, first_stage)?
+    } else {
+        false
+    };
+    Ok(HostKind::PendingSequence {
+        count: count as u8,
+        widths,
+        bools,
+        optional_final,
+        input,
+        helpers: helper_count,
+        inline_non_tail: false,
+    })
+}
+
 /// Load already-compiled Core Wasm, without a source file or source metadata.
-/// The bootstrap runner admits a defined scalar entry and the complete,
-/// explicitly authorized synchronous backing protocols, or the exact bounded
-/// terminal test-Pending begin/resume protocol (no mixed authority). The caller supplies no
-/// claimed capability kind: derive it from exact import names/namespaces,
-/// then verify all signatures and the entire final module with the existing
-/// memoryless verifier. This does not reconstruct source optimization proofs.
+/// Admit a defined scalar entry, complete explicit synchronous backing
+/// protocols, or an exact bounded terminal/finite test-Pending continuation
+/// ABI (only the complete authorized Input protocol may accompany it).
+/// Derive runtime authority and typed continuation shape from actual import,
+/// function/type and ordered export declarations and protected arm shape.
+/// No source optimization proofs or caller-supplied capability metadata.
 pub fn load_bootstrap_artifact(bytes: Vec<u8>) -> Result<Artifact, String> {
     use wasmparser::{ExternalKind, Parser, Payload, TypeRef, ValType as V};
     let mut types = Vec::new();
     let mut functions = Vec::new();
-    let mut imported = 0usize;
-    let mut entry = None;
-    let mut resume = None;
+    let mut imports = Vec::new();
+    let mut exports = Vec::new();
     let mut pending = false;
     let (mut input, mut storage, mut output) = (false, false, false);
     for payload in Parser::new(0).parse_all(&bytes) {
@@ -2244,11 +2356,11 @@ pub fn load_bootstrap_artifact(bytes: Vec<u8>) -> Result<Artifact, String> {
                         (host_input::ABI, name) if host_input::primitive(name) => input = true,
                         (host_storage::ABI, name) if storage_primitive(name) => storage = true,
                         (host_storage::OUTPUT_ABI, "block_publish") => output = true,
-                        (host_async::ABI, "begin" | "resume") => pending = true,
+                        (host_async::ABI, "begin" | "resume" | "begin_final") => pending = true,
                         _ => return Err("unrecognized bootstrap backing capability import".into()),
                     }
-                    imported += 1;
-                    if imported > 13 {
+                    imports.push((imp.module, imp.name));
+                    if imports.len() > 13 {
                         return Err("too many bootstrap backing capability imports".into());
                     }
                 }
@@ -2264,41 +2376,31 @@ pub fn load_bootstrap_artifact(bytes: Vec<u8>) -> Result<Artifact, String> {
                     if export.kind != ExternalKind::Func {
                         return Err("bootstrap entry exports must be functions".into());
                     }
-                    match export.name {
-                        ENTRY if entry.is_none() => entry = Some(export.index as usize),
-                        host_async::RESUME if pending && resume.is_none() => {
-                            resume = Some(export.index as usize)
-                        }
-                        _ => return Err("unexpected bootstrap entry export".into()),
+                    exports.push((export.name, export.index));
+                    if exports.len() > host_async::MAX_PENDING_STAGES + 1 {
+                        return Err("too many bootstrap entry exports".into());
                     }
                 }
             }
             _ => {}
         }
     }
-    let Some(defined) = entry.and_then(|idx| idx.checked_sub(imported)) else {
-        return Err("bootstrap artifact requires a defined _start function".into());
-    };
-    let signature = functions
-        .get(defined)
-        .and_then(|ty| types.get(*ty as usize))
-        .ok_or("bootstrap entry signature is missing")?;
-    if pending && (input || storage || output || resume.is_none()) {
-        return Err(
-            "terminal Pending bootstrap ABI cannot mix backing authorities or omit resume".into(),
-        );
-    }
-    let expected: &[V] = if pending {
-        &[V::I64, V::I64]
-    } else {
-        &[V::I64]
-    };
-    if !signature.params().is_empty() || signature.results() != expected {
-        return Err("bootstrap artifact has invalid defined _start signature".into());
-    }
     let host = if pending {
-        HostKind::PendingTest
+        infer_pending_kind(&bytes, &imports, &exports, &types, &functions)?
     } else {
+        let [(ENTRY, entry)] = exports.as_slice() else {
+            return Err("bootstrap artifact requires exactly one _start function export".into());
+        };
+        let defined = (*entry as usize)
+            .checked_sub(imports.len())
+            .ok_or("bootstrap artifact requires a defined _start function")?;
+        let signature = functions
+            .get(defined)
+            .and_then(|ty| types.get(*ty as usize))
+            .ok_or("bootstrap entry signature is missing")?;
+        if !signature.params().is_empty() || signature.results() != [V::I64] {
+            return Err("bootstrap artifact has invalid defined _start signature".into());
+        }
         match (input, storage, output) {
             (false, false, false) => HostKind::Pure,
             (true, false, false) => HostKind::Input,

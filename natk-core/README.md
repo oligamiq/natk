@@ -1260,3 +1260,43 @@ composition, generalized MustSettle/ownership across arbitrary
 suspension, generic/refinement specialization, full target-specific
 source provenance and the entire ratified optimization system remain
 separate unfinished work.
+
+### Source-compiled nonterminal Pending and finite artifact reload
+
+The Natk-written bundle compiler additionally accepts one nonterminal
+explicit `let n: u64 = await test::pending_once(argument);` in a single
+async entry, with a flat scalar prefix and suffix (ordinary typed
+declarations, assignments, expressions, and terminal return/tail).
+It analyzes reads before definite overwrite in the suffix, transfers
+only actual live u64/bool lanes in original local-index order, and
+reconstructs the typed locals after consuming the one real incoming
+token. A dead overwritten local does not become a saved lane. The
+current bound is sixteen scalar lanes. Non-scalar owners, multiple
+Pending sites, additional callables, arbitrary control graphs and
+unproved source assertions in this profile remain unsupported. No
+guest memory, guest continuation stack or implicit allocator is needed.
+
+The independent Natk final-byte validation checks typed continuation
+signatures, exact ordered ABI, protected status and capture shape,
+single actual resume, and absence of token reuse. The Rust loader
+also accepts finite continuation artifacts emitted independently of a
+retained source AST: it derives up to eight sequential stages and their
+typed capture lanes from actual ordered exports/signatures, verifies
+the precise allowed import sets and call boundaries, and reconstructs
+the zero-lane optional-final profile only from the protected terminal
+status arms. Nonzero optional final captures use the explicit host
+frame ABI; they are transferred only on the Pending path. Mixed input
+requires an explicitly supplied input backing; no new authority is
+inferred for output/storage. Reopening bytes does not reconstruct or
+assert source optimization proofs. This is bounded sequential
+continuation support, not a general concurrent async scheduler.
+
+The resulting 575,437-byte source bundle (23 units, SHA-256
+`9fe32f92f83f63532ba4352fdcf3222b8076c51ded73d3a2a719a401ac5fa037`)
+was independently recompiled at stages 1–3 to identical 196,726-byte
+artifacts, SHA-256
+`1d47737af74e7be295191e80ada3ea60fcc3bb80f84315dd3ba410cd4c269e79`.
+Each stage compiled and executed eleven independent samples, including
+the new 202-byte live-capture sample (result 42, one lane) and the
+200-byte overwrite sample (result 24, zero lanes). All seven negative
+fixtures were rejected without publishing.
