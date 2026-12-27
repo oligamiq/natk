@@ -1355,3 +1355,31 @@ is cleared. Thus an immutable chain such as `99 / 3` passed under the
 same parameter name needs zero captured lanes, while a mutable or
 unproved argument still transfers its actual value. Multi-step tail
 chains propagate the proven values without exposing caller bindings.
+
+### Immutable dependency rematerialization in the Natk-written compiler
+
+The self-hosted scalar Pending profile tracks exact proven immutable
+u64/bool values in its explicitly authorized compiler scratch records.
+It interprets only ordinary scalar literal, name, grouped, unary and
+binary computation; checked arithmetic guards, modulo-width shifts and
+short-circuit semantics match the source. The source initializer is
+still type-checked and emitted before any proof is recorded. If a proof
+cannot be established, including mutable/unproved dependencies or a
+checked trap, the optimizer does not pretend to know the result.
+Immutable values needed after the suspension are reconstructed using
+constant and local-set instructions only after the actual token has
+been consumed. Intermediate restorations stay inside the protected
+result block, so the independent final-byte verifier's exact status
+and host-call contract remains unchanged. Dynamic values that are live
+still transfer their typed lanes, and the compiler will not accept
+more than sixteen such lanes. Zero scalar captures do not mean the
+genuine host interest or its token state can be eliminated.
+
+The new 609,555-byte compiler source bundle (23 units, SHA-256
+`2fd7d1730c84b32515f2da1a799cfbe5437eff6340750a4bf93adeae428cc2c1`)
+compiled byte-identically at stages 1–3 (216,245 bytes, SHA-256
+`4bc74a9c9c57b3ee531529d484d089b4d83c44957e2147e1af60f01071da882d`).
+Fifteen independent source samples compiled identically and executed
+at each stage, including 242-byte single-stage and 299-byte sequential
+rematerialization examples (each result 43, zero scalar lanes).
+The seven negative samples were rejected without publishing.

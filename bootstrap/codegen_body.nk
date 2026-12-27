@@ -24,6 +24,7 @@ use bootstrap::syntax::block;
 use bootstrap::syntax::type_parse;
 use bootstrap::syntax::empty;
 use bootstrap::semantic::CheckResult;
+use bootstrap::semantic::number_value;
 use bootstrap::type_checker::typed_span;
 use bootstrap::type_checker::grouped_expression;
 use bootstrap::type_checker::typed;
@@ -43,6 +44,9 @@ use bootstrap::ownership::local_index;
 use bootstrap::ownership::local_count;
 use bootstrap::ownership::local_state;
 use bootstrap::ownership::local_mode;
+use bootstrap::ownership::local_mutable;
+use bootstrap::ownership::local_constant;
+use bootstrap::ownership::mark_local_constant;
 use bootstrap::ownership::local_noncopy;
 use bootstrap::ownership::remap_copy_index;
 use bootstrap::ownership::bind_local;
@@ -65,6 +69,8 @@ use bootstrap::codegen_expr::emit_span;
 use bootstrap::codegen_match::emit_match;
 use bootstrap::emitter::local_set;
 use bootstrap::emitter::local_get;
+use bootstrap::emitter::i64_const;
+use bootstrap::emitter::i32_const;
 use bootstrap::wasm_writer::byte;
 use bootstrap::wasm_writer::uleb;
 use bootstrap::wasm_writer::u32_patch_slot;
@@ -310,10 +316,103 @@ pub fn emit_terminal_pending(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,l
     return good(0);
 }
 
+// Known immutable scalar metadata is entirely compile-time, indexed by
+// reserved binding field9. The ordinary initializer is always typechecked and
+// emitted first. These exact values can be rebuilt after real completion.
+#[copy]
+struct RematValue{ty:u64,value:u64}
+fn remat_unknown()->RematValue{return RematValue{ty:0,value:0};}
+fn remat_u(v:u64)->RematValue{return RematValue{ty:1,value:v};}
+fn remat_b(v:bool)->RematValue{
+    if v{return RematValue{ty:2,value:1};}
+    return RematValue{ty:2,value:0};
+}
+fn remat_local_value(locals:&Block,states:&Block,row:u64)->RematValue{
+    if row==missing()||local_state(&locals,row)!=1||local_mutable(&locals,row)!=0||local_mode(&locals,row)!=0||local_noncopy(&locals,row)!=0{return remat_unknown();}
+    let marker:u64=local_constant(&locals,row);
+    if marker==0||marker==missing(){return remat_unknown();}
+    let at:u64=marker-1;
+    if at>=length(&states)||length(&states)-at<2{return remat_unknown();}
+    let ty:u64=local_type(&locals,row);
+    if (ty!=1&&ty!=2)||read_word(&states,at)!=ty{return remat_unknown();}
+    match get(&states,at+1){
+        Word::Ok(v)=>{if ty==2&&v>1{return remat_unknown();}return RematValue{ty:ty,value:v};},
+        Word::Err(e)=>{return remat_unknown();},
+    }
+}
+fn remat_eval_span(s:&Input,locals:&Block,states:&Block,a:u64,b:u64)->RematValue{
+    match expression(&s,a,1,b){
+        Parse::Ok(n)=>{if n.start!=a||n.end!=b{return remat_unknown();}return remat_eval(&s,&locals,&states,n);},
+        Parse::Err(e)=>{return remat_unknown();},
+    }
+}
+fn remat_eval(s:&Input,locals:&Block,states:&Block,n:ExprNode)->RematValue{
+    if n.kind==1{let r:CheckResult=number_value(&s,n.start,n.end);if r.code==0{return remat_u(r.value);}return remat_unknown();}
+    if n.kind==4&&n.op<=1{return remat_b(n.op==1);}
+    if n.kind==3{let row:u64=find_local(&s,&locals,n.start,n.end);return remat_local_value(&locals,&states,row);}
+    if n.kind==6{return remat_eval_span(&s,&locals,&states,n.left_start,n.left_end);}
+    if n.kind!=7&&n.kind!=8{return remat_unknown();}
+    let a:RematValue=remat_eval_span(&s,&locals,&states,n.left_start,n.left_end);
+    if a.ty==0{return remat_unknown();}
+    if n.kind==7{
+        if n.op==45&&a.ty==1&&a.value==0{return remat_u(0);}
+        if n.op==33&&a.ty==2{return remat_b(a.value==0);}
+        if (n.op==33||n.op==126)&&a.ty==1{return remat_u(a.value^missing());}
+        return remat_unknown();
+    }
+    if n.op==9766&&a.ty==2&&a.value==0{return remat_b(false);}
+    if n.op==31868&&a.ty==2&&a.value==1{return remat_b(true);}
+    let b:RematValue=remat_eval_span(&s,&locals,&states,n.right_start,n.right_end);
+    if a.ty!=b.ty||b.ty==0{return remat_unknown();}
+    if n.op==15677{return remat_b(a.value==b.value);}
+    if n.op==15649{return remat_b(a.value!=b.value);}
+    if a.ty==2{
+        if n.op==9766{return remat_b(a.value==1&&b.value==1);}
+        if n.op==31868{return remat_b(a.value==1||b.value==1);}
+        return remat_unknown();
+    }
+    if a.ty!=1{return remat_unknown();}
+    let x:u64=a.value;let y:u64=b.value;let op:u64=n.op;
+    if op==43{if x<=missing()-y{return remat_u(x+y);}return remat_unknown();}
+    if op==45{if x>=y{return remat_u(x-y);}return remat_unknown();}
+    if op==42{if y==0{return remat_u(0);}if x<=missing()/y{return remat_u(x*y);}return remat_unknown();}
+    if op==47{if y!=0{return remat_u(x/y);}return remat_unknown();}
+    if op==37{if y!=0{return remat_u(x%y);}return remat_unknown();}
+    if op==38{return remat_u(x&y);}
+    if op==124{return remat_u(x|y);}
+    if op==94{return remat_u(x^y);}
+    if op==15420{return remat_u(x<<(y&63));}
+    if op==15934{return remat_u(x>>(y&63));}
+    if op==60{return remat_b(x<y);}
+    if op==62{return remat_b(x>y);}
+    if op==15676{return remat_b(x<=y);}
+    if op==15678{return remat_b(x>=y);}
+    return remat_unknown();
+}
+fn tracked_flat_stmt(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,owner:u64,base:u64,decl_start:u64,n:SyntaxNode)->CheckResult{
+    let before:u64=length(&states);
+    let r:CheckResult=emit_stmt(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,decl_start,n,1,0,missing());
+    if r.code!=0{return r;}
+    if length(&states)!=before{return bad(11,n.start,n.end);}
+    if n.kind!=31||n.aux!=0{return r;}
+    let row:u64=find_local(&s,&locals,n.name_start,n.name_end);
+    if row==missing()||local_mutable(&locals,row)!=0||local_mode(&locals,row)!=0||local_noncopy(&locals,row)!=0{return r;}
+    let v:RematValue=remat_eval_span(&s,&locals,&states,n.body_start,n.body_end);
+    if v.ty==0||v.ty!=local_type(&locals,row){return r;}
+    if !capture_word(&mut states,v.ty)||!capture_word(&mut states,v.value)||!mark_local_constant(&mut locals,row,before){return bad(11,n.start,n.end);}
+    return r;
+}
+fn restore_remat_value(locals:&Block,states:&Block,code:&mut Block,row:u64)->bool{
+    let v:RematValue=remat_local_value(&locals,&states,row);
+    if v.ty==0{return true;}
+    if v.ty==1{if !i64_const(&mut code,v.value){return false;}}
+    else{if !i32_const(&mut code,v.value){return false;}}
+    return local_set(&mut code,local_index(&locals,row));
+}
+
 // Single-interest scalar continuation state: caller-provided states Block is
-// an initially empty capture table, with triples (binding row, old local,
-// type). This flat source slice never invokes the snapshot arena, and no
-// snapshot/reset routine touches states until the capture map has been read.
+// initially empty; known scalar records precede trailing capture triples
+// (binding row, old local, type). This flat slice never invokes snapshots.
 fn slice_scalar_locals(locals:&Block)->bool{
     let mut row:u64=0;
     while row<local_count(&locals){
@@ -404,7 +503,7 @@ pub fn prepare_pending_slice(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,l
             Parsed::Ok(n)=>{
                 if n.kind!=31&&n.kind!=32&&n.kind!=33{return bad(2,n.start,n.end);}
                 if n.end<=pos||n.end>split{return bad(1,pos,split);}
-                let r:CheckResult=emit_stmt(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,0,0,n,1,0,missing());
+                let r:CheckResult=tracked_flat_stmt(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,0,0,n);
                 if r.code!=0{return r;}
                 if r.value!=0||!slice_scalar_locals(&locals){return bad(2,n.start,n.end);}
                 pos=n.end;
@@ -425,14 +524,14 @@ pub fn prepare_pending_slice(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,l
     let actual:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&locals,owner,arg_start,arg_end,1);
     if actual.code!=0{return actual;}
     if !emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,0,0,arg_start,arg_end,1){return bad(101,arg_start,arg_end);}
-    if !slice_scalar_locals(&locals)||length(&states)!=0{return bad(2,start,end);}
+    if !slice_scalar_locals(&locals){return bad(2,start,end);}
     if !byte(&mut code,11)||!byte(&mut code,16)||!uleb(&mut code,0){return bad(101,arg_start,arg_end);}
     let mut row:u64=0;let mut width:u64=0;let mut mask:u64=0;
     let mut previous:u64=0;
     while row<local_count(&locals){
         let live:CheckResult=live_in_suffix(&s,&locals,row,await_node.end,end);
         if live.code!=0{return live;}
-        if live.value!=0{
+        if live.value!=0&&remat_local_value(&locals,&states,row).ty==0{
             let idx:u64=local_index(&locals,row);let ty:u64=local_type(&locals,row);
             if width>=16||(width>0&&idx<=previous){return bad(11,await_node.start,await_node.end);}
             if !capture_word(&mut states,row)||!capture_word(&mut states,idx)||!capture_word(&mut states,ty)||!local_get(&mut code,idx){return bad(11,await_node.start,await_node.end);}
@@ -449,7 +548,8 @@ pub fn serialize_slice_start(decls:&Block,code:&Block,out:&mut Block)->bool{
 }
 pub fn emit_pending_slice_resume(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,owner:u64,split:u64,width:u64)->CheckResult{
     let end:u64=sig_field(&sigs,owner,9);
-    if width>16||length(&states)!=width*3||!slice_scalar_locals(&locals){return bad(11,split,end);}
+    if width>16||length(&states)<width*3||!slice_scalar_locals(&locals){return bad(11,split,end);}
+    let kept:u64=length(&states);let capture_base:u64=kept-width*3;let prior:u64=local_count(&locals);
     let begin_decl:u64=length(&decls);let begin_code:u64=length(&code);
     let base:u64=1+width;
     let mut await_node:SyntaxNode=empty();
@@ -464,9 +564,9 @@ pub fn emit_pending_slice_resume(s:&Input,symbols:&Block,layout:&Block,sigs:&Blo
     while row<local_count(&locals){
         let mut idx:u64=missing();
         let ty:u64=local_type(&locals,row);
-        if cap<width&&read_word(&states,cap*3)==row{
-            let old:u64=read_word(&states,cap*3+1);
-            let stored_ty:u64=read_word(&states,cap*3+2);
+        if cap<width&&read_word(&states,capture_base+cap*3)==row{
+            let old:u64=read_word(&states,capture_base+cap*3+1);
+            let stored_ty:u64=read_word(&states,capture_base+cap*3+2);
             if old!=local_index(&locals,row)||stored_ty!=ty{return bad(11,split,end);}
             idx=1+cap;cap=cap+1;
         }else{idx=fresh(&layout,&mut decls,base,begin_decl,ty);}
@@ -480,6 +580,13 @@ pub fn emit_pending_slice_resume(s:&Input,symbols:&Block,layout:&Block,sigs:&Blo
     if result_idx==missing()||!local_get(&mut code,0)||!byte(&mut code,16)||!uleb(&mut code,1)||!local_set(&mut code,result_idx){return bad(101,split,end);}
     let bound:OwnerResult=bind_local(&s,&mut locals,await_node.name_start,await_node.name_end,1,0,await_node.aux,1,result_idx,0);
     if bound.code!=0{return owner_error(bound);}
+    row=0;
+    while row<prior{
+        let live:CheckResult=live_in_suffix(&s,&locals,row,await_node.end,end);
+        if live.code!=0{return live;}
+        if live.value!=0&&!restore_remat_value(&locals,&states,&mut code,row){return bad(101,split,end);}
+        row=row+1;
+    }
     let mut pos:u64=await_node.end;
     while pos<end{
         match statement(&s,pos,end,true){
@@ -497,7 +604,7 @@ pub fn emit_pending_slice_resume(s:&Input,symbols:&Block,layout:&Block,sigs:&Blo
                 if n.kind!=31&&n.kind!=32&&n.kind!=33{return bad(2,n.start,n.end);}
                 let r:CheckResult=emit_stmt(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,begin_decl,n,1,0,missing());
                 if r.code!=0{return r;}
-                if r.value!=0||!slice_scalar_locals(&locals)||length(&states)!=width*3{return bad(2,n.start,n.end);}
+                if r.value!=0||!slice_scalar_locals(&locals)||length(&states)!=kept{return bad(2,n.start,n.end);}
                 if n.end<=pos{return bad(1,pos,end);}
                 pos=n.end;
             },
@@ -596,7 +703,7 @@ fn sequence_capture(s:&Input,locals:&Block,states:&mut Block,code:&mut Block,cou
         if best==missing(){break;}
         let live:CheckResult=sequence_live(&s,&locals,&states,count,best,start,end);
         if live.code!=0{return live;}
-        if live.value!=0{
+        if live.value!=0&&remat_local_value(&locals,&states,best).ty==0{
             let ty:u64=local_type(&locals,best);
             if width>=16||!capture_word(&mut states,best)||!capture_word(&mut states,best_index)||!capture_word(&mut states,ty)||!local_get(&mut code,best_index){return bad(11,start,end);}
             if ty==2{mask=mask|(1<<width);}
@@ -639,8 +746,22 @@ fn sequence_resume(s:&Input,layout:&Block,locals:&mut Block,states:&Block,decls:
     if bound.code!=0{return owner_error(bound);}
     return good(base);
 }
+// The intermediate discriminator must precede the protected result block;
+// restore immutable values inside that block after consuming the prior token.
+fn sequence_restore_known(s:&Input,locals:&Block,states:&Block,code:&mut Block,count:u64,start:u64,end:u64)->CheckResult{
+    let mut row:u64=0;
+    while row<local_count(&locals){
+        if remat_local_value(&locals,&states,row).ty!=0{
+            let live:CheckResult=sequence_live(&s,&locals,&states,count,row,start,end);
+            if live.code!=0{return live;}
+            if live.value!=0&&!restore_remat_value(&locals,&states,&mut code,row){return bad(101,start,end);}
+        }
+        row=row+1;
+    }
+    return good(0);
+}
 fn sequence_prefix(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,owner:u64,base:u64,begin_decl:u64,start:u64,limit:u64,end:u64)->CheckResult{
-    let kept:u64=length(&states);let mut pos:u64=start;
+    let mut pos:u64=start;
     while pos<limit{
         let tok:Token=next(&s,pos);let q:Span=token_span(tok);
         if q.start==limit{break;}
@@ -649,9 +770,9 @@ fn sequence_prefix(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut
             Parsed::Ok(n)=>{
                 if n.kind!=31&&n.kind!=32&&n.kind!=33{return bad(2,n.start,n.end);}
                 if n.end<=pos||n.end>limit{return bad(1,pos,limit);}
-                let r:CheckResult=emit_stmt(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,begin_decl,n,1,0,missing());
+                let r:CheckResult=tracked_flat_stmt(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,begin_decl,n);
                 if r.code!=0{return r;}
-                if r.value!=0||!slice_scalar_locals(&locals)||length(&states)!=kept{return bad(2,n.start,n.end);}
+                if r.value!=0||!slice_scalar_locals(&locals){return bad(2,n.start,n.end);}
                 pos=n.end;
             },
             Parsed::Err(e)=>{return bad(1,e.start,e.end);},
@@ -674,6 +795,10 @@ pub fn prepare_pending_sequence(s:&Input,symbols:&Block,layout:&Block,sigs:&Bloc
             if resumed.code!=0{return resumed;}base=resumed.value;
         }
         if !byte(&mut code,66)||!byte(&mut code,1)||!byte(&mut code,2)||!byte(&mut code,126){return bad(101,start,end);}
+        if stage>0{
+            let restored:CheckResult=sequence_restore_known(&s,&locals,&states,&mut code,count,pos,end);
+            if restored.code!=0{return restored;}
+        }
         let split:u64=read_word(&states,rec+1);
         let prefix:CheckResult=sequence_prefix(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,begin_decl,pos,split,end);
         if prefix.code!=0{return prefix;}
@@ -718,6 +843,8 @@ pub fn prepare_pending_sequence(s:&Input,symbols:&Block,layout:&Block,sigs:&Bloc
     }
     let resumed:CheckResult=sequence_resume(&s,&layout,&mut locals,&states,&mut decls,&mut code,rec,begin_decl,end);
     if resumed.code!=0{return resumed;}
+    let restored:CheckResult=sequence_restore_known(&s,&locals,&states,&mut code,count,pos,end);
+    if restored.code!=0{return restored;}
     let base:u64=resumed.value;let kept:u64=length(&states);
     while pos<end{
         match statement(&s,pos,end,true){

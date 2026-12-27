@@ -629,24 +629,24 @@ fn selfhost_single_pending_slice_preserves_only_read_before_overwrite_scalar_lan
             vec![],
         ),
         (
-            "async fn main()->u64{let x:u64=7;let b:bool=x<9;let n:u64=(await (test::pending_once(3)));let checked:bool=b && ((x+1)>0);return x+n;}",
+            "async fn main()->u64{let mut x:u64=7;let b:bool=x<9;let n:u64=(await (test::pending_once(3)));let checked:bool=b && ((x+1)>0);return x+n;}",
             10,
             vec![ValType::I64, ValType::I32],
         ),
         (
             "async fn main()->u64{let x:u64=7;let n=await test::pending_once(3);let y:u64=(x+n)*2;return y;}",
             20,
-            vec![ValType::I64],
+            vec![],
         ),
         (
             "async fn main()->u64{let x:u64=7;let mut n:u64=await test::pending_once(3);n=n+2;let q:u64=x+n;q}",
             12,
-            vec![ValType::I64],
+            vec![],
         ),
         (
             "async fn main()->u64{let x:u64=7;let n=await test::pending_once(3);let y:u64=(x)+n;return y;}",
             10,
-            vec![ValType::I64],
+            vec![],
         ),
         (
             "async fn main()->u64{let x:u64=18446744073709551615;let n=await test::pending_once(3);let z:bool=(false) && ((x+1)>0);return n;}",
@@ -771,7 +771,7 @@ fn selfhost_single_pending_slice_preserves_traps_and_rejects_unsupported_livenes
     for count in [16, 17] {
         let mut source = "async fn main()->u64{".to_owned();
         for i in 0..count {
-            source.push_str(&format!("let a{i}:u64=1;"));
+            source.push_str(&format!("let mut a{i}:u64=1;"));
         }
         source.push_str("let n=await test::pending_once(3);return n");
         for i in 0..count {
@@ -805,7 +805,7 @@ fn natk_slice_final_byte_verifier_rejects_corrupted_capture_and_token_protocol()
         execute_with_input_and_storage(&verifier, 100_000_000, bytes, budget).unwrap()
     };
     let a = compiler();
-    let src = "async fn main()->u64{let x:u64=7;let b:bool=x<9;let n=await test::pending_once(3);let c:bool=b && (x>0);return x+n;}";
+    let src = "async fn main()->u64{let mut x:u64=7;let b:bool=x<9;let n=await test::pending_once(3);let c:bool=b && (x>0);return x+n;}";
     let (status, bytes) = output(&a, framed(src, &[]));
     assert_eq!(status, Value::U64(0));
     let bytes = bytes.unwrap();
@@ -865,7 +865,7 @@ fn natk_slice_final_byte_verifier_rejects_corrupted_capture_and_token_protocol()
 fn selfhost_sequential_pending_preserves_typed_stage_liveness() {
     use natk_core::{execute_with_report, load_bootstrap_artifact};
     let compiler = compiler();
-    let source = "async fn main()->u64{let mut dead:u64=7;let x:u64=9;let b:bool=x>0;let a=await test::pending_once(3);dead=1;let c=await test::pending_once(a+x);let k:bool=b && dead>0;return c+dead;}";
+    let source = "async fn main()->u64{let mut dead:u64=7;let mut x:u64=9;let b:bool=x>0;let a=await test::pending_once(3);dead=1;let c=await test::pending_once(a+x);let k:bool=b && dead>0;return c+dead;}";
     let (status, bytes) = output(&compiler, framed(source, &[]));
     assert_eq!(status, Value::U64(0), "{source}");
     let a = load_bootstrap_artifact(bytes.unwrap()).unwrap();
@@ -894,12 +894,12 @@ fn selfhost_sequential_pending_terminal_and_stage_limits() {
         (
             "async fn main()->u64{let x:u64=7;let n=await test::pending_once(1);return await test::pending_once(n+x);}",
             8,
-            1,
+            0,
         ),
         (
             "async fn main()->u64{let x:u64=7;let n=await test::pending_once(1);let m=await test::pending_once(n);return m+x+n;}",
             9,
-            3,
+            1,
         ),
     ] {
         let (status, bytes) = output(&compiler, framed(source, &[]));
@@ -1016,7 +1016,7 @@ fn selfhost_sequential_pending_checks_traps_names_and_width() {
     for width in [16, 17] {
         let mut source = "async fn main()->u64{let a=await test::pending_once(1);".to_owned();
         for i in 0..width {
-            source.push_str(&format!("let x{i}:u64=1;"));
+            source.push_str(&format!("let x{i}:u64=a;"));
         }
         source.push_str("let b=await test::pending_once(a);return b");
         for i in 0..width {
@@ -1034,5 +1034,201 @@ fn selfhost_sequential_pending_checks_traps_names_and_width() {
             assert_eq!(v, Value::U64(17));
             assert_eq!(r.saved_scalar_lanes, 16);
         }
+    }
+}
+
+#[test]
+fn selfhost_rematerializes_immutable_scalar_dependencies_in_real_pending() {
+    use natk_core::{execute_with_report, load_bootstrap_artifact};
+    use wasmparser::{Operator, Parser, Payload};
+    let c = compiler();
+    for (source, expected, stages, lanes) in [
+        (
+            "async fn main()->u64{let x:u64=7;let y:u64=x*6;let n=await test::pending_once(1);return y+n;}",
+            43,
+            1,
+            0,
+        ),
+        (
+            "async fn main()->u64{let x:u64=21;let a=await test::pending_once(1);let y:u64=x*2;let b=await test::pending_once(a);return y+b;}",
+            43,
+            2,
+            0,
+        ),
+        (
+            "async fn main()->u64{let mut x:u64=7;let y:u64=x*6;let n=await test::pending_once(1);return y+n;}",
+            43,
+            1,
+            1,
+        ),
+        (
+            "async fn main()->u64{let x:u64=18446744073709551615;let b:bool=x>0;let n=await test::pending_once(1);let t:bool=b&&(x>0);return (x>>63)+n;}",
+            2,
+            1,
+            0,
+        ),
+        (
+            "async fn main()->u64{let x:u64=5;let y:u64=(x<<65)|3;let n=await test::pending_once(1);return y+n;}",
+            12,
+            1,
+            0,
+        ),
+    ] {
+        let (status, bytes) = output(&c, framed(source, &[]));
+        assert_eq!(status, Value::U64(0), "{source}");
+        let bytes = bytes.unwrap();
+        let mut resumed = 0;
+        let mut constants_after_resume = 0;
+        for p in Parser::new(0).parse_all(&bytes) {
+            if let Payload::CodeSectionEntry(b) = p.unwrap() {
+                let mut after = false;
+                for op in b.get_operators_reader().unwrap() {
+                    match op.unwrap() {
+                        Operator::Call { function_index: 1 } => {
+                            resumed += 1;
+                            after = true;
+                        }
+                        Operator::I64Const { .. } | Operator::I32Const { .. } if after => {
+                            constants_after_resume += 1
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert_eq!(resumed, stages);
+        if lanes == 0 {
+            assert!(constants_after_resume > 0);
+        }
+        let a = load_bootstrap_artifact(bytes).unwrap();
+        let (v, r) = execute_with_report(&a, 100_000).unwrap();
+        assert_eq!(
+            (v, r.pending, r.saved_scalar_lanes, r.restored_scalar_lanes),
+            (Value::U64(expected), stages, lanes, lanes),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn selfhost_remat_exact_restore_and_trap_semantics() {
+    use natk_core::{execute_with_report, load_bootstrap_artifact};
+    use wasmparser::{Operator, Parser, Payload};
+    let c = compiler();
+    let source = "async fn main()->u64{let x:u64=7;let y:u64=x*6;let n=await test::pending_once(1);return y+n;}";
+    let (status, bytes) = output(&c, framed(source, &[]));
+    assert_eq!(status, Value::U64(0));
+    let bytes = bytes.unwrap();
+    let mut bodies = Vec::new();
+    for p in Parser::new(0).parse_all(&bytes) {
+        if let Payload::CodeSectionEntry(b) = p.unwrap() {
+            bodies.push(
+                b.get_operators_reader()
+                    .unwrap()
+                    .into_iter()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap(),
+            );
+        }
+    }
+    assert_eq!(bodies.len(), 2);
+    let begin = bodies[0]
+        .iter()
+        .position(|op| matches!(op, Operator::Call { function_index: 0 }))
+        .unwrap();
+    assert!(
+        bodies[0][..begin]
+            .iter()
+            .any(|op| matches!(op, Operator::I64Mul))
+    );
+    assert!(
+        bodies[0][begin + 1..]
+            .iter()
+            .all(|op| !matches!(op, Operator::LocalGet { .. }))
+    );
+    let resumed = bodies[1]
+        .iter()
+        .position(|op| matches!(op, Operator::Call { function_index: 1 }))
+        .unwrap();
+    assert!(bodies[1][resumed + 1..].windows(2).any(|w| matches!(
+        w,
+        [Operator::I64Const { value: 42 }, Operator::LocalSet { .. }]
+    )));
+    assert!(
+        !bodies[1][resumed + 1..]
+            .iter()
+            .any(|op| matches!(op, Operator::I64Const { value: 7 }))
+    );
+
+    for (expr, expected) in [
+        ("((7+5)*3-2)/2%7", 3),
+        ("(8|3)^1", 10),
+        ("(~0)>>63", 1),
+        ("(1<<64)+(8>>66)", 3),
+        ("-0", 0),
+    ] {
+        let source = format!(
+            "async fn main()->u64{{let x:u64={expr};let n=await test::pending_once(1);return x+n;}}"
+        );
+        let (status, bytes) = output(&c, framed(&source, &[]));
+        assert_eq!(status, Value::U64(0), "{source}");
+        let (v, r) =
+            execute_with_report(&load_bootstrap_artifact(bytes.unwrap()).unwrap(), 100_000)
+                .unwrap();
+        assert_eq!(
+            (v, r.saved_scalar_lanes),
+            (Value::U64(expected + 1), 0),
+            "{source}"
+        );
+    }
+    for expr in [
+        "18446744073709551615+1",
+        "0-1",
+        "18446744073709551615*2",
+        "1/0",
+        "1%0",
+        "-1",
+    ] {
+        let source = format!(
+            "async fn main()->u64{{let x:u64={expr};let n=await test::pending_once(1);return x+n;}}"
+        );
+        let (status, bytes) = output(&c, framed(&source, &[]));
+        assert_eq!(status, Value::U64(0), "{source}");
+        assert!(
+            execute_with_report(&load_bootstrap_artifact(bytes.unwrap()).unwrap(), 100_000)
+                .is_err(),
+            "{source}"
+        );
+    }
+    let source = "async fn main()->u64{let x:u64=1;let b:bool=false&&(x/0==2);let n=await test::pending_once(1);let ok:bool=!b;return n;}";
+    let (status, bytes) = output(&c, framed(source, &[]));
+    assert_eq!(status, Value::U64(0));
+    let (v, r) =
+        execute_with_report(&load_bootstrap_artifact(bytes.unwrap()).unwrap(), 100_000).unwrap();
+    assert_eq!((v, r.saved_scalar_lanes), (Value::U64(1), 0));
+    for stages in [1, 2] {
+        let mut source = "async fn main()->u64{".to_owned();
+        for i in 0..17 {
+            source.push_str(&format!("let k{i}:u64=1;"));
+        }
+        source.push_str("let a=await test::pending_once(1);");
+        if stages == 2 {
+            source.push_str("let b=await test::pending_once(a);return b");
+        } else {
+            source.push_str("return a");
+        }
+        for i in 0..17 {
+            source.push_str(&format!("+k{i}"));
+        }
+        source.push_str(";}");
+        let (status, bytes) = output(&c, framed(&source, &[]));
+        assert_eq!(status, Value::U64(0));
+        let (v, r) =
+            execute_with_report(&load_bootstrap_artifact(bytes.unwrap()).unwrap(), 100_000)
+                .unwrap();
+        assert_eq!(
+            (v, r.pending, r.saved_scalar_lanes, r.restored_scalar_lanes),
+            (Value::U64(18), stages, 0, 0)
+        );
     }
 }

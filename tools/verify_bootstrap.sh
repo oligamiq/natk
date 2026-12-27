@@ -67,6 +67,8 @@ write("pending_slice", "async fn main()->u64{let mut n:u64=19;let a:u64=await te
 write("pending_overwrite", "async fn main()->u64{let mut n:u64=19;let a:u64=await test::pending_once(23);n=a+1;return n;}")
 write("pending_sequence", "async fn main()->u64{let n:u64=await test::pending_once(19);let m:u64=await test::pending_once(n+4);return n+m;}")
 write("pending_sequence_tail", "async fn main()->u64{let n:u64=await test::pending_once(19);return await test::pending_once(n+23);}")
+write("pending_remat", "async fn main()->u64{let base:u64=6;let keep:u64=base*7;let n=await test::pending_once(1);return keep+n;}")
+write("pending_remat_sequence", "async fn main()->u64{let base:u64=7;let a=await test::pending_once(1);let keep:u64=base*6;let b=await test::pending_once(a);return keep+b;}")
 write("invalid_pending", "async fn main()->u64{"+"".join(f"let n{i}:u64=await test::pending_once({i});" for i in range(9))+"return n8;}")
 write("invalid_pending_sync", "fn main()->u64{return await test::pending_once(42);}")
 write("invalid_pending_require", "#[require(no_suspend)] async fn main()->u64{return await test::pending_once(42);}")
@@ -82,7 +84,7 @@ write("input", "use std::io::input::Input;use std::io::input::Open;use std::io::
 PY
 q="$d/samples"
 for n in 1 2 3; do
-    for sample in arith nominal borrow publish input ready_async async_input terminal_pending terminal_pending_tail pending_slice pending_overwrite pending_sequence pending_sequence_tail; do
+    for sample in arith nominal borrow publish input ready_async async_input terminal_pending terminal_pending_tail pending_slice pending_overwrite pending_sequence pending_sequence_tail pending_remat pending_remat_sequence; do
         "$runner" --run-wasm "$d/stage$n.wasm" --input-file "$q/$sample.nkb" \
             --arena-words 131072 --fuel 500000000 --output-file "$q/$sample.stage$n.wasm"
         wasm-tools validate "$q/$sample.stage$n.wasm"
@@ -99,6 +101,7 @@ for n in 1 2 3; do
             pending_slice) [[ $("$runner" --run-wasm "$q/$sample.stage$n.wasm") == 42 ]] ;;
             pending_overwrite) [[ $("$runner" --run-wasm "$q/$sample.stage$n.wasm") == 24 ]] ;;
             pending_sequence|pending_sequence_tail) [[ $("$runner" --run-wasm "$q/$sample.stage$n.wasm") == 42 ]] ;;
+            pending_remat|pending_remat_sequence) [[ $("$runner" --run-wasm "$q/$sample.stage$n.wasm") == 43 ]] ;;
             publish)
                 [[ $("$runner" --run-wasm "$q/$sample.stage$n.wasm" --arena-words 4 --output-file "$q/publish.stage$n.bin") == 0 ]]
                 [[ $(wc -c < "$q/publish.stage$n.bin") == 4 ]]

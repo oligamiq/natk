@@ -2,7 +2,8 @@
 // storage, never source pointers. The stable active row IDs are separate from
 // Wasm local lane indexes. Retired rows may be reused at the next binding.
 // Ten words: state, name start/end, type ID, mode (0 own/1 ref/2 ref-mut),
-// mutable (0/1), lexical depth, Wasm lane index, noncopy (0/1), reserved.
+// mutable (0/1), lexical depth, Wasm lane index, noncopy (0/1),
+// optional immutable scalar metadata index+1 in finite compiler state (0 unknown).
 // State: 0 inactive, 1 available, 2 moved, 3 shared transfer, 4 mut transfer.
 // A loan transfers the named owner's representation to one call and must
 // restore exactly that row and mode before reuse. Snapshot storage is explicit.
@@ -49,6 +50,11 @@ pub fn local_mutable(b:&Block,row:u64)->u64{return local_field(&b,row,5);}
 pub fn local_depth(b:&Block,row:u64)->u64{return local_field(&b,row,6);}
 pub fn local_index(b:&Block,row:u64)->u64{return local_field(&b,row,7);}
 pub fn local_noncopy(b:&Block,row:u64)->u64{return local_field(&b,row,8);}
+pub fn local_constant(b:&Block,row:u64)->u64{return local_field(&b,row,9);}
+pub fn mark_local_constant(b:&mut Block,row:u64,offset:u64)->bool{
+    let ty:u64=local_type(&b,row);
+    return offset!=missing()&&local_state(&b,row)==1&&local_mode(&b,row)==0&&local_mutable(&b,row)==0&&local_noncopy(&b,row)==0&&(ty==1||ty==2)&&local_constant(&b,row)==0&&change(&mut b,row,9,offset+1);
+}
 pub fn local_live(b:&Block,row:u64)->u64{if local_state(&b,row)==1{return 1;}return 0;}
 // Only an initialized Copy binding may change its physical local slot when
 // re-entering a finite continuation; identity/type/mutability stay intact.
