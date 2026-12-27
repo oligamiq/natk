@@ -58,15 +58,32 @@ pub fn function_at(s:&Input,symbols:&Block,sigs:&Block,locals:&Block,owner:u64,s
     if sym==missing(){return missing();}
     return find_callable(&sigs,sym);
 }
+// Complete syntactic groups preserve the inner expression's meaning and
+// span; do not reinterpret a grouped value as a callable.
+pub fn grouped_expression(s:&Input,a:u64,b:u64)->Parse{
+    let mut start:u64=a;let mut end:u64=b;
+    while start<end{
+        match expression(&s,start,1,end){
+            Parse::Ok(n)=>{
+                if n.start!=start||n.end!=end{return Parse::Err(Span{start:start,end:end});}
+                if n.kind!=6{return Parse::Ok(n);}
+                if n.left_start<=start||n.left_end>=end{return Parse::Err(Span{start:start,end:end});}
+                start=n.left_start;end=n.left_end;
+            },
+            Parse::Err(e)=>{return Parse::Err(e);},
+        }
+    }
+    return Parse::Err(Span{start:a,end:b});
+}
 // Only an explicit direct await in an async body may enter an async
 // callable. This bootstrap subset has no Pending host primitive or opaque
 // effects; all admitted functions therefore complete their await inline as
 // ordinary checked calls (including explicit synchronous backing effects).
 pub fn awaited_function(s:&Input,symbols:&Block,sigs:&Block,locals:&Block,owner:u64,n:ExprNode)->u64{
     if n.kind!=7||n.op!=1001||(signature_field(&sigs,owner,6)&2)==0{return missing();}
-    match expression(&s,n.left_start,1,n.left_end){
+    match grouped_expression(&s,n.left_start,n.left_end){
         Parse::Ok(call)=>{
-            if call.kind!=9||call.start!=n.left_start||call.end!=n.left_end{return missing();}
+            if call.kind!=9{return missing();}
             let f:u64=function_at(&s,&symbols,&sigs,&locals,owner,call.left_start,call.left_end);
             if f==missing()||(signature_field(&sigs,f,6)&2)==0||signature_field(&sigs,f,10)!=0{return missing();}
             let mut i:u64=0;
@@ -207,7 +224,7 @@ pub fn typed(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&Block,own
         if n.op==1001{
             let f:u64=awaited_function(&s,&symbols,&sigs,&locals,owner,n);
             if f==missing(){return bad(2,n.start,n.end);}
-            match expression(&s,n.left_start,1,n.left_end){
+            match grouped_expression(&s,n.left_start,n.left_end){
                 Parse::Ok(call)=>{return typed_callable(&s,&symbols,&layout,&sigs,&locals,owner,call,f,ty);},
                 Parse::Err(e)=>{return bad(1,e.start,e.end);},
             }

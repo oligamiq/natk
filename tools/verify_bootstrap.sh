@@ -61,7 +61,11 @@ write("ready_async", "use arithmetic::step; #[require(no_suspend,async_save,asyn
       [("arithmetic", "#[require(no_alloc)] pub async fn step(n:u64)->u64{return n+2;}")])
 write("async_input", "use std::io::input::Open;use std::io::input::acquire;use std::io::input::length;use std::io::input::byte;use std::io::input::release;async fn take(o:Open)->u64{match o{Open::Ok(s)=>{let x:u64=length(&s)+byte(&s,0);release(s);return x;},Open::Err(e)=>{return e;},}}async fn main()->u64{let owner:Open=acquire();return await take(owner);}",
       [("std::io::input", Path("library/std/io/input.nk").read_bytes())])
-write("invalid_pending", "async fn main()->u64{return await test::pending_once(42);}")
+write("terminal_pending", "async fn main()->u64{let mut n:u64=7;n=n+2;return await test::pending_once(n*3);}")
+write("terminal_pending_tail", "async fn main()->u64{let n:u64=19;await test::pending_once(n+4)}")
+write("invalid_pending", "async fn main()->u64{let n:u64=await test::pending_once(42);return n+1;}")
+write("invalid_pending_sync", "fn main()->u64{return await test::pending_once(42);}")
+write("invalid_pending_require", "#[require(no_suspend)] async fn main()->u64{return await test::pending_once(42);}")
 write("invalid_implicit", "async fn step()->u64{return 42;}async fn main()->u64{return step();}")
 write("invalid_sync_await", "async fn step()->u64{return 42;}fn main()->u64{return await step();}")
 write("invalid_require_call", "#[require(call)] async fn main()->u64{return 42;}")
@@ -74,7 +78,7 @@ write("input", "use std::io::input::Input;use std::io::input::Open;use std::io::
 PY
 q="$d/samples"
 for n in 1 2 3; do
-    for sample in arith nominal borrow publish input ready_async async_input; do
+    for sample in arith nominal borrow publish input ready_async async_input terminal_pending terminal_pending_tail; do
         "$runner" --run-wasm "$d/stage$n.wasm" --input-file "$q/$sample.nkb" \
             --arena-words 131072 --fuel 500000000 --output-file "$q/$sample.stage$n.wasm"
         wasm-tools validate "$q/$sample.stage$n.wasm"
@@ -86,6 +90,8 @@ for n in 1 2 3; do
             input) [[ $("$runner" --run-wasm "$q/$sample.stage$n.wasm" --input-file "$q/data.bin") == 261 ]] ;;
             ready_async) [[ $(wasmtime run "$q/$sample.stage$n.wasm") == 42 ]] ;;
             async_input) [[ $("$runner" --run-wasm "$q/$sample.stage$n.wasm" --input-file "$q/data.bin") == 5 ]] ;;
+            terminal_pending) [[ $("$runner" --run-wasm "$q/$sample.stage$n.wasm") == 27 ]] ;;
+            terminal_pending_tail) [[ $("$runner" --run-wasm "$q/$sample.stage$n.wasm") == 23 ]] ;;
             publish)
                 [[ $("$runner" --run-wasm "$q/$sample.stage$n.wasm" --arena-words 4 --output-file "$q/publish.stage$n.bin") == 0 ]]
                 [[ $(wc -c < "$q/publish.stage$n.bin") == 4 ]]
@@ -94,7 +100,7 @@ for n in 1 2 3; do
         esac
         echo "stage$n $sample verified"
     done
-    for invalid in invalid invalid_pending invalid_implicit invalid_sync_await invalid_require_call; do
+    for invalid in invalid invalid_pending invalid_pending_sync invalid_pending_require invalid_implicit invalid_sync_await invalid_require_call; do
         if "$runner" --run-wasm "$d/stage$n.wasm" --input-file "$q/$invalid.nkb" \
                 --arena-words 131072 --fuel 500000000 --output-file "$q/$invalid.stage$n.wasm"; then
             echo "$invalid source unexpectedly succeeded" >&2

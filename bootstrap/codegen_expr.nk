@@ -29,6 +29,7 @@ use bootstrap::type_checker::variant_at;
 use bootstrap::type_checker::call_variant;
 use bootstrap::type_checker::function_at;
 use bootstrap::type_checker::awaited_function;
+use bootstrap::type_checker::grouped_expression;
 use bootstrap::type_checker::reference_row;
 use bootstrap::layout::type_kind;
 use bootstrap::layout::type_lanes;
@@ -204,7 +205,7 @@ pub fn emit_expr(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut B
         if n.op==1001{
             let f:u64=awaited_function(&s,&symbols,&sigs,&locals,owner,n);
             if f==missing(){return false;}
-            match expression(&s,n.left_start,1,n.left_end){
+            match grouped_expression(&s,n.left_start,n.left_end){
                 Parse::Ok(call)=>{return emit_callable(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,call,f);},
                 Parse::Err(e)=>{return false;},
             }

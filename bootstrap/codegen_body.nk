@@ -234,6 +234,68 @@ fn emit_stmt(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block
 }
 
 fn read_word(b:&Block,i:u64)->u64{match get(&b,i){Word::Ok(v)=>{return v;},Word::Err(e)=>{return missing();},}}
+// Serialize a previously checked scalar body. Both ordinary functions and a
+// finite terminal effect entry use this exact same local declaration writer.
+fn serialize_body(decls:&Block,code:&Block,out:&mut Block,begin_decl:u64,begin_code:u64)->bool{
+    let slot:u64=u32_patch_slot(&mut out);
+    let end_decl:u64=length(&decls);let end_code:u64=length(&code);
+    if slot==missing()||!uleb(&mut out,end_decl-begin_decl){return false;}
+    let mut i:u64=begin_decl;
+    while i<end_decl{
+        let lane:u64=read_word(&decls,i);if !uleb(&mut out,1)||!byte(&mut out,lane){return false;}
+        i=i+1;
+    }
+    i=begin_code;while i<end_code{
+        let op:u64=read_word(&code,i);if !byte(&mut out,op){return false;}
+        i=i+1;
+    }
+    return end_section(&mut out,slot);
+}
+
+// Compile the planned terminal interest's ordinary scalar-backed prefix and
+// actual argument. The effect planner supplies exact source spans; this pass
+// still performs normal expression/type/owner checks. No locals survive the
+// terminal suspension, and there is no guest continuation storage.
+pub fn emit_terminal_pending(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,owner:u64,terminal:u64,arg_start:u64,arg_end:u64,test_start:u64,test_end:u64)->CheckResult{
+    let started:OwnerResult=reset_snapshots(&mut states);if started.code!=0{return owner_error(started);}
+    let start:u64=sig_field(&sigs,owner,8);let end:u64=sig_field(&sigs,owner,9);
+    let begin_decl:u64=length(&decls);let begin_code:u64=length(&code);
+    let open:Token=next(&s,start);
+    if symbol(&s,open)!=123||sig_field(&sigs,owner,7)!=0||sig_field(&sigs,owner,5)!=1{return bad(2,start,end);}
+    // The result-i64 block protects the discriminator below its operand
+    // height; all prefix temporaries and argument computations are internal.
+    // The final result stack is (Pending, token).
+    if !byte(&mut code,66)||!byte(&mut code,1)||!byte(&mut code,2)||!byte(&mut code,126){return bad(101,start,end);}
+    let mut pos:u64=token_span(open).end;
+    while pos<terminal{
+        let token:Token=next(&s,pos);
+        let q:Span=token_span(token);
+        if q.start==terminal{break;}
+        if q.start>terminal{return bad(1,pos,terminal);}
+        match statement(&s,pos,end,true){
+            Parsed::Ok(n)=>{
+                if n.kind!=31&&n.kind!=32&&n.kind!=33{return bad(2,n.start,n.end);}
+                if n.end<=pos||n.end>terminal{return bad(1,pos,terminal);}
+                let r:CheckResult=emit_stmt(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,0,begin_decl,n,1,0,missing());
+                if r.code!=0{return r;}
+                if r.value!=0{return bad(2,n.start,n.end);}
+                pos=n.end;
+            },
+            Parsed::Err(e)=>{return bad(1,e.start,e.end);},
+        }
+    }
+    if find_local(&s,&locals,test_start,test_end)!=missing(){return bad(2,test_start,test_end);}
+    let actual:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&locals,owner,arg_start,arg_end,1);
+    if actual.code!=0{return actual;}
+    if !emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,0,begin_decl,arg_start,arg_end,1){return bad(101,arg_start,arg_end);}
+    let remaining:OwnerResult=no_live_owned(&locals);if remaining.code!=0{return owner_error(remaining);}
+    let cleared:OwnerResult=reset(&mut locals);if cleared.code!=0{return owner_error(cleared);}
+    // The only host call in this source region starts exactly one interest.
+    if !byte(&mut code,11)||!byte(&mut code,16)||!uleb(&mut code,0)||!byte(&mut code,11){return bad(101,arg_start,arg_end);}
+    if !serialize_body(&decls,&code,&mut out,begin_decl,begin_code){return bad(101,start,end);}
+    return good(0);
+}
+
 pub fn emit_function_result(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,owner:u64)->CheckResult{
     let started:OwnerResult=reset_snapshots(&mut states);if started.code!=0{return owner_error(started);}
     let begin_decl:u64=length(&decls);let begin_code:u64=length(&code);
@@ -255,18 +317,7 @@ pub fn emit_function_result(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,lo
     let remaining:OwnerResult=no_live_owned(&locals);if remaining.code!=0{return owner_error(remaining);}
     if !return_owners(&layout,&sigs,&mut code,owner)||!byte(&mut code,11){return bad(101,start,end);}
     let cleared:OwnerResult=reset(&mut locals);if cleared.code!=0{return owner_error(cleared);}
-    let slot:u64=u32_patch_slot(&mut out);
-    let end_decl:u64=length(&decls);let end_code:u64=length(&code);
-    if slot==missing()||!uleb(&mut out,end_decl-begin_decl){return bad(101,start,end);}
-    i=begin_decl;while i<end_decl{
-        let lane:u64=read_word(&decls,i);if !uleb(&mut out,1)||!byte(&mut out,lane){return bad(101,start,end);}
-        i=i+1;
-    }
-    i=begin_code;while i<end_code{
-        let op:u64=read_word(&code,i);if !byte(&mut out,op){return bad(101,start,end);}
-        i=i+1;
-    }
-    if !end_section(&mut out,slot){return bad(101,start,end);}return good(0);
+    if !serialize_body(&decls,&code,&mut out,begin_decl,begin_code){return bad(101,start,end);}return good(0);
 }
 
 pub fn emit_function(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,owner:u64)->bool{

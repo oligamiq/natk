@@ -11,12 +11,18 @@ use bootstrap::lexer::Token;
 use bootstrap::lexer::Span;
 use bootstrap::lexer_input::next;
 use bootstrap::parser::token_span;
+use bootstrap::parser::ExprNode;
+use bootstrap::parser::Parse;
+use bootstrap::parser::expression;
 use bootstrap::parser::symbol;
 use bootstrap::syntax::Parsed;
+use bootstrap::syntax::SyntaxNode;
+use bootstrap::syntax::statement;
 use bootstrap::syntax::attributes;
 use bootstrap::module_parser::item;
 use bootstrap::resolve::Resolution;
 use bootstrap::resolve::build;
+use bootstrap::resolve::lookup;
 use bootstrap::resolve::record_field as symbol_field;
 use bootstrap::layout::LayoutResult;
 use bootstrap::layout::collect_resolved_layouts;
@@ -37,9 +43,12 @@ use bootstrap::wasm_writer::begin_section;
 use bootstrap::wasm_writer::end_section;
 use bootstrap::wasm_writer::magic;
 use bootstrap::codegen_body::emit_function_result;
+use bootstrap::codegen_body::emit_terminal_pending;
+use bootstrap::type_checker::grouped_expression;
 use bootstrap::semantic::CheckResult;
 use bootstrap::semantic::require_attributes;
 use bootstrap::artifact_verify::pure_scalar_wasm;
+use bootstrap::artifact_verify::pending_test_wasm;
 
 fn missing()->u64{return 18446744073709551615;}
 // Nonzero result encodes stage/detail code in low 10 bits, then start and
@@ -112,8 +121,8 @@ fn main_index(s:&Input,sigs:&Block)->u64{
 // Module-wide absence proves function-level hard requirements only for the
 // pure artifact, after independent pure_scalar_wasm verification below.
 // Backing effect and local operation-level assertions remain unsupported.
-// Async ordinary functions are Ready-only in this closed target: all host
-// primitives remain explicit synchronous backing; no Pending ABI is admitted.
+// The ordinary closed target admits only Ready calls. A separate finite
+// terminal-effect plan is checked before ordinary emission.
 fn supported(s:&Input,symbols:&Block,sigs:&Block)->bool{
     let mut i:u64=0;
     while i<record_count(&sigs){
@@ -207,6 +216,114 @@ pub fn emit_header(s:&Input,layout:&Block,sigs:&Block,out:&mut Block)->bool{
     let exports:u64=begin_section(&mut out,7);
     return exports!=missing()&&uleb(&mut out,1)&&emit_name(&mut out,"_start")&&byte(&mut out,0)&&uleb(&mut out,main)&&end_section(&mut out,exports);
 }
+// Source-backed explicit effect plan. Code 0 = no admitted effect; 1 =
+// terminal single-interest plan; 2 = recognized but unsupported placement or
+// contract. No source text pattern-matching outside the intrinsic path.
+#[copy]
+struct PendingPlan{code:u64,owner:u64,terminal:u64,arg_start:u64,arg_end:u64,test_start:u64,test_end:u64}
+fn no_pending()->PendingPlan{return PendingPlan{code:0,owner:0,terminal:0,arg_start:0,arg_end:0,test_start:0,test_end:0};}
+fn bad_pending(owner:u64,a:u64,b:u64)->PendingPlan{return PendingPlan{code:2,owner:owner,terminal:a,arg_start:a,arg_end:b,test_start:0,test_end:0};}
+fn source_word(s:&Input,a:u64,b:u64,w:str16)->bool{
+    if b<a||b-a!=w.byte_len{return false;}
+    let mut i:u64=0;while i<w.byte_len{if source_byte(&s,a+i)!=w[i]{return false;}i=i+1;}return true;
+}
+fn entry_owner(s:&Input,sigs:&Block)->u64{
+    let mut i:u64=0;
+    while i<record_count(&sigs){
+        if record_field(&sigs,i,0)==1&&record_field(&sigs,i,2)==0&&record_field(&sigs,i,10)==0{
+            let a:u64=record_field(&sigs,i,3);let b:u64=record_field(&sigs,i,4);
+            if source_word(&s,a,b,"main"){return i;}
+        }
+        i=i+1;
+    }
+    return missing();
+}
+fn intrinsic_plan(s:&Input,symbols:&Block,sigs:&Block,owner:u64,n:SyntaxNode)->PendingPlan{
+    if n.kind!=45&&(n.kind!=34||n.aux==0){return no_pending();}
+    match grouped_expression(&s,n.body_start,n.body_end){
+        Parse::Ok(awaited)=>{
+            if awaited.kind!=7||awaited.op!=1001{return no_pending();}
+            match grouped_expression(&s,awaited.left_start,awaited.left_end){
+                Parse::Ok(call)=>{
+                    if call.kind!=9{return no_pending();}
+                    match expression(&s,call.left_start,1,call.left_end){
+                        Parse::Ok(path)=>{
+                            if path.kind!=5||!source_word(&s,path.left_start,path.left_end,"test")||!source_word(&s,path.right_start,path.right_end,"pending_once"){return no_pending();}
+                            let sc:u64=record_field(&sigs,owner,2);
+                            if lookup(&s,&symbols,sc,path.left_start,path.left_end)!=missing()||call.arity!=1{return bad_pending(owner,n.start,n.end);}
+                            match expression(&s,call.right_start,1,call.right_end){
+                                Parse::Ok(arg)=>{return PendingPlan{code:1,owner:owner,terminal:n.start,arg_start:arg.start,arg_end:arg.end,test_start:path.left_start,test_end:path.left_end};},
+                                Parse::Err(e)=>{return bad_pending(owner,e.start,e.end);},
+                            }
+                        },
+                        Parse::Err(e)=>{return no_pending();},
+                    }
+                },
+                Parse::Err(e)=>{return no_pending();},
+            }
+        },
+        Parse::Err(e)=>{return no_pending();},
+    }
+}
+fn pending_plan(s:&Input,symbols:&Block,sigs:&Block)->PendingPlan{
+    let owner:u64=entry_owner(&s,&sigs);
+    if owner==missing()||(record_field(&sigs,owner,6)&2)==0{return no_pending();}
+    let start:u64=record_field(&sigs,owner,8);let end:u64=record_field(&sigs,owner,9);
+    let open:Token=next(&s,start);
+    if symbol(&s,open)!=123{return no_pending();}
+    let mut pos:u64=token_span(open).end;
+    let mut ordinary:bool=true;
+    while pos<end{
+        let tok:Token=next(&s,pos);
+        if symbol(&s,tok)==125{return no_pending();}
+        match statement(&s,pos,end,true){
+            Parsed::Ok(n)=>{
+                let plan:PendingPlan=intrinsic_plan(&s,&symbols,&sigs,owner,n);
+                if plan.code==2{return plan;}
+                if plan.code==1{
+                    let following:Token=next(&s,n.end);
+                    let sym:u64=record_field(&sigs,owner,1);
+                    let item_start:u64=symbol_field(&symbols,sym,4);
+                    let first:Token=next(&s,item_start);
+                    // No optimistic effect assumptions: one direct entry,
+                    // no other callables/backing, no source proof assertion.
+                    if !ordinary||symbol(&s,following)!=125||token_span(following).end!=end||callable_count(&sigs)!=1||host_count(&sigs)!=0||record_field(&sigs,owner,7)!=0||record_field(&sigs,owner,5)!=1||symbol(&s,first)==35{return bad_pending(owner,n.start,n.end);}
+                    return plan;
+                }
+                if n.kind!=31&&n.kind!=32&&n.kind!=33{ordinary=false;}
+                if n.end<=pos{return no_pending();}
+                pos=n.end;
+            },
+            Parsed::Err(e)=>{return no_pending();},
+        }
+    }
+    return no_pending();
+}
+fn emit_pending_header(out:&mut Block)->bool{
+    if length(&out)!=0||!magic(&mut out){return false;}
+    let t:u64=begin_section(&mut out,1);
+    // type0: i64 -> i64; type1: () -> (Pending discriminator, token)
+    if t==missing()||!uleb(&mut out,2)||!byte(&mut out,96)||!uleb(&mut out,1)||!byte(&mut out,126)||!uleb(&mut out,1)||!byte(&mut out,126)||!byte(&mut out,96)||!uleb(&mut out,0)||!uleb(&mut out,2)||!byte(&mut out,126)||!byte(&mut out,126)||!end_section(&mut out,t){return false;}
+    let imp:u64=begin_section(&mut out,2);
+    if imp==missing()||!uleb(&mut out,2)||!emit_name(&mut out,"natk.test.v1")||!emit_name(&mut out,"begin")||!byte(&mut out,0)||!uleb(&mut out,0)||!emit_name(&mut out,"natk.test.v1")||!emit_name(&mut out,"resume")||!byte(&mut out,0)||!uleb(&mut out,0)||!end_section(&mut out,imp){return false;}
+    let f:u64=begin_section(&mut out,3);
+    if f==missing()||!uleb(&mut out,2)||!uleb(&mut out,1)||!uleb(&mut out,0)||!end_section(&mut out,f){return false;}
+    let e:u64=begin_section(&mut out,7);
+    return e!=missing()&&uleb(&mut out,2)&&emit_name(&mut out,"_start")&&byte(&mut out,0)&&uleb(&mut out,2)&&emit_name(&mut out,"__natk_resume")&&byte(&mut out,0)&&uleb(&mut out,3)&&end_section(&mut out,e);
+}
+fn emit_pending(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,plan:PendingPlan)->u64{
+    if !emit_pending_header(&mut out){return 102;}
+    let bodies:u64=begin_section(&mut out,10);
+    if bodies==missing()||!uleb(&mut out,2){return 102;}
+    let emitted:CheckResult=emit_terminal_pending(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,plan.owner,plan.terminal,plan.arg_start,plan.arg_end,plan.test_start,plan.test_end);
+    if emitted.code!=0{return pack_status(200+emitted.code,emitted.start,emitted.end);}
+    // The only resumed work is consuming the real host's generation token.
+    // No source local is live after this terminal await.
+    if !uleb(&mut out,6)||!uleb(&mut out,0)||!byte(&mut out,32)||!uleb(&mut out,0)||!byte(&mut out,16)||!uleb(&mut out,1)||!byte(&mut out,11)||!end_section(&mut out,bodies){return 102;}
+    if !pending_test_wasm(&out){return 104;}
+    return 0;
+}
+
 pub fn compile_bundle(s:&Input,symbols:&mut Block,layout:&mut Block,sigs:&mut Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block)->u64{
     if length(&symbols)!=0||length(&layout)!=0||length(&sigs)!=0||length(&locals)!=0||length(&states)!=0||length(&decls)!=0||length(&code)!=0||length(&out)!=0{return 100;}
     let r:Resolution=build(&s,&mut symbols);
@@ -216,6 +333,9 @@ pub fn compile_bundle(s:&Input,symbols:&mut Block,layout:&mut Block,sigs:&mut Bl
     let sig:SignatureResult=collect(&s,&symbols,&layout,&mut sigs);
     if sig.code!=0{return pack_status(150+sig.code,sig.start,sig.end);}
     if !supported(&s,&symbols,&sigs){return 101;}
+    let plan:PendingPlan=pending_plan(&s,&symbols,&sigs);
+    if plan.code==2{return pack_status(202,plan.arg_start,plan.arg_end);}
+    if plan.code==1{return emit_pending(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,plan);}
     if !emit_header(&s,&layout,&sigs,&mut out){return 102;}
     let bodies:u64=begin_section(&mut out,10);
     let count:u64=callable_count(&sigs);

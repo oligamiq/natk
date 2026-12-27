@@ -135,7 +135,7 @@ fn no_immediate(op:u64)->bool{
         ||op==124||op==125||op==126||op==128||op==130
         ||op==131||op==132||op==133||op==134||op==136;
 }
-fn instructions(b:&Block,at:u64,limit:u64,func_count:u64,depth:u64,allow_else:bool)->Flow{
+fn instructions(b:&Block,at:u64,limit:u64,func_count:u64,depth:u64,allow_else:bool,interest_prefix:bool)->Flow{
     // A hostile or unsupported module cannot force unbounded verifier nesting.
     // This is a conservative evidence limit, not a language nesting limit.
     if depth>128{return no_flow();}
@@ -144,6 +144,9 @@ fn instructions(b:&Block,at:u64,limit:u64,func_count:u64,depth:u64,allow_else:bo
         let op:u64=byte(&b,p,limit);
         p=p+1;
         if op==11{return Flow{next:p,term:1};}
+        // In a finite interest's protected expression no call, return, loop
+        // or branch may escape the result block or replace its discriminator.
+        if interest_prefix&&(op==2||op==3||op==12||op==13||op==15||op==16){return no_flow();}
         if op==5{
             if !allow_else{return no_flow();}
             return Flow{next:p,term:2};
@@ -151,11 +154,11 @@ fn instructions(b:&Block,at:u64,limit:u64,func_count:u64,depth:u64,allow_else:bo
         if op==2||op==3||op==4{
             let t:u64=byte(&b,p,limit);
             if t!=64&&!valtype(t){return no_flow();}
-            let first:Flow=instructions(&b,p+1,limit,func_count,depth+1,op==4);
+            let first:Flow=instructions(&b,p+1,limit,func_count,depth+1,op==4,interest_prefix);
             if first.next==missing(){return no_flow();}
             p=first.next;
             if first.term==2{
-                let second:Flow=instructions(&b,p,limit,func_count,depth+1,false);
+                let second:Flow=instructions(&b,p,limit,func_count,depth+1,false,interest_prefix);
                 if second.next==missing()||second.term!=1{return no_flow();}
                 p=second.next;
             }
@@ -179,19 +182,24 @@ fn instructions(b:&Block,at:u64,limit:u64,func_count:u64,depth:u64,allow_else:bo
     }
     return no_flow();
 }
-fn body(b:&Block,at:u64,limit:u64,func_count:u64)->bool{
+fn body_declarations(b:&Block,at:u64,limit:u64)->u64{
     let count:Decoded=u32_leb(&b,at,limit);
-    if count.next==missing(){return false;}
+    if count.next==missing(){return missing();}
     let mut p:u64=count.next;let mut i:u64=0;
     let mut total:u64=0;
     while i<count.value{
         let n:Decoded=u32_leb(&b,p,limit);
-        if n.next==missing()||!valtype(byte(&b,n.next,limit)){return false;}
-        if n.value>4294967295-total{return false;}
+        if n.next==missing()||!valtype(byte(&b,n.next,limit)){return missing();}
+        if n.value>4294967295-total{return missing();}
         total=total+n.value;
         p=n.next+1;i=i+1;
     }
-    let result:Flow=instructions(&b,p,limit,func_count,1,false);
+    return p;
+}
+fn body(b:&Block,at:u64,limit:u64,func_count:u64)->bool{
+    let p:u64=body_declarations(&b,at,limit);
+    if p==missing(){return false;}
+    let result:Flow=instructions(&b,p,limit,func_count,1,false,false);
     return result.next==limit&&result.term==1;
 }
 fn code(b:&Block,sec:Section,func_count:u64)->bool{
@@ -226,4 +234,106 @@ pub fn pure_scalar_wasm(out:&Block)->bool{
     let c:Section=section(&out,e.end,end,10);
     if c.start==missing()||c.end!=end{return false;}
     return code(&out,c,func_count);
+}
+
+
+// This effect-aware verifier proves the exact finite terminal-interest
+// protocol and scalar/memoryless shape. It never treats Pending as Ready or
+// makes a semantic allocation proof. Independent Wasm type/stack validation
+// remains mandatory as with pure_scalar_wasm.
+fn exact_u32(b:&Block,p:u64,limit:u64,wanted:u64)->u64{
+    let d:Decoded=u32_leb(&b,p,limit);
+    if d.next==missing()||d.value!=wanted{return missing();}
+    return d.next;
+}
+fn exact_name(b:&Block,p:u64,limit:u64,wanted:str16)->u64{
+    let d:Decoded=u32_leb(&b,p,limit);
+    if d.next==missing()||d.value!=wanted.byte_len||d.next>limit||d.value>limit-d.next{return missing();}
+    let mut i:u64=0;
+    while i<d.value{if byte(&b,d.next+i,limit)!=wanted[i]{return missing();}i=i+1;}
+    return d.next+d.value;
+}
+fn i64_vec(b:&Block,p:u64,limit:u64,count:u64)->u64{
+    let start:u64=exact_u32(&b,p,limit,count);
+    if start==missing()||start>limit||count>limit-start{return missing();}
+    let mut i:u64=0;
+    while i<count{if byte(&b,start+i,limit)!=126{return missing();}i=i+1;}
+    return start+count;
+}
+fn pending_types(b:&Block,sec:Section)->bool{
+    let mut p:u64=exact_u32(&b,sec.start,sec.end,2);
+    if p==missing()||byte(&b,p,sec.end)!=96{return false;}
+    p=i64_vec(&b,p+1,sec.end,1);if p==missing(){return false;}
+    p=i64_vec(&b,p,sec.end,1);if p==missing()||byte(&b,p,sec.end)!=96{return false;}
+    p=i64_vec(&b,p+1,sec.end,0);if p==missing(){return false;}
+    p=i64_vec(&b,p,sec.end,2);return p==sec.end;
+}
+fn pending_import(b:&Block,p:u64,limit:u64,name:str16)->u64{
+    let module_end:u64=exact_name(&b,p,limit,"natk.test.v1");
+    if module_end==missing(){return missing();}
+    let name_end:u64=exact_name(&b,module_end,limit,name);
+    if name_end==missing()||byte(&b,name_end,limit)!=0{return missing();}
+    return exact_u32(&b,name_end+1,limit,0);
+}
+fn pending_imports(b:&Block,sec:Section)->bool{
+    let mut p:u64=exact_u32(&b,sec.start,sec.end,2);if p==missing(){return false;}
+    p=pending_import(&b,p,sec.end,"begin");if p==missing(){return false;}
+    p=pending_import(&b,p,sec.end,"resume");return p==sec.end;
+}
+fn pending_functions(b:&Block,sec:Section)->bool{
+    let mut p:u64=exact_u32(&b,sec.start,sec.end,2);if p==missing(){return false;}
+    p=exact_u32(&b,p,sec.end,1);if p==missing(){return false;}
+    p=exact_u32(&b,p,sec.end,0);return p==sec.end;
+}
+fn pending_export(b:&Block,p:u64,limit:u64,name:str16,index:u64)->u64{
+    let name_end:u64=exact_name(&b,p,limit,name);
+    if name_end==missing()||byte(&b,name_end,limit)!=0{return missing();}
+    return exact_u32(&b,name_end+1,limit,index);
+}
+fn pending_exports(b:&Block,sec:Section)->bool{
+    let mut p:u64=exact_u32(&b,sec.start,sec.end,2);if p==missing(){return false;}
+    p=pending_export(&b,p,sec.end,"_start",2);if p==missing(){return false;}
+    p=pending_export(&b,p,sec.end,"__natk_resume",3);return p==sec.end;
+}
+fn pending_start_body(b:&Block,at:u64,limit:u64)->bool{
+    let p:u64=body_declarations(&b,at,limit);
+    if p==missing()||limit-p<4{return false;}
+    // Status 1 is below the result-i64 block's stack height. The protected
+    // body evaluates an actual checked argument, cannot consume that status
+    // or enter any other operation, and yields exactly one i64 by validation.
+    if byte(&b,p,limit)!=66||byte(&b,p+1,limit)!=1||byte(&b,p+2,limit)!=2||byte(&b,p+3,limit)!=126{return false;}
+    let prefix:Flow=instructions(&b,p+4,limit,0,1,false,true);
+    if prefix.next==missing()||prefix.term!=1||byte(&b,prefix.next,limit)!=16{return false;}
+    let call_end:u64=exact_u32(&b,prefix.next+1,limit,0);
+    if call_end==missing()||byte(&b,call_end,limit)!=11{return false;}
+    return call_end+1==limit;
+}
+fn pending_resume_body(b:&Block,at:u64,limit:u64)->bool{
+    if limit-at!=6{return false;}
+    return byte(&b,at,limit)==0&&byte(&b,at+1,limit)==32&&byte(&b,at+2,limit)==0&&byte(&b,at+3,limit)==16&&byte(&b,at+4,limit)==1&&byte(&b,at+5,limit)==11;
+}
+fn pending_code(b:&Block,sec:Section)->bool{
+    let p:u64=exact_u32(&b,sec.start,sec.end,2);if p==missing(){return false;}
+    let first:Decoded=u32_leb(&b,p,sec.end);
+    if first.next==missing()||first.next>sec.end||first.value>sec.end-first.next{return false;}
+    let first_end:u64=first.next+first.value;
+    if !pending_start_body(&b,first.next,first_end){return false;}
+    let second:Decoded=u32_leb(&b,first_end,sec.end);
+    if second.next==missing()||second.next>sec.end||second.value!=sec.end-second.next{return false;}
+    return pending_resume_body(&b,second.next,sec.end);
+}
+pub fn pending_test_wasm(out:&Block)->bool{
+    let end:u64=length(&out);
+    if end<8{return false;}
+    if byte(&out,0,end)!=0||byte(&out,1,end)!=97||byte(&out,2,end)!=115||byte(&out,3,end)!=109||byte(&out,4,end)!=1||byte(&out,5,end)!=0||byte(&out,6,end)!=0||byte(&out,7,end)!=0{return false;}
+    let t:Section=section(&out,8,end,1);
+    if t.start==missing()||!pending_types(&out,t){return false;}
+    let imp:Section=section(&out,t.end,end,2);
+    if imp.start==missing()||!pending_imports(&out,imp){return false;}
+    let f:Section=section(&out,imp.end,end,3);
+    if f.start==missing()||!pending_functions(&out,f){return false;}
+    let e:Section=section(&out,f.end,end,7);
+    if e.start==missing()||!pending_exports(&out,e){return false;}
+    let c:Section=section(&out,e.end,end,10);
+    return c.start!=missing()&&c.end==end&&pending_code(&out,c);
 }
