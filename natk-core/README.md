@@ -771,3 +771,34 @@ cargo run -p natk-core --example run -- examples/codes/bootstrap-parser-file.nk 
   --module bootstrap::parser bootstrap/parser.nk \
   --input-file expression.txt
 ```
+
+### Whole-source syntax parser
+
+`bootstrap/syntax.nk` implements the current type grammar (named,
+frozen, reference/ref-mut), attributes, let/assignment/return,
+expression statements, if/else, while, match arms, continue/break,
+blocks and optional tail expressions via the same typed AST span model.
+`bootstrap/module_parser.nk` implements ordinary top-level imports, fn,
+extern fn, resource, struct, enum and top-level statement syntax (the
+semantic stage will reject executable module statements). Public/async
+flags, parameter/field/variant counts and name/body byte ranges are
+preserved.
+
+Tests compare independently computed Rust stage0 structural fingerprints
+of actual bootstrap sources, exact top-level metadata and malformed
+syntax; this is not merely token acceptance. No Rust syntax parser is
+called by the emitted natk parser. Source-backed nodes can be revisited
+by spans; mutable arena-backed AST/IR, name/type/effect/ownership
+resolution and byte emission remain future milestones. Diagnostics return
+the first erroneous Span; multi-error recovery is not yet implemented.
+
+```sh
+cargo run -p natk-core --example run -- examples/codes/bootstrap-module-file.nk \
+  --module bootstrap::lexer bootstrap/lexer.nk \
+  --module bootstrap::lexer_input bootstrap/lexer_input.nk \
+  --module bootstrap::unicode bootstrap/unicode.nk \
+  --module bootstrap::parser bootstrap/parser.nk \
+  --module bootstrap::syntax bootstrap/syntax.nk \
+  --module bootstrap::module_parser bootstrap/module_parser.nk \
+  --input-file source.nk
+```

@@ -1,0 +1,264 @@
+// Top-level AST metadata for ordinary Natk source, indexed into the input.
+// 60 function, 61 use, 62 resource, 63 host, 64 enum, 65 struct, 66 statement.
+// count: parameters, path components, variants, fields, or 0.
+// aux: public=1, async=2, alias=4. name range of use is the last path component;
+// body range is the entire path (use), parameters (host), implementation block
+// (fn), fields/variants braces (struct/enum), statement span, or empty (resource).
+// Structural hash contract: roll(h,x)=rotl(h,7)^x; span hash=(start<<32)^end.
+// use: ordered path span hashes and alias span. resource: name span hash.
+// fn/host: header roll of attributes, name, ordered parameter name/type hashes
+// and optional result type hash; fn also includes body hash.
+// aggregate: attributes/name and ordered child (name,visibility,payload/type).
+// Statement uses the syntax parser's returned hash. make() mixes kind, overall
+// span, count, flags and the two child hashes; module digest folds item hashes.
+// These are offset/shape fingerprints, not content hashes or semantic IDs.
+// Revisit path/parameter/field spans from the source; no copied or cached tree.
+use std::io::input::Input;
+use std::io::input::length;
+use bootstrap::lexer::Token;
+use bootstrap::lexer::Span;
+use bootstrap::lexer_input::next;
+use bootstrap::lexer_input::valid_utf8;
+use bootstrap::parser::token_span;
+use bootstrap::parser::symbol;
+use bootstrap::parser::keyword;
+use bootstrap::parser::identity;
+use bootstrap::syntax::SyntaxNode;
+use bootstrap::syntax::Parsed;
+use bootstrap::syntax::make;
+use bootstrap::syntax::type_parse;
+use bootstrap::syntax::block;
+use bootstrap::syntax::statement;
+use bootstrap::syntax::attributes;
+
+fn roll(h:u64,x:u64)->u64 {return ((h<<7)|(h>>57))^x;}
+fn span_hash(p:Span)->u64 {return (p.start<<32)^p.end;}
+fn eof(t:Token)->bool {
+    match t {Token::End(p)=>{return true;},Token::Identifier(p)=>{return false;},
+        Token::Keyword(p)=>{return false;},Token::Number(p)=>{return false;},
+        Token::String(p)=>{return false;},Token::Symbol(p)=>{return false;},
+        Token::Error(p)=>{return false;},}
+}
+
+fn use_item(s:&Input,start:u64,at:u64,limit:u64)->Parsed {
+    let t:Token=next(&s,at);
+    let p:Span=token_span(t);
+    if !identity(t)||p.end>limit{return Parsed::Err(p);}
+    let mut last:Span=p;
+    let mut count:u64=1;
+    let mut digest:u64=span_hash(p);
+    let mut pos:u64=p.end;
+    while pos<limit {
+        let sep:Token=next(&s,pos);
+        let q:Span=token_span(sep);
+        if symbol(&s,sep)!=14906{break;}
+        let part:Token=next(&s,q.end);
+        let r:Span=token_span(part);
+        if !identity(part)||r.end>limit{return Parsed::Err(r);}
+        count=count+1;
+        digest=roll(digest,span_hash(r));
+        pos=r.end;
+        last=r;
+    }
+    if count<2{return Parsed::Err(last);}
+    let mut alias:u64=0;
+    let mut alias_hash:u64=0;
+    let probe:Token=next(&s,pos);
+    let pp:Span=token_span(probe);
+    if keyword(&s,probe,"as"){
+        let a:Token=next(&s,pp.end);
+        let ap:Span=token_span(a);
+        if !identity(a)||ap.end>limit{return Parsed::Err(ap);}
+        alias=4;
+        alias_hash=span_hash(ap);
+        pos=ap.end;
+    }
+    let term:Token=next(&s,pos);
+    let end:Span=token_span(term);
+    if symbol(&s,term)!=59||end.end>limit{return Parsed::Err(end);}
+    return Parsed::Ok(make(61,start,end.end,last.start,last.end,p.start,last.end,count,alias,digest,alias_hash));
+}
+
+fn named_resource(s:&Input,start:u64,at:u64,limit:u64,flags:u64)->Parsed {
+    let n:Token=next(&s,at);
+    let name:Span=token_span(n);
+    if !identity(n)||name.end>limit{return Parsed::Err(name);}
+    let term:Token=next(&s,name.end);
+    let end:Span=token_span(term);
+    if symbol(&s,term)!=59||end.end>limit{return Parsed::Err(end);}
+    return Parsed::Ok(make(62,start,end.end,name.start,name.end,0,0,0,flags,span_hash(name),0));
+}
+
+fn function_item(s:&Input,start:u64,at:u64,limit:u64,flags:u64,attrs:u64,host:bool)->Parsed {
+    let n:Token=next(&s,at);
+    let name:Span=token_span(n);
+    if !identity(n)||name.end>limit{return Parsed::Err(name);}
+    let l:Token=next(&s,name.end);
+    let lp:Span=token_span(l);
+    if symbol(&s,l)!=40||lp.end>limit{return Parsed::Err(lp);}
+    let mut pos:u64=lp.end;
+    let mut count:u64=0;
+    let mut params:u64=0;
+    let mut close:Span=lp;
+    while true {
+        let t:Token=next(&s,pos);
+        let p:Span=token_span(t);
+        if p.end>limit{return Parsed::Err(p);}
+        if symbol(&s,t)==41{close=p;pos=p.end;break;}
+        if !identity(t){return Parsed::Err(p);}
+        let colon:Token=next(&s,p.end);
+        let cp:Span=token_span(colon);
+        if symbol(&s,colon)!=58||cp.end>limit{return Parsed::Err(cp);}
+        match type_parse(&s,cp.end,limit){
+            Parsed::Ok(ty)=>{count=count+1;params=roll(params,roll(span_hash(p),ty.hash));pos=ty.end;},
+            Parsed::Err(e)=>{return Parsed::Err(e);},
+        }
+        let sep:Token=next(&s,pos);
+        let sp:Span=token_span(sep);
+        if sp.end>limit{return Parsed::Err(sp);}
+        if symbol(&s,sep)==41{close=sp;pos=sp.end;break;}
+        if symbol(&s,sep)!=44{return Parsed::Err(sp);}
+        pos=sp.end;
+    }
+    let arrow:Token=next(&s,pos);
+    let ap:Span=token_span(arrow);
+    let mut result:u64=0;
+    if symbol(&s,arrow)==15917{
+        match type_parse(&s,ap.end,limit){
+            Parsed::Ok(ty)=>{result=ty.hash;pos=ty.end;},
+            Parsed::Err(e)=>{return Parsed::Err(e);},
+        }
+    }
+    let header:u64=roll(roll(roll(attrs,span_hash(name)),params),result);
+    if host{
+        let term:Token=next(&s,pos);
+        let end:Span=token_span(term);
+        if symbol(&s,term)!=59||end.end>limit{return Parsed::Err(end);}
+        return Parsed::Ok(make(63,start,end.end,name.start,name.end,lp.start,close.end,count,flags,header,0));
+    }
+    match block(&s,pos,limit){
+        Parsed::Ok(b)=>{return Parsed::Ok(make(60,start,b.end,name.start,name.end,b.start,b.end,count,flags,header,b.hash));},
+        Parsed::Err(e)=>{return Parsed::Err(e);},
+    }
+}
+
+fn aggregate(s:&Input,start:u64,at:u64,limit:u64,flags:u64,attrs:u64,structure:bool)->Parsed {
+    let n:Token=next(&s,at);
+    let name:Span=token_span(n);
+    if !identity(n)||name.end>limit{return Parsed::Err(name);}
+    let l:Token=next(&s,name.end);
+    let lp:Span=token_span(l);
+    if symbol(&s,l)!=123||lp.end>limit{return Parsed::Err(lp);}
+    let mut pos:u64=lp.end;
+    let mut count:u64=0;
+    let mut children:u64=0;
+    let mut kind:u64=64;
+    if structure{kind=65;}
+    while true {
+        let mut t:Token=next(&s,pos);
+        let mut p:Span=token_span(t);
+        if p.end>limit{return Parsed::Err(p);}
+        if symbol(&s,t)==125{
+            return Parsed::Ok(make(kind,start,p.end,name.start,name.end,lp.start,p.end,count,flags,roll(attrs,span_hash(name)),children));
+        }
+        let mut visibility:u64=0;
+        if structure&&keyword(&s,t,"pub"){
+            visibility=1;
+            t=next(&s,p.end);
+            p=token_span(t);
+        }
+        if !identity(t)||p.end>limit{return Parsed::Err(p);}
+        pos=p.end;
+        let marker:Token=next(&s,pos);
+        let mp:Span=token_span(marker);
+        let mut child:u64=roll(span_hash(p),visibility);
+        if structure{
+            if symbol(&s,marker)!=58||mp.end>limit{return Parsed::Err(mp);}
+            match type_parse(&s,mp.end,limit){
+                Parsed::Ok(ty)=>{child=roll(child,ty.hash);pos=ty.end;},
+                Parsed::Err(e)=>{return Parsed::Err(e);},
+            }
+        }else if symbol(&s,marker)==40{
+            match type_parse(&s,mp.end,limit){
+                Parsed::Ok(ty)=>{child=roll(child,ty.hash);pos=ty.end;},
+                Parsed::Err(e)=>{return Parsed::Err(e);},
+            }
+            let r:Token=next(&s,pos);
+            let rp:Span=token_span(r);
+            if symbol(&s,r)!=41||rp.end>limit{return Parsed::Err(rp);}
+            pos=rp.end;
+        }
+        count=count+1;
+        children=roll(children,child);
+        let sep:Token=next(&s,pos);
+        let sp:Span=token_span(sep);
+        if sp.end>limit{return Parsed::Err(sp);}
+        if symbol(&s,sep)==125{
+            return Parsed::Ok(make(kind,start,sp.end,name.start,name.end,lp.start,sp.end,count,flags,roll(attrs,span_hash(name)),children));
+        }
+        if symbol(&s,sep)!=44{return Parsed::Err(sp);}
+        pos=sp.end;
+    }
+    return Parsed::Err(lp);
+}
+
+pub fn item(s:&Input,at:u64,limit:u64)->Parsed {
+    let first:Token=next(&s,at);
+    let start:Span=token_span(first);
+    if start.end>limit||eof(first){return Parsed::Err(start);}
+    let mut attrs_count:u64=0;
+    let mut attrs_hash:u64=0;
+    let mut pos:u64=at;
+    match attributes(&s,at,limit){
+        Parsed::Ok(a)=>{attrs_count=a.count;attrs_hash=a.hash;pos=a.end;},
+        Parsed::Err(e)=>{return Parsed::Err(e);},
+    }
+    let mut t:Token=next(&s,pos);
+    let mut p:Span=token_span(t);
+    let mut flags:u64=0;
+    if keyword(&s,t,"pub"){
+        flags=1;
+        t=next(&s,p.end);p=token_span(t);
+    }
+    if keyword(&s,t,"use"){
+        if attrs_count!=0||flags!=0{return Parsed::Err(p);}
+        return use_item(&s,start.start,p.end,limit);
+    }
+    if keyword(&s,t,"resource"){
+        if attrs_count!=0{return Parsed::Err(p);}
+        return named_resource(&s,start.start,p.end,limit,flags);
+    }
+    if keyword(&s,t,"struct"){return aggregate(&s,start.start,p.end,limit,flags,attrs_hash,true);}
+    if keyword(&s,t,"enum"){return aggregate(&s,start.start,p.end,limit,flags,attrs_hash,false);}
+    let mut host:bool=false;
+    if keyword(&s,t,"extern"){
+        host=true;
+        t=next(&s,p.end);p=token_span(t);
+    }
+    if keyword(&s,t,"async"){
+        flags=flags+2;
+        t=next(&s,p.end);p=token_span(t);
+    }
+    if keyword(&s,t,"fn"){return function_item(&s,start.start,p.end,limit,flags,attrs_hash,host);}
+    if flags!=0||host{return Parsed::Err(p);}
+    match statement(&s,at,limit,false){
+        Parsed::Ok(n)=>{return Parsed::Ok(make(66,n.start,n.end,0,0,n.start,n.end,0,0,n.hash,0));},
+        Parsed::Err(e)=>{return Parsed::Err(e);},
+    }
+}
+
+pub fn digest(s:&Input)->u64 {
+    if !valid_utf8(&s){return 18446744073709551615;}
+    let limit:u64=length(&s);
+    let mut pos:u64=0;
+    let mut hash:u64=0;
+    while true {
+        let t:Token=next(&s,pos);
+        if eof(t){return hash;}
+        match item(&s,pos,limit){
+            Parsed::Ok(n)=>{if n.end<=pos||n.end>limit{return 18446744073709551615;}hash=roll(hash,n.hash);pos=n.end;},
+            Parsed::Err(e)=>{return 18446744073709551615;},
+        }
+    }
+    return hash;
+}

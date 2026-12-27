@@ -1,0 +1,143 @@
+use natk_core::{Attribute, Block, Span, Spanned, Statement, Type};
+#[path = "expr_oracle.rs"]
+mod expr_oracle;
+use expr_oracle::ast;
+pub fn span_hash(p: Span) -> u64 {
+    ((p.start as u64) << 28) | p.end as u64
+}
+pub fn make(kind: u64, p: Span, count: u64, aux: u64, l: u64, r: u64) -> u64 {
+    (kind << 56)
+        ^ ((p.start as u64) << 20)
+        ^ p.end as u64
+        ^ (count << 8)
+        ^ aux
+        ^ l.rotate_left(13)
+        ^ r.rotate_left(31)
+}
+pub fn ty(t: &Spanned<Type<'_>>) -> u64 {
+    let (kind, count, aux, l) = match &t.value {
+        Type::Named(_) => (20, 0, 0, 0),
+        Type::Frozen(x) => (21, 1, 0, ty(x)),
+        Type::Reference { mutable, inner } => (22, 1, u64::from(*mutable), ty(inner)),
+    };
+    make(kind, t.span, count, aux, l, 0)
+}
+pub fn attrs(a: &[Spanned<Attribute<'_>>]) -> u64 {
+    if a.is_empty() {
+        return 0;
+    }
+    let hash = a.iter().fold(0u64, |h, a| {
+        let args = a
+            .value
+            .arguments
+            .iter()
+            .fold(0u64, |h, p| h.rotate_left(7) ^ span_hash(p.span));
+        h.rotate_left(7) ^ make(41, a.span, a.value.arguments.len() as u64, 0, args, 0)
+    });
+    make(
+        40,
+        (a[0].span.start..a.last().unwrap().span.end).into(),
+        a.len() as u64,
+        0,
+        hash,
+        0,
+    )
+}
+pub fn block(b: &Spanned<Block<'_>>) -> u64 {
+    let hash = b
+        .value
+        .statements
+        .iter()
+        .fold(0u64, |h, s| h.rotate_left(7) ^ stmt(s));
+    let tail = b
+        .value
+        .tail
+        .as_ref()
+        .map(|e| make(45, e.span, 0, 0, ast(e), 0));
+    make(
+        30,
+        b.span,
+        b.value.statements.len() as u64,
+        u64::from(tail.is_some()),
+        hash,
+        tail.unwrap_or(0),
+    )
+}
+pub fn stmt(s: &Spanned<Statement<'_>>) -> u64 {
+    let (k, n, aux, l, r) = match &s.value {
+        Statement::Let {
+            mutable,
+            ty: t,
+            value,
+            ..
+        } => (
+            31,
+            0,
+            u64::from(*mutable),
+            t.as_ref().map(ty).unwrap_or(0),
+            ast(value),
+        ),
+        Statement::Assign { target, value } => (32, 0, 0, ast(target), ast(value)),
+        Statement::Expr(e) => (33, 0, 0, ast(e), 0),
+        Statement::Return(e) => (
+            34,
+            0,
+            u64::from(e.is_some()),
+            e.as_ref().map(ast).unwrap_or(0),
+            0,
+        ),
+        Statement::Break => (35, 0, 0, 0, 0),
+        Statement::Continue => (36, 0, 0, 0, 0),
+        Statement::Block(b) => (37, 0, 0, block(b), 0),
+        Statement::If {
+            condition,
+            then_block,
+            otherwise,
+        } => (
+            38,
+            0,
+            u64::from(otherwise.is_some()),
+            ast(condition),
+            block(then_block)
+                ^ otherwise
+                    .as_ref()
+                    .map(|s| stmt(s).rotate_left(7))
+                    .unwrap_or(0),
+        ),
+        Statement::While { condition, body } => (39, 0, 0, ast(condition), block(body)),
+        Statement::Match { value, arms } => {
+            let h = arms.iter().fold(0u64, |h, a| {
+                let bind = a
+                    .value
+                    .binding
+                    .as_ref()
+                    .map(|x| span_hash(x.span))
+                    .unwrap_or(0);
+                let left = span_hash(a.value.enum_name.span)
+                    ^ span_hash(a.value.variant.span).rotate_left(7)
+                    ^ bind.rotate_left(17);
+                h.rotate_left(7)
+                    ^ make(
+                        44,
+                        a.span,
+                        0,
+                        u64::from(a.value.binding.is_some()),
+                        left,
+                        block(&a.value.body),
+                    )
+            });
+            (42, arms.len() as u64, 0, ast(value), h)
+        }
+        Statement::Attributed {
+            attributes,
+            statement,
+        } => (
+            43,
+            attributes.len() as u64,
+            0,
+            attrs(attributes),
+            stmt(statement),
+        ),
+    };
+    make(k, s.span, n, aux, l, r)
+}

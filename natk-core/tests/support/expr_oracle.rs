@@ -1,0 +1,107 @@
+use natk_core::{BinaryOp, Expr, Spanned, UnaryOp};
+fn sym(s: &str) -> u64 {
+    let mut n = 0;
+    for (i, &b) in s.as_bytes().iter().enumerate() {
+        n |= u64::from(b) << (8 * i);
+    }
+    n
+}
+fn seal(kind: u64, op: u64, start: usize, end: usize, arity: u64, left: u64, right: u64) -> u64 {
+    (kind << 56)
+        ^ (op << 40)
+        ^ ((start as u64) << 20)
+        ^ end as u64
+        ^ (arity << 8)
+        ^ left.rotate_left(13)
+        ^ right.rotate_left(31)
+}
+fn leaf(kind: u64, start: usize, end: usize) -> u64 {
+    seal(kind, 0, start, end, 0, 0, 0)
+}
+pub fn ast(e: &Spanned<Expr<'_>>) -> u64 {
+    let start = e.span.start;
+    let end = e.span.end;
+    let (kind, op, n, l, r) = match &e.value {
+        Expr::Number(_) => (1, 0, 0, 0, 0),
+        Expr::StringLiteral(_) => (2, 0, 0, 0, 0),
+        Expr::Name(_) => (3, 0, 0, 0, 0),
+        Expr::Bool(v) => (4, u64::from(*v), 0, 0, 0),
+        Expr::Path { namespace, name } => (
+            5,
+            0,
+            2,
+            leaf(3, start, start + namespace.len()),
+            leaf(3, name.span.start, name.span.end),
+        ),
+        Expr::Group(x) => (6, 0, 1, ast(x), 0),
+        Expr::Unary { op, operand } => (
+            7,
+            match op {
+                UnaryOp::Await => 1001,
+                UnaryOp::Frozen => 1002,
+                UnaryOp::RefMut => 1003,
+                UnaryOp::Neg => 45,
+                UnaryOp::Not => 33,
+                UnaryOp::BitNot => 126,
+                UnaryOp::Ref => 38,
+            },
+            1,
+            ast(operand),
+            0,
+        ),
+        Expr::Binary { op, lhs, rhs } => (
+            8,
+            sym(match op {
+                BinaryOp::Add => "+",
+                BinaryOp::Sub => "-",
+                BinaryOp::Mul => "*",
+                BinaryOp::Div => "/",
+                BinaryOp::Rem => "%",
+                BinaryOp::Shl => "<<",
+                BinaryOp::Shr => ">>",
+                BinaryOp::Lt => "<",
+                BinaryOp::Le => "<=",
+                BinaryOp::Gt => ">",
+                BinaryOp::Ge => ">=",
+                BinaryOp::Eq => "==",
+                BinaryOp::Ne => "!=",
+                BinaryOp::BitAnd => "&",
+                BinaryOp::BitOr => "|",
+                BinaryOp::BitXor => "^",
+                BinaryOp::And => "&&",
+                BinaryOp::Or => "||",
+            }),
+            2,
+            ast(lhs),
+            ast(rhs),
+        ),
+        Expr::Call { callee, arguments } => (
+            9,
+            0,
+            arguments.len() as u64,
+            ast(callee),
+            arguments
+                .iter()
+                .fold(0u64, |h, v| h.rotate_left(7) ^ ast(v)),
+        ),
+        Expr::Index { value, index } => (10, 0, 2, ast(value), ast(index)),
+        Expr::Member { value, name } => (
+            11,
+            0,
+            2,
+            ast(value),
+            leaf(3, name.span.start, name.span.end),
+        ),
+        Expr::Try(x) => (12, 0, 1, ast(x), 0),
+        Expr::StructLiteral { name, fields } => (
+            13,
+            0,
+            fields.len() as u64,
+            leaf(3, name.span.start, name.span.end),
+            fields.iter().fold(0u64, |h, (n, v)| {
+                h.rotate_left(7) ^ leaf(3, n.span.start, n.span.end) ^ ast(v).rotate_left(17)
+            }),
+        ),
+    };
+    seal(kind, op, start, end, n, l, r)
+}

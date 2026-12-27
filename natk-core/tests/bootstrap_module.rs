@@ -1,0 +1,357 @@
+use natk_core::{
+    Artifact, Item, STANDARD_MODULES, SourceModule, Span, Token, Value, compile_with_modules,
+    execute_with_input, lex, parse,
+};
+
+#[path = "support/syntax_oracle.rs"]
+mod syntax_oracle;
+
+const MODULES: &[SourceModule<'static>] = &[
+    SourceModule {
+        path: "bootstrap::unicode",
+        source: include_str!("../../bootstrap/unicode.nk"),
+    },
+    SourceModule {
+        path: "bootstrap::lexer",
+        source: include_str!("../../bootstrap/lexer.nk"),
+    },
+    SourceModule {
+        path: "bootstrap::lexer_input",
+        source: include_str!("../../bootstrap/lexer_input.nk"),
+    },
+    SourceModule {
+        path: "bootstrap::parser",
+        source: include_str!("../../bootstrap/parser.nk"),
+    },
+    SourceModule {
+        path: "bootstrap::syntax",
+        source: include_str!("../../bootstrap/syntax.nk"),
+    },
+    SourceModule {
+        path: "bootstrap::module_parser",
+        source: include_str!("../../bootstrap/module_parser.nk"),
+    },
+];
+fn artifact(source: &str) -> Artifact {
+    let mut registry = STANDARD_MODULES.to_vec();
+    registry.extend_from_slice(MODULES);
+    compile_with_modules(source, &registry).unwrap()
+}
+fn run(art: &Artifact, source: &str) -> u64 {
+    let Value::U64(value) =
+        execute_with_input(art, 500_000_000, source.as_bytes().to_vec()).unwrap()
+    else {
+        panic!("expected u64")
+    };
+    value
+}
+
+const META: &str = r#"
+use std::io::input::Input;use std::io::input::Open;
+use std::io::input::acquire;use std::io::input::release;use std::io::input::length;
+use bootstrap::lexer::Token;use bootstrap::lexer_input::next;
+use bootstrap::module_parser::item;use bootstrap::syntax::Parsed;
+fn roll(h:u64,x:u64)->u64{return ((h<<7)|(h>>57))^x;}
+fn metadata(input:&Input)->u64 {
+    let limit:u64=length(&input);
+    let mut at:u64=0;
+    let mut h:u64=0;
+    while at<limit {
+        match next(&input,at) {
+            Token::End(p)=>{return h;},
+            Token::Identifier(p)=>{},Token::Keyword(p)=>{},Token::Number(p)=>{},
+            Token::String(p)=>{},Token::Symbol(p)=>{},Token::Error(p)=>{return 18446744073709551615;},
+        }
+        match item(&input,at,limit){
+            Parsed::Ok(n)=>{
+                h=roll(h,n.kind);h=roll(h,n.start);h=roll(h,n.end);
+                h=roll(h,n.name_start);h=roll(h,n.name_end);h=roll(h,n.body_start);h=roll(h,n.body_end);
+                h=roll(h,n.count);h=roll(h,n.aux);at=n.end;
+            },
+            Parsed::Err(e)=>{return 18446744073709551615;},
+        }
+    }
+    return h;
+}
+fn main()->u64 {match acquire(){Open::Ok(input)=>{let result:u64=metadata(&input);release(input);return result;},Open::Err(e)=>{return e;},}}
+"#;
+
+fn metadata_oracle(source: &str) -> u64 {
+    let module = parse(source).unwrap();
+    let tokens = lex(source).unwrap();
+    let mut hash = 0u64;
+    for entry in module.items {
+        let s = entry.span;
+        let delim = |from: usize, symbol: &str| -> Span {
+            tokens
+                .iter()
+                .find(|t| {
+                    t.span.start >= from
+                        && t.span.end <= s.end
+                        && matches!(t.value,Token::Symbol(x) if x==symbol)
+                })
+                .unwrap()
+                .span
+        };
+        let (kind, name, body, count, aux) = match entry.value {
+            Item::Function(f) => (
+                60,
+                (f.name.span.start, f.name.span.end),
+                (f.body.span.start, f.body.span.end),
+                f.parameters.len(),
+                usize::from(f.public) + 2 * usize::from(f.is_async),
+            ),
+            Item::Use(d) => {
+                let first = d.path.first().unwrap().span;
+                let last = d.path.last().unwrap().span;
+                (
+                    61,
+                    (last.start, last.end),
+                    (first.start, last.end),
+                    d.path.len(),
+                    4 * usize::from(d.alias.is_some()),
+                )
+            }
+            Item::Resource(r) => (
+                62,
+                (r.name.span.start, r.name.span.end),
+                (0, 0),
+                0,
+                usize::from(r.public),
+            ),
+            Item::Host(h) => {
+                let open = delim(h.name.span.end, "(");
+                let close = delim(open.end, ")");
+                (
+                    63,
+                    (h.name.span.start, h.name.span.end),
+                    (open.start, close.end),
+                    h.parameters.len(),
+                    usize::from(h.public) + 2 * usize::from(h.is_async),
+                )
+            }
+            Item::Enum(e) => (
+                64,
+                (e.name.span.start, e.name.span.end),
+                (delim(e.name.span.end, "{").start, s.end),
+                e.variants.len(),
+                usize::from(e.public),
+            ),
+            Item::Struct(st) => (
+                65,
+                (st.name.span.start, st.name.span.end),
+                (delim(st.name.span.end, "{").start, s.end),
+                st.fields.len(),
+                usize::from(st.public),
+            ),
+            Item::Statement(_) => (66, (0, 0), (s.start, s.end), 0, 0),
+        };
+        for n in [
+            kind, s.start, s.end, name.0, name.1, body.0, body.1, count, aux,
+        ] {
+            hash = hash.rotate_left(7) ^ n as u64;
+        }
+    }
+    hash
+}
+fn module_span(p: Span) -> u64 {
+    ((p.start as u64) << 32) ^ p.end as u64
+}
+fn roll(a: u64, b: u64) -> u64 {
+    a.rotate_left(7) ^ b
+}
+fn structural_oracle(source: &str) -> u64 {
+    use syntax_oracle::{attrs, block, make, stmt, ty};
+    let mut hash = 0u64;
+    let mut at = 0;
+    for entry in parse(source).unwrap().items {
+        let p = entry.span;
+        let empty_attrs = make(40, (at..at).into(), 0, 0, 0, 0);
+        let attr_hash = |a: &[natk_core::Spanned<natk_core::Attribute<'_>>]| {
+            if a.is_empty() { empty_attrs } else { attrs(a) }
+        };
+        let item_hash = match entry.value {
+            Item::Use(d) => {
+                let path = d
+                    .path
+                    .iter()
+                    .fold(0u64, |h, p| roll(h, module_span(p.span)));
+                let alias = d.alias.as_ref().map(|p| module_span(p.span)).unwrap_or(0);
+                make(
+                    61,
+                    p,
+                    d.path.len() as u64,
+                    4 * u64::from(d.alias.is_some()),
+                    path,
+                    alias,
+                )
+            }
+            Item::Resource(r) => make(62, p, 0, u64::from(r.public), module_span(r.name.span), 0),
+            Item::Function(f) => {
+                let params = f.parameters.iter().fold(0u64, |h, a| {
+                    roll(h, roll(module_span(a.value.name.span), ty(&a.value.ty)))
+                });
+                let header = roll(
+                    roll(
+                        roll(attr_hash(&f.attributes), module_span(f.name.span)),
+                        params,
+                    ),
+                    f.result.as_ref().map(ty).unwrap_or(0),
+                );
+                make(
+                    60,
+                    p,
+                    f.parameters.len() as u64,
+                    u64::from(f.public) + 2 * u64::from(f.is_async),
+                    header,
+                    block(&f.body),
+                )
+            }
+            Item::Host(f) => {
+                let params = f.parameters.iter().fold(0u64, |h, a| {
+                    roll(h, roll(module_span(a.value.name.span), ty(&a.value.ty)))
+                });
+                let header = roll(
+                    roll(
+                        roll(attr_hash(&f.attributes), module_span(f.name.span)),
+                        params,
+                    ),
+                    f.result.as_ref().map(ty).unwrap_or(0),
+                );
+                make(
+                    63,
+                    p,
+                    f.parameters.len() as u64,
+                    u64::from(f.public) + 2 * u64::from(f.is_async),
+                    header,
+                    0,
+                )
+            }
+            Item::Struct(v) => {
+                let children = v.fields.iter().fold(0u64, |h, a| {
+                    roll(
+                        h,
+                        roll(
+                            roll(module_span(a.value.name.span), u64::from(a.value.public)),
+                            ty(&a.value.ty),
+                        ),
+                    )
+                });
+                make(
+                    65,
+                    p,
+                    v.fields.len() as u64,
+                    u64::from(v.public),
+                    roll(attr_hash(&v.attributes), module_span(v.name.span)),
+                    children,
+                )
+            }
+            Item::Enum(v) => {
+                let children = v.variants.iter().fold(0u64, |h, a| {
+                    let head = roll(module_span(a.value.name.span), 0);
+                    roll(
+                        h,
+                        a.value
+                            .payload
+                            .as_ref()
+                            .map(|t| roll(head, ty(t)))
+                            .unwrap_or(head),
+                    )
+                });
+                make(
+                    64,
+                    p,
+                    v.variants.len() as u64,
+                    u64::from(v.public),
+                    roll(attr_hash(&v.attributes), module_span(v.name.span)),
+                    children,
+                )
+            }
+            Item::Statement(s) => make(
+                66,
+                p,
+                0,
+                0,
+                stmt(&natk_core::Spanned { value: s, span: p }),
+                0,
+            ),
+        };
+        hash = roll(hash, item_hash);
+        at = p.end;
+    }
+    hash
+}
+#[test]
+fn module_items_match_stage0_kind_exact_ranges_and_counts() {
+    let art = artifact(META);
+    let source = r#"
+    // leading trivia
+    use bootstrap::syntax::SyntaxNode as Node;
+    pub resource Input;
+    #[host(input)] pub extern async fn read(s:&mut Input,offset:u64,)->u64;
+    #[copy] pub struct 構造 { pub a:u64, b:frozen Value, }
+    pub enum Option {Some(Value), None,}
+    #[copy] async fn f(s:&Input)->u64 {if true {return 1;} else {return s.length;}}
+    fn empty(){}
+    let a:u64=1+2;
+    // trailing trivia
+    "#;
+    assert_eq!(run(&art, source), metadata_oracle(source));
+    assert_eq!(
+        run(&art, "use a::b; use a::c as q;"),
+        metadata_oracle("use a::b; use a::c as q;")
+    );
+}
+#[test]
+fn module_parser_accepts_actual_bootstrap_files_and_rejects_malformed() {
+    let art = artifact(include_str!(
+        "../../examples/codes/bootstrap-module-file.nk"
+    ));
+    for source in [
+        "",
+        "// comment only\n",
+        include_str!("../../bootstrap/lexer.nk"),
+        include_str!("../../bootstrap/lexer_input.nk"),
+        include_str!("../../bootstrap/parser.nk"),
+        include_str!("../../bootstrap/syntax.nk"),
+        include_str!("../../bootstrap/module_parser.nk"),
+        include_str!("../../examples/codes/bootstrap-module-file.nk"),
+        "fn foo(x:u64)->u64 {x+1}",
+        "#[copy] struct Empty{} enum E{} extern fn f();",
+    ] {
+        parse(source).unwrap();
+        let a = run(&art, source);
+        assert_ne!(
+            a,
+            u64::MAX,
+            "module rejected: {}",
+            &source[..source.len().min(100)]
+        );
+        assert_eq!(run(&art, source), a);
+        assert_eq!(
+            a,
+            structural_oracle(source),
+            "structural AST differential: {}",
+            &source[..source.len().min(60)]
+        );
+    }
+    for source in [
+        "use a;",
+        "use a::;",
+        "use a::b as;",
+        "struct S{x:}",
+        "enum E{X()}",
+        "fn f(x:u64,,){}",
+        "fn f()->{}",
+        "fn f(){",
+        "pub resource R",
+        "#[copy] resource R;",
+        "extern fn x() {}",
+        "async extern fn q();",
+        "fn f(){let x=;}",
+        "x +",
+    ] {
+        assert!(parse(source).is_err(), "stage0 accepted {source}");
+        assert_eq!(run(&art, source), u64::MAX, "module accepted {source}");
+    }
+}
