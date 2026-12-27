@@ -869,7 +869,8 @@ range and context, function arity/types, control conditions, return
 types, lexical scopes and loop control. Finite str16 values support validated UTF-8 escapes, byte length and checked byte indexing. Diagnostic codes carry exact
 source byte spans. The symbol table retains nine-word function/parameter
 records, and reuses inactive local records without copying names.
-Unsupported aggregate, resource, host, async, attribute and module
+Only function-level hard module-absence assertions are admitted for final proof;
+unsupported aggregate, resource, host, async, other attribute and module
 semantics are explicit errors in this first semantic subset, not
 silently accepted. The separate native stage0 implementation remains
 untouched as an independent oracle.
@@ -885,6 +886,14 @@ boolean and u64 expressions, checked arithmetic, and finite str16 values
 passed and returned as length/low/high i64 lanes. Six scratch locals are
 explicit Wasm locals, not guest stack or allocated memory. The output
 artifact is published by moving the initialized byte Block to the caller.
+Before publication, the Natk-written `bootstrap/artifact_verify.nk` scans
+the exact finished scalar Wasm module (ordered type/function/export/code
+sections, bounded LEBs, known integer operators, and structured control).
+This gives a conservative module-wide absence proof for hard requirements
+such as `#[require(no_alloc,no_suspend)]`, guest memory/global/alloc
+absence and no dynamic dispatch. Unknown properties, soft expectations
+and source-scoped assertions outside this subset fail closed. This proof
+is not a replacement for independent Wasm stack/type validation.
 A failure returns a nonzero diagnostic code and no published artifact.
 
 ```sh
@@ -898,6 +907,7 @@ cargo run -p natk-core --example run -- \
   --module bootstrap::module_parser bootstrap/module_parser.nk \
   --module bootstrap::semantic bootstrap/semantic.nk \
   --module bootstrap::wasm_writer bootstrap/wasm_writer.nk \
+  --module bootstrap::artifact_verify bootstrap/artifact_verify.nk \
   --module bootstrap::emitter bootstrap/emitter.nk \
   --input-file source.nk --arena-words 32768 --fuel 500000000 \
   --output-file /tmp/source.wasm
@@ -907,8 +917,95 @@ wasmtime run /tmp/source.wasm
 
 The input subset is synchronous scalar functions, not the complete Natk
 language. Imports, nominal aggregate layout, ownership/borrow ABI,
-async/host effects, and optimization assertions are rejected explicitly
+async/host effects, and optimization assertions other than the verified
+function-level absence subset are rejected explicitly
 rather than ignored. The source compiler still needs those features to
 compile its own sources; this is not yet a self-hosted compiler. The emitted
 module is independently validated and executed in tests against the stage0
 compiler over multiple source programs, including deliberate checked traps.
+
+### Load and execute a compiled bootstrap artifact
+
+The Core bootstrap runner can load an existing Wasm artifact directly,
+without the original source or module registry:
+
+```sh
+cargo run -p natk-core --example run -- --run-wasm /tmp/compiler.wasm \
+  --input-file source.nk --arena-words 32768 --fuel 500000000 \
+  --output-file /tmp/result.wasm
+cargo run -p natk-core --example run -- --run-wasm /tmp/result.wasm
+```
+
+`load_bootstrap_artifact(Vec<u8>)` derives the backing capability kind
+from the actual bytes, independently validates the complete Wasm module
+and accepts only the strict integer Core subset (one defined
+`_start()->i64` export, no guest memory, globals, tables, indirect calls or
+start section). Imports are either absent or complete exact function
+groups for `natk.input.v1` (four), `natk.storage.v1` (eight), and
+`natk.output.v1` (publication, requires storage). Their exact Wasm
+signatures are verified and the dynamic runtime checks handle validity,
+explicit word budgets and owner settlement. The same explicit caller
+authorizations are required as in source compilation mode; no filesystem
+path reaches the guest. No source lookup, recompilation, or reconstruction
+of source-level optimization/ownership claims takes place. The loader does
+not certify arbitrary bytes to have come from a particular source program.
+
+### Resolved module-bundle compiler
+
+The next compiler is implemented as ordinary Natk source:
+`resolve.nk` resolves source-backed module paths and aliases,
+`layout.nk` constructs nominal type layouts, `signatures.nk` validates
+normal and authorized backing signatures, `ownership.nk` tracks live
+owners and explicit round-trip transfers, `type_checker.nk` checks
+resolved expressions, and `codegen_{expr,body,match}.nk` and
+`bundle_codegen.nk` emit the actual Core Wasm.
+Function parameters and results use scalar/multivalue lanes, with no
+implicit guest heap or stack backing. Branch state is held in an
+explicit caller-provided reusable scratch block. Code and local
+declarations have separate explicit scratch blocks and are finally
+written to an owned output block. Native Wasm validation and the
+strict loader independently check the resulting artifact.
+
+The input is a UTF-8 **source bundle**, not a flattened or precompiled
+artifact. Each entry contains a canonical module path, LF, decimal
+byte count, LF, exact source bytes, LF, `@`, LF. The first path is
+empty for the root entry. A source module receives no authority to
+discover or open other host paths. `tools/bundle_bootstrap.py` merely
+serializes the exact current source files in deterministic order.
+
+```sh
+python3 tools/bundle_bootstrap.py /tmp/compiler.nkb
+args=()
+for f in bootstrap/*.nk; do
+  args+=(--module "bootstrap::$(basename "$f" .nk)" "$f")
+done
+cargo run --release -p natk-core --example run -- \
+  examples/codes/bootstrap-compile-bundle.nk "${args[@]}" \
+  --input-file /tmp/compiler.nkb --arena-words 8388608 \
+  --fuel 60000000000 --output-file /tmp/stage1.wasm
+wasm-tools validate /tmp/stage1.wasm
+cargo run --release -p natk-core --example run -- --run-wasm /tmp/stage1.wasm \
+  --input-file /tmp/compiler.nkb --arena-words 8388608 \
+  --fuel 60000000000 --output-file /tmp/stage2.wasm
+```
+
+Here the first invocation compiles the Natk-written compiler with the
+Rust bootstrap and executes that Natk code over the actual source bundle.
+The second invocation loads only the generated compiler bytes and
+executes them over the same input. A nonzero entry status and absent
+publication is a compile failure; decode a packed status using
+`tools/bundle_bootstrap.py --decode-status NUM --bundle /tmp/compiler.nkb`.
+Do not regard this workflow as a verified self-hosting fixed point
+until the generated compiler has actually recompiled itself and the
+resulting subsequent stages are compared.
+
+The current general target covers synchronous scalar and finite UTF-8
+values, ordinary module imports/aliases, Copy u64 products, nominal
+enums and explicit Try, matching, nonCopy owner scope/move checks,
+explicit owner roundtrip references, and the exact authorized Core
+backing imports. General async, external WASI components, arbitrary
+generics, frozen/refinement and general optimization assertions remain
+outside this source compiler's supported subset, and are not silently
+compiled. Match currently allows at most 64 variants. These limits
+concern the Natk-written compiler, not the existing Rust stage0
+implementation and its additional target profiles.

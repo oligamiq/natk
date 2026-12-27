@@ -1,0 +1,296 @@
+// Caller-owned callable signature registry over a resolved source bundle.
+// Twelve-word records (record index is the stable callable/parameter ID):
+// 0 kind: 1 callable, 2 parameter; 1 resolver declaration symbol ID;
+// 2 owner module ID; 3/4 name span; 5 nominal result/parameter type;
+// 6 callable public/async flags, or param mode: 0 value, 1 &, 2 &mut;
+// 7 arity/parameter ordinal; 8/9 implementation body/type source span;
+// 10 primitive ID (0 ordinary, 1..13 explicit backing ABI); 11 Wasm function
+// index (all hosts first). Parameters are contiguous after each callable.
+// Code 1 malformed, 2 type/reference, 3 duplicate parameter/main,
+// 4 unsupported host primitive/attribute, 5 incomplete/duplicate capability,
+// 6 mismatched role/ownership/ABI, 7 table capacity.
+use std::io::input::Input;
+use std::io::input::byte;
+use std::io::input::length as input_length;
+use alloc::words::Block;
+use alloc::words::Word;
+use alloc::words::Status;
+use alloc::words::length as table_length;
+use alloc::words::push;
+use alloc::words::get;
+use alloc::words::set;
+use bootstrap::lexer::Token;
+use bootstrap::lexer::Span;
+use bootstrap::lexer_input::next;
+use bootstrap::parser::token_span;
+use bootstrap::parser::symbol;
+use bootstrap::parser::identity;
+use bootstrap::syntax::SyntaxNode;
+use bootstrap::syntax::Parsed;
+use bootstrap::syntax::type_parse;
+use bootstrap::module_parser::item;
+use bootstrap::resolve::record_count as symbol_count;
+use bootstrap::resolve::record_field as symbol_field;
+use bootstrap::layout::type_lookup;
+use bootstrap::layout::type_kind;
+use bootstrap::layout::type_noncopy;
+use bootstrap::layout::member_count;
+use bootstrap::layout::member_at;
+use bootstrap::layout::member_type;
+
+#[copy]
+pub struct SignatureResult{pub code:u64,pub start:u64,pub end:u64,pub value:u64}
+#[copy]
+struct ParsedType{pub code:u64,pub ty:u64,pub mode:u64,pub end:u64}
+fn ok(value:u64)->SignatureResult{return SignatureResult{code:0,start:0,end:0,value:value};}
+fn bad(code:u64,start:u64,end:u64)->SignatureResult{return SignatureResult{code:code,start:start,end:end,value:0};}
+fn missing()->u64{return 18446744073709551615;}
+pub fn record_count(t:&Block)->u64{return table_length(&t)/12;}
+pub fn record_field(t:&Block,id:u64,field:u64)->u64{
+    if id>=record_count(&t)||field>=12{return missing();}
+    match get(&t,id*12+field){Word::Ok(v)=>{return v;},Word::Err(e)=>{return missing();},}
+}
+fn put(t:&mut Block,v:u64)->bool{
+    match push(&mut t,v){Status::Ok=>{return true;},Status::Err(e)=>{return false;},}
+}
+fn change(t:&mut Block,id:u64,field:u64,v:u64)->bool{
+    match set(&mut t,id*12+field,v){Status::Ok=>{return true;},Status::Err(e)=>{return false;},}
+}
+fn append(t:&mut Block,k:u64,sym:u64,scope:u64,ns:u64,ne:u64,ty:u64,flags:u64,ordinal:u64,bs:u64,be:u64,host:u64)->bool{
+    return put(&mut t,k)&&put(&mut t,sym)&&put(&mut t,scope)&&put(&mut t,ns)&&put(&mut t,ne)&&put(&mut t,ty)&&put(&mut t,flags)&&put(&mut t,ordinal)&&put(&mut t,bs)&&put(&mut t,be)&&put(&mut t,host)&&put(&mut t,missing());
+}
+pub fn find_callable(t:&Block,sym:u64)->u64{
+    let n:u64=record_count(&t);let mut i:u64=0;
+    while i<n{
+        if record_field(&t,i,0)==1&&record_field(&t,i,1)==sym{return i;}
+        i=i+1;
+    }
+    return missing();
+}
+pub fn parameter_at(t:&Block,id:u64,ordinal:u64)->u64{
+    if record_field(&t,id,0)!=1||ordinal>=record_field(&t,id,7){return missing();}
+    let p:u64=id+1+ordinal;
+    if record_field(&t,p,0)!=2{return missing();}
+    return p;
+}
+pub fn callable_count(t:&Block)->u64{
+    let mut count:u64=0;let mut i:u64=0;
+    while i<record_count(&t){if record_field(&t,i,0)==1{count=count+1;}i=i+1;}
+    return count;
+}
+pub fn host_count(t:&Block)->u64{
+    let mut count:u64=0;let mut i:u64=0;
+    while i<record_count(&t){if record_field(&t,i,0)==1&&record_field(&t,i,10)!=0{count=count+1;}i=i+1;}
+    return count;
+}
+fn same(s:&Input,a:u64,b:u64,c:u64,d:u64)->bool{
+    if a>b||c>d||b>input_length(&s)||d>input_length(&s)||b-a!=d-c{return false;}
+    let mut i:u64=0;while i<b-a{if byte(&s,a+i)!=byte(&s,c+i){return false;}i=i+1;}
+    return true;
+}
+fn word(s:&Input,a:u64,b:u64,w:str16)->bool{
+    if b<a||b>input_length(&s)||b-a!=w.byte_len{return false;}
+    let mut i:u64=0;while i<w.byte_len{if byte(&s,a+i)!=w[i]{return false;}i=i+1;}
+    return true;
+}
+pub fn primitive_name(id:u64)->str16{
+    if id==1{return "input_open";}if id==2{return "input_len";}if id==3{return "input_byte";}if id==4{return "input_close";}
+    if id==5{return "provider_open";}if id==6{return "block_alloc";}if id==7{return "block_len";}if id==8{return "block_get";}
+    if id==9{return "block_push";}if id==10{return "block_set";}if id==11{return "block_close";}if id==12{return "provider_close";}
+    if id==13{return "block_publish";}return "";
+}
+pub fn primitive_abi(id:u64)->str16{
+    if id>=1&&id<=4{return "natk.input.v1";}
+    if id>=5&&id<=12{return "natk.storage.v1";}
+    if id==13{return "natk.output.v1";}return "";
+}
+fn host_id(s:&Input,n:SyntaxNode)->u64{
+    if (n.aux&2)!=0{return 0;}
+    let hash:Token=next(&s,n.start);if symbol(&s,hash)!=35{return 0;}
+    let lb:Token=next(&s,token_span(hash).end);if symbol(&s,lb)!=91{return 0;}
+    let attr:Token=next(&s,token_span(lb).end);let ap:Span=token_span(attr);
+    if !word(&s,ap.start,ap.end,"host"){return 0;}
+    let lp:Token=next(&s,ap.end);if symbol(&s,lp)!=40{return 0;}
+    let arg:Token=next(&s,token_span(lp).end);let p:Span=token_span(arg);
+    let rp:Token=next(&s,p.end);if symbol(&s,rp)!=41{return 0;}
+    let rb:Token=next(&s,token_span(rp).end);if symbol(&s,rb)!=93{return 0;}
+    let after:Token=next(&s,token_span(rb).end);if symbol(&s,after)==35{return 0;}
+    let mut id:u64=1;
+    while id<=13{if word(&s,p.start,p.end,primitive_name(id)){return id;}id=id+1;}
+    return 0;
+}
+fn ty_at(s:&Input,types:&Block,scope:u64,at:u64,limit:u64,reference:bool)->ParsedType{
+    match type_parse(&s,at,limit){
+        Parsed::Err(e)=>{return ParsedType{code:1,ty:0,mode:0,end:e.end};},
+        Parsed::Ok(n)=>{
+            let mut mode:u64=0;let mut ns:u64=n.name_start;let mut ne:u64=n.name_end;
+            if n.kind==22&&reference{
+                mode=n.aux+1;
+                match type_parse(&s,n.body_start,n.body_end){
+                    Parsed::Ok(child)=>{if child.kind!=20{return ParsedType{code:2,ty:0,mode:0,end:n.end};}ns=child.name_start;ne=child.name_end;},
+                    Parsed::Err(e)=>{return ParsedType{code:1,ty:0,mode:0,end:e.end};},
+                }
+            }else if n.kind!=20{return ParsedType{code:2,ty:0,mode:0,end:n.end};}
+            let ty:u64=type_lookup(&s,&types,scope,ns,ne);
+            if ty==0||ty==3||(mode!=0&&!type_noncopy(&types,ty)){return ParsedType{code:2,ty:0,mode:mode,end:n.end};}
+            return ParsedType{code:0,ty:ty,mode:mode,end:n.end};
+        },
+    }
+}
+fn callable(s:&Input,types:&Block,t:&mut Block,sym:u64,scope:u64,n:SyntaxNode)->SignatureResult{
+    let mut primitive:u64=0;
+    if n.kind==63{primitive=host_id(&s,n);if primitive==0{return bad(4,n.start,n.name_end);}}
+    let main:bool=scope==0&&word(&s,n.name_start,n.name_end,"main");
+    if main&&(primitive!=0||n.count!=0){return bad(3,n.name_start,n.name_end);}
+    let id:u64=record_count(&t);
+    if !append(&mut t,1,sym,scope,n.name_start,n.name_end,3,n.aux,n.count,n.body_start,n.body_end,primitive){return bad(7,n.start,n.end);}
+    let l:Token=next(&s,n.name_end);let mut p:u64=token_span(l).end;
+    if symbol(&s,l)!=40{return bad(1,n.name_end,p);}
+    let mut ordinal:u64=0;
+    while ordinal<n.count{
+        let tok:Token=next(&s,p);let np:Span=token_span(tok);
+        if !identity(tok){return bad(1,np.start,np.end);}
+        let mut prev:u64=0;
+        while prev<ordinal{
+            let q:u64=parameter_at(&t,id,prev);
+            if same(&s,np.start,np.end,record_field(&t,q,3),record_field(&t,q,4)){return bad(3,np.start,np.end);}
+            prev=prev+1;
+        }
+        let colon:Token=next(&s,np.end);
+        if symbol(&s,colon)!=58{return bad(1,np.start,np.end);}
+        let ts:u64=token_span(colon).end;
+        let parsed:ParsedType=ty_at(&s,&types,scope,ts,n.end,true);
+        if parsed.code!=0{return bad(parsed.code,ts,parsed.end);}
+        if !append(&mut t,2,sym,scope,np.start,np.end,parsed.ty,parsed.mode,ordinal,ts,parsed.end,0){return bad(7,np.start,parsed.end);}
+        let sep:Token=next(&s,parsed.end);p=token_span(sep).end;
+        ordinal=ordinal+1;
+        if symbol(&s,sep)==41{
+            if ordinal!=n.count{return bad(1,np.start,p);}
+            break;
+        }
+        if symbol(&s,sep)!=44{return bad(1,np.start,p);}
+        if ordinal==n.count{
+            let close:Token=next(&s,p);
+            if symbol(&s,close)!=41{return bad(1,p,token_span(close).end);}
+            p=token_span(close).end;
+        }
+    }
+    if n.count==0{
+        let close:Token=next(&s,p);
+        if symbol(&s,close)!=41{return bad(1,p,token_span(close).end);}
+        p=token_span(close).end;
+    }
+    let arrow:Token=next(&s,p);
+    if symbol(&s,arrow)==15917{
+        let start:u64=token_span(arrow).end;
+        let r:ParsedType=ty_at(&s,&types,scope,start,n.end,false);
+        if r.code!=0{return bad(r.code,start,r.end);}
+        if !change(&mut t,id,5,r.ty){return bad(7,start,r.end);}
+    }
+    return ok(id);
+}
+fn pair(types:&Block,ty:u64,a:u64,b:u64,noncopy:bool)->bool{
+    if type_kind(&types,ty)!=4||member_count(&types,ty)!=2||type_noncopy(&types,ty)!=noncopy{return false;}
+    let m0:u64=member_at(&types,ty,0);let m1:u64=member_at(&types,ty,1);
+    return member_type(&types,m0)==a&&member_type(&types,m1)==b;
+}
+fn resource_role(types:&Block,result:u64)->u64{
+    if type_kind(&types,result)!=4||member_count(&types,result)!=2||!type_noncopy(&types,result){return 0;}
+    let member:u64=member_at(&types,result,0);
+    let role:u64=member_type(&types,member);
+    if type_kind(&types,role)!=2||!pair(&types,result,role,1,true){return 0;}
+    return role;
+}
+fn param(t:&Block,id:u64,ord:u64,ty:u64,mode:u64)->bool{
+    let p:u64=parameter_at(&t,id,ord);
+    return p!=missing()&&record_field(&t,p,5)==ty&&record_field(&t,p,6)==mode;
+}
+fn host_valid(types:&Block,t:&Block,id:u64,inp:u64,provider:u64,block:u64)->bool{
+    let prim:u64=record_field(&t,id,10);
+    let r:u64=record_field(&t,id,5);
+    let count:u64=record_field(&t,id,7);
+    if prim==1||prim==5{return count==0;}
+    if prim==2{return count==1&&param(&t,id,0,inp,1)&&r==1;}
+    if prim==3{return count==2&&param(&t,id,0,inp,1)&&param(&t,id,1,1,0)&&r==1;}
+    if prim==4{return count==1&&param(&t,id,0,inp,0)&&r==3;}
+    if prim==6{return count==2&&param(&t,id,0,provider,1)&&param(&t,id,1,1,0)&&pair(&types,r,block,1,true);}
+    if prim==7{return count==1&&param(&t,id,0,block,1)&&r==1;}
+    if prim==8{return count==2&&param(&t,id,0,block,1)&&param(&t,id,1,1,0)&&pair(&types,r,1,1,false);}
+    if prim==9{return count==2&&param(&t,id,0,block,2)&&param(&t,id,1,1,0)&&pair(&types,r,3,1,false);}
+    if prim==10{return count==3&&param(&t,id,0,block,2)&&param(&t,id,1,1,0)&&param(&t,id,2,1,0)&&pair(&types,r,3,1,false);}
+    if prim==11{return count==1&&param(&t,id,0,block,0)&&r==3;}
+    if prim==12{return count==1&&param(&t,id,0,provider,0)&&pair(&types,r,3,provider,true);}
+    if prim==13{return count==1&&param(&t,id,0,block,0)&&pair(&types,r,3,block,true);}
+    return false;
+}
+fn check_hosts(types:&Block,t:&mut Block)->SignatureResult{
+    let mut mask:u64=0;let mut inp:u64=0;let mut provider:u64=0;let mut block:u64=0;
+    let mut i:u64=0;let mut count:u64=0;
+    while i<record_count(&t){
+        if record_field(&t,i,0)==1{
+            let prim:u64=record_field(&t,i,10);
+            if prim!=0{
+                let bit:u64=1<<(prim-1);
+                let a:u64=record_field(&t,i,3);let b:u64=record_field(&t,i,4);
+                if (mask&bit)!=0{return bad(5,a,b);}
+                mask=mask|bit;
+                if prim==1||prim==5||prim==6{
+                    let role:u64=resource_role(&types,record_field(&t,i,5));
+                    if role==0{return bad(6,a,b);}
+                    if prim==1{inp=role;}if prim==5{provider=role;}if prim==6{block=role;}
+                }
+                if !change(&mut t,i,11,count){return bad(7,a,b);}
+                count=count+1;
+            }
+        }
+        i=i+1;
+    }
+    let input_mask:u64=mask&15;
+    let store_mask:u64=mask&4080;
+    if (input_mask!=0&&input_mask!=15)||(store_mask!=0&&store_mask!=4080)||((mask&4096)!=0&&store_mask==0){return bad(5,0,0);}
+    if (inp!=0&&(inp==provider||inp==block))||(provider!=0&&provider==block){return bad(6,0,0);}
+    i=0;
+        while i<record_count(&t){
+        if record_field(&t,i,0)==1{
+            let prim:u64=record_field(&t,i,10);
+            let a:u64=record_field(&t,i,3);let b:u64=record_field(&t,i,4);
+            if prim!=0{
+                if !host_valid(&types,&t,i,inp,provider,block){return bad(6,a,b);}
+            }else{
+                if !change(&mut t,i,11,count){return bad(7,a,b);}
+                count=count+1;
+            }
+        }
+        i=i+1;
+    }
+    return ok(count);
+}
+pub fn collect(s:&Input,symbols:&Block,types:&Block,t:&mut Block)->SignatureResult{
+    if table_length(&t)!=0{return bad(7,0,0);}
+    let mut i:u64=0;let mut main:u64=missing();
+    let count:u64=symbol_count(&symbols);
+    while i<count{
+        if symbol_field(&symbols,i,0)==2{
+            let k:u64=symbol_field(&symbols,i,6);
+            if k==60||k==63{
+                let owner:u64=symbol_field(&symbols,i,1);
+                let st:u64=symbol_field(&symbols,i,4);
+                let en:u64=symbol_field(&symbols,i,5);
+                match item(&s,st,en){
+                    Parsed::Err(e)=>{return bad(1,e.start,e.end);},
+                    Parsed::Ok(n)=>{
+                        let r:SignatureResult=callable(&s,&types,&mut t,i,owner,n);
+                        if r.code!=0{return r;}
+                        if owner==0&&word(&s,n.name_start,n.name_end,"main"){main=r.value;}
+                    },
+                }
+            }
+        }
+        i=i+1;
+    }
+    if main==missing(){return bad(3,0,0);}
+    let h:SignatureResult=check_hosts(&types,&mut t);
+    if h.code!=0{return h;}
+    if host_count(&t)>0&&record_field(&t,main,5)!=1{return bad(6,record_field(&t,main,3),record_field(&t,main,4));}
+    return h;
+}

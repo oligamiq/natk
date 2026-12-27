@@ -1,0 +1,277 @@
+// Resolved source expression typing for the general bootstrap compiler.
+// All symbols/types are IDs in explicit caller-owned tables. Source spans are
+// authoritative; no copied identifiers or hidden heap. Liveness effects are
+// applied separately by the body lowering pass in source evaluation order.
+use std::io::input::Input;
+use std::io::input::byte;
+use alloc::words::Block;
+use bootstrap::lexer::Token;
+use bootstrap::lexer::Span;
+use bootstrap::lexer_input::next;
+use bootstrap::parser::ExprNode;
+use bootstrap::parser::Parse;
+use bootstrap::parser::expression;
+use bootstrap::parser::token_span;
+use bootstrap::parser::symbol;
+use bootstrap::parser::identity;
+use bootstrap::semantic::CheckResult;
+use bootstrap::semantic::number_value;
+use bootstrap::semantic::string_value;
+use bootstrap::resolve::lookup;
+use bootstrap::layout::type_lookup;
+use bootstrap::layout::type_kind;
+use bootstrap::layout::type_noncopy;
+use bootstrap::layout::member_count;
+use bootstrap::layout::member_lookup;
+use bootstrap::layout::member_at;
+use bootstrap::layout::member_type;
+use bootstrap::layout::member_ordinal;
+use bootstrap::layout::try_success;
+use bootstrap::layout::try_residual;
+use bootstrap::signatures::record_field as signature_field;
+use bootstrap::signatures::find_callable;
+use bootstrap::signatures::parameter_at;
+use bootstrap::ownership::find_local;
+use bootstrap::ownership::local_type;
+use bootstrap::ownership::local_mutable;
+use bootstrap::ownership::local_mode;
+
+#[copy]
+pub struct Variant{pub code:u64,pub ty:u64,pub member:u64,pub payload:u64}
+fn good(v:u64)->CheckResult{return CheckResult{code:0,start:0,end:0,value:v};}
+fn bad(c:u64,a:u64,b:u64)->CheckResult{return CheckResult{code:c,start:a,end:b,value:0};}
+fn missing()->u64{return 18446744073709551615;}
+fn word(s:&Input,a:u64,b:u64,w:str16)->bool{
+    if b<a||b-a!=w.byte_len{return false;}
+    let mut i:u64=0;while i<w.byte_len{if byte(&s,a+i)!=w[i]{return false;}i=i+1;}return true;
+}
+pub fn comparison(op:u64)->bool{return op==60||op==62||op==15676||op==15678||op==15677||op==15649;}
+pub fn short(op:u64)->bool{return op==9766||op==31868;}
+pub fn scope(sigs:&Block,owner:u64)->u64{return signature_field(&sigs,owner,2);}
+pub fn function_at(s:&Input,symbols:&Block,sigs:&Block,locals:&Block,owner:u64,start:u64,end:u64)->u64{
+    let t:Token=next(&s,start);
+    let p:Span=token_span(t);
+    if !identity(t)||p.start!=start||p.end!=end{return missing();}
+    if find_local(&s,&locals,start,end)!=missing(){return missing();}
+    let sc:u64=scope(&sigs,owner);
+    let sym:u64=lookup(&s,&symbols,sc,start,end);
+    if sym==missing(){return missing();}
+    return find_callable(&sigs,sym);
+}
+pub fn variant_at(s:&Input,layout:&Block,sc:u64,n:ExprNode)->Variant{
+    if n.kind!=5{return Variant{code:2,ty:0,member:missing(),payload:0};}
+    let ty:u64=type_lookup(&s,&layout,sc,n.left_start,n.left_end);
+    if type_kind(&layout,ty)!=4{return Variant{code:2,ty:0,member:missing(),payload:0};}
+    let member:u64=member_lookup(&s,&layout,ty,n.right_start,n.right_end);
+    if member==0{return Variant{code:4,ty:0,member:missing(),payload:0};}
+    let payload:u64=member_type(&layout,member);
+    return Variant{code:0,ty:ty,member:member,payload:payload};
+}
+pub fn call_variant(s:&Input,layout:&Block,sc:u64,start:u64,end:u64)->Variant{
+    match expression(&s,start,1,end){
+        Parse::Ok(n)=>{if n.start!=start||n.end!=end{return Variant{code:1,ty:0,member:missing(),payload:0};}return variant_at(&s,&layout,sc,n);},
+        Parse::Err(e)=>{return Variant{code:1,ty:0,member:missing(),payload:0};},
+    }
+}
+pub fn known_span(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&Block,owner:u64,a:u64,b:u64)->CheckResult{
+    match expression(&s,a,1,b){Parse::Ok(n)=>{if n.start!=a||n.end!=b{return bad(1,a,b);}return known(&s,&symbols,&layout,&sigs,&locals,owner,n);},Parse::Err(e)=>{return bad(1,e.start,e.end);},}
+}
+pub fn known(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&Block,owner:u64,n:ExprNode)->CheckResult{
+    if n.kind==1||n.kind==2{return good(0);}
+    if n.kind==4{return good(2);}
+    if n.kind==3{
+        let row:u64=find_local(&s,&locals,n.start,n.end);
+        if row==missing(){return bad(4,n.start,n.end);}
+        return good(local_type(&locals,row));
+    }
+    let sc:u64=scope(&sigs,owner);
+    if n.kind==13{
+        let ty:u64=type_lookup(&s,&layout,sc,n.left_start,n.left_end);
+        if type_kind(&layout,ty)!=3{return bad(2,n.start,n.end);}
+        return good(ty);
+    }
+    if n.kind==5{
+        let v:Variant=variant_at(&s,&layout,sc,n);
+        if v.code!=0{return bad(v.code,n.start,n.end);}
+        return good(v.ty);
+    }
+    if n.kind==9{
+        let v:Variant=call_variant(&s,&layout,sc,n.left_start,n.left_end);
+        if v.code==0{return good(v.ty);}
+        let f:u64=function_at(&s,&symbols,&sigs,&locals,owner,n.left_start,n.left_end);
+        if f==missing(){return bad(4,n.left_start,n.left_end);}
+        return good(signature_field(&sigs,f,5));
+    }
+    if n.kind==6||n.kind==7{
+        if n.kind==7&&n.op!=45&&n.op!=33&&n.op!=126{return bad(2,n.start,n.end);}
+        return known_span(&s,&symbols,&layout,&sigs,&locals,owner,n.left_start,n.left_end);
+    }
+    if n.kind==10||n.kind==11{return good(1);}
+    if n.kind==12{
+        let t:CheckResult=known_span(&s,&symbols,&layout,&sigs,&locals,owner,n.left_start,n.left_end);
+        if t.code!=0{return t;}
+        if type_kind(&layout,t.value)!=4||type_noncopy(&layout,t.value)||try_success(&layout,t.value)==missing()||signature_field(&sigs,owner,5)!=t.value{return bad(5,n.start,n.end);}
+        let tag:u64=try_success(&layout,t.value);
+        let m:u64=member_at(&layout,t.value,tag);
+        return good(member_type(&layout,m));
+    }
+    if n.kind==8{
+        if comparison(n.op)||short(n.op){return good(2);}
+        let a:CheckResult=known_span(&s,&symbols,&layout,&sigs,&locals,owner,n.left_start,n.left_end);
+        if a.code!=0{return a;}
+        let b:CheckResult=known_span(&s,&symbols,&layout,&sigs,&locals,owner,n.right_start,n.right_end);
+        if b.code!=0{return b;}
+        if a.value!=0&&b.value!=0&&a.value!=b.value{return bad(5,n.start,n.end);}
+        if a.value!=0{return a;}return b;
+    }
+    return bad(2,n.start,n.end);
+}
+pub fn typed_span(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&Block,owner:u64,a:u64,b:u64,expect:u64)->CheckResult{
+    match expression(&s,a,1,b){Parse::Ok(n)=>{if n.start!=a||n.end!=b{return bad(1,a,b);}return typed(&s,&symbols,&layout,&sigs,&locals,owner,n,expect);},Parse::Err(e)=>{return bad(1,e.start,e.end);},}
+}
+pub fn reference_row(s:&Input,locals:&Block,n:ExprNode,expect:u64,mode:u64)->u64{
+    if n.kind!=7||(mode==1&&n.op!=38)||(mode==2&&n.op!=1003){return missing();}
+    let row:u64=find_local(&s,&locals,n.left_start,n.left_end);
+    if row==missing()||local_type(&locals,row)!=expect{return missing();}
+    if mode==2&&local_mutable(&locals,row)!=1{return missing();}
+    return row;
+}
+pub fn typed(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&Block,owner:u64,n:ExprNode,expect:u64)->CheckResult{
+    let k:CheckResult=known(&s,&symbols,&layout,&sigs,&locals,owner,n);
+    if k.code!=0{return k;}
+    let mut ty:u64=k.value;
+    if ty!=0&&expect!=0&&ty!=expect{return bad(5,n.start,n.end);}
+    if ty==0{ty=expect;}
+    if ty==0{return bad(5,n.start,n.end);}
+    if n.kind==1{
+        if ty!=1||number_value(&s,n.start,n.end).code!=0{return bad(12,n.start,n.end);}
+        return good(ty);
+    }
+    if n.kind==2{
+        if ty!=4||string_value(&s,n.start,n.end).code!=0{return bad(12,n.start,n.end);}
+        return good(ty);
+    }
+    if n.kind==3||n.kind==4{return good(ty);}
+    if n.kind==6{return typed_span(&s,&symbols,&layout,&sigs,&locals,owner,n.left_start,n.left_end,ty);}
+    if n.kind==7{
+        if (n.op==45||n.op==126)&&ty!=1{return bad(5,n.start,n.end);}
+        if n.op==33&&ty!=1&&ty!=2{return bad(5,n.start,n.end);}
+        return typed_span(&s,&symbols,&layout,&sigs,&locals,owner,n.left_start,n.left_end,ty);
+    }
+    if n.kind==8{
+        let mut operand:u64=ty;
+        if short(n.op){operand=2;}
+        else if comparison(n.op){
+            let a:CheckResult=known_span(&s,&symbols,&layout,&sigs,&locals,owner,n.left_start,n.left_end);
+            if a.code!=0{return a;}
+            let b:CheckResult=known_span(&s,&symbols,&layout,&sigs,&locals,owner,n.right_start,n.right_end);
+            if b.code!=0{return b;}
+            if a.value!=0&&b.value!=0&&a.value!=b.value{return bad(5,n.start,n.end);}
+            operand=a.value;if operand==0{operand=b.value;}
+            if operand!=1&&!(operand==2&&(n.op==15677||n.op==15649)){return bad(5,n.start,n.end);}
+        }else if ty!=1{return bad(5,n.start,n.end);}
+        let a:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&locals,owner,n.left_start,n.left_end,operand);
+        if a.code!=0{return a;}
+        let b:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&locals,owner,n.right_start,n.right_end,operand);
+        if b.code!=0{return b;}
+        return good(ty);
+    }
+    if n.kind==10{
+        let a:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&locals,owner,n.left_start,n.left_end,4);
+        if a.code!=0{return a;}
+        return typed_span(&s,&symbols,&layout,&sigs,&locals,owner,n.right_start,n.right_end,1);
+    }
+    if n.kind==11{
+        let a:CheckResult=known_span(&s,&symbols,&layout,&sigs,&locals,owner,n.left_start,n.left_end);
+        if a.code!=0{return a;}
+        if type_kind(&layout,a.value)==3{
+            let m:u64=member_lookup(&s,&layout,a.value,n.right_start,n.right_end);
+            if m==0{return bad(4,n.right_start,n.right_end);}
+            let r:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&locals,owner,n.left_start,n.left_end,a.value);
+            if r.code!=0{return r;}return good(1);
+        }
+        if word(&s,n.right_start,n.right_end,"byte_len"){
+            let r:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&locals,owner,n.left_start,n.left_end,4);
+            if r.code!=0{return r;}return good(1);
+        }
+        if word(&s,n.right_start,n.right_end,"payload")&&type_kind(&layout,a.value)==4&&type_noncopy(&layout,a.value)&&member_count(&layout,a.value)==1{
+            let m:u64=member_at(&layout,a.value,0);
+            if member_type(&layout,m)==1&&find_local(&s,&locals,n.left_start,n.left_end)!=missing(){return good(1);}
+        }
+        return bad(2,n.right_start,n.right_end);
+    }
+    let sc:u64=scope(&sigs,owner);
+    if n.kind==13{
+        let total:u64=member_count(&layout,ty);
+        if total!=n.arity{return bad(6,n.start,n.end);}
+        let mut seen:u64=0;let mut at:u64=n.right_start;let mut i:u64=0;
+        while i<n.arity{
+            let field:Token=next(&s,at);let p:Span=token_span(field);
+            let m:u64=member_lookup(&s,&layout,ty,p.start,p.end);
+            if m==0{return bad(4,p.start,p.end);}
+            let ord:u64=member_ordinal(&layout,m);
+            if (seen&(1<<ord))!=0{return bad(3,p.start,p.end);}seen=seen|(1<<ord);
+            let colon:Token=next(&s,p.end);
+            match expression(&s,token_span(colon).end,1,n.right_end){
+                Parse::Ok(a)=>{
+                    let r:CheckResult=typed(&s,&symbols,&layout,&sigs,&locals,owner,a,1);
+                    if r.code!=0{return r;}
+                    let delim:Token=next(&s,a.end);at=token_span(delim).end;
+                },
+                Parse::Err(e)=>{return bad(1,e.start,e.end);},
+            }
+            i=i+1;
+        }
+        return good(ty);
+    }
+    if n.kind==5{
+        let v:Variant=variant_at(&s,&layout,sc,n);
+        if v.code!=0||v.payload!=3{return bad(6,n.start,n.end);}
+        return good(ty);
+    }
+    if n.kind==9{
+        let v:Variant=call_variant(&s,&layout,sc,n.left_start,n.left_end);
+        if v.code==0{
+            let mut expected:u64=0;if v.payload!=3{expected=1;}
+            if n.arity!=expected{return bad(6,n.start,n.end);}
+            if expected==1{
+                match expression(&s,n.right_start,1,n.right_end){
+                    Parse::Ok(arg)=>{let r:CheckResult=typed(&s,&symbols,&layout,&sigs,&locals,owner,arg,v.payload);if r.code!=0{return r;}},
+                    Parse::Err(e)=>{return bad(1,e.start,e.end);},
+                }
+            }
+            return good(ty);
+        }
+        let f:u64=function_at(&s,&symbols,&sigs,&locals,owner,n.left_start,n.left_end);
+        if f==missing(){return bad(4,n.left_start,n.left_end);}
+        if (signature_field(&sigs,f,6)&2)!=0{return bad(2,n.start,n.end);}
+        if n.arity!=signature_field(&sigs,f,7){return bad(6,n.start,n.end);}
+        let mut i:u64=0;let mut pos:u64=n.right_start;
+        while i<n.arity{
+            let param:u64=parameter_at(&sigs,f,i);
+            let expected:u64=signature_field(&sigs,param,5);
+            let mode:u64=signature_field(&sigs,param,6);
+            match expression(&s,pos,1,n.right_end){
+                Parse::Ok(arg)=>{
+                    if mode==0{
+                        let r:CheckResult=typed(&s,&symbols,&layout,&sigs,&locals,owner,arg,expected);
+                        if r.code!=0{return r;}
+                    }else{
+                        if reference_row(&s,&locals,arg,expected,mode)==missing(){return bad(5,arg.start,arg.end);}
+                    }
+                    let sep:Token=next(&s,arg.end);pos=token_span(sep).end;
+                },
+                Parse::Err(e)=>{return bad(1,e.start,e.end);},
+            }
+            i=i+1;
+        }
+        return good(ty);
+    }
+    if n.kind==12{
+        let a:CheckResult=known_span(&s,&symbols,&layout,&sigs,&locals,owner,n.left_start,n.left_end);
+        if a.code!=0{return a;}
+        let r:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&locals,owner,n.left_start,n.left_end,a.value);
+        if r.code!=0{return r;}return good(ty);
+    }
+    return bad(2,n.start,n.end);
+}

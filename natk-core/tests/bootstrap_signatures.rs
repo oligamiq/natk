@@ -1,0 +1,224 @@
+use natk_core::{
+    Artifact, STANDARD_MODULES, SourceModule, Value, compile_with_modules,
+    execute_with_input_and_storage,
+};
+const MODULES: &[SourceModule<'static>] = &[
+    SourceModule {
+        path: "bootstrap::unicode",
+        source: include_str!("../../bootstrap/unicode.nk"),
+    },
+    SourceModule {
+        path: "bootstrap::lexer",
+        source: include_str!("../../bootstrap/lexer.nk"),
+    },
+    SourceModule {
+        path: "bootstrap::lexer_input",
+        source: include_str!("../../bootstrap/lexer_input.nk"),
+    },
+    SourceModule {
+        path: "bootstrap::parser",
+        source: include_str!("../../bootstrap/parser.nk"),
+    },
+    SourceModule {
+        path: "bootstrap::syntax",
+        source: include_str!("../../bootstrap/syntax.nk"),
+    },
+    SourceModule {
+        path: "bootstrap::module_parser",
+        source: include_str!("../../bootstrap/module_parser.nk"),
+    },
+    SourceModule {
+        path: "bootstrap::resolve",
+        source: include_str!("../../bootstrap/resolve.nk"),
+    },
+    SourceModule {
+        path: "bootstrap::layout",
+        source: include_str!("../../bootstrap/layout.nk"),
+    },
+];
+const DRIVER: &str = r#"
+use std::io::input::Input;
+use std::io::input::Open;
+use std::io::input::acquire;
+use std::io::input::release;
+use alloc::words::Provider;
+use alloc::words::Block;
+use alloc::words::ProviderResult;
+use alloc::words::BlockResult;
+use alloc::words::Closing;
+use alloc::words::open;
+use alloc::words::allocate;
+use alloc::words::close;
+use alloc::words::finish;
+use bootstrap::resolve::Resolution;
+use bootstrap::resolve::build;
+use bootstrap::resolve::lookup;
+use bootstrap::layout::LayoutResult;
+use bootstrap::layout::collect_resolved_layouts;
+use bootstrap::layout::type_lookup;
+use bootstrap::signatures::SignatureResult;
+use bootstrap::signatures::collect;
+use bootstrap::signatures::find_callable;
+use bootstrap::signatures::parameter_at;
+use bootstrap::signatures::record_field;
+use bootstrap::signatures::callable_count;
+use bootstrap::signatures::host_count;
+use bootstrap::signatures::record_count;
+use bootstrap::signatures::primitive_name;
+use bootstrap::signatures::primitive_abi;
+fn check(s:&Input,symbols:&mut Block,types:&mut Block,sigs:&mut Block)->u64{
+    let r:Resolution=build(&s,&mut symbols);if r.code!=0{return 100+r.code;}
+    let l:LayoutResult=collect_resolved_layouts(&s,&symbols,&mut types);if l.code!=0{return 200+l.code;}
+    let collected:SignatureResult=collect(&s,&symbols,&types,&mut sigs);if collected.code!=0{return collected.code;}
+    QUERY
+}
+fn third(s:&Input,p:&Provider,a:&mut Block,b:&mut Block)->u64{
+    match allocate(&p,16384){BlockResult::Ok(c)=>{let mut sigs:Block=c;let v:u64=check(&s,&mut a,&mut b,&mut sigs);close(sigs);return v;},BlockResult::Err(e)=>{return 901;},}
+}
+fn second(s:&Input,p:&Provider,a:&mut Block)->u64{
+    match allocate(&p,16384){BlockResult::Ok(b)=>{let mut types:Block=b;let v:u64=third(&s,&p,&mut a,&mut types);close(types);return v;},BlockResult::Err(e)=>{return 902;},}
+}
+fn first(s:&Input,p:&Provider)->u64{
+    match allocate(&p,16384){BlockResult::Ok(a)=>{let mut symbols:Block=a;let v:u64=second(&s,&p,&mut symbols);close(symbols);return v;},BlockResult::Err(e)=>{return 903;},}
+}
+fn settle(p:Provider)->u64{match finish(p){Closing::Closed=>{return 0;},Closing::Busy(p)=>{return settle(p);},}}
+fn go(s:&Input)->u64{match open(){ProviderResult::Ok(p)=>{let v:u64=first(&s,&p);return v+settle(p);},ProviderResult::Err(e)=>{return 904;},}}
+fn main()->u64{match acquire(){Open::Ok(s)=>{let v:u64=go(&s);release(s);return v;},Open::Err(e)=>{return 905;},}}
+"#;
+fn artifact(query: &str) -> Artifact {
+    let source = include_str!("../../bootstrap/signatures.nk");
+    let mut registry = STANDARD_MODULES.to_vec();
+    registry.extend_from_slice(MODULES);
+    registry.push(SourceModule {
+        path: "bootstrap::signatures",
+        source,
+    });
+    compile_with_modules(&DRIVER.replace("QUERY", query), &registry).unwrap()
+}
+fn bundle(modules: &[(&str, &str)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (path, source) in modules {
+        out.extend_from_slice(format!("{path}\n{}\n", source.len()).as_bytes());
+        out.extend_from_slice(source.as_bytes());
+        out.extend_from_slice(b"\n@\n");
+    }
+    out
+}
+fn run(a: &Artifact, modules: &[(&str, &str)]) -> u64 {
+    match execute_with_input_and_storage(a, 2_000_000_000, bundle(modules), 49152).unwrap() {
+        Value::U64(v) => v,
+        _ => panic!("expected u64"),
+    }
+}
+#[test]
+fn imported_nominal_parameters_keep_order_and_owner_mode() {
+    let root =
+        "use m::Input as R; fn main()->u64{return 0;} fn f(a:&R,b:&mut R,c:bool)->u64{return 1;}";
+    let offset = format!("\n{}\n", root.len()).len() + root.find("fn f").unwrap() + 3;
+    let query = format!(
+        "let sym:u64=lookup(&s,&symbols,0,{offset},{});let f:u64=find_callable(&sigs,sym);if record_field(&sigs,f,5)!=1||record_field(&sigs,f,7)!=3{{return 99;}}let a:u64=parameter_at(&sigs,f,0);let b:u64=parameter_at(&sigs,f,1);let c:u64=parameter_at(&sigs,f,2);if record_field(&sigs,a,5)!=record_field(&sigs,b,5)||record_field(&sigs,a,6)!=1||record_field(&sigs,b,6)!=2||record_field(&sigs,c,5)!=2{{return 98;}}return 0;",
+        offset + 1
+    );
+    assert_eq!(
+        run(
+            &artifact(&query),
+            &[("", root), ("m", "pub resource Input;")]
+        ),
+        0
+    );
+}
+#[test]
+fn rejects_incomplete_unknown_and_wrong_role_host_contracts() {
+    let a = artifact("return 0;");
+    for (src, code) in [
+        ("fn main(){} #[host(unknown)] extern fn bad();", 4),
+        (
+            "pub resource R; #[noncopy] enum O{Ok(R),Err(u64)} #[host(input_open)] extern fn open()->O; fn main()->u64{return 0;}",
+            5,
+        ),
+        ("fn main(){} fn f(a:&u64){}", 2),
+        ("fn main(a:u64){}", 3),
+        ("fn main(){} fn f(a:bool,a:u64){}", 3),
+    ] {
+        assert_eq!(run(&a, &[("", src)]), code, "{src}");
+    }
+    let input = include_str!("../../library/std/io/input.nk");
+    let wrong = input.replace("input:&Input,at:u64", "input:&mut Input,at:u64");
+    assert_eq!(
+        run(
+            &a,
+            &[
+                ("", "fn main()->u64{return 0;}"),
+                ("std::io::input", &wrong)
+            ]
+        ),
+        6
+    );
+    let wrong = input.replace(
+        "pub enum Open { Ok(Input), Err(u64) }",
+        "pub enum Open { Ok(u64), Err(u64) }",
+    );
+    assert_eq!(
+        run(
+            &a,
+            &[
+                ("", "fn main()->u64{return 0;}"),
+                ("std::io::input", &wrong)
+            ]
+        ),
+        6
+    );
+    let duplicate = format!("{input}\n#[host(input_len)] extern fn another(s:&Input)->u64;");
+    assert_eq!(
+        run(
+            &a,
+            &[
+                ("", "fn main()->u64{return 0;}"),
+                ("std::io::input", &duplicate)
+            ]
+        ),
+        5
+    );
+}
+#[test]
+fn actual_bootstrap_backing_signatures_and_host_indices() {
+    let a = artifact(
+        "if host_count(&sigs)!=13||callable_count(&sigs)<50{return 99;}let mut i:u64=0;let mut imports:u64=0;let mut functions:u64=13;while i<record_count(&sigs){if record_field(&sigs,i,0)==1{let prim:u64=record_field(&sigs,i,10);let idx:u64=record_field(&sigs,i,11);if prim!=0{if idx!=imports{return 98;}imports=imports+1;}else{if idx!=functions{return 97;}functions=functions+1;}}i=i+1;}return 0;",
+    );
+    let mut sources = vec![("", "fn main()->u64{return 0;}")];
+    for m in MODULES {
+        sources.push((m.path, m.source));
+    }
+    sources.extend_from_slice(&[
+        (
+            "bootstrap::semantic",
+            include_str!("../../bootstrap/semantic.nk"),
+        ),
+        (
+            "bootstrap::wasm_writer",
+            include_str!("../../bootstrap/wasm_writer.nk"),
+        ),
+        (
+            "bootstrap::emitter",
+            include_str!("../../bootstrap/emitter.nk"),
+        ),
+        (
+            "bootstrap::artifact_verify",
+            include_str!("../../bootstrap/artifact_verify.nk"),
+        ),
+        (
+            "bootstrap::signatures",
+            include_str!("../../bootstrap/signatures.nk"),
+        ),
+        (
+            "std::io::input",
+            include_str!("../../library/std/io/input.nk"),
+        ),
+        ("alloc::words", include_str!("../../library/alloc/words.nk")),
+        (
+            "alloc::publish",
+            include_str!("../../library/alloc/publish.nk"),
+        ),
+    ]);
+    assert_eq!(run(&a, &sources), 0);
+}

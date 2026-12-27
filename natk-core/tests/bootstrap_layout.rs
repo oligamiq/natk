@@ -1,0 +1,327 @@
+use natk_core::{
+    STANDARD_MODULES, SourceModule, Value, compile, compile_with_modules,
+    execute_with_input_and_storage,
+};
+const MODULES: &[SourceModule<'static>] = &[
+    SourceModule {
+        path: "bootstrap::unicode",
+        source: include_str!("../../bootstrap/unicode.nk"),
+    },
+    SourceModule {
+        path: "bootstrap::lexer",
+        source: include_str!("../../bootstrap/lexer.nk"),
+    },
+    SourceModule {
+        path: "bootstrap::lexer_input",
+        source: include_str!("../../bootstrap/lexer_input.nk"),
+    },
+    SourceModule {
+        path: "bootstrap::parser",
+        source: include_str!("../../bootstrap/parser.nk"),
+    },
+    SourceModule {
+        path: "bootstrap::syntax",
+        source: include_str!("../../bootstrap/syntax.nk"),
+    },
+    SourceModule {
+        path: "bootstrap::module_parser",
+        source: include_str!("../../bootstrap/module_parser.nk"),
+    },
+    SourceModule {
+        path: "bootstrap::resolve",
+        source: include_str!("../../bootstrap/resolve.nk"),
+    },
+    SourceModule {
+        path: "bootstrap::layout",
+        source: include_str!("../../bootstrap/layout.nk"),
+    },
+];
+
+const DRIVER: &str = r#"
+use std::io::input::Input;
+use std::io::input::Open;
+use std::io::input::acquire;
+use std::io::input::release;
+use alloc::words::Provider;
+use alloc::words::Block;
+use alloc::words::ProviderResult;
+use alloc::words::BlockResult;
+use alloc::words::Closing;
+use alloc::words::open;
+use alloc::words::allocate;
+use alloc::words::close;
+use alloc::words::finish;
+use std::io::input::length;
+use bootstrap::layout::LayoutResult;
+use bootstrap::layout::collect_layouts;
+use bootstrap::layout::type_lookup;
+use bootstrap::layout::type_kind;
+use bootstrap::layout::type_lanes;
+use bootstrap::layout::lane_type;
+use bootstrap::layout::type_noncopy;
+use bootstrap::layout::member_count;
+use bootstrap::layout::member_lookup;
+use bootstrap::layout::member_at;
+use bootstrap::layout::member_type;
+use bootstrap::layout::member_ordinal;
+use bootstrap::layout::try_success;
+use bootstrap::layout::try_residual;
+fn inspect(input:&Input,table:&Block,r:LayoutResult)->u64 {
+    if r.code!=0{return r.code;}
+    /* INSPECT */
+    return 0;
+}
+fn settle(p:Provider)->u64 {match finish(p){Closing::Closed=>{return 0;},Closing::Busy(p)=>{return settle(p);},}}
+fn run(input:&Input,p:&Provider)->u64{
+    match allocate(&p,1024){
+        BlockResult::Ok(b)=>{let mut table:Block=b;let end:u64=length(&input);let result:LayoutResult=collect_layouts(&input,&mut table,0,0,end);let value:u64=inspect(&input,&table,result);close(table);return value;},
+        BlockResult::Err(e)=>{return 990+e;},
+    }
+}
+fn run_input(input:&Input)->u64{
+    match open(){
+        ProviderResult::Ok(p)=>{let result:u64=run(&input,&p);return result+settle(p);},
+        ProviderResult::Err(e)=>{return 980+e;},
+    }
+}
+fn main()->u64{
+    match acquire(){
+        Open::Ok(input)=>{let result:u64=run_input(&input);release(input);return result;},
+        Open::Err(e)=>{return 970+e;},
+    }
+}
+"#;
+
+fn run(source: &str, inspect: &str) -> u64 {
+    let mut registry = STANDARD_MODULES.to_vec();
+    registry.extend_from_slice(MODULES);
+    let driver = DRIVER.replace("/* INSPECT */", inspect);
+    let art = compile_with_modules(&driver, &registry).unwrap();
+    let result =
+        execute_with_input_and_storage(&art, 100_000_000, source.as_bytes().to_vec(), 1024)
+            .unwrap();
+    match result {
+        Value::U64(v) => v,
+        other => panic!("{other:?}"),
+    }
+}
+#[test]
+fn nominal_layout_matches_stage0_types() {
+    let source = "#[try(Yes, No)] enum Outcome {Yes(Point),No(u64)} #[copy] struct Point {x:u64,y:u64,z:u64} resource File; #[noncopy] enum Open {Ok(File),Err(u64)} enum Plain {A,B} fn main()->u64{return 0;}";
+    compile(source).unwrap();
+    let names = [
+        "Outcome", "Point", "File", "Open", "Plain", "x", "z", "Yes", "No", "Ok", "Err",
+    ];
+    let mut inspect = String::new();
+    for (i, name) in names.iter().enumerate() {
+        let start = source.find(name).unwrap();
+        inspect.push_str(&format!(
+            "let a{i}:u64={start};let b{i}:u64={};",
+            start + name.len()
+        ));
+    }
+    inspect.push_str(r#"
+    let outcome:u64=type_lookup(&input,&table,0,a0,b0);
+    let point:u64=type_lookup(&input,&table,0,a1,b1);
+    let file:u64=type_lookup(&input,&table,0,a2,b2);
+    let open:u64=type_lookup(&input,&table,0,a3,b3);
+    let plain:u64=type_lookup(&input,&table,0,a4,b4);
+    if outcome==0||point==0||file==0||open==0||plain==0{return 101;}
+    if type_kind(&table,outcome)!=4||type_kind(&table,point)!=3||type_kind(&table,file)!=2{return 102;}
+    if type_lanes(&table,outcome)!=4||type_lanes(&table,point)!=3||type_lanes(&table,file)!=1||type_lanes(&table,plain)!=2{return 103;}
+    if lane_type(&table,outcome,3)!=126||lane_type(&table,outcome,4)!=0{return 104;}
+    if !type_noncopy(&table,open)||!type_noncopy(&table,file)||type_noncopy(&table,point)||type_noncopy(&table,outcome){return 105;}
+    if member_count(&table,point)!=3||member_count(&table,outcome)!=2{return 106;}
+    let x:u64=member_lookup(&input,&table,point,a5,b5);
+    let z:u64=member_lookup(&input,&table,point,a6,b6);
+    if member_type(&table,x)!=1||member_ordinal(&table,z)!=2||member_at(&table,point,2)!=z{return 107;}
+    let yes:u64=member_lookup(&input,&table,outcome,a7,b7);
+    let no:u64=member_lookup(&input,&table,outcome,a8,b8);
+    let opened:u64=member_lookup(&input,&table,open,a9,b9);
+    if member_type(&table,yes)!=point||member_type(&table,no)!=1||member_type(&table,opened)!=file{return 108;}
+    if try_success(&table,outcome)!=0||try_residual(&table,outcome)!=1||try_success(&table,plain)!=18446744073709551615{return 109;}
+    if type_lookup(&input,&table,7,a0,b0)!=0{return 110;}
+    if type_lanes(&table,1)!=1||type_lanes(&table,2)!=1||type_lanes(&table,3)!=0||type_lanes(&table,4)!=3||lane_type(&table,2,0)!=127{return 111;}
+    "#);
+    assert_eq!(run(source, &inspect), 0);
+}
+#[test]
+fn invalid_layouts_rejected() {
+    for src in [
+        "struct P {x:u64}",
+        "#[copy] struct P {x:bool}",
+        "#[copy] struct P {x:u64,x:u64}",
+        "#[copy] struct P {}",
+        "#[copy] pub struct P {x:u64}",
+        "resource X; #[copy] struct X {x:u64}",
+        "resource u64;",
+        "enum E {A,A}",
+        "enum E {}",
+        "enum E { A(bool) }",
+        "resource R; enum E {A(R)}",
+        "#[copy] struct P{x:u64} #[noncopy] enum E {A(P)}",
+        "#[try(A,A)] enum E {A,B}",
+        "#[try(A,C)] enum E {A,B}",
+        "#[try(A,B)] #[noncopy] enum E {A,B}",
+        "#[copy] struct P {a:u64,b:u64,c:u64,d:u64,e:u64,f:u64,g:u64,h:u64,i:u64,j:u64,k:u64,l:u64,m:u64,n:u64,o:u64,p:u64} enum E {A(P)}",
+        "enum E {A(Unknown)}",
+    ] {
+        let source = format!("{src} fn main()->u64{{return 0;}}");
+        assert!(compile(&source).is_err(), "stage0 accepted {src}");
+        assert_ne!(run(&source, ""), 0, "layout accepted {src}");
+    }
+}
+
+#[test]
+fn actual_bootstrap_declarations_have_expected_lanes_and_visibility() {
+    let lexer = include_str!("../../bootstrap/lexer.nk");
+    let syntax = include_str!("../../bootstrap/syntax.nk");
+    // Independent module layout tests; for the exact SyntaxNode declaration,
+    // stop before Parsed, whose Span payload is imported from another scope.
+    let source = format!("{lexer}\n{syntax}");
+    let syntax_start = source.find("#[copy]\npub struct SyntaxNode").unwrap();
+    let syntax_end = source.find("pub enum Parsed").unwrap();
+    let mut inspect = format!(
+        r#"
+        let additional:LayoutResult=collect_layouts(&input,&mut table,1,{syntax_start},{syntax_end});
+        if additional.code!=0{{return additional.code;}}
+        "#
+    );
+    // Initial pass only scans lexer module; inject a second independent file range.
+    let mut registry = STANDARD_MODULES.to_vec();
+    registry.extend_from_slice(MODULES);
+    let driver = DRIVER
+        .replace("0,0,end)", &format!("0,0,{})", lexer.len()))
+        .replace(
+            "table:&Block,r:LayoutResult",
+            "table:&mut Block,r:LayoutResult",
+        )
+        .replace(
+            "inspect(&input,&table,result)",
+            "inspect(&input,&mut table,result)",
+        );
+    for (i, (name, start)) in [
+        ("Span", source.find("struct Span").unwrap() + 7),
+        ("Token", source.find("enum Token").unwrap() + 5),
+        ("SyntaxNode", syntax_start + "#[copy]\npub struct ".len()),
+        ("start", source.find("pub start:u64").unwrap() + 4),
+    ]
+    .iter()
+    .enumerate()
+    {
+        inspect.push_str(&format!(
+            "let a{i}:u64={start};let b{i}:u64={};",
+            start + name.len()
+        ));
+    }
+    inspect.push_str(r#"
+        let span:u64=type_lookup(&input,&table,0,a0,b0);
+        let token:u64=type_lookup(&input,&table,0,a1,b1);
+        let syntax:u64=type_lookup(&input,&table,1,a2,b2);
+        if span==0||token==0||syntax==0{return 120;}
+        if type_lanes(&table,span)!=2||type_lanes(&table,token)!=3||type_lanes(&table,syntax)!=10{return 121;}
+        let error_variant:u64=member_at(&table,token,6);if member_count(&table,token)!=7||member_type(&table,error_variant)!=span{return 122;}
+        let start:u64=member_lookup(&input,&table,span,a3,b3);
+        if !type_public(&table,span)||!type_public(&table,syntax)||!member_public(&table,start){return 123;}
+        if type_lookup(&input,&table,1,a0,b0)!=0{return 124;}
+    "#);
+    let driver=driver.replace("/* INSPECT */",&inspect)
+        .replace("use bootstrap::layout::type_kind;","use bootstrap::layout::type_kind;\nuse bootstrap::layout::type_public;\nuse bootstrap::layout::member_public;");
+    let art = compile_with_modules(&driver, &registry).unwrap();
+    assert_eq!(
+        execute_with_input_and_storage(&art, 100_000_000, source.into_bytes(), 1024).unwrap(),
+        Value::U64(0)
+    );
+}
+
+#[test]
+fn imported_nominal_layouts_use_resolved_symbol_ids() {
+    let root =
+        "use one::Point as P; use two::Point as Q; enum Both {First(P),Second(Q)} fn main(){}";
+    let one = "#[copy] pub struct Point{pub x:u64}";
+    let two = "#[copy] pub struct Point{pub x:u64,pub y:u64}";
+    let source = format!(
+        "\n{}\n{root}\n@\none\n{}\n{one}\n@\ntwo\n{}\n{two}\n@\n",
+        root.len(),
+        one.len(),
+        two.len()
+    );
+    let p = source.find("as P").unwrap() + 3;
+    let q = source.find("as Q").unwrap() + 3;
+    let both = source.find("Both").unwrap();
+    let mut registry = STANDARD_MODULES.to_vec();
+    registry.extend_from_slice(MODULES);
+    let query = format!(
+        r#"
+      let a:u64=type_lookup(&input,&table,0,{p},{pend});
+      let z:u64=type_lookup(&input,&table,0,{q},{qend});
+      let both:u64=type_lookup(&input,&table,0,{both},{bothend});
+      if a==0||z==0||both==0||a==z{{return 130;}}
+      let first:u64=member_at(&table,both,0);
+      let second:u64=member_at(&table,both,1);
+      if member_type(&table,first)!=a||member_type(&table,second)!=z||type_lanes(&table,both)!=3{{return 131;}}
+      let symbol:u64=lookup(&input,&symbols,0,{p},{pend});
+      if type_for_symbol(&table,symbol)!=a{{return 132;}}
+      return 0;
+    "#,
+        pend = p + 1,
+        qend = q + 1,
+        bothend = both + 4
+    );
+    let driver=DRIVER.replace("use std::io::input::length;","use std::io::input::length;use bootstrap::resolve::Resolution;use bootstrap::resolve::build;use bootstrap::resolve::lookup;use bootstrap::layout::collect_resolved_layouts;use bootstrap::layout::type_for_symbol;")
+        .replace("table:&Block,r:LayoutResult","table:&Block,symbols:&Block,r:LayoutResult")
+        .replace("/* INSPECT */",&query)
+        .replace("return 0;\n}\nfn settle","}\nfn settle")
+        .replace("let end:u64=length(&input);let result:LayoutResult=collect_layouts(&input,&mut table,0,0,end);let value:u64=inspect(&input,&table,result);close(table);return value;",r#"match allocate(&p,1024){BlockResult::Ok(x)=>{let mut symbols:Block=x;let r:Resolution=build(&input,&mut symbols);if r.code!=0{close(symbols);close(table);return r.code;}let result:LayoutResult=collect_resolved_layouts(&input,&symbols,&mut table);let got:u64=inspect(&input,&table,&symbols,result);close(symbols);close(table);return got;},BlockResult::Err(e)=>{close(table);return e;},}"#);
+    let art = compile_with_modules(&driver, &registry).unwrap();
+    assert_eq!(
+        execute_with_input_and_storage(&art, 100_000_000, source.into_bytes(), 2048).unwrap(),
+        Value::U64(0)
+    );
+}
+
+#[test]
+fn actual_bootstrap_module_bundle_collects_imported_enum_payloads() {
+    let mut units = vec![("", "fn main(){}")];
+    for m in MODULES {
+        units.push((m.path, m.source));
+    }
+    // The current bootstrap compiler uses only explicit input, word storage,
+    // publication and their ordinary types. Stdout's specialized async ABI
+    // uses a separate source-validation path in stage0, and is not covered.
+    for m in STANDARD_MODULES {
+        if matches!(
+            m.path,
+            "std::io::input" | "alloc::words" | "alloc::publish" | "core::result"
+        ) {
+            units.push((m.path, m.source));
+        }
+    }
+    let mut source = String::new();
+    for (path, text) in units {
+        source.push_str(&format!("{path}\n{}\n{text}\n@\n", text.len()));
+    }
+    let driver=DRIVER.replace("use std::io::input::length;","use std::io::input::length;use bootstrap::resolve::Resolution;use bootstrap::resolve::build;use bootstrap::layout::collect_resolved_layouts;")
+        .replace("allocate(&p,1024)","allocate(&p,16384)")
+        .replace("/* INSPECT */","")
+        .replace("let end:u64=length(&input);let result:LayoutResult=collect_layouts(&input,&mut table,0,0,end);let value:u64=inspect(&input,&table,result);close(table);return value;",r#"match allocate(&p,16384){BlockResult::Ok(x)=>{let mut symbols:Block=x;let r:Resolution=build(&input,&mut symbols);if r.code!=0{close(symbols);close(table);return 100+r.code;}let result:LayoutResult=collect_resolved_layouts(&input,&symbols,&mut table);let got:u64=inspect(&input,&table,result);close(symbols);close(table);return got;},BlockResult::Err(e)=>{close(table);return e;},}"#);
+    let mut registry = STANDARD_MODULES.to_vec();
+    registry.extend_from_slice(MODULES);
+    let art = compile_with_modules(&driver, &registry).unwrap();
+    assert_eq!(
+        execute_with_input_and_storage(&art, 2_000_000_000, source.into_bytes(), 32768).unwrap(),
+        Value::U64(0)
+    );
+}
+
+#[test]
+fn attribute_argument_spelling_matches_stage0() {
+    for source in [
+        "#[copy()] struct P{x:u64} fn main(){}",
+        "#[noncopy()] enum E{A} fn main(){}",
+        "#[try(A,B,)] enum E{A,B} fn main(){}",
+    ] {
+        compile(source).unwrap();
+        assert_eq!(run(source, ""), 0, "{source}");
+    }
+}

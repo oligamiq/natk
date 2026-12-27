@@ -1,0 +1,229 @@
+// Read-only module-wide absence proof over the actual initialized bytes.
+// Restrict the accepted format to scalar Core Wasm emitted by this bootstrap:
+// type, function, export, code. Every instruction is parsed with its operands;
+// unknown sections, types or instructions fail closed. This proves absence of
+// guest linear memory and host/resource/async effects (no imports, tables,
+// indirect calls, memory or globals). It is NOT a Wasm type/stack validator;
+// independent validation of the emitted module remains mandatory.
+use alloc::words::Block;
+use alloc::words::Word;
+use alloc::words::get;
+use alloc::words::length;
+
+#[copy]
+struct Decoded {next:u64,value:u64}
+#[copy]
+struct Section {start:u64,end:u64}
+#[copy]
+struct Flow {next:u64,term:u64}
+
+fn missing()->u64{return 18446744073709551615;}
+fn bad()->Decoded{return Decoded{next:missing(),value:0};}
+fn no_section()->Section{return Section{start:missing(),end:0};}
+fn no_flow()->Flow{return Flow{next:missing(),term:0};}
+fn byte(b:&Block,at:u64,limit:u64)->u64{
+    if at>=limit{return missing();}
+    match get(&b,at){
+        Word::Ok(v)=>{if v<=255{return v;}return missing();},
+        Word::Err(e)=>{return missing();},
+    }
+}
+
+// Wasm allows padded, bounded LEBs; the emitter uses five-byte patch slots.
+fn u32_leb(b:&Block,start:u64,limit:u64)->Decoded{
+    let mut p:u64=start;let mut n:u64=0;let mut value:u64=0;
+    while n<5{
+        let x:u64=byte(&b,p,limit);
+        if x==missing(){return bad();}
+        let low:u64=x&127;
+        if n==4&&low>15{return bad();}
+        value=value|(low<<(n*7));p=p+1;
+        if x<128{return Decoded{next:p,value:value};}
+        n=n+1;
+    }
+    return bad();
+}
+// Only the consumed extent is needed for signed constants. Reject high bits
+// not equal to sign extension at the terminal width of s32 or s64.
+fn sleb_end(b:&Block,start:u64,limit:u64,width:u64)->u64{
+    let mut p:u64=start;let mut n:u64=0;
+    let max:u64=(width+6)/7;
+    while n<max{
+        let x:u64=byte(&b,p,limit);
+        if x==missing(){return missing();}
+        p=p+1;
+        if x<128{
+            if n==max-1{
+                let used:u64=width-n*7;
+                let sign:u64=1<<(used-1);
+                let mask:u64=128-(1<<used);
+                if (x&sign)==0{
+                    if (x&mask)!=0{return missing();}
+                }else{
+                    if (x&mask)!=mask{return missing();}
+                }
+            }
+            return p;
+        }
+        n=n+1;
+    }
+    return missing();
+}
+fn section(b:&Block,at:u64,limit:u64,id:u64)->Section{
+    if byte(&b,at,limit)!=id{return no_section();}
+    let size:Decoded=u32_leb(&b,at+1,limit);
+    if size.next==missing()||size.next>limit{return no_section();}
+    if size.value>limit-size.next{return no_section();}
+    return Section{start:size.next,end:size.next+size.value};
+}
+fn valtype(t:u64)->bool{return t==126||t==127;}
+fn typevec(b:&Block,at:u64,limit:u64)->u64{
+    let count:Decoded=u32_leb(&b,at,limit);
+    if count.next==missing()||count.next>limit{return missing();}
+    if count.value>limit-count.next{return missing();}
+    let end:u64=count.next+count.value;let mut p:u64=count.next;
+    while p<end{
+        if !valtype(byte(&b,p,end)){return missing();}
+        p=p+1;
+    }
+    return end;
+}
+fn types(b:&Block,sec:Section)->u64{
+    let count:Decoded=u32_leb(&b,sec.start,sec.end);
+    if count.next==missing()||count.value==0{return missing();}
+    let mut p:u64=count.next;let mut i:u64=0;
+    while i<count.value{
+        if byte(&b,p,sec.end)!=96{return missing();}
+        p=typevec(&b,p+1,sec.end);
+        if p==missing(){return missing();}
+        p=typevec(&b,p,sec.end);
+        if p==missing(){return missing();}
+        i=i+1;
+    }
+    if p!=sec.end{return missing();}
+    return count.value;
+}
+fn functions(b:&Block,sec:Section,type_count:u64)->u64{
+    let count:Decoded=u32_leb(&b,sec.start,sec.end);
+    if count.next==missing()||count.value==0{return missing();}
+    let mut p:u64=count.next;let mut i:u64=0;
+    while i<count.value{
+        let ty:Decoded=u32_leb(&b,p,sec.end);
+        if ty.next==missing()||ty.value>=type_count{return missing();}
+        p=ty.next;i=i+1;
+    }
+    if p!=sec.end{return missing();}
+    return count.value;
+}
+fn exports(b:&Block,sec:Section,func_count:u64)->bool{
+    let count:Decoded=u32_leb(&b,sec.start,sec.end);
+    if count.next==missing()||count.value!=1{return false;}
+    let name_len:Decoded=u32_leb(&b,count.next,sec.end);
+    if name_len.next==missing()||name_len.value!=6||name_len.next>sec.end{return false;}
+    let p:u64=name_len.next;
+    if sec.end-p<7{return false;}
+    if byte(&b,p,sec.end)!=95||byte(&b,p+1,sec.end)!=115||byte(&b,p+2,sec.end)!=116||byte(&b,p+3,sec.end)!=97||byte(&b,p+4,sec.end)!=114||byte(&b,p+5,sec.end)!=116{return false;}
+    if byte(&b,p+6,sec.end)!=0{return false;}
+    let idx:Decoded=u32_leb(&b,p+7,sec.end);
+    return idx.next==sec.end&&idx.value<func_count;
+}
+fn no_immediate(op:u64)->bool{
+    // The current emitter's integer-only opcodes. No prefix is recognized,
+    // since an unknown prefixed operator cannot support an absence proof.
+    return op==0||op==15||op==26||op==69||op==70||op==71
+        ||op==80||op==81||op==82||op==84||op==86||op==88||op==90
+        ||op==124||op==125||op==126||op==128||op==130
+        ||op==131||op==132||op==133||op==134||op==136;
+}
+fn instructions(b:&Block,at:u64,limit:u64,func_count:u64,depth:u64,allow_else:bool)->Flow{
+    // A hostile or unsupported module cannot force unbounded verifier nesting.
+    // This is a conservative evidence limit, not a language nesting limit.
+    if depth>128{return no_flow();}
+    let mut p:u64=at;
+    while p<limit{
+        let op:u64=byte(&b,p,limit);
+        p=p+1;
+        if op==11{return Flow{next:p,term:1};}
+        if op==5{
+            if !allow_else{return no_flow();}
+            return Flow{next:p,term:2};
+        }
+        if op==2||op==3||op==4{
+            let t:u64=byte(&b,p,limit);
+            if t!=64&&!valtype(t){return no_flow();}
+            let first:Flow=instructions(&b,p+1,limit,func_count,depth+1,op==4);
+            if first.next==missing(){return no_flow();}
+            p=first.next;
+            if first.term==2{
+                let second:Flow=instructions(&b,p,limit,func_count,depth+1,false);
+                if second.next==missing()||second.term!=1{return no_flow();}
+                p=second.next;
+            }
+            continue;
+        }
+        if op==12||op==13||op==16||op==32||op==33{
+            let idx:Decoded=u32_leb(&b,p,limit);
+            if idx.next==missing(){return no_flow();}
+            if (op==12||op==13)&&idx.value>=depth{return no_flow();}
+            if op==16&&idx.value>=func_count{return no_flow();}
+            p=idx.next;continue;
+        }
+        if op==65||op==66{
+            let mut width:u64=64;
+            if op==65{width=32;}
+            p=sleb_end(&b,p,limit,width);
+            if p==missing(){return no_flow();}
+            continue;
+        }
+        if !no_immediate(op){return no_flow();}
+    }
+    return no_flow();
+}
+fn body(b:&Block,at:u64,limit:u64,func_count:u64)->bool{
+    let count:Decoded=u32_leb(&b,at,limit);
+    if count.next==missing(){return false;}
+    let mut p:u64=count.next;let mut i:u64=0;
+    let mut total:u64=0;
+    while i<count.value{
+        let n:Decoded=u32_leb(&b,p,limit);
+        if n.next==missing()||!valtype(byte(&b,n.next,limit)){return false;}
+        if n.value>4294967295-total{return false;}
+        total=total+n.value;
+        p=n.next+1;i=i+1;
+    }
+    let result:Flow=instructions(&b,p,limit,func_count,1,false);
+    return result.next==limit&&result.term==1;
+}
+fn code(b:&Block,sec:Section,func_count:u64)->bool{
+    let count:Decoded=u32_leb(&b,sec.start,sec.end);
+    if count.next==missing()||count.value!=func_count{return false;}
+    let mut p:u64=count.next;let mut i:u64=0;
+    while i<count.value{
+        let size:Decoded=u32_leb(&b,p,sec.end);
+        if size.next==missing()||size.next>sec.end{return false;}
+        if size.value>sec.end-size.next{return false;}
+        let end:u64=size.next+size.value;
+        if !body(&b,size.next,end,func_count){return false;}
+        p=end;i=i+1;
+    }
+    return p==sec.end;
+}
+pub fn pure_scalar_wasm(out:&Block)->bool{
+    let end:u64=length(&out);
+    if end<8{return false;}
+    if byte(&out,0,end)!=0||byte(&out,1,end)!=97||byte(&out,2,end)!=115||byte(&out,3,end)!=109
+        ||byte(&out,4,end)!=1||byte(&out,5,end)!=0||byte(&out,6,end)!=0||byte(&out,7,end)!=0{return false;}
+    let t:Section=section(&out,8,end,1);
+    if t.start==missing(){return false;}
+    let type_count:u64=types(&out,t);
+    if type_count==missing(){return false;}
+    let f:Section=section(&out,t.end,end,3);
+    if f.start==missing(){return false;}
+    let func_count:u64=functions(&out,f,type_count);
+    if func_count==missing(){return false;}
+    let e:Section=section(&out,f.end,end,7);
+    if e.start==missing()||!exports(&out,e,func_count){return false;}
+    let c:Section=section(&out,e.end,end,10);
+    if c.start==missing()||c.end!=end{return false;}
+    return code(&out,c,func_count);
+}

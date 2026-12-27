@@ -103,6 +103,7 @@ fn scalar_semantics_matches_stage0() {
         "fn f()->u64{1}",
         "fn main()->u64{return true;}",
         "fn main()->u64{let x=1;return x;}",
+        "fn main()->u64{let s=\"a\";return s.byte_len;}",
         "fn main()->u64{let x:u64=1;x=2;return x;}",
         "fn main()->u64{let x:u64=1;let x:bool=true;return 0;}",
         "fn main()->u64{if true{let x:u64=1;}return x;}",

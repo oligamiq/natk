@@ -1,0 +1,235 @@
+// Explicit caller-supplied UTF-8 module bundle:
+// path LF decimal-byte-count LF source-bytes LF @ LF, repeated.
+// Root path is empty; other paths are exact canonical identifier::identifier.
+// The delimiter is checked at the supplied length, not searched within source.
+// No filesystem lookup or source copies. All supplied modules are validated.
+// Each table record has ten words. Module records (kind=1) use field1=self,
+// 2/3=path span, 4/5=source span; declaration records (kind=2) use field1=
+// module ID, 2/3=name span, 4/5=item span, 6=item kind, 7=flags, 8=self;
+// aliases (kind=3) use owner, alias span, target path span, field8=target ID.
+// Symbol/module IDs are stable record indices in deterministic bundle order.
+// Diagnostic codes: 1 framing/UTF8, 2 syntax/module statement, 3 duplicate
+// module, 4 unknown module/canonical path, 5 missing symbol, 6 private symbol,
+// 7 duplicate/reserved binding, 8 storage exhaustion.
+use std::io::input::Input;
+use std::io::input::length as input_length;
+use std::io::input::byte;
+use alloc::words::Block;
+use alloc::words::Word;
+use alloc::words::Status;
+use alloc::words::length as table_length;
+use alloc::words::get;
+use alloc::words::push;
+use alloc::words::set;
+use bootstrap::lexer::Token;
+use bootstrap::lexer::Span;
+use bootstrap::lexer_input::next;
+use bootstrap::lexer_input::valid_utf8;
+use bootstrap::parser::token_span;
+use bootstrap::parser::identity;
+use bootstrap::parser::symbol;
+use bootstrap::syntax::SyntaxNode;
+use bootstrap::syntax::Parsed;
+use bootstrap::module_parser::item;
+
+#[copy]
+pub struct Resolution{pub code:u64,pub start:u64,pub end:u64,pub value:u64}
+fn ok(value:u64)->Resolution{return Resolution{code:0,start:0,end:0,value:value};}
+fn err(code:u64,start:u64,end:u64)->Resolution{return Resolution{code:code,start:start,end:end,value:0};}
+fn missing()->u64{return 18446744073709551615;}
+pub fn record_count(t:&Block)->u64{return table_length(&t)/10;}
+pub fn record_field(t:&Block,record:u64,field:u64)->u64{
+    if record>=record_count(&t)||field>=10{return missing();}
+    match get(&t,record*10+field){Word::Ok(v)=>{return v;},Word::Err(e)=>{return missing();},}
+}
+fn put(t:&mut Block,v:u64)->bool{
+    match push(&mut t,v){Status::Ok=>{return true;},Status::Err(e)=>{return false;},}
+}
+fn add(t:&mut Block,k:u64,id:u64,a:u64,b:u64,c:u64,d:u64,kind:u64,flags:u64,target:u64)->bool{
+    return put(&mut t,k)&&put(&mut t,id)&&put(&mut t,a)&&put(&mut t,b)&&put(&mut t,c)&&put(&mut t,d)&&put(&mut t,kind)&&put(&mut t,flags)&&put(&mut t,target)&&put(&mut t,0);
+}
+fn update(t:&mut Block,id:u64,value:u64)->bool{
+    match set(&mut t,id*10+8,value){Status::Ok=>{return true;},Status::Err(e)=>{return false;},}
+}
+fn same(s:&Input,a:u64,b:u64,c:u64,d:u64)->bool{
+    if a>b||c>d||b-a!=d-c{return false;}
+    let mut i:u64=0;
+    while i<b-a{if byte(&s,a+i)!=byte(&s,c+i){return false;}i=i+1;}
+    return true;
+}
+fn word(s:&Input,a:u64,b:u64,w:str16)->bool{
+    if b-a!=w.byte_len{return false;}
+    let mut i:u64=0;
+    while i<w.byte_len{if byte(&s,a+i)!=w[i]{return false;}i=i+1;}
+    return true;
+}
+fn reserved(s:&Input,a:u64,b:u64)->bool{return word(&s,a,b,"u64")||word(&s,a,b,"bool")||word(&s,a,b,"str16");}
+pub fn find_module(s:&Input,t:&Block,a:u64,b:u64)->u64{
+    let mut i:u64=0;
+    while i<record_count(&t){
+        if record_field(&t,i,0)==1&&same(&s,a,b,record_field(&t,i,2),record_field(&t,i,3)){return i;}
+        i=i+1;
+    }
+    return missing();
+}
+fn binding(s:&Input,t:&Block,owner:u64,a:u64,b:u64,own:bool)->u64{
+    if record_field(&t,owner,0)!=1{return missing();}
+    let mut i:u64=owner+1;
+    let limit:u64=record_count(&t);
+    while i<limit{
+        let k:u64=record_field(&t,i,0);
+        if k==1{break;}
+        if (k==2||(!own&&k==3))&&record_field(&t,i,1)==owner&&same(&s,a,b,record_field(&t,i,2),record_field(&t,i,3)){return i;}
+        i=i+1;
+    }
+    return missing();
+}
+pub fn lookup_own(s:&Input,t:&Block,owner:u64,a:u64,b:u64)->u64{
+    return binding(&s,&t,owner,a,b,true);
+}
+pub fn lookup(s:&Input,t:&Block,owner:u64,a:u64,b:u64)->u64{
+    let i:u64=binding(&s,&t,owner,a,b,false);
+    if i==missing(){return i;}
+    return record_field(&t,i,8);
+}
+fn canonical_path(s:&Input,a:u64,b:u64)->bool{
+    if a==b{return false;}
+    let mut p:u64=a;
+    while p<b{
+        let tok:Token=next(&s,p);
+        let r:Span=token_span(tok);
+        if !identity(tok)||r.start!=p||r.end>b{return false;}
+        if r.end==b{return true;}
+        let sep:Token=next(&s,r.end);
+        let sp:Span=token_span(sep);
+        if symbol(&s,sep)!=14906||sp.start!=r.end||sp.end>=b{return false;}
+        p=sp.end;
+    }
+    return false;
+}
+// Compare canonical module path with tokenized source path; spaces/comments
+// between :: tokens are syntax trivia, never part of the identity.
+fn path_matches(s:&Input,a:u64,b:u64,c:u64,d:u64)->bool{
+    let mut x:u64=a;
+    let mut y:u64=c;
+    while x<b&&y<d{
+        let xt:Token=next(&s,x);let yt:Token=next(&s,y);
+        let xp:Span=token_span(xt);let yp:Span=token_span(yt);
+        if xp.end>b||yp.end>d||!same(&s,xp.start,xp.end,yp.start,yp.end){return false;}
+        x=xp.end;y=yp.end;
+    }
+    // a source prefix can contain trailing trivia preceding final ::.
+    if y==d&&x<b{
+        let tok:Token=next(&s,x);let p:Span=token_span(tok);
+        if p.start>=b{x=b;}
+    }
+    return x==b&&y==d;
+}
+fn module_for_path(s:&Input,t:&Block,a:u64,b:u64)->u64{
+    let mut i:u64=1;
+    while i<record_count(&t){
+        if record_field(&t,i,0)==1&&path_matches(&s,a,b,record_field(&t,i,2),record_field(&t,i,3)){return i;}
+        i=i+1;
+    }
+    return missing();
+}
+fn scan_source(s:&Input,t:&mut Block,id:u64,st:u64,en:u64)->Resolution{
+    let mut p:u64=st;
+    while p<=en{
+        let tok:Token=next(&s,p);
+        let r:Span=token_span(tok);
+        if r.start==en+1{return ok(0);}
+        if r.start>=en||r.end>en{return err(2,st,en);}
+        match item(&s,p,en){
+            Parsed::Err(e)=>{return err(2,e.start,e.end);},
+            Parsed::Ok(n)=>{
+                if n.end<=p||n.end>en{return err(2,p,en);}
+                if n.kind==66&&id!=0{return err(2,n.start,n.end);}
+                if n.kind!=66&&n.kind!=61{
+                    if reserved(&s,n.name_start,n.name_end)||binding(&s,&t,id,n.name_start,n.name_end,false)!=missing(){return err(7,n.name_start,n.name_end);}
+                    let self:u64=record_count(&t);
+                    if !add(&mut t,2,id,n.name_start,n.name_end,n.start,n.end,n.kind,n.aux,self){return err(8,n.start,n.end);}
+                }
+                if n.kind==61{
+                    let mut a:u64=n.name_start;
+                    let mut b:u64=n.name_end;
+                    if (n.aux&4)!=0{
+                        let as_tok:Token=next(&s,n.name_end);
+                        let alias:Token=next(&s,token_span(as_tok).end);
+                        let ar:Span=token_span(alias);
+                        a=ar.start;b=ar.end;
+                    }
+                    if reserved(&s,a,b)||binding(&s,&t,id,a,b,false)!=missing(){return err(7,a,b);}
+                    if !add(&mut t,3,id,a,b,n.body_start,n.body_end,0,0,missing()){return err(8,n.start,n.end);}
+                }
+                p=n.end;
+            },
+        }
+    }
+    return err(2,st,en);
+}
+fn resolve_alias(s:&Input,t:&mut Block,id:u64)->Resolution{
+    let a:u64=record_field(&t,id,4);
+    let b:u64=record_field(&t,id,5);
+    let mut p:u64=a;let mut prefix_end:u64=a;let mut name:Span=token_span(next(&s,a));
+    while p<b{
+        let tok:Token=next(&s,p);let r:Span=token_span(tok);
+        if r.end==b{name=r;break;}
+        let sep:Token=next(&s,r.end);let sp:Span=token_span(sep);
+        if symbol(&s,sep)!=14906{return err(4,a,b);}
+        prefix_end=sp.start;p=sp.end;
+    }
+    let module:u64=module_for_path(&s,&t,a,prefix_end);
+    if module==missing(){return err(4,a,prefix_end);}
+    let target:u64=lookup_own(&s,&t,module,name.start,name.end);
+    if target==missing(){return err(5,name.start,name.end);}
+    if (record_field(&t,target,7)&1)==0{return err(6,name.start,name.end);}
+    if !update(&mut t,id,target){return err(8,a,b);}
+    return ok(target);
+}
+pub fn build(s:&Input,t:&mut Block)->Resolution{
+    let len:u64=input_length(&s);
+    if table_length(&t)!=0{return err(8,0,0);}
+    if !valid_utf8(&s)||len==0{return err(1,0,len);}
+    let mut p:u64=0;
+    while p<len{
+        let path_start:u64=p;
+        while p<len&&byte(&s,p)!=10{p=p+1;}
+        if p>=len{return err(1,path_start,len);}
+        let path_end:u64=p;
+        if path_start==0{
+            if path_end!=0{return err(4,path_start,path_end);}
+        }else{
+            if !canonical_path(&s,path_start,path_end){return err(4,path_start,path_end);}
+            if find_module(&s,&t,path_start,path_end)!=missing(){return err(3,path_start,path_end);}
+        }
+        p=p+1;
+        let number_start:u64=p;
+        let mut n:u64=0;
+        while p<len&&byte(&s,p)!=10{
+            let c:u64=byte(&s,p);
+            if c<48||c>57{return err(1,number_start,p+1);}
+            if n>(missing()-(c-48))/10{return err(1,number_start,p+1);}
+            n=n*10+(c-48);p=p+1;
+        }
+        if p==number_start||p>=len{return err(1,number_start,len);}
+        let start:u64=p+1;
+        if len-start<3||n>len-start-3{return err(1,start,len);}
+        let end:u64=start+n;
+        if byte(&s,end)!=10||byte(&s,end+1)!=64||byte(&s,end+2)!=10{return err(1,end,end+3);}
+        let id:u64=record_count(&t);
+        if !add(&mut t,1,id,path_start,path_end,start,end,0,0,id){return err(8,start,end);}
+        let scanned:Resolution=scan_source(&s,&mut t,id,start,end);
+        if scanned.code!=0{return scanned;}
+        p=end+3;
+    }
+    let mut i:u64=0;
+    while i<record_count(&t){
+        if record_field(&t,i,0)==3{
+            let r:Resolution=resolve_alias(&s,&mut t,i);
+            if r.code!=0{return r;}
+        }
+        i=i+1;
+    }
+    return ok(record_count(&t));
+}

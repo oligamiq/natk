@@ -46,6 +46,7 @@ use bootstrap::wasm_writer::patch_u32;
 use bootstrap::wasm_writer::begin_section;
 use bootstrap::wasm_writer::end_section;
 use bootstrap::wasm_writer::magic;
+use bootstrap::artifact_verify::pure_scalar_wasm;
 
 #[copy]
 struct Walk {code:u64,next:u64}
@@ -78,12 +79,12 @@ fn store(out:&mut Block,index:u64,ty:u64)->bool{
 fn drop_value(out:&mut Block,ty:u64)->bool{
     let mut i:u64=0;while i<lanes(ty){if !emit8(&mut out,26){return false;}i=i+1;}return true;
 }
-fn local_get(out:&mut Block,index:u64)->bool{return emit8(&mut out,32)&&uleb(&mut out,index);}
-fn local_set(out:&mut Block,index:u64)->bool{return emit8(&mut out,33)&&uleb(&mut out,index);}
-fn i64_const(out:&mut Block,v:u64)->bool{return emit8(&mut out,66)&&sleb(&mut out,v);}
-fn i32_const(out:&mut Block,v:u64)->bool{return emit8(&mut out,65)&&sleb(&mut out,v);}
-fn trap_if(out:&mut Block)->bool{return emit8(&mut out,4)&&emit8(&mut out,64)&&emit8(&mut out,0)&&emit8(&mut out,11);}
-fn op_code(op:u64,operand:u64)->u64{
+pub fn local_get(out:&mut Block,index:u64)->bool{return emit8(&mut out,32)&&uleb(&mut out,index);}
+pub fn local_set(out:&mut Block,index:u64)->bool{return emit8(&mut out,33)&&uleb(&mut out,index);}
+pub fn i64_const(out:&mut Block,v:u64)->bool{return emit8(&mut out,66)&&sleb(&mut out,v);}
+pub fn i32_const(out:&mut Block,v:u64)->bool{return emit8(&mut out,65)&&sleb(&mut out,v);}
+pub fn trap_if(out:&mut Block)->bool{return emit8(&mut out,4)&&emit8(&mut out,64)&&emit8(&mut out,0)&&emit8(&mut out,11);}
+pub fn op_code(op:u64,operand:u64)->u64{
     if operand==2{
         if op==15677{return 70;}
         if op==15649{return 71;}
@@ -108,7 +109,7 @@ fn op_code(op:u64,operand:u64)->u64{
     return 0;
 }
 fn compare(op:u64)->bool{return op==60||op==62||op==15676||op==15678||op==15677||op==15649;}
-fn checked_arithmetic(out:&mut Block,op:u64,a:u64,b:u64)->bool{
+pub fn checked_arithmetic(out:&mut Block,op:u64,a:u64,b:u64)->bool{
     if !local_set(&mut out,b)||!local_set(&mut out,a){return false;}
     if op==43{
         // a <= MAX-b; evaluate both input expressions exactly once.
@@ -440,5 +441,7 @@ pub fn compile_module(s:&Input,table:&mut Block,out:&mut Block)->u64{
         i=i+1;
     }
     if !end_section(&mut out,bodies){return 100;}
+    // Fail closed before the caller is permitted to publish any artifact.
+    if !pure_scalar_wasm(&out){return 102;}
     return 0;
 }

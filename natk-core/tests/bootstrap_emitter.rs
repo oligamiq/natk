@@ -36,6 +36,10 @@ const MODULES: &[SourceModule<'static>] = &[
         source: include_str!("../../bootstrap/wasm_writer.nk"),
     },
     SourceModule {
+        path: "bootstrap::artifact_verify",
+        source: include_str!("../../bootstrap/artifact_verify.nk"),
+    },
+    SourceModule {
         path: "bootstrap::emitter",
         source: include_str!("../../bootstrap/emitter.nk"),
     },
@@ -186,13 +190,7 @@ fn bool_and_unit_entry_points_validate_and_run() {
 fn sieve_fully_generated_without_guest_memory_or_imports() {
     let a = compiler();
     let source = include_str!("../../examples/codes/sieve-of-eratosthenes.nk");
-    // The source-language assertion verifier is not yet supported by this compiler.
-    let source = source
-        .lines()
-        .filter(|line| !line.starts_with("#[require"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let (status, bytes) = output(&a, &source);
+    let (status, bytes) = output(&a, source);
     assert_eq!(status, Value::U64(0));
     let bytes = bytes.unwrap();
     for payload in wasmparser::Parser::new(0).parse_all(&bytes) {
@@ -207,7 +205,7 @@ fn sieve_fully_generated_without_guest_memory_or_imports() {
     }
     wasmparser::Validator::new().validate_all(&bytes).unwrap();
     assert_eq!(run_u64(&bytes).unwrap(), 2891462833508853932);
-    let (status, second) = output(&a, &source);
+    let (status, second) = output(&a, source);
     assert_eq!(status, Value::U64(0));
     assert_eq!(bytes, second.unwrap());
 }
@@ -254,4 +252,32 @@ fn str16_rejects_invalid_utf8_escapes_capacity_and_traps_dynamic_bounds() {
     assert_eq!(status, Value::U64(0));
     assert!(run_u64(&bytes.unwrap()).is_err());
     assert!(execute(&compile(s).unwrap(), 1_000_000).is_err());
+}
+
+#[test]
+fn function_require_accepts_only_sound_module_absence_properties() {
+    let a = compiler();
+    let source = "#[require(no_alloc,no_suspend,guest_memory,guest_memory_growth,guest_dynamic_alloc,guest_memory_read,guest_memory_write,guest_global_read,guest_global_write,dynamic_dispatch,async_save,async_restore,async_state_transition)] fn main()->u64{return f(3);} fn f(x:u64)->u64{return x+2;}";
+    let (status, bytes) = output(&a, source);
+    assert_eq!(status, Value::U64(0));
+    let bytes = bytes.unwrap();
+    wasmparser::Validator::new().validate_all(&bytes).unwrap();
+    assert_eq!(run_u64(&bytes).unwrap(), 5);
+    for source in [
+        "#[require(invented)] fn main()->u64{return 1;}",
+        "#[require(call)] fn main()->u64{return f();} fn f()->u64{return 1;}",
+        "#[require(branch)] fn main()->u64{return 1;}",
+        "#[require()] fn main()->u64{return 1;}",
+        "#[expect(no_alloc)] fn main()->u64{return 1;}",
+        "#[require_eliminated(computation)] fn main()->u64{return 1;}",
+        "fn main()->u64{#[require(no_alloc)] let n:u64=1;return n;}",
+        "#[require(no_suspend)] async fn main()->u64{return 1;}",
+    ] {
+        let (status, bytes) = output(&a, source);
+        assert_ne!(status, Value::U64(0), "{source}");
+        assert!(
+            bytes.is_none(),
+            "unsupported assertion published bytes: {source}"
+        );
+    }
 }

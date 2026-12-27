@@ -144,9 +144,69 @@ fn scalar(s:&Input,t:SyntaxNode)->CheckResult{
     return bad(2,t.start,t.end);
 }
 
+// These function-level hard requirements have a module-wide absence proof
+// in the final scalar artifact. No occurrence or optimizer trace is inferred
+// here: the emitter must independently prove its produced bytes before publish.
+fn absence_property(s:&Input,p:Span)->bool{
+    if word(&s,p.start,p.end,"no_alloc")||word(&s,p.start,p.end,"no_suspend")
+        ||word(&s,p.start,p.end,"allocation")||word(&s,p.start,p.end,"memory")
+        ||word(&s,p.start,p.end,"memory_read")||word(&s,p.start,p.end,"memory_write")
+        ||word(&s,p.start,p.end,"dynamic_dispatch"){
+        return true;
+    }
+    if p.end-p.start>=6&&word(&s,p.start,p.start+6,"guest_"){
+        let at:u64=p.start+6;
+        return word(&s,at,p.end,"memory")||word(&s,at,p.end,"memory_growth")
+            ||word(&s,at,p.end,"alloc")||word(&s,at,p.end,"dynamic_alloc")
+            ||word(&s,at,p.end,"memory_read")||word(&s,at,p.end,"memory_write")
+            ||word(&s,at,p.end,"global_read")||word(&s,at,p.end,"global_write");
+    }
+    if p.end-p.start>=6&&word(&s,p.start,p.start+6,"async_"){
+        let at:u64=p.start+6;
+        return word(&s,at,p.end,"suspend")||word(&s,at,p.end,"save")
+            ||word(&s,at,p.end,"restore")||word(&s,at,p.end,"state_transition");
+    }
+    return false;
+}
+fn require_attributes(s:&Input,a:SyntaxNode)->CheckResult{
+    let mut pos:u64=a.start;
+    while pos<a.end{
+        let mark:Token=next(&s,pos);
+        if symbol(&s,mark)!=35{return bad(2,pos,a.end);}
+        let open:Token=next(&s,token_span(mark).end);
+        if symbol(&s,open)!=91{return bad(2,pos,a.end);}
+        let name:Token=next(&s,token_span(open).end);
+        let name_span:Span=token_span(name);
+        if !word(&s,name_span.start,name_span.end,"require"){
+            return bad(2,name_span.start,name_span.end);
+        }
+        let paren:Token=next(&s,name_span.end);
+        if symbol(&s,paren)!=40{return bad(2,name_span.start,name_span.end);}
+        pos=token_span(paren).end;
+        let mut count:u64=0;
+        while pos<a.end{
+            let arg:Token=next(&s,pos);
+            let p:Span=token_span(arg);
+            if symbol(&s,arg)==41{pos=p.end;break;}
+            if !identity(arg)||!absence_property(&s,p){return bad(2,p.start,p.end);}
+            count=count+1;
+            let sep:Token=next(&s,p.end);
+            let q:Span=token_span(sep);
+            if symbol(&s,sep)==41{pos=q.end;break;}
+            if symbol(&s,sep)!=44{return bad(2,q.start,q.end);}
+            pos=q.end;
+        }
+        if count==0{return bad(2,name_span.start,name_span.end);}
+        let close:Token=next(&s,pos);
+        if symbol(&s,close)!=93{return bad(2,pos,a.end);}
+        pos=token_span(close).end;
+    }
+    return good(0);
+}
+
 fn collect(s:&Input,b:&mut Block,n:SyntaxNode)->CheckResult{
     if n.kind!=60||n.aux>1{return bad(2,n.start,n.end);}
-    match attributes(&s,n.start,n.end){Parsed::Ok(a)=>{if a.count!=0{return bad(2,a.start,a.end);}},Parsed::Err(e)=>{return bad(1,e.start,e.end);},}
+    match attributes(&s,n.start,n.end){Parsed::Ok(a)=>{if a.count!=0{let r:CheckResult=require_attributes(&s,a);if r.code!=0{return r;}}},Parsed::Err(e)=>{return bad(1,e.start,e.end);},}
     if find_function(&s,&b,n.name_start,n.name_end)!=missing(){return bad(3,n.name_start,n.name_end);}
     let index:u64=record_count(&b);
     if !append(&mut b,1,n.name_start,n.name_end,3,0,0,n.count,n.body_start,n.body_end){return bad(11,n.start,n.end);}
@@ -228,7 +288,7 @@ fn known_span(s:&Input,b:&Block,owner:u64,start:u64,end:u64)->CheckResult{
 }
 fn known(s:&Input,b:&Block,owner:u64,n:ExprNode)->CheckResult{
     if n.kind==1{return good(0);}
-    if n.kind==2{return good(4);}
+    if n.kind==2{return good(0);}
     if n.kind==10||n.kind==11{return good(1);}
     if n.kind==4{return good(2);}
     if n.kind==3{
@@ -280,7 +340,7 @@ fn typed(s:&Input,b:&Block,owner:u64,n:ExprNode,expect:u64)->CheckResult{
         if !literal(&s,n.start,n.end){return bad(12,n.start,n.end);}
         return good(ty);
     }
-    if n.kind==2{if string_value(&s,n.start,n.end).code!=0{return bad(12,n.start,n.end);}return good(ty);}
+    if n.kind==2{if ty!=4{return bad(5,n.start,n.end);}if string_value(&s,n.start,n.end).code!=0{return bad(12,n.start,n.end);}return good(ty);}
     if n.kind==10||n.kind==11{
         let base:CheckResult=typed_span(&s,&b,owner,n.left_start,n.left_end,4);
         if base.code!=0{return base;}

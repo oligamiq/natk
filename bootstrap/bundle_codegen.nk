@@ -1,0 +1,212 @@
+// Module-level lowering for the ordinary, synchronous backing Core Wasm target.
+// A resolved callable's Wasm type index equals its function index, with
+// explicit authorized host imports first. Each nominal type is flattened
+// into its layout lanes; borrowed parameters append their round-trip lanes
+// after the ordinary results. No guest memory/table/global/data sections.
+use std::io::input::Input;
+use std::io::input::byte as source_byte;
+use alloc::words::Block;
+use alloc::words::length;
+use bootstrap::lexer::Token;
+use bootstrap::lexer::Span;
+use bootstrap::lexer_input::next;
+use bootstrap::parser::token_span;
+use bootstrap::parser::symbol;
+use bootstrap::syntax::Parsed;
+use bootstrap::module_parser::item;
+use bootstrap::resolve::Resolution;
+use bootstrap::resolve::build;
+use bootstrap::resolve::record_field as symbol_field;
+use bootstrap::layout::LayoutResult;
+use bootstrap::layout::collect_resolved_layouts;
+use bootstrap::layout::type_lanes;
+use bootstrap::layout::lane_type;
+use bootstrap::signatures::SignatureResult;
+use bootstrap::signatures::collect;
+use bootstrap::signatures::record_count;
+use bootstrap::signatures::record_field;
+use bootstrap::signatures::parameter_at;
+use bootstrap::signatures::callable_count;
+use bootstrap::signatures::host_count;
+use bootstrap::signatures::primitive_name;
+use bootstrap::signatures::primitive_abi;
+use bootstrap::wasm_writer::byte;
+use bootstrap::wasm_writer::uleb;
+use bootstrap::wasm_writer::begin_section;
+use bootstrap::wasm_writer::end_section;
+use bootstrap::wasm_writer::magic;
+use bootstrap::codegen_body::emit_function_result;
+use bootstrap::semantic::CheckResult;
+use bootstrap::artifact_verify::pure_scalar_wasm;
+
+fn missing()->u64{return 18446744073709551615;}
+// Nonzero result encodes stage/detail code in low 10 bits, then start and
+// end in two 27-bit absolute bundle offsets. MAX_INPUT_BYTES is 64 MiB;
+// malformed metadata outside this bound is reported as status 100 instead.
+pub fn pack_status(code:u64,start:u64,end:u64)->u64{
+    if code==0||code>1023||start>134217727||end>134217727{return 100;}
+    return code|(start<<10)|(end<<37);
+}
+fn emit_name(out:&mut Block,name:str16)->bool{
+    if !uleb(&mut out,name.byte_len){return false;}
+    let mut i:u64=0;while i<name.byte_len{if !byte(&mut out,name[i]){return false;}i=i+1;}
+    return true;
+}
+fn lanes(layout:&Block,out:&mut Block,ty:u64)->bool{
+    let n:u64=type_lanes(&layout,ty);
+    let mut i:u64=0;
+    while i<n{
+        let lane:u64=lane_type(&layout,ty,i);
+        if (lane!=126&&lane!=127)||!byte(&mut out,lane){return false;}
+        i=i+1;
+    }
+    return true;
+}
+fn emit_type(layout:&Block,sigs:&Block,out:&mut Block,id:u64)->bool{
+    let arity:u64=record_field(&sigs,id,7);
+    let result:u64=record_field(&sigs,id,5);
+    let mut param_count:u64=0;
+    let mut result_count:u64=type_lanes(&layout,result);
+    let mut i:u64=0;
+    while i<arity{
+        let p:u64=parameter_at(&sigs,id,i);
+        let ty:u64=record_field(&sigs,p,5);
+        let count:u64=type_lanes(&layout,ty);
+        if count==0{return false;}
+        param_count=param_count+count;
+        if record_field(&sigs,p,6)!=0{result_count=result_count+count;}
+        i=i+1;
+    }
+    if !byte(&mut out,96)||!uleb(&mut out,param_count){return false;}
+    i=0;
+    while i<arity{
+        let p:u64=parameter_at(&sigs,id,i);
+        let ty:u64=record_field(&sigs,p,5);
+        if !lanes(&layout,&mut out,ty){return false;}
+        i=i+1;
+    }
+    if !uleb(&mut out,result_count)||!lanes(&layout,&mut out,result){return false;}
+    i=0;
+    while i<arity{
+        let p:u64=parameter_at(&sigs,id,i);
+        let ty:u64=record_field(&sigs,p,5);
+        if record_field(&sigs,p,6)!=0&&!lanes(&layout,&mut out,ty){return false;}
+        i=i+1;
+    }
+    return true;
+}
+fn main_index(s:&Input,sigs:&Block)->u64{
+    let mut i:u64=0;
+    while i<record_count(&sigs){
+        if record_field(&sigs,i,0)==1&&record_field(&sigs,i,2)==0{
+            let a:u64=record_field(&sigs,i,3);let b:u64=record_field(&sigs,i,4);
+            if b-a==4&&source_byte(&s,a)==109&&source_byte(&s,a+1)==97&&source_byte(&s,a+2)==105&&source_byte(&s,a+3)==110{return record_field(&sigs,i,11);}
+        }
+        i=i+1;
+    }
+    return missing();
+}
+// Root executable statements are not a language entry point; ordinary
+// function attributes/async are deliberately rejected until the compiler has
+// an exact effect proof and async lowering (not merely an ignored annotation).
+fn supported(s:&Input,symbols:&Block,sigs:&Block)->bool{
+    let mut i:u64=0;
+    while i<record_count(&sigs){
+        if record_field(&sigs,i,0)==1&&record_field(&sigs,i,10)==0{
+            let owner:u64=record_field(&sigs,i,1);
+            let st:u64=symbol_field(&symbols,owner,4);
+            let t:Token=next(&s,st);
+            if (record_field(&sigs,i,6)&2)!=0||symbol(&s,t)==35{return false;}
+        }
+        i=i+1;
+    }
+    let mut p:u64=symbol_field(&symbols,0,4);
+    let end:u64=symbol_field(&symbols,0,5);
+    while p<end{
+        let t:Token=next(&s,p);let q:Span=token_span(t);
+        if q.start==end+1{return true;}
+        match item(&s,p,end){
+            Parsed::Ok(n)=>{if n.kind==66||n.end<=p{return false;}p=n.end;},
+            Parsed::Err(e)=>{return false;},
+        }
+    }
+    return true;
+}
+pub fn emit_header(s:&Input,layout:&Block,sigs:&Block,out:&mut Block)->bool{
+    if length(&out)!=0{return false;}
+    let count:u64=callable_count(&sigs);
+    let imports:u64=host_count(&sigs);
+    let main:u64=main_index(&s,&sigs);
+    if count==0||main==missing()||main<imports||!magic(&mut out){return false;}
+    let types:u64=begin_section(&mut out,1);
+    if types==missing()||!uleb(&mut out,count){return false;}
+    let mut i:u64=0;
+    let mut index:u64=0;
+    while i<record_count(&sigs){
+        if record_field(&sigs,i,0)==1&&record_field(&sigs,i,10)!=0{
+            if record_field(&sigs,i,11)!=index||!emit_type(&layout,&sigs,&mut out,i){return false;}
+            index=index+1;
+        }
+        i=i+1;
+    }
+    i=0;
+    while i<record_count(&sigs){
+        if record_field(&sigs,i,0)==1&&record_field(&sigs,i,10)==0{
+            if record_field(&sigs,i,11)!=index||!emit_type(&layout,&sigs,&mut out,i){return false;}
+            index=index+1;
+        }
+        i=i+1;
+    }
+    if index!=count||!end_section(&mut out,types){return false;}
+    if imports!=0{
+        let section:u64=begin_section(&mut out,2);
+        if section==missing()||!uleb(&mut out,imports){return false;}
+        i=0;
+        while i<record_count(&sigs){
+            if record_field(&sigs,i,0)==1{
+                let primitive:u64=record_field(&sigs,i,10);
+                if primitive!=0{
+                    if !emit_name(&mut out,primitive_abi(primitive))||!emit_name(&mut out,primitive_name(primitive))||!byte(&mut out,0)||!uleb(&mut out,record_field(&sigs,i,11)){return false;}
+                }
+            }
+            i=i+1;
+        }
+        if !end_section(&mut out,section){return false;}
+    }
+    let functions:u64=begin_section(&mut out,3);
+    if functions==missing()||!uleb(&mut out,count-imports){return false;}
+    i=imports;
+    while i<count{if !uleb(&mut out,i){return false;}i=i+1;}
+    if !end_section(&mut out,functions){return false;}
+    let exports:u64=begin_section(&mut out,7);
+    return exports!=missing()&&uleb(&mut out,1)&&emit_name(&mut out,"_start")&&byte(&mut out,0)&&uleb(&mut out,main)&&end_section(&mut out,exports);
+}
+pub fn compile_bundle(s:&Input,symbols:&mut Block,layout:&mut Block,sigs:&mut Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block)->u64{
+    if length(&symbols)!=0||length(&layout)!=0||length(&sigs)!=0||length(&locals)!=0||length(&states)!=0||length(&decls)!=0||length(&code)!=0||length(&out)!=0{return 100;}
+    let r:Resolution=build(&s,&mut symbols);
+    if r.code!=0{return pack_status(110+r.code,r.start,r.end);}
+    let l:LayoutResult=collect_resolved_layouts(&s,&symbols,&mut layout);
+    if l.code!=0{return pack_status(130+l.code,l.start,l.end);}
+    let sig:SignatureResult=collect(&s,&symbols,&layout,&mut sigs);
+    if sig.code!=0{return pack_status(150+sig.code,sig.start,sig.end);}
+    if !supported(&s,&symbols,&sigs){return 101;}
+    if !emit_header(&s,&layout,&sigs,&mut out){return 102;}
+    let bodies:u64=begin_section(&mut out,10);
+    let count:u64=callable_count(&sigs);
+    let imports:u64=host_count(&sigs);
+    if bodies==missing()||!uleb(&mut out,count-imports){return 102;}
+    let mut i:u64=0;
+    while i<record_count(&sigs){
+        if record_field(&sigs,i,0)==1&&record_field(&sigs,i,10)==0{
+            let emitted:CheckResult=emit_function_result(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,i);
+            if emitted.code!=0{return pack_status(200+emitted.code,emitted.start,emitted.end);}
+        }
+        i=i+1;
+    }
+    if !end_section(&mut out,bodies){return 102;}
+    // For pure scalar artifacts the existing strict absence proof applies.
+    // Backing imports are neither heap-free nor effect-free proofs; body and
+    // exact signature restrictions are checked separately by the caller.
+    if imports==0&&!pure_scalar_wasm(&out){return 104;}
+    return 0;
+}

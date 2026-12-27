@@ -1,0 +1,396 @@
+// Source-backed type layout table, with caller-authorized storage. Records
+// never move and nominal/member IDs remain stable as scopes are collected.
+// Type IDs 1..4 are built-ins; 0 means absent; IDs >=16 index twelve-word rows.
+// Row: kind, scope, name_start, name_end, owner, type_or_lanes,
+// ordinal_or_count, flags (noncopy=1/public=2), try_success, try_residual,
+// declaration_start, declaration_end. Member IDs are in a separate API domain.
+// Public layout is the actual stage0 scalar Wasm ABI, not a guest pointer model.
+use std::io::input::Input;
+use std::io::input::length as input_length;
+use std::io::input::byte;
+use alloc::words::Block;
+use alloc::words::Word;
+use alloc::words::Status;
+use alloc::words::length as words_length;
+use alloc::words::get;
+use alloc::words::push;
+use alloc::words::set;
+use bootstrap::lexer::Span;
+use bootstrap::lexer::Token;
+use bootstrap::lexer_input::next;
+use bootstrap::lexer_input::valid_utf8;
+use bootstrap::parser::token_span;
+use bootstrap::parser::symbol;
+use bootstrap::parser::keyword;
+use bootstrap::parser::identity;
+use bootstrap::syntax::SyntaxNode;
+use bootstrap::syntax::Parsed;
+use bootstrap::syntax::type_parse;
+use bootstrap::module_parser::item;
+use bootstrap::resolve::record_count as symbol_count;
+use bootstrap::resolve::record_field as symbol_field;
+
+#[copy]
+pub struct LayoutResult {pub code:u64,pub start:u64,pub end:u64,pub value:u64}
+fn ok(v:u64)->LayoutResult{return LayoutResult{code:0,start:0,end:0,value:v};}
+fn bad(c:u64,s:u64,e:u64)->LayoutResult{return LayoutResult{code:c,start:s,end:e,value:0};}
+fn missing()->u64{return 18446744073709551615;}
+fn rows(b:&Block)->u64{return words_length(&b)/12;}
+fn cell(b:&Block,id:u64,field:u64)->u64{
+    if id<16||id-16>=rows(&b)||field>=12{return missing();}
+    match get(&b,(id-16)*12+field){Word::Ok(v)=>{return v;},Word::Err(e)=>{return missing();},}
+}
+fn change(b:&mut Block,id:u64,field:u64,v:u64)->bool{
+    if id<16||id-16>=rows(&b)||field>=12{return false;}
+    match set(&mut b,(id-16)*12+field,v){Status::Ok=>{return true;},Status::Err(e)=>{return false;},}
+}
+fn put(b:&mut Block,v:u64)->bool{
+    match push(&mut b,v){Status::Ok=>{return true;},Status::Err(e)=>{return false;},}
+}
+fn append(b:&mut Block,k:u64,scope:u64,ns:u64,ne:u64,owner:u64,ty:u64,ordinal:u64,flags:u64,ds:u64,de:u64)->bool{
+    return put(&mut b,k)&&put(&mut b,scope)&&put(&mut b,ns)&&put(&mut b,ne)&&put(&mut b,owner)&&put(&mut b,ty)&&put(&mut b,ordinal)&&put(&mut b,flags)&&put(&mut b,missing())&&put(&mut b,missing())&&put(&mut b,ds)&&put(&mut b,de);
+}
+fn same(s:&Input,a:u64,z:u64,b:u64,e:u64)->bool{
+    let limit:u64=input_length(&s);
+    if z<a||e<b||z>limit||e>limit||z-a!=e-b{return false;}
+    let mut i:u64=0;
+    while i<z-a{if byte(&s,a+i)!=byte(&s,b+i){return false;}i=i+1;}
+    return true;
+}
+fn word(s:&Input,start:u64,end:u64,w:str16)->bool{
+    if end<start||end-start!=w.byte_len||end>input_length(&s){return false;}
+    let mut i:u64=0;
+    while i<w.byte_len{if byte(&s,start+i)!=w[i]{return false;}i=i+1;}
+    return true;
+}
+fn named(s:&Input,b:&Block,id:u64,start:u64,end:u64)->bool{
+    let a:u64=cell(&b,id,2);
+    let z:u64=cell(&b,id,3);
+    return same(&s,a,z,start,end);
+}
+pub fn type_kind(b:&Block,id:u64)->u64{
+    if id>=1&&id<=4{return 1;}
+    let k:u64=cell(&b,id,0);
+    if k>=2&&k<=4{return k;}
+    return 0;
+}
+// Resolver symbol identity is preserved independently from layout row order.
+pub fn type_for_symbol(b:&Block,symbol:u64)->u64{
+    if symbol==missing(){return 0;}
+    let n:u64=rows(&b)+16;
+    let mut id:u64=16;
+    while id<n{
+        if type_kind(&b,id)>=2&&cell(&b,id,4)==symbol+1{return id;}
+        id=id+1;
+    }
+    return 0;
+}
+pub fn type_lookup(s:&Input,b:&Block,scope:u64,start:u64,end:u64)->u64{
+    if word(&s,start,end,"u64"){return 1;}
+    if word(&s,start,end,"bool"){return 2;}
+    if word(&s,start,end,"str16"){return 4;}
+    let n:u64=rows(&b)+16;
+    let mut id:u64=16;
+    while id<n{
+        let k:u64=type_kind(&b,id);
+        if cell(&b,id,1)==scope&&named(&s,&b,id,start,end){
+            if k!=0{return id;}
+            if cell(&b,id,0)==6{
+                let target:u64=cell(&b,id,4);
+                if target==0{return 0;}
+                return type_for_symbol(&b,target-1);
+            }
+        }
+        id=id+1;
+    }
+    return 0;
+}
+pub fn type_lanes(b:&Block,id:u64)->u64{
+    if id==1||id==2{return 1;}
+    if id==4{return 3;}
+    if type_kind(&b,id)>=2{return cell(&b,id,5);}
+    return 0;
+}
+pub fn lane_type(b:&Block,id:u64,lane:u64)->u64{
+    if lane>=type_lanes(&b,id){return 0;}
+    if id==2{return 127;}
+    return 126;
+}
+pub fn type_noncopy(b:&Block,id:u64)->bool{
+    return type_kind(&b,id)>=2&&(cell(&b,id,7)&1)!=0;
+}
+pub fn type_public(b:&Block,id:u64)->bool{
+    return type_kind(&b,id)>=2&&(cell(&b,id,7)&2)!=0;
+}
+pub fn member_count(b:&Block,id:u64)->u64{
+    if type_kind(&b,id)==3||type_kind(&b,id)==4{return cell(&b,id,6);}
+    return 0;
+}
+pub fn member_lookup(s:&Input,b:&Block,owner:u64,start:u64,end:u64)->u64{
+    let end_id:u64=rows(&b)+16;
+    let mut id:u64=16;
+    while id<end_id{
+        if cell(&b,id,0)==5&&cell(&b,id,4)==owner&&named(&s,&b,id,start,end){return id;}
+        id=id+1;
+    }
+    return 0;
+}
+pub fn member_at(b:&Block,owner:u64,ordinal:u64)->u64{
+    let end:u64=rows(&b)+16;
+    let mut id:u64=16;
+    while id<end{
+        if cell(&b,id,0)==5&&cell(&b,id,4)==owner&&cell(&b,id,6)==ordinal{return id;}
+        id=id+1;
+    }
+    return 0;
+}
+pub fn member_type(b:&Block,id:u64)->u64{
+    if cell(&b,id,0)!=5{return 0;}
+    return cell(&b,id,5);
+}
+pub fn member_ordinal(b:&Block,id:u64)->u64{
+    if cell(&b,id,0)!=5{return missing();}
+    return cell(&b,id,6);
+}
+pub fn member_public(b:&Block,id:u64)->bool{return cell(&b,id,0)==5&&(cell(&b,id,7)&2)!=0;}
+pub fn try_success(b:&Block,id:u64)->u64{
+    if type_kind(&b,id)!=4{return missing();}
+    return cell(&b,id,8);
+}
+pub fn try_residual(b:&Block,id:u64)->u64{
+    if type_kind(&b,id)!=4{return missing();}
+    return cell(&b,id,9);
+}
+fn eof(t:Token)->bool{
+    match t{Token::End(p)=>{return true;},Token::Identifier(p)=>{return false;},Token::Keyword(p)=>{return false;},Token::Number(p)=>{return false;},Token::String(p)=>{return false;},Token::Symbol(p)=>{return false;},Token::Error(p)=>{return false;},}
+}
+fn parse_named_type(s:&Input,b:&Block,scope:u64,n:SyntaxNode)->u64{
+    if n.kind!=20{return 0;}
+    return type_lookup(&s,&b,scope,n.name_start,n.name_end);
+}
+fn product_attribute(s:&Input,n:SyntaxNode)->bool{
+    let hash:Token=next(&s,n.start);
+    if symbol(&s,hash)!=35{return false;}
+    let open:Token=next(&s,token_span(hash).end);
+    if symbol(&s,open)!=91{return false;}
+    let t:Token=next(&s,token_span(open).end);
+    let p:Span=token_span(t);
+    if !word(&s,p.start,p.end,"copy"){return false;}
+    let mut close:Token=next(&s,p.end);
+    if symbol(&s,close)==40{
+        let empty:Token=next(&s,token_span(close).end);
+        if symbol(&s,empty)!=41{return false;}
+        close=next(&s,token_span(empty).end);
+    }
+    if symbol(&s,close)!=93{return false;}
+    let probe:Token=next(&s,token_span(close).end);
+    return symbol(&s,probe)!=35;
+}
+fn enum_attributes(s:&Input,b:&mut Block,id:u64,n:SyntaxNode)->LayoutResult{
+    let mut pos:u64=n.start;
+    let mut noncopy:bool=false;
+    let mut success:u64=missing();
+    let mut residual:u64=missing();
+    while pos<n.name_start{
+        let t:Token=next(&s,pos);
+        if symbol(&s,t)!=35{break;}
+        let start:u64=token_span(t).start;
+        let open:Token=next(&s,token_span(t).end);
+        let attr:Token=next(&s,token_span(open).end);
+        let p:Span=token_span(attr);
+        let mut after:Token=next(&s,p.end);
+        if word(&s,p.start,p.end,"noncopy"){
+            if symbol(&s,after)==40{
+                let empty:Token=next(&s,token_span(after).end);
+                if symbol(&s,empty)!=41{return bad(8,start,token_span(empty).end);}
+                after=next(&s,token_span(empty).end);
+            }
+            if noncopy||symbol(&s,after)!=93{return bad(8,start,token_span(after).end);}
+            noncopy=true;pos=token_span(after).end;
+        }else if word(&s,p.start,p.end,"try"){
+            if success!=missing()||n.count!=2||symbol(&s,after)!=40{return bad(8,start,token_span(after).end);}
+            let arg:Token=next(&s,token_span(after).end);
+            let a:Span=token_span(arg);
+            let comma:Token=next(&s,a.end);
+            let other:Token=next(&s,token_span(comma).end);
+            let o:Span=token_span(other);
+            let mut paren:Token=next(&s,o.end);
+            if symbol(&s,paren)==44{paren=next(&s,token_span(paren).end);}
+            if symbol(&s,comma)!=44||symbol(&s,paren)!=41{return bad(8,start,token_span(paren).end);}
+            let close:Token=next(&s,token_span(paren).end);
+            if symbol(&s,close)!=93{return bad(8,start,token_span(close).end);}
+            let ma:u64=member_lookup(&s,&b,id,a.start,a.end);
+            let mo:u64=member_lookup(&s,&b,id,o.start,o.end);
+            if ma==0||mo==0||ma==mo{return bad(8,start,token_span(close).end);}
+            success=member_ordinal(&b,ma);residual=member_ordinal(&b,mo);
+            pos=token_span(close).end;
+        }else{return bad(8,start,p.end);}
+    }
+    if noncopy&&success!=missing(){return bad(8,n.start,n.end);}
+    let mut ordinal:u64=0;
+    while ordinal<n.count{
+        let member:u64=member_at(&b,id,ordinal);
+        let ty:u64=member_type(&b,member);
+        let kind:u64=type_kind(&b,ty);
+        if kind==2&&!noncopy{return bad(9,n.start,n.end);}
+        if kind==3&&noncopy{return bad(9,n.start,n.end);}
+        ordinal=ordinal+1;
+    }
+    let mut flags:u64=n.aux*2;
+    if noncopy{flags=flags|1;}
+    if !change(&mut b,id,7,flags)||!change(&mut b,id,8,success)||!change(&mut b,id,9,residual){return bad(11,n.start,n.end);}
+    return ok(id);
+}
+fn aggregate(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode,decl:u64)->LayoutResult{
+    if type_lookup(&s,&b,scope,n.name_start,n.name_end)!=0{return bad(3,n.name_start,n.name_end);}
+    if n.count==0{return bad(5,n.start,n.end);}
+    let mut kind:u64=4;
+    let mut lanes:u64=2;
+    if n.kind==65{
+        kind=3;lanes=n.count;
+        if n.count>16||!product_attribute(&s,n){return bad(5,n.start,n.end);}
+    }
+    let id:u64=rows(&b)+16;
+    if !append(&mut b,kind,scope,n.name_start,n.name_end,decl,lanes,n.count,n.aux*2,n.start,n.end){return bad(11,n.start,n.end);}
+    let open:Token=next(&s,n.body_start);
+    let mut at:u64=token_span(open).end;
+    let mut index:u64=0;
+    while index<n.count{
+        let mut t:Token=next(&s,at);
+        let mut p:Span=token_span(t);
+        let mut public:u64=0;
+        if kind==4{public=n.aux;}
+        if kind==3&&keyword(&s,t,"pub"){
+            public=1;t=next(&s,p.end);p=token_span(t);
+        }
+        if !identity(t){return bad(1,p.start,p.end);}
+        if kind==3&&n.aux==1&&public==0{return bad(6,p.start,p.end);}
+        if member_lookup(&s,&b,id,p.start,p.end)!=0{return bad(3,p.start,p.end);}
+        let marker:Token=next(&s,p.end);
+        at=p.end;
+        let mut ty:u64=3;
+        if kind==3||symbol(&s,marker)==40{
+            match type_parse(&s,token_span(marker).end,n.body_end){
+                Parsed::Ok(parsed)=>{
+                    ty=parse_named_type(&s,&b,scope,parsed);
+                    if kind==3&&ty!=1{return bad(7,parsed.start,parsed.end);}
+                    let tk:u64=type_kind(&b,ty);
+                    if kind==4&&ty!=1&&tk!=2&&tk!=3{return bad(7,parsed.start,parsed.end);}
+                    let size:u64=type_lanes(&b,ty);
+                    if kind==4{
+                        if size>15{return bad(7,parsed.start,parsed.end);}
+                        if size+1>lanes{lanes=size+1;}
+                        let close:Token=next(&s,parsed.end);
+                        at=token_span(close).end;
+                    }else{at=parsed.end;}
+                },
+                Parsed::Err(e)=>{return bad(1,e.start,e.end);},
+            }
+        }
+        if !append(&mut b,5,scope,p.start,p.end,id,ty,index,public*2,p.start,at){return bad(11,p.start,at);}
+        let sep:Token=next(&s,at);
+        at=token_span(sep).end;
+        index=index+1;
+    }
+    if !change(&mut b,id,5,lanes){return bad(11,n.start,n.end);}
+    if kind==4{return enum_attributes(&s,&mut b,id,n);}
+    return ok(id);
+}
+fn pass(s:&Input,b:&mut Block,scope:u64,start:u64,end:u64,kind:u64)->LayoutResult{
+    let mut at:u64=start;
+    while at<end{
+        let t:Token=next(&s,at);
+        let p:Span=token_span(t);
+        if eof(t)||p.start>=end{break;}
+        match item(&s,at,end){
+            Parsed::Ok(n)=>{
+                if n.kind==kind{
+                    if kind==62{
+                        if type_lookup(&s,&b,scope,n.name_start,n.name_end)!=0{return bad(3,n.name_start,n.name_end);}
+                        if !append(&mut b,2,scope,n.name_start,n.name_end,0,1,0,1+n.aux*2,n.start,n.end){return bad(11,n.start,n.end);}
+                    }else{
+                        let result:LayoutResult=aggregate(&s,&mut b,scope,n,0);
+                        if result.code!=0{return result;}
+                    }
+                }
+                if n.end<=at{return bad(1,at,at);}
+                at=n.end;
+            },
+            Parsed::Err(e)=>{return bad(1,e.start,e.end);},
+        }
+    }
+    return ok(0);
+}
+// Pass order mirrors stage0: all nominal resource and product symbols exist
+// before enum payloads. No guessing across module scopes. On failure the
+// caller discards the partially initialized table (no rollback allocation).
+pub fn collect_layouts(s:&Input,b:&mut Block,scope:u64,start:u64,end:u64)->LayoutResult{
+    if start>end||end>input_length(&s)||!valid_utf8(&s)||words_length(&b)%12!=0{return bad(1,start,end);}
+    let r:LayoutResult=pass(&s,&mut b,scope,start,end,62);
+    if r.code!=0{return r;}
+    let p:LayoutResult=pass(&s,&mut b,scope,start,end,65);
+    if p.code!=0{return p;}
+    let e:LayoutResult=pass(&s,&mut b,scope,start,end,64);
+    if e.code!=0{return e;}
+    return ok(rows(&b));
+}
+
+// Pass using resolved declaration records. Alias records are source-backed and
+// store the resolver's selected nominal symbol, never a guessed name.
+fn resolved_pass(s:&Input,symbols:&Block,b:&mut Block,kind:u64)->LayoutResult{
+    let n:u64=symbol_count(&symbols);
+    let mut i:u64=0;
+    while i<n{
+        if symbol_field(&symbols,i,0)==2&&symbol_field(&symbols,i,6)==kind{
+            let scope:u64=symbol_field(&symbols,i,1);
+            let st:u64=symbol_field(&symbols,i,4);
+            let en:u64=symbol_field(&symbols,i,5);
+            if kind==62{
+                let ns:u64=symbol_field(&symbols,i,2);
+                let ne:u64=symbol_field(&symbols,i,3);
+                let flags:u64=symbol_field(&symbols,i,7);
+                if type_lookup(&s,&b,scope,ns,ne)!=0{return bad(3,ns,ne);}
+                if !append(&mut b,2,scope,ns,ne,i+1,1,0,1+flags*2,st,en){return bad(11,st,en);}
+            }else{
+                match item(&s,st,en){
+                    Parsed::Ok(node)=>{
+                        if node.kind!=kind||node.end!=en{return bad(1,st,en);}
+                        let r:LayoutResult=aggregate(&s,&mut b,scope,node,i+1);
+                        if r.code!=0{return r;}
+                    },
+                    Parsed::Err(e)=>{return bad(1,e.start,e.end);},
+                }
+            }
+        }
+        i=i+1;
+    }
+    return ok(0);
+}
+pub fn collect_resolved_layouts(s:&Input,symbols:&Block,b:&mut Block)->LayoutResult{
+    if words_length(&b)!=0{return bad(11,0,0);}
+    // Import record aliases may refer to a declaration whose layout is not
+    // allocated yet. Lookup returns the real ID after the declaration pass.
+    let count:u64=symbol_count(&symbols);
+    let mut i:u64=0;
+    while i<count{
+        if symbol_field(&symbols,i,0)==3{
+            let target:u64=symbol_field(&symbols,i,8);
+            if target>=count||symbol_field(&symbols,target,0)!=2{return bad(1,0,0);}
+            let kind:u64=symbol_field(&symbols,target,6);
+            if kind==62||kind==64||kind==65{
+                let scope:u64=symbol_field(&symbols,i,1);
+                let ns:u64=symbol_field(&symbols,i,2);
+                let ne:u64=symbol_field(&symbols,i,3);
+                if !append(&mut b,6,scope,ns,ne,target+1,0,0,0,ns,ne){return bad(11,ns,ne);}
+            }
+        }
+        i=i+1;
+    }
+    let r:LayoutResult=resolved_pass(&s,&symbols,&mut b,62);
+    if r.code!=0{return r;}
+    let p:LayoutResult=resolved_pass(&s,&symbols,&mut b,65);
+    if p.code!=0{return p;}
+    let e:LayoutResult=resolved_pass(&s,&symbols,&mut b,64);
+    if e.code!=0{return e;}
+    return ok(rows(&b));
+}

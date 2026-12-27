@@ -1,0 +1,275 @@
+// Source-order statement/control lowering and owned-local lifetime validation.
+// Every function has separate source scopes and explicit Wasm locals. Code,
+// declarations, branch snapshots and symbol rows all use caller-owned Blocks.
+use std::io::input::Input;
+use alloc::words::Block;
+use alloc::words::Word;
+use alloc::words::length;
+use alloc::words::get;
+use bootstrap::lexer::Token;
+use bootstrap::lexer::Span;
+use bootstrap::lexer_input::next;
+use bootstrap::parser::ExprNode;
+use bootstrap::parser::Parse;
+use bootstrap::parser::expression;
+use bootstrap::parser::token_span;
+use bootstrap::parser::symbol;
+use bootstrap::syntax::SyntaxNode;
+use bootstrap::syntax::Parsed;
+use bootstrap::syntax::statement;
+use bootstrap::syntax::block;
+use bootstrap::syntax::type_parse;
+use bootstrap::syntax::empty;
+use bootstrap::semantic::CheckResult;
+use bootstrap::type_checker::typed_span;
+use bootstrap::type_checker::typed;
+use bootstrap::type_checker::scope as function_scope;
+use bootstrap::layout::type_lookup;
+use bootstrap::layout::type_kind;
+use bootstrap::layout::type_lanes;
+use bootstrap::layout::type_noncopy;
+use bootstrap::layout::member_lookup;
+use bootstrap::layout::member_ordinal;
+use bootstrap::signatures::record_field as sig_field;
+use bootstrap::signatures::parameter_at;
+use bootstrap::ownership::OwnerResult;
+use bootstrap::ownership::find_local;
+use bootstrap::ownership::local_type;
+use bootstrap::ownership::local_index;
+use bootstrap::ownership::bind_local;
+use bootstrap::ownership::leave_scope;
+use bootstrap::ownership::no_live_owned;
+use bootstrap::ownership::can_assign;
+use bootstrap::ownership::can_mutate;
+use bootstrap::ownership::snapshot;
+use bootstrap::ownership::restore_snapshot;
+use bootstrap::ownership::join_snapshot;
+use bootstrap::ownership::reset;
+use bootstrap::ownership::reset_snapshots;
+use bootstrap::ownership::release_snapshot;
+use bootstrap::codegen_expr::fresh;
+use bootstrap::codegen_expr::param_lanes;
+use bootstrap::codegen_expr::store;
+use bootstrap::codegen_expr::discard;
+use bootstrap::codegen_expr::return_owners;
+use bootstrap::codegen_expr::emit_span;
+use bootstrap::codegen_match::emit_match;
+use bootstrap::emitter::local_set;
+use bootstrap::wasm_writer::byte;
+use bootstrap::wasm_writer::uleb;
+use bootstrap::wasm_writer::u32_patch_slot;
+use bootstrap::wasm_writer::end_section;
+
+fn good(v:u64)->CheckResult{return CheckResult{code:0,start:0,end:0,value:v};}
+fn bad(c:u64,a:u64,b:u64)->CheckResult{return CheckResult{code:c,start:a,end:b,value:0};}
+fn missing()->u64{return 18446744073709551615;}
+fn owner_error(r:OwnerResult)->CheckResult{return CheckResult{code:r.code,start:r.start,end:r.end,value:r.value};}
+fn emit_error(n:SyntaxNode)->CheckResult{return bad(101,n.start,n.end);}
+fn noncopy_flag(layout:&Block,ty:u64)->u64{if type_noncopy(&layout,ty){return 1;}return 0;}
+fn expected_local_type(s:&Input,layout:&Block,sigs:&Block,owner:u64,n:SyntaxNode)->CheckResult{
+    let tok:Token=next(&s,n.name_end);
+    if symbol(&s,tok)!=58{return good(0);}
+    match type_parse(&s,token_span(tok).end,n.body_start){
+        Parsed::Ok(t)=>{
+            if t.kind!=20{return bad(2,t.start,t.end);}
+            let sc:u64=function_scope(&sigs,owner);
+            let ty:u64=type_lookup(&s,&layout,sc,t.name_start,t.name_end);
+            if ty==0{return bad(5,t.start,t.end);}return good(ty);
+        },
+        Parsed::Err(e)=>{return bad(1,e.start,e.end);},
+    }
+}
+
+pub fn emit_block(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,owner:u64,base:u64,decl_start:u64,start:u64,end:u64,scope:u64,depth:u64,loop_depth:u64,root:bool)->CheckResult{
+    let t:Token=next(&s,start);
+    if symbol(&s,t)!=123{return bad(1,start,end);}
+    let mut pos:u64=token_span(t).end;
+    let mut terminal:u64=0;let mut tail:bool=false;
+    let ret:u64=sig_field(&sigs,owner,5);
+    while pos<end{
+        let token:Token=next(&s,pos);
+        if symbol(&s,token)==125{
+            if root&&!tail&&ret!=3{
+                if terminal==0{return bad(8,start,end);}
+                if !byte(&mut code,0){return bad(101,start,end);}
+            }
+            let r:OwnerResult=leave_scope(&mut locals,scope);
+            if r.code!=0{return owner_error(r);}
+            return good(terminal);
+        }
+        match statement(&s,pos,end,true){
+            Parsed::Ok(n)=>{
+                if n.kind==45{
+                    let mut expect:u64=0;if root{expect=ret;}
+                    let r:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&locals,owner,n.body_start,n.body_end,expect);
+                    if r.code!=0{return r;}
+                    if !emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,decl_start,n.body_start,n.body_end,expect){return emit_error(n);}
+                    if !root&&!discard(&layout,&mut code,r.value){return emit_error(n);}
+                    tail=true;
+                }else{
+                    let r:CheckResult=emit_stmt(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,decl_start,n,scope,depth,loop_depth);
+                    if r.code!=0{return r;}
+                    if r.value==1{terminal=1;}
+                }
+                if n.end<=pos{return bad(1,pos,pos);}
+                pos=n.end;
+            },
+            Parsed::Err(e)=>{return bad(1,e.start,e.end);},
+        }
+    }
+    return bad(1,start,end);
+}
+
+fn emit_stmt(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,owner:u64,base:u64,decl_start:u64,n:SyntaxNode,scope:u64,depth:u64,loop_depth:u64)->CheckResult{
+    if n.kind==31{
+        let expected:CheckResult=expected_local_type(&s,&layout,&sigs,owner,n);
+        if expected.code!=0{return expected;}
+        let actual:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&locals,owner,n.body_start,n.body_end,expected.value);
+        if actual.code!=0{return actual;}
+        if actual.value==3{return bad(5,n.body_start,n.body_end);}
+        if !emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,decl_start,n.body_start,n.body_end,expected.value){return emit_error(n);}
+        let index:u64=fresh(&layout,&mut decls,base,decl_start,actual.value);
+        if index==missing()||!store(&layout,&mut code,index,actual.value){return emit_error(n);}
+        let nc:u64=noncopy_flag(&layout,actual.value);
+        let bound:OwnerResult=bind_local(&s,&mut locals,n.name_start,n.name_end,actual.value,0,n.aux,scope,index,nc);
+        if bound.code!=0{return owner_error(bound);}return good(0);
+    }
+    if n.kind==32{
+        match expression(&s,n.name_start,1,n.name_end){
+            Parse::Ok(lhs)=>{
+                if lhs.kind==3{
+                    let row:u64=find_local(&s,&locals,lhs.start,lhs.end);
+                    if row==missing(){return bad(4,lhs.start,lhs.end);}
+                    let r:OwnerResult=can_assign(&locals,row);if r.code!=0{return owner_error(r);}
+                    let ty:u64=local_type(&locals,row);let idx:u64=local_index(&locals,row);
+                    if !emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,decl_start,n.body_start,n.body_end,ty)||!store(&layout,&mut code,idx,ty){return emit_error(n);}
+                    return good(0);
+                }
+                if lhs.kind==11{
+                    let row:u64=find_local(&s,&locals,lhs.left_start,lhs.left_end);
+                    if row==missing(){return bad(4,lhs.left_start,lhs.left_end);}
+                    let check:OwnerResult=can_mutate(&locals,row);if check.code!=0{return owner_error(check);}
+                    let ty:u64=local_type(&locals,row);
+                    let lv:CheckResult=typed(&s,&symbols,&layout,&sigs,&locals,owner,lhs,1);
+                    if lv.code!=0{return lv;}
+                    let mut offset:u64=1;
+                    if type_kind(&layout,ty)==3{
+                        let m:u64=member_lookup(&s,&layout,ty,lhs.right_start,lhs.right_end);
+                        offset=member_ordinal(&layout,m);
+                    }else if type_kind(&layout,ty)!=4||!type_noncopy(&layout,ty){return bad(2,lhs.start,lhs.end);}
+                    if !emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,decl_start,n.body_start,n.body_end,1){return emit_error(n);}
+                    let after:OwnerResult=can_mutate(&locals,row);if after.code!=0{return owner_error(after);}
+                    let index:u64=local_index(&locals,row);
+                    if !local_set(&mut code,index+offset){return emit_error(n);}return good(0);
+                }
+                return bad(2,lhs.start,lhs.end);
+            },
+            Parse::Err(e)=>{return bad(1,e.start,e.end);},
+        }
+    }
+    if n.kind==33{
+        let t:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&locals,owner,n.body_start,n.body_end,0);
+        if t.code!=0{return t;}
+        if !emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,decl_start,n.body_start,n.body_end,t.value)||!discard(&layout,&mut code,t.value){return emit_error(n);}
+        return good(0);
+    }
+    if n.kind==34{
+        let ret:u64=sig_field(&sigs,owner,5);
+        if n.aux!=0{
+            if !emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,decl_start,n.body_start,n.body_end,ret){return emit_error(n);}
+        }else if ret!=3{return bad(5,n.start,n.end);}
+        let r:OwnerResult=no_live_owned(&locals);if r.code!=0{return owner_error(r);}
+        if !return_owners(&layout,&sigs,&mut code,owner)||!byte(&mut code,15){return emit_error(n);}return good(1);
+    }
+    if n.kind==35||n.kind==36{
+        let r:OwnerResult=no_live_owned(&locals);if r.code!=0{return owner_error(r);}
+        if loop_depth==missing()||depth<loop_depth{return bad(9,n.start,n.end);}
+        let mut label:u64=depth-loop_depth;if n.kind==35{label=label+1;}
+        if !byte(&mut code,12)||!uleb(&mut code,label){return emit_error(n);}return good(1);
+    }
+    if n.kind==37{
+        if !byte(&mut code,2)||!byte(&mut code,64){return emit_error(n);}
+        let r:CheckResult=emit_block(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,decl_start,n.body_start,n.body_end,scope+1,depth+1,loop_depth,false);
+        if r.code!=0{return r;}
+        if !byte(&mut code,11){return emit_error(n);}return r;
+    }
+    if n.kind==38{
+        if !emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,decl_start,n.name_start,n.name_end,2)||!byte(&mut code,4)||!byte(&mut code,64){return emit_error(n);}
+        let initial:OwnerResult=snapshot(&locals,&mut states);if initial.code!=0{return owner_error(initial);}
+        let mut yes:SyntaxNode=empty();
+        match block(&s,n.body_start,n.body_end){Parsed::Ok(b)=>{yes=b;},Parsed::Err(e)=>{return bad(1,e.start,e.end);},}
+        let a:CheckResult=emit_block(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,decl_start,yes.start,yes.end,scope+1,depth+1,loop_depth,false);
+        if a.code!=0{return a;}
+        let true_state:OwnerResult=snapshot(&locals,&mut states);if true_state.code!=0{return owner_error(true_state);}
+        let restore:OwnerResult=restore_snapshot(&mut locals,&states,initial.value);if restore.code!=0{return owner_error(restore);}
+        let mut b:CheckResult=good(0);
+        if n.aux!=0{
+            if !byte(&mut code,5){return emit_error(n);}
+            let keyword:Token=next(&s,yes.end);
+            match statement(&s,token_span(keyword).end,n.end,false){
+                Parsed::Ok(no)=>{b=emit_stmt(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,decl_start,no,scope,depth+1,loop_depth);},
+                Parsed::Err(e)=>{return bad(1,e.start,e.end);},
+            }
+            if b.code!=0{return b;}
+        }
+        if !byte(&mut code,11){return emit_error(n);}
+        if b.value==1{
+            let r:OwnerResult=restore_snapshot(&mut locals,&states,true_state.value);if r.code!=0{return owner_error(r);}
+        }else if a.value==0{
+            let r:OwnerResult=join_snapshot(&locals,&states,true_state.value);if r.code!=0{return owner_error(r);}
+        }
+        let released:OwnerResult=release_snapshot(&mut states,initial.value);if released.code!=0{return owner_error(released);}
+        return good(a.value&b.value);
+    }
+    if n.kind==39{
+        let r:OwnerResult=no_live_owned(&locals);if r.code!=0{return owner_error(r);}
+        if !byte(&mut code,2)||!byte(&mut code,64)||!byte(&mut code,3)||!byte(&mut code,64){return emit_error(n);}
+        if !emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,decl_start,n.name_start,n.name_end,2)||!byte(&mut code,69)||!byte(&mut code,13)||!uleb(&mut code,1){return emit_error(n);}
+        let b:CheckResult=emit_block(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,decl_start,n.body_start,n.body_end,scope+1,depth+2,depth+2,false);
+        if b.code!=0{return b;}
+        if !byte(&mut code,12)||!uleb(&mut code,0)||!byte(&mut code,11)||!byte(&mut code,11){return emit_error(n);}return good(0);
+    }
+    if n.kind==42{return emit_match(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,decl_start,n,scope,depth,loop_depth);}
+    return bad(2,n.start,n.end);
+}
+
+fn read_word(b:&Block,i:u64)->u64{match get(&b,i){Word::Ok(v)=>{return v;},Word::Err(e)=>{return missing();},}}
+pub fn emit_function_result(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,owner:u64)->CheckResult{
+    let started:OwnerResult=reset_snapshots(&mut states);if started.code!=0{return owner_error(started);}
+    let begin_decl:u64=length(&decls);let begin_code:u64=length(&code);
+    let mut i:u64=0;let mut index:u64=0;
+    while i<sig_field(&sigs,owner,7){
+        let p:u64=parameter_at(&sigs,owner,i);
+        let ty:u64=sig_field(&sigs,p,5);let mode:u64=sig_field(&sigs,p,6);
+        let mut mutable:u64=0;if mode==2{mutable=1;}
+        let a:u64=sig_field(&sigs,p,3);let b:u64=sig_field(&sigs,p,4);
+        let nc:u64=noncopy_flag(&layout,ty);
+        let r:OwnerResult=bind_local(&s,&mut locals,a,b,ty,mode,mutable,0,index,nc);
+        if r.code!=0{return owner_error(r);}
+        index=index+type_lanes(&layout,ty);i=i+1;
+    }
+    let base:u64=param_lanes(&layout,&sigs,owner);
+    let start:u64=sig_field(&sigs,owner,8);let end:u64=sig_field(&sigs,owner,9);
+    let r:CheckResult=emit_block(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,begin_decl,start,end,1,0,missing(),true);
+    if r.code!=0{return r;}
+    let remaining:OwnerResult=no_live_owned(&locals);if remaining.code!=0{return owner_error(remaining);}
+    if !return_owners(&layout,&sigs,&mut code,owner)||!byte(&mut code,11){return bad(101,start,end);}
+    let cleared:OwnerResult=reset(&mut locals);if cleared.code!=0{return owner_error(cleared);}
+    let slot:u64=u32_patch_slot(&mut out);
+    let end_decl:u64=length(&decls);let end_code:u64=length(&code);
+    if slot==missing()||!uleb(&mut out,end_decl-begin_decl){return bad(101,start,end);}
+    i=begin_decl;while i<end_decl{
+        let lane:u64=read_word(&decls,i);if !uleb(&mut out,1)||!byte(&mut out,lane){return bad(101,start,end);}
+        i=i+1;
+    }
+    i=begin_code;while i<end_code{
+        let op:u64=read_word(&code,i);if !byte(&mut out,op){return bad(101,start,end);}
+        i=i+1;
+    }
+    if !end_section(&mut out,slot){return bad(101,start,end);}return good(0);
+}
+
+pub fn emit_function(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,owner:u64)->bool{
+    let result:CheckResult=emit_function_result(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,owner);
+    return result.code==0;
+}

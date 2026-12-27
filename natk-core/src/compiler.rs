@@ -2042,6 +2042,95 @@ fn compile_module(
     Ok(artifact)
 }
 
+/// Load already-compiled Core Wasm, without a source file or source metadata.
+/// The bootstrap runner admits only the defined `_start()->i64` entry and the
+/// complete, explicitly authorized backing protocols. The caller supplies no
+/// claimed capability kind: derive it from exact import names/namespaces,
+/// then verify all signatures and the entire final module with the existing
+/// memoryless verifier. This does not reconstruct source optimization proofs.
+pub fn load_bootstrap_artifact(bytes: Vec<u8>) -> Result<Artifact, String> {
+    use wasmparser::{ExternalKind, Parser, Payload, TypeRef, ValType as V};
+    let mut types = Vec::new();
+    let mut functions = Vec::new();
+    let mut imported = 0usize;
+    let mut entry = None;
+    let (mut input, mut storage, mut output) = (false, false, false);
+    for payload in Parser::new(0).parse_all(&bytes) {
+        match payload.map_err(|e| e.to_string())? {
+            Payload::TypeSection(section) => {
+                for ty in section.into_iter_err_on_gc_types() {
+                    types.push(ty.map_err(|e| e.to_string())?);
+                }
+            }
+            Payload::ImportSection(section) => {
+                for imp in section.into_imports() {
+                    let imp = imp.map_err(|e| e.to_string())?;
+                    if !matches!(imp.ty, TypeRef::Func(_)) {
+                        return Err("bootstrap backing ABI must import functions only".into());
+                    }
+                    match (imp.module, imp.name) {
+                        (host_input::ABI, name) if host_input::primitive(name) => input = true,
+                        (host_storage::ABI, name) if storage_primitive(name) => storage = true,
+                        (host_storage::OUTPUT_ABI, "block_publish") => output = true,
+                        _ => return Err("unrecognized bootstrap backing capability import".into()),
+                    }
+                    imported += 1;
+                    if imported > 13 {
+                        return Err("too many bootstrap backing capability imports".into());
+                    }
+                }
+            }
+            Payload::FunctionSection(section) => {
+                for ty in section {
+                    functions.push(ty.map_err(|e| e.to_string())?);
+                }
+            }
+            Payload::ExportSection(section) => {
+                for export in section {
+                    let export = export.map_err(|e| e.to_string())?;
+                    if export.kind != ExternalKind::Func || export.name != ENTRY || entry.is_some()
+                    {
+                        return Err(
+                            "bootstrap artifact requires exactly one _start function export".into(),
+                        );
+                    }
+                    entry = Some(export.index as usize);
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(defined) = entry.and_then(|idx| idx.checked_sub(imported)) else {
+        return Err("bootstrap artifact requires a defined _start function".into());
+    };
+    let signature = functions
+        .get(defined)
+        .and_then(|ty| types.get(*ty as usize))
+        .ok_or("bootstrap entry signature is missing")?;
+    if !signature.params().is_empty() || signature.results() != [V::I64] {
+        return Err("bootstrap artifact requires _start()->i64".into());
+    }
+    let host = match (input, storage, output) {
+        (false, false, false) => HostKind::Pure,
+        (true, false, false) => HostKind::Input,
+        (false, true, false) => HostKind::Storage,
+        (true, true, false) => HostKind::InputStorage,
+        (false, true, true) => HostKind::StorageOutput,
+        (true, true, true) => HostKind::InputStorageOutput,
+        (_, false, true) => return Err("publication requires the complete storage protocol".into()),
+    };
+    let artifact = Artifact {
+        wasm: bytes,
+        entry_type: ScalarType::U64,
+        host,
+        optimization: Vec::new(),
+    };
+    // Also independently validates full Wasm stack/types, opcode and section
+    // allowlists, complete capability groups and exact ABI import signatures.
+    verify_artifact(&artifact)?;
+    Ok(artifact)
+}
+
 /// Independent final-byte validation for this strict scalar compiler subset.
 /// The allowlist is intentional: a future opcode/section is not implicitly
 /// considered safe or free of memory/suspension effects.

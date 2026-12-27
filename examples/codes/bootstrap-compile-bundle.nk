@@ -1,0 +1,65 @@
+// Explicit compile request: caller gives the framed source bundle as read-only
+// Input and authorizes a bounded word budget and output artifact destination.
+// Each scratch block has explicit capacity based on source byte length;
+// allocation refusal releases already-acquired blocks before returning.
+use std::io::input::Input;
+use std::io::input::Open;
+use std::io::input::acquire;
+use std::io::input::release;
+use std::io::input::length;
+use alloc::words::Provider;
+use alloc::words::Block;
+use alloc::words::ProviderResult;
+use alloc::words::BlockResult;
+use alloc::words::Closing;
+use alloc::words::open;
+use alloc::words::allocate;
+use alloc::words::close;
+use alloc::words::finish;
+use alloc::publish::Publication;
+use alloc::publish::publish;
+use bootstrap::bundle_codegen::compile_bundle;
+
+fn allocate_out(s:&Input,p:&Provider,symbols:&mut Block,types:&mut Block,sigs:&mut Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block)->u64{
+    let cap:u64=length(&s)*3+2048;
+    match allocate(&p,cap){
+        BlockResult::Ok(b)=>{
+            let mut out:Block=b;
+            let result:u64=compile_bundle(&s,&mut symbols,&mut types,&mut sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out);
+            if result!=0{close(out);return result;}
+            match publish(out){Publication::Ok=>{return 0;},Publication::Err(owner)=>{close(owner);return 1001;},}
+        },
+        BlockResult::Err(e)=>{return 801+e;},
+    }
+}
+fn allocate_code(s:&Input,p:&Provider,symbols:&mut Block,types:&mut Block,sigs:&mut Block,locals:&mut Block,states:&mut Block,decls:&mut Block)->u64{
+    let cap:u64=length(&s)*3+2048;
+    match allocate(&p,cap){BlockResult::Ok(b)=>{let mut code:Block=b;let r:u64=allocate_out(&s,&p,&mut symbols,&mut types,&mut sigs,&mut locals,&mut states,&mut decls,&mut code);close(code);return r;},BlockResult::Err(e)=>{return 811+e;},}
+}
+fn allocate_decls(s:&Input,p:&Provider,symbols:&mut Block,types:&mut Block,sigs:&mut Block,locals:&mut Block,states:&mut Block)->u64{
+    let cap:u64=length(&s)*2+1024;
+    match allocate(&p,cap){BlockResult::Ok(b)=>{let mut decls:Block=b;let r:u64=allocate_code(&s,&p,&mut symbols,&mut types,&mut sigs,&mut locals,&mut states,&mut decls);close(decls);return r;},BlockResult::Err(e)=>{return 821+e;},}
+}
+fn allocate_states(s:&Input,p:&Provider,symbols:&mut Block,types:&mut Block,sigs:&mut Block,locals:&mut Block)->u64{
+    let cap:u64=length(&s)*2+1024;
+    match allocate(&p,cap){BlockResult::Ok(b)=>{let mut states:Block=b;let r:u64=allocate_decls(&s,&p,&mut symbols,&mut types,&mut sigs,&mut locals,&mut states);close(states);return r;},BlockResult::Err(e)=>{return 831+e;},}
+}
+fn allocate_locals(s:&Input,p:&Provider,symbols:&mut Block,types:&mut Block,sigs:&mut Block)->u64{
+    let cap:u64=length(&s)/2+512;
+    match allocate(&p,cap){BlockResult::Ok(b)=>{let mut locals:Block=b;let r:u64=allocate_states(&s,&p,&mut symbols,&mut types,&mut sigs,&mut locals);close(locals);return r;},BlockResult::Err(e)=>{return 841+e;},}
+}
+fn allocate_sigs(s:&Input,p:&Provider,symbols:&mut Block,types:&mut Block)->u64{
+    let cap:u64=length(&s)+512;
+    match allocate(&p,cap){BlockResult::Ok(b)=>{let mut sigs:Block=b;let r:u64=allocate_locals(&s,&p,&mut symbols,&mut types,&mut sigs);close(sigs);return r;},BlockResult::Err(e)=>{return 851+e;},}
+}
+fn allocate_types(s:&Input,p:&Provider,symbols:&mut Block)->u64{
+    let cap:u64=length(&s)+512;
+    match allocate(&p,cap){BlockResult::Ok(b)=>{let mut types:Block=b;let r:u64=allocate_sigs(&s,&p,&mut symbols,&mut types);close(types);return r;},BlockResult::Err(e)=>{return 861+e;},}
+}
+fn allocate_symbols(s:&Input,p:&Provider)->u64{
+    let cap:u64=length(&s)+512;
+    match allocate(&p,cap){BlockResult::Ok(b)=>{let mut symbols:Block=b;let r:u64=allocate_types(&s,&p,&mut symbols);close(symbols);return r;},BlockResult::Err(e)=>{return 871+e;},}
+}
+fn settle(p:Provider)->u64{match finish(p){Closing::Closed=>{return 0;},Closing::Busy(p)=>{return settle(p);},}}
+fn go(s:&Input)->u64{match open(){ProviderResult::Ok(p)=>{let result:u64=allocate_symbols(&s,&p);return result+settle(p);},ProviderResult::Err(e)=>{return 881+e;},}}
+fn main()->u64{match acquire(){Open::Ok(s)=>{let result:u64=go(&s);release(s);return result;},Open::Err(e)=>{return 891+e;},}}

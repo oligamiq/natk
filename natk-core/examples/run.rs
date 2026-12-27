@@ -1,7 +1,7 @@
 //! Compile strict memoryless Core Wasm and drive the entry and explicit host interests.
 use natk_core::{
     MAX_INPUT_BYTES, MAX_STORAGE_WORDS, execute_with_artifact_output, execute_with_input,
-    execute_with_input_and_storage, execute_with_storage,
+    execute_with_input_and_storage, execute_with_storage, load_bootstrap_artifact,
 };
 use natk_core::{
     OptimizationEvidence, OptimizationStatus, STANDARD_MODULES, SourceModule, Value,
@@ -61,11 +61,24 @@ fn report_optimization(reports: &[OptimizationEvidence], verbose: bool) {
 
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
-    let Some(source_path) = args.next() else {
+    let Some(first) = args.next() else {
         eprintln!(
             "Usage: cargo run -p natk-core --example run -- <source.nk> [--target core-memoryless|wasi-p1|wasi-p2|wasi-p3] [--emit-wasm <file.wasm>] [--file-dir <authorized-directory>] [--optimization-report] [--module <path> <file.nk>]... [--input-file <authorized-file>] [--arena-words <budget>] [--fuel <limit>] [--output-file <authorized-new-artifact>]"
         );
+        eprintln!(
+            "       cargo run -p natk-core --example run -- --run-wasm <artifact.wasm> [--input-file <authorized-file>] [--arena-words <budget>] [--fuel <limit>] [--output-file <authorized-new-artifact>]"
+        );
         return ExitCode::from(2);
+    };
+    let run_wasm = first == "--run-wasm";
+    let source_path = if run_wasm {
+        let Some(path) = args.next() else {
+            eprintln!("--run-wasm requires an explicit artifact file");
+            return ExitCode::from(2);
+        };
+        path
+    } else {
+        first
     };
     let mut out = None;
     let mut target = None;
@@ -77,7 +90,7 @@ fn main() -> ExitCode {
     let mut optimization_report = false;
     let mut module_files = Vec::new();
     while let Some(flag) = args.next() {
-        if flag == "--module" {
+        if flag == "--module" && !run_wasm {
             let (Some(name), Some(file)) = (args.next(), args.next()) else {
                 eprintln!("--module requires explicit module path and file");
                 return ExitCode::from(2);
@@ -94,9 +107,9 @@ fn main() -> ExitCode {
                 }
             };
             module_files.push((name, source));
-        } else if flag == "--optimization-report" && !optimization_report {
+        } else if flag == "--optimization-report" && !run_wasm && !optimization_report {
             optimization_report = true;
-        } else if flag == "--emit-wasm" && out.is_none() {
+        } else if flag == "--emit-wasm" && !run_wasm && out.is_none() {
             let Some(path) = args.next() else {
                 eprintln!("--emit-wasm requires one output path");
                 return ExitCode::from(2);
@@ -136,13 +149,13 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             };
             input_file = Some(std::path::PathBuf::from(path));
-        } else if flag == "--file-dir" && file_dir.is_none() {
+        } else if flag == "--file-dir" && !run_wasm && file_dir.is_none() {
             let Some(path) = args.next() else {
                 eprintln!("--file-dir requires explicit directory");
                 return ExitCode::from(2);
             };
             file_dir = Some(std::path::PathBuf::from(path));
-        } else if flag == "--target" && target.is_none() {
+        } else if flag == "--target" && !run_wasm && target.is_none() {
             let Some(value) = args.next() else {
                 eprintln!("--target requires core-memoryless, wasi-p1, wasi-p2 or wasi-p3");
                 return ExitCode::from(2);
@@ -182,62 +195,84 @@ fn main() -> ExitCode {
         );
         return ExitCode::from(2);
     }
-    let source = match fs::read_to_string(&source_path) {
-        Ok(source) => source,
-        Err(e) => {
-            eprintln!("Cannot read {:?}: {e}", source_path);
+    let compiled = if run_wasm {
+        use std::io::Read as _;
+        let mut bytes = Vec::new();
+        let read = fs::File::open(&source_path)
+            .and_then(|f| f.take(MAX_INPUT_BYTES as u64 + 1).read_to_end(&mut bytes));
+        if let Err(e) = read {
+            eprintln!("Cannot read artifact {:?}: {e}", source_path);
             return ExitCode::FAILURE;
         }
-    };
-    let mut registry = STANDARD_MODULES.to_vec();
-    registry.extend(
-        module_files
-            .iter()
-            .map(|(path, source)| SourceModule { path, source }),
-    );
-    if p1 || p2 {
-        let compiled = match if p1 {
-            compile_wasi_p1_with_modules(&source, &registry)
-        } else {
-            compile_wasi_p2_with_modules(&source, &registry)
-        } {
+        if bytes.len() > MAX_INPUT_BYTES {
+            eprintln!("bootstrap artifact exceeds 64 MiB bound");
+            return ExitCode::FAILURE;
+        }
+        match load_bootstrap_artifact(bytes) {
+            Ok(artifact) => artifact,
+            Err(e) => {
+                eprintln!("Cannot load bootstrap artifact: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        let source = match fs::read_to_string(&source_path) {
+            Ok(source) => source,
+            Err(e) => {
+                eprintln!("Cannot read {:?}: {e}", source_path);
+                return ExitCode::FAILURE;
+            }
+        };
+        let mut registry = STANDARD_MODULES.to_vec();
+        registry.extend(
+            module_files
+                .iter()
+                .map(|(path, source)| SourceModule { path, source }),
+        );
+        if p1 || p2 {
+            let compiled = match if p1 {
+                compile_wasi_p1_with_modules(&source, &registry)
+            } else {
+                compile_wasi_p2_with_modules(&source, &registry)
+            } {
+                Ok(artifact) => artifact,
+                Err(errors) => {
+                    report(errors);
+                    return ExitCode::FAILURE;
+                }
+            };
+            report_optimization(compiled.optimization_report(), optimization_report);
+            let path = out.expect("validated output path");
+            if let Err(e) = emit(&path, compiled.wasm()) {
+                eprintln!("Cannot create {:?}: {e}", path);
+                return ExitCode::FAILURE;
+            }
+            return ExitCode::SUCCESS;
+        }
+        if p3 {
+            let compiled = match compile_wasi_p3_with_modules(&source, &registry) {
+                Ok(artifact) => artifact,
+                Err(errors) => {
+                    report(errors);
+                    return ExitCode::FAILURE;
+                }
+            };
+            report_optimization(compiled.optimization_report(), optimization_report);
+            let path = out.expect("validated output path");
+            if let Err(e) = emit(&path, compiled.wasm()) {
+                eprintln!("Cannot create {:?}: {e}", path);
+                return ExitCode::FAILURE;
+            }
+            // This target emits a standard Component Model command; the caller
+            // executes it with an independently installed WASI P3 runtime.
+            return ExitCode::SUCCESS;
+        }
+        match compile_with_modules(&source, &registry) {
             Ok(artifact) => artifact,
             Err(errors) => {
                 report(errors);
                 return ExitCode::FAILURE;
             }
-        };
-        report_optimization(compiled.optimization_report(), optimization_report);
-        let path = out.expect("validated output path");
-        if let Err(e) = emit(&path, compiled.wasm()) {
-            eprintln!("Cannot create {:?}: {e}", path);
-            return ExitCode::FAILURE;
-        }
-        return ExitCode::SUCCESS;
-    }
-    if p3 {
-        let compiled = match compile_wasi_p3_with_modules(&source, &registry) {
-            Ok(artifact) => artifact,
-            Err(errors) => {
-                report(errors);
-                return ExitCode::FAILURE;
-            }
-        };
-        report_optimization(compiled.optimization_report(), optimization_report);
-        let path = out.expect("validated output path");
-        if let Err(e) = emit(&path, compiled.wasm()) {
-            eprintln!("Cannot create {:?}: {e}", path);
-            return ExitCode::FAILURE;
-        }
-        // This target emits a standard Component Model command; the caller
-        // executes it with an independently installed WASI P3 runtime.
-        return ExitCode::SUCCESS;
-    }
-    let compiled = match compile_with_modules(&source, &registry) {
-        Ok(artifact) => artifact,
-        Err(errors) => {
-            report(errors);
-            return ExitCode::FAILURE;
         }
     };
     report_optimization(compiled.optimization_report(), optimization_report);
@@ -278,7 +313,9 @@ fn main() -> ExitCode {
             arena_words.expect("validated storage authority"),
         )
         .and_then(|(value, publication)| {
-            let publication = publication.ok_or("source did not publish an artifact")?;
+            let publication = publication.ok_or_else(|| {
+                format!("source did not publish an artifact (entry returned {value:?})")
+            })?;
             let mut output = fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
