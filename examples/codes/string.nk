@@ -1,0 +1,7 @@
+fn echo(text: str16) -> str16 {
+    return text;
+}
+
+fn main() -> str16 {
+    return echo("竹\nHello!");
+}

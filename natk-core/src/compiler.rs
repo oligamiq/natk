@@ -19,6 +19,7 @@ const ENTRY: &str = "_start";
 pub enum ScalarType {
     U64,
     Enum(u32),
+    Str16,
     Bool,
     Unit,
 }
@@ -29,6 +30,7 @@ impl ScalarType {
             Self::Bool => &[ValType::I32],
             Self::Unit => &[],
             Self::Enum(_) => &[ValType::I64, ValType::I64],
+            Self::Str16 => &[ValType::I64, ValType::I64, ValType::I64],
         }
     }
 }
@@ -49,6 +51,7 @@ impl Artifact {
 pub enum Value {
     U64(u64),
     Enum { tag: u64, payload: u64 },
+    Str16 { bytes: [u8; 16], len: u8 },
     Bool(bool),
     Unit,
 }
@@ -71,6 +74,7 @@ fn scalar(ty: &Spanned<Type<'_>>, enums: &[EnumDef<'_>]) -> CResult<ScalarType> 
     match ty.value {
         Type::Named("u64") => Ok(ScalarType::U64),
         Type::Named("bool") => Ok(ScalarType::Bool),
+        Type::Named("str16") => Ok(ScalarType::Str16),
         Type::Named(name) if enums.iter().any(|e| e.name == name) => Ok(ScalarType::Enum(
             enums.iter().position(|e| e.name == name).unwrap() as u32,
         )),
@@ -88,6 +92,64 @@ fn require_type(span: Span, actual: ScalarType, expected: ScalarType) -> CResult
     }
 }
 
+fn literal_utf8_16(raw: &str, span: Span) -> CResult<([u8; 16], usize)> {
+    // Source is a borrowed UTF-8 slice. Only decode into the selected finite
+    // value representation; no heap allocation or guest memory.
+    let mut chars = raw[1..raw.len() - 1].chars();
+    let mut bytes = [0; 16];
+    let mut len = 0;
+    while let Some(mut c) = chars.next() {
+        if c == '\\' {
+            c = match chars.next() {
+                Some('n') => '\n',
+                Some('r') => '\r',
+                Some('t') => '\t',
+                Some('0') => '\0',
+                Some('\\') => '\\',
+                Some('"') => '"',
+                Some('u') => {
+                    if chars.next() != Some('{') {
+                        return fail(span, "Unicode escape requires braces");
+                    }
+                    let mut value = 0u32;
+                    let mut digits = 0;
+                    loop {
+                        let Some(next) = chars.next() else {
+                            return fail(span, "unterminated Unicode escape");
+                        };
+                        if next == '}' {
+                            break;
+                        }
+                        let Some(d) = next.to_digit(16) else {
+                            return fail(span, "invalid Unicode escape");
+                        };
+                        digits += 1;
+                        if digits > 6 {
+                            return fail(span, "Unicode escape exceeds six digits");
+                        }
+                        value = value * 16 + d;
+                    }
+                    if digits == 0 {
+                        return fail(span, "empty Unicode escape");
+                    }
+                    let Some(c) = char::from_u32(value) else {
+                        return fail(span, "invalid Unicode scalar value");
+                    };
+                    c
+                }
+                _ => return fail(span, "unsupported string escape"),
+            };
+        }
+        let mut local = [0; 4];
+        let encoded = c.encode_utf8(&mut local).as_bytes();
+        if len + encoded.len() > 16 {
+            return fail(span, "UTF-8 literal exceeds explicit str16 capacity");
+        }
+        bytes[len..len + encoded.len()].copy_from_slice(encoded);
+        len += encoded.len();
+    }
+    Ok((bytes, len))
+}
 fn literal_u64(raw: &str, span: Span) -> CResult<u64> {
     // No String copies or arbitrary precision allocation for fitting a literal
     // to the *already selected* u64 type. The parser holds its raw source.
@@ -276,7 +338,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
         Ok(match &expr.value {
             Expr::Name(name) => Some(self.lookup(name, expr.span)?.ty),
             Expr::Group(inner) => self.known(inner)?,
-            Expr::Number(_) => None,
+            Expr::Number(_) | Expr::StringLiteral(_) => None,
             Expr::Bool(_) => Some(ScalarType::Bool),
             Expr::Path { namespace, name } => {
                 Some(self.enum_variant(namespace, name.value, expr.span)?.0)
@@ -339,6 +401,17 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 self.push(I::I64Const(bits as i64));
             }
             Expr::Bool(value) => self.push(I::I32Const(i32::from(*value))),
+            Expr::StringLiteral(raw) => {
+                require_type(node.span, ty, ScalarType::Str16)?;
+                let (bytes, len) = literal_utf8_16(raw, node.span)?;
+                self.push(I::I64Const(len as i64));
+                self.push(I::I64Const(i64::from_le_bytes(
+                    bytes[..8].try_into().unwrap(),
+                )));
+                self.push(I::I64Const(i64::from_le_bytes(
+                    bytes[8..].try_into().unwrap(),
+                )));
+            }
             Expr::Name(name) => {
                 let b = self.lookup(name, node.span)?;
                 self.load(b.index, b.ty);
@@ -775,7 +848,7 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
     for item in &module.items {
         if let Item::Enum(e) = &item.value {
             if enums.iter().any(|d| d.name == e.name.value)
-                || matches!(e.name.value, "u64" | "bool")
+                || matches!(e.name.value, "u64" | "bool" | "str16")
             {
                 return fail(e.name.span, "duplicate/reserved type name");
             }
@@ -939,7 +1012,7 @@ pub fn verify_memoryless(bytes: &[u8]) -> Result<(), String> {
                         .chain(ty.results())
                         .copied()
                         .all(allowed_type)
-                        || ty.results().len() > 2
+                        || ty.results().len() > 3
                     {
                         return Err(
                             "non-scalar Wasm signature is outside the verified subset".into()
@@ -1025,6 +1098,26 @@ pub fn execute(artifact: &Artifact, fuel: u64) -> Result<Value, String> {
         .instantiate_and_start(&mut store, &module)
         .map_err(|e| e.to_string())?;
     match artifact.entry_type {
+        ScalarType::Str16 => {
+            let (len, low, high) = instance
+                .get_typed_func::<(), (i64, i64, i64)>(&store, ENTRY)
+                .map_err(|e| e.to_string())?
+                .call(&mut store, ())
+                .map_err(|e| e.to_string())?;
+            if !(0..=16).contains(&len) {
+                return Err("invalid str16 length".into());
+            }
+            let mut bytes = [0; 16];
+            bytes[..8].copy_from_slice(&low.to_le_bytes());
+            bytes[8..].copy_from_slice(&high.to_le_bytes());
+            if std::str::from_utf8(&bytes[..len as usize]).is_err() {
+                return Err("invalid str16 UTF-8".into());
+            }
+            Ok(Value::Str16 {
+                bytes,
+                len: len as u8,
+            })
+        }
         ScalarType::Enum(_) => instance
             .get_typed_func::<(), (i64, i64)>(&store, ENTRY)
             .map_err(|e| e.to_string())?

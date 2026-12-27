@@ -168,3 +168,15 @@ work; this annotation is a temporary restricted implementation spelling.
 Wasm represents these values with two i64 values, not guest memory or a
 packed/truncated integer. The executable runner reports enum results as raw
 tag/payload, with ordinary scalar output unchanged.
+
+### Stage 2: explicit bounded UTF-8
+
+The provisional finite `str16` type is at most 16 UTF-8 bytes; ABI is
+(length, little-endian low 8 bytes, high 8 bytes) in scalar i64 values.
+Literals need an explicit type context. Recognized escapes are newline,
+carriage return, tab, NUL, backslash, quotation mark, and braced Unicode
+scalar escapes. Invalid Unicode/escape or excess length is an error.
+No dynamic String, guest data/memory, ambient allocator, or host handle.
+This finite sample representation is not the normative general string API.
+`examples/codes/string.nk` tests a value returned through a typed call;
+output in its example runner is display of the returned value, not guest I/O.

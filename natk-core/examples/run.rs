@@ -66,6 +66,13 @@ fn main() -> ExitCode {
             println!("{b}");
             ExitCode::SUCCESS
         }
+        Ok(Value::Str16 { bytes, len }) => {
+            println!(
+                "{}",
+                std::str::from_utf8(&bytes[..len as usize]).expect("validated UTF-8")
+            );
+            ExitCode::SUCCESS
+        }
         Ok(Value::Enum { tag, payload }) => {
             println!("enum({tag}, {payload})");
             ExitCode::SUCCESS
