@@ -55,11 +55,84 @@ This is an initial syntactic subset, not a ratification of a full source
 grammar. General generic/type algebra, paths/imports, traits/impl,
 structs/enums, match/patterns, array/tuple syntax, async/Producer/MustSettle,
 full attribute arguments, literal suffix/escape validation and diagnostic
-recovery are not yet implemented. Lvalue validity, operator meaning,
-literal type fit and exact representation, ownership/effects, optimization
-assertions and target legality are subsequent compiler phases. No code
-generation, Wasm/native output or runtime memory/optimization behavior is
-claimed.
+recovery are not yet implemented by the frontend. The initial compiler below adds
+only the explicitly listed scalar semantic checks and backend contract; the
+remaining general ownership/effect/type semantics are not implemented.
 
 Design context: currently approved language v0.1.38, with prototype spelling
 choices distinguished from adopted semantic contracts.
+
+
+## Initial executable scalar subset
+
+The second milestone is an actual direct Core Wasm compiler for a deliberately
+bounded subset. It does not translate through C or emit linear-memory-backed
+frames.
+
+```sh
+cargo run --offline --locked -p natk-core --example run -- examples/codes/sieve-of-eratosthenes.nk
+# 2891462833508853932
+
+cargo run --offline --locked -p natk-core --example run -- examples/codes/sieve-of-eratosthenes.nk --emit-wasm target/sieve.natk.wasm
+wasm-tools validate target/sieve.natk.wasm
+wasmtime run --invoke __natk_entry target/sieve.natk.wasm
+```
+
+The optional output path must be new; it is not overwritten. The entry
+function executes top-level statements in order and returns the last
+top-level let binding's current value (or unit if none). This is a temporary
+runner convention, not a newly ratified module or entrypoint specification.
+There is no implicit call to a function named main or implicit global capture
+of top-level values. User functions are internal direct Wasm calls.
+
+### Implemented semantics
+
+- Types: u64, bool, omitted function result (unit). Integer literal spelling
+  is fitted to a concrete u64 context, and out-of-range values are diagnosed.
+  A contextless integer literal is rejected rather than assigning an
+  unratified default type. There are no implicit numeric/boolean coercions.
+- Type checking and target lowering use the borrowed tree with typed local
+  bindings/signatures. Let/let mut, lexical scope, assignment to a mutable
+  named local, direct typed calls, if/else, while, break/continue, return and
+  function tail expressions are supported. Non-unit functions need a
+  result or recognized terminating control flow.
+- u64 add/sub/mul and negation have checked overflow traps. Wasm unsigned
+  div/rem trap on zero. Bit shifts use the Core Wasm i64 semantics (shift
+  amount modulo 64), which matches this target width. Bitwise operations,
+  comparison, boolean equality/not, and short-circuit boolean and/or are
+  supported. Operand evaluation order is preserved. Scratch values are
+  held in at most two lazily allocated scalar Wasm locals per function
+  that uses checked binary arithmetic, not in guest memory.
+- Final module generation uses wasm-encoder. Independent wasmparser
+  validation and a conservative section/opcode/type allowlist reject
+  any guest linear memory, Data, globals, tables, imports, GC, opaque
+  effects, or suspension instructions. Ordinary operand/control stacks,
+  scalar Wasm locals, and the engine's own stack are not guest shadow stacks.
+- The currently implemented `#[require(no_alloc, no_suspend)]` example
+  is verified on the *final* emitted module. The check is whole-module
+  (hence stronger than a local function/statement check for this subset).
+  Unknown assertions, including require_eliminated and expect, are
+  rejected; we do not silently claim them satisfied. The final-artifact
+  verifier itself does not add runtime guest instructions. No claims are
+  made for engine JIT allocation or optimization internals.
+- The Wasmi runner instantiates the verified module with no imports, and
+  uses a host-side fuel bound to terminate runaway programs. A second,
+  independent Wasmtime CLI run was checked against a reference trial-
+  division sieve mask. No execution of arbitrary system commands.
+
+### Not yet implemented
+
+Other integer widths, signed integers, floating-point and numeric suffix
+semantics, arbitrary-precision evaluation, deliberate checked-overflow
+opt-out/wrapping/explicit arithmetic APIs, general generic/type algebra,
+user-defined types, memory/arena/InitSlot/Outstate, full ownership/frozen/
+reference operations, async/Producer/MustSettle, host capabilities, native
+backends and general optimization assertions are not implemented in this
+milestone. Unsupported features are diagnosed instead of silently lowering
+to an incompatible representation. There is no optimization pass that
+guarantees arbitrary branch/computation/check elimination; source syntax
+and target features remain bounded by this prototype, not a new normative
+specification.
+
+The tracked runner is a core-crate example; the pre-existing untracked
+`natk/` CLI scaffold is deliberately unchanged.

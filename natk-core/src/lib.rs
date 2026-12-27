@@ -1,10 +1,12 @@
 //! Initial natk source frontend. This is syntax analysis, not type checking.
 
 mod ast;
+mod compiler;
 mod lexer;
 mod parser;
 
 pub use ast::*;
+pub use compiler::{Artifact, ScalarType, Value, compile, execute, verify_memoryless};
 pub use lexer::{Token, lex};
 pub use parser::parse;
 
@@ -12,6 +14,8 @@ pub use parser::parse;
 pub enum Phase {
     Lex,
     Parse,
+    Type,
+    Verify,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
