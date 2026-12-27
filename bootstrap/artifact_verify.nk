@@ -437,7 +437,7 @@ fn sequence_field(states:&Block,stage:u64,field:u64)->u64{
 fn terminal_choice_mode(mode:u64)->bool{return mode>=4&&mode<=6;}
 fn valid_sequence_shape(states:&Block,count:u64)->bool{
     if count<1||count>8||length(&states)<count*14{return false;}
-    if count==1&&!terminal_choice_mode(sequence_field(&states,0,0)){return false;}
+    if count==1{let mode:u64=sequence_field(&states,0,0);if mode!=3&&!terminal_choice_mode(mode){return false;}}
     let mut stage:u64=0;
     while stage<count{
         let mode:u64=sequence_field(&states,stage,0);

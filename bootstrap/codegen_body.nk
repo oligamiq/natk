@@ -920,9 +920,13 @@ fn sequence_prefix(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut
     return good(0);
 }
 pub fn prepare_pending_sequence(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,owner:u64,count:u64)->CheckResult{
+    return prepare_sequence_from(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,count,owner,1);
+}
+pub fn prepare_sequence_from(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,owner:u64,count:u64,root:u64,chain_count:u64)->CheckResult{
     let start:u64=sig_field(&sigs,owner,8);let end:u64=sig_field(&sigs,owner,9);
     if count==0||count>8||length(&states)!=count*14||length(&locals)!=0||length(&code)!=0||length(&decls)!=0{return bad(11,start,end);}
-    if count==1&&!choice_mode(read_word(&states,0)){return bad(2,start,end);}
+    if count==1&&read_word(&states,0)!=3&&!choice_mode(read_word(&states,0)){return bad(2,start,end);}
+    if chain_count==0||chain_count>8||(chain_count==1&&root!=owner){return bad(2,start,end);}
     let open:Token=next(&s,start);
     if symbol(&s,open)!=123{return bad(2,start,end);}
     let mut pos:u64=token_span(open).end;let mut stage:u64=0;
@@ -936,6 +940,10 @@ pub fn prepare_pending_sequence(s:&Input,symbols:&Block,layout:&Block,sigs:&Bloc
             if resumed.code!=0{return resumed;}base=resumed.value;
         }
         if !choice_mode(mode)&&(!byte(&mut code,66)||!byte(&mut code,1)||!byte(&mut code,2)||!byte(&mut code,126)){return bad(101,start,end);}
+        if stage==0&&chain_count>1{
+            let prelude:CheckResult=tail_sequence_prelude(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,root,owner,chain_count);
+            if prelude.code!=0{return prelude;}
+        }
         if stage>0{
             let restored:CheckResult=sequence_restore_known(&s,&locals,&states,&mut code,count,pos,end);
             if restored.code!=0{return restored;}
@@ -1057,7 +1065,7 @@ fn tail_scope_scalar(locals:&Block)->bool{
     }
     return true;
 }
-fn tail_prefix(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,owner:u64,terminal:u64)->CheckResult{
+fn tail_prefix(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,owner:u64,terminal:u64,track:bool)->CheckResult{
     let start:u64=sig_field(&sigs,owner,8);let end:u64=sig_field(&sigs,owner,9);
     let open:Token=next(&s,start);
     let mut pos:u64=token_span(open).end;let kept:u64=length(&states);
@@ -1070,9 +1078,11 @@ fn tail_prefix(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Blo
             Parsed::Ok(n)=>{
                 if n.kind!=31&&n.kind!=32&&n.kind!=33{return bad(2,n.start,n.end);}
                 if n.end<=pos||n.end>terminal{return bad(1,pos,terminal);}
-                let r:CheckResult=emit_stmt(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,0,0,n,1,0,missing());
+                let mut r:CheckResult=good(0);
+                if track{r=tracked_flat_stmt(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,0,0,n);}
+                else{r=emit_stmt(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,0,0,n,1,0,missing());}
                 if r.code!=0{return r;}
-                if r.value!=0||!tail_scope_scalar(&locals)||length(&states)!=kept{return bad(2,n.start,n.end);}
+                if r.value!=0||!tail_scope_scalar(&locals)||(!track&&length(&states)!=kept){return bad(2,n.start,n.end);}
                 pos=n.end;
             },
             Parsed::Err(e)=>{return bad(1,e.start,e.end);},
@@ -1080,7 +1090,7 @@ fn tail_prefix(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Blo
     }
     return good(0);
 }
-fn tail_transfer(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,owner:u64,target:u64,n:SyntaxNode)->CheckResult{
+fn tail_transfer(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,owner:u64,target:u64,n:SyntaxNode,track:bool)->CheckResult{
     let mut call:ExprNode=ExprNode{kind:0,op:0,start:0,end:0,left_start:0,left_end:0,right_start:0,right_end:0,arity:0,hash:0};
     match grouped_expression(&s,n.body_start,n.body_end){
         Parse::Ok(a)=>{
@@ -1094,6 +1104,7 @@ fn tail_transfer(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut B
     }
     if call.arity!=sig_field(&sigs,target,7){return bad(6,call.start,call.end);}
     let offset:u64=length(&states);
+    let mut stride:u64=1;if track{stride=3;}
     let mut i:u64=0;let mut pos:u64=call.right_start;
     while i<call.arity{
         let p:u64=parameter_at(&sigs,target,i);let ty:u64=sig_field(&sigs,p,5);
@@ -1105,6 +1116,13 @@ fn tail_transfer(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut B
                 if !emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,0,0,a.start,a.end,ty){return bad(101,a.start,a.end);}
                 let idx:u64=fresh(&layout,&mut decls,0,0,ty);
                 if idx==missing()||!store(&layout,&mut code,idx,ty)||!capture_word(&mut states,idx){return bad(11,a.start,a.end);}
+                if track{
+                    // Provenance describes only already-evaluated scalar
+                    // operands. It must never replace their original evaluation.
+                    let known:RematValue=remat_eval_span(&s,&locals,&states,a.start,a.end);
+                    if known.ty!=0&&known.ty!=ty{return bad(5,a.start,a.end);}
+                    if !capture_word(&mut states,known.ty)||!capture_word(&mut states,known.value){return bad(11,a.start,a.end);}
+                }
                 pos=token_span(next(&s,a.end)).end;
             },
             Parse::Err(e)=>{return bad(1,e.start,e.end);},
@@ -1118,11 +1136,12 @@ fn tail_transfer(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut B
     match truncate(&mut locals,0){Status::Ok=>{},Status::Err(e)=>{return bad(11,n.start,n.end);},}
     i=0;
     while i<call.arity{
-        let p:u64=parameter_at(&sigs,target,i);let ty:u64=sig_field(&sigs,p,5);let idx:u64=read_word(&states,offset+i);
+        let p:u64=parameter_at(&sigs,target,i);let ty:u64=sig_field(&sigs,p,5);let at:u64=offset+i*stride;let idx:u64=read_word(&states,at);
         let a:u64=sig_field(&sigs,p,3);let b:u64=sig_field(&sigs,p,4);
         if idx==missing(){return bad(11,a,b);}
         let bound:OwnerResult=bind_local(&s,&mut locals,a,b,ty,0,0,0,idx,0);
         if bound.code!=0{return owner_error(bound);}
+        if track&&read_word(&states,at+1)!=0&&!mark_local_constant(&mut locals,bound.value,at+1){return bad(11,a,b);}
         i=i+1;
     }
     return good(0);
@@ -1139,7 +1158,7 @@ pub fn emit_named_terminal_pending(s:&Input,symbols:&Block,layout:&Block,sigs:&B
             Parsed::Ok(node)=>{n=node;},
             Parsed::Err(e)=>{return bad(1,e.start,e.end);},
         }
-        let pref:CheckResult=tail_prefix(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,n.start);
+        let pref:CheckResult=tail_prefix(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,n.start,false);
         if pref.code!=0{return pref;}
         if step+1==count{
             if owner!=leaf||n.start!=terminal||find_local(&s,&locals,test_start,test_end)!=missing(){return bad(2,n.start,n.end);}
@@ -1153,9 +1172,33 @@ pub fn emit_named_terminal_pending(s:&Input,symbols:&Block,layout:&Block,sigs:&B
         }
         let target:u64=tail_target(&s,&symbols,&sigs,&locals,owner,n);
         if target==missing()||target==owner{return bad(2,n.start,n.end);}
-        let transferred:CheckResult=tail_transfer(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,target,n);
+        let transferred:CheckResult=tail_transfer(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,target,n,false);
         if transferred.code!=0{return transferred;}
         owner=target;step=step+1;
     }
     return bad(2,terminal,arg_end);
+}
+
+// Fused caller chain emitted only in the first physical stage, before the
+// leaf's own prefix. Table shape records stay at their original offsets;
+// scalar provenance and argument staging append independently.
+fn tail_sequence_prelude(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,root:u64,leaf:u64,count:u64)->CheckResult{
+    let mut owner:u64=root;let mut step:u64=1;
+    while step<count{
+        if owner==leaf{return bad(2,sig_field(&sigs,owner,8),sig_field(&sigs,owner,9));}
+        match tail_statement(&s,&sigs,owner){
+            Parsed::Ok(n)=>{
+                let pref:CheckResult=tail_prefix(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,n.start,true);
+                if pref.code!=0{return pref;}
+                let target:u64=tail_target(&s,&symbols,&sigs,&locals,owner,n);
+                if target==missing()||target==owner{return bad(2,n.start,n.end);}
+                let transferred:CheckResult=tail_transfer(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,target,n,true);
+                if transferred.code!=0{return transferred;}
+                owner=target;step=step+1;
+            },
+            Parsed::Err(e)=>{return bad(1,e.start,e.end);},
+        }
+    }
+    if owner!=leaf{return bad(2,sig_field(&sigs,leaf,8),sig_field(&sigs,leaf,9));}
+    return good(0);
 }

@@ -1557,3 +1557,39 @@ therefore has no phantom begin/resume imports or continuation state,
 and actual final-byte no-suspend/save/restore/state-transition
 requirements pass. A mutable/unknown choice or a statically selected
 true Pending must not receive that proof.
+
+### Named leaves with sequential and conditional continuations
+
+A resolved tail-await chain can now terminate in a leaf with one to
+eight of the supported scalar Pending sites, including an optional
+or both-Pending terminal choice. The ordinary caller prefix and
+typed arguments are emitted into the first physical stage, inside
+its protected result block or before its protected terminal choice.
+The leaf uses the same direct-source stage records, typed signatures,
+live-lane remapping and final-byte verifier as a standalone sequence.
+Earlier caller lexical tables are explicitly discarded after all
+arguments have been evaluated and staged; no caller continuation
+stack remains. Proven immutable argument values can move into the
+new parameter proof environment only after their ordinary typed
+evaluation. Unknown or mutable dependencies retain real lane
+transfer, and previously known scalars are reconstructed only in
+the actual region that reads them. Every true interest consumes its
+own generation once; a selected Ready arm never opens one.
+
+The leaf-only control subset and closed acyclic callable coverage
+remain explicit limitations. Named non-tail await, caller-stage
+Pending followed by a named tail call, non-scalar ownership in this
+self-hosted profile, unproved source requirements, or recursive and
+unreached callables are rejected rather than silently discarded.
+The ordinary Ready-only compiler and standalone direct profiles
+remain separate verified paths.
+
+The updated 643,065-byte, 23-unit source bundle (SHA-256
+`d54f7b1406363fc6429fc4a5ecba07bf1be873d1dc9b1e87a73570acbd1acb57`)
+compiled byte-identically at stages 1–3 (234,966 bytes, SHA-256
+`372bb5a1429dbae860ddd4f4426488560081aa2b21d970921975f4e70fa865ec`).
+All twenty-four independent fixtures compiled identically and ran at
+each stage. New named single/multiple Pending and selected terminal
+choice artifacts were 200/317/297/297 bytes and returned 42/43/42/8
+respectively. All seven invalid source fixtures still rejected without
+publication.

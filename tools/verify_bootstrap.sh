@@ -74,6 +74,11 @@ write("choice_pending", "async fn main()->u64{let n=await test::pending_once(1);
 write("choice_both", "async fn main()->u64{let mut n:u64=1;if n==1{return await test::pending_once(42);}else{return await test::pending_once(99);}}")
 write("named_tail", "async fn leaf(x:u64,b:bool)->u64{let z:u64=x+1;let checked:bool=b||((x/0)>0);return await test::pending_once(z);}async fn mid(x:u64,b:bool)->u64{return await leaf(x+1,b);}async fn main()->u64{let x:u64=40;let b:bool=true;return await mid(x,b);}")
 write("named_tail_import", "use worker::work as renamed;async fn main()->u64{let x:u64=20;return await renamed(x+1);}", [("worker","pub async fn work(x:u64)->u64{return await test::pending_once(x*2);}")])
+write("named_single", "async fn leaf(n:u64)->u64{let x=await test::pending_once(n);return n+x;}async fn main()->u64{return await leaf(21);}")
+write("named_multi", "async fn leaf(n:u64,b:bool)->u64{let a=await test::pending_once(n);let carry:u64=a+1;let x=await test::pending_once(a);let check:bool=b&&(carry>0);return carry+x;}async fn main()->u64{return await leaf(21,true);}")
+named_choice = "pub async fn step(n:u64)->u64{return await leaf(n);}async fn leaf(n:u64)->u64{let v=await test::pending_once(n);let k:u64=6;if v==1{return await test::pending_once(v+41);}else{return v+k;}}"
+write("named_choice_pending", "use worker::step as run;async fn main()->u64{return await run(1);}", [("worker",named_choice)])
+write("named_choice_ready", "use worker::step as run;async fn main()->u64{return await run(2);}", [("worker",named_choice)])
 write("invalid_pending", "async fn main()->u64{"+"".join(f"let n{i}:u64=await test::pending_once({i});" for i in range(9))+"return n8;}")
 write("invalid_pending_sync", "fn main()->u64{return await test::pending_once(42);}")
 write("invalid_pending_require", "#[require(no_suspend)] async fn main()->u64{return await test::pending_once(42);}")
@@ -89,7 +94,7 @@ write("input", "use std::io::input::Input;use std::io::input::Open;use std::io::
 PY
 q="$d/samples"
 for n in 1 2 3; do
-    for sample in arith nominal borrow publish input ready_async async_input terminal_pending terminal_pending_tail pending_slice pending_overwrite pending_sequence pending_sequence_tail pending_remat pending_remat_sequence choice_ready choice_pending choice_both named_tail named_tail_import; do
+    for sample in arith nominal borrow publish input ready_async async_input terminal_pending terminal_pending_tail pending_slice pending_overwrite pending_sequence pending_sequence_tail pending_remat pending_remat_sequence choice_ready choice_pending choice_both named_tail named_tail_import named_single named_multi named_choice_pending named_choice_ready; do
         "$runner" --run-wasm "$d/stage$n.wasm" --input-file "$q/$sample.nkb" \
             --arena-words 131072 --fuel 500000000 --output-file "$q/$sample.stage$n.wasm"
         wasm-tools validate "$q/$sample.stage$n.wasm"
@@ -107,7 +112,9 @@ for n in 1 2 3; do
             pending_overwrite) [[ $("$runner" --run-wasm "$q/$sample.stage$n.wasm") == 24 ]] ;;
             pending_sequence|pending_sequence_tail) [[ $("$runner" --run-wasm "$q/$sample.stage$n.wasm") == 42 ]] ;;
             pending_remat|pending_remat_sequence) [[ $("$runner" --run-wasm "$q/$sample.stage$n.wasm") == 43 ]] ;;
-            choice_ready|choice_pending|choice_both|named_tail|named_tail_import) [[ $("$runner" --run-wasm "$q/$sample.stage$n.wasm") == 42 ]] ;;
+            choice_ready|choice_pending|choice_both|named_tail|named_tail_import|named_single|named_choice_pending) [[ $("$runner" --run-wasm "$q/$sample.stage$n.wasm") == 42 ]] ;;
+            named_multi) [[ $("$runner" --run-wasm "$q/$sample.stage$n.wasm") == 43 ]] ;;
+            named_choice_ready) [[ $("$runner" --run-wasm "$q/$sample.stage$n.wasm") == 8 ]] ;;
             publish)
                 [[ $("$runner" --run-wasm "$q/$sample.stage$n.wasm" --arena-words 4 --output-file "$q/publish.stage$n.bin") == 0 ]]
                 [[ $(wc -c < "$q/publish.stage$n.bin") == 4 ]]

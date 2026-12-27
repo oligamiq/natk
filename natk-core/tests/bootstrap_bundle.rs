@@ -1679,9 +1679,176 @@ fn selfhost_named_tail_pending_preserves_checked_traps_and_rejects_unclosed_chai
         "async fn leaf(x:str16)->u64{return await test::pending_once(x.byte_len);}async fn main()->u64{return await leaf(\"q\");}",
         "async fn leaf(x:u64)->u64{return await test::pending_once(x);}#[require(no_suspend)]async fn main()->u64{return await leaf(3);}",
         "async fn leaf(x:u64)->u64{let n=await test::pending_once(x);return await leaf(n);}async fn main()->u64{return await leaf(3);}",
-        "async fn leaf(x:u64)->u64{let n=await test::pending_once(x);return n+1;}async fn main()->u64{return await leaf(3);}",
+        "async fn leaf(x:u64)->u64{let n=await test::pending_once(x);return n+await test::pending_once(n);}async fn main()->u64{return await leaf(3);}",
         "async fn leaf(x:u64)->u64{return await test::pending_once(x);}fn main()->u64{return await leaf(3);}",
         "#[noncopy] enum E{V(u64)}async fn leaf(e:E)->u64{return await test::pending_once(1);}async fn main()->u64{return await leaf(E::V(3));}",
+    ] {
+        let (status, bytes) = output(&compiler, framed(source, &[]));
+        assert_ne!(status, Value::U64(0), "{source}");
+        assert!(bytes.is_none(), "{source}");
+    }
+}
+
+#[test]
+fn selfhost_named_leaf_sequence_keeps_only_actual_live_dynamic_values() {
+    use natk_core::{execute_with_report, load_bootstrap_artifact};
+    let compiler = compiler();
+    let source = "async fn leaf(x:u64,b:bool)->u64{let n=await test::pending_once(x);let m=await test::pending_once(n+1);let ok:bool=b;return n+m+x;}async fn mid(x:u64,b:bool)->u64{return await leaf(x+1,b);}async fn main()->u64{let x:u64=13;return await mid(x,true);}";
+    let (status, bytes) = output(&compiler, framed(source, &[]));
+    assert_eq!(status, Value::U64(0), "{source}");
+    let a = load_bootstrap_artifact(bytes.unwrap()).unwrap();
+    let (v, r) = execute_with_report(&a, 100_000).unwrap();
+    assert_eq!(v, Value::U64(43));
+    assert_eq!((r.pending, r.registrations, r.resumes), (2, 2, 2));
+    assert_eq!((r.saved_scalar_lanes, r.restored_scalar_lanes), (1, 1));
+}
+
+#[test]
+fn selfhost_named_leaf_one_wait_and_choices_keep_typed_source_semantics() {
+    use natk_core::{execute_with_report, load_bootstrap_artifact};
+    use wasmparser::{Operator, Parser, Payload};
+    let compiler = compiler();
+    for (source, module, value, waits, caps, bodies) in [
+        (
+            "async fn leaf(x:u64)->u64{let n=await test::pending_once(x);return n+x;}async fn main()->u64{return await leaf(3);}",
+            vec![],
+            6,
+            1,
+            0,
+            2,
+        ),
+        (
+            "async fn leaf(x:u64)->u64{let n=await test::pending_once(x);return n+x;}async fn main()->u64{let mut x:u64=3;return await leaf(x);}",
+            vec![],
+            6,
+            1,
+            1,
+            2,
+        ),
+        (
+            "use m::leaf as run;async fn main()->u64{return await run(7,true);}",
+            vec![(
+                "m",
+                "pub async fn leaf(x:u64,b:bool)->u64{let n=await test::pending_once(x);let checked:bool=b;return n+x;}",
+            )],
+            14,
+            1,
+            0,
+            2,
+        ),
+        (
+            "async fn leaf(x:u64)->u64{if x>2{return await test::pending_once(x+1);}else{return 42;}}async fn main()->u64{return await leaf(3);}",
+            vec![],
+            4,
+            1,
+            0,
+            2,
+        ),
+        (
+            "async fn leaf(x:u64)->u64{if x>2{return await test::pending_once(x+1);}else{return 42;}}async fn main()->u64{return await leaf(1);}",
+            vec![],
+            42,
+            0,
+            0,
+            2,
+        ),
+        (
+            "async fn leaf(x:u64)->u64{let n=await test::pending_once(x);if n>2{return await test::pending_once(n+1);}else{return 42;}}async fn main()->u64{return await leaf(3);}",
+            vec![],
+            4,
+            2,
+            0,
+            3,
+        ),
+        (
+            "async fn leaf(x:u64)->u64{let n=await test::pending_once(x);if n>2{return await test::pending_once(n+1);}else{return 42;}}async fn main()->u64{return await leaf(1);}",
+            vec![],
+            42,
+            1,
+            0,
+            3,
+        ),
+        (
+            "async fn leaf(x:u64,b:bool)->u64{let n=await test::pending_once(x);let checked:bool=b;let m=await test::pending_once(n+2);return m+x;}async fn main()->u64{let mut x:u64=3;let mut b:bool=true;return await leaf(x,b);}",
+            vec![],
+            8,
+            2,
+            3,
+            3,
+        ),
+        (
+            "async fn leaf(x:u64)->u64{let x:u64=x+2;let n=await test::pending_once(x);return n;}async fn mid(x:u64)->u64{return await leaf(x+1);}async fn main()->u64{let x:u64=3;return await mid(x);}",
+            vec![],
+            6,
+            1,
+            0,
+            2,
+        ),
+    ] {
+        let (status, bytes) = output(&compiler, framed(source, &module));
+        assert_eq!(status, Value::U64(0), "{source}");
+        let bytes = bytes.unwrap();
+        wasmparser::Validator::new().validate_all(&bytes).unwrap();
+        let mut count = 0;
+        for p in Parser::new(0).parse_all(&bytes) {
+            match p.unwrap() {
+                Payload::CodeSectionEntry(body) => {
+                    count += 1;
+                    for op in body.get_operators_reader().unwrap() {
+                        if let Operator::Call { function_index } = op.unwrap() {
+                            assert!(function_index <= 1, "guest call retained");
+                        }
+                    }
+                }
+                Payload::MemorySection(_)
+                | Payload::GlobalSection(_)
+                | Payload::DataSection(_)
+                | Payload::TableSection(_) => panic!("hidden guest state"),
+                _ => {}
+            }
+        }
+        assert_eq!(count, bodies);
+        let a = load_bootstrap_artifact(bytes).unwrap();
+        let (v, r) = execute_with_report(&a, 100_000).unwrap();
+        assert_eq!(v, Value::U64(value), "{source}");
+        assert_eq!(
+            (r.pending, r.registrations, r.resumes),
+            (waits, waits, waits),
+            "{source}"
+        );
+        assert_eq!(
+            (r.saved_scalar_lanes, r.restored_scalar_lanes),
+            (caps, caps),
+            "{source}"
+        );
+    }
+}
+#[test]
+fn selfhost_named_leaf_sequence_preserves_traps_and_rejects_unsupported_mixed_scopes() {
+    use natk_core::{execute_with_report, load_bootstrap_artifact};
+    let compiler = compiler();
+    for source in [
+        "async fn leaf(x:u64)->u64{let n=await test::pending_once(x);return n;}async fn main()->u64{let x:u64=18446744073709551615;return await leaf(x+1);}",
+        "async fn leaf(x:u64)->u64{let n=await test::pending_once(x);let q=await test::pending_once(n+1);return q;}async fn main()->u64{return await leaf(18446744073709551615);}",
+        "async fn leaf(x:u64)->u64{let n=await test::pending_once(x);return n+1;}async fn main()->u64{return await leaf(18446744073709551615);}",
+        "async fn leaf(x:u64)->u64{if x>2{return await test::pending_once(x+1);}else{return 1;}}async fn main()->u64{return await leaf(18446744073709551615);}",
+    ] {
+        let (status, bytes) = output(&compiler, framed(source, &[]));
+        assert_eq!(status, Value::U64(0), "{source}");
+        let a = load_bootstrap_artifact(bytes.unwrap()).unwrap();
+        assert!(execute_with_report(&a, 100_000).is_err(), "{source}");
+    }
+    for source in [
+        "async fn leaf(x:u64)->u64{let n=await test::pending_once(x);return n;}async fn main()->u64{let leaf:u64=1;return await leaf(3);}",
+        "async fn leaf(x:u64)->u64{let n=await test::pending_once(x);return n+secret;}async fn main()->u64{let secret:u64=2;return await leaf(3);}",
+        "async fn leaf(x:u64)->u64{let n=await test::pending_once(x);return n;}async fn main()->u64{let n=await leaf(3);return n+1;}",
+        "async fn leaf(x:u64)->u64{let n=await test::pending_once(x);return n;}async fn main()->u64{let n=await test::pending_once(3);return await leaf(n);}",
+        "async fn leaf(x:u64)->u64{let n=await test::pending_once(x);return n;}async fn extra()->u64{return 1;}async fn main()->u64{return await leaf(3);}",
+        "async fn leaf(x:u64)->u64{let n=await test::pending_once(x);return n;}async fn main()->u64{return await leaf(true);}",
+        "async fn leaf(x:u64)->u64{if x>2{return await test::pending_once(x);}else{return false;}}async fn main()->u64{return await leaf(3);}",
+        "async fn leaf(x:u64)->u64{let n=await test::pending_once(x);return await leaf(n);}async fn main()->u64{return await leaf(3);}",
+        "async fn leaf(x:u64)->u64{let n=await test::pending_once(x);let q:str16=\"x\";return n;}async fn main()->u64{return await leaf(3);}",
+        "#[require(no_suspend)]async fn leaf(x:u64)->u64{let n=await test::pending_once(x);return n;}async fn main()->u64{return await leaf(3);}",
     ] {
         let (status, bytes) = output(&compiler, framed(source, &[]));
         assert_ne!(status, Value::U64(0), "{source}");
