@@ -1,0 +1,10 @@
+#[require(no_suspend,async_suspend,async_save,async_restore,async_state_transition)]
+async fn ready(x:u64)->u64{return x+1;}
+#[expect(no_suspend,async_save,async_restore)]
+async fn wait(x:u64)->u64{let p=await test::pending_once(x);return p;}
+async fn main()->u64 {
+    #[require(no_suspend,async_save,async_restore)] #[require_eliminated(call)] let a=await ready(2);
+    #[expect(no_suspend,async_save,async_restore)] #[require_eliminated(call)] let b=await wait(a);
+    #[require(no_suspend,async_save,async_restore)] #[require_eliminated(call)] let c=await ready(b);
+    return c;
+}

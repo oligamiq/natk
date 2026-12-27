@@ -1,6 +1,7 @@
 //! One genuine asynchronous interest with an explicit finite live-scalar
 //! continuation. This local-liveness slice supports sequential top-level
-//! awaited test operations in a straight-line u64 function. All
+//! awaited test operations and same-target two-Pending branch joins
+//! in a finite u64 function. All
 //! source statements go through the ordinary typed Body lowering. Unsupported
 //! effects/control-flow are errors, never fabricated Ready results.
 use super::*;
@@ -36,6 +37,147 @@ fn pending_let<'a, 'src>(statement: &'a Statement<'src>) -> Option<PendingBindin
         ty: ty.as_ref(),
         arguments: pending_test_arguments(operand)?,
     })
+}
+
+/// Both arms start the same primitive and define the same pre-existing
+/// mutable scalar. The chosen argument is the only branch-dependent value
+/// consumed before the single suspension; the branch itself need not survive.
+struct PendingBranchAssignment<'a, 'src> {
+    target: Spanned<&'src str>,
+    condition: &'a Spanned<Expr<'src>>,
+    yes: &'a [Spanned<Expr<'src>>],
+    no: &'a [Spanned<Expr<'src>>],
+}
+enum PendingSplit<'a, 'src> {
+    Let(PendingBinding<'a, 'src>),
+    Branch(PendingBranchAssignment<'a, 'src>),
+}
+fn branch_assignment<'a, 'src>(
+    block: &'a Block<'src>,
+) -> Option<(Spanned<&'src str>, &'a [Spanned<Expr<'src>>])> {
+    if block.tail.is_some() {
+        return None;
+    }
+    let [statement] = block.statements.as_slice() else {
+        return None;
+    };
+    let Statement::Assign { target, value } = &statement.value else {
+        return None;
+    };
+    let Expr::Name(name) = target.value else {
+        return None;
+    };
+    Some((
+        Spanned {
+            value: name,
+            span: target.span,
+        },
+        awaited_test(value)?,
+    ))
+}
+fn pending_branch_assignment<'a, 'src>(
+    statement: &'a Statement<'src>,
+) -> Option<PendingBranchAssignment<'a, 'src>> {
+    let Statement::If {
+        condition,
+        then_block,
+        otherwise: Some(other),
+    } = statement
+    else {
+        return None;
+    };
+    let Statement::Block(no) = &other.value else {
+        return None;
+    };
+    let (target, yes) = branch_assignment(&then_block.value)?;
+    let (other_target, no) = branch_assignment(&no.value)?;
+    if target.value != other_target.value {
+        return None;
+    }
+    Some(PendingBranchAssignment {
+        target,
+        condition,
+        yes,
+        no,
+    })
+}
+fn pending_split<'a, 'src>(statement: &'a Statement<'src>) -> Option<PendingSplit<'a, 'src>> {
+    pending_let(statement)
+        .map(PendingSplit::Let)
+        .or_else(|| pending_branch_assignment(statement).map(PendingSplit::Branch))
+}
+
+fn emit_branch_argument<'src>(
+    body: &mut Body<'src, '_>,
+    branch: &PendingBranchAssignment<'_, 'src>,
+) -> CResult<()> {
+    let binding = body.lookup(branch.target.value, branch.target.span)?;
+    require_type(branch.target.span, binding.ty, ScalarType::U64)?;
+    if !binding.mutable || binding.borrowed.is_some() {
+        return fail(
+            branch.target.span,
+            "Pending branch assignment requires an outer mutable u64",
+        );
+    }
+    let ([yes], [no]) = (branch.yes, branch.no) else {
+        return fail(
+            branch.condition.span,
+            "pending_once takes exactly one u64 in each branch",
+        );
+    };
+    let start = body.code.len();
+    body.expr(branch.condition, Some(ScalarType::Bool))?;
+    if body.active_transfers != 0 {
+        return fail(
+            branch.condition.span,
+            "borrow transfer must settle before branch",
+        );
+    }
+    let entry = body.scopes.clone();
+    body.push(I::If(BlockType::Result(ValType::I64)));
+    let then_start = body.code.len();
+    body.depth += 1;
+    body.expr(yes, Some(ScalarType::U64))?;
+    if body.active_transfers != 0 {
+        return fail(yes.span, "borrow transfer must settle before suspension");
+    }
+    let true_state = body.scopes.clone();
+    let then_end = body.code.len();
+    body.scopes = entry;
+    body.push(I::Else);
+    let else_start = body.code.len();
+    body.expr(no, Some(ScalarType::U64))?;
+    if body.active_transfers != 0 {
+        return fail(no.span, "borrow transfer must settle before suspension");
+    }
+    let else_end = body.code.len();
+    body.depth -= 1;
+    body.push(I::End);
+    if let Some(optimization::Constant::Bool(selected)) = optimization::constant(branch.condition) {
+        // Both arms were checked. A proven pure constant condition selects
+        // only one owner state and one argument code/origin range. Expressions
+        // cannot contain break/continue to the removed conditional.
+        if selected {
+            body.scopes = true_state;
+        }
+        let range = if selected {
+            then_start..then_end
+        } else {
+            else_start..else_end
+        };
+        let selected_origins: Vec<_> = body.origins.drain(range.clone()).collect();
+        let selected_code: Vec<_> = body.code.drain(range).collect();
+        body.code.truncate(start);
+        body.origins.truncate(start);
+        body.code.extend(selected_code);
+        body.origins.extend(selected_origins);
+    } else {
+        body.join_owners(&true_state, &body.scopes, branch.condition.span)?;
+        body.scopes = true_state;
+    }
+    // The selected argument remains on the operand stack and the caller
+    // emits precisely one common begin after the structured branch.
+    Ok(())
 }
 
 fn collect_reads<'src>(e: &Expr<'src>, live: &mut HashSet<&'src str>) {
@@ -140,6 +282,24 @@ fn suffix_live<'src>(
     // Backwards liveness over the exact supported control region. An assignment
     // kills the old value; its RHS still reads any needed preassignment values.
     for stmt in statements.iter().rev() {
+        if let Some(branch) = pending_branch_assignment(&stmt.value) {
+            // Both arms define the same local; it is only live before the
+            // branch if the condition or an argument actually reads it.
+            live.remove(branch.target.value);
+            collect_reads(&branch.condition.value, &mut live);
+            let selected = optimization::constant(branch.condition);
+            if selected != Some(optimization::Constant::Bool(false)) {
+                for arg in branch.yes {
+                    collect_reads(&arg.value, &mut live);
+                }
+            }
+            if selected != Some(optimization::Constant::Bool(true)) {
+                for arg in branch.no {
+                    collect_reads(&arg.value, &mut live);
+                }
+            }
+            continue;
+        }
         match &stmt.value {
             Statement::Let { name, value, .. } => {
                 live.remove(name.value);
@@ -340,7 +500,7 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
     let splits: Vec<_> = statements
         .iter()
         .enumerate()
-        .filter_map(|(i, s)| pending_let(&s.value).map(|_| i))
+        .filter_map(|(i, s)| pending_split(&s.value).map(|_| i))
         .collect();
     let branch = tail_branch(f);
     let direct = tail_expr(f).filter(|(_, e)| awaited_test(e).is_some());
@@ -457,17 +617,10 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
         let mut bodies = Vec::new();
         let mut begin = 0;
         for (stage, &split) in splits.iter().enumerate() {
-            let PendingBinding {
-                name: answer,
-                mutable,
-                ty,
-                arguments,
-            } = pending_let(&statements[split].value).unwrap();
-            if let Some(t) = ty {
-                require_type(t.span, scalar(t, &enums)?, ScalarType::U64)?;
-            }
-            let [arg] = arguments else {
-                return fail(statements[split].span, "pending_once takes exactly one u64");
+            let plan = pending_split(&statements[split].value).unwrap();
+            let (answer, mutable, assignment) = match &plan {
+                PendingSplit::Let(p) => (p.name, p.mutable, false),
+                PendingSplit::Branch(p) => (&p.target, true, true),
             };
             for stmt in &statements[begin..split] {
                 match &stmt.value {
@@ -481,11 +634,22 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
                 }
                 body.stmt(stmt)?;
             }
-            if body.scopes[0].contains_key(answer.value) {
-                return fail(answer.span, "duplicate binding in the same scope");
-            }
             body.push(I::I64Const(1));
-            body.expr(arg, Some(ScalarType::U64))?;
+            match &plan {
+                PendingSplit::Let(p) => {
+                    if let Some(t) = p.ty {
+                        require_type(t.span, scalar(t, &enums)?, ScalarType::U64)?;
+                    }
+                    let [arg] = p.arguments else {
+                        return fail(statements[split].span, "pending_once takes exactly one u64");
+                    };
+                    if body.scopes[0].contains_key(answer.value) {
+                        return fail(answer.span, "duplicate binding in the same scope");
+                    }
+                    body.expr(arg, Some(ScalarType::U64))?;
+                }
+                PendingSplit::Branch(p) => emit_branch_argument(&mut body, p)?,
+            }
             let mut bindings: Vec<_> = body.scopes[0].iter().map(|(&name, &b)| (name, b)).collect();
             bindings.sort_by_key(|(_, b)| b.index);
             for (_, b) in &bindings {
@@ -502,7 +666,12 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
             if body.active_transfers != 0 {
                 return fail(item_span, "borrow transfer must settle before suspension");
             }
-            let live = suffix_live(&statements[split + 1..], f.body.value.tail.as_deref())?;
+            let mut live = suffix_live(&statements[split + 1..], f.body.value.tail.as_deref())?;
+            if assignment {
+                // The resumed operation defines the old local unconditionally.
+                // Keep its declaration metadata, never park its previous value.
+                live.remove(answer.value);
+            }
             let captures: Vec<_> = bindings
                 .iter()
                 .copied()
@@ -561,20 +730,25 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
                     Binding { index, ..b },
                 )?;
             }
-            let idx = body.fresh_local(ScalarType::U64);
             body.push(I::LocalGet(0));
             body.push(I::Call(1));
-            body.push(I::LocalSet(idx));
-            body.bind(
-                answer,
-                Binding {
-                    index: idx,
-                    ty: ScalarType::U64,
-                    mutable,
-                    moved: false,
-                    borrowed: None,
-                },
-            )?;
+            if assignment {
+                let binding = body.lookup(answer.value, answer.span)?;
+                body.store(binding.index, binding.ty);
+            } else {
+                let idx = body.fresh_local(ScalarType::U64);
+                body.push(I::LocalSet(idx));
+                body.bind(
+                    answer,
+                    Binding {
+                        index: idx,
+                        ty: ScalarType::U64,
+                        mutable,
+                        moved: false,
+                        borrowed: None,
+                    },
+                )?;
+            }
             begin = split + 1;
         }
         let optional_final = branch.as_ref().is_some_and(|b| b.optional);

@@ -44,3 +44,56 @@ fn actual_authorized_input_owner_survives_pending_and_settles_after_resume() {
     assert!(compile(&SOURCE.replace("release(input);", "")).is_err());
     assert!(compile(&SOURCE.replace("release(input);", "release(input);release(input);")).is_err());
 }
+
+#[test]
+fn input_helpers_are_not_mistaken_for_continuation_bodies() {
+    use natk_core::OptimizationStatus::{Retained, Verified};
+    use wasmparser::{Operator, Parser, Payload};
+    let marked = SOURCE.replace(
+        "async fn main",
+        "#[expect(async_save,async_restore,no_suspend)] #[require(guest_memory)] async fn main",
+    );
+    let artifact = compile(&marked).unwrap();
+    verify_artifact(&artifact).unwrap();
+    let mut bodies = Vec::new();
+    for payload in Parser::new(0).parse_all(artifact.wasm()) {
+        if let Payload::CodeSectionEntry(body) = payload.unwrap() {
+            bodies.push(body);
+        }
+    }
+    assert!(bodies.len() > 2); // ordinary source helpers precede continuation
+    let mut actual = Vec::new();
+    for (i, body) in bodies.iter().rev().take(2).rev().enumerate() {
+        let mut reader = body.get_operators_reader().unwrap();
+        let mut begun = false;
+        while !reader.eof() {
+            let pos = reader.original_position();
+            let op = reader.read().unwrap();
+            let range = pos..reader.original_position();
+            match (i, op) {
+                (0, Operator::Call { function_index: 0 }) => {
+                    begun = true;
+                    actual.push(("no_suspend", range));
+                }
+                (0, Operator::LocalGet { .. }) if begun => actual.push(("async_save", range)),
+                (1, Operator::LocalGet { local_index: 1 | 2 }) => {
+                    actual.push(("async_restore", range))
+                }
+                _ => {}
+            }
+        }
+    }
+    for evidence in artifact.optimization_report() {
+        if evidence.property == "guest_memory" {
+            assert_eq!(evidence.status, Verified);
+        } else {
+            assert_eq!(evidence.status, Retained);
+            assert!(
+                actual
+                    .iter()
+                    .any(|(property, range)| *property == evidence.property
+                        && evidence.byte_ranges.contains(range))
+            );
+        }
+    }
+}

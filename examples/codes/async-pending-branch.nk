@@ -1,0 +1,11 @@
+async fn main()->u64{
+    let keep:u64=5;
+    let mut answer:u64=99;
+    let choice:u64=await test::pending_once(1);
+    if choice==1 {
+        answer=await test::pending_once(37);
+    } else {
+        answer=await test::pending_once(7);
+    }
+    return answer+keep;
+}

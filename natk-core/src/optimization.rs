@@ -655,12 +655,12 @@ pub(super) fn verify(
 /// mapping. Preserve assertions separately, and fail closed after actual
 /// target verification; the warning form remains nonfatal.
 pub(super) struct OpaqueRequest {
-    function: String,
-    property: String,
-    required: bool,
-    span: Span,
-    scope: Span,
-    whole_function: bool,
+    pub(super) function: String,
+    pub(super) property: String,
+    pub(super) required: bool,
+    pub(super) span: Span,
+    pub(super) scope: Span,
+    pub(super) whole_function: bool,
 }
 fn is_assertion(name: &str) -> bool {
     matches!(
@@ -702,24 +702,27 @@ pub(super) fn effect_source<'a, 'b>(
         out: &mut Vec<OpaqueRequest>,
     ) -> CResult<()> {
         for stmt in &mut b.statements {
-            statement(&mut stmt.value, function, out)?;
+            statement(stmt, function, out)?;
         }
         Ok(())
     }
     fn statement<'a>(
-        s: &mut Statement<'a>,
+        s: &mut Spanned<Statement<'a>>,
         function: &'a str,
         out: &mut Vec<OpaqueRequest>,
     ) -> CResult<()> {
-        match s {
+        match &mut s.value {
             Statement::Attributed {
                 attributes,
                 statement: inner,
             } => {
+                // Normalize the source span of the surviving statement,
+                // not the attribute wrapper. Nested assertions refer to the
+                // same checked statement after all wrappers are removed.
+                statement(inner, function, out)?;
                 extract(attributes, function, inner.span, false, out)?;
-                statement(&mut inner.value, function, out)?;
                 if attributes.is_empty() {
-                    *s = inner.value.clone();
+                    *s = (**inner).clone();
                 }
             }
             Statement::If {
@@ -729,7 +732,7 @@ pub(super) fn effect_source<'a, 'b>(
             } => {
                 block(&mut then_block.value, function, out)?;
                 if let Some(other) = otherwise {
-                    statement(&mut other.value, function, out)?;
+                    statement(other, function, out)?;
                 }
             }
             Statement::While { body, .. } | Statement::Block(body) => {
@@ -1076,9 +1079,16 @@ pub(super) fn verify_effect_backend(
     host: Option<HostKind>,
     transitive_functions: &[&str],
     fused_tail_scopes: &[(&str, Span)],
+    inline_proofs: &[Option<OptimizationEvidence>],
 ) -> CResult<Vec<OptimizationEvidence>> {
     if requests.is_empty() {
         return Ok(Vec::new());
+    }
+    if !inline_proofs.is_empty() && inline_proofs.len() != requests.len() {
+        return fail(
+            (0..0).into(),
+            "inline final-artifact evidence/request count mismatch",
+        );
     }
     // Caller independently verified exactly this restricted final ABI. These facts
     // refer to its emitted guest instructions/canonical sections, not host internals.
@@ -1106,15 +1116,43 @@ pub(super) fn verify_effect_backend(
         "{target} final artifact is validated but this source scope has no proven source-operation provenance"
     );
     let mut report = Vec::new();
-    for OpaqueRequest {
-        function,
-        property,
-        required,
-        span,
-        scope,
-        whole_function,
-    } in requests
+    for (
+        request_index,
+        OpaqueRequest {
+            function,
+            property,
+            required,
+            span,
+            scope,
+            whole_function,
+        },
+    ) in requests.into_iter().enumerate()
     {
+        if let Some(proof) = inline_proofs.get(request_index).and_then(Option::as_ref) {
+            if proof.property != property
+                || proof.function != function
+                || proof.required != required
+                || proof.scope_span != scope
+                || proof.source_span != span
+                || proof.target != target
+            {
+                return fail(
+                    span,
+                    "inline final-artifact evidence/request identity mismatch",
+                );
+            }
+            if required && proof.status != OptimizationStatus::Verified {
+                return Err(effect_requirement_error(
+                    span,
+                    &function,
+                    &property,
+                    proof.status,
+                    proof.witness.as_deref(),
+                ));
+            }
+            report.push(proof.clone());
+            continue;
+        }
         let entry_scope = whole_function
             && (function == "main" || transitive_functions.contains(&function.as_str()));
         let fused_local_call = property == "call"
@@ -1207,19 +1245,13 @@ pub(super) fn verify_effect_backend(
             )
         };
         if required && status != OptimizationStatus::Verified {
-            return Err(Diagnostic {
-                phase: Phase::Verify,
+            return Err(effect_requirement_error(
                 span,
-                message: format!(
-                    "optimization requirement {property}: {} in {function}: {}",
-                    if status == OptimizationStatus::Retained {
-                        "retained"
-                    } else {
-                        "unknown"
-                    },
-                    witness.as_deref().unwrap_or("unknown")
-                ),
-            });
+                &function,
+                &property,
+                status,
+                witness.as_deref(),
+            ));
         }
         report.push(OptimizationEvidence {
             property,
@@ -1236,4 +1268,26 @@ pub(super) fn verify_effect_backend(
         });
     }
     Ok(report)
+}
+
+fn effect_requirement_error(
+    span: Span,
+    function: &str,
+    property: &str,
+    status: OptimizationStatus,
+    witness: Option<&str>,
+) -> Diagnostic {
+    Diagnostic {
+        phase: Phase::Verify,
+        span,
+        message: format!(
+            "optimization requirement {property}: {} in {function}: {}",
+            if status == OptimizationStatus::Retained {
+                "retained"
+            } else {
+                "unknown"
+            },
+            witness.unwrap_or("unknown")
+        ),
+    }
 }

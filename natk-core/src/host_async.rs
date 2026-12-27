@@ -71,8 +71,19 @@ mod inline;
 mod input_support;
 #[path = "host_pending.rs"]
 mod pending;
-pub(super) fn try_lower_inline(module: &crate::Module) -> Option<CResult<Artifact>> {
+pub(super) use inline::InlineTrace;
+pub(super) fn try_lower_inline<'src>(
+    module: &crate::Module<'src>,
+) -> Option<CResult<(Artifact, InlineTrace<'src>)>> {
     inline::try_lower(module)
+}
+pub(super) fn verify_inline_trace(
+    bytes: &[u8],
+    trace: &InlineTrace<'_>,
+    requests: &[optimization::OpaqueRequest],
+    target: &str,
+) -> CResult<Vec<Option<OptimizationEvidence>>> {
+    inline::verify_trace(bytes, trace, requests, target)
 }
 pub(super) fn try_lower_slice(module: &crate::Module<'_>) -> Option<CResult<Artifact>> {
     pending::try_lower(module)

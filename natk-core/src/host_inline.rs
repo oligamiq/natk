@@ -9,12 +9,14 @@
 //! rather than being inferred or silently erased.
 use super::*;
 use std::collections::HashSet;
+use std::ops::Range;
 
 const MAX_LIVE: usize = 16;
 
 type Scopes<'src> = Vec<HashMap<&'src str, Binding>>;
 type Live<'src> = HashSet<&'src str>;
 
+#[derive(Clone, Copy)]
 enum Await<'a, 'src> {
     Test(&'a [Spanned<Expr<'src>>]),
     Named(&'src str, &'a [Spanned<Expr<'src>>]),
@@ -148,6 +150,39 @@ struct Frozen<'src> {
     live: Live<'src>,
     result: Option<ScalarType>,
 }
+// Points use the actual lowering's instruction origin counters, which are
+// reset per continuation body. Origins survive final local-index compaction
+// and closed expression folding; proof is mapped from the independently
+// parsed final binary, never from textual source names or guessed op counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Point {
+    stage: usize,
+    id: usize,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScopeKind {
+    WholeFunction,
+    NamedAwait,
+    TestAwait,
+    Ordinary,
+}
+#[derive(Debug)]
+struct EmittedScope<'src> {
+    function: &'src str,
+    source: Span,
+    kind: ScopeKind,
+    start: Point,
+    end: Point,
+}
+#[derive(Default, Debug)]
+pub(crate) struct InlineTrace<'src> {
+    // Actual final origin IDs in operator order, one row per Wasm body.
+    ids: Vec<Vec<usize>>,
+    // Every invocation, including repeated expansion of the same source site.
+    scopes: Vec<EmittedScope<'src>>,
+    // Actual lowered begin/resume origin IDs, one pair per suspension.
+    suspensions: Vec<(Point, Point)>,
+}
 struct Inline<'src, 'sig> {
     body: Body<'src, 'sig>,
     functions: &'sig HashMap<&'src str, &'sig Function<'src>>,
@@ -157,6 +192,7 @@ struct Inline<'src, 'sig> {
     widths: [u8; MAX_PENDING_STAGES],
     masks: [u16; MAX_PENDING_STAGES],
     bodies: Vec<wasm_encoder::Function>,
+    trace: InlineTrace<'src>,
 }
 
 // A lexical name resolves to the innermost binding of its own frame only.
@@ -195,6 +231,29 @@ fn remap_scopes<'src>(
 }
 
 impl<'src, 'sig> Inline<'src, 'sig> {
+    fn point(&self) -> Point {
+        Point {
+            stage: self.bodies.len(),
+            id: self.body.next_origin,
+        }
+    }
+    fn record_scope(
+        &mut self,
+        function: &Function<'src>,
+        source: Span,
+        kind: ScopeKind,
+        start: Point,
+    ) {
+        let end = self.point();
+        self.trace.scopes.push(EmittedScope {
+            function: function.name.value,
+            source,
+            kind,
+            start,
+            end,
+        });
+    }
+
     fn suspend(&mut self, arg: &Spanned<Expr<'src>>, live: &Live<'src>) -> CResult<ScalarType> {
         let stage = self.bodies.len();
         if stage >= MAX_PENDING_STAGES {
@@ -240,6 +299,7 @@ impl<'src, 'sig> Inline<'src, 'sig> {
                 self.masks[stage] |= 1 << idx;
             }
         }
+        let begin = self.point();
         self.body.push(I::Call(0));
         let mut captured = HashMap::new();
         let mut offset = 1;
@@ -258,9 +318,16 @@ impl<'src, 'sig> Inline<'src, 'sig> {
         remap_scopes(&mut current, &mut resumed, &captured);
         resumed.scopes = current;
         resumed.push(I::LocalGet(0));
+        let resume = Point {
+            stage: stage + 1,
+            id: resumed.next_origin,
+        };
         resumed.push(I::Call(1)); // settle generation before user continuation
         let finished = std::mem::replace(&mut self.body, resumed);
-        self.bodies.push(finished.finish());
+        let (wasm, trace) = finished.finish_traced();
+        self.bodies.push(wasm);
+        self.trace.ids.push(trace.ids);
+        self.trace.suspensions.push((begin, resume));
         Ok(ScalarType::U64)
     }
 
@@ -353,6 +420,7 @@ impl<'src, 'sig> Inline<'src, 'sig> {
     }
 
     fn function(&mut self, f: &Function<'src>) -> CResult<ScalarType> {
+        let invocation = self.point();
         let result = result_type(f)?;
         let statements = &f.body.value.statements;
         let (prefix, terminal) = if let Some(tail) = f.body.value.tail.as_deref() {
@@ -383,6 +451,11 @@ impl<'src, 'sig> Inline<'src, 'sig> {
                 // Arguments are evaluated before parking. The destination
                 // does not exist until the called operation returns.
                 live.remove(name.value);
+                let start = self.point();
+                let kind = match operation {
+                    Await::Named(..) => ScopeKind::NamedAwait,
+                    Await::Test(_) => ScopeKind::TestAwait,
+                };
                 let actual = self.await_value(operation, live, value.span)?;
                 if let Some(ty) = ty {
                     require_type(ty.span, actual, copy_scalar(ty)?)?;
@@ -399,19 +472,38 @@ impl<'src, 'sig> Inline<'src, 'sig> {
                         borrowed: None,
                     },
                 )?;
+                self.record_scope(f, statement.span, kind, start);
             } else {
                 match &statement.value {
                     Statement::Let { .. } | Statement::Assign { .. } | Statement::Expr(_) => {
+                        let start = self.point();
                         self.body.stmt(statement)?;
+                        self.record_scope(f, statement.span, ScopeKind::Ordinary, start);
                     }
                     _ => return fail(statement.span, "unsupported non-tail async control region"),
                 }
             }
         }
         let actual = if let Some(operation) = awaited(terminal) {
-            self.await_value(operation, Live::new(), terminal.span)?
+            let start = self.point();
+            let kind = match operation {
+                Await::Named(..) => ScopeKind::NamedAwait,
+                Await::Test(_) => ScopeKind::TestAwait,
+            };
+            let actual = self.await_value(operation, Live::new(), terminal.span)?;
+            // Trailing expressions have no statement annotation; a terminal
+            // return statement does. Its source scope includes the return.
+            if let Some(statement) = statements.get(prefix) {
+                self.record_scope(f, statement.span, kind, start);
+            }
+            actual
         } else {
-            self.body.expr(terminal, Some(result))?
+            let start = self.point();
+            let actual = self.body.expr(terminal, Some(result))?;
+            if let Some(statement) = statements.get(prefix) {
+                self.record_scope(f, statement.span, ScopeKind::Ordinary, start);
+            }
+            actual
         };
         require_type(terminal.span, actual, result)?;
         self.body.no_live_owned(f.body.span)?;
@@ -426,11 +518,14 @@ impl<'src, 'sig> Inline<'src, 'sig> {
                 "unsupported reachable Pending after inline expansion",
             );
         }
+        self.record_scope(f, f.body.span, ScopeKind::WholeFunction, invocation);
         Ok(actual)
     }
 }
 
-pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>> {
+pub(super) fn try_lower<'src>(
+    module: &crate::Module<'src>,
+) -> Option<CResult<(Artifact, InlineTrace<'src>)>> {
     // Leave the existing Ready/tail and direct Pending paths responsible for
     // their prior source subsets. Select only a named let-await plus actual
     // test Pending in an ordinary function declaration bundle.
@@ -488,6 +583,7 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
             widths: [0; MAX_PENDING_STAGES],
             masks: [0; MAX_PENDING_STAGES],
             bodies: Vec::new(),
+            trace: InlineTrace::default(),
         };
         inline.function(root)?;
         if inline.used.len() != functions.len() {
@@ -505,7 +601,9 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
         }
         let widths = inline.widths;
         let bools = inline.masks;
-        inline.bodies.push(inline.body.finish());
+        let (body, terminal_trace) = inline.body.finish_traced();
+        inline.bodies.push(body);
+        inline.trace.ids.push(terminal_trace.ids);
         let mut types = TypeSection::new();
         let i = ValType::I64;
         types.ty().function([i], [i]);
@@ -546,19 +644,362 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
             .section(&functions)
             .section(&exports)
             .section(&code);
-        Ok(Artifact {
-            wasm: module.finish(),
-            entry_type: ScalarType::U64,
-            host: HostKind::PendingSequence {
-                count: count as u8,
-                widths,
-                bools,
-                optional_final: false,
-                input: false,
-                helpers: 0,
-                inline_non_tail: true,
+        Ok((
+            Artifact {
+                wasm: module.finish(),
+                entry_type: ScalarType::U64,
+                host: HostKind::PendingSequence {
+                    count: count as u8,
+                    widths,
+                    bools,
+                    optional_final: false,
+                    input: false,
+                    helpers: 0,
+                    inline_non_tail: true,
+                },
+                optimization: vec![],
             },
-            optimization: vec![],
-        })
+            inline.trace,
+        ))
     })())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FinalEffect {
+    None,
+    Begin,
+    Resume,
+}
+struct FinalOperator {
+    point: Point,
+    range: Range<usize>,
+    effect: FinalEffect,
+}
+fn contains(scope: &EmittedScope<'_>, point: Point) -> bool {
+    scope.start <= point && point < scope.end
+}
+fn proof_error(message: impl Into<String>) -> Diagnostic {
+    Diagnostic {
+        phase: Phase::Verify,
+        span: (0..0).into(),
+        message: message.into(),
+    }
+}
+fn merge_ranges(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    ranges.sort_unstable_by_key(|r| (r.start, r.end));
+    let mut merged: Vec<Range<usize>> = Vec::new();
+    for r in ranges {
+        if let Some(last) = merged.last_mut().filter(|last| last.end >= r.start) {
+            last.end = last.end.max(r.end);
+        } else {
+            merged.push(r);
+        }
+    }
+    merged
+}
+
+/// Called only after independent artifact validation (strict memoryless
+/// operators/types and exact sequence ABI). Match the actual final operator
+/// stream to the origin IDs captured by ordinary Body lowering. No call
+/// absence is inferred just because a source function's name disappeared.
+pub(super) fn verify_trace(
+    bytes: &[u8],
+    trace: &InlineTrace<'_>,
+    requests: &[optimization::OpaqueRequest],
+    target: &str,
+) -> CResult<Vec<Option<OptimizationEvidence>>> {
+    use wasmparser::{Operator, Parser, Payload, TypeRef};
+    if requests.is_empty() {
+        return Ok(Vec::new());
+    }
+    let count = trace.suspensions.len();
+    if count == 0 || count > MAX_PENDING_STAGES || trace.ids.len() != count + 1 {
+        return Err(proof_error("invalid emitted inline stage count"));
+    }
+    let mut operators = Vec::new();
+    let mut imports = Vec::new();
+    let mut stage = 0;
+    for payload in Parser::new(0).parse_all(bytes) {
+        match payload.map_err(|e| proof_error(e.to_string()))? {
+            Payload::ImportSection(section) => {
+                for imp in section.into_imports() {
+                    let imp = imp.map_err(|e| proof_error(e.to_string()))?;
+                    if !matches!(imp.ty, TypeRef::Func(_)) {
+                        return Err(proof_error("inline proof requires function imports"));
+                    }
+                    imports.push((imp.module, imp.name));
+                }
+            }
+            Payload::CodeSectionEntry(body) => {
+                let ids = trace
+                    .ids
+                    .get(stage)
+                    .ok_or_else(|| proof_error("missing inline body origin trace"))?;
+                let mut reader = body
+                    .get_operators_reader()
+                    .map_err(|e| proof_error(e.to_string()))?;
+                let mut unique = HashSet::new();
+                let mut began = None;
+                let mut resumed = None;
+                for &id in ids {
+                    if !unique.insert(id) {
+                        return Err(proof_error("duplicate final inline instruction origin"));
+                    }
+                    let point = Point { stage, id };
+                    let start = reader.original_position();
+                    let op = reader.read().map_err(|e| proof_error(e.to_string()))?;
+                    let effect = match op {
+                        Operator::Call { function_index: 0 } => {
+                            if began.replace(point).is_some() {
+                                return Err(proof_error(
+                                    "multiple actual begin calls in one inline stage",
+                                ));
+                            }
+                            FinalEffect::Begin
+                        }
+                        Operator::Call { function_index: 1 } => {
+                            if resumed.replace(point).is_some() || began.is_some() {
+                                return Err(proof_error("invalid actual inline resume ordering"));
+                            }
+                            FinalEffect::Resume
+                        }
+                        Operator::Call { .. }
+                        | Operator::CallIndirect { .. }
+                        | Operator::ReturnCall { .. }
+                        | Operator::ReturnCallIndirect { .. }
+                        | Operator::CallRef { .. }
+                        | Operator::ReturnCallRef { .. } => {
+                            return Err(proof_error(
+                                "unexpected residual guest call in inline artifact",
+                            ));
+                        }
+                        _ => FinalEffect::None,
+                    };
+                    operators.push(FinalOperator {
+                        point,
+                        range: start..reader.original_position(),
+                        effect,
+                    });
+                }
+                if !reader.eof() {
+                    return Err(proof_error(
+                        "final inline instruction trace length mismatch",
+                    ));
+                }
+                let wanted_begin = trace.suspensions.get(stage).map(|s| s.0);
+                let wanted_resume = stage
+                    .checked_sub(1)
+                    .and_then(|i| trace.suspensions.get(i))
+                    .map(|s| s.1);
+                if began != wanted_begin || resumed != wanted_resume {
+                    return Err(proof_error(
+                        "final inline continuation calls differ from emitted trace",
+                    ));
+                }
+                stage += 1;
+            }
+            _ => {}
+        }
+    }
+    if imports != [(ABI, "begin"), (ABI, "resume")] || stage != trace.ids.len() {
+        return Err(proof_error("final inline ABI/trace mismatch"));
+    }
+    // Ensure every recorded invocation/await begins and ends inside actual
+    // final stage bounds, and encloses complete begin/resume pairs. A Ready
+    // helper can share a Wasm body with an unrelated begin or resume but its
+    // own exact origin interval must exclude both.
+    let max_ids: Vec<_> = trace
+        .ids
+        .iter()
+        .map(|ids| ids.iter().max().copied())
+        .collect();
+    for scope in &trace.scopes {
+        let valid_point = |p: Point| {
+            max_ids
+                .get(p.stage)
+                .and_then(|id| *id)
+                .is_some_and(|id| p.id <= id + 1)
+        };
+        if !valid_point(scope.start)
+            || !valid_point(scope.end)
+            || scope.start > scope.end
+            || (scope.start == scope.end && scope.kind != ScopeKind::Ordinary)
+        {
+            return Err(proof_error("invalid inline source scope origin interval"));
+        }
+        let expected = scope.end.stage - scope.start.stage;
+        let begins = trace
+            .suspensions
+            .iter()
+            .filter(|s| contains(scope, s.0))
+            .count();
+        let resumes = trace
+            .suspensions
+            .iter()
+            .filter(|s| contains(scope, s.1))
+            .count();
+        if begins != expected || resumes != expected {
+            return Err(proof_error(
+                "inline source scope crosses an unmatched continuation",
+            ));
+        }
+        if scope.kind == ScopeKind::TestAwait && expected != 1 {
+            return Err(proof_error(
+                "direct inline Pending scope has no unique final interest",
+            ));
+        }
+    }
+
+    let mut proofs = Vec::with_capacity(requests.len());
+    for request in requests {
+        let matches: Vec<_> = trace
+            .scopes
+            .iter()
+            .filter(|scope| {
+                scope.function == request.function
+                    && scope.source == request.scope
+                    && (scope.kind == ScopeKind::WholeFunction) == request.whole_function
+            })
+            .collect();
+        if matches.is_empty() {
+            proofs.push(None);
+            continue;
+        }
+        let kind = matches[0].kind;
+        if matches.iter().any(|m| m.kind != kind) {
+            return Err(proof_error("inconsistent inline source scope kind"));
+        }
+        let call = request.property == "call";
+        let effect = match request.property.as_str() {
+            "no_suspend" | "async_suspend" | "async_save" | "async_state_transition" => {
+                Some(FinalEffect::Begin)
+            }
+            "async_restore" => Some(FinalEffect::Resume),
+            _ => None,
+        };
+        // A function-level call assertion describes more than one source
+        // boundary; only an exact local awaited statement is certified here.
+        // Never infer computation/alloc/copy elimination from inlining.
+        if (call && !matches!(kind, ScopeKind::NamedAwait | ScopeKind::TestAwait))
+            || (!call && effect.is_none())
+        {
+            proofs.push(None);
+            continue;
+        }
+        let selected: Vec<_> = operators
+            .iter()
+            .filter(|op| matches.iter().any(|scope| contains(scope, op.point)))
+            .collect();
+        if selected.is_empty() {
+            proofs.push(None);
+            continue;
+        }
+        let retained: Vec<_> = if call {
+            if kind == ScopeKind::TestAwait {
+                selected
+                    .iter()
+                    .filter(|op| op.effect == FinalEffect::Begin)
+                    .map(|op| op.range.clone())
+                    .collect()
+            } else {
+                // Actual named boundary expanded without a defined Wasm call.
+                // Real host begin/resume in nested code are still present.
+                vec![]
+            }
+        } else {
+            selected
+                .iter()
+                .filter(|op| Some(op.effect) == effect)
+                .map(|op| op.range.clone())
+                .collect()
+        };
+        let is_retained = !retained.is_empty();
+        let (ranges, witness) = if is_retained {
+            let locations = retained
+                .iter()
+                .map(|r| format!("{}..{}", r.start, r.end))
+                .collect::<Vec<_>>()
+                .join(", ");
+            (
+                retained,
+                Some(format!(
+                    "actual inline {} at Wasm bytes {locations}",
+                    if effect == Some(FinalEffect::Resume) {
+                        "resume/restore"
+                    } else {
+                        "begin/Pending"
+                    }
+                )),
+            )
+        } else {
+            (
+                selected.iter().map(|op| op.range.clone()).collect(),
+                if call {
+                    Some("source-local named await boundary fused; transitive host interests and computation are not eliminated".into())
+                } else {
+                    Some("all actual invocations of this source scope have no corresponding Pending transition".into())
+                },
+            )
+        };
+        proofs.push(Some(OptimizationEvidence {
+            property: request.property.clone(),
+            required: request.required,
+            status: if is_retained {
+                OptimizationStatus::Retained
+            } else {
+                OptimizationStatus::Verified
+            },
+            function: request.function.clone(),
+            function_index: None,
+            source_span: request.span,
+            scope_span: request.scope,
+            target: target.into(),
+            module_wide_proof: false,
+            byte_ranges: merge_ranges(ranges),
+            witness,
+        }));
+    }
+    Ok(proofs)
+}
+
+#[cfg(test)]
+mod trace_tests {
+    use super::*;
+
+    #[test]
+    fn final_inline_proof_rejects_mismatched_origins_or_suspension_points() {
+        let module = crate::parse(
+            "async fn leaf(x:u64)->u64{return await test::pending_once(x);}\
+             async fn main()->u64{let n:u64=await leaf(1);return n+1;}",
+        )
+        .unwrap();
+        let (artifact, mut trace) = try_lower(&module).unwrap().unwrap();
+        verify_artifact(&artifact).unwrap();
+        let scope = trace
+            .scopes
+            .iter()
+            .find(|s| s.function == "main" && s.kind == ScopeKind::WholeFunction)
+            .unwrap()
+            .source;
+        let request = optimization::OpaqueRequest {
+            function: "main".into(),
+            property: "no_suspend".into(),
+            required: false,
+            span: scope,
+            scope,
+            whole_function: true,
+        };
+        let requests = [request];
+        let proof = verify_trace(artifact.wasm(), &trace, &requests, "test").unwrap();
+        assert_eq!(
+            proof[0].as_ref().unwrap().status,
+            OptimizationStatus::Retained
+        );
+        let old = trace.suspensions[0].0;
+        trace.suspensions[0].0.id += 1;
+        assert!(verify_trace(artifact.wasm(), &trace, &requests, "test").is_err());
+        trace.suspensions[0].0 = old;
+        trace.ids[0].pop();
+        assert!(verify_trace(artifact.wasm(), &trace, &requests, "test").is_err());
+    }
 }

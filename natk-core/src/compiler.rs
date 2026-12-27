@@ -2108,8 +2108,16 @@ fn compile_module(
     // annotations must become explicit Unknown reports, never disappear.
     let (effect_module, opaque) = optimization::effect_source(module).map_err(|e| vec![e])?;
     let input_mode=module.items.iter().any(|i|matches!(&i.value,Item::Host(h) if h.attributes.iter().any(|a|a.value.name.value=="host"&&a.value.arguments.first().is_some_and(|p|host_input::primitive(p.value)||storage_primitive(p.value)||p.value=="block_publish"))));
+    let mut inline_trace = None;
     let mut artifact = match host_async::try_lower(&effect_module)
-        .or_else(|| host_async::try_lower_inline(&effect_module))
+        .or_else(|| {
+            host_async::try_lower_inline(&effect_module).map(|r| {
+                r.map(|(artifact, trace)| {
+                    inline_trace = Some(trace);
+                    artifact
+                })
+            })
+        })
         .or_else(|| host_async::try_lower_slice(&effect_module))
         .or_else(|| {
             if input_mode {
@@ -2166,6 +2174,12 @@ fn compile_module(
         } else {
             vec![]
         };
+        let inline_proofs = if let Some(trace) = inline_trace {
+            host_async::verify_inline_trace(artifact.wasm(), &trace, &opaque, "Core explicit-host")
+                .map_err(|e| vec![e])?
+        } else {
+            vec![]
+        };
         artifact.optimization = optimization::verify_effect_backend(
             opaque,
             artifact.wasm(),
@@ -2173,6 +2187,7 @@ fn compile_module(
             Some(artifact.host),
             &transitive,
             &fused,
+            &inline_proofs,
         )
         .map_err(|e| vec![e])?;
     }
