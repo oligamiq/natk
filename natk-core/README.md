@@ -1383,3 +1383,13 @@ Fifteen independent source samples compiled identically and executed
 at each stage, including 242-byte single-stage and 299-byte sequential
 rematerialization examples (each result 43, zero scalar lanes).
 The seven negative samples were rejected without publishing.
+
+Rust straight-line sequential Pending now reconstructs a proven
+immutable scalar only in the resumed source region that may read it,
+including the next awaited argument. Dynamic captures still have full
+future-suffix liveness. For non-tail inline expansion, known values are
+deferred at resume and materialized before the first actual read in
+their visible lexical frame; a frozen caller's known value is not
+rebuilt inside an unrelated intervening callee. The final byte tests
+verify absent intermediate constants and actual later reconstruction,
+without skipping the original initializer or the real host interest.

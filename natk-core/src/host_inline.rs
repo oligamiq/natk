@@ -18,7 +18,7 @@ mod extra_proof;
 const MAX_LIVE: usize = 16;
 
 type Scopes<'src> = Vec<HashMap<&'src str, Binding>>;
-use super::liveness::{Live, suffix_live};
+use super::liveness::{Live, collect_reads, suffix_live};
 
 #[derive(Clone, Copy)]
 enum Await<'a, 'src> {
@@ -190,6 +190,9 @@ struct Inline<'src, 'sig> {
     // Body-local scalar identity, never a source name (nested or shadowed
     // callers may have distinct bindings with the same spelling).
     known: HashMap<u32, optimization::Constant>,
+    // Known locals reconstructed lazily on the first actual source region
+    // that may read them. The slot is compile-time metadata only.
+    deferred: HashSet<u32>,
     frozen: Vec<Frozen<'src>>,
     active: HashSet<&'src str>,
     used: HashSet<&'src str>,
@@ -324,6 +327,38 @@ impl<'src, 'sig> Inline<'src, 'sig> {
         }
     }
 
+    fn materialize_reads(&mut self, expr: &Spanned<Expr<'src>>) {
+        if self.deferred.is_empty() {
+            return;
+        }
+        let mut live = Live::new();
+        collect_reads(&expr.value, &mut live);
+        let mut seen = HashSet::new();
+        let mut wanted = Vec::new();
+        // The current lexical frame alone is visible. A frozen caller's
+        // known locals are not initialized merely because its callee runs.
+        for scope in self.body.scopes.iter().rev() {
+            for (&name, &binding) in scope {
+                if seen.insert(name)
+                    && self.deferred.contains(&binding.index)
+                    && !live.lanes(name, binding.ty, self.body.enums).is_empty()
+                {
+                    wanted.push(binding.index);
+                }
+            }
+        }
+        wanted.sort_unstable();
+        for local in wanted {
+            if self.deferred.remove(&local) {
+                match self.known[&local] {
+                    optimization::Constant::U64(v) => self.body.push(I::I64Const(v as i64)),
+                    optimization::Constant::Bool(v) => self.body.push(I::I32Const(i32::from(v))),
+                }
+                self.body.push(I::LocalSet(local));
+            }
+        }
+    }
+
     fn point(&self) -> Point {
         Point {
             stage: self.bodies.len(),
@@ -357,6 +392,7 @@ impl<'src, 'sig> Inline<'src, 'sig> {
         }
         // Cold means no begin until after argument evaluation succeeds.
         ordinary_expr(arg)?;
+        self.materialize_reads(arg);
         self.body.push(I::I64Const(1));
         self.body.expr(arg, Some(ScalarType::U64))?;
         if self.body.active_transfers != 0 {
@@ -468,15 +504,10 @@ impl<'src, 'sig> Inline<'src, 'sig> {
             resumed.push(I::LocalGet(param));
             resumed.push(I::LocalSet(local));
         }
-        // Fresh contiguous locals are reconstructed only after generation
-        // settlement. The resulting scalar occupies no host continuation lane.
-        for &(local, value) in &constants {
-            match value {
-                optimization::Constant::U64(v) => resumed.push(I::I64Const(v as i64)),
-                optimization::Constant::Bool(v) => resumed.push(I::I32Const(i32::from(v))),
-            }
-            resumed.push(I::LocalSet(local));
-        }
+        // The real token is consumed first. A proven immutable value stays
+        // in compiler metadata until its visible source frame reads it; no
+        // guest store is needed in an intervening callee or suspension.
+        self.deferred = constants.iter().map(|&(local, _)| local).collect();
         self.known = constants.into_iter().collect();
         let finished = std::mem::replace(&mut self.body, resumed);
         let (wasm, trace) = finished.finish_traced();
@@ -517,6 +548,7 @@ impl<'src, 'sig> Inline<'src, 'sig> {
         for (p, arg) in callee.parameters.iter().zip(args) {
             let ty = finite_type(&p.value.ty, self.body.enums, self.input_owner)?;
             ordinary_expr(arg)?;
+            self.materialize_reads(arg);
             self.body.expr(arg, Some(ty))?;
             let index = self.body.fresh_local(ty);
             self.body.store(index, ty);
@@ -641,6 +673,7 @@ impl<'src, 'sig> Inline<'src, 'sig> {
                     Statement::Let { value, .. } | Statement::Expr(value) => {
                         ordinary_expr(value)?;
                         let start = self.point();
+                        self.materialize_reads(value);
                         self.body.stmt(statement)?;
                         if let Statement::Let {
                             name,
@@ -657,6 +690,8 @@ impl<'src, 'sig> Inline<'src, 'sig> {
                         ordinary_expr(target)?;
                         ordinary_expr(value)?;
                         let start = self.point();
+                        self.materialize_reads(target);
+                        self.materialize_reads(value);
                         self.body.stmt(statement)?;
                         self.record_scope(f, statement.span, ScopeKind::Ordinary, start);
                     }
@@ -680,6 +715,7 @@ impl<'src, 'sig> Inline<'src, 'sig> {
         } else {
             ordinary_expr(terminal)?;
             let start = self.point();
+            self.materialize_reads(terminal);
             let actual = self.body.expr(terminal, Some(result))?;
             if let Some(statement) = statements.get(prefix) {
                 self.record_scope(f, statement.span, ScopeKind::Ordinary, start);
@@ -790,6 +826,7 @@ pub(super) fn try_lower<'src>(
             functions: &functions,
             input_owner: prepared.input_owner,
             known: HashMap::new(),
+            deferred: HashSet::new(),
             frozen: Vec::new(),
             active: HashSet::from(["main"]),
             used: HashSet::from(["main"]),

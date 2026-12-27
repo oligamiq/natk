@@ -1146,7 +1146,21 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
                 // Keep its declaration metadata, never park its previous value.
                 live.remove(answer.value);
             }
-            let rematerialized = rematerialized_live(&bindings, &live, &known, body.enums);
+            // Known immutable values are not parked, so they need not
+            // be reconstructed until the actual region that reads them.
+            // Dynamic captures still use the full future demand to move
+            // their one real value across every intervening suspension.
+            let region_live = if let Some(&next) = splits.get(stage + 1) {
+                Some(suffix_live(&statements[split + 1..=next], None)?)
+            } else {
+                None
+            };
+            let rematerialized = rematerialized_live(
+                &bindings,
+                region_live.as_ref().unwrap_or(&live),
+                &known,
+                body.enums,
+            );
             let captures: Vec<_> = bindings
                 .iter()
                 .filter_map(|&(name, b)| {
