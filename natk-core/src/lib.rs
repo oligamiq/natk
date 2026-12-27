@@ -6,7 +6,10 @@ mod lexer;
 mod parser;
 
 pub use ast::*;
-pub use compiler::{Artifact, ScalarType, Value, compile, execute, verify_memoryless};
+pub use compiler::{
+    Artifact, AsyncReport, ScalarType, Value, compile, execute, execute_with_report,
+    verify_artifact, verify_memoryless,
+};
 pub use lexer::{Token, lex};
 pub use parser::parse;
 

@@ -14,6 +14,14 @@ use wasm_encoder::{
 // This aliases the real typed source function directly, not a wrapper or a
 // Wasm start section (which cannot return a value).
 const ENTRY: &str = "_start";
+#[path = "host_async.rs"]
+mod host_async;
+pub use host_async::AsyncReport;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostKind {
+    Pure,
+    PendingTest,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScalarType {
@@ -38,6 +46,7 @@ impl ScalarType {
 pub struct Artifact {
     wasm: Vec<u8>,
     entry_type: ScalarType,
+    host: HostKind,
 }
 impl Artifact {
     pub fn wasm(&self) -> &[u8] {
@@ -1200,12 +1209,20 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
         .section(&exports)
         .section(&code);
     let wasm = module.finish();
-    Ok(Artifact { wasm, entry_type })
+    Ok(Artifact {
+        wasm,
+        entry_type,
+        host: HostKind::Pure,
+    })
 }
 pub fn compile(source: &str) -> Result<Artifact, Vec<Diagnostic>> {
     let module = crate::parse(source)?;
-    let artifact = lower(&module, (0..source.len()).into()).map_err(|e| vec![e])?;
-    verify_memoryless(&artifact.wasm).map_err(|message| {
+    let artifact = match host_async::try_lower(&module) {
+        Some(x) => x,
+        None => lower(&module, (0..source.len()).into()),
+    }
+    .map_err(|e| vec![e])?;
+    verify_artifact(&artifact).map_err(|message| {
         vec![Diagnostic {
             phase: Phase::Verify,
             span: (0..source.len()).into(),
@@ -1219,6 +1236,18 @@ pub fn compile(source: &str) -> Result<Artifact, Vec<Diagnostic>> {
 /// The allowlist is intentional: a future opcode/section is not implicitly
 /// considered safe or free of memory/suspension effects.
 pub fn verify_memoryless(bytes: &[u8]) -> Result<(), String> {
+    verify_inner(bytes, false)
+}
+pub fn verify_artifact(artifact: &Artifact) -> Result<(), String> {
+    match artifact.host {
+        HostKind::Pure => verify_memoryless(artifact.wasm()),
+        HostKind::PendingTest => {
+            verify_inner(artifact.wasm(), true)?;
+            host_async::verify_imports(artifact.wasm())
+        }
+    }
+}
+fn verify_inner(bytes: &[u8], host: bool) -> Result<(), String> {
     use wasmparser::{
         BlockType as B, Encoding, ExternalKind, Operator as O, Payload, ValType as V,
     };
@@ -1235,6 +1264,7 @@ pub fn verify_memoryless(bytes: &[u8]) -> Result<(), String> {
             | Payload::FunctionSection(_)
             | Payload::CodeSectionStart { .. }
             | Payload::End(_) => {}
+            Payload::ImportSection(_) if host => {}
             Payload::TypeSection(types) => {
                 for ty in types.into_iter_err_on_gc_types() {
                     let ty = ty.map_err(|e| e.to_string())?;
@@ -1316,7 +1346,17 @@ pub fn verify_memoryless(bytes: &[u8]) -> Result<(), String> {
 
 /// Actually execute the generated entry function in an import-free Wasmi
 /// instance. Fuel is a host-side runaway guard, not a natk scheduling effect.
+pub fn execute_with_report(artifact: &Artifact, fuel: u64) -> Result<(Value, AsyncReport), String> {
+    verify_artifact(artifact)?;
+    match artifact.host {
+        HostKind::PendingTest => host_async::execute(artifact, fuel),
+        HostKind::Pure => execute_pure(artifact, fuel).map(|v| (v, AsyncReport::default())),
+    }
+}
 pub fn execute(artifact: &Artifact, fuel: u64) -> Result<Value, String> {
+    execute_with_report(artifact, fuel).map(|(v, _)| v)
+}
+fn execute_pure(artifact: &Artifact, fuel: u64) -> Result<Value, String> {
     use wasmi::{Config, Engine, Linker, Module, Store};
     verify_memoryless(artifact.wasm())?;
     let mut config = Config::default();

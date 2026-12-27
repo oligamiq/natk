@@ -207,3 +207,22 @@ async references/Producer remain unsupported. With every supported call
 statically Ready, emitted bytes are exactly equal to the equivalent
 synchronous source. No continuation state, host imports, or suspension.
 An assertion require(no_alloc,no_suspend) is checked on the emitted bytes.
+
+### Stage 5: a real single-interest Pending operation
+
+`examples/codes/async-pending.nk` uses an explicit test-only cold host
+operation. The current supported form is a single async entry returning
+await test::pending_once(u64-expression). It emits an actual _start function
+returning Pending plus a single-use owned continuation token, and a guest
+resume function. A bounded host slot owns its scalar payload and worker.
+The host registers and rechecks under the completion mutex; Condvar wait
+atomically releases the mutex, so there is no busy polling or lost wake.
+An earlier wake is remembered by the predicate. Resumption consumes the
+slot, rejects a bad/duplicate/not-ready token, and joins the worker. Cold
+cancellation on drop closes the gate and joins the worker.
+`verify_memoryless` still rejects every import; `verify_artifact` additionally
+checks the exact typed test ABI, while keeping the memory/section/opcode
+allowlist. No guest memory/data/hidden stack, no suspension claim for pure
+Ready code and no require(no_suspend) claim for this artifact. This test
+operation is not production I/O or multi-interest Co-Drive; general
+suspended bodies/async calls are not yet supported.
