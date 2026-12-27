@@ -1,0 +1,5 @@
+      (local $out i32) (local $result i32)
+      (local.set $out (call $get))
+      (local.set $result (call $source-tag (call $write-all (local.get $out))))
+      (call $out-drop (local.get $out))
+      (i32.ne (local.get $result) (i32.const {{OK}}))

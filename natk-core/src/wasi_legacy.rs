@@ -32,7 +32,7 @@ fn assemble(
         })
         .map_err(|e| vec![e])
     })?;
-    if plan.destination.is_file() && target != "WASI P1" {
+    if plan.destination.is_file() && !matches!(target, "WASI P1" | "WASI P2") {
         return Err(vec![Diagnostic {
             phase: Phase::Type,
             span,
@@ -73,6 +73,29 @@ pub(super) fn emit_template(
             "LEN" => write!(assembly, "{}", plan.len).expect("String write"),
             "OK" => write!(assembly, "{}", plan.ok).expect("String write"),
             "ERR" => write!(assembly, "{}", plan.err).expect("String write"),
+            "PATH_LEN" => if let stdout_effect::Destination::File { len, .. } = plan.destination { write!(assembly, "{len}").expect("String write"); } else { return Err("no file path"); },
+            "P2_ACQUISITION" => emit_template(assembly, if plan.destination.is_file() { include_str!("../../runtime/wasi/p2/file_acquisition.wat") } else { include_str!("../../runtime/wasi/p2/stdout_acquisition.wat") }, plan)?,
+            "P2_FILE_MEMORY" => if plan.destination.is_file() { emit_template(assembly, include_str!("../../runtime/wasi/p2/file_memory.wat"), plan)?; },
+            "P2_RUN_BODY" => emit_template(assembly, if plan.destination.is_file() { include_str!("../../runtime/wasi/p2/file_run.wat") } else { include_str!("../../runtime/wasi/p2/stdout_run.wat") }, plan)?,
+            "P2_LOWER" => assembly.push_str(if plan.destination.is_file() { r#"
+(alias core export $memory-instance "realloc" (core func $realloc))
+(core func $dirs-lower (canon lower (func $dirs) (memory $mem) (realloc $realloc) string-encoding=utf8))
+(core func $file-open-lower (canon lower (func $file-open) (memory $mem) string-encoding=utf8))
+(core func $file-stream-lower (canon lower (func $file-stream) (memory $mem)))
+(core func $file-sync-lower (canon lower (func $file-sync) (memory $mem)))
+(core func $desc-drop (canon resource.drop $desc))"# } else { "(core func $get-lower (canon lower (func $get)))" }),
+            "P2_PROGRAM_IMPORTS" => assembly.push_str(if plan.destination.is_file() { r#"
+(import "" "dirs" (func $dirs (param i32)))
+(import "" "file-open" (func $file-open (param i32 i32 i32 i32 i32 i32 i32)))
+(import "" "file-stream" (func $file-stream (param i32 i64 i32)))
+(import "" "file-sync" (func $file-sync (param i32 i32)))
+(import "" "desc-drop" (func $desc-drop (param i32)))"# } else { r#"(import "" "get" (func $get (result i32)))"# }),
+            "P2_INSTANCE_IMPORTS" => assembly.push_str(if plan.destination.is_file() { r#"
+(export "dirs" (func $dirs-lower))
+(export "file-open" (func $file-open-lower))
+(export "file-stream" (func $file-stream-lower))
+(export "file-sync" (func $file-sync-lower))
+(export "desc-drop" (func $desc-drop))"# } else { r#"(export "get" (func $get-lower))"# }),
             "P2_WRITE_BODY" => emit_template(
                 assembly,
                 include_str!("../../runtime/wasi/p2/write_body.wat"),
@@ -430,6 +453,9 @@ pub fn verify_wasi_p2(bytes: &[u8]) -> Result<(), String> {
     let mut plain_lower = 0;
     let mut memory_lower = 0;
     let mut lift = 0;
+    let mut realloc_lower = 0;
+    let mut string_lower = 0;
+    let mut globals = 0;
     for section in wasmparser::Parser::new(0).parse_all(bytes) {
         match section.map_err(|e| e.to_string())? {
             Payload::Version {
@@ -460,7 +486,14 @@ pub fn verify_wasi_p2(bytes: &[u8]) -> Result<(), String> {
             }
             Payload::DataSection(s) => {
                 for d in s {
-                    verify_data(d.map_err(|e| e.to_string())?)?;
+                    let d = d.map_err(|e| e.to_string())?;
+                    if data == 0 {
+                        verify_data(d)?;
+                    } else if data == 1 {
+                        verify_file_data(d)?;
+                    } else {
+                        return Err("unexpected P2 extra data".into());
+                    }
                     data += 1;
                 }
             }
@@ -486,6 +519,19 @@ pub fn verify_wasi_p2(bytes: &[u8]) -> Result<(), String> {
                         C::Lower { options, .. } if matches!(&*options, [Opt::Memory(_)]) => {
                             memory_lower += 1
                         }
+                        C::Lower { options, .. }
+                            if matches!(
+                                &*options,
+                                [Opt::Memory(_), Opt::Realloc(_), Opt::UTF8]
+                            ) =>
+                        {
+                            realloc_lower += 1
+                        }
+                        C::Lower { options, .. }
+                            if matches!(&*options, [Opt::Memory(_), Opt::UTF8]) =>
+                        {
+                            string_lower += 1
+                        }
                         C::ResourceDrop { resource } => {
                             if drops.contains(&resource) {
                                 return Err("duplicate P2 resource drop".into());
@@ -504,7 +550,9 @@ pub fn verify_wasi_p2(bytes: &[u8]) -> Result<(), String> {
                     let e = e.map_err(|e| e.to_string())?;
                     if !matches!(
                         (e.name, e.kind),
-                        ("memory", ExternalKind::Memory) | ("run", ExternalKind::Func)
+                        ("memory", ExternalKind::Memory)
+                            | ("run", ExternalKind::Func)
+                            | ("realloc", ExternalKind::Func)
                     ) {
                         return Err("unexpected P2 core export".into());
                     }
@@ -542,6 +590,11 @@ pub fn verify_wasi_p2(bytes: &[u8]) -> Result<(), String> {
                         | O::I32Eq
                         | O::I32Eqz
                         | O::I32Ne
+                        | O::I32Mul
+                        | O::I32GtU
+                        | O::I32Or
+                        | O::GlobalGet { .. }
+                        | O::GlobalSet { .. }
                         | O::I32Sub
                         | O::I32Add
                         | O::I64Eqz
@@ -565,9 +618,17 @@ pub fn verify_wasi_p2(bytes: &[u8]) -> Result<(), String> {
                     }
                 }
             }
+            Payload::GlobalSection(s) => {
+                for g in s {
+                    let g = g.map_err(|e| e.to_string())?;
+                    if !g.ty.mutable || g.ty.content_type != V::I32 {
+                        return Err("unexpected P2 global".into());
+                    }
+                    globals += 1;
+                }
+            }
             Payload::StartSection { .. }
             | Payload::ComponentStartSection { .. }
-            | Payload::GlobalSection(_)
             | Payload::TableSection(_)
             | Payload::ElementSection(_)
             | Payload::TagSection(_)
@@ -575,33 +636,45 @@ pub fn verify_wasi_p2(bytes: &[u8]) -> Result<(), String> {
             _ => {}
         }
     }
-    if imports
-        != [
-            "wasi:io/error@0.2.12",
-            "wasi:io/poll@0.2.12",
-            "wasi:io/streams@0.2.12",
-            "wasi:cli/stdout@0.2.12",
-        ]
+    let mut expected_imports = vec![
+        "wasi:io/error@0.2.12",
+        "wasi:io/poll@0.2.12",
+        "wasi:io/streams@0.2.12",
+    ];
+    let mut expected_core = vec!["memory"];
+    let file = data == 2;
+    if file {
+        expected_imports.extend([
+            "wasi:filesystem/types@0.2.12",
+            "wasi:filesystem/preopens@0.2.12",
+        ]);
+        expected_core.extend(["dirs", "file-open", "file-stream", "file-sync", "desc-drop"]);
+    } else {
+        expected_imports.push("wasi:cli/stdout@0.2.12");
+        expected_core.push("get");
+    }
+    expected_core.extend([
+        "check",
+        "write",
+        "flush",
+        "subscribe",
+        "block",
+        "error-drop",
+        "pollable-drop",
+        "stream-drop",
+    ]);
+    if imports != expected_imports
         || exports != ["wasi:cli/run@0.2.12"]
-        || core_imports
-            != [
-                "memory",
-                "get",
-                "check",
-                "write",
-                "flush",
-                "subscribe",
-                "block",
-                "error-drop",
-                "pollable-drop",
-                "stream-drop",
-            ]
+        || core_imports != expected_core
         || modules != 2
         || memory != 1
-        || data != 1
-        || drops.len() != 3
-        || plain_lower != 3
-        || memory_lower != 3
+        || !matches!(data, 1 | 2)
+        || drops.len() != if file { 4 } else { 3 }
+        || plain_lower != if file { 2 } else { 3 }
+        || memory_lower != if file { 5 } else { 3 }
+        || realloc_lower != usize::from(file)
+        || string_lower != usize::from(file)
+        || globals != usize::from(file)
         || lift != 1
     {
         return Err("unexpected native P2 command layout".into());

@@ -68,3 +68,50 @@ fn native_preview1_has_file_capability() {
             .wasm()
     );
 }
+#[test]
+fn native_preview2_has_file_capability() {
+    let art = natk_core::compile_wasi_p2(SOURCE).unwrap();
+    natk_core::verify_wasi_p2(art.wasm()).unwrap();
+}
+#[test]
+#[ignore = "requires installed Wasmtime native CLI"]
+fn real_native_file_targets_and_capability_errors() {
+    use std::process::Command;
+    let dir = std::env::temp_dir().join(format!("natk-native-file-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    for (target, bytes) in [
+        (
+            "p1",
+            natk_core::compile_wasi_p1(SOURCE).unwrap().wasm().to_vec(),
+        ),
+        (
+            "p2",
+            natk_core::compile_wasi_p2(SOURCE).unwrap().wasm().to_vec(),
+        ),
+    ] {
+        let artifact = dir.join(format!("{target}.wasm"));
+        let output = dir.join("output.txt");
+        fs::write(&artifact, bytes).unwrap();
+        let run = |authorized: bool| {
+            let mut cmd = Command::new("wasmtime");
+            cmd.arg("run");
+            if authorized {
+                cmd.arg("--dir").arg(&dir);
+            }
+            cmd.arg(&artifact).output().unwrap()
+        };
+        let missing = run(false);
+        assert_eq!(missing.status.code(), Some(1));
+        assert!(!output.exists());
+        let created = run(true);
+        assert!(created.status.success(), "{target}: {:?}", created.stderr);
+        assert!(created.stdout.is_empty());
+        assert_eq!(fs::read(&output).unwrap(), b"Hello, world!\n");
+        let duplicate = run(true);
+        assert_eq!(duplicate.status.code(), Some(1));
+        assert_eq!(fs::read(&output).unwrap(), b"Hello, world!\n");
+        fs::remove_file(output).unwrap();
+        fs::remove_file(artifact).unwrap();
+    }
+    fs::remove_dir(dir).unwrap();
+}

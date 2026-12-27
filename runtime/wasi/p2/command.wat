@@ -35,18 +35,13 @@
   (alias export $streams "[method]output-stream.write" (func $write))
   (alias export $streams "[method]output-stream.blocking-flush" (func $flush))
   (alias export $streams "[method]output-stream.subscribe" (func $subscribe))
-  (import "wasi:cli/stdout@0.2.12" (instance $stdout
-    (alias outer 1 $out (type $outer-out))
-    (export "output-stream" (type $out (eq $outer-out)))
-    (type $own-out (own $out))
-    (export "get-stdout" (func (result $own-out)))))
-  (alias export $stdout "get-stdout" (func $get))
+  {{P2_ACQUISITION}}
   (core module $memory-module
     (memory (export "memory") 1 1)
-    (data (i32.const 0) "{{DATA}}"))
+    (data (i32.const 0) "{{DATA}}"){{P2_FILE_MEMORY}})
   (core instance $memory-instance (instantiate $memory-module))
   (alias core export $memory-instance "memory" (core memory $mem))
-  (core func $get-lower (canon lower (func $get)))
+  {{P2_LOWER}}
   (core func $check-lower (canon lower (func $check) (memory $mem)))
   (core func $write-lower (canon lower (func $write) (memory $mem)))
   (core func $flush-lower (canon lower (func $flush) (memory $mem)))
@@ -57,7 +52,7 @@
   (core func $out-drop (canon resource.drop $out))
   (core module $program
     (import "" "memory" (memory 1 1))
-    (import "" "get" (func $get (result i32)))
+    {{P2_PROGRAM_IMPORTS}}
     (import "" "check" (func $check (param i32 i32)))
     (import "" "write" (func $write (param i32 i32 i32 i32)))
     (import "" "flush" (func $flush (param i32 i32)))
@@ -84,14 +79,10 @@
     (func $source-tag (param $failed i32) (result i32)
       (if (result i32) (local.get $failed) (then (i32.const {{ERR}})) (else (i32.const {{OK}}))))
     (func (export "run") (result i32)
-      (local $out i32) (local $result i32)
-      (local.set $out (call $get))
-      (local.set $result (call $source-tag (call $write-all (local.get $out))))
-      (call $out-drop (local.get $out))
-      (i32.ne (local.get $result) (i32.const {{OK}}))))
+      {{P2_RUN_BODY}}))
   (core instance $program-instance (instantiate $program (with "" (instance
     (export "memory" (memory $mem))
-    (export "get" (func $get-lower))
+    {{P2_INSTANCE_IMPORTS}}
     (export "check" (func $check-lower))
     (export "write" (func $write-lower))
     (export "flush" (func $flush-lower))
