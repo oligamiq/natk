@@ -3,7 +3,11 @@
 //! guest stack or linear-memory state.
 use super::*;
 use std::{
-    sync::{Arc, Condvar, Mutex, mpsc},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread::{self, JoinHandle},
 };
 use wasm_encoder::{EntityType, ImportSection};
@@ -123,7 +127,7 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
     })())
 }
 
-pub(super) fn verify_imports(bytes: &[u8]) -> Result<(), String> {
+pub(super) fn verify_imports(bytes: &[u8], kind: HostKind) -> Result<(), String> {
     use wasmparser::{ExternalKind, Payload, TypeRef, ValType as V};
     let mut types = Vec::new();
     let mut imports = Vec::new();
@@ -157,6 +161,33 @@ pub(super) fn verify_imports(bytes: &[u8]) -> Result<(), String> {
             _ => {}
         }
     }
+    if matches!(kind, HostKind::Stdout { .. }) {
+        let scalar = V::I64;
+        if types
+            != [
+                (vec![], vec![scalar; 2]),
+                (vec![scalar; 4], vec![scalar; 2]),
+                (vec![scalar], vec![scalar]),
+                (vec![], vec![scalar; 3]),
+                (vec![scalar], vec![scalar; 2]),
+            ]
+            || imports
+                != [
+                    (super::host_stdout::ABI, "open", TypeRef::Func(0)),
+                    (super::host_stdout::ABI, "begin_write", TypeRef::Func(1)),
+                    (super::host_stdout::ABI, "resume_write", TypeRef::Func(2)),
+                ]
+            || functions != [3, 4]
+            || exports
+                != [
+                    (ENTRY, ExternalKind::Func, 3),
+                    (RESUME, ExternalKind::Func, 4),
+                ]
+        {
+            return Err("unexpected typed stdout host ABI".into());
+        }
+        return Ok(());
+    }
     if types != [(vec![V::I64], vec![V::I64]), (vec![], vec![V::I64, V::I64])]
         || imports
             != [
@@ -180,14 +211,23 @@ enum Completion {
     Pending,
     Ready(u64),
     Taken,
+    Failed,
 }
-struct Slot {
+pub(super) struct Slot {
     state: Arc<(Mutex<Completion>, Condvar)>,
     gate: Option<mpsc::SyncSender<()>>,
     worker: Option<JoinHandle<()>>,
+    cancelled: Arc<AtomicBool>,
 }
 impl Slot {
     fn new(value: u64) -> Result<Self, String> {
+        Self::new_work(move |_| value)
+    }
+    pub(super) fn new_work(
+        work: impl FnOnce(&AtomicBool) -> u64 + Send + 'static,
+    ) -> Result<Self, String> {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancelled);
         let state = Arc::new((Mutex::new(Completion::Pending), Condvar::new()));
         let worker_state = Arc::clone(&state);
         let (gate, drive) = mpsc::sync_channel::<()>(1);
@@ -195,8 +235,15 @@ impl Slot {
             .name("natk-test-interest".into())
             .spawn(move || {
                 if drive.recv().is_ok() {
+                    let completed =
+                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            work(&worker_cancel)
+                        })) {
+                            Ok(value) => Completion::Ready(value),
+                            Err(_) => Completion::Failed,
+                        };
                     let (lock, notify) = &*worker_state;
-                    *lock.lock().unwrap() = Completion::Ready(value);
+                    *lock.lock().unwrap() = completed;
                     notify.notify_one();
                 }
             })
@@ -205,6 +252,7 @@ impl Slot {
             state,
             gate: Some(gate),
             worker: Some(worker),
+            cancelled,
         })
     }
     fn release(&mut self) -> Result<(), String> {
@@ -214,7 +262,7 @@ impl Slot {
             .send(())
             .map_err(|e| e.to_string())
     }
-    fn wait(&mut self, report: &mut AsyncReport) -> Result<(), String> {
+    pub(super) fn wait(&mut self, report: &mut AsyncReport) -> Result<(), String> {
         let shared = Arc::clone(&self.state);
         let (lock, notify) = &*shared;
         let mut state = lock.lock().map_err(|_| "interest lock poisoned")?;
@@ -233,13 +281,14 @@ impl Slot {
                     return Ok(());
                 }
                 Completion::Taken => return Err("interest already settled".into()),
+                Completion::Failed => return Err("interest worker failed".into()),
                 Completion::Pending => {
                     state = notify.wait(state).map_err(|_| "interest lock poisoned")?
                 }
             }
         }
     }
-    fn take_ready(&mut self) -> Result<u64, String> {
+    pub(super) fn take_ready(&mut self) -> Result<u64, String> {
         let (lock, _) = &*self.state;
         let mut state = lock.lock().map_err(|_| "interest lock poisoned")?;
         let Completion::Ready(value) = *state else {
@@ -253,6 +302,7 @@ impl Drop for Slot {
     fn drop(&mut self) {
         // Cancel any cold/unreleased operation, and wait for worker cessation
         // before abandoning the host slot even on a guest trap or host error.
+        self.cancelled.store(true, Ordering::Release);
         self.gate.take();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();

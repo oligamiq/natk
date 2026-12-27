@@ -1,4 +1,4 @@
-//! Compile a source file to strict scalar Core Wasm and execute the entry.
+//! Compile strict memoryless Core Wasm and drive the entry and explicit host interests.
 use natk_core::{Value, compile, execute};
 use std::{env, fs, process::ExitCode};
 
@@ -74,6 +74,17 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(Value::Enum { tag, payload }) => {
+            if let Some(success) = compiled.stdout_success_tag() {
+                if tag == success && payload == 0 {
+                    return ExitCode::SUCCESS;
+                }
+                eprintln!(
+                    "I/O error kind={}, written={}",
+                    payload >> 32,
+                    payload & 0xffffffff
+                );
+                return ExitCode::FAILURE;
+            }
             println!("enum({tag}, {payload})");
             ExitCode::SUCCESS
         }

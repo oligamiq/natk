@@ -1,5 +1,5 @@
-//! Initial scalar type checking and structured, direct Core Wasm lowering.
-//! No guest memory, pointers, imports, implicit resource allocations or async paths.
+//! Typed finite values, structured direct Core Wasm lowering, and explicit
+//! bounded host interests. No guest memory, hidden pointers, or implicit allocator.
 use crate::{
     BinaryOp, Block, Diagnostic, Expr, Function, Item, Phase, Span, Spanned, Statement, Type,
     UnaryOp,
@@ -16,11 +16,14 @@ use wasm_encoder::{
 const ENTRY: &str = "_start";
 #[path = "host_async.rs"]
 mod host_async;
+#[path = "host_stdout.rs"]
+mod host_stdout;
 pub use host_async::AsyncReport;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HostKind {
     Pure,
     PendingTest,
+    Stdout { success: u64, residual: u64 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +54,13 @@ pub struct Artifact {
 impl Artifact {
     pub fn wasm(&self) -> &[u8] {
         &self.wasm
+    }
+    pub fn stdout_success_tag(&self) -> Option<u64> {
+        if let HostKind::Stdout { success, .. } = self.host {
+            Some(success)
+        } else {
+            None
+        }
     }
     pub fn entry_type(&self) -> ScalarType {
         self.entry_type
@@ -1217,7 +1227,8 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
 }
 pub fn compile(source: &str) -> Result<Artifact, Vec<Diagnostic>> {
     let module = crate::parse(source)?;
-    let artifact = match host_async::try_lower(&module) {
+    let artifact = match host_async::try_lower(&module).or_else(|| host_stdout::try_lower(&module))
+    {
         Some(x) => x,
         None => lower(&module, (0..source.len()).into()),
     }
@@ -1241,9 +1252,9 @@ pub fn verify_memoryless(bytes: &[u8]) -> Result<(), String> {
 pub fn verify_artifact(artifact: &Artifact) -> Result<(), String> {
     match artifact.host {
         HostKind::Pure => verify_memoryless(artifact.wasm()),
-        HostKind::PendingTest => {
+        HostKind::PendingTest | HostKind::Stdout { .. } => {
             verify_inner(artifact.wasm(), true)?;
-            host_async::verify_imports(artifact.wasm())
+            host_async::verify_imports(artifact.wasm(), artifact.host)
         }
     }
 }
@@ -1350,8 +1361,24 @@ pub fn execute_with_report(artifact: &Artifact, fuel: u64) -> Result<(Value, Asy
     verify_artifact(artifact)?;
     match artifact.host {
         HostKind::PendingTest => host_async::execute(artifact, fuel),
+        HostKind::Stdout { .. } => host_stdout::execute(
+            artifact,
+            fuel,
+            Some(Box::new(std::io::stdout())),
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        ),
         HostKind::Pure => execute_pure(artifact, fuel).map(|v| (v, AsyncReport::default())),
     }
+}
+/// Run the explicit stdout ABI with a caller-authorized bounded writer.
+pub fn execute_with_output(
+    artifact: &Artifact,
+    fuel: u64,
+    writer: Option<Box<dyn std::io::Write + Send>>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Result<(Value, AsyncReport), String> {
+    verify_artifact(artifact)?;
+    host_stdout::execute(artifact, fuel, writer, cancel)
 }
 pub fn execute(artifact: &Artifact, fuel: u64) -> Result<Value, String> {
     execute_with_report(artifact, fuel).map(|(v, _)| v)

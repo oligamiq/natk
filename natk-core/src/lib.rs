@@ -1,4 +1,4 @@
-//! Initial natk source frontend. This is syntax analysis, not type checking.
+//! Initial natk frontend, bounded typed lowering and Core Wasm execution.
 
 mod ast;
 mod compiler;
@@ -7,8 +7,8 @@ mod parser;
 
 pub use ast::*;
 pub use compiler::{
-    Artifact, AsyncReport, ScalarType, Value, compile, execute, execute_with_report,
-    verify_artifact, verify_memoryless,
+    Artifact, AsyncReport, ScalarType, Value, compile, execute, execute_with_output,
+    execute_with_report, verify_artifact, verify_memoryless,
 };
 pub use lexer::{Token, lex};
 pub use parser::parse;

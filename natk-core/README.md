@@ -1,4 +1,8 @@
-# natk-core: initial source frontend
+# natk-core: initial executable frontend through single-interest stdout
+
+This README records the successive implementation subsets. Later stages extend
+the baseline frontend and scalar compiler; their documented additions and
+limitations below take precedence over earlier milestone exclusions.
 
 The initial frontend uses Chumsky 0.14.2 for both lexical and syntactic
 analysis. It consumes the existing `examples/codes/sieve-of-eratosthenes.nk`
@@ -33,7 +37,7 @@ diagnostics. It is deliberately separate from the pre-existing, untracked
 `natk/` CLI scaffold. The initial base already references that workspace
 member; a checkout must include it to use workspace commands.
 
-## Current coverage (provisional concrete grammar)
+## Baseline frontend coverage (provisional concrete grammar)
 
 - Unicode identifiers, decimal/binary/octal/hexadecimal raw number spellings,
   underscores between digits, decimal and hex floating spelling, raw string
@@ -59,7 +63,7 @@ recovery are not yet implemented by the frontend. The initial compiler below add
 only the explicitly listed scalar semantic checks and backend contract; the
 remaining general ownership/effect/type semantics are not implemented.
 
-Design context: currently approved language v0.1.38, with prototype spelling
+Design context: language v0.1.39 and async r1.24, with prototype spelling
 choices distinguished from adopted semantic contracts.
 
 
@@ -94,7 +98,7 @@ main and top-level executable statements receive diagnostics: there is no
 implicit result selected from top-level bindings, no automatic global
 capture, and no fabricated top-level execution.
 
-For this strict Core Wasm target, the actual source main function is exported
+For the baseline pure strict Core Wasm target, the actual source main function is exported
 directly as `_start` so that Wasmtime can run it without `--invoke`.
 No extra wrapper function, Wasm start section, WASI dependency, guest memory
 or output import is needed. The export preserves the typed underlying i64,
@@ -138,7 +142,7 @@ This is not a promised WASI command ABI.
   independent Wasmtime CLI run was checked against a reference trial-
   division sieve mask. No execution of arbitrary system commands.
 
-### Not yet implemented
+### Baseline exclusions (subsequent additions below)
 
 Other integer widths, signed integers, floating-point and numeric suffix
 semantics, arbitrary-precision evaluation, deliberate checked-overflow
@@ -226,3 +230,49 @@ allowlist. No guest memory/data/hidden stack, no suspension claim for pure
 Ready code and no require(no_suspend) claim for this artifact. This test
 operation is not production I/O or multi-interest Co-Drive; general
 suspended bodies/async calls are not yet supported.
+
+### Stage 6: real single-interest stdout output
+
+Run:
+
+```sh
+cargo run --offline --locked -p natk-core --example run -- examples/codes/hello-world.nk
+```
+
+The compiled guest acquires an explicit stdout capability, drives
+`await out.write_all(...)`, propagates typed errors with `?`, and returns
+a declared unit-success nominal result. The current nominal `IoResult` uses
+the stage 1 restricted Try contract (generic `Result<(), IoError>` and its
+general library implementation are not yet available). Its error payload is
+a documented finite u64 representation: high 32 bits error kind, low 32 bits
+confirmed bytes written. Kinds: 1 acquire, 2 write/flush failure,
+3 zero-write, 4 cooperative cancellation, 5 worker creation. The host ABI is
+explicit `natk.stdout.v1`, exact scalar signatures checked by the final
+artifact verifier. The `str16` UTF-8 value is lowered to length/two words,
+not a guest pointer. The host slot owns one worker-local byte buffer and
+writer; partial writes advance only by actual confirmed bytes, and errors
+and cancellation preserve that prefix. The worker flushes after completion.
+Readiness is retained under the same registered/rechecked mutex/Condvar
+contract as stage 5. Empty output takes an immediate Ready path with no
+slot or worker. A pending output returns one token; resumption consumes it
+and confirms worker cessation. The terminal owner is settled on both
+success/error (the known final idle-capability drop is fused into the
+operation boundary because the supported source has no subsequent uses);
+cold cancellation drops the gate, cancellation while driven is cooperative
+between writes, and the host joins on trap/drop. A blocked OS write is not
+forcibly interrupted. No hidden synchronous guest println or printing of the
+returned Result: the real writer emits the bytes, and the CLI only maps the
+typed result to exit status.
+
+The implemented effect lowering is deliberately a restricted single-operation
+entry form with one nominal result declaration, explicit mutable stdout
+acquisition, immediate awaited write/propagation, and explicit success
+return. It checks names, roles, types, source argument and all exits rather
+than matching a literal Hello World string. General I/O-capable library
+functions, storing/reusing a stream across multiple operations, async
+ownership residuals, multiple simultaneous operations, generic Try and
+stage 7 Co-Drive/join/select are not implemented. The source shape, explicit
+finite representation, capability spelling and host ABI are provisional
+implementation examples, not new normative grammar. Host allocation is
+explicitly not a guest-memory allocation; no import is assumed no_suspend or
+no_alloc. The pure artifact verifier remains import-free.
