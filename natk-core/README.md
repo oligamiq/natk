@@ -1393,3 +1393,53 @@ their visible lexical frame; a frozen caller's known value is not
 rebuilt inside an unrelated intervening callee. The final byte tests
 verify absent intermediate constants and actual later reconstruction,
 without skipping the original initializer or the real host interest.
+
+### Dynamic terminal choice in the Natk-written compiler
+
+The bounded self-hosted scalar profile can lower a final
+`if condition { return await test::pending_once(a); } else { return b; }`,
+its reversed arm arrangement, or a choice with Pending in both arms.
+The initial entry or the final stage after preceding sequential
+interests may make the choice. Both explicit returns and the condition
+are checked; only the selected branch's scalar expression executes.
+Each arm has its own protected result-i64 block, discriminator, and
+exactly one begin call if and only if that arm is Pending. Ready does
+not open a new host slot. An actual preceding generation is settled
+first, and the final optional generation has a zero-capture terminal
+resume body. The Natk verifier independently recognizes the exact
+protected conditional, both arm modes and complete body bounds;
+the Rust loader checks the actual conditional when rebuilding its
+optional-final ABI. Nested/fallthrough arms, implicit awaits, unknown
+host effects, non-scalar ownership and arbitrary control graphs are
+still rejected in this profile.
+
+Known immutable values are now rebuilt only if the source region up
+to and including its next interest argument may read them. The full
+future suffix remains authoritative for dynamic lane transfer; a
+constant is not unnecessarily stored in an unrelated intermediate
+continuation merely to recreate it at a later stage.
+
+The example self-bootstrap compiler still uses the same explicit
+8,388,608-word host storage ceiling. Its output scratch reservation can
+retry with `2 * source_bytes + 2048` words if the original
+`3 * source_bytes + 2048` allocation is refused by the caller's
+provider. This is a general explicit retry, not a new capacity
+authority or a hidden allocator. The ordinary compile, validate and
+publish contract is identical; if the smaller output cannot hold the
+actual module, compilation reports failure without publishing.
+The eight concurrently live requested capacities accordingly total
+`13*L + floor(L/2) + 8192` words normally or
+`12*L + floor(L/2) + 8192` on the compact path.
+
+The 622,933-byte, 23-unit source bundle (SHA-256
+`e80f246b8f1c671cb37792041f418b3b4ca161258c91fa2cb2da6666bc8c887f`)
+produced identical 224,414-byte stage 1–3 compiler artifacts, SHA-256
+`223b3bc18ee70e023b1c2620a4ff06494801f0810688d62d2e8c96606dab46ff`.
+All eighteen independent source fixtures compiled identically and ran at
+each stage, including actual selected Ready, Pending and both-Pending
+choices (251, 251 and 183-byte artifacts respectively, result 42).
+All seven negative fixtures rejected without publication.
+An independent replay of stage 1 compiling the same bundle with
+exactly 7,794,854 authorized words produced the identical artifact;
+7,794,853 words returned status 802 and published nothing. The
+configured maximum remains 8,388,608 words.

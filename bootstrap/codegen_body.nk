@@ -649,26 +649,163 @@ pub fn emit_function(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&m
 fn sequence_set(b:&mut Block,index:u64,v:u64)->bool{
     match set(&mut b,index,v){Status::Ok=>{return true;},Status::Err(e)=>{return false;},}
 }
-fn sequence_live(s:&Input,locals:&Block,states:&Block,count:u64,row:u64,start:u64,end:u64)->CheckResult{
+// Exact source structure for the closed terminal conditional: each arm
+// contains a single value-returning return, not a general control-flow body.
+pub fn choice_return(s:&Input,n:SyntaxNode,yes:bool)->Parsed{
+    if n.kind!=38||n.aux!=1{return Parsed::Err(Span{start:n.start,end:n.end});}
+    let mut arm:SyntaxNode=empty();
+    match block(&s,n.body_start,n.body_end){
+        Parsed::Ok(b)=>{arm=b;},
+        Parsed::Err(e)=>{return Parsed::Err(e);},
+    }
+    if !yes{
+        let keyword:Token=next(&s,arm.end);
+        let open:Token=next(&s,token_span(keyword).end);
+        if symbol(&s,open)!=123{return Parsed::Err(token_span(open));}
+        match block(&s,token_span(open).start,n.body_end){
+            Parsed::Ok(b)=>{if b.end!=n.body_end{return Parsed::Err(Span{start:b.start,end:b.end});}arm=b;},
+            Parsed::Err(e)=>{return Parsed::Err(e);},
+        }
+    }
+    let open:Token=next(&s,arm.start);
+    match statement(&s,token_span(open).end,arm.end,false){
+        Parsed::Ok(r)=>{
+            let close:Token=next(&s,r.end);
+            if r.kind!=34||r.aux==0||symbol(&s,close)!=125||token_span(close).end!=arm.end{return Parsed::Err(Span{start:r.start,end:r.end});}
+            return Parsed::Ok(r);
+        },
+        Parsed::Err(e)=>{return Parsed::Err(e);},
+    }
+}
+fn choice_mode(mode:u64)->bool{return mode>=4&&mode<=6;}
+fn choice_arm_pending(mode:u64,yes:bool)->bool{return mode==6||(yes&&mode==4)||(!yes&&mode==5);}
+fn choice_value(s:&Input,r:SyntaxNode,pending:bool)->Parse{
+    if !pending{return grouped_expression(&s,r.body_start,r.body_end);}
+    match grouped_expression(&s,r.body_start,r.body_end){
+        Parse::Ok(a)=>{
+            if a.kind!=7||a.op!=1001{return Parse::Err(Span{start:a.start,end:a.end});}
+            match grouped_expression(&s,a.left_start,a.left_end){
+                Parse::Ok(c)=>{
+                    if c.kind!=9||c.arity!=1{return Parse::Err(Span{start:c.start,end:c.end});}
+                    return expression(&s,c.right_start,1,c.right_end);
+                },
+                Parse::Err(e)=>{return Parse::Err(e);},
+            }
+        },
+        Parse::Err(e)=>{return Parse::Err(e);},
+    }
+}
+fn choice_test_path(s:&Input,r:SyntaxNode)->Parse{
+    match grouped_expression(&s,r.body_start,r.body_end){
+        Parse::Ok(a)=>{
+            match grouped_expression(&s,a.left_start,a.left_end){
+                Parse::Ok(c)=>{return expression(&s,c.left_start,1,c.left_end);},
+                Parse::Err(e)=>{return Parse::Err(e);},
+            }
+        },
+        Parse::Err(e)=>{return Parse::Err(e);},
+    }
+}
+fn choice_live(s:&Input,locals:&Block,row:u64,n:SyntaxNode,mode:u64)->CheckResult{
+    let cond:CheckResult=reads_span(&s,&locals,row,n.name_start,n.name_end);
+    if cond.code!=0||cond.value!=0{return cond;}
+    let mut i:u64=0;
+    while i<2{
+        let yes:bool=i==0;
+        match choice_return(&s,n,yes){
+            Parsed::Ok(r)=>{
+                match choice_value(&s,r,choice_arm_pending(mode,yes)){
+                    Parse::Ok(v)=>{
+                        let live:CheckResult=reads_span(&s,&locals,row,v.start,v.end);
+                        if live.code!=0||live.value!=0{return live;}
+                    },
+                    Parse::Err(e)=>{return bad(1,e.start,e.end);},
+                }
+            },
+            Parsed::Err(e)=>{return bad(1,e.start,e.end);},
+        }
+        i=i+1;
+    }
+    return good(0);
+}
+fn emit_choice_arm(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,decls:&mut Block,code:&mut Block,owner:u64,base:u64,begin_decl:u64,r:SyntaxNode,pending:bool)->CheckResult{
+    let mut tag:u64=0;
+    if pending{
+        tag=1;
+        match choice_test_path(&s,r){
+            Parse::Ok(path)=>{
+                if path.kind!=5||find_local(&s,&locals,path.left_start,path.left_end)!=missing(){return bad(2,path.start,path.end);}
+            },
+            Parse::Err(e)=>{return bad(1,e.start,e.end);},
+        }
+    }
+    match choice_value(&s,r,pending){
+        Parse::Ok(v)=>{
+            let actual:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&locals,owner,v.start,v.end,1);
+            if actual.code!=0{return actual;}
+            if !byte(&mut code,66)||!byte(&mut code,tag)||!byte(&mut code,2)||!byte(&mut code,126)||!emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,begin_decl,v.start,v.end,1)||!byte(&mut code,11){return emit_error(r);}
+            if pending&&(!byte(&mut code,16)||!uleb(&mut code,0)){return emit_error(r);}
+            if !slice_scalar_locals(&locals)||!byte(&mut code,15){return emit_error(r);}
+            return good(0);
+        },
+        Parse::Err(e)=>{return bad(1,e.start,e.end);},
+    }
+}
+fn emit_terminal_choice(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,decls:&mut Block,code:&mut Block,owner:u64,base:u64,begin_decl:u64,n:SyntaxNode,mode:u64,yes_start:u64,no_start:u64)->CheckResult{
+    let cond:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&locals,owner,n.name_start,n.name_end,2);
+    if cond.code!=0{return cond;}
+    if !emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,begin_decl,n.name_start,n.name_end,2)||!byte(&mut code,4)||!byte(&mut code,64){return emit_error(n);}
+    let mut i:u64=0;
+    while i<2{
+        let yes:bool=i==0;
+        if !yes&&!byte(&mut code,5){return emit_error(n);}
+        match choice_return(&s,n,yes){
+            Parsed::Ok(r)=>{
+                if (yes&&r.start!=yes_start)||(!yes&&r.start!=no_start){return bad(2,r.start,r.end);}
+                let emitted:CheckResult=emit_choice_arm(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,begin_decl,r,choice_arm_pending(mode,yes));
+                if emitted.code!=0{return emitted;}
+            },
+            Parsed::Err(e)=>{return bad(1,e.start,e.end);},
+        }
+        i=i+1;
+    }
+    if !byte(&mut code,11)||!byte(&mut code,0){return emit_error(n);}
+    return good(0);
+}
+fn sequence_live(s:&Input,locals:&Block,states:&Block,count:u64,row:u64,start:u64,end:u64,stop_at_interest:bool)->CheckResult{
     let mut pos:u64=start;
     while pos<end{
         let tok:Token=next(&s,pos);
         if symbol(&s,tok)==125{return good(0);}
         match statement(&s,pos,end,true){
             Parsed::Ok(n)=>{
+                if n.kind==38{
+                    let mut stage:u64=0;
+                    while stage<count{
+                        let rec:u64=stage*14;
+                        let mode:u64=read_word(&states,rec);
+                        if read_word(&states,rec+1)==n.start&&choice_mode(mode){return choice_live(&s,&locals,row,n,mode);}
+                        stage=stage+1;
+                    }
+                    return bad(2,n.start,n.end);
+                }
                 if n.kind!=31&&n.kind!=32&&n.kind!=33&&n.kind!=34&&n.kind!=45{return bad(2,n.start,n.end);}
                 if n.kind==34&&n.aux==0{return bad(5,n.start,n.end);}
                 let mut a:u64=n.body_start;let mut b:u64=n.body_end;
-                let mut stage:u64=0;
+                let mut stage:u64=0;let mut interest:bool=false;
                 while stage<count{
                     let rec:u64=stage*14;
                     if read_word(&states,rec+1)==n.start{
-                        a=read_word(&states,rec+3);b=read_word(&states,rec+4);break;
+                        a=read_word(&states,rec+3);b=read_word(&states,rec+4);interest=true;break;
                     }
                     stage=stage+1;
                 }
                 let r:CheckResult=reads_span(&s,&locals,row,a,b);
                 if r.code!=0||r.value!=0{return r;}
+                // Known values can be rebuilt in a later invocation instead;
+                // only the current region through its cold argument reads.
+                // Runtime-dependent captures still scan the full suffix.
+                if stop_at_interest&&interest{return good(0);}
                 if n.kind==32{
                     match expression(&s,n.name_start,1,n.name_end){
                         Parse::Ok(lhs)=>{
@@ -701,7 +838,7 @@ fn sequence_capture(s:&Input,locals:&Block,states:&mut Block,code:&mut Block,cou
             row=row+1;
         }
         if best==missing(){break;}
-        let live:CheckResult=sequence_live(&s,&locals,&states,count,best,start,end);
+        let live:CheckResult=sequence_live(&s,&locals,&states,count,best,start,end,false);
         if live.code!=0{return live;}
         if live.value!=0&&remat_local_value(&locals,&states,best).ty==0{
             let ty:u64=local_type(&locals,best);
@@ -752,7 +889,7 @@ fn sequence_restore_known(s:&Input,locals:&Block,states:&Block,code:&mut Block,c
     let mut row:u64=0;
     while row<local_count(&locals){
         if remat_local_value(&locals,&states,row).ty!=0{
-            let live:CheckResult=sequence_live(&s,&locals,&states,count,row,start,end);
+            let live:CheckResult=sequence_live(&s,&locals,&states,count,row,start,end,true);
             if live.code!=0{return live;}
             if live.value!=0&&!restore_remat_value(&locals,&states,&mut code,row){return bad(101,start,end);}
         }
@@ -782,19 +919,21 @@ fn sequence_prefix(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut
 }
 pub fn prepare_pending_sequence(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,owner:u64,count:u64)->CheckResult{
     let start:u64=sig_field(&sigs,owner,8);let end:u64=sig_field(&sigs,owner,9);
-    if count<2||count>8||length(&states)!=count*14||length(&locals)!=0||length(&code)!=0||length(&decls)!=0{return bad(11,start,end);}
+    if count==0||count>8||length(&states)!=count*14||length(&locals)!=0||length(&code)!=0||length(&decls)!=0{return bad(11,start,end);}
+    if count==1&&!choice_mode(read_word(&states,0)){return bad(2,start,end);}
     let open:Token=next(&s,start);
     if symbol(&s,open)!=123{return bad(2,start,end);}
     let mut pos:u64=token_span(open).end;let mut stage:u64=0;
     while stage<count{
         let rec:u64=stage*14;
+        let mode:u64=read_word(&states,rec);
         let begin_decl:u64=length(&decls);let begin_code:u64=length(&code);
         let mut base:u64=0;
         if stage>0{
             let resumed:CheckResult=sequence_resume(&s,&layout,&mut locals,&states,&mut decls,&mut code,rec-14,begin_decl,end);
             if resumed.code!=0{return resumed;}base=resumed.value;
         }
-        if !byte(&mut code,66)||!byte(&mut code,1)||!byte(&mut code,2)||!byte(&mut code,126){return bad(101,start,end);}
+        if !choice_mode(mode)&&(!byte(&mut code,66)||!byte(&mut code,1)||!byte(&mut code,2)||!byte(&mut code,126)){return bad(101,start,end);}
         if stage>0{
             let restored:CheckResult=sequence_restore_known(&s,&locals,&states,&mut code,count,pos,end);
             if restored.code!=0{return restored;}
@@ -803,13 +942,17 @@ pub fn prepare_pending_sequence(s:&Input,symbols:&Block,layout:&Block,sigs:&Bloc
         let prefix:CheckResult=sequence_prefix(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,begin_decl,pos,split,end);
         if prefix.code!=0{return prefix;}
         let test_start:u64=read_word(&states,rec+5);let test_end:u64=read_word(&states,rec+6);
-        if find_local(&s,&locals,test_start,test_end)!=missing(){return bad(2,test_start,test_end);}
-        let mode:u64=read_word(&states,rec);
+        if !choice_mode(mode)&&find_local(&s,&locals,test_start,test_end)!=missing(){return bad(2,test_start,test_end);}
         let mut n:SyntaxNode=empty();
         match statement(&s,split,end,true){
             Parsed::Ok(node)=>{if node.start!=split||node.end!=read_word(&states,rec+2){return bad(2,node.start,node.end);}n=node;},
             Parsed::Err(e)=>{return bad(1,e.start,e.end);},
         }
+        if choice_mode(mode){
+            if stage+1!=count||n.kind!=38||n.name_start!=read_word(&states,rec+3)||n.name_end!=read_word(&states,rec+4){return bad(2,n.start,n.end);}
+            let selected:CheckResult=emit_terminal_choice(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,begin_decl,n,mode,test_start,test_end);
+            if selected.code!=0{return selected;}
+        }else{
         if mode==3{
             if n.kind!=31{return bad(2,n.start,n.end);}
             let expect:CheckResult=expected_local_type(&s,&layout,&sigs,owner,n);
@@ -828,6 +971,7 @@ pub fn prepare_pending_sequence(s:&Input,symbols:&Block,layout:&Block,sigs:&Bloc
             let captured:CheckResult=sequence_capture(&s,&locals,&mut states,&mut code,count,rec,n.end,end);
             if captured.code!=0{return captured;}
         }
+        }
         if !byte(&mut code,11)||!sequence_set(&mut states,rec+10,begin_decl)||!sequence_set(&mut states,rec+11,length(&decls))||!sequence_set(&mut states,rec+12,begin_code)||!sequence_set(&mut states,rec+13,length(&code)){return bad(11,start,end);}
         pos=n.end;stage=stage+1;
     }
@@ -836,7 +980,7 @@ pub fn prepare_pending_sequence(s:&Input,symbols:&Block,layout:&Block,sigs:&Bloc
     let rec:u64=(count-1)*14;
     let begin_decl:u64=length(&decls);let begin_code:u64=length(&code);
     if !capture_word(&mut states,begin_decl)||!capture_word(&mut states,begin_code){return bad(11,start,end);}
-    if read_word(&states,rec)==1{
+    if read_word(&states,rec)==1||choice_mode(read_word(&states,rec)){
         if !local_get(&mut code,0)||!byte(&mut code,16)||!uleb(&mut code,1)||!byte(&mut code,11){return bad(101,start,end);}
         let cleared:OwnerResult=reset(&mut locals);if cleared.code!=0{return owner_error(cleared);}
         return good(length(&states)-2);

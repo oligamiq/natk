@@ -20,16 +20,26 @@ use alloc::publish::Publication;
 use alloc::publish::publish;
 use bootstrap::bundle_codegen::compile_bundle;
 
+fn compile_out(s:&Input,symbols:&mut Block,types:&mut Block,sigs:&mut Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,owned:Block)->u64{
+    let mut out:Block=owned;
+    let result:u64=compile_bundle(&s,&mut symbols,&mut types,&mut sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out);
+    if result!=0{close(out);return result;}
+    match publish(out){Publication::Ok=>{return 0;},Publication::Err(owner)=>{close(owner);return 1001;},}
+}
 fn allocate_out(s:&Input,p:&Provider,symbols:&mut Block,types:&mut Block,sigs:&mut Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block)->u64{
     let cap:u64=length(&s)*3+2048;
     match allocate(&p,cap){
-        BlockResult::Ok(b)=>{
-            let mut out:Block=b;
-            let result:u64=compile_bundle(&s,&mut symbols,&mut types,&mut sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out);
-            if result!=0{close(out);return result;}
-            match publish(out){Publication::Ok=>{return 0;},Publication::Err(owner)=>{close(owner);return 1001;},}
+        BlockResult::Ok(b)=>{return compile_out(&s,&mut symbols,&mut types,&mut sigs,&mut locals,&mut states,&mut decls,&mut code,b);},
+        BlockResult::Err(e)=>{
+            // Explicit compact reservation under the same provider ceiling.
+            // It can still fail or prove insufficient: no hidden growth or
+            // publication of a partial artifact is permitted.
+            let compact:u64=length(&s)*2+2048;
+            match allocate(&p,compact){
+                BlockResult::Ok(b)=>{return compile_out(&s,&mut symbols,&mut types,&mut sigs,&mut locals,&mut states,&mut decls,&mut code,b);},
+                BlockResult::Err(e2)=>{return 801+e2;},
+            }
         },
-        BlockResult::Err(e)=>{return 801+e;},
     }
 }
 fn allocate_code(s:&Input,p:&Provider,symbols:&mut Block,types:&mut Block,sigs:&mut Block,locals:&mut Block,states:&mut Block,decls:&mut Block)->u64{

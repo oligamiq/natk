@@ -434,8 +434,10 @@ fn sequence_field(states:&Block,stage:u64,field:u64)->u64{
         Word::Err(e)=>{return missing();},
     }
 }
+fn terminal_choice_mode(mode:u64)->bool{return mode>=4&&mode<=6;}
 fn valid_sequence_shape(states:&Block,count:u64)->bool{
-    if count<2||count>8||length(&states)<count*14{return false;}
+    if count<1||count>8||length(&states)<count*14{return false;}
+    if count==1&&!terminal_choice_mode(sequence_field(&states,0,0)){return false;}
     let mut stage:u64=0;
     while stage<count{
         let mode:u64=sequence_field(&states,stage,0);
@@ -443,7 +445,7 @@ fn valid_sequence_shape(states:&Block,count:u64)->bool{
         let mask:u64=sequence_field(&states,stage,9);
         if width>16||(mask>>width)!=0{return false;}
         if mode!=3{
-            if mode!=1||stage+1!=count||width!=0{return false;}
+            if (mode!=1&&!terminal_choice_mode(mode))||stage+1!=count||width!=0{return false;}
         }
         stage=stage+1;
     }
@@ -550,6 +552,73 @@ fn sequence_intermediate_body(b:&Block,at:u64,limit:u64,incoming:u64,outgoing:u6
     }
     return q<limit&&byte(&b,q,limit)==11&&q+1==limit;
 }
+// Each final choice arm protects its exact status discriminator below a
+// scalar-result block. Only the Pending arm calls begin, and neither arm
+// may reread a settled token, escape early or invoke a nested host effect.
+fn choice_arm(b:&Block,at:u64,limit:u64,pending:bool,region:u64)->u64{
+    if at>limit||limit-at<4{return missing();}
+    let mut tag:u64=0;if pending{tag=1;}
+    if byte(&b,at,limit)!=66||byte(&b,at+1,limit)!=tag||byte(&b,at+2,limit)!=2||byte(&b,at+3,limit)!=126{return missing();}
+    let value:Flow=instructions(&b,at+4,limit,0,2,false,region);
+    if value.next==missing()||value.term!=1{return missing();}
+    let mut p:u64=value.next;
+    if pending{
+        if byte(&b,p,limit)!=16{return missing();}
+        p=exact_u32(&b,p+1,limit,0);
+        if p==missing(){return missing();}
+    }
+    if byte(&b,p,limit)!=15{return missing();}
+    return p+1;
+}
+fn choice_tail(b:&Block,at:u64,limit:u64,mode:u64,region:u64)->bool{
+    let yes:u64=choice_arm(&b,at,limit,mode==4||mode==6,region);
+    if yes==missing()||byte(&b,yes,limit)!=5{return false;}
+    let no:u64=choice_arm(&b,yes+1,limit,mode==5||mode==6,region);
+    if no==missing()||no>limit||limit-no!=3{return false;}
+    return byte(&b,no,limit)==11&&byte(&b,no+1,limit)==0&&byte(&b,no+2,limit)==11;
+}
+// Scan the actual top-level prefix instruction boundaries, not raw bytes.
+// Checked arithmetic and short circuit may emit nested If, so test only
+// full terminal If candidates and otherwise parse an ordinary pure control
+// region. Any invalid terminal candidate contains a prohibited Return/Call
+// and cannot instead be consumed as a pure prefix. No early branch escapes.
+fn choice_body(b:&Block,at:u64,limit:u64,mode:u64,resumed:bool,incoming:u64)->bool{
+    let mut p:u64=body_declarations(&b,at,limit);let mut region:u64=1;
+    if resumed{p=sequence_resume_prefix(&b,at,limit,incoming);region=2;}
+    if p==missing(){return false;}
+    while p<limit{
+        let op:u64=byte(&b,p,limit);p=p+1;
+        if op==4{
+            let ty:u64=byte(&b,p,limit);
+            if ty!=64&&!valtype(ty){return false;}
+            if ty==64&&choice_tail(&b,p+1,limit,mode,region){return true;}
+            let yes:Flow=instructions(&b,p+1,limit,0,2,true,region);
+            if yes.next==missing(){return false;}
+            p=yes.next;
+            if yes.term==2{
+                let no:Flow=instructions(&b,p,limit,0,2,false,region);
+                if no.next==missing()||no.term!=1{return false;}
+                p=no.next;
+            }else if yes.term!=1{return false;}
+            continue;
+        }
+        if op==32||op==33{
+            let index:Decoded=u32_leb(&b,p,limit);
+            if index.next==missing()||(resumed&&index.value==0){return false;}
+            p=index.next;continue;
+        }
+        if op==65||op==66{
+            let mut width:u64=64;if op==65{width=32;}
+            p=sleb_end(&b,p,limit,width);
+            if p==missing(){return false;}
+            continue;
+        }
+        // no_immediate includes Return for ordinary pure functions, but
+        // the choice's prefix must not return before either protected arm.
+        if op==15||!no_immediate(op){return false;}
+    }
+    return false;
+}
 fn sequence_code(b:&Block,sec:Section,states:&Block,count:u64)->bool{
     let mut p:u64=exact_u32(&b,sec.start,sec.end,count+1);
     if p==missing(){return false;}
@@ -558,10 +627,14 @@ fn sequence_code(b:&Block,sec:Section,states:&Block,count:u64)->bool{
         let size:Decoded=u32_leb(&b,p,sec.end);
         if size.next==missing()||size.next>sec.end||size.value>sec.end-size.next{return false;}
         let body_end:u64=size.next+size.value;
-        if stage==0{
+        if stage+1==count&&terminal_choice_mode(sequence_field(&states,stage,0)){
+            let mut incoming:u64=0;if stage>0{incoming=sequence_field(&states,stage-1,8);}
+            if !choice_body(&b,size.next,body_end,sequence_field(&states,stage,0),stage>0,incoming){return false;}
+        }else if stage==0{
             if !pending_start_body(&b,size.next,body_end,sequence_field(&states,0,8)){return false;}
         }else if stage==count{
-            if sequence_field(&states,stage-1,0)==1{
+            let mode:u64=sequence_field(&states,stage-1,0);
+            if mode==1||terminal_choice_mode(mode){
                 if !pending_resume_body(&b,size.next,body_end){return false;}
             }else{
                 if !slice_resume_body(&b,size.next,body_end,sequence_field(&states,stage-1,8)){return false;}

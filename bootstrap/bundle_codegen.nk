@@ -53,6 +53,7 @@ use bootstrap::codegen_body::serialize_slice_start;
 use bootstrap::codegen_body::emit_pending_slice_resume;
 use bootstrap::codegen_body::prepare_pending_sequence;
 use bootstrap::codegen_body::serialize_body_range;
+use bootstrap::codegen_body::choice_return;
 use bootstrap::type_checker::grouped_expression;
 use bootstrap::semantic::CheckResult;
 use bootstrap::semantic::require_attributes;
@@ -278,6 +279,23 @@ fn intrinsic_plan(s:&Input,symbols:&Block,sigs:&Block,owner:u64,n:SyntaxNode)->P
         Parse::Err(e)=>{return no_pending();},
     }
 }
+// Final conditional arms use an existing direct interest or an ordinary
+// explicit return. No general branch CFG or implicit fallthrough.
+fn statement_pending_plan(s:&Input,symbols:&Block,sigs:&Block,owner:u64,n:SyntaxNode)->PendingPlan{
+    if n.kind!=38{return intrinsic_plan(&s,&symbols,&sigs,owner,n);}
+    let mut yes:SyntaxNode=n;let mut no:SyntaxNode=n;
+    match choice_return(&s,n,true){Parsed::Ok(r)=>{yes=r;},Parsed::Err(e)=>{return no_pending();},}
+    match choice_return(&s,n,false){Parsed::Ok(r)=>{no=r;},Parsed::Err(e)=>{return no_pending();},}
+    let y:PendingPlan=intrinsic_plan(&s,&symbols,&sigs,owner,yes);
+    let z:PendingPlan=intrinsic_plan(&s,&symbols,&sigs,owner,no);
+    if y.code==2{return y;}if z.code==2{return z;}
+    if y.code!=1&&z.code!=1{return no_pending();}
+    let mut mode:u64=4;
+    if y.code==0{mode=5;}else if z.code==1{mode=6;}
+    return PendingPlan{code:mode,owner:owner,terminal:n.start,arg_start:n.name_start,arg_end:n.name_end,test_start:yes.start,test_end:no.start};
+}
+fn planned_interest(mode:u64)->bool{return mode==1||mode==3||(mode>=4&&mode<=6);}
+fn terminal_interest(mode:u64)->bool{return mode==1||(mode>=4&&mode<=6);}
 fn pending_plan(s:&Input,symbols:&Block,sigs:&Block)->PendingPlan{
     let owner:u64=entry_owner(&s,&sigs);
     if owner==missing()||(record_field(&sigs,owner,6)&2)==0{return no_pending();}
@@ -291,16 +309,16 @@ fn pending_plan(s:&Input,symbols:&Block,sigs:&Block)->PendingPlan{
         if symbol(&s,tok)==125{return no_pending();}
         match statement(&s,pos,end,true){
             Parsed::Ok(n)=>{
-                let plan:PendingPlan=intrinsic_plan(&s,&symbols,&sigs,owner,n);
+                let plan:PendingPlan=statement_pending_plan(&s,&symbols,&sigs,owner,n);
                 if plan.code==2{return plan;}
-                if plan.code==1||plan.code==3{
+                if planned_interest(plan.code){
                     let following:Token=next(&s,n.end);
                     let sym:u64=record_field(&sigs,owner,1);
                     let item_start:u64=symbol_field(&symbols,sym,4);
                     let first:Token=next(&s,item_start);
                     // No optimistic effect assumptions: one direct entry,
                     // no other callables/backing, no source proof assertion.
-                    if plan.code==1&&(symbol(&s,following)!=125||token_span(following).end!=end){return bad_pending(owner,n.start,n.end);}
+                    if terminal_interest(plan.code)&&(symbol(&s,following)!=125||token_span(following).end!=end){return bad_pending(owner,n.start,n.end);}
                     if plan.code==3&&symbol(&s,following)==125{return bad_pending(owner,n.start,n.end);}
                     if !ordinary||callable_count(&sigs)!=1||host_count(&sigs)!=0||record_field(&sigs,owner,7)!=0||record_field(&sigs,owner,5)!=1||symbol(&s,first)==35{return bad_pending(owner,n.start,n.end);}
                     return plan;
@@ -380,6 +398,7 @@ pub fn compile_bundle(s:&Input,symbols:&mut Block,layout:&mut Block,sigs:&mut Bl
     let plan:PendingPlan=pending_plan(&s,&symbols,&sigs);
     if plan.code==2{return pack_status(202,plan.arg_start,plan.arg_end);}
     if plan.code==1{return emit_pending(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,plan);}
+    if plan.code>=4&&plan.code<=6{return emit_sequence(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,plan.owner,1);}
     if plan.code==3{
         let count:u64=sequence_count(&s,&symbols,&sigs,plan.owner);
         if count==missing()||count>8{return pack_status(202,plan.arg_start,plan.arg_end);}
@@ -418,12 +437,12 @@ fn sequence_count(s:&Input,symbols:&Block,sigs:&Block,owner:u64)->u64{
         if symbol(&s,t)==125{return count;}
         match statement(&s,pos,end,true){
             Parsed::Ok(n)=>{
-                let plan:PendingPlan=intrinsic_plan(&s,&symbols,&sigs,owner,n);
+                let plan:PendingPlan=statement_pending_plan(&s,&symbols,&sigs,owner,n);
                 if plan.code==2{return missing();}
-                if plan.code==1||plan.code==3{
+                if planned_interest(plan.code){
                     count=count+1;
                     let following:Token=next(&s,n.end);
-                    if plan.code==1&&(symbol(&s,following)!=125||token_span(following).end!=end){return missing();}
+                    if terminal_interest(plan.code)&&(symbol(&s,following)!=125||token_span(following).end!=end){return missing();}
                     if plan.code==3&&symbol(&s,following)==125{return missing();}
                     if count>8{return missing();}
                 }
@@ -449,9 +468,9 @@ fn sequence_records(s:&Input,symbols:&Block,sigs:&Block,states:&mut Block,owner:
         if symbol(&s,t)==125{break;}
         match statement(&s,pos,end,true){
             Parsed::Ok(n)=>{
-                let plan:PendingPlan=intrinsic_plan(&s,&symbols,&sigs,owner,n);
+                let plan:PendingPlan=statement_pending_plan(&s,&symbols,&sigs,owner,n);
                 if plan.code==2{return false;}
-                if plan.code==1||plan.code==3{
+                if planned_interest(plan.code){
                     if !seq_push(&mut states,plan.code)||!seq_push(&mut states,n.start)||!seq_push(&mut states,n.end)||!seq_push(&mut states,plan.arg_start)||!seq_push(&mut states,plan.arg_end)||!seq_push(&mut states,plan.test_start)||!seq_push(&mut states,plan.test_end){return false;}
                     let mut i:u64=0;while i<7{if !seq_push(&mut states,0){return false;}i=i+1;}
                 }
@@ -470,7 +489,8 @@ fn emit_sequence_name(out:&mut Block,stage:u64)->bool{
     return byte(&mut out,48+stage);
 }
 fn emit_sequence_header(out:&mut Block,states:&Block,count:u64)->bool{
-    if length(&out)!=0||count<2||count>8||length(&states)<count*14||!magic(&mut out){return false;}
+    if length(&out)!=0||count==0||count>8||length(&states)<count*14||!magic(&mut out){return false;}
+    if count==1&&seq_word(&states,0)<4{return false;}
     let t:u64=begin_section(&mut out,1);
     if t==missing()||!uleb(&mut out,count+2)||!byte(&mut out,96)||!uleb(&mut out,1)||!byte(&mut out,126)||!uleb(&mut out,1)||!byte(&mut out,126){return false;}
     let mut stage:u64=0;
