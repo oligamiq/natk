@@ -1009,3 +1009,31 @@ outside this source compiler's supported subset, and are not silently
 compiled. Match currently allows at most 64 variants. These limits
 concern the Natk-written compiler, not the existing Rust stage0
 implementation and its additional target profiles.
+
+### Verified bootstrap fixed point
+
+Run the complete reproducible check with a new output directory:
+
+```sh
+tools/verify_bootstrap.sh /tmp/natk-selfhost-verification
+```
+
+On the 2026-12-28 verification run at source commit
+`22c9f6dcfd9c89f2537ef62e2ca3da92641d6846`, the actual 23 source units
+formed a 534,981-byte bundle with SHA-256
+`4f9a545106665af1b226d039c777b581674bc41a24397f84f6585c29f211ad67`.
+The compiler built by the Rust bootstrap generated stage 1;
+stages 1 and 2 then independently compiled the same source bundle,
+using only their generated Wasm bytes and explicit backing capabilities.
+Stages 1, 2 and 3 each passed `wasm-tools validate` and were byte-for-byte
+identical (176,200 bytes; SHA-256
+`cb75762afbb0b50764857a806ab23fc33379d99c15c290c54152b4437ca7a4f9`).
+
+Each stage also compiled five independent source programs to identical
+Wasm artifacts: cross-module arithmetic (66), aggregate/match (42),
+unique owner roundtrip (10), explicit input checksum (261), and owned
+artifact publication (exact four bytes `NATK`). Invalid typed source
+was rejected by all three without publishing output. This establishes
+self-hosting for the implemented synchronous Core bootstrap subset;
+it does not establish full-language, WASI-target, async-runtime or
+optimization-specification coverage.

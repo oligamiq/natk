@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# Build and verify the real Natk compiler bootstrap and byte-for-byte fixed
+# point. No cached/generated compiler artifact is substituted. The only
+# stage0 implementation is the existing Rust compiler; stages 1–3 execute
+# the resulting Natk-written compiler bytes with explicit backing authority.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+if [[ $# != 1 ]]; then
+    echo "usage: $0 NEW_OUTPUT_DIRECTORY" >&2
+    exit 2
+fi
+mkdir -- "$1"
+d=$(realpath "$1")
+python3 tools/bundle_bootstrap.py "$d/compiler.nkb"
+cargo build --release --offline --locked -p natk-core --example run
+runner=target/release/examples/run
+args=()
+for f in bootstrap/*.nk; do
+    args+=(--module "bootstrap::$(basename "$f" .nk)" "$f")
+done
+budget=${NATK_BOOTSTRAP_WORDS:-8388608}
+fuel=${NATK_BOOTSTRAP_FUEL:-60000000000}
+"$runner" examples/codes/bootstrap-compile-bundle.nk "${args[@]}" \
+    --emit-wasm "$d/stage0-built-compiler.wasm" \
+    --input-file "$d/compiler.nkb" --arena-words "$budget" --fuel "$fuel" \
+    --output-file "$d/stage1.wasm"
+wasm-tools validate "$d/stage1.wasm"
+for n in 2 3; do
+    prev=$((n-1))
+    "$runner" --run-wasm "$d/stage$prev.wasm" --input-file "$d/compiler.nkb" \
+        --arena-words "$budget" --fuel "$fuel" --output-file "$d/stage$n.wasm"
+    wasm-tools validate "$d/stage$n.wasm"
+    cmp "$d/stage$prev.wasm" "$d/stage$n.wasm"
+done
+wc -c "$d"/stage{1,2,3}.wasm
+sha256sum "$d/compiler.nkb" "$d"/stage{1,2,3}.wasm
+# Independent source programs; their bytes are compiled by each generated
+# compiler. The fixtures are ordinary source and the actual backing library.
+python3 - "$d" <<'PY'
+from pathlib import Path
+import sys
+
+p = Path(sys.argv[1]) / "samples"
+p.mkdir()
+
+def write(name, root, modules=()):
+    entries = [("", root), *modules]
+    out = b""
+    for path, source in entries:
+        if isinstance(source, str):
+            source = source.encode()
+        out += path.encode() + b"\n" + str(len(source)).encode() + b"\n" + source + b"\n@\n"
+    (p / (name + ".nkb")).write_bytes(out)
+
+write("arith", "use arithmetic::square; fn main()->u64 {let mut n:u64=4;while n<8{n=n+1;}return square(n)+2;}",
+      [("arithmetic", "pub fn square(n:u64)->u64{return n*n;}")])
+write("nominal", "#[copy] struct P{x:u64,y:u64} enum E{A(P),B}fn main()->u64{match E::A(P{x:4,y:2}){E::A(p)=>{return p.x*10+p.y;},E::B=>{return 9;},}}")
+write("borrow", "#[noncopy] enum E{Owned(u64)} fn update(e:&mut E){e.payload=e.payload+1;}fn take(e:E)->u64{match e{E::Owned(v)=>{return v;},}}fn main()->u64{let mut e:E=E::Owned(9);update(&mut e);return take(e);}")
+write("invalid", "fn main()->u64{return false;}")
+write("publish", Path("examples/codes/publish-bytes.nk").read_bytes(),
+      [("alloc::words", Path("library/alloc/words.nk").read_bytes()),
+       ("alloc::publish", Path("library/alloc/publish.nk").read_bytes())])
+write("input", "use std::io::input::Input;use std::io::input::Open;use std::io::input::acquire;use std::io::input::length;use std::io::input::byte;use std::io::input::release;fn sum(s:&Input)->u64{let mut i:u64=0;let mut x:u64=0;while i<length(&s){x=x+byte(&s,i);i=i+1;}return x;}fn main()->u64{match acquire(){Open::Ok(s)=>{let x:u64=sum(&s);release(s);return x;},Open::Err(e)=>{return e;},}}",
+      [("std::io::input", Path("library/std/io/input.nk").read_bytes())])
+(p / "data.bin").write_bytes(bytes([1,2,3,255]))
+PY
+q="$d/samples"
+for n in 1 2 3; do
+    for sample in arith nominal borrow publish input; do
+        "$runner" --run-wasm "$d/stage$n.wasm" --input-file "$q/$sample.nkb" \
+            --arena-words 131072 --fuel 500000000 --output-file "$q/$sample.stage$n.wasm"
+        wasm-tools validate "$q/$sample.stage$n.wasm"
+        if [[ $n != 1 ]]; then cmp "$q/$sample.stage1.wasm" "$q/$sample.stage$n.wasm"; fi
+        case "$sample" in
+            arith) [[ $(wasmtime run "$q/$sample.stage$n.wasm") == 66 ]] ;;
+            nominal) [[ $(wasmtime run "$q/$sample.stage$n.wasm") == 42 ]] ;;
+            borrow) [[ $(wasmtime run "$q/$sample.stage$n.wasm") == 10 ]] ;;
+            input) [[ $("$runner" --run-wasm "$q/$sample.stage$n.wasm" --input-file "$q/data.bin") == 261 ]] ;;
+            publish)
+                [[ $("$runner" --run-wasm "$q/$sample.stage$n.wasm" --arena-words 4 --output-file "$q/publish.stage$n.bin") == 0 ]]
+                [[ $(wc -c < "$q/publish.stage$n.bin") == 4 ]]
+                [[ $(cat "$q/publish.stage$n.bin") == NATK ]]
+                ;;
+        esac
+        echo "stage$n $sample verified"
+    done
+    if "$runner" --run-wasm "$d/stage$n.wasm" --input-file "$q/invalid.nkb" \
+            --arena-words 131072 --fuel 500000000 --output-file "$q/invalid.stage$n.wasm"; then
+        echo "invalid source unexpectedly succeeded" >&2
+        exit 1
+    fi
+    [[ ! -e "$q/invalid.stage$n.wasm" ]]
+    echo "stage$n rejected invalid source without publishing"
+done
