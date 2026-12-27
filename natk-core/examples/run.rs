@@ -1,29 +1,63 @@
 //! Compile strict memoryless Core Wasm and drive the entry and explicit host interests.
-use natk_core::{Value, compile, execute};
-use std::{env, fs, process::ExitCode};
+use natk_core::{Value, compile, compile_wasi_p3, execute};
+use std::{env, fs, path::Path, process::ExitCode};
+
+fn emit(path: &Path, wasm: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?
+        .write_all(wasm)
+}
+fn report(errors: Vec<natk_core::Diagnostic>) {
+    for error in errors {
+        eprintln!(
+            "{:?}:{}..{}: {}",
+            error.phase, error.span.start, error.span.end, error.message
+        );
+    }
+}
 
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
     let Some(source_path) = args.next() else {
         eprintln!(
-            "Usage: cargo run -p natk-core --example run -- <source.nk> [--emit-wasm <file.wasm>]"
+            "Usage: cargo run -p natk-core --example run -- <source.nk> [--target core-memoryless|wasi-p3] [--emit-wasm <file.wasm>]"
         );
         return ExitCode::from(2);
     };
-    let out = match args.next() {
-        None => None,
-        Some(flag) if flag == "--emit-wasm" => match args.next() {
-            Some(path) if args.next().is_none() => Some(path),
-            _ => {
+    let mut out = None;
+    let mut target = None;
+    while let Some(flag) = args.next() {
+        if flag == "--emit-wasm" && out.is_none() {
+            let Some(path) = args.next() else {
                 eprintln!("--emit-wasm requires one output path");
                 return ExitCode::from(2);
+            };
+            out = Some(std::path::PathBuf::from(path));
+        } else if flag == "--target" && target.is_none() {
+            let Some(value) = args.next() else {
+                eprintln!("--target requires core-memoryless or wasi-p3");
+                return ExitCode::from(2);
+            };
+            if value != "core-memoryless" && value != "wasi-p3" {
+                eprintln!("unsupported target");
+                return ExitCode::from(2);
             }
-        },
-        _ => {
-            eprintln!("Unknown option (expected --emit-wasm)");
+            target = Some(value);
+        } else {
+            eprintln!("unknown or duplicate option");
             return ExitCode::from(2);
         }
-    };
+    }
+    let p3 = target.as_deref().is_some_and(|value| value == "wasi-p3");
+    if p3 && out.is_none() {
+        eprintln!(
+            "WASI P3 requires --emit-wasm; run the emitted component with wasmtime run <file>"
+        );
+        return ExitCode::from(2);
+    }
     let source = match fs::read_to_string(&source_path) {
         Ok(source) => source,
         Err(e) => {
@@ -31,31 +65,35 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let compiled = match compile(&source) {
-        Ok(artifact) => artifact,
-        Err(errors) => {
-            for error in errors {
-                eprintln!(
-                    "{:?}:{}..{}: {}",
-                    error.phase, error.span.start, error.span.end, error.message
-                );
+    if p3 {
+        let compiled = match compile_wasi_p3(&source) {
+            Ok(artifact) => artifact,
+            Err(errors) => {
+                report(errors);
+                return ExitCode::FAILURE;
             }
-            return ExitCode::FAILURE;
-        }
-    };
-    // Do not overwrite an arbitrary existing path. The explicit flag names a
-    // fresh output artifact; source still lives in the original buffer.
-    if let Some(path) = out {
-        use std::io::Write;
-        let created = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .and_then(|mut file| file.write_all(compiled.wasm()));
-        if let Err(e) = created {
+        };
+        let path = out.expect("validated output path");
+        if let Err(e) = emit(&path, compiled.wasm()) {
             eprintln!("Cannot create {:?}: {e}", path);
             return ExitCode::FAILURE;
         }
+        // This target emits a standard Component Model command; the caller
+        // executes it with an independently installed WASI P3 runtime.
+        return ExitCode::SUCCESS;
+    }
+    let compiled = match compile(&source) {
+        Ok(artifact) => artifact,
+        Err(errors) => {
+            report(errors);
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Some(path) = out
+        && let Err(e) = emit(&path, compiled.wasm())
+    {
+        eprintln!("Cannot create {:?}: {e}", path);
+        return ExitCode::FAILURE;
     }
     match execute(&compiled, 1_000_000) {
         Ok(Value::U64(n)) => {

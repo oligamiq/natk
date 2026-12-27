@@ -28,7 +28,13 @@ fn ungroup<'a, 'src>(mut expr: &'a Spanned<Expr<'src>>) -> &'a Spanned<Expr<'src
     expr
 }
 
-pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>> {
+pub(super) struct StdoutPlan {
+    pub(super) bytes: [u8; 16],
+    pub(super) len: usize,
+    pub(super) ok: usize,
+    pub(super) err: usize,
+}
+pub(super) fn plan(module: &crate::Module<'_>) -> Option<CResult<StdoutPlan>> {
     let [enum_item, fn_item] = module.items.as_slice() else {
         return None;
     };
@@ -158,83 +164,117 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
                 "stdout subset returns the declared unit success variant after settled output",
             );
         }
-        let sigs = HashMap::new();
-        let mut body = Body::new(&sigs, &[], None);
-        let value = body.fresh_local(ScalarType::U64);
-        let status = body.fresh_local(ScalarType::U64);
-        body.push(I::Call(0)); // open -> status, capability/error
-        body.push(I::LocalSet(value));
-        body.push(I::LocalSet(status));
-        body.push(I::LocalGet(status));
-        body.push(I::I64Eqz);
-        body.push(I::I32Eqz);
-        body.push(I::If(BlockType::Empty));
-        body.push(I::I64Const(0));
-        body.push(I::I64Const(err as i64));
-        body.push(I::LocalGet(value));
-        body.push(I::Return);
-        body.push(I::End);
-        body.push(I::LocalGet(value)); // consume capability into bounded operation
-        body.expr(arg, Some(ScalarType::Str16))?;
-        body.push(I::Call(1)); // status, token or typed completion error
-        body.push(I::LocalSet(value));
-        body.push(I::LocalSet(status));
-        body.push(I::LocalGet(status));
-        body.push(I::I64Const(1));
-        body.push(I::I64Eq);
-        body.push(I::If(BlockType::Empty));
-        body.push(I::I64Const(1));
-        body.push(I::LocalGet(value));
-        body.push(I::I64Const(0));
-        body.push(I::Return);
-        body.push(I::End);
-        body.push(I::I64Const(0)); // immediate completion (empty/error), no continuation
-        append_result(&mut body, value, ok, err);
-        let start = body.finish();
-        let mut resume_body = Body::new(&sigs, &[], None);
-        resume_body.params = 1;
-        let completion = resume_body.fresh_local(ScalarType::U64);
-        resume_body.push(I::LocalGet(0));
-        resume_body.push(I::Call(2));
-        resume_body.push(I::LocalSet(completion));
-        append_result(&mut resume_body, completion, ok, err);
-        let resume = resume_body.finish();
-        let mut types = TypeSection::new();
-        let i = ValType::I64;
-        types.ty().function([], [i, i]); // open
-        types.ty().function([i; 4], [i, i]); // cap,length,lo,hi
-        types.ty().function([i], [i]); // resume import
-        types.ty().function([], [i, i, i]); // start
-        types.ty().function([i], [i, i]); // resume export
-        let mut imports = ImportSection::new();
-        imports.import(ABI, "open", EntityType::Function(0));
-        imports.import(ABI, "begin_write", EntityType::Function(1));
-        imports.import(ABI, "resume_write", EntityType::Function(2));
-        let mut functions = FunctionSection::new();
-        functions.function(3);
-        functions.function(4);
-        let mut exports = ExportSection::new();
-        exports.export(ENTRY, ExportKind::Func, 3);
-        exports.export(RESUME, ExportKind::Func, 4);
-        let mut code = CodeSection::new();
-        code.function(&start);
-        code.function(&resume);
-        let mut module = Module::new();
-        module
-            .section(&types)
-            .section(&imports)
-            .section(&functions)
-            .section(&exports)
-            .section(&code);
-        Ok(Artifact {
-            wasm: module.finish(),
-            entry_type: ScalarType::Enum(0),
-            host: HostKind::Stdout {
-                success: ok as u64,
-                residual: err as u64,
-            },
+        let arg = ungroup(arg);
+        let Expr::StringLiteral(raw) = arg.value else {
+            return fail(
+                arg.span,
+                "initial stdout supports a finite UTF-8 literal argument",
+            );
+        };
+        let (bytes, len) = literal_utf8_16(raw, arg.span)?;
+        Ok(StdoutPlan {
+            bytes,
+            len,
+            ok,
+            err,
         })
     })())
+}
+
+pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>> {
+    plan(module).map(|result| {
+        result.map(
+            |StdoutPlan {
+                 bytes,
+                 len,
+                 ok,
+                 err,
+             }| {
+                let sigs = HashMap::new();
+                let mut body = Body::new(&sigs, &[], None);
+                let value = body.fresh_local(ScalarType::U64);
+                let status = body.fresh_local(ScalarType::U64);
+                body.push(I::Call(0)); // open -> status, capability/error
+                body.push(I::LocalSet(value));
+                body.push(I::LocalSet(status));
+                body.push(I::LocalGet(status));
+                body.push(I::I64Eqz);
+                body.push(I::I32Eqz);
+                body.push(I::If(BlockType::Empty));
+                body.push(I::I64Const(0));
+                body.push(I::I64Const(err as i64));
+                body.push(I::LocalGet(value));
+                body.push(I::Return);
+                body.push(I::End);
+                body.push(I::LocalGet(value)); // consume capability into bounded operation
+                body.push(I::I64Const(len as i64));
+                body.push(I::I64Const(i64::from_le_bytes(
+                    bytes[..8].try_into().unwrap(),
+                )));
+                body.push(I::I64Const(i64::from_le_bytes(
+                    bytes[8..].try_into().unwrap(),
+                )));
+                body.push(I::Call(1)); // status, token or typed completion error
+                body.push(I::LocalSet(value));
+                body.push(I::LocalSet(status));
+                body.push(I::LocalGet(status));
+                body.push(I::I64Const(1));
+                body.push(I::I64Eq);
+                body.push(I::If(BlockType::Empty));
+                body.push(I::I64Const(1));
+                body.push(I::LocalGet(value));
+                body.push(I::I64Const(0));
+                body.push(I::Return);
+                body.push(I::End);
+                body.push(I::I64Const(0)); // immediate completion (empty/error), no continuation
+                append_result(&mut body, value, ok, err);
+                let start = body.finish();
+                let mut resume_body = Body::new(&sigs, &[], None);
+                resume_body.params = 1;
+                let completion = resume_body.fresh_local(ScalarType::U64);
+                resume_body.push(I::LocalGet(0));
+                resume_body.push(I::Call(2));
+                resume_body.push(I::LocalSet(completion));
+                append_result(&mut resume_body, completion, ok, err);
+                let resume = resume_body.finish();
+                let mut types = TypeSection::new();
+                let i = ValType::I64;
+                types.ty().function([], [i, i]); // open
+                types.ty().function([i; 4], [i, i]); // cap,length,lo,hi
+                types.ty().function([i], [i]); // resume import
+                types.ty().function([], [i, i, i]); // start
+                types.ty().function([i], [i, i]); // resume export
+                let mut imports = ImportSection::new();
+                imports.import(ABI, "open", EntityType::Function(0));
+                imports.import(ABI, "begin_write", EntityType::Function(1));
+                imports.import(ABI, "resume_write", EntityType::Function(2));
+                let mut functions = FunctionSection::new();
+                functions.function(3);
+                functions.function(4);
+                let mut exports = ExportSection::new();
+                exports.export(ENTRY, ExportKind::Func, 3);
+                exports.export(RESUME, ExportKind::Func, 4);
+                let mut code = CodeSection::new();
+                code.function(&start);
+                code.function(&resume);
+                let mut module = Module::new();
+                module
+                    .section(&types)
+                    .section(&imports)
+                    .section(&functions)
+                    .section(&exports)
+                    .section(&code);
+                Artifact {
+                    wasm: module.finish(),
+                    entry_type: ScalarType::Enum(0),
+                    host: HostKind::Stdout {
+                        success: ok as u64,
+                        residual: err as u64,
+                    },
+                }
+            },
+        )
+    })
 }
 fn append_result(body: &mut Body<'_, '_>, value: u32, success: usize, residual: usize) {
     body.push(I::LocalGet(value));

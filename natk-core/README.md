@@ -276,3 +276,86 @@ finite representation, capability spelling and host ABI are provisional
 implementation examples, not new normative grammar. Host allocation is
 explicitly not a guest-memory allocation; no import is assumed no_suspend or
 no_alloc. The pure artifact verifier remains import-free.
+
+## Native WASI P3 command profile (0.3.0)
+
+Initial explicit P3 output target for the existing single-operation stdout
+source subset. No .nk syntax change is required:
+
+```sh
+cargo run --offline --locked -p natk-core --example run -- examples/codes/hello-world.nk --target wasi-p3 --emit-wasm target/hello-p3.wasm
+wasm-tools validate target/hello-p3.wasm
+wasm-tools component wit target/hello-p3.wasm
+wasmtime run target/hello-p3.wasm
+# Hello, world!
+```
+
+The output path must be new. In this profile the runner emits the component
+without executing it; use the standard P3 runtime command above. The
+`compile_wasi_p3(&str)` API returns a `WasiP3Artifact`; the existing
+`compile`, `execute`, and default CoreMemoryless CLI are unchanged
+(`--target core-memoryless` is optional). The P3 artifact does not use the
+custom natk.stdout.v1 ABI, P1/P2 adapters, Rust guest runtime, or a WASI
+preview-1 reactor. It imports the official
+`wasi:cli/types@0.3.0` and `wasi:cli/stdout@0.3.0`, invokes
+`write-via-stream(stream<u8>) -> future<result<_, error-code>>`, and exports
+`wasi:cli/run@0.3.0` with its native async `run() -> result`.
+The installed Wasmtime 49.0.0 runs it directly without --invoke or feature
+flags. 0.3.0 is the pinned stable P3 baseline, not a claim to support every
+later 0.3.x feature/API.
+
+Both stdout backends use the same borrowed AST and typed entry validation,
+including explicit mutable stdout owner, awaited write, residual propagation,
+and nominal unit-success return. The component assembly is emitted by the
+compiler from the validated finite UTF-8 bytes/length and resolved nominal
+success/residual tags; its backend template is ordinary scalar Core Wasm and
+Component Model canonical operations, assembled with the pinned host-side
+`wat` library. It is not a prebuilt output executable nor an implementation
+that recognizes the literal Hello World.
+
+The P3 stdout capability is supplied by linking the standard stdout interface,
+which has no separate fallible open call. A missing interface fails component
+linking; the completion future reports I/O errors for the acquired capability.
+
+P3's canonical stream ABI explicitly uses one fixed 64-KiB transfer page:
+bytes 0..16 hold the finite immutable UTF-8 input and bytes 16..18 are the
+fixed completion-future result buffer. This target has a Data segment;
+it intentionally is **not memoryless Core Wasm**. No guest memory growth,
+allocator, call/shadow/spill stack, stack-pointer global, tables or guest GC.
+The only mutable globals are the six scalar fields of the explicit bounded
+one-interest continuation. Native stackless async lift uses a callback and
+waitable sets; backpressure prevents overlapping entries from reusing those
+fields or buffers. A native stream transfers the source bytes in actual
+accepted chunks; on Pending, a waitable is joined and callback returns WAIT.
+After closing the writable end, the completion future is awaited and consumed
+before task.return. Host failure and incomplete stream transfer map through the
+source Result discriminator to WASI command failure. The P3 API exposes a
+completion error, not exact confirmed external byte count; the supported source
+unconditionally propagates the residual to a unit-error command boundary, so
+the unobservable payload is eliminated, not fabricated. The callback includes
+native cancellation handling: settle any pending write, close the stream,
+await/drop its completion future, and acknowledge task.cancel. Synchronous
+canonical cancellation waits for the write lease to be returned (no guest
+stack frame). Arbitrary external task cancellation/reentrancy has not yet
+been exercised by a forced-cancellation host test; forced termination cannot
+promise orderly settlement.
+
+`verify_wasi_p3` checks the native component, exact standard interface names,
+canonical callback/stream/future operations, one transfer memory, fixed
+UTF-8 Data extent, scalar continuation fields and restricted core opcode set.
+The strict `verify_memoryless` still rejects a P3 component. Tests include
+changed UTF-8 and enum tag ordering, empty output, NUL/quote/backslash, and
+actual host write failure via Linux /dev/full. Run external Wasmtime tests
+explicitly with:
+
+```sh
+cargo test --offline --locked -p natk-core --test wasi_p3 -- --ignored
+```
+
+Official interface source: [WASI v0.3.0 stdio](https://github.com/WebAssembly/WASI/blob/v0.3.0/proposals/cli/wit/stdio.wit),
+[command run](https://github.com/WebAssembly/WASI/blob/v0.3.0/proposals/cli/wit/run.wit),
+[Component Model concurrency](https://github.com/WebAssembly/component-model/blob/main/design/mvp/Concurrency.md).
+General async functions, multi-I/O/join/select, dynamic strings, other WASI
+interfaces and arbitrary P3 program shapes are still unsupported by this
+initial target. An unsupported source receives a diagnostic; no silent
+fallback to the custom Core ABI.
