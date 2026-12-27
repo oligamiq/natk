@@ -9,6 +9,7 @@ use alloc::words::push;
 use alloc::words::length;
 use alloc::words::get;
 use alloc::words::set;
+use alloc::words::truncate;
 use bootstrap::lexer::Token;
 use bootstrap::lexer::Span;
 use bootstrap::lexer_input::next;
@@ -27,6 +28,7 @@ use bootstrap::semantic::CheckResult;
 use bootstrap::semantic::number_value;
 use bootstrap::type_checker::typed_span;
 use bootstrap::type_checker::grouped_expression;
+use bootstrap::type_checker::awaited_function;
 use bootstrap::type_checker::typed;
 use bootstrap::type_checker::scope as function_scope;
 use bootstrap::layout::type_lookup;
@@ -1013,4 +1015,147 @@ pub fn prepare_pending_sequence(s:&Input,symbols:&Block,layout:&Block,sigs:&Bloc
         }
     }
     return bad(8,start,end);
+}
+
+// The closed named tail chain is a sequence of distinct lexical scopes,
+// not an ordinary guest call stack. Each edge evaluates real checked Copy
+// scalar arguments before retiring the caller's bindings.
+pub fn tail_statement(s:&Input,sigs:&Block,owner:u64)->Parsed{
+    let start:u64=sig_field(&sigs,owner,8);let end:u64=sig_field(&sigs,owner,9);
+    let open:Token=next(&s,start);
+    if symbol(&s,open)!=123{return Parsed::Err(token_span(open));}
+    let mut pos:u64=token_span(open).end;
+    while pos<end{
+        match statement(&s,pos,end,true){
+            Parsed::Ok(n)=>{
+                if n.kind==34||n.kind==45{
+                    let close:Token=next(&s,n.end);
+                    if (n.kind==34&&n.aux==0)||symbol(&s,close)!=125||token_span(close).end!=end{return Parsed::Err(Span{start:n.start,end:n.end});}
+                    return Parsed::Ok(n);
+                }
+                if (n.kind!=31&&n.kind!=32&&n.kind!=33)||n.end<=pos{return Parsed::Err(Span{start:n.start,end:n.end});}
+                pos=n.end;
+            },
+            Parsed::Err(e)=>{return Parsed::Err(e);},
+        }
+    }
+    return Parsed::Err(Span{start:start,end:end});
+}
+pub fn tail_target(s:&Input,symbols:&Block,sigs:&Block,locals:&Block,owner:u64,n:SyntaxNode)->u64{
+    if n.kind!=45&&(n.kind!=34||n.aux==0){return missing();}
+    match grouped_expression(&s,n.body_start,n.body_end){
+        Parse::Ok(expr)=>{return awaited_function(&s,&symbols,&sigs,&locals,owner,expr);},
+        Parse::Err(e)=>{return missing();},
+    }
+}
+fn tail_scope_scalar(locals:&Block)->bool{
+    let mut row:u64=0;
+    while row<local_count(&locals){
+        let state:u64=local_state(&locals,row);let ty:u64=local_type(&locals,row);
+        if state!=0&&(state!=1||local_mode(&locals,row)!=0||local_noncopy(&locals,row)!=0||(ty!=1&&ty!=2)){return false;}
+        row=row+1;
+    }
+    return true;
+}
+fn tail_prefix(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,owner:u64,terminal:u64)->CheckResult{
+    let start:u64=sig_field(&sigs,owner,8);let end:u64=sig_field(&sigs,owner,9);
+    let open:Token=next(&s,start);
+    let mut pos:u64=token_span(open).end;let kept:u64=length(&states);
+    if !tail_scope_scalar(&locals){return bad(2,start,end);}
+    while pos<terminal{
+        let q:Span=token_span(next(&s,pos));
+        if q.start==terminal{break;}
+        if q.start>terminal{return bad(1,pos,terminal);}
+        match statement(&s,pos,end,true){
+            Parsed::Ok(n)=>{
+                if n.kind!=31&&n.kind!=32&&n.kind!=33{return bad(2,n.start,n.end);}
+                if n.end<=pos||n.end>terminal{return bad(1,pos,terminal);}
+                let r:CheckResult=emit_stmt(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,0,0,n,1,0,missing());
+                if r.code!=0{return r;}
+                if r.value!=0||!tail_scope_scalar(&locals)||length(&states)!=kept{return bad(2,n.start,n.end);}
+                pos=n.end;
+            },
+            Parsed::Err(e)=>{return bad(1,e.start,e.end);},
+        }
+    }
+    return good(0);
+}
+fn tail_transfer(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,owner:u64,target:u64,n:SyntaxNode)->CheckResult{
+    let mut call:ExprNode=ExprNode{kind:0,op:0,start:0,end:0,left_start:0,left_end:0,right_start:0,right_end:0,arity:0,hash:0};
+    match grouped_expression(&s,n.body_start,n.body_end){
+        Parse::Ok(a)=>{
+            if a.kind!=7||a.op!=1001{return bad(2,a.start,a.end);}
+            match grouped_expression(&s,a.left_start,a.left_end){
+                Parse::Ok(c)=>{if c.kind!=9{return bad(2,c.start,c.end);}call=c;},
+                Parse::Err(e)=>{return bad(1,e.start,e.end);},
+            }
+        },
+        Parse::Err(e)=>{return bad(1,e.start,e.end);},
+    }
+    if call.arity!=sig_field(&sigs,target,7){return bad(6,call.start,call.end);}
+    let offset:u64=length(&states);
+    let mut i:u64=0;let mut pos:u64=call.right_start;
+    while i<call.arity{
+        let p:u64=parameter_at(&sigs,target,i);let ty:u64=sig_field(&sigs,p,5);
+        if sig_field(&sigs,p,6)!=0||(ty!=1&&ty!=2){return bad(2,call.start,call.end);}
+        match expression(&s,pos,1,call.right_end){
+            Parse::Ok(a)=>{
+                let actual:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&locals,owner,a.start,a.end,ty);
+                if actual.code!=0{return actual;}
+                if !emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,0,0,a.start,a.end,ty){return bad(101,a.start,a.end);}
+                let idx:u64=fresh(&layout,&mut decls,0,0,ty);
+                if idx==missing()||!store(&layout,&mut code,idx,ty)||!capture_word(&mut states,idx){return bad(11,a.start,a.end);}
+                pos=token_span(next(&s,a.end)).end;
+            },
+            Parse::Err(e)=>{return bad(1,e.start,e.end);},
+        }
+        i=i+1;
+    }
+    if !tail_scope_scalar(&locals){return bad(2,n.start,n.end);}
+    let cleared:OwnerResult=reset(&mut locals);if cleared.code!=0{return owner_error(cleared);}
+    // All caller values are copied/staged and all owners settled. The
+    // lexical table's initialized prefix may now be explicitly discarded.
+    match truncate(&mut locals,0){Status::Ok=>{},Status::Err(e)=>{return bad(11,n.start,n.end);},}
+    i=0;
+    while i<call.arity{
+        let p:u64=parameter_at(&sigs,target,i);let ty:u64=sig_field(&sigs,p,5);let idx:u64=read_word(&states,offset+i);
+        let a:u64=sig_field(&sigs,p,3);let b:u64=sig_field(&sigs,p,4);
+        if idx==missing(){return bad(11,a,b);}
+        let bound:OwnerResult=bind_local(&s,&mut locals,a,b,ty,0,0,0,idx,0);
+        if bound.code!=0{return owner_error(bound);}
+        i=i+1;
+    }
+    return good(0);
+}
+pub fn emit_named_terminal_pending(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,root:u64,leaf:u64,count:u64,terminal:u64,arg_start:u64,arg_end:u64,test_start:u64,test_end:u64)->CheckResult{
+    if count<2||count>8||length(&locals)!=0||length(&states)!=0||length(&decls)!=0||length(&code)!=0{return bad(11,terminal,arg_end);}
+    // Every argument and ordinary prefix remains under the final protected
+    // argument block. No intermediate guest callable or continuation exists.
+    if !byte(&mut code,66)||!byte(&mut code,1)||!byte(&mut code,2)||!byte(&mut code,126){return bad(101,terminal,arg_end);}
+    let mut owner:u64=root;let mut step:u64=0;
+    while step<count{
+        let mut n:SyntaxNode=empty();
+        match tail_statement(&s,&sigs,owner){
+            Parsed::Ok(node)=>{n=node;},
+            Parsed::Err(e)=>{return bad(1,e.start,e.end);},
+        }
+        let pref:CheckResult=tail_prefix(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,n.start);
+        if pref.code!=0{return pref;}
+        if step+1==count{
+            if owner!=leaf||n.start!=terminal||find_local(&s,&locals,test_start,test_end)!=missing(){return bad(2,n.start,n.end);}
+            let actual:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&locals,owner,arg_start,arg_end,1);
+            if actual.code!=0{return actual;}
+            if !emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,0,0,arg_start,arg_end,1)||!tail_scope_scalar(&locals){return bad(101,arg_start,arg_end);}
+            let remaining:OwnerResult=no_live_owned(&locals);if remaining.code!=0{return owner_error(remaining);}
+            let cleared:OwnerResult=reset(&mut locals);if cleared.code!=0{return owner_error(cleared);}
+            if !byte(&mut code,11)||!byte(&mut code,16)||!uleb(&mut code,0)||!byte(&mut code,11)||!serialize_body(&decls,&code,&mut out,0,0){return bad(101,arg_start,arg_end);}
+            return good(0);
+        }
+        let target:u64=tail_target(&s,&symbols,&sigs,&locals,owner,n);
+        if target==missing()||target==owner{return bad(2,n.start,n.end);}
+        let transferred:CheckResult=tail_transfer(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,target,n);
+        if transferred.code!=0{return transferred;}
+        owner=target;step=step+1;
+    }
+    return bad(2,terminal,arg_end);
 }

@@ -1496,3 +1496,53 @@ bytes, SHA-256
 `3fc4cf756e1c0163277856c909a0401985ae484d847920a927128fbc1426ad9b`.
 All eighteen independent fixtures and seven invalid-source cases
 were rechecked across all three stages.
+
+### Named async tail-await fusion in the Natk-written compiler
+
+The self-hosted bounded scalar profile can follow an ordinary resolved
+async tail-await chain of at most eight functions whose final function
+returns or tails into one real explicit test Pending. It verifies
+unique, acyclic, fully covered callable definitions, exact async
+signatures/arity/visibility, and by-value u64/bool argument types.
+Each caller's ordinary checked prefix and its actual arguments execute
+in lexical source order. Argument values occupy ordinary Wasm locals;
+only after those values are staged does the compiler clear the dead
+caller bindings and bind the new lexical frame. Same-name parameters
+are therefore independent, and an imported alias uses ordinary
+resolution rather than a recognized source spelling.
+
+This direct-terminal leaf profile generates the same protected
+single-interest ABI as a standalone terminal Pending. The actual
+artifact has exactly two bodies and one begin/resume pair, with no
+defined-function calls, guest continuation stack, linear memory or
+scalar capture lanes. It preserves selected/unselected checked traps
+and rejects recursion, missing or extra callables, invalid types,
+shadowed namespaces, unsupported ownership, and nonterminal named
+awaits instead of inventing a Ready result. General named non-tail
+control graphs and named leaf sequences are separate extensions.
+
+### Pure lexical immutable optimization in Rust lowering
+
+Ordinary lowered functions now track actual lexical binding identities
+for proven immutable u64/bool values. The ordinary initializer is
+checked before recording its proof, and a new declaration is bound
+only after evaluation in the old visible frame. Arithmetic and
+conditional branches depending on those values can be folded from
+the final Wasm. A Ready-only async call with such arguments is
+specialized by the bounded existing evaluator only if its actual
+source body reduces to a nontrapping pure scalar; it can remove the
+call and computation, with exact final-byte requirements verified.
+Unknown/mutable dependencies, opaque effects, invalid types and
+checked traps remain unproved. This ordinary-function pass does not
+replace the explicit provenance and continuation handling of true
+Pending lowering.
+
+The named-tail compiler milestone has a 639,063-byte, 23-unit source
+bundle (SHA-256
+`af6bb21a528fa3f0a49fb6c6c39a034e6e4c4dee46e0907902cf670082d1b57c`),
+with identical 233,020-byte stage1/2/3 compiler artifacts, SHA-256
+`4e8261916ee3e484959b252e06d6c28901699fd5700057e530b2d65d2c2ec633`.
+All twenty independent sources compiled identically and executed in
+each stage, including the 262-byte named-tail chain and 219-byte
+imported-alias chain, each returning 42; the seven invalid fixtures
+were rejected without publishing.

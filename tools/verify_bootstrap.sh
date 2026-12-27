@@ -72,6 +72,8 @@ write("pending_remat_sequence", "async fn main()->u64{let base:u64=7;let a=await
 write("choice_ready", "async fn main()->u64{let n=await test::pending_once(1);if n==0{return await test::pending_once(99);}else{return n+41;}}")
 write("choice_pending", "async fn main()->u64{let n=await test::pending_once(1);if n==1{return await test::pending_once(n+41);}else{return 99;}}")
 write("choice_both", "async fn main()->u64{let mut n:u64=1;if n==1{return await test::pending_once(42);}else{return await test::pending_once(99);}}")
+write("named_tail", "async fn leaf(x:u64,b:bool)->u64{let z:u64=x+1;let checked:bool=b||((x/0)>0);return await test::pending_once(z);}async fn mid(x:u64,b:bool)->u64{return await leaf(x+1,b);}async fn main()->u64{let x:u64=40;let b:bool=true;return await mid(x,b);}")
+write("named_tail_import", "use worker::work as renamed;async fn main()->u64{let x:u64=20;return await renamed(x+1);}", [("worker","pub async fn work(x:u64)->u64{return await test::pending_once(x*2);}")])
 write("invalid_pending", "async fn main()->u64{"+"".join(f"let n{i}:u64=await test::pending_once({i});" for i in range(9))+"return n8;}")
 write("invalid_pending_sync", "fn main()->u64{return await test::pending_once(42);}")
 write("invalid_pending_require", "#[require(no_suspend)] async fn main()->u64{return await test::pending_once(42);}")
@@ -87,7 +89,7 @@ write("input", "use std::io::input::Input;use std::io::input::Open;use std::io::
 PY
 q="$d/samples"
 for n in 1 2 3; do
-    for sample in arith nominal borrow publish input ready_async async_input terminal_pending terminal_pending_tail pending_slice pending_overwrite pending_sequence pending_sequence_tail pending_remat pending_remat_sequence choice_ready choice_pending choice_both; do
+    for sample in arith nominal borrow publish input ready_async async_input terminal_pending terminal_pending_tail pending_slice pending_overwrite pending_sequence pending_sequence_tail pending_remat pending_remat_sequence choice_ready choice_pending choice_both named_tail named_tail_import; do
         "$runner" --run-wasm "$d/stage$n.wasm" --input-file "$q/$sample.nkb" \
             --arena-words 131072 --fuel 500000000 --output-file "$q/$sample.stage$n.wasm"
         wasm-tools validate "$q/$sample.stage$n.wasm"
@@ -105,7 +107,7 @@ for n in 1 2 3; do
             pending_overwrite) [[ $("$runner" --run-wasm "$q/$sample.stage$n.wasm") == 24 ]] ;;
             pending_sequence|pending_sequence_tail) [[ $("$runner" --run-wasm "$q/$sample.stage$n.wasm") == 42 ]] ;;
             pending_remat|pending_remat_sequence) [[ $("$runner" --run-wasm "$q/$sample.stage$n.wasm") == 43 ]] ;;
-            choice_ready|choice_pending|choice_both) [[ $("$runner" --run-wasm "$q/$sample.stage$n.wasm") == 42 ]] ;;
+            choice_ready|choice_pending|choice_both|named_tail|named_tail_import) [[ $("$runner" --run-wasm "$q/$sample.stage$n.wasm") == 42 ]] ;;
             publish)
                 [[ $("$runner" --run-wasm "$q/$sample.stage$n.wasm" --arena-words 4 --output-file "$q/publish.stage$n.bin") == 0 ]]
                 [[ $(wc -c < "$q/publish.stage$n.bin") == 4 ]]

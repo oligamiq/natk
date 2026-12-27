@@ -56,6 +56,9 @@ use bootstrap::codegen_body::emit_pending_slice_resume;
 use bootstrap::codegen_body::prepare_pending_sequence;
 use bootstrap::codegen_body::serialize_body_range;
 use bootstrap::codegen_body::choice_return;
+use bootstrap::codegen_body::tail_statement;
+use bootstrap::codegen_body::tail_target;
+use bootstrap::codegen_body::emit_named_terminal_pending;
 use bootstrap::type_checker::grouped_expression;
 use bootstrap::semantic::CheckResult;
 use bootstrap::semantic::require_attributes;
@@ -298,6 +301,47 @@ fn statement_pending_plan(s:&Input,symbols:&Block,sigs:&Block,owner:u64,n:Syntax
 }
 fn planned_interest(mode:u64)->bool{return mode==1||mode==3||(mode>=4&&mode<=6);}
 fn terminal_interest(mode:u64)->bool{return mode==1||(mode>=4&&mode<=6);}
+// Candidate planning only resolves lexical names against the empty caller
+// table. Actual lowering re-resolves with each real caller's bindings.
+fn tail_allowed(s:&Input,symbols:&Block,sigs:&Block,owner:u64)->bool{
+    if owner==missing()||record_field(&sigs,owner,10)!=0||(record_field(&sigs,owner,6)&2)==0||record_field(&sigs,owner,5)!=1{return false;}
+    let sym:u64=record_field(&sigs,owner,1);
+    let first:Token=next(&s,symbol_field(&symbols,sym,4));
+    if symbol(&s,first)==35{return false;}
+    let mut i:u64=0;
+    while i<record_field(&sigs,owner,7){
+        let p:u64=parameter_at(&sigs,owner,i);let ty:u64=record_field(&sigs,p,5);
+        if record_field(&sigs,p,6)!=0||(ty!=1&&ty!=2){return false;}
+        i=i+1;
+    }
+    return true;
+}
+fn named_tail_plan(s:&Input,symbols:&Block,sigs:&Block,locals:&Block)->PendingPlan{
+    let root:u64=entry_owner(&s,&sigs);let count:u64=callable_count(&sigs);
+    if root==missing()||count<2||count>8||host_count(&sigs)!=0||record_field(&sigs,root,7)!=0{return no_pending();}
+    let mut owner:u64=root;let mut step:u64=0;
+    while step<count{
+        if !tail_allowed(&s,&symbols,&sigs,owner){return no_pending();}
+        match tail_statement(&s,&sigs,owner){
+            Parsed::Ok(n)=>{
+                let p:PendingPlan=intrinsic_plan(&s,&symbols,&sigs,owner,n);
+                if p.code==2{return p;}
+                if p.code==1{
+                    // A deterministic acyclic path reaches its terminal at
+                    // most once. Exact callable count excludes unchecked or
+                    // unused definitions, and bounds cycles.
+                    if step+1!=count{return bad_pending(owner,n.start,n.end);}
+                    return PendingPlan{code:7,owner:owner,terminal:p.terminal,arg_start:p.arg_start,arg_end:p.arg_end,test_start:p.test_start,test_end:p.test_end};
+                }
+                let target:u64=tail_target(&s,&symbols,&sigs,&locals,owner,n);
+                if target==missing()||target==owner{return no_pending();}
+                owner=target;step=step+1;
+            },
+            Parsed::Err(e)=>{return no_pending();},
+        }
+    }
+    return no_pending();
+}
 fn pending_plan(s:&Input,symbols:&Block,sigs:&Block)->PendingPlan{
     let owner:u64=entry_owner(&s,&sigs);
     if owner==missing()||(record_field(&sigs,owner,6)&2)==0{return no_pending();}
@@ -358,6 +402,17 @@ fn emit_pending_header(out:&mut Block,slice:bool,width:u64,mask:u64)->bool{
     if f==missing()||!uleb(&mut out,2)||!uleb(&mut out,1)||!uleb(&mut out,resume_type)||!end_section(&mut out,f){return false;}
     let e:u64=begin_section(&mut out,7);
     return e!=missing()&&uleb(&mut out,2)&&emit_name(&mut out,"_start")&&byte(&mut out,0)&&uleb(&mut out,2)&&emit_name(&mut out,"__natk_resume")&&byte(&mut out,0)&&uleb(&mut out,3)&&end_section(&mut out,e);
+}
+fn emit_named_pending(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,plan:PendingPlan)->u64{
+    let root:u64=entry_owner(&s,&sigs);let count:u64=callable_count(&sigs);
+    if !emit_pending_header(&mut out,false,0,0){return 102;}
+    let bodies:u64=begin_section(&mut out,10);
+    if bodies==missing()||!uleb(&mut out,2){return 102;}
+    let emitted:CheckResult=emit_named_terminal_pending(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,root,plan.owner,count,plan.terminal,plan.arg_start,plan.arg_end,plan.test_start,plan.test_end);
+    if emitted.code!=0{return pack_status(200+emitted.code,emitted.start,emitted.end);}
+    if !uleb(&mut out,6)||!uleb(&mut out,0)||!byte(&mut out,32)||!uleb(&mut out,0)||!byte(&mut out,16)||!uleb(&mut out,1)||!byte(&mut out,11)||!end_section(&mut out,bodies){return 102;}
+    if !pending_test_wasm(&out){return 104;}
+    return 0;
 }
 fn emit_pending(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,plan:PendingPlan)->u64{
     if !emit_pending_header(&mut out,false,0,0){return 102;}
@@ -429,6 +484,9 @@ pub fn compile_bundle(s:&Input,symbols:&mut Block,layout:&mut Block,sigs:&mut Bl
 // compiler-owned prepared metadata, not arbitrary validated external data.
 pub fn compile_prepared(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block)->u64{
     if length(&symbols)==0||length(&sigs)==0||length(&locals)!=0||length(&states)!=0||length(&decls)!=0||length(&code)!=0||length(&out)!=0{return 100;}
+    let chain:PendingPlan=named_tail_plan(&s,&symbols,&sigs,&locals);
+    if chain.code==2{return pack_status(202,chain.arg_start,chain.arg_end);}
+    if chain.code==7{return emit_named_pending(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,chain);}
     let plan:PendingPlan=pending_plan(&s,&symbols,&sigs);
     if plan.code==2{return pack_status(202,plan.arg_start,plan.arg_end);}
     if plan.code==1{return emit_pending(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,plan);}
