@@ -167,11 +167,58 @@ pub(super) fn verify(
         span: (0..0).into(),
         message,
     };
-    if host == HostKind::Input {
+    if host.backing() {
         verify_inner(bytes, true).map_err(internal)?;
-        host_input::verify_imports(bytes).map_err(internal)?;
+        host_input::verify_imports(bytes, host).map_err(internal)?;
     } else {
         verify_memoryless(bytes).map_err(internal)?;
+    }
+    // The known storage ABI performs a semantic allocation attempt at
+    // block_alloc. Trace actual final direct calls transitively, not symbols
+    // or compiler intent. Host internals outside this known ABI stay unknown.
+    let mut allocating = std::collections::HashSet::new();
+    if host.storage() {
+        let mut graph = Vec::new();
+        let mut import_index = 0u32;
+        for section in Parser::new(0).parse_all(bytes) {
+            match section.map_err(|e| internal(e.to_string()))? {
+                Payload::ImportSection(section) => {
+                    for i in section.into_imports() {
+                        let i = i.map_err(|e| internal(e.to_string()))?;
+                        if i.module == host_storage::ABI && i.name == "block_alloc" {
+                            allocating.insert(import_index);
+                        }
+                        import_index += 1;
+                    }
+                }
+                Payload::CodeSectionEntry(body) => {
+                    let mut calls = Vec::new();
+                    for op in body
+                        .get_operators_reader()
+                        .map_err(|e| internal(e.to_string()))?
+                    {
+                        if let O::Call { function_index } =
+                            op.map_err(|e| internal(e.to_string()))?
+                        {
+                            calls.push(function_index);
+                        }
+                    }
+                    graph.push(calls);
+                }
+                _ => {}
+            }
+        }
+        loop {
+            let mut changed = false;
+            for (index, calls) in graph.iter().enumerate() {
+                if calls.iter().any(|c| allocating.contains(c)) {
+                    changed |= allocating.insert(import_index + index as u32);
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
     }
     let mut reports = Vec::new();
     let mut index = 0;
@@ -197,7 +244,7 @@ pub(super) fn verify(
         for request in &trace.requests {
             let mut ranges: Vec<Range<usize>> = Vec::new();
             let mut witness = None;
-            let known = (host != HostKind::Input
+            let known = (!host.backing()
                 || !matches!(
                     request.property,
                     "no_alloc"
@@ -259,23 +306,33 @@ pub(super) fn verify(
                     ),
                     "overflow_check" => trace.checked.contains(id) && matches!(op, O::Unreachable),
                     "bounds_check" => trace.bounds.contains(id) && matches!(op, O::Unreachable),
+                    "no_alloc" | "allocation" => {
+                        matches!(op,O::Call{function_index} if allocating.contains(function_index))
+                    }
                     // The independent strict module verifier has already excluded
                     // memory, indirect dispatch, imports, any host suspension ABI
                     // and all state save/restore instructions across all functions.
                     _ => false,
                 };
                 if retained && witness.is_none() {
-                    witness = Some(format!("{op:?} at Wasm byte {}", range.start));
+                    witness = Some(if matches!(request.property, "no_alloc" | "allocation") {
+                        format!(
+                            "{op:?} at Wasm byte {} reaches explicit block_alloc ABI",
+                            range.start
+                        )
+                    } else {
+                        format!("{op:?} at Wasm byte {}", range.start)
+                    });
                 }
             }
-            let status = if !known {
-                OptimizationStatus::Unknown
-            } else if witness.is_some() {
+            let status = if witness.is_some() {
                 OptimizationStatus::Retained
+            } else if !known {
+                OptimizationStatus::Unknown
             } else {
                 OptimizationStatus::Verified
             };
-            if !known {
+            if status == OptimizationStatus::Unknown {
                 witness = Some("property has no sound proof in this concrete target subset".into());
             }
             if request.required && status != OptimizationStatus::Verified {
@@ -285,7 +342,11 @@ pub(super) fn verify(
                     message: format!(
                         "optimization requirement {}: {} in {function}: {}",
                         request.property,
-                        if known { "retained" } else { "unknown" },
+                        if status == OptimizationStatus::Retained {
+                            "retained"
+                        } else {
+                            "unknown"
+                        },
                         witness.as_deref().unwrap_or("unknown")
                     ),
                 });
@@ -298,10 +359,11 @@ pub(super) fn verify(
                 function_index: Some(index as u32 + imports),
                 source_span: request.span,
                 scope_span: request.scope,
-                target: if host == HostKind::Input {
-                    "core-memoryless+explicit-input"
-                } else {
-                    "core-memoryless"
+                target: match host {
+                    HostKind::Input => "core-memoryless+explicit-input",
+                    HostKind::Storage => "core-memoryless+explicit-storage",
+                    HostKind::InputStorage => "core-memoryless+explicit-input-storage",
+                    _ => "core-memoryless",
                 }
                 .into(),
                 module_wide_proof: known

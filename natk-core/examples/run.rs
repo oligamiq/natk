@@ -1,5 +1,8 @@
 //! Compile strict memoryless Core Wasm and drive the entry and explicit host interests.
-use natk_core::{MAX_INPUT_BYTES, execute_with_input};
+use natk_core::{
+    MAX_INPUT_BYTES, MAX_STORAGE_WORDS, execute_with_input, execute_with_input_and_storage,
+    execute_with_storage,
+};
 use natk_core::{
     OptimizationEvidence, OptimizationStatus, STANDARD_MODULES, SourceModule, Value,
     compile_wasi_p1_with_modules, compile_wasi_p2_with_modules, compile_wasi_p3_with_modules,
@@ -60,7 +63,7 @@ fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
     let Some(source_path) = args.next() else {
         eprintln!(
-            "Usage: cargo run -p natk-core --example run -- <source.nk> [--target core-memoryless|wasi-p1|wasi-p2|wasi-p3] [--emit-wasm <file.wasm>] [--file-dir <authorized-directory>] [--optimization-report] [--module <path> <file.nk>]... [--input-file <authorized-file>]"
+            "Usage: cargo run -p natk-core --example run -- <source.nk> [--target core-memoryless|wasi-p1|wasi-p2|wasi-p3] [--emit-wasm <file.wasm>] [--file-dir <authorized-directory>] [--optimization-report] [--module <path> <file.nk>]... [--input-file <authorized-file>] [--arena-words <budget>] [--fuel <limit>]"
         );
         return ExitCode::from(2);
     };
@@ -68,6 +71,8 @@ fn main() -> ExitCode {
     let mut target = None;
     let mut file_dir = None;
     let mut input_file = None;
+    let mut arena_words = None;
+    let mut fuel = None;
     let mut optimization_report = false;
     let mut module_files = Vec::new();
     while let Some(flag) = args.next() {
@@ -96,6 +101,28 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             };
             out = Some(std::path::PathBuf::from(path));
+        } else if flag == "--arena-words" && arena_words.is_none() {
+            let Some(n) = args
+                .next()
+                .and_then(|s| s.into_string().ok())
+                .and_then(|s| s.parse::<usize>().ok())
+                .filter(|n| *n <= MAX_STORAGE_WORDS)
+            else {
+                eprintln!("--arena-words requires an explicit budget <= {MAX_STORAGE_WORDS}");
+                return ExitCode::from(2);
+            };
+            arena_words = Some(n);
+        } else if flag == "--fuel" && fuel.is_none() {
+            let Some(n) = args
+                .next()
+                .and_then(|s| s.into_string().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|n| *n > 0)
+            else {
+                eprintln!("--fuel requires a positive integer");
+                return ExitCode::from(2);
+            };
+            fuel = Some(n);
         } else if flag == "--input-file" && input_file.is_none() {
             let Some(path) = args.next() else {
                 eprintln!("--input-file requires one explicit file");
@@ -130,8 +157,10 @@ fn main() -> ExitCode {
     let p3 = target.as_deref().is_some_and(|value| value == "wasi-p3");
     let p1 = target.as_deref().is_some_and(|value| value == "wasi-p1");
     let p2 = target.as_deref().is_some_and(|value| value == "wasi-p2");
-    if input_file.is_some() && (p1 || p2 || p3 || file_dir.is_some()) {
-        eprintln!("initial input capability is only supported by the explicit Core input runner");
+    if (input_file.is_some() || arena_words.is_some()) && (p1 || p2 || p3 || file_dir.is_some()) {
+        eprintln!(
+            "initial backing capabilities are only supported by the explicit Core backing runner"
+        );
         return ExitCode::from(2);
     }
     if (p1 || p2 || p3) && file_dir.is_some() {
@@ -209,18 +238,19 @@ fn main() -> ExitCode {
         eprintln!("Cannot create {:?}: {e}", path);
         return ExitCode::FAILURE;
     }
-    let result = if let Some(path) = input_file {
-        if !compiled.requires_input() {
-            eprintln!("artifact does not request input capability");
-            return ExitCode::from(2);
-        }
+    if compiled.requires_input() != input_file.is_some()
+        || compiled.requires_storage() != arena_words.is_some()
+    {
+        eprintln!("explicit input/storage authorizations must match the artifact");
+        return ExitCode::from(2);
+    }
+    let mut authorized_bytes = None;
+    if let Some(path) = input_file {
         use std::io::Read as _;
         let mut bytes = Vec::new();
-        let input = fs::File::open(&path).and_then(|file| {
-            file.take(MAX_INPUT_BYTES as u64 + 1)
-                .read_to_end(&mut bytes)
-        });
-        if let Err(e) = input {
+        let read = fs::File::open(&path)
+            .and_then(|f| f.take(MAX_INPUT_BYTES as u64 + 1).read_to_end(&mut bytes));
+        if let Err(e) = read {
             eprintln!("Cannot read authorized input {:?}: {e}", path);
             return ExitCode::FAILURE;
         }
@@ -228,17 +258,27 @@ fn main() -> ExitCode {
             eprintln!("authorized input exceeds 64 MiB bound");
             return ExitCode::FAILURE;
         }
-        execute_with_input(&compiled, 100_000_000, bytes)
-    } else if let Some(dir) = file_dir {
-        execute_with_directory(
+        authorized_bytes = Some(bytes);
+    }
+    let result = match (authorized_bytes, arena_words, file_dir) {
+        (Some(bytes), Some(words), None) => {
+            execute_with_input_and_storage(&compiled, fuel.unwrap_or(100_000_000), bytes, words)
+        }
+        (Some(bytes), None, None) => {
+            execute_with_input(&compiled, fuel.unwrap_or(100_000_000), bytes)
+        }
+        (None, Some(words), None) => {
+            execute_with_storage(&compiled, fuel.unwrap_or(100_000_000), words)
+        }
+        (None, None, Some(dir)) => execute_with_directory(
             &compiled,
-            1_000_000,
+            fuel.unwrap_or(1_000_000),
             &dir,
             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         )
-        .map(|(v, _)| v)
-    } else {
-        execute(&compiled, 1_000_000)
+        .map(|(v, _)| v),
+        (None, None, None) => execute(&compiled, fuel.unwrap_or(1_000_000)),
+        _ => Err("unsupported combined backing/output target".into()),
     };
     match result {
         Ok(Value::U64(n)) => {

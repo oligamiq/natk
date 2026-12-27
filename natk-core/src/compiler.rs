@@ -18,6 +18,9 @@ const ENTRY: &str = "_start";
 mod host_async;
 #[path = "../../runtime/core-wasm/input.rs"]
 mod host_input;
+#[path = "../../runtime/core-wasm/storage.rs"]
+mod host_storage;
+pub use host_storage::MAX_STORAGE_WORDS;
 #[path = "../../runtime/core-wasm/stdout.rs"]
 mod host_stdout;
 pub use host_input::MAX_INPUT_BYTES;
@@ -41,11 +44,38 @@ enum HostKind {
     Pure,
     PendingTest,
     Input,
+    Storage,
+    InputStorage,
     Stdout {
         success: u64,
         residual: u64,
         file: bool,
     },
+}
+
+impl HostKind {
+    fn input(self) -> bool {
+        matches!(self, Self::Input | Self::InputStorage)
+    }
+    fn storage(self) -> bool {
+        matches!(self, Self::Storage | Self::InputStorage)
+    }
+    fn backing(self) -> bool {
+        self.input() || self.storage()
+    }
+}
+fn storage_primitive(name: &str) -> bool {
+    matches!(
+        name,
+        "provider_open"
+            | "block_alloc"
+            | "block_len"
+            | "block_get"
+            | "block_push"
+            | "block_set"
+            | "block_close"
+            | "provider_close"
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,7 +129,10 @@ impl Artifact {
         &self.wasm
     }
     pub fn requires_input(&self) -> bool {
-        self.host == HostKind::Input
+        self.host.input()
+    }
+    pub fn requires_storage(&self) -> bool {
+        self.host.storage()
     }
     pub fn is_file_output(&self) -> bool {
         matches!(self.host, HostKind::Stdout { file: true, .. })
@@ -1586,135 +1619,185 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
             }
         })
         .collect();
-    let mut input_resource = None;
-    if !host_decls.is_empty() {
-        if host_decls.len() != 4 {
-            return fail(
-                module_span,
-                "input capability requires complete open/len/byte/close declaration set",
-            );
+    let mut roles: [Option<ScalarType>; 3] = [None, None, None]; // input, provider, block
+    let mut has_input = false;
+    let mut has_storage = false;
+    let mut names = std::collections::HashSet::new();
+    for h in &host_decls {
+        let [attr] = h.attributes.as_slice() else {
+            return fail(h.name.span, "explicit host backing contract required");
+        };
+        let [kind] = attr.value.arguments.as_slice() else {
+            return fail(attr.span, "one host backing primitive required");
+        };
+        if attr.value.name.value != "host"
+            || h.is_async
+            || (!host_input::primitive(kind.value) && !storage_primitive(kind.value))
+        {
+            return fail(attr.span, "unsupported host backing primitive");
         }
-        for h in &host_decls {
-            let [attr] = h.attributes.as_slice() else {
-                return fail(h.name.span, "explicit host input contract required");
-            };
-            let [kind] = attr.value.arguments.as_slice() else {
-                return fail(attr.span, "one input host primitive required");
-            };
-            if attr.value.name.value != "host" || !host_input::primitive(kind.value) || h.is_async {
-                return fail(attr.span, "unsupported input host declaration");
-            }
-            if kind.value == "input_open" {
-                let result = h
-                    .result
-                    .as_ref()
-                    .map(|t| scalar(t, &enums))
-                    .transpose()?
-                    .unwrap_or(ScalarType::Unit);
-                let ScalarType::Enum(id) = result else {
-                    return fail(
-                        h.name.span,
-                        "input_open must return nonCopy resource result",
-                    );
-                };
-                let def = &enums[id as usize];
-                if !h.parameters.is_empty()
-                    || !def.noncopy
-                    || def.variants.len() != 2
-                    || def.variants[1].1 != ScalarType::U64
-                {
-                    return fail(
-                        h.name.span,
-                        "input_open ABI requires nonCopy enum(Resource,u64)",
-                    );
-                }
-                let resource @ ScalarType::Resource(_) = def.variants[0].1 else {
-                    return fail(h.name.span, "input_open success must own resource");
-                };
-                input_resource = Some(resource);
-            }
+        has_input |= host_input::primitive(kind.value);
+        has_storage |= storage_primitive(kind.value);
+        if !names.insert(kind.value) {
+            return fail(h.name.span, "duplicate host backing primitive");
         }
-        let resource = input_resource.ok_or_else(|| Diagnostic {
-            phase: Phase::Type,
-            span: module_span,
-            message: "missing explicit input_open".into(),
-        })?;
-        let mut names = std::collections::HashSet::new();
-        for h in host_decls {
-            let primitive = h.attributes[0].value.arguments[0].value;
-            if !names.insert(primitive) {
-                return fail(h.name.span, "duplicate input primitive");
-            }
-            let mut parameters = Vec::new();
-            let mut refs = Vec::new();
-            for p in &h.parameters {
-                let (ty, mode) = match &p.value.ty.value {
-                    Type::Reference { mutable, inner } => (scalar(inner, &enums)?, Some(*mutable)),
-                    _ => (scalar(&p.value.ty, &enums)?, None),
-                };
-                parameters.push(ty);
-                refs.push(mode);
-            }
+        let role = match kind.value {
+            "input_open" => Some(0),
+            "provider_open" => Some(1),
+            "block_alloc" => Some(2),
+            _ => None,
+        };
+        if let Some(role) = role {
             let result = h
                 .result
                 .as_ref()
                 .map(|t| scalar(t, &enums))
                 .transpose()?
                 .unwrap_or(ScalarType::Unit);
-            let valid = match primitive {
-                "input_open" => parameters.is_empty(),
-                "input_len" => {
-                    parameters == [resource] && refs == [Some(false)] && result == ScalarType::U64
-                }
-                "input_byte" => {
-                    parameters == [resource, ScalarType::U64]
-                        && refs == [Some(false), None]
-                        && result == ScalarType::U64
-                }
-                "input_close" => {
-                    parameters == [resource] && refs == [None] && result == ScalarType::Unit
-                }
-                _ => false,
-            };
-            if !valid || sigs.contains_key(h.name.value) {
+            let ScalarType::Enum(id) = result else {
                 return fail(
                     h.name.span,
-                    "input host signature or ownership mode mismatch",
+                    "acquisition requires nonCopy enum(Resource,u64)",
+                );
+            };
+            let def = &enums[id as usize];
+            if !def.noncopy || def.variants.len() != 2 || def.variants[1].1 != ScalarType::U64 {
+                return fail(
+                    h.name.span,
+                    "acquisition ABI requires nonCopy enum(Resource,u64)",
                 );
             }
-            let index = sigs.len() as u32;
-            let sig = Signature {
-                index,
-                is_async: false,
-                parameters,
-                refs,
-                result,
+            let resource @ ScalarType::Resource(_) = def.variants[0].1 else {
+                return fail(h.name.span, "acquisition success must own resource");
             };
-            types.ty().function(
-                sig.parameters
-                    .iter()
-                    .flat_map(|p| p.layout().iter().copied())
-                    .collect::<Vec<_>>(),
-                sig.result
-                    .layout()
-                    .iter()
-                    .copied()
-                    .chain(
-                        sig.parameters
-                            .iter()
-                            .zip(&sig.refs)
-                            .filter(|(_, m)| m.is_some())
-                            .flat_map(|(t, _)| t.layout().iter().copied()),
-                    )
-                    .collect::<Vec<_>>(),
-            );
-            imports.import(
-                host_input::ABI,
-                primitive,
-                wasm_encoder::EntityType::Function(index),
-            );
-            sigs.insert(h.name.value, sig);
+            roles[role] = Some(resource);
         }
+    }
+    if names.len() != 4 * usize::from(has_input) + 8 * usize::from(has_storage)
+        || has_input && roles[0].is_none()
+        || has_storage && (roles[1].is_none() || roles[2].is_none())
+    {
+        return fail(
+            module_span,
+            "incomplete explicit backing capability contract",
+        );
+    }
+    // Provider, Block, and Input are distinct nominal ownership authorities.
+    if roles
+        .iter()
+        .flatten()
+        .any(|r| roles.iter().flatten().filter(|x| *x == r).count() != 1)
+    {
+        return fail(
+            module_span,
+            "host backing resource roles must be nominally distinct",
+        );
+    }
+    for h in host_decls {
+        let primitive = h.attributes[0].value.arguments[0].value;
+        let mut parameters = Vec::new();
+        let mut refs = Vec::new();
+        for p in &h.parameters {
+            let (ty, mode) = match &p.value.ty.value {
+                Type::Reference { mutable, inner } => (scalar(inner, &enums)?, Some(*mutable)),
+                _ => (scalar(&p.value.ty, &enums)?, None),
+            };
+            parameters.push(ty);
+            refs.push(mode);
+        }
+        let result = h
+            .result
+            .as_ref()
+            .map(|t| scalar(t, &enums))
+            .transpose()?
+            .unwrap_or(ScalarType::Unit);
+        let input = roles[0].unwrap_or(ScalarType::Unit);
+        let provider = roles[1].unwrap_or(ScalarType::Unit);
+        let block = roles[2].unwrap_or(ScalarType::Unit);
+        let word = ScalarType::U64;
+        let unit = ScalarType::Unit;
+        let variant_pair = |a, b, noncopy| {
+            result.enum_id().is_some_and(|id| {
+                let d = &enums[id as usize];
+                d.noncopy == noncopy
+                    && d.variants.len() == 2
+                    && d.variants[0].1 == a
+                    && d.variants[1].1 == b
+            })
+        };
+        let valid = match primitive {
+            "input_open" | "provider_open" => parameters.is_empty(),
+            "input_len" => parameters == [input] && refs == [Some(false)] && result == word,
+            "input_byte" => {
+                parameters == [input, word] && refs == [Some(false), None] && result == word
+            }
+            "input_close" => parameters == [input] && refs == [None] && result == unit,
+            "block_alloc" => {
+                parameters == [provider, word]
+                    && refs == [Some(false), None]
+                    && variant_pair(block, word, true)
+            }
+            "block_len" => parameters == [block] && refs == [Some(false)] && result == word,
+            "block_get" => {
+                parameters == [block, word]
+                    && refs == [Some(false), None]
+                    && variant_pair(word, word, false)
+            }
+            "block_push" => {
+                parameters == [block, word]
+                    && refs == [Some(true), None]
+                    && variant_pair(unit, word, false)
+            }
+            "block_set" => {
+                parameters == [block, word, word]
+                    && refs == [Some(true), None, None]
+                    && variant_pair(unit, word, false)
+            }
+            "block_close" => parameters == [block] && refs == [None] && result == unit,
+            "provider_close" => {
+                parameters == [provider] && refs == [None] && variant_pair(unit, provider, true)
+            }
+            _ => false,
+        };
+        if !valid || sigs.contains_key(h.name.value) {
+            return fail(
+                h.name.span,
+                "host backing signature or ownership mode mismatch",
+            );
+        }
+        let index = sigs.len() as u32;
+        let sig = Signature {
+            index,
+            is_async: false,
+            parameters,
+            refs,
+            result,
+        };
+        types.ty().function(
+            sig.parameters
+                .iter()
+                .flat_map(|p| p.layout().iter().copied())
+                .collect::<Vec<_>>(),
+            sig.result
+                .layout()
+                .iter()
+                .copied()
+                .chain(
+                    sig.parameters
+                        .iter()
+                        .zip(&sig.refs)
+                        .filter(|(_, m)| m.is_some())
+                        .flat_map(|(t, _)| t.layout().iter().copied()),
+                )
+                .collect::<Vec<_>>(),
+        );
+        let abi = if host_input::primitive(primitive) {
+            host_input::ABI
+        } else {
+            host_storage::ABI
+        };
+        imports.import(abi, primitive, wasm_encoder::EntityType::Function(index));
+        sigs.insert(h.name.value, sig);
     }
     let imported = sigs.len() as u32;
     for item in &module.items {
@@ -1817,10 +1900,11 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
     }
     module.section(&funcs).section(&exports).section(&code);
     let wasm = module.finish();
-    let host = if imported > 0 {
-        HostKind::Input
-    } else {
-        HostKind::Pure
+    let host = match (has_input, has_storage) {
+        (true, true) => HostKind::InputStorage,
+        (true, false) => HostKind::Input,
+        (false, true) => HostKind::Storage,
+        (false, false) => HostKind::Pure,
     };
     let optimization = optimization::verify(&wasm, &traces, host, imported)?;
     Ok(Artifact {
@@ -1848,7 +1932,7 @@ fn compile_module(
     // Only the bounded effect lowerers lack scope provenance; their
     // annotations must become explicit Unknown reports, never disappear.
     let (effect_module, opaque) = optimization::effect_source(module).map_err(|e| vec![e])?;
-    let input_mode=module.items.iter().any(|i|matches!(&i.value,Item::Host(h) if h.attributes.iter().any(|a|a.value.name.value=="host"&&a.value.arguments.first().is_some_and(|p|host_input::primitive(p.value)))));
+    let input_mode=module.items.iter().any(|i|matches!(&i.value,Item::Host(h) if h.attributes.iter().any(|a|a.value.name.value=="host"&&a.value.arguments.first().is_some_and(|p|host_input::primitive(p.value)||storage_primitive(p.value)))));
     let mut artifact = if input_mode {
         lower(module, (0..source_len).into())
     } else {
@@ -1891,9 +1975,9 @@ pub fn verify_memoryless(bytes: &[u8]) -> Result<(), String> {
 pub fn verify_artifact(artifact: &Artifact) -> Result<(), String> {
     match artifact.host {
         HostKind::Pure => verify_memoryless(artifact.wasm()),
-        HostKind::Input => {
+        HostKind::Input | HostKind::Storage | HostKind::InputStorage => {
             verify_inner(artifact.wasm(), true)?;
-            host_input::verify_imports(artifact.wasm())
+            host_input::verify_imports(artifact.wasm(), artifact.host)
         }
         HostKind::PendingTest | HostKind::Stdout { .. } => {
             verify_inner(artifact.wasm(), true)?;
@@ -2004,7 +2088,9 @@ pub fn execute_with_report(artifact: &Artifact, fuel: u64) -> Result<(Value, Asy
     verify_artifact(artifact)?;
     match artifact.host {
         HostKind::PendingTest => host_async::execute(artifact, fuel),
-        HostKind::Input => Err("explicit authorized input required".into()),
+        HostKind::Input | HostKind::Storage | HostKind::InputStorage => {
+            Err("explicit authorized input/backing required".into())
+        }
         HostKind::Stdout { file: true, .. } => {
             Err("file output requires explicit authorized directory".into())
         }
@@ -2021,7 +2107,22 @@ pub fn execute_with_report(artifact: &Artifact, fuel: u64) -> Result<(Value, Asy
 /// Execute with exactly one caller-provided owned input byte buffer.
 pub fn execute_with_input(artifact: &Artifact, fuel: u64, bytes: Vec<u8>) -> Result<Value, String> {
     verify_artifact(artifact)?;
-    host_input::execute(artifact, fuel, bytes)
+    host_input::execute(artifact, fuel, Some(bytes), None)
+}
+/// Execute with an explicit caller-provided word budget, no input file.
+pub fn execute_with_storage(artifact: &Artifact, fuel: u64, words: usize) -> Result<Value, String> {
+    verify_artifact(artifact)?;
+    host_input::execute(artifact, fuel, None, Some(words))
+}
+/// Execute with independent authorized input bytes and storage word budget.
+pub fn execute_with_input_and_storage(
+    artifact: &Artifact,
+    fuel: u64,
+    bytes: Vec<u8>,
+    words: usize,
+) -> Result<Value, String> {
+    verify_artifact(artifact)?;
+    host_input::execute(artifact, fuel, Some(bytes), Some(words))
 }
 /// Run the explicit stdout ABI with a caller-authorized bounded writer.
 pub fn execute_with_output(

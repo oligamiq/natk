@@ -1,0 +1,39 @@
+// Explicit caller-budgeted host backing. Provider issues independent owned
+// blocks. A Block has initialized prefix length and requested capacity.
+// Primitive errors never manufacture or silently consume an owner.
+pub resource Provider;
+pub resource Block;
+#[noncopy]
+pub enum ProviderResult{Ok(Provider),Err(u64)}
+#[noncopy]
+pub enum BlockResult{Ok(Block),Err(u64)}
+#[noncopy]
+pub enum Closing{Closed,Busy(Provider)}
+pub enum Word{Ok(u64),Err(u64)}
+pub enum Status{Ok,Err(u64)}
+
+#[host(provider_open)]
+extern fn open_host()->ProviderResult;
+#[host(block_alloc)]
+extern fn alloc_host(p:&Provider,capacity:u64)->BlockResult;
+#[host(block_len)]
+extern fn len_host(b:&Block)->u64;
+#[host(block_get)]
+extern fn get_host(b:&Block,index:u64)->Word;
+#[host(block_push)]
+extern fn push_host(b:&mut Block,value:u64)->Status;
+#[host(block_set)]
+extern fn set_host(b:&mut Block,index:u64,value:u64)->Status;
+#[host(block_close)]
+extern fn close_host(b:Block);
+#[host(provider_close)]
+extern fn finish_host(p:Provider)->Closing;
+
+pub fn open()->ProviderResult{return open_host();}
+pub fn allocate(p:&Provider,capacity:u64)->BlockResult{return alloc_host(&p,capacity);}
+pub fn length(b:&Block)->u64{return len_host(&b);}
+pub fn get(b:&Block,index:u64)->Word{return get_host(&b,index);}
+pub fn push(b:&mut Block,value:u64)->Status{return push_host(&mut b,value);}
+pub fn set(b:&mut Block,index:u64,value:u64)->Status{return set_host(&mut b,index,value);}
+pub fn close(b:Block){close_host(b);}
+pub fn finish(p:Provider)->Closing{return finish_host(p);}

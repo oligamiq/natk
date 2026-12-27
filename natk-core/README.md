@@ -802,3 +802,34 @@ cargo run -p natk-core --example run -- examples/codes/bootstrap-module-file.nk 
   --module bootstrap::module_parser bootstrap/module_parser.nk \
   --input-file source.nk
 ```
+
+## Explicit word storage backing
+
+`alloc::words` provides the first general-purpose host-backed, nonCopy
+provider/block ownership protocol. The caller explicitly authorizes the
+word budget (`--arena-words N`, max 8,388,608 u64 words), the source
+explicitly requests each block capacity, and the host verifies disjoint
+opaque handles, actual reserved capacity, initialized prefix and logical
+bounds. Independent blocks remain valid if another allocation fails.
+Provider close returns its same live owner as `Busy` if any blocks still
+exist; closing a block physically releases its backing and budget.
+Read/write/capacity failures preserve the borrowed block. Invalid or
+expired owner tokens are traps, never raw addresses. No guest linear
+memory, spill stack or implicit allocation authority is introduced.
+
+```sh
+cargo run -p natk-core --example run -- examples/codes/storage.nk --arena-words 3
+```
+
+The ordinary source library declares eight checked `natk.storage.v1`
+host operations and supplies typed acquisition/status/close results.
+The general typed compiler lowers their explicit reference/owner modes,
+not a compiler-specific source shape. The same runtime can combine
+`--input-file <file>` with `--arena-words N`; neither is implied by the
+other. `--fuel N` optionally sets the explicit execution fuel guard.
+General language-level `Outstate<T>`, generic Provider/Domain API,
+nonCopy aggregates and granular in-place initialization remain further
+work; this finite word backing is a useful host domain, not a claim
+those full abstractions are implemented. Optimization evidence distinguishes
+retained semantic allocation via actual final call graph to block_alloc
+from verified absence of guest allocation/memory.
