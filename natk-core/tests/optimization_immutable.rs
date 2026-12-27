@@ -70,3 +70,30 @@ fn mutable_dynamic_shadow_and_trap_stay_semantically_checked() {
     }
     assert!(compile("fn main()->u64{let x:u64=6;let y:bool=x*7;return x;}").is_err());
 }
+
+#[test]
+fn proven_immutable_ready_choice_does_not_emit_a_phantom_pending_machine() {
+    use natk_core::execute_with_report;
+    for source in [
+        "#[require(no_suspend,async_save,async_restore,async_state_transition)] async fn main()->u64{let base:u64=6;let ready:bool=base==6;if ready{return 42;}else{return await test::pending_once(99);}}",
+        "#[require(no_suspend,async_save,async_restore,async_state_transition)] async fn main()->u64{let base:u64=6;let ready:bool=base==6;let mut n:u64=0;if ready{n=5;}else{n=await test::pending_once(99);}return n+37;}",
+    ] {
+        let a = compile(source).unwrap();
+        let (value, r) = execute_with_report(&a, 100_000).unwrap();
+        assert_eq!((value, r.pending, r.resumes), (Value::U64(42), 0, 0));
+        assert!(
+            Parser::new(0)
+                .parse_all(a.wasm())
+                .all(|p| !matches!(p.unwrap(), Payload::ImportSection(_)))
+        );
+        assert!(
+            a.optimization_report()
+                .iter()
+                .all(|r| r.status == OptimizationStatus::Verified)
+        );
+        // Neither mutable nor provably false conditions are allowed to
+        // bypass an actual selected host interest.
+        assert!(compile(&source.replace("let base:u64=6", "let mut base:u64=6")).is_err());
+        assert!(compile(&source.replace("base==6", "base==7")).is_err());
+    }
+}

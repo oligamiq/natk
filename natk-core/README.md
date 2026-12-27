@@ -1546,3 +1546,14 @@ All twenty independent sources compiled identically and executed in
 each stage, including the 262-byte named-tail chain and 219-byte
 imported-alias chain, each returning 42; the seven invalid fixtures
 were rejected without publishing.
+
+A root async entry whose only possible Pending site is a final
+optional assignment or terminal choice can now use its ordinary
+immutable scalar prefix to rule out the interest entirely. The
+prefix analysis is only a routing hint: the ordinary typed lowerer
+still checks both branches and must remove all remaining Pending
+origins before publishing a pure module. A proven Ready choice
+therefore has no phantom begin/resume imports or continuation state,
+and actual final-byte no-suspend/save/restore/state-transition
+requirements pass. A mutable/unknown choice or a statically selected
+true Pending must not receive that proof.

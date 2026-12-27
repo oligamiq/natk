@@ -151,7 +151,8 @@ fn dynamic_tail_branch_only_starts_the_taken_pending_operation() {
         (report.pending, report.resumes, report.registrations),
         (2, 2, 2)
     );
-    let source = "async fn main()->u64{let choose:bool=true;if choose{return 42;}else{return await test::pending_once(99);}}";
+    // A mutable choice remains unproved even though this execution is Ready.
+    let source = "async fn main()->u64{let mut choose:bool=true;if choose{return 42;}else{return await test::pending_once(99);}}";
     let a = compile(source).unwrap();
     let (r, report) = execute_with_report(&a, 100_000).unwrap();
     assert_eq!(r, Value::U64(42));

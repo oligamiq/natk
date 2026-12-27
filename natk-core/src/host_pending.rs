@@ -796,6 +796,51 @@ fn direct_return<'a, 'src>(b: &'a Block<'src>) -> Option<&'a Spanned<Expr<'src>>
 fn awaited_test<'a, 'src>(e: &'a Spanned<Expr<'src>>) -> Option<&'a [Spanned<Expr<'src>>]> {
     pending_test_arguments(awaited_operand(e)?)
 }
+// A routing hint, not an optimization proof: the ordinary typed
+// lowerer must independently establish this immutable condition and remove
+// the dead Pending origins before it can publish a pure artifact. Restrict
+// it to the flat source prefix; unknown or changed bindings are forgotten.
+fn immutable_prefix_bool<'src>(
+    prefix: &[Spanned<Statement<'src>>],
+    condition: &Spanned<Expr<'src>>,
+) -> Option<bool> {
+    let mut known = KnownScalars::new();
+    for statement in prefix {
+        match &statement.value {
+            Statement::Let {
+                mutable,
+                name,
+                value,
+                ..
+            } => {
+                let proof = if *mutable {
+                    None
+                } else {
+                    optimization::constant_with(value, &|n| known.get(n).copied())
+                };
+                known.remove(name.value);
+                if let Some(proof) = proof {
+                    known.insert(name.value, proof);
+                }
+            }
+            Statement::Assign { target, .. } if matches!(target.value, Expr::Name(_)) => {
+                let Expr::Name(name) = target.value else {
+                    unreachable!()
+                };
+                known.remove(name);
+            }
+            Statement::Expr(value) => {
+                optimization::constant_with(value, &|n| known.get(n).copied())?;
+            }
+            _ => return None,
+        }
+    }
+    match optimization::constant_with(condition, &|n| known.get(n).copied())? {
+        optimization::Constant::Bool(value) => Some(value),
+        _ => None,
+    }
+}
+
 fn tail_branch<'a, 'src>(f: &'a Function<'src>) -> Option<TailBranch<'a, 'src>> {
     if f.body.value.tail.is_some() {
         return None;
@@ -945,6 +990,27 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
     let optional = optional_assignments.first();
     let branch = tail_branch(f);
     let direct = tail_expr(f).filter(|(_, e)| awaited_test(e).is_some());
+    if chain.is_empty() && splits.is_empty() && direct.is_none() {
+        let ready_tail = optional.is_none()
+            && branch.as_ref().is_some_and(|b| {
+                b.optional
+                    && immutable_prefix_bool(&statements[..statements.len() - 1], b.condition)
+                        .is_some_and(|taken| {
+                            awaited_test(if taken { b.yes } else { b.no }).is_none()
+                        })
+            });
+        let ready_assignment = branch.is_none()
+            && optional_assignments.len() == 1
+            && optional.is_some_and(|(index, b)| {
+                immutable_prefix_bool(&statements[..*index], b.condition)
+                    .is_some_and(|taken| taken != b.pending_when_true)
+            });
+        if ready_tail || ready_assignment {
+            // Let the ordinary lowerer check *both* branches and prove the
+            // unused host effect absent from the actual final module.
+            return None;
+        }
+    }
     if splits.is_empty() && branch.is_none() && direct.is_none() && optional.is_none() {
         return None;
     }
