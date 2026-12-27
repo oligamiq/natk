@@ -16,10 +16,61 @@ use wasmi::{Caller, Config, Engine, Error, Linker, Store};
 pub(super) const RESUME: &str = "__natk_resume";
 const ABI: &str = "natk.test.v1";
 const TOKEN: i64 = 1;
+pub(super) const MAX_PENDING_STAGES: usize = 8;
+const RESUME_NAMES: [&str; MAX_PENDING_STAGES] = [
+    RESUME,
+    "__natk_resume_1",
+    "__natk_resume_2",
+    "__natk_resume_3",
+    "__natk_resume_4",
+    "__natk_resume_5",
+    "__natk_resume_6",
+    "__natk_resume_7",
+];
+pub(super) fn sequence_shape(
+    kind: HostKind,
+) -> Option<(
+    usize,
+    [u8; MAX_PENDING_STAGES],
+    [u16; MAX_PENDING_STAGES],
+    bool,
+)> {
+    match kind {
+        HostKind::PendingSlice { live, bools } => {
+            let mut widths = [0; MAX_PENDING_STAGES];
+            let mut masks = [0; MAX_PENDING_STAGES];
+            widths[0] = live;
+            masks[0] = bools;
+            Some((1, widths, masks, false))
+        }
+        HostKind::PendingSequence {
+            count,
+            widths,
+            bools,
+            optional_final,
+        } => Some((count as usize, widths, bools, optional_final)),
+        _ => None,
+    }
+}
+fn lane_types(width: u8, bools: u16) -> Vec<ValType> {
+    (0..width)
+        .map(|i| {
+            if bools & (1 << i) != 0 {
+                ValType::I32
+            } else {
+                ValType::I64
+            }
+        })
+        .collect()
+}
+
 #[path = "host_pending.rs"]
 mod pending;
 pub(super) fn try_lower_slice(module: &crate::Module<'_>) -> Option<CResult<Artifact>> {
     pending::try_lower(module)
+}
+pub(super) fn fused_tail_scopes<'src>(module: &crate::Module<'src>) -> Vec<(&'src str, Span)> {
+    pending::fused_tail_scopes(module)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -233,27 +284,56 @@ pub(super) fn verify_imports(bytes: &[u8], kind: HostKind) -> Result<(), String>
         }
         return Ok(());
     }
-    if let HostKind::PendingSlice { live } = kind {
-        if live > 16
-            || types
-                != [
-                    (vec![V::I64], vec![V::I64]),
-                    (vec![], vec![V::I64; 2 + live as usize]),
-                    (vec![V::I64; 1 + live as usize], vec![V::I64]),
-                ]
+    if let Some((count, widths, bools, optional_final)) = sequence_shape(kind) {
+        if count == 0
+            || count > MAX_PENDING_STAGES
+            || widths[..count].iter().any(|n| *n > 16)
+            || widths[count..].iter().any(|n| *n != 0)
+            || bools[count..].iter().any(|n| *n != 0)
+            || optional_final && widths[count - 1] != 0
+            || widths[..count]
+                .iter()
+                .zip(&bools)
+                .any(|(&n, &m)| n < 16 && (m >> n) != 0)
+        {
+            return Err("invalid finite continuation shape".into());
+        }
+        let i = V::I64;
+        let lanes = |stage: usize| {
+            lane_types(widths[stage], bools[stage])
+                .into_iter()
+                .map(|v| if v == ValType::I32 { V::I32 } else { V::I64 })
+                .collect::<Vec<_>>()
+        };
+        let mut start = vec![i; 2];
+        start.extend(lanes(0));
+        let mut want_types = vec![(vec![i], vec![i]), (vec![], start)];
+        let mut want_functions = vec![1];
+        let mut want_exports = vec![(ENTRY, ExternalKind::Func, 2)];
+        for (stage, _) in widths[..count].iter().enumerate() {
+            let results = if stage + 1 < count {
+                let mut v = vec![i; 2];
+                v.extend(lanes(stage + 1));
+                v
+            } else {
+                vec![i]
+            };
+            let mut params = vec![i];
+            params.extend(lanes(stage));
+            want_types.push((params, results));
+            want_functions.push(2 + stage as u32);
+            want_exports.push((RESUME_NAMES[stage], ExternalKind::Func, 3 + stage as u32));
+        }
+        if types != want_types
             || imports
                 != [
                     (ABI, "begin", TypeRef::Func(0)),
                     (ABI, "resume", TypeRef::Func(0)),
                 ]
-            || functions != [1, 2]
-            || exports
-                != [
-                    (ENTRY, ExternalKind::Func, 2),
-                    (RESUME, ExternalKind::Func, 3),
-                ]
+            || functions != want_functions
+            || exports != want_exports
         {
-            return Err("unexpected typed finite-lane continuation ABI".into());
+            return Err("unexpected exact finite continuation sequence ABI".into());
         }
         return Ok(());
     }
@@ -390,19 +470,24 @@ pub(super) fn execute(artifact: &Artifact, fuel: u64) -> Result<(Value, AsyncRep
     let module = wasmi::Module::new(&engine, artifact.wasm()).map_err(|e| e.to_string())?;
     let mut store = Store::new(&engine, HostState::default());
     store.set_fuel(fuel).map_err(|e| e.to_string())?;
+    let sequence = sequence_shape(artifact.host);
+    let max_stages = sequence.map_or(1, |(count, _, _, _)| count);
     let mut linker = Linker::<HostState>::new(&engine);
     linker
         .func_wrap(
             ABI,
             "begin",
-            |mut ctx: Caller<'_, HostState>, value: i64| -> Result<i64, Error> {
+            move |mut ctx: Caller<'_, HostState>, value: i64| -> Result<i64, Error> {
                 let state = ctx.data_mut();
-                if state.slot.is_some() || state.report.pending != 0 {
+                if state.slot.is_some()
+                    || state.report.pending != state.report.resumes
+                    || state.report.pending >= max_stages
+                {
                     return Err(Error::new("bounded interest exhausted"));
                 }
                 state.slot = Some(Slot::new(value as u64).map_err(Error::new)?);
                 state.report.pending += 1;
-                Ok(TOKEN)
+                Ok(state.report.pending as i64)
             },
         )
         .map_err(|e| e.to_string())?;
@@ -412,8 +497,11 @@ pub(super) fn execute(artifact: &Artifact, fuel: u64) -> Result<(Value, AsyncRep
             "resume",
             |mut ctx: Caller<'_, HostState>, token: i64| -> Result<i64, Error> {
                 let state = ctx.data_mut();
-                if token != TOKEN {
-                    return Err(Error::new("invalid interest token"));
+                if token <= 0
+                    || token != state.report.pending as i64
+                    || state.report.resumes + 1 != state.report.pending
+                {
+                    return Err(Error::new("invalid/stale interest generation"));
                 }
                 let mut slot = state
                     .slot
@@ -428,39 +516,74 @@ pub(super) fn execute(artifact: &Artifact, fuel: u64) -> Result<(Value, AsyncRep
     let instance = linker
         .instantiate_and_start(&mut store, &module)
         .map_err(|e| e.to_string())?;
-    if let HostKind::PendingSlice { live } = artifact.host {
+    if let Some((count, widths, _, optional_final)) = sequence {
         let start = instance.get_func(&store, ENTRY).ok_or("missing start")?;
-        let resume = instance.get_func(&store, RESUME).ok_or("missing resume")?;
-        // Explicit finite scalar continuation lanes in host-owned return
-        // values. No persistent guest storage or register/dynamic stack claim.
-        let mut storage: [wasmi::Val; 18] = std::array::from_fn(|_| wasmi::Val::I64(0));
-        let parked = &mut storage[..2 + live as usize];
+        // Two bounded explicit return buffers; no guest Linear Memory or
+        // persistent guest stack. Each old continuation is consumed exactly
+        // once, before the next operation can acquire the single host slot.
+        let mut parked: [wasmi::Val; 18] = std::array::from_fn(|_| wasmi::Val::I64(0));
+        let mut next: [wasmi::Val; 18] = std::array::from_fn(|_| wasmi::Val::I64(0));
         start
-            .call(&mut store, &[], parked)
+            .call(&mut store, &[], &mut parked[..2 + widths[0] as usize])
             .map_err(|e| e.to_string())?;
-        if !matches!(parked[0], wasmi::Val::I64(1)) || !matches!(parked[1], wasmi::Val::I64(TOKEN))
-        {
-            return Err("invalid pending continuation".into());
-        }
-        {
+        for (stage, &live) in widths[..count].iter().enumerate() {
+            if optional_final && stage + 1 == count && matches!(parked[0], wasmi::Val::I64(0)) {
+                let state = store.data();
+                if state.slot.is_some()
+                    || state.report.pending != stage
+                    || state.report.resumes != stage
+                {
+                    return Err("Ready branch abandoned a pending interest".into());
+                }
+                let wasmi::Val::I64(value) = parked[1] else {
+                    return Err("invalid Ready result".into());
+                };
+                return Ok((Value::U64(value as u64), state.report));
+            }
+            if !matches!(parked[0], wasmi::Val::I64(1))
+                || !matches!(parked[1],wasmi::Val::I64(token) if token==stage as i64+1)
+            {
+                return Err("invalid pending continuation generation".into());
+            }
+            {
+                let state = store.data_mut();
+                if state.report.pending != stage + 1 || state.report.resumes != stage {
+                    return Err("invalid pending sequence progress".into());
+                }
+                state.report.saved_scalar_lanes += live as usize;
+                state
+                    .slot
+                    .as_mut()
+                    .ok_or("missing pending slot")?
+                    .wait(&mut state.report)?;
+            }
+            let resume = instance
+                .get_func(&store, RESUME_NAMES[stage])
+                .ok_or("missing resume")?;
+            let next_len = if stage + 1 < count {
+                2 + widths[stage + 1] as usize
+            } else {
+                1
+            };
+            resume
+                .call(
+                    &mut store,
+                    &parked[1..2 + live as usize],
+                    &mut next[..next_len],
+                )
+                .map_err(|e| e.to_string())?;
             let state = store.data_mut();
-            state.report.saved_scalar_lanes = live as usize;
-            state
-                .slot
-                .as_mut()
-                .ok_or("missing pending slot")?
-                .wait(&mut state.report)?;
+            state.report.restored_scalar_lanes += live as usize;
+            if state.report.resumes != stage + 1 {
+                return Err("unsettled interest generation".into());
+            }
+            std::mem::swap(&mut parked, &mut next);
         }
-        let mut result = [wasmi::Val::I64(0)];
-        resume
-            .call(&mut store, &parked[1..], &mut result)
-            .map_err(|e| e.to_string())?;
-        let state = store.data_mut();
-        state.report.restored_scalar_lanes = live as usize;
-        if state.slot.is_some() || state.report.resumes != 1 {
-            return Err("unsettled interest".into());
+        let state = store.data();
+        if state.slot.is_some() || state.report.resumes != count || state.report.pending != count {
+            return Err("unsettled interest sequence".into());
         }
-        let wasmi::Val::I64(value) = result[0] else {
+        let wasmi::Val::I64(value) = parked[0] else {
             return Err("invalid continuation result".into());
         };
         return Ok((Value::U64(value as u64), state.report));

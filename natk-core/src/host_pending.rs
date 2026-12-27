@@ -1,6 +1,6 @@
 //! One genuine asynchronous interest with an explicit finite live-scalar
-//! continuation. This first general local-liveness slice supports a single
-//! top-level awaited test operation in a straight-line u64 function. All
+//! continuation. This local-liveness slice supports sequential top-level
+//! awaited test operations in a straight-line u64 function. All
 //! source statements go through the ordinary typed Body lowering. Unsupported
 //! effects/control-flow are errors, never fabricated Ready results.
 use super::*;
@@ -51,9 +51,16 @@ fn collect_reads<'src>(e: &Expr<'src>, live: &mut HashSet<&'src str>) {
         Expr::Try(x) | Expr::Group(x) | Expr::Unary { operand: x, .. } => {
             collect_reads(&x.value, live)
         }
-        Expr::Binary { lhs, rhs, .. } => {
+        Expr::Binary { op, lhs, rhs } => {
             collect_reads(&lhs.value, live);
-            collect_reads(&rhs.value, live);
+            let selected = optimization::constant(lhs);
+            if !matches!(
+                (op, selected),
+                (BinaryOp::And, Some(optimization::Constant::Bool(false)))
+                    | (BinaryOp::Or, Some(optimization::Constant::Bool(true)))
+            ) {
+                collect_reads(&rhs.value, live);
+            }
         }
         Expr::Call { callee, arguments } => {
             collect_reads(&callee.value, live);
@@ -67,6 +74,58 @@ fn collect_reads<'src>(e: &Expr<'src>, live: &mut HashSet<&'src str>) {
             collect_reads(&index.value, live);
         }
         _ => {}
+    }
+}
+
+fn collect_scoped_reads<'src>(stmt: &Statement<'src>, live: &mut HashSet<&'src str>) {
+    match stmt {
+        Statement::Attributed { statement, .. } => collect_scoped_reads(&statement.value, live),
+        Statement::Let { value, .. } | Statement::Expr(value) => collect_reads(&value.value, live),
+        Statement::Assign { target, value } => {
+            collect_reads(&target.value, live);
+            collect_reads(&value.value, live);
+        }
+        Statement::Return(v) => {
+            if let Some(e) = v {
+                collect_reads(&e.value, live);
+            }
+        }
+        Statement::If {
+            condition,
+            then_block,
+            otherwise,
+        } => {
+            collect_reads(&condition.value, live);
+            let selected = optimization::constant(condition);
+            if selected != Some(optimization::Constant::Bool(false)) {
+                collect_block_reads(&then_block.value, live);
+            }
+            if selected != Some(optimization::Constant::Bool(true))
+                && let Some(s) = otherwise
+            {
+                collect_scoped_reads(&s.value, live);
+            }
+        }
+        Statement::While { condition, body } => {
+            collect_reads(&condition.value, live);
+            collect_block_reads(&body.value, live);
+        }
+        Statement::Block(b) => collect_block_reads(&b.value, live),
+        Statement::Match { value, arms } => {
+            collect_reads(&value.value, live);
+            for arm in arms {
+                collect_block_reads(&arm.value.body.value, live);
+            }
+        }
+        Statement::Break | Statement::Continue => {}
+    }
+}
+fn collect_block_reads<'src>(b: &Block<'src>, live: &mut HashSet<&'src str>) {
+    for s in &b.statements {
+        collect_scoped_reads(&s.value, live);
+    }
+    if let Some(t) = &b.tail {
+        collect_reads(&t.value, live);
     }
 }
 
@@ -103,185 +162,546 @@ fn suffix_live<'src>(
                     collect_reads(&e.value, &mut live);
                 }
             }
-            _ => {
-                return fail(
-                    stmt.span,
-                    "one-interest liveness currently requires a straight-line continuation",
-                );
+            Statement::If { .. }
+            | Statement::While { .. }
+            | Statement::Block(_)
+            | Statement::Match { .. } => {
+                // Conservative lexical union: a write in one nested scope or
+                // only one dynamic branch does not kill an outer value.
+                collect_scoped_reads(&stmt.value, &mut live);
             }
+            _ => return fail(stmt.span, "unsupported continuation statement"),
         }
     }
     Ok(live)
 }
 
-pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>> {
-    let [item] = module.items.as_slice() else {
+struct TailBranch<'a, 'src> {
+    condition: &'a Spanned<Expr<'src>>,
+    yes: &'a Spanned<Expr<'src>>,
+    no: &'a Spanned<Expr<'src>>,
+    optional: bool,
+}
+fn direct_return<'a, 'src>(b: &'a Block<'src>) -> Option<&'a Spanned<Expr<'src>>> {
+    if b.tail.is_some() {
+        return None;
+    }
+    let [s] = b.statements.as_slice() else {
         return None;
     };
-    let Item::Function(f) = &item.value else {
+    if let Statement::Return(Some(e)) = &s.value {
+        Some(e)
+    } else {
+        None
+    }
+}
+fn awaited_test<'a, 'src>(e: &'a Spanned<Expr<'src>>) -> Option<&'a [Spanned<Expr<'src>>]> {
+    if let Expr::Unary {
+        op: UnaryOp::Await,
+        operand,
+    } = &e.value
+    {
+        pending_test_arguments(operand)
+    } else {
+        None
+    }
+}
+fn tail_branch<'a, 'src>(f: &'a Function<'src>) -> Option<TailBranch<'a, 'src>> {
+    if f.body.value.tail.is_some() {
+        return None;
+    }
+    let s = f.body.value.statements.last()?;
+    let Statement::If {
+        condition,
+        then_block,
+        otherwise: Some(other),
+    } = &s.value
+    else {
         return None;
     };
-    let split = f
-        .body
-        .value
-        .statements
+    // Leave fully constant branches to the ordinary optimizer. In particular
+    // it can prove a dead Pending branch has no residual in the pure artifact.
+    if optimization::constant(condition).is_some() {
+        return None;
+    }
+    let Statement::Block(no) = &other.value else {
+        return None;
+    };
+    let yes = direct_return(&then_block.value)?;
+    let no = direct_return(&no.value)?;
+    let a = awaited_test(yes).is_some();
+    let b = awaited_test(no).is_some();
+    if !a && !b {
+        return None;
+    }
+    Some(TailBranch {
+        condition,
+        yes,
+        no,
+        optional: a != b,
+    })
+}
+fn emit_tail_arm<'src>(body: &mut Body<'src, '_>, e: &Spanned<Expr<'src>>) -> CResult<()> {
+    if let Some(args) = awaited_test(e) {
+        let [arg] = args else {
+            return fail(e.span, "pending_once takes exactly one u64");
+        };
+        body.push(I::I64Const(1));
+        body.expr(arg, Some(ScalarType::U64))?;
+        body.push(I::Call(0));
+    } else {
+        body.push(I::I64Const(0));
+        body.expr(e, Some(ScalarType::U64))?;
+    }
+    body.push(I::Return);
+    Ok(())
+}
+fn tail_expr<'a, 'src>(f: &'a Function<'src>) -> Option<(usize, &'a Spanned<Expr<'src>>)> {
+    let b = &f.body.value;
+    if let Some(t) = &b.tail {
+        return Some((b.statements.len(), t));
+    }
+    if let Some(last) = b.statements.last()
+        && let Statement::Return(Some(e)) = &last.value
+    {
+        return Some((b.statements.len() - 1, e));
+    }
+    None
+}
+type TailNamed<'a, 'src> = (usize, &'src str, &'a [Spanned<Expr<'src>>]);
+fn tail_named<'a, 'src>(f: &'a Function<'src>) -> Option<TailNamed<'a, 'src>> {
+    let (idx, e) = tail_expr(f)?;
+    let Expr::Unary {
+        op: UnaryOp::Await,
+        operand,
+    } = &e.value
+    else {
+        return None;
+    };
+    let Expr::Call { callee, arguments } = &operand.value else {
+        return None;
+    };
+    let Expr::Name(name) = callee.value else {
+        return None;
+    };
+    Some((idx, name, arguments))
+}
+// This is consumed only for an independently verified finite Pending
+// artifact whose lowerer checked every ordinary function as one tail chain.
+// Each source expression span denotes the direct call boundary that was
+// fused, not the callee's remaining host operation or computation.
+pub(super) fn fused_tail_scopes<'src>(module: &crate::Module<'src>) -> Vec<(&'src str, Span)> {
+    module
+        .items
         .iter()
-        .position(|s| pending_let(&s.value).is_some())?;
-    Some((|| {
-        if !f.is_async || f.name.value != "main" || !f.parameters.is_empty() {
-            return fail(item.span, "one-interest slice requires async fn main()");
+        .filter_map(|item| {
+            let Item::Function(f) = &item.value else {
+                return None;
+            };
+            tail_named(f)?;
+            Some((f.name.value, tail_expr(f)?.1.span))
+        })
+        .collect()
+}
+pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>> {
+    // Resolve ordinary source functions in an acyclic terminal-await chain.
+    // The caller frame is dead at a tail await; only evaluated Copy arguments
+    // enter the callee. Reject other definitions rather than ignoring their
+    // type/ownership diagnostics in this bounded backend.
+    let mut functions = HashMap::new();
+    let mut duplicate = false;
+    for item in &module.items {
+        match &item.value {
+            Item::Function(f) => {
+                duplicate |= functions.insert(f.name.value, f).is_some();
+            }
+            Item::Enum(e) if e.name.value != "test" => {}
+            Item::Struct(e) if e.name.value != "test" => {}
+            _ => return None,
         }
+    }
+    let root = *functions.get("main")?;
+    let mut f = root;
+    let mut chain = Vec::new();
+    let mut seen = HashSet::new();
+    seen.insert(root.name.value);
+    while let Some((idx, name, args)) = tail_named(f) {
+        let next = *functions.get(name)?;
+        if !seen.insert(name) {
+            return None;
+        }
+        chain.push((f, next, idx, args));
+        f = next;
+    }
+    let item_span = root.body.span;
+    let statements = &f.body.value.statements;
+    let splits: Vec<_> = statements
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| pending_let(&s.value).map(|_| i))
+        .collect();
+    let branch = tail_branch(f);
+    let direct = tail_expr(f).filter(|(_, e)| awaited_test(e).is_some());
+    if splits.is_empty() && branch.is_none() && direct.is_none() {
+        return None;
+    }
+    let stage_count = splits.len() + usize::from(branch.is_some() || direct.is_some());
+    Some((|| {
+        if duplicate || seen.len() != functions.len() {
+            return fail(
+                item_span,
+                "finite tail sequence requires unique fully checked source chain",
+            );
+        }
+        if !root.is_async || !root.parameters.is_empty() || !f.is_async {
+            return fail(
+                item_span,
+                "finite interest sequence requires async fn main()",
+            );
+        }
+        if !f.attributes.is_empty() {
+            return fail(item_span, "unsupported async function attribute");
+        }
+        if stage_count > MAX_PENDING_STAGES {
+            return fail(
+                item_span,
+                "explicit interest sequence exceeds eight suspension stages",
+            );
+        }
+        let enums = collect_nominal_layouts(module)?;
         let result = f
             .result
             .as_ref()
-            .map(|ty| scalar(ty, &[]))
+            .map(|ty| scalar(ty, &enums))
             .transpose()?
             .unwrap_or(ScalarType::Unit);
-        require_type(item.span, result, ScalarType::U64)?;
-        let statements = &f.body.value.statements;
-        let PendingBinding {
-            name: answer,
-            mutable,
-            ty,
-            arguments,
-        } = pending_let(&statements[split].value).unwrap();
-        if let Some(t) = ty {
-            require_type(t.span, scalar(t, &[])?, ScalarType::U64)?;
-        }
-        let [arg] = arguments else {
-            return fail(statements[split].span, "pending_once takes exactly one u64");
-        };
+        require_type(item_span, result, ScalarType::U64)?;
         let sigs = HashMap::new();
-        let mut start = Body::new(&sigs, &[], Some(ScalarType::U64));
-        start.is_async = true;
-        for stmt in &statements[..split] {
-            match &stmt.value {
-                Statement::Let { .. } | Statement::Assign { .. } | Statement::Expr(_) => {}
-                _ => {
+        let mut body = Body::new(&sigs, &enums, Some(ScalarType::U64));
+        body.is_async = true;
+        for (caller, callee, prefix, args) in &chain {
+            if !caller.is_async || !callee.is_async || !caller.attributes.is_empty() {
+                return fail(caller.body.span, "unsupported tail-await source contract");
+            }
+            let t = caller
+                .result
+                .as_ref()
+                .map(|t| scalar(t, &enums))
+                .transpose()?
+                .unwrap_or(ScalarType::Unit);
+            require_type(caller.body.span, t, ScalarType::U64)?;
+            if args.len() != callee.parameters.len() {
+                return fail(caller.body.span, "wrong tail-await argument count");
+            }
+            for stmt in &caller.body.value.statements[..*prefix] {
+                match &stmt.value {
+                    Statement::Let { .. } | Statement::Assign { .. } | Statement::Expr(_) => {}
+                    _ => {
+                        return fail(
+                            stmt.span,
+                            "tail-await wrapper requires straight-line prefix",
+                        );
+                    }
+                }
+                body.stmt(stmt)?;
+            }
+            if body
+                .scopes
+                .iter()
+                .any(|scope| scope.contains_key(callee.name.value))
+            {
+                return fail(caller.body.span, "local values are not callable");
+            }
+            let mut parameters = Vec::new();
+            for (p, arg) in callee.parameters.iter().zip(*args) {
+                let ty = scalar(&p.value.ty, &enums)?;
+                if !matches!(ty, ScalarType::U64 | ScalarType::Bool | ScalarType::Str16) {
+                    return fail(p.span, "tail transfer requires finite Copy parameter");
+                }
+                body.expr(arg, Some(ty))?;
+                let idx = body.fresh_local(ty);
+                body.store(idx, ty);
+                parameters.push((
+                    &p.value.name,
+                    Binding {
+                        index: idx,
+                        ty,
+                        mutable: false,
+                        moved: false,
+                        borrowed: None,
+                    },
+                ));
+            }
+            if body
+                .unresolved_pending
+                .iter()
+                .any(|(id, _)| body.origins.contains(id))
+            {
+                return fail(
+                    caller.body.span,
+                    "tail wrapper contains unsupported reachable Pending",
+                );
+            }
+            body.no_live_owned(caller.body.span)?;
+            body.scopes.clear();
+            body.scopes.push(HashMap::new());
+            for (name, binding) in parameters {
+                body.bind(name, binding)?;
+            }
+        }
+        let mut widths = [0u8; MAX_PENDING_STAGES];
+        let mut masks = [0u16; MAX_PENDING_STAGES];
+        let mut bodies = Vec::new();
+        let mut begin = 0;
+        for (stage, &split) in splits.iter().enumerate() {
+            let PendingBinding {
+                name: answer,
+                mutable,
+                ty,
+                arguments,
+            } = pending_let(&statements[split].value).unwrap();
+            if let Some(t) = ty {
+                require_type(t.span, scalar(t, &enums)?, ScalarType::U64)?;
+            }
+            let [arg] = arguments else {
+                return fail(statements[split].span, "pending_once takes exactly one u64");
+            };
+            for stmt in &statements[begin..split] {
+                match &stmt.value {
+                    Statement::Let { .. } | Statement::Assign { .. } | Statement::Expr(_) => {}
+                    _ => {
+                        return fail(
+                            stmt.span,
+                            "interest sequence requires straight-line region before each Pending",
+                        );
+                    }
+                }
+                body.stmt(stmt)?;
+            }
+            if body.scopes[0].contains_key(answer.value) {
+                return fail(answer.span, "duplicate binding in the same scope");
+            }
+            body.push(I::I64Const(1));
+            body.expr(arg, Some(ScalarType::U64))?;
+            let mut bindings: Vec<_> = body.scopes[0].iter().map(|(&name, &b)| (name, b)).collect();
+            bindings.sort_by_key(|(_, b)| b.index);
+            for (_, b) in &bindings {
+                if matches!(b.ty, ScalarType::Resource(_)) || b.borrowed.is_some() {
                     return fail(
-                        stmt.span,
-                        "one-interest slice requires straight-line prefix before Pending",
+                        item_span,
+                        "host resource or borrowed authority continuation unsupported",
                     );
                 }
+                if b.ty.layout().is_empty() {
+                    return fail(item_span, "unsupported zero-lane local");
+                }
             }
-            start.stmt(stmt)?;
-        }
-        if start.scopes[0].contains_key(answer.value) {
-            return fail(answer.span, "duplicate binding in the same scope");
-        }
-        let mut bindings: Vec<_> = start.scopes[0]
-            .iter()
-            .map(|(&name, &b)| (name, b))
-            .collect();
-        bindings.sort_by_key(|(_, b)| b.index);
-        for (_, b) in &bindings {
-            require_type(item.span, b.ty, ScalarType::U64)?;
-        }
-        let suffix = &statements[split + 1..];
-        let live = suffix_live(suffix, f.body.value.tail.as_deref())?;
-        let captures: Vec<_> = bindings
-            .iter()
-            .copied()
-            .filter(|(name, _)| live.contains(name))
-            .collect();
-        if captures.len() > MAX_LIVE {
-            return fail(
-                answer.span,
-                "explicit continuation exceeds 16 live scalar lanes",
-            );
-        }
-        start.push(I::I64Const(1));
-        start.expr(arg, Some(ScalarType::U64))?;
-        start.push(I::Call(0)); // exactly one cold operation starts here
-        for (_, b) in &captures {
-            start.push(I::LocalGet(b.index));
-        }
-        if start
-            .unresolved_pending
-            .iter()
-            .any(|(id, _)| start.origins.contains(id))
-        {
-            return fail(
-                item.span,
-                "prefix contains another reachable Pending operation",
-            );
-        }
-        let start = start.finish();
-
-        let mut resume = Body::new(&sigs, &[], Some(ScalarType::U64));
-        resume.is_async = true;
-        resume.params = 1 + captures.len() as u32;
-        // Re-create lexical declarations of dead pre-Pending variables too:
-        // they may be assigned, but the backwards proof ensures their old
-        // value cannot be read. They need no scalar continuation transfer.
-        for (name, b) in bindings {
-            let index = if let Some(i) = captures.iter().position(|(n, _)| *n == name) {
-                1 + i as u32
-            } else {
-                resume.fresh_local(ScalarType::U64)
-            };
-            resume.bind(
-                &Spanned {
-                    value: name,
-                    span: answer.span,
+            if body.active_transfers != 0 {
+                return fail(item_span, "borrow transfer must settle before suspension");
+            }
+            let live = suffix_live(&statements[split + 1..], f.body.value.tail.as_deref())?;
+            let captures: Vec<_> = bindings
+                .iter()
+                .copied()
+                .filter(|(name, b)| !b.moved && (live.contains(name) || body.noncopy(b.ty)))
+                .collect();
+            let lanes: Vec<_> = captures
+                .iter()
+                .flat_map(|(_, b)| b.ty.layout().iter().copied())
+                .collect();
+            if lanes.len() > MAX_LIVE {
+                return fail(
+                    answer.span,
+                    "explicit continuation exceeds 16 live scalar lanes",
+                );
+            }
+            widths[stage] = lanes.len() as u8;
+            for (idx, lane) in lanes.iter().enumerate() {
+                if *lane == ValType::I32 {
+                    masks[stage] |= 1 << idx;
+                }
+            }
+            body.push(I::Call(0)); // start one new cold operation only after prior resume consumed its owner
+            for (_, b) in &captures {
+                body.load(b.index, b.ty);
+            }
+            if body
+                .unresolved_pending
+                .iter()
+                .any(|(id, _)| body.origins.contains(id))
+            {
+                return fail(
+                    item_span,
+                    "region contains unsupported reachable Pending operation",
+                );
+            }
+            bodies.push(body.finish());
+            body = Body::new(&sigs, &enums, Some(ScalarType::U64));
+            body.is_async = true;
+            body.params = 1 + widths[stage] as u32;
+            // Dead lexical bindings survive for assignment/type checking but
+            // their previous values never cross a suspension.
+            for (name, b) in bindings {
+                let index = if let Some(i) = captures.iter().position(|(n, _)| *n == name) {
+                    1 + captures[..i]
+                        .iter()
+                        .map(|(_, old)| old.ty.layout().len() as u32)
+                        .sum::<u32>()
+                } else {
+                    body.fresh_local(b.ty)
+                };
+                body.bind(
+                    &Spanned {
+                        value: name,
+                        span: answer.span,
+                    },
+                    Binding { index, ..b },
+                )?;
+            }
+            let idx = body.fresh_local(ScalarType::U64);
+            body.push(I::LocalGet(0));
+            body.push(I::Call(1));
+            body.push(I::LocalSet(idx));
+            body.bind(
+                answer,
+                Binding {
+                    index: idx,
+                    ty: ScalarType::U64,
+                    mutable,
+                    moved: false,
+                    borrowed: None,
                 },
-                Binding { index, ..b },
             )?;
+            begin = split + 1;
         }
-        let idx = resume.fresh_local(ScalarType::U64);
-        resume.push(I::LocalGet(0));
-        resume.push(I::Call(1));
-        resume.push(I::LocalSet(idx));
-        resume.bind(
-            answer,
-            Binding {
-                index: idx,
-                ty: ScalarType::U64,
-                mutable,
-                moved: false,
-                borrowed: None,
-            },
-        )?;
-        let mut terminates = false;
-        for stmt in suffix {
-            terminates |= resume.stmt(stmt)?;
+        let optional_final = branch.as_ref().is_some_and(|b| b.optional);
+        if let Some(branch) = branch {
+            // A single final dynamic choice; both outcomes are typed before
+            // code publication. Ready returns a result without acquiring a slot;
+            // Pending starts exactly the chosen cold operation.
+            for stmt in &statements[begin..statements.len() - 1] {
+                match &stmt.value {
+                    Statement::Let { .. } | Statement::Assign { .. } | Statement::Expr(_) => {}
+                    _ => {
+                        return fail(
+                            stmt.span,
+                            "unsupported control before conditional Pending tail",
+                        );
+                    }
+                }
+                body.stmt(stmt)?;
+            }
+            body.no_live_owned(branch.condition.span)?;
+            body.expr(branch.condition, Some(ScalarType::Bool))?;
+            body.push(I::If(BlockType::Empty));
+            emit_tail_arm(&mut body, branch.yes)?;
+            body.push(I::Else);
+            emit_tail_arm(&mut body, branch.no)?;
+            body.push(I::End);
+            body.push(I::Unreachable);
+            if body
+                .unresolved_pending
+                .iter()
+                .any(|(id, _)| body.origins.contains(id))
+            {
+                return fail(
+                    item_span,
+                    "conditional tail contains unsupported reachable Pending",
+                );
+            }
+            bodies.push(body.finish());
+            let mut terminal = Body::new(&sigs, &enums, Some(ScalarType::U64));
+            terminal.params = 1;
+            terminal.push(I::LocalGet(0));
+            terminal.push(I::Call(1));
+            bodies.push(terminal.finish());
+        } else if let Some((end, direct)) = direct {
+            for stmt in &statements[begin..end] {
+                match &stmt.value {
+                    Statement::Let { .. } | Statement::Assign { .. } | Statement::Expr(_) => {}
+                    _ => return fail(stmt.span, "unsupported control before direct Pending tail"),
+                }
+                body.stmt(stmt)?;
+            }
+            body.no_live_owned(direct.span)?;
+            emit_tail_arm(&mut body, direct)?;
+            if body
+                .unresolved_pending
+                .iter()
+                .any(|(id, _)| body.origins.contains(id))
+            {
+                return fail(
+                    item_span,
+                    "direct tail contains unsupported reachable Pending",
+                );
+            }
+            bodies.push(body.finish());
+            let mut terminal = Body::new(&sigs, &enums, Some(ScalarType::U64));
+            terminal.params = 1;
+            terminal.push(I::LocalGet(0));
+            terminal.push(I::Call(1));
+            bodies.push(terminal.finish());
+        } else {
+            let mut terminates = false;
+            for stmt in &statements[begin..] {
+                terminates |= body.stmt(stmt)?;
+            }
+            if let Some(t) = f.body.value.tail.as_deref() {
+                body.expr(t, Some(ScalarType::U64))?;
+            } else if !terminates {
+                return fail(f.body.span, "continuation lacks result");
+            } else if !matches!(body.code.last(), Some(I::Return)) {
+                body.push(I::Unreachable);
+            }
+            if body
+                .unresolved_pending
+                .iter()
+                .any(|(id, _)| body.origins.contains(id))
+            {
+                return fail(
+                    item_span,
+                    "continuation contains unsupported reachable Pending operation",
+                );
+            }
+            body.no_live_owned(f.body.span)?;
+            bodies.push(body.finish());
         }
-        if let Some(t) = f.body.value.tail.as_deref() {
-            resume.expr(t, Some(ScalarType::U64))?;
-        } else if !terminates {
-            return fail(f.body.span, "continuation lacks result");
-        } else if !matches!(resume.code.last(), Some(I::Return)) {
-            resume.push(I::Unreachable);
-        }
-        if resume
-            .unresolved_pending
-            .iter()
-            .any(|(id, _)| resume.origins.contains(id))
-        {
-            return fail(
-                item.span,
-                "continuation contains another reachable Pending operation",
-            );
-        }
-        let resume = resume.finish();
-        let lanes = captures.len() as u8;
+        let count = stage_count;
         let mut types = TypeSection::new();
         let i = ValType::I64;
         types.ty().function([i], [i]);
-        types.ty().function([], vec![i; 2 + lanes as usize]);
-        types.ty().function(vec![i; 1 + lanes as usize], [i]);
+        let mut start = vec![i; 2];
+        start.extend(lane_types(widths[0], masks[0]));
+        types.ty().function([], start);
+        for (stage, &live) in widths[..count].iter().enumerate() {
+            let results = if stage + 1 < count {
+                {
+                    let mut v = vec![i; 2];
+                    v.extend(lane_types(widths[stage + 1], masks[stage + 1]));
+                    v
+                }
+            } else {
+                vec![i]
+            };
+            let mut params = vec![i];
+            params.extend(lane_types(live, masks[stage]));
+            types.ty().function(params, results);
+        }
         let mut imports = ImportSection::new();
         imports.import(ABI, "begin", EntityType::Function(0));
         imports.import(ABI, "resume", EntityType::Function(0));
         let mut functions = FunctionSection::new();
-        functions.function(1);
-        functions.function(2);
         let mut exports = ExportSection::new();
+        functions.function(1);
         exports.export(ENTRY, ExportKind::Func, 2);
-        exports.export(RESUME, ExportKind::Func, 3);
+        for (stage, &name) in RESUME_NAMES[..count].iter().enumerate() {
+            functions.function(2 + stage as u32);
+            exports.export(name, ExportKind::Func, 3 + stage as u32);
+        }
         let mut code = CodeSection::new();
-        code.function(&start);
-        code.function(&resume);
+        for body in &bodies {
+            code.function(body);
+        }
         let mut module = Module::new();
         module
             .section(&types)
@@ -289,10 +709,23 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
             .section(&functions)
             .section(&exports)
             .section(&code);
+        let host = if count == 1 && !optional_final {
+            HostKind::PendingSlice {
+                live: widths[0],
+                bools: masks[0],
+            }
+        } else {
+            HostKind::PendingSequence {
+                count: count as u8,
+                widths,
+                bools: masks,
+                optional_final,
+            }
+        };
         Ok(Artifact {
             wasm: module.finish(),
             entry_type: ScalarType::U64,
-            host: HostKind::PendingSlice { live: lanes },
+            host,
             optimization: vec![],
         })
     })())

@@ -326,7 +326,7 @@ pub(super) fn verify(
         message,
     };
     if host.backing() {
-        verify_inner(bytes, true).map_err(internal)?;
+        verify_inner(bytes, true, 16).map_err(internal)?;
         host_input::verify_imports(bytes, host).map_err(internal)?;
     } else {
         verify_memoryless(bytes).map_err(internal)?;
@@ -807,6 +807,7 @@ struct EffectFacts {
     begin: Option<Fact>,
     resume: Option<Fact>,
     nonempty_begin: bool,
+    defined_call: bool,
 }
 fn effect_facts(bytes: &[u8], host: Option<HostKind>) -> Result<EffectFacts, String> {
     use wasmparser::{CanonicalFunction as C, CanonicalOption as Opt};
@@ -816,6 +817,7 @@ fn effect_facts(bytes: &[u8], host: Option<HostKind>) -> Result<EffectFacts, Str
     let mut program_body = 0u32;
     let mut callback_index = None;
     let mut pending_body = 0usize;
+    let pending_shape = host.and_then(host_async::sequence_shape);
     for section in Parser::new(0).parse_all(bytes) {
         match section.map_err(|e| e.to_string())? {
             Payload::Version {
@@ -876,7 +878,7 @@ fn effect_facts(bytes: &[u8], host: Option<HostKind>) -> Result<EffectFacts, Str
                 let mut previous_i32 = None;
                 let mut began = false;
                 let pending_body_index = pending_body;
-                if matches!(host, Some(HostKind::PendingSlice { .. })) {
+                if pending_shape.is_some() {
                     pending_body += 1;
                 }
                 let is_callback =
@@ -892,20 +894,33 @@ fn effect_facts(bytes: &[u8], host: Option<HostKind>) -> Result<EffectFacts, Str
                         range: range.clone(),
                         detail: format!("{op:?} at byte {start}"),
                     };
-                    if let Some(HostKind::PendingSlice { live }) = host {
+                    if let Some((count, widths, _, _)) = pending_shape {
+                        if matches!(op,O::Call{function_index} if function_index>=2) {
+                            facts.defined_call = true;
+                        }
+                        let outgoing = if pending_body_index < count {
+                            widths[pending_body_index]
+                        } else {
+                            0
+                        };
+                        let incoming = if pending_body_index > 0 && pending_body_index <= count {
+                            widths[pending_body_index - 1]
+                        } else {
+                            0
+                        };
                         // The exact validated finite-lane ABI returns
                         // (pending,token,captures...) from body 0 and receives
                         // (token,captures...) in body 1. The loads below are
                         // actual final-byte transfers of the live values, not
                         // merely the existence of a host interest.
                         match op {
-                            O::Call { function_index: 0 } if pending_body_index == 0 => {
+                            O::Call { function_index: 0 } if pending_body_index < count => {
                                 began = true
                             }
                             O::LocalGet { .. }
-                                if pending_body_index == 0
+                                if pending_body_index < count
                                     && began
-                                    && live > 0
+                                    && outgoing > 0
                                     && facts.scalar_save.is_none() =>
                             {
                                 facts.scalar_save = Some(Fact {
@@ -916,9 +931,9 @@ fn effect_facts(bytes: &[u8], host: Option<HostKind>) -> Result<EffectFacts, Str
                                 });
                             }
                             O::LocalGet { local_index }
-                                if pending_body_index == 1
+                                if pending_body_index > 0
                                     && local_index >= 1
-                                    && local_index <= live as u32
+                                    && local_index <= incoming as u32
                                     && facts.scalar_restore.is_none() =>
                             {
                                 facts.scalar_restore = Some(Fact {
@@ -980,16 +995,16 @@ fn effect_facts(bytes: &[u8], host: Option<HostKind>) -> Result<EffectFacts, Str
                             Some(&mut facts.branch)
                         }
                         O::Call { function_index } => match host {
-                            Some(HostKind::PendingTest | HostKind::PendingSlice { .. })
-                                if function_index == 0 =>
-                            {
-                                Some(&mut facts.begin)
-                            }
-                            Some(HostKind::PendingTest | HostKind::PendingSlice { .. })
-                                if function_index == 1 =>
-                            {
-                                Some(&mut facts.resume)
-                            }
+                            Some(
+                                HostKind::PendingTest
+                                | HostKind::PendingSlice { .. }
+                                | HostKind::PendingSequence { .. },
+                            ) if function_index == 0 => Some(&mut facts.begin),
+                            Some(
+                                HostKind::PendingTest
+                                | HostKind::PendingSlice { .. }
+                                | HostKind::PendingSequence { .. },
+                            ) if function_index == 1 => Some(&mut facts.resume),
                             Some(HostKind::Stdout { file, .. }) if function_index == 1 => {
                                 facts.nonempty_begin =
                                     file || previous[0].is_some_and(|len| len > 0);
@@ -1027,7 +1042,11 @@ fn effect_facts(bytes: &[u8], host: Option<HostKind>) -> Result<EffectFacts, Str
         && facts.resume.is_some()
         && (matches!(
             host,
-            Some(HostKind::PendingTest | HostKind::PendingSlice { .. })
+            Some(
+                HostKind::PendingTest
+                    | HostKind::PendingSlice { .. }
+                    | HostKind::PendingSequence { .. }
+            )
         ) || facts.nonempty_begin)
     {
         facts.pending = facts.begin.as_ref().map(|f| Fact {
@@ -1046,6 +1065,8 @@ pub(super) fn verify_effect_backend(
     bytes: &[u8],
     target: &str,
     host: Option<HostKind>,
+    transitive_functions: &[&str],
+    fused_tail_scopes: &[(&str, Span)],
 ) -> CResult<Vec<OptimizationEvidence>> {
     if requests.is_empty() {
         return Ok(Vec::new());
@@ -1085,7 +1106,15 @@ pub(super) fn verify_effect_backend(
         whole_function,
     } in requests
     {
-        let entry_scope = whole_function && function == "main";
+        let entry_scope = whole_function
+            && (function == "main" || transitive_functions.contains(&function.as_str()));
+        let fused_local_call = property == "call"
+            && !whole_function
+            && !facts.defined_call
+            && facts.indirect.is_none()
+            && fused_tail_scopes.iter().any(|(name, expr)| {
+                *name == function && scope.start <= expr.start && scope.end >= expr.end
+            });
         let absence_fact: Option<Option<&Fact>> = match property.as_str() {
             "no_suspend"
             | "async_suspend"
@@ -1141,6 +1170,17 @@ pub(super) fn verify_effect_backend(
                 false,
                 vec![f.range.clone()],
                 Some(f.detail.clone()),
+            )
+        } else if fused_local_call {
+            // Source-local direct tail call boundary was fused. The exact
+            // emitted code contains no calls to defined functions; its real
+            // host begin/resume calls are deliberately not called eliminated
+            // computations or counted against this local named call.
+            (
+                OptimizationStatus::Verified,
+                false,
+                std::iter::once(0..bytes.len()).collect(),
+                None,
             )
         } else if matches!(absence_fact, Some(None)) {
             (

@@ -1059,18 +1059,39 @@ token, Pending-state test, or resume import/export. Whole-module
 allocation remains Unknown where the concrete runtime contract does not
 prove its absence.
 
-The initial general Pending scalar slice accepts a single top-level
-`let ... = await test::pending_once(...)` in a straight-line `u64`
-main. Backwards liveness identifies values read after the suspension,
-killing the previous value on overwrite. The entry returns status,
-token and at most 16 live scalar values; resume receives the same
-token/values from an explicitly bounded host continuation record. Dead
-values are not saved. Their initializer evaluation (including possible
-checked traps) is not silently discarded. Runtime reports count saved
-and restored scalar lanes and actual Pending/register/recheck/resume
-events; final-byte evidence identifies actual save and restore loads.
-This is not yet arbitrary multi-await or owner-bearing continuation
-lowering.
+The current finite Pending sequence accepts up to eight top-level
+`let ... = await test::pending_once(...)` operations in a straight-line
+`u64` entry, plus a terminal dynamic conditional with ordinary Ready
+return or a direct awaited operation. Acyclic ordinary tail-await
+wrappers are fused into the same sequence after typed argument
+evaluation; their dead caller frame is not separately parked.
+Backwards liveness computes each suspension's own live values, killing
+the previous value on overwrite and excluding a proven short-circuit
+operand. The entry/resume signature carries status, a generation token
+and at most 16 actual typed scalar lanes (including Bool, finite str16,
+Copy products and nominal nonCopy enum values). The bounded host
+continuation record reuses one settled interest slot for the next
+generation. No guest memory or hidden guest stack is created. Runtime
+reports count scalar lanes saved/restored and true Pending/register/
+recheck/resume events. Ordinary branches after resumption are compiled
+through the normal checked body lowering; liveness across nested scopes
+and dynamic branches is deliberately conservative.
+
+A nonCopy nominal owner remains live even when ordinary scalar data-flow
+would mark it unused. Moved bindings are not captured, and all normally
+reachable exits must consume or return the unique owner. The source
+compiler rejects unsupported host-resource or borrowed-owner continuations
+rather than manufacturing a value. Dead initializer evaluation (including
+possible checked traps) is not silently discarded. A dynamic conditional
+that returns Ready creates no new pending interest; its other path can
+perform the actual operation, preserve its generation and settle on
+resume. Actual final byte evidence identifies scalar transfer lanes;
+whole-function no-suspend requests across a verified fused tail chain
+are transitive. A source-local direct tail-call assertion can verify
+elimination of that call boundary while the real begin/resume operation
+remains. This does not cover arbitrary non-tail suspended calls, loops
+containing await, general branching state graphs, arbitrary owner/lease
+layouts, or multi-operation co-drive composition.
 
 Native WASI P3 retains the actual stream/future and asynchronous file
 subtask protocol. Stream/future handles, sent progress, failure and file

@@ -396,3 +396,41 @@ fn finite_pending_scalar_save_and_restore_evidence_uses_actual_lane_transfers() 
         .is_err()
     );
 }
+
+#[test]
+fn fused_tail_chain_reports_transitive_pending_and_local_call_elimination_separately() {
+    use natk_core::OptimizationStatus::*;
+    let source = r#"
+        #[expect(no_suspend)] async fn leaf(x:u64)->u64{return await test::pending_once(x);}
+        #[expect(no_suspend)] async fn wrapper(x:u64)->u64{
+            #[require_eliminated(call)] return await leaf(x);
+        }
+        #[expect(no_suspend)] async fn main()->u64{return await wrapper(42);}
+    "#;
+    let a = compile(source).unwrap();
+    assert_eq!(execute(&a, 100_000).unwrap(), Value::U64(42));
+    let report = a.optimization_report();
+    assert_eq!(
+        report
+            .iter()
+            .filter(|r| r.property == "no_suspend" && r.status == Retained)
+            .count(),
+        3
+    );
+    let r = report.iter().find(|r| r.property == "call").unwrap();
+    assert_eq!(r.status, Verified);
+    assert_eq!(r.function, "wrapper");
+    assert!(!r.module_wide_proof);
+    // The real host begin/resume remains. Eliminating a source function
+    // boundary does not claim elimination of the actual operation.
+    let count = Parser::new(0)
+        .parse_all(a.wasm())
+        .filter_map(|p| match p.unwrap() {
+            Payload::CodeSectionEntry(b) => Some(b),
+            _ => None,
+        })
+        .flat_map(|b| b.get_operators_reader().unwrap())
+        .filter(|o| matches!(o.as_ref().unwrap(), Operator::Call { .. }))
+        .count();
+    assert_eq!(count, 2);
+}

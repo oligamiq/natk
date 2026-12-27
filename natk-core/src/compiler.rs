@@ -45,6 +45,13 @@ enum HostKind {
     PendingTest,
     PendingSlice {
         live: u8,
+        bools: u16,
+    },
+    PendingSequence {
+        count: u8,
+        widths: [u8; 8],
+        bools: [u16; 8],
+        optional_final: bool,
     },
     Input,
     Storage,
@@ -712,7 +719,11 @@ impl<'src, 'sig> Body<'src, 'sig> {
             Expr::Unary {
                 op: UnaryOp::Await,
                 operand,
-            } if pending_test_arguments(operand).is_some() => Some(ScalarType::U64),
+            } if pending_test_arguments(operand).is_some()
+                && !self.enums.iter().any(|d| d.name == "test") =>
+            {
+                Some(ScalarType::U64)
+            }
             Expr::Unary { op, operand } => match op {
                 UnaryOp::Neg | UnaryOp::Not | UnaryOp::BitNot | UnaryOp::Await => {
                     self.known(operand)?
@@ -978,7 +989,9 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 if !self.is_async {
                     return fail(node.span, "await outside async function");
                 }
-                if let Some(arguments) = pending_test_arguments(operand) {
+                if let Some(arguments) = pending_test_arguments(operand)
+                    .filter(|_| !self.enums.iter().any(|d| d.name == "test"))
+                {
                     require_type(node.span, ty, ScalarType::U64)?;
                     let [arg] = arguments else {
                         return fail(node.span, "pending_once takes exactly one u64");
@@ -1559,7 +1572,7 @@ fn lower_function<'src, 'sig>(
     )?);
     Ok(body.finish_traced())
 }
-fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
+fn collect_nominal_layouts<'src>(module: &crate::Module<'src>) -> CResult<Vec<EnumDef<'src>>> {
     let mut enums: Vec<EnumDef<'_>> = Vec::new();
     for item in &module.items {
         if let Item::Resource(r) = &item.value {
@@ -1726,6 +1739,10 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
             });
         }
     }
+    Ok(enums)
+}
+fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
+    let enums = collect_nominal_layouts(module)?;
     let mut sigs = HashMap::new();
     let mut types = TypeSection::new();
     let mut funcs = FunctionSection::new();
@@ -2102,13 +2119,42 @@ fn compile_module(
     })?;
     if matches!(
         artifact.host,
-        HostKind::PendingTest | HostKind::PendingSlice { .. } | HostKind::Stdout { .. }
+        HostKind::PendingTest
+            | HostKind::PendingSlice { .. }
+            | HostKind::PendingSequence { .. }
+            | HostKind::Stdout { .. }
     ) {
+        let finite_sequence = matches!(
+            artifact.host,
+            HostKind::PendingSlice { .. } | HostKind::PendingSequence { .. }
+        );
+        let transitive: Vec<_> = if finite_sequence {
+            module
+                .items
+                .iter()
+                .filter_map(|i| {
+                    if let Item::Function(f) = &i.value {
+                        Some(f.name.value)
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        } else {
+            vec![]
+        };
+        let fused = if finite_sequence {
+            host_async::fused_tail_scopes(&effect_module)
+        } else {
+            vec![]
+        };
         artifact.optimization = optimization::verify_effect_backend(
             opaque,
             artifact.wasm(),
             "Core explicit-host",
             Some(artifact.host),
+            &transitive,
+            &fused,
         )
         .map_err(|e| vec![e])?;
     }
@@ -2208,7 +2254,7 @@ pub fn load_bootstrap_artifact(bytes: Vec<u8>) -> Result<Artifact, String> {
 /// The allowlist is intentional: a future opcode/section is not implicitly
 /// considered safe or free of memory/suspension effects.
 pub fn verify_memoryless(bytes: &[u8]) -> Result<(), String> {
-    verify_inner(bytes, false)
+    verify_inner(bytes, false, 16)
 }
 pub fn verify_artifact(artifact: &Artifact) -> Result<(), String> {
     match artifact.host {
@@ -2218,16 +2264,27 @@ pub fn verify_artifact(artifact: &Artifact) -> Result<(), String> {
         | HostKind::InputStorage
         | HostKind::StorageOutput
         | HostKind::InputStorageOutput => {
-            verify_inner(artifact.wasm(), true)?;
+            verify_inner(artifact.wasm(), true, 16)?;
             host_input::verify_imports(artifact.wasm(), artifact.host)
         }
-        HostKind::PendingTest | HostKind::PendingSlice { .. } | HostKind::Stdout { .. } => {
-            verify_inner(artifact.wasm(), true)?;
+        HostKind::PendingTest
+        | HostKind::PendingSlice { .. }
+        | HostKind::PendingSequence { .. }
+        | HostKind::Stdout { .. } => {
+            let max_results = if matches!(
+                artifact.host,
+                HostKind::PendingSlice { .. } | HostKind::PendingSequence { .. }
+            ) {
+                18
+            } else {
+                16
+            };
+            verify_inner(artifact.wasm(), true, max_results)?;
             host_async::verify_imports(artifact.wasm(), artifact.host)
         }
     }
 }
-fn verify_inner(bytes: &[u8], host: bool) -> Result<(), String> {
+fn verify_inner(bytes: &[u8], host: bool, max_results: usize) -> Result<(), String> {
     use wasmparser::{
         BlockType as B, Encoding, ExternalKind, Operator as O, Payload, ValType as V,
     };
@@ -2254,7 +2311,7 @@ fn verify_inner(bytes: &[u8], host: bool) -> Result<(), String> {
                         .chain(ty.results())
                         .copied()
                         .all(allowed_type)
-                        || ty.results().len() > 16
+                        || ty.results().len() > max_results
                     {
                         return Err(
                             "non-scalar Wasm signature is outside the verified subset".into()
@@ -2329,9 +2386,9 @@ fn verify_inner(bytes: &[u8], host: bool) -> Result<(), String> {
 pub fn execute_with_report(artifact: &Artifact, fuel: u64) -> Result<(Value, AsyncReport), String> {
     verify_artifact(artifact)?;
     match artifact.host {
-        HostKind::PendingTest | HostKind::PendingSlice { .. } => {
-            host_async::execute(artifact, fuel)
-        }
+        HostKind::PendingTest
+        | HostKind::PendingSlice { .. }
+        | HostKind::PendingSequence { .. } => host_async::execute(artifact, fuel),
         HostKind::Input
         | HostKind::Storage
         | HostKind::InputStorage
