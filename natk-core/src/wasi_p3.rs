@@ -5,8 +5,12 @@ use super::*;
 #[derive(Debug)]
 pub struct WasiP3Artifact {
     wasm: Vec<u8>,
+    optimization: Vec<OptimizationEvidence>,
 }
 impl WasiP3Artifact {
+    pub fn optimization_report(&self) -> &[OptimizationEvidence] {
+        &self.optimization
+    }
     pub fn wasm(&self) -> &[u8] {
         &self.wasm
     }
@@ -21,14 +25,16 @@ pub fn compile_wasi_p3_with_modules(
     registry: &[crate::SourceModule<'_>],
 ) -> Result<WasiP3Artifact, Vec<Diagnostic>> {
     let span = (0..source.len()).into();
-    let plan = crate::modules::with_linked(source, registry, |module| {
-        stdout_effect::stdout_plan(module)
+    let (plan, opaque) = crate::modules::with_linked(source, registry, |module| {
+        let (effect, opaque) = optimization::effect_source(module).map_err(|e| vec![e])?;
+        stdout_effect::stdout_plan(&effect)
             .unwrap_or_else(|| {
                 fail(
                     span,
                     "WASI P3 currently supports the explicit single stdout async command subset",
                 )
             })
+            .map(|plan| (plan, opaque))
             .map_err(|e| vec![e])
     })?;
     let error = |message: String| {
@@ -43,7 +49,8 @@ pub fn compile_wasi_p3_with_modules(
         .map_err(|e| error(e.into()))?;
     let wasm = wat::parse_str(&assembly).map_err(|e| error(e.to_string()))?;
     verify_wasi_p3(&wasm).map_err(error)?;
-    Ok(WasiP3Artifact { wasm })
+    let optimization = optimization::unknown_backend(opaque, "WASI P3").map_err(|e| vec![e])?;
+    Ok(WasiP3Artifact { wasm, optimization })
 }
 
 /// Validate this restricted emitted command ABI, including the one fixed

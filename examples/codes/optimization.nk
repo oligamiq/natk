@@ -1,0 +1,13 @@
+fn dynamic(x: u64) -> u64 {
+    #[expect_eliminated(computation)]
+    let result: u64 = x + 1;
+    return result;
+}
+
+#[require(no_alloc, no_suspend)]
+fn main() -> u64 {
+    #[require_eliminated(computation, overflow_check)]
+    let n: u64 = 32 * 64;
+    #[require_eliminated(branch)]
+    if true { return dynamic(n); } else { return 1 / 0; }
+}

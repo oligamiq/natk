@@ -71,7 +71,7 @@ fn unsupported_or_ill_typed_programs_fail_before_emission() {
         "fn f(x: u64) -> u64 { x } fn main() -> u64 { return f(true); }",
         "fn main() -> u64 { }",
         "fn f(x: &mut u64) -> u64 { 1 } fn main() -> u64 { return 0; }",
-        "fn main() -> u64 { #[require_eliminated(branch)] if true { return 1; } 0 }",
+        "fn f() -> bool {true} fn main() -> u64 { #[require_eliminated(branch)] if f() { return 1; } 0 }",
         "fn main() -> u64 { #[require(no_alloc, invented)] let x: u64 = 1; x }",
         "fn main() { let x = \"text\"; }",
         "fn main() { break; }",

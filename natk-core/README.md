@@ -552,3 +552,50 @@ All native commands use fixed explicit transfer memory, not a guest
 call/spill/shadow stack. Actual I/O errors become the source terminal
 residual (native command exit 1); a partial output may remain, not
 transactional filesystem rollback. No general filesystem APIs yet.
+
+## Optimization assertions (initial concrete Core profile)
+
+`examples/codes/optimization.nk` is executable. Use
+`--optimization-report` to show successful evidence as well as warnings.
+The compiler always reports unmet expectations on stderr; the library
+returns them via `optimization_report()`. They do not change execution.
+
+```nk
+#[require(no_alloc, no_suspend)]
+fn main() -> u64 {
+    #[require_eliminated(computation, overflow_check)]
+    let n: u64 = 32 * 64;
+    #[require_eliminated(branch)]
+    if true { return n; } else { return 1 / 0; }
+}
+```
+
+Current optimization passes: closed scalar constant evaluation after normal
+type/owner checking, checked-arithmetic traps preserved, constant branch
+selection retaining structured label depth, and removal/remapping of unused
+local declarations. Source branches are still typechecked. No special
+permission to remove effects, traps, required ownership or settlement.
+
+Provisional annotation forms `require` / `require_eliminated` fail compilation
+on retained or Unknown properties. `expect` / `expect_eliminated` yield
+nonfatal reports. Function and statement scopes are supported; multiple
+property names are accepted. The local properties proved against actual
+final-byte ranges are `branch` (conditional control), `computation`
+(conservative runtime evaluation), `call`, and `overflow_check` (traced
+checked-arithmetic traps). These are separate properties; a local branch
+absence says nothing about dynamic calculations or calls inside its body.
+A call does not disappear merely because its name is not exported.
+For no_alloc/no_suspend, allocation, memory[_read/_write], dynamic_dispatch,
+async_suspend/save/restore/state_transition the strict independent module
+verifier establishes whole-module absence in the pure scalar target.
+Each evidence item records annotation and scope source spans, concrete
+function index, selected target, actual final Wasm binary offsets and
+first retained witness where applicable. Removed scopes may have no
+remaining instructions. This is not a claim about an external engine JIT.
+
+General copy elimination, bounds proofs, generic specialization, general
+async/Producer optimization and property provenance in the effect-specialized
+Core host and WASI P1/P2/P3 backends are not yet verified. They report
+Unknown (hard requirement fails, expectation warns). Those backends do
+not silently pass an assertion based on a source symbol, intermediate IR,
+or nominal target support.

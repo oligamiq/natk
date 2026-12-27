@@ -1,7 +1,7 @@
 //! Compile strict memoryless Core Wasm and drive the entry and explicit host interests.
 use natk_core::{
-    Value, compile, compile_wasi_p1, compile_wasi_p2, compile_wasi_p3, execute,
-    execute_with_directory,
+    OptimizationEvidence, OptimizationStatus, Value, compile, compile_wasi_p1, compile_wasi_p2,
+    compile_wasi_p3, execute, execute_with_directory,
 };
 use std::{env, fs, path::Path, process::ExitCode};
 
@@ -22,19 +22,54 @@ fn report(errors: Vec<natk_core::Diagnostic>) {
     }
 }
 
+fn report_optimization(reports: &[OptimizationEvidence], verbose: bool) {
+    for evidence in reports {
+        if !verbose && evidence.status == OptimizationStatus::Verified {
+            continue;
+        }
+        let level = if evidence.status == OptimizationStatus::Verified {
+            "verified"
+        } else {
+            "warning"
+        };
+        eprintln!(
+            "optimization {level}: {} {:?} in {} [{}] (annotation {}..{}, scope {}..{}, Wasm function {:?}, bytes {:?}, module-wide {}){}",
+            evidence.property,
+            evidence.status,
+            evidence.function,
+            evidence.target,
+            evidence.source_span.start,
+            evidence.source_span.end,
+            evidence.scope_span.start,
+            evidence.scope_span.end,
+            evidence.function_index,
+            evidence.byte_ranges,
+            evidence.module_wide_proof,
+            evidence
+                .witness
+                .as_ref()
+                .map(|w| format!(": {w}"))
+                .unwrap_or_default()
+        );
+    }
+}
+
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
     let Some(source_path) = args.next() else {
         eprintln!(
-            "Usage: cargo run -p natk-core --example run -- <source.nk> [--target core-memoryless|wasi-p1|wasi-p2|wasi-p3] [--emit-wasm <file.wasm>] [--file-dir <authorized-directory>]"
+            "Usage: cargo run -p natk-core --example run -- <source.nk> [--target core-memoryless|wasi-p1|wasi-p2|wasi-p3] [--emit-wasm <file.wasm>] [--file-dir <authorized-directory>] [--optimization-report]"
         );
         return ExitCode::from(2);
     };
     let mut out = None;
     let mut target = None;
     let mut file_dir = None;
+    let mut optimization_report = false;
     while let Some(flag) = args.next() {
-        if flag == "--emit-wasm" && out.is_none() {
+        if flag == "--optimization-report" && !optimization_report {
+            optimization_report = true;
+        } else if flag == "--emit-wasm" && out.is_none() {
             let Some(path) = args.next() else {
                 eprintln!("--emit-wasm requires one output path");
                 return ExitCode::from(2);
@@ -97,6 +132,7 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
+        report_optimization(compiled.optimization_report(), optimization_report);
         let path = out.expect("validated output path");
         if let Err(e) = emit(&path, compiled.wasm()) {
             eprintln!("Cannot create {:?}: {e}", path);
@@ -112,6 +148,7 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
+        report_optimization(compiled.optimization_report(), optimization_report);
         let path = out.expect("validated output path");
         if let Err(e) = emit(&path, compiled.wasm()) {
             eprintln!("Cannot create {:?}: {e}", path);
@@ -128,6 +165,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    report_optimization(compiled.optimization_report(), optimization_report);
     if let Some(path) = out
         && let Err(e) = emit(&path, compiled.wasm())
     {

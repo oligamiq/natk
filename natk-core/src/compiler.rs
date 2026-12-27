@@ -18,6 +18,9 @@ const ENTRY: &str = "_start";
 mod host_async;
 #[path = "../../runtime/core-wasm/stdout.rs"]
 mod host_stdout;
+#[path = "optimization.rs"]
+mod optimization;
+pub use optimization::{OptimizationEvidence, OptimizationStatus};
 #[path = "stdout_effect.rs"]
 mod stdout_effect;
 #[path = "wasi_p3.rs"]
@@ -65,8 +68,12 @@ pub struct Artifact {
     wasm: Vec<u8>,
     entry_type: ScalarType,
     host: HostKind,
+    optimization: Vec<OptimizationEvidence>,
 }
 impl Artifact {
+    pub fn optimization_report(&self) -> &[OptimizationEvidence] {
+        &self.optimization
+    }
     pub fn wasm(&self) -> &[u8] {
         &self.wasm
     }
@@ -247,6 +254,10 @@ struct Body<'src, 'sig> {
     is_async: bool,
     awaiting_call: bool,
     code: Vec<I<'static>>,
+    origins: Vec<usize>,
+    next_origin: usize,
+    checked: Vec<usize>,
+    assertions: Vec<optimization::Request<'src>>,
     scratch: Option<(u32, u32)>,
     depth: u32,
     loops: Vec<u32>,
@@ -269,6 +280,10 @@ impl<'src, 'sig> Body<'src, 'sig> {
             is_async: false,
             awaiting_call: false,
             code: Vec::new(),
+            origins: Vec::new(),
+            next_origin: 0,
+            checked: Vec::new(),
+            assertions: Vec::new(),
             scratch: None,
             depth: 0,
             loops: Vec::new(),
@@ -277,6 +292,8 @@ impl<'src, 'sig> Body<'src, 'sig> {
     }
     fn push(&mut self, instr: I<'static>) {
         self.code.push(instr);
+        self.origins.push(self.next_origin);
+        self.next_origin += 1;
     }
     fn fresh_local(&mut self, ty: ScalarType) -> u32 {
         let index = self.params + self.locals.len() as u32;
@@ -506,6 +523,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
         node: &Spanned<Expr<'src>>,
         expected: Option<ScalarType>,
     ) -> CResult<ScalarType> {
+        let start = self.code.len();
         let known = self.known(node)?;
         if let (Some(actual), Some(expected)) = (known, expected) {
             require_type(node.span, actual, expected)?;
@@ -682,10 +700,25 @@ impl<'src, 'sig> Body<'src, 'sig> {
             Expr::Binary { op, lhs, rhs } => self.binary(*op, lhs, rhs, ty, node.span)?,
             _ => return fail(node.span, "unsupported expression"),
         }
+        // Only closed values with no evaluated failure/effect are folded.
+        // Keep typing/ownership diagnostics from ordinary lowering first.
+        let folded = match (ty, optimization::constant(node)) {
+            (ScalarType::U64, Some(optimization::Constant::U64(v))) => Some(I::I64Const(v as i64)),
+            (ScalarType::Bool, Some(optimization::Constant::Bool(v))) => {
+                Some(I::I32Const(i32::from(v)))
+            }
+            _ => None,
+        };
+        if let Some(instr) = folded {
+            self.code.truncate(start);
+            self.origins.truncate(start);
+            self.push(instr);
+        }
         Ok(ty)
     }
     fn trap_if(&mut self) {
         self.push(I::If(BlockType::Empty));
+        self.checked.push(self.next_origin);
         self.push(I::Unreachable);
         self.push(I::End);
     }
@@ -801,26 +834,6 @@ impl<'src, 'sig> Body<'src, 'sig> {
             _ => unreachable!(),
         });
     }
-    fn attributes(&self, attrs: &[Spanned<crate::Attribute<'src>>]) -> CResult<()> {
-        for attr in attrs {
-            if attr.value.name.value != "require" || attr.value.arguments.is_empty() {
-                return fail(
-                    attr.span,
-                    "unsupported assertion: initial target only verifies require(no_alloc, no_suspend)",
-                );
-            }
-            for arg in &attr.value.arguments {
-                if !matches!(arg.value, "no_alloc" | "no_suspend") {
-                    return fail(
-                        arg.span,
-                        "unsupported optimization assertion; not silently accepted",
-                    );
-                }
-            }
-        }
-        // Verification is whole-module and performed on the final emitted bytes.
-        Ok(())
-    }
     // returns true only when every path through this statement terminates locally.
     fn stmt(&mut self, node: &Spanned<Statement<'src>>) -> CResult<bool> {
         self.stmt_value(&node.value, node.span)
@@ -831,8 +844,14 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 attributes,
                 statement,
             } => {
-                self.attributes(attributes)?;
-                return self.stmt(statement);
+                let start = self.next_origin;
+                let result = self.stmt(statement)?;
+                self.assertions.extend(optimization::requests(
+                    attributes,
+                    start..self.next_origin,
+                    statement.span,
+                )?);
+                return Ok(result);
             }
             Statement::Let {
                 mutable,
@@ -990,18 +1009,44 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 otherwise,
             } => {
                 self.no_live_owned(span)?;
+                let start = self.code.len();
                 self.expr(condition, Some(ScalarType::Bool))?;
                 self.push(I::If(BlockType::Empty));
+                let then_start = self.code.len();
                 self.depth += 1;
                 let a = self.block(then_block, None)?;
+                let then_end = self.code.len();
+                let mut else_start = then_end;
                 let b = if let Some(otherwise) = otherwise {
                     self.push(I::Else);
+                    else_start = self.code.len();
                     self.stmt(otherwise)?
                 } else {
                     false
                 };
+                let else_end = self.code.len();
                 self.depth -= 1;
                 self.push(I::End);
+                if let Some(optimization::Constant::Bool(selected)) =
+                    optimization::constant(condition)
+                {
+                    // Retain an unconditional block to keep existing nested
+                    // break/continue label depths. Both source branches were
+                    // checked; only the actual branch is left in the artifact.
+                    let range = if selected {
+                        then_start..then_end
+                    } else {
+                        else_start..else_end
+                    };
+                    let selected_origins: Vec<_> = self.origins.drain(range.clone()).collect();
+                    let selected_code: Vec<_> = self.code.drain(range).collect();
+                    self.code.truncate(start);
+                    self.origins.truncate(start);
+                    self.push(I::Block(BlockType::Empty));
+                    self.code.extend(selected_code);
+                    self.origins.extend(selected_origins);
+                    self.push(I::End);
+                }
                 return Ok(a && b);
             }
         }
@@ -1037,24 +1082,64 @@ impl<'src, 'sig> Body<'src, 'sig> {
         self.scopes.pop();
         Ok(terminates)
     }
-    fn finish(mut self) -> wasm_encoder::Function {
+    fn compact_locals(&mut self) {
+        // Removing declarations with no remaining get/set cannot change
+        // scoped semantics. Only indices are remapped, not instruction origins.
+        let mut map = vec![None; self.locals.len()];
+        for instr in &self.code {
+            if let I::LocalGet(i) | I::LocalSet(i) | I::LocalTee(i) = instr
+                && *i >= self.params
+            {
+                map[(*i - self.params) as usize] = Some(0);
+            }
+        }
+        let mut next = self.params;
+        let mut i = 0;
+        self.locals.retain(|_| {
+            let keep = map[i].is_some();
+            if keep {
+                map[i] = Some(next);
+                next += 1;
+            }
+            i += 1;
+            keep
+        });
+        for instr in &mut self.code {
+            if let I::LocalGet(i) | I::LocalSet(i) | I::LocalTee(i) = instr
+                && *i >= self.params
+            {
+                *i = map[(*i - self.params) as usize].expect("referenced local");
+            }
+        }
+    }
+    fn finish(self) -> wasm_encoder::Function {
+        self.finish_traced().0
+    }
+    fn finish_traced(mut self) -> (wasm_encoder::Function, optimization::Trace<'src>) {
         self.push(I::End);
+        self.compact_locals();
         let mut func = wasm_encoder::Function::new_with_locals_types(self.locals);
         for instr in &self.code {
             func.instruction(instr);
         }
-        func
+        (
+            func,
+            optimization::Trace {
+                ids: self.origins,
+                checked: self.checked,
+                requests: self.assertions,
+            },
+        )
     }
 }
 fn lower_function<'src>(
     function: &Function<'src>,
     signatures: &HashMap<&'src str, Signature>,
     enums: &[EnumDef<'src>],
-) -> CResult<wasm_encoder::Function> {
+) -> CResult<(wasm_encoder::Function, optimization::Trace<'src>)> {
     let sig = &signatures[function.name.value];
     let mut body = Body::new(signatures, enums, Some(sig.result));
     body.is_async = function.is_async;
-    body.attributes(&function.attributes)?;
     body.params = sig.parameters.iter().map(|t| t.layout().len() as u32).sum();
     let mut offset = 0;
     for (index, param) in function.parameters.iter().enumerate() {
@@ -1076,7 +1161,12 @@ fn lower_function<'src>(
     body.block(&function.body, Some(sig.result))?;
     body.no_live_owned(function.body.span)?;
     body.append_owners();
-    Ok(body.finish())
+    body.assertions.extend(optimization::requests(
+        &function.attributes,
+        0..body.next_origin,
+        function.body.span,
+    )?);
+    Ok(body.finish_traced())
 }
 fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
     let mut enums: Vec<EnumDef<'_>> = Vec::new();
@@ -1222,9 +1312,12 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
     let Some(main) = sigs.get("main") else {
         return fail(module_span, "missing main: executable requires fn main()");
     };
+    let mut traces = Vec::new();
     for item in &module.items {
         if let Item::Function(function) = &item.value {
-            code.function(&lower_function(function, &sigs, &enums)?);
+            let (body, trace) = lower_function(function, &sigs, &enums)?;
+            code.function(&body);
+            traces.push((function.name.value, trace));
         }
     }
     let entry_type = main.result;
@@ -1237,10 +1330,12 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
         .section(&exports)
         .section(&code);
     let wasm = module.finish();
+    let optimization = optimization::verify(&wasm, &traces)?;
     Ok(Artifact {
         wasm,
         entry_type,
         host: HostKind::Pure,
+        optimization,
     })
 }
 pub fn compile(source: &str) -> Result<Artifact, Vec<Diagnostic>> {
@@ -1258,7 +1353,12 @@ fn compile_module(
     module: &crate::Module<'_>,
     source_len: usize,
 ) -> Result<Artifact, Vec<Diagnostic>> {
-    let artifact = match host_async::try_lower(module).or_else(|| host_stdout::try_lower(module)) {
+    // Only the bounded effect lowerers lack scope provenance; their
+    // annotations must become explicit Unknown reports, never disappear.
+    let (effect_module, opaque) = optimization::effect_source(module).map_err(|e| vec![e])?;
+    let mut artifact = match host_async::try_lower(&effect_module)
+        .or_else(|| host_stdout::try_lower(&effect_module))
+    {
         Some(x) => x,
         None => lower(module, (0..source_len).into()),
     }
@@ -1270,6 +1370,10 @@ fn compile_module(
             message,
         }]
     })?;
+    if artifact.host != HostKind::Pure {
+        artifact.optimization =
+            optimization::unknown_backend(opaque, "Core explicit-host").map_err(|e| vec![e])?;
+    }
     Ok(artifact)
 }
 

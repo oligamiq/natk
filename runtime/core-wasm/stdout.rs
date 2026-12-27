@@ -129,6 +129,7 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
                 Artifact {
                     wasm: module.finish(),
                     entry_type: ScalarType::Enum(0),
+                    optimization: Vec::new(),
                     host: HostKind::Stdout {
                         success: ok as u64,
                         residual: err as u64,

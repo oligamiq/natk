@@ -5,8 +5,12 @@ use std::fmt::Write as _;
 #[derive(Debug)]
 pub struct WasiLegacyArtifact {
     wasm: Vec<u8>,
+    optimization: Vec<OptimizationEvidence>,
 }
 impl WasiLegacyArtifact {
+    pub fn optimization_report(&self) -> &[OptimizationEvidence] {
+        &self.optimization
+    }
     pub fn wasm(&self) -> &[u8] {
         &self.wasm
     }
@@ -20,8 +24,9 @@ fn assemble(
     verify: fn(&[u8]) -> Result<(), String>,
 ) -> Result<WasiLegacyArtifact, Vec<Diagnostic>> {
     let span = (0..source.len()).into();
-    let plan = crate::modules::with_linked(source, registry, |module| {
-        stdout_effect::stdout_plan(module)
+    let (plan, opaque) = crate::modules::with_linked(source, registry, |module| {
+        let (effect, opaque) = optimization::effect_source(module).map_err(|e| vec![e])?;
+        stdout_effect::stdout_plan(&effect)
         .unwrap_or_else(|| {
             fail(
                 span,
@@ -30,7 +35,7 @@ fn assemble(
                 ),
             )
         })
-        .map_err(|e| vec![e])
+        .map(|plan|(plan,opaque)).map_err(|e| vec![e])
     })?;
     if plan.destination.is_file() && !matches!(target, "WASI P1" | "WASI P2") {
         return Err(vec![Diagnostic {
@@ -50,7 +55,8 @@ fn assemble(
     emit_template(&mut assembly, template, &plan).map_err(|message| error(message.into()))?;
     let wasm = wat::parse_str(&assembly).map_err(|e| error(e.to_string()))?;
     verify(&wasm).map_err(error)?;
-    Ok(WasiLegacyArtifact { wasm })
+    let optimization = optimization::unknown_backend(opaque, target).map_err(|e| vec![e])?;
+    Ok(WasiLegacyArtifact { wasm, optimization })
 }
 
 pub(super) fn emit_template(

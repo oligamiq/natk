@@ -760,6 +760,7 @@ fn compile_policy(function: &Function<'_>) -> CResult<TransferPolicy> {
     }
     body.block(&function.body, Some(ScalarType::U64))?;
     body.push(I::End);
+    body.compact_locals();
     let mut function = wasm_encoder::Function::new_with_locals_types(body.locals.iter().copied());
     let mut wat = String::from("(func $policy (param i64 i64) (result i64) ");
     use std::fmt::Write as _;

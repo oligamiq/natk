@@ -123,6 +123,7 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
             wasm: module.finish(),
             entry_type: ScalarType::U64,
             host: HostKind::PendingTest,
+            optimization: Vec::new(),
         })
     })())
 }

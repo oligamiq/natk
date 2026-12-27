@@ -1,0 +1,9 @@
+# Optimization assertions (SPEC-OPT-037-001..004), initial concrete Core profile
+
+1. In `compiler.rs` fold closed scalar expressions after ordinary typing/lowering. Checked u64 overflow, division by zero, trap/evaluation/order/ownership stay intact. Test final instructions and runtime results for checked arithmetic, bitwise and short-circuit, dynamic inputs, invalid types. No optimizer permission implied by assertions.
+2. Constant control flow: lower/typecheck both branches, retain only selected code, preserve nesting depth for break/continue and outer structured control; prove literal conditions and source evaluation eliminated; test retained effect and branch.
+3. In `optimization.rs` implement final-byte evidence by function and source statement span: explicit concrete function index and precise emitted instruction interval, parser read final Wasm offsets, distinguish conditional branch, computation, call/direct dispatch, memory, allocation, suspend. Scope local vs conservative transitive calls. Unsupported properties are Unknown. Hard requirement on retained or unknown is failure; expectation warning report. No claims about external JIT.
+4. Preserve existing host/native artifact contracts and reject unknown hard assertions (emit warning for unsupported expectation where source form allows). Don't confuse finite profile verification with general generic/refinement/Producer/copy optimization. Report checked property, source span, final byte range and retained witness opcode, not mere symbol absence.
+5. Verify using actual source fixtures, independently parse final module and execute. All workspace/native regression, fmt/check/clippy; commit meaningful slices and push exact SHA.
+
+Future passes follow language features and proven semantics; this is the bounded scalar specialization, not the entire language optimizer.
