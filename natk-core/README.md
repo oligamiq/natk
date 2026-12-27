@@ -509,8 +509,46 @@ finish position across all four targets. The generic driver has one live
 interest and bounded 16-byte representation, not a general async CFG,
 function-value/generic callback interface, Drop/MustSettle checker, or
 multi-operation I/O scheduler. Core output owner is terminal/consumed;
-general reopen/reuse and file/network/tasks/alloc are not yet implemented.
+general reopen/reuse and network/tasks/alloc are not yet implemented.
 The provisional explicit host declaration and policy syntax is not a
 ratification of the general public API. Target selection is explicit with
 `--target core-memoryless|wasi-p1|wasi-p2|wasi-p3`. Runtime implementation
 lives under `runtime/core-wasm` and `runtime/wasi/{p1,p2,p3}`.
+
+## File output through the same writer
+
+`examples/codes/hello-file.nk` replaces the stdout acquisition with
+`use std::fs::create;` and `let out = create("output.txt")?;`.
+The same `std::io::write_all(out, ...)` and its source transfer policy
+are used without modification.
+
+The finite file capability permits a single new basename (1–16 ASCII
+characters, no separators, "." or ".."). Creation never overwrites an
+existing object. Core requires an explicitly authorized output directory:
+
+```sh
+mkdir -p /tmp/natk-demo
+cargo run -p natk-core --example run -- examples/codes/hello-file.nk   --file-dir /tmp/natk-demo --emit-wasm /tmp/natk-file.wasm
+```
+
+For native targets, emit with `--target wasi-p1`, `wasi-p2`, or
+`wasi-p3`, then `wasmtime run --dir /tmp/natk-demo /tmp/natk-file.wasm`.
+Use a fresh output basename/directory for each invocation. P1 uses the
+first explicitly preopened descriptor (fd 3); P2/P3 require exactly one.
+P1 uses native path_open/fd_write/fd_sync/fd_close; P2 uses native
+preopens, descriptor.open-at, output-stream check-write/flush, sync and
+resource drop. P3 uses native async open-at/sync subtasks and native
+write-via-stream future completion, with callback continuation states
+and final descriptor settlement. P3 waits for outstanding open/sync to
+settle on cancellation. No Preview1 adapter or custom host dependency.
+P2/P3 reserve an explicit 4 KiB canonical transfer arena for preopen
+metadata and, on P3, optional error text. Oversized host metadata traps;
+this is a single-command bounded ABI, not a general allocator.
+The current source acquisition contract is synchronous for Core/P1/P2;
+P3 specializes this single async main with the underlying asynchronous
+acquisition and finish continuation. General effect-polymorphic file
+acquisition is not yet implemented. Core retains no guest memory.
+All native commands use fixed explicit transfer memory, not a guest
+call/spill/shadow stack. Actual I/O errors become the source terminal
+residual (native command exit 1); a partial output may remain, not
+transactional filesystem rollback. No general filesystem APIs yet.

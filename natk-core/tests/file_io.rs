@@ -88,6 +88,10 @@ fn real_native_file_targets_and_capability_errors() {
             "p2",
             natk_core::compile_wasi_p2(SOURCE).unwrap().wasm().to_vec(),
         ),
+        (
+            "p3",
+            natk_core::compile_wasi_p3(SOURCE).unwrap().wasm().to_vec(),
+        ),
     ] {
         let artifact = dir.join(format!("{target}.wasm"));
         let output = dir.join("output.txt");
@@ -114,4 +118,9 @@ fn real_native_file_targets_and_capability_errors() {
         fs::remove_file(artifact).unwrap();
     }
     fs::remove_dir(dir).unwrap();
+}
+#[test]
+fn native_preview3_has_file_capability() {
+    let art = natk_core::compile_wasi_p3(SOURCE).unwrap();
+    natk_core::verify_wasi_p3(art.wasm()).unwrap();
 }

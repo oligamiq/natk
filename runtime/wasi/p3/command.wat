@@ -5,34 +5,21 @@
 ;; Mutable globals are the explicit one-interest continuation; backpressure
 ;; protects them and the future result buffer from overlapping invocations.
 (component
-  (import "wasi:cli/types@0.3.0" (instance $types
-     (type $err (enum "io" "illegal-byte-sequence" "pipe"))
-     (export "error-code" (type (eq $err)))))
-  (alias export $types "error-code" (type $err))
-  (import "wasi:cli/stdout@0.3.0" (instance $stdout
-    (alias outer 1 $err (type $err-outer))
-    (export "error-code" (type $err-local (eq $err-outer)))
-    (type $s (stream u8))
-    (type $r (result (error $err-local)))
-    (type $f (future $r))
-    (export "write-via-stream" (func (param "data" $s) (result $f)))))
-  (alias export $stdout "write-via-stream" (func $write))
-  (type $s (stream u8))
-  (type $r (result (error $err)))
-  (type $f (future $r))
+  {{P3_ACQUISITION}}
   (type $run-result (result))
   (core module $memory-module
     (memory (export "memory") 1 1)
-    (data (i32.const 0) "{{DATA}}"))
+    (data (i32.const 0) "{{DATA}}"){{P3_FILE_MEMORY}})
   (core instance $memory-instance (instantiate $memory-module))
   (alias core export $memory-instance "memory" (core memory $mem))
   (core func $write-lower (canon lower (func $write)))
+  {{P3_FILE_LOWER}}
   (core func $stream-new (canon stream.new $s))
   (core func $stream-write (canon stream.write $s (memory $mem) async))
   (core func $stream-cancel (canon stream.cancel-write $s))
   (core func $task-cancel (canon task.cancel))
   (core func $stream-drop (canon stream.drop-writable $s))
-  (core func $future-read (canon future.read $f (memory $mem) async))
+  (core func $future-read (canon future.read $f (memory $mem) {{P3_FUTURE_OPTS}} async))
   (core func $future-drop (canon future.drop-readable $f))
   (core func $wset-new (canon waitable-set.new))
   (core func $wset-drop (canon waitable-set.drop))
@@ -43,7 +30,8 @@
   (core module $program
     (import "" "memory" (memory 1 1))
     (import "" "open-stream" (func $new (result i64)))
-    (import "" "start-write" (func $start-write (param i32) (result i32)))
+    {{P3_WRITE_IMPORT}}
+    {{P3_FILE_IMPORTS}}
     (import "" "stream-write" (func $write (param i32 i32 i32) (result i32)))
     (import "" "stream-cancel" (func $cancel-s (param i32) (result i32)))
     (import "" "task-cancel" (func $task-cancel))
@@ -63,6 +51,7 @@
     (global $phase (mut i32) (i32.const 0))
     (global $cancelled (mut i32) (i32.const 0))
     {{P3_GLOBAL}}
+    {{P3_FILE_GLOBALS}}
     {{POLICY}}
     ;; Source Result tags are resolved from its ordinary nominal Try declaration.
     ;; Only the unit-result discriminator is observable at the WASI command boundary.
@@ -81,13 +70,8 @@
       (if (global.get $set) (then (call $drop-set (global.get $set)) (global.set $set (i32.const 0))))
       (local.set $err (i32.or (i32.ne (local.get $copy) (i32.const 0))
          (i32.or {{P3_FAILED}} (i32.ne (i32.load8_u (i32.const 16)) (i32.const 0)))))
-      (global.set $phase (i32.const 0))
-      (if (global.get $cancelled)
-        (then (call $task-cancel))
-        (else
-          (call $return (i32.ne (call $source-tag (local.get $err)) (i32.const {{OK}})))))
-      (call $bp-dec)
-      (i32.const 0))
+      {{P3_FINISH}})
+    {{P3_FILE_HELPERS}}
     (func $start-future (result i32) (local $copy i32)
       (call $drop-s (global.get $stream))
       (global.set $stream (i32.const 0))
@@ -99,17 +83,7 @@
     (func $drive (param $copy i32) (param $event i32) (result i32)
       {{P3_DRIVE}})
     (func (export "run") (result i32)
-      (local $pair i64)
-      (call $bp-inc)
-      (global.set $phase (i32.const 1))
-      (global.set $sent (i32.const 0))
-      (global.set $cancelled (i32.const 0))
-      {{P3_RESET}}
-      (i32.store8 (i32.const 16) (i32.const 0))
-      (local.set $pair (call $new))
-      (global.set $stream (i32.wrap_i64 (i64.shr_u (local.get $pair) (i64.const 32))))
-      (global.set $future (call $start-write (i32.wrap_i64 (local.get $pair))))
-      (call $drive (i32.const 0) (i32.const 0)))
+      {{P3_RUN_BODY}})
     (func (export "callback") (param $event i32) (param $handle i32) (param $copy i32) (result i32)
       ;; Native cancellation: settle any active buffer transfer before dropping its
       ;; writable end, then await the host's completion future. If the future is
@@ -125,7 +99,9 @@
           (if (i32.eq (global.get $phase) (i32.const 2))
             (then
               (return (i32.or (i32.shl (global.get $set) (i32.const 4)) (i32.const 2)))))
+          {{P3_FILE_CANCEL}}
           unreachable))
+      {{P3_FILE_CALLBACK}}
       (if (i32.and (i32.eq (global.get $phase) (i32.const 1)) (i32.eq (local.get $event) (i32.const 3)))
         (then
           (if (i32.ne (local.get $handle) (global.get $stream)) (then unreachable))
@@ -141,6 +117,7 @@
     (export "memory" (memory $mem))
     (export "open-stream" (func $stream-new))
     (export "start-write" (func $write-lower))
+    {{P3_FILE_EXPORTS}}
     (export "stream-write" (func $stream-write))
     (export "stream-cancel" (func $stream-cancel))
     (export "task-cancel" (func $task-cancel))

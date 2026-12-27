@@ -1,0 +1,11 @@
+      (local $pair i64)
+      (call $bp-inc)
+      (global.set $phase (i32.const 1))
+      (global.set $sent (i32.const 0))
+      (global.set $cancelled (i32.const 0))
+      {{P3_RESET}}
+      (i32.store8 (i32.const 16) (i32.const 0))
+      (local.set $pair (call $new))
+      (global.set $stream (i32.wrap_i64 (i64.shr_u (local.get $pair) (i64.const 32))))
+      (global.set $future (call $start-write (i32.wrap_i64 (local.get $pair))))
+      (call $drive (i32.const 0) (i32.const 0))

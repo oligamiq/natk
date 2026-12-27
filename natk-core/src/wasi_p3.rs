@@ -31,13 +31,6 @@ pub fn compile_wasi_p3_with_modules(
             })
             .map_err(|e| vec![e])
     })?;
-    if plan.destination.is_file() {
-        return Err(vec![Diagnostic {
-            phase: Phase::Type,
-            span,
-            message: "selected WASI file capability backend not yet implemented".into(),
-        }]);
-    }
     let error = |message: String| {
         vec![Diagnostic {
             phase: Phase::Verify,
@@ -71,7 +64,9 @@ pub fn verify_wasi_p3(bytes: &[u8]) -> Result<(), String> {
     let mut data = 0;
     let mut modules = 0;
     let mut globals = 0;
-    let mut canon_seen = 0u16;
+    let mut canon_seen = 0u32;
+    let mut async_fs_lower = 0;
+    let mut file = false;
     let fixed_memory = |m: wasmparser::MemoryType| {
         !m.memory64
             && !m.shared
@@ -96,7 +91,9 @@ pub fn verify_wasi_p3(bytes: &[u8]) -> Result<(), String> {
             } => modules += 1,
             Payload::ComponentImportSection(s) => {
                 for i in s {
-                    imports.push(i.map_err(|e| e.to_string())?.name.name);
+                    let name = i.map_err(|e| e.to_string())?.name.name;
+                    file |= name == "wasi:filesystem/types@0.3.0";
+                    imports.push(name);
                 }
             }
             Payload::ComponentExportSection(s) => {
@@ -130,6 +127,11 @@ pub fn verify_wasi_p3(bytes: &[u8]) -> Result<(), String> {
             Payload::DataSection(s) => {
                 for d in s {
                     let d = d.map_err(|e| e.to_string())?;
+                    if data == 1 && file {
+                        wasi_legacy::verify_file_data(d)?;
+                        data += 1;
+                        continue;
+                    }
                     let DataKind::Active {
                         memory_index: 0,
                         offset_expr,
@@ -159,7 +161,7 @@ pub fn verify_wasi_p3(bytes: &[u8]) -> Result<(), String> {
                         || !g.ty.mutable
                         || !matches!(
                             r.read().map_err(|e| e.to_string())?,
-                            O::I32Const { value: 0 }
+                            O::I32Const { value } if value == 0 || (file && globals == 0 && value == 4096)
                         )
                         || !matches!(r.read().map_err(|e| e.to_string())?, O::End)
                         || !r.eof()
@@ -178,7 +180,37 @@ pub fn verify_wasi_p3(bytes: &[u8]) -> Result<(), String> {
                         C::StreamCancelWrite { async_: false, .. } => 3,
                         C::TaskCancel => 4,
                         C::StreamDropWritable { .. } => 5,
-                        C::FutureRead { options, .. } if async_memory(&options) => 6,
+                        C::FutureRead { options, .. }
+                            if async_memory(&options)
+                                || file
+                                    && matches!(
+                                        &*options,
+                                        [Opt::Memory(_), Opt::Realloc(_), Opt::UTF8, Opt::Async]
+                                    ) =>
+                        {
+                            6
+                        }
+                        C::Lower { options, .. }
+                            if file
+                                && matches!(
+                                    &*options,
+                                    [Opt::Memory(_), Opt::Realloc(_), Opt::UTF8]
+                                ) =>
+                        {
+                            15
+                        }
+                        C::Lower { options, .. }
+                            if file
+                                && matches!(
+                                    &*options,
+                                    [Opt::Memory(_), Opt::Realloc(_), Opt::UTF8, Opt::Async]
+                                ) =>
+                        {
+                            async_fs_lower += 1;
+                            continue;
+                        }
+                        C::ResourceDrop { .. } if file => 16,
+                        C::SubtaskDrop if file => 17,
                         C::FutureDropReadable { .. } => 7,
                         C::WaitableSetNew => 8,
                         C::WaitableSetDrop => 9,
@@ -225,6 +257,19 @@ pub fn verify_wasi_p3(bytes: &[u8]) -> Result<(), String> {
                         }
                         O::I32Store8 { memarg }
                             if prev == 2 && memarg.offset == 0 && memarg.memory == 0 =>
+                        {
+                            0
+                        }
+                        O::I32Load { .. }
+                        | O::I32Load8U { .. }
+                        | O::I32Store { .. }
+                        | O::I32Store8 { .. }
+                        | O::I32Mul
+                        | O::I32GtU
+                        | O::I32LtU
+                        | O::Block { .. }
+                        | O::BrIf { .. }
+                            if file =>
                         {
                             0
                         }
@@ -282,7 +327,8 @@ pub fn verify_wasi_p3(bytes: &[u8]) -> Result<(), String> {
                     let e = e.map_err(|e| e.to_string())?;
                     if !matches!(
                         (e.name, e.kind),
-                        ("memory", ExternalKind::Memory) | ("run" | "callback", ExternalKind::Func)
+                        ("memory", ExternalKind::Memory)
+                            | ("run" | "callback" | "realloc", ExternalKind::Func)
                     ) {
                         return Err("unexpected core export".into());
                     }
@@ -297,31 +343,47 @@ pub fn verify_wasi_p3(bytes: &[u8]) -> Result<(), String> {
             _ => {}
         }
     }
-    if imports != ["wasi:cli/types@0.3.0", "wasi:cli/stdout@0.3.0"]
+    let expected_imports = if file {
+        vec![
+            "wasi:filesystem/types@0.3.0",
+            "wasi:filesystem/preopens@0.3.0",
+        ]
+    } else {
+        vec!["wasi:cli/types@0.3.0", "wasi:cli/stdout@0.3.0"]
+    };
+    let mut expected_core = vec!["memory", "open-stream", "start-write"];
+    if file {
+        expected_core.extend([
+            "dirs",
+            "file-open",
+            "file-sync",
+            "desc-drop",
+            "subtask-drop",
+        ]);
+    }
+    expected_core.extend([
+        "stream-write",
+        "stream-cancel",
+        "task-cancel",
+        "stream-drop",
+        "future-read",
+        "future-drop",
+        "waitable-new",
+        "waitable-drop",
+        "join",
+        "task-return",
+        "backpressure-inc",
+        "backpressure-dec",
+    ]);
+    if imports != expected_imports
         || exports != ["wasi:cli/run@0.3.0"]
-        || core_imports
-            != [
-                "memory",
-                "open-stream",
-                "start-write",
-                "stream-write",
-                "stream-cancel",
-                "task-cancel",
-                "stream-drop",
-                "future-read",
-                "future-drop",
-                "waitable-new",
-                "waitable-drop",
-                "join",
-                "task-return",
-                "backpressure-inc",
-                "backpressure-dec",
-            ]
+        || core_imports != expected_core
         || modules != 2
         || memory != 1
-        || data != 1
-        || globals != 7
-        || canon_seen != 0x7fff
+        || data != if file { 2 } else { 1 }
+        || globals != if file { 11 } else { 7 }
+        || canon_seen != if file { 0x3ffff } else { 0x7fff }
+        || async_fs_lower != if file { 2 } else { 0 }
     {
         return Err("unexpected native P3 command layout".into());
     }

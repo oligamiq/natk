@@ -1,0 +1,10 @@
+      (if (i32.and (i32.or (i32.eq (global.get $phase) (i32.const 3)) (i32.eq (global.get $phase) (i32.const 4))) (i32.eq (local.get $event) (i32.const 1)))
+        (then
+          (if (i32.ne (local.get $handle) (global.get $subtask)) (then unreachable))
+          (if (i32.lt_u (local.get $copy) (i32.const 2))
+            (then (return (i32.or (i32.shl (global.get $set) (i32.const 4)) (i32.const 2)))))
+          (call $join (local.get $handle) (i32.const 0))
+          (call $subtask-drop (local.get $handle))
+          (global.set $subtask (i32.const 0))
+          (if (i32.ne (local.get $copy) (i32.const 2)) (then unreachable))
+          (if (i32.eq (global.get $phase) (i32.const 3)) (then (return (call $opened))) (else (return (call $synced))))))

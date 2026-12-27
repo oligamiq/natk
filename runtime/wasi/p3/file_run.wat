@@ -1,0 +1,26 @@
+      (local $list i32) (local $count i32) (local $index i32)
+      (call $bp-inc)
+      (global.set $sent (i32.const 0))
+      (global.set $cancelled (i32.const 0))
+      {{P3_RESET}}
+      (call $dirs (i32.const 160))
+      (local.set $list (i32.load (i32.const 160)))
+      (local.set $count (i32.load (i32.const 164)))
+      (if (i32.ne (local.get $count) (i32.const 1))
+        (then
+          (block $done (loop $next
+            (br_if $done (i32.eq (local.get $index) (local.get $count)))
+            (call $desc-drop (i32.load (i32.add (local.get $list) (i32.mul (local.get $index) (i32.const 12)))))
+            (local.set $index (i32.add (local.get $index) (i32.const 1)))
+            (br $next)))
+          (return (call $terminal (i32.const 1)))))
+      (global.set $dir (i32.load (local.get $list)))
+      ;; Async canonical packed open arguments, stable until subtask start.
+      (i32.store (i32.const 192) (global.get $dir))
+      (i32.store8 (i32.const 196) (i32.const 0))
+      (i32.store (i32.const 200) (i32.const 128))
+      (i32.store (i32.const 204) (i32.const {{PATH_LEN}}))
+      (i32.store8 (i32.const 208) (i32.const 5))
+      (i32.store8 (i32.const 209) (i32.const 2))
+      (global.set $phase (i32.const 3))
+      (call $start-subtask (call $file-open (i32.const 192) (i32.const 176)))

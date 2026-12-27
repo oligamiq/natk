@@ -1,0 +1,15 @@
+  (import "wasi:cli/types@0.3.0" (instance $types
+     (type $err (enum "io" "illegal-byte-sequence" "pipe"))
+     (export "error-code" (type (eq $err)))))
+  (alias export $types "error-code" (type $err))
+  (import "wasi:cli/stdout@0.3.0" (instance $stdout
+    (alias outer 1 $err (type $err-outer))
+    (export "error-code" (type $err-local (eq $err-outer)))
+    (type $s (stream u8))
+    (type $r (result (error $err-local)))
+    (type $f (future $r))
+    (export "write-via-stream" (func (param "data" $s) (result $f)))))
+  (alias export $stdout "write-via-stream" (func $write))
+  (type $s (stream u8))
+  (type $r (result (error $err)))
+  (type $f (future $r))
