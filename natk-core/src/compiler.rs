@@ -23,7 +23,9 @@ mod wasi_p3;
 pub use host_async::AsyncReport;
 #[path = "wasi_legacy.rs"]
 mod wasi_legacy;
-pub use wasi_legacy::{WasiLegacyArtifact, compile_wasi_p1, verify_wasi_p1};
+pub use wasi_legacy::{
+    WasiLegacyArtifact, compile_wasi_p1, compile_wasi_p2, verify_wasi_p1, verify_wasi_p2,
+};
 pub use wasi_p3::{WasiP3Artifact, compile_wasi_p3, verify_wasi_p3};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HostKind {

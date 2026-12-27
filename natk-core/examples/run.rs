@@ -1,5 +1,5 @@
 //! Compile strict memoryless Core Wasm and drive the entry and explicit host interests.
-use natk_core::{Value, compile, compile_wasi_p1, compile_wasi_p3, execute};
+use natk_core::{Value, compile, compile_wasi_p1, compile_wasi_p2, compile_wasi_p3, execute};
 use std::{env, fs, path::Path, process::ExitCode};
 
 fn emit(path: &Path, wasm: &[u8]) -> std::io::Result<()> {
@@ -23,7 +23,7 @@ fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
     let Some(source_path) = args.next() else {
         eprintln!(
-            "Usage: cargo run -p natk-core --example run -- <source.nk> [--target core-memoryless|wasi-p1|wasi-p3] [--emit-wasm <file.wasm>]"
+            "Usage: cargo run -p natk-core --example run -- <source.nk> [--target core-memoryless|wasi-p1|wasi-p2|wasi-p3] [--emit-wasm <file.wasm>]"
         );
         return ExitCode::from(2);
     };
@@ -38,10 +38,14 @@ fn main() -> ExitCode {
             out = Some(std::path::PathBuf::from(path));
         } else if flag == "--target" && target.is_none() {
             let Some(value) = args.next() else {
-                eprintln!("--target requires core-memoryless, wasi-p1 or wasi-p3");
+                eprintln!("--target requires core-memoryless, wasi-p1, wasi-p2 or wasi-p3");
                 return ExitCode::from(2);
             };
-            if value != "core-memoryless" && value != "wasi-p1" && value != "wasi-p3" {
+            if value != "core-memoryless"
+                && value != "wasi-p1"
+                && value != "wasi-p2"
+                && value != "wasi-p3"
+            {
                 eprintln!("unsupported target");
                 return ExitCode::from(2);
             }
@@ -53,7 +57,8 @@ fn main() -> ExitCode {
     }
     let p3 = target.as_deref().is_some_and(|value| value == "wasi-p3");
     let p1 = target.as_deref().is_some_and(|value| value == "wasi-p1");
-    if (p1 || p3) && out.is_none() {
+    let p2 = target.as_deref().is_some_and(|value| value == "wasi-p2");
+    if (p1 || p2 || p3) && out.is_none() {
         eprintln!(
             "WASI target requires --emit-wasm; run the emitted artifact with wasmtime run <file>"
         );
@@ -66,8 +71,12 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if p1 {
-        let compiled = match compile_wasi_p1(&source) {
+    if p1 || p2 {
+        let compiled = match if p1 {
+            compile_wasi_p1(&source)
+        } else {
+            compile_wasi_p2(&source)
+        } {
             Ok(artifact) => artifact,
             Err(errors) => {
                 report(errors);

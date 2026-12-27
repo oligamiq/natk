@@ -38,12 +38,23 @@ fn assemble(
         }]
     };
     let mut assembly = String::with_capacity(template.len() + 48);
+    emit_template(&mut assembly, template, &plan).map_err(|message| error(message.into()))?;
+    let wasm = wat::parse_str(&assembly).map_err(|e| error(e.to_string()))?;
+    verify(&wasm).map_err(error)?;
+    Ok(WasiLegacyArtifact { wasm })
+}
+
+fn emit_template(
+    assembly: &mut String,
+    template: &str,
+    plan: &host_stdout::StdoutPlan,
+) -> Result<(), &'static str> {
     let mut rest = template;
     while let Some((prefix, tail)) = rest.split_once("{{") {
         assembly.push_str(prefix);
         let (key, next) = tail
             .split_once("}}")
-            .ok_or_else(|| error("unterminated lowering substitution".into()))?;
+            .ok_or("unterminated lowering substitution")?;
         match key {
             "DATA" => {
                 for byte in &plan.bytes[..plan.len] {
@@ -53,14 +64,16 @@ fn assemble(
             "LEN" => write!(assembly, "{}", plan.len).expect("String write"),
             "OK" => write!(assembly, "{}", plan.ok).expect("String write"),
             "ERR" => write!(assembly, "{}", plan.err).expect("String write"),
-            _ => return Err(error("unknown lowering substitution".into())),
+            "P2_WRITE_BODY" if plan.len == 0 => assembly.push_str("(i32.const 0)"),
+            "P2_WRITE_BODY" => {
+                emit_template(assembly, include_str!("wasi_p2_write_body.wat"), plan)?
+            }
+            _ => return Err("unknown lowering substitution"),
         }
         rest = next;
     }
     assembly.push_str(rest);
-    let wasm = wat::parse_str(&assembly).map_err(|e| error(e.to_string()))?;
-    verify(&wasm).map_err(error)?;
-    Ok(WasiLegacyArtifact { wasm })
+    Ok(())
 }
 
 pub fn compile_wasi_p1(source: &str) -> Result<WasiLegacyArtifact, Vec<Diagnostic>> {
@@ -228,6 +241,194 @@ fn verify_data(d: wasmparser::Data<'_>) -> Result<(), String> {
         || std::str::from_utf8(d.data).is_err()
     {
         return Err("unexpected bounded UTF-8 transfer bytes".into());
+    }
+    Ok(())
+}
+
+pub fn compile_wasi_p2(source: &str) -> Result<WasiLegacyArtifact, Vec<Diagnostic>> {
+    assemble(
+        source,
+        include_str!("wasi_p2_command.wat"),
+        "WASI P2",
+        verify_wasi_p2,
+    )
+}
+pub fn verify_wasi_p2(bytes: &[u8]) -> Result<(), String> {
+    use wasmparser::{
+        CanonicalFunction as C, CanonicalOption as Opt, Encoding, ExternalKind, Operator as O,
+        Payload, TypeRef, ValType as V,
+    };
+    wasmparser::Validator::new()
+        .validate_all(bytes)
+        .map_err(|e| e.to_string())?;
+    let mut imports = Vec::new();
+    let mut exports = Vec::new();
+    let mut core_imports = Vec::new();
+    let mut memory = 0;
+    let mut data = 0;
+    let mut modules = 0;
+    let mut drops = Vec::new();
+    let mut plain_lower = 0;
+    let mut memory_lower = 0;
+    let mut lift = 0;
+    for section in wasmparser::Parser::new(0).parse_all(bytes) {
+        match section.map_err(|e| e.to_string())? {
+            Payload::Version {
+                encoding: Encoding::Component,
+                ..
+            } => {}
+            Payload::Version {
+                encoding: Encoding::Module,
+                ..
+            } => modules += 1,
+            Payload::ComponentImportSection(s) => {
+                for i in s {
+                    imports.push(i.map_err(|e| e.to_string())?.name.name);
+                }
+            }
+            Payload::ComponentExportSection(s) => {
+                for e in s {
+                    exports.push(e.map_err(|e| e.to_string())?.name.name);
+                }
+            }
+            Payload::MemorySection(s) => {
+                for m in s {
+                    if !fixed_memory(m.map_err(|e| e.to_string())?) {
+                        return Err("P2 transfer memory not fixed".into());
+                    }
+                    memory += 1;
+                }
+            }
+            Payload::DataSection(s) => {
+                for d in s {
+                    verify_data(d.map_err(|e| e.to_string())?)?;
+                    data += 1;
+                }
+            }
+            Payload::ImportSection(s) => {
+                for i in s.into_imports() {
+                    let i = i.map_err(|e| e.to_string())?;
+                    if !i.module.is_empty()
+                        || !match i.ty {
+                            TypeRef::Memory(m) => i.name == "memory" && fixed_memory(m),
+                            TypeRef::Func(_) => i.name != "memory",
+                            _ => false,
+                        }
+                    {
+                        return Err("unexpected core import".into());
+                    }
+                    core_imports.push(i.name);
+                }
+            }
+            Payload::ComponentCanonicalSection(s) => {
+                for c in s {
+                    match c.map_err(|e| e.to_string())? {
+                        C::Lower { options, .. } if options.is_empty() => plain_lower += 1,
+                        C::Lower { options, .. } if matches!(&*options, [Opt::Memory(_)]) => {
+                            memory_lower += 1
+                        }
+                        C::ResourceDrop { resource } => {
+                            if drops.contains(&resource) {
+                                return Err("duplicate P2 resource drop".into());
+                            }
+                            drops.push(resource);
+                        }
+                        C::Lift { options, .. } if options.is_empty() => lift += 1,
+                        other => {
+                            return Err(format!("unverified P2 canonical operation: {other:?}"));
+                        }
+                    }
+                }
+            }
+            Payload::ExportSection(s) => {
+                for e in s {
+                    let e = e.map_err(|e| e.to_string())?;
+                    if !matches!(
+                        (e.name, e.kind),
+                        ("memory", ExternalKind::Memory) | ("run", ExternalKind::Func)
+                    ) {
+                        return Err("unexpected P2 core export".into());
+                    }
+                }
+            }
+            Payload::CodeSectionEntry(body) => {
+                for local in body.get_locals_reader().map_err(|e| e.to_string())? {
+                    if !matches!(local.map_err(|e| e.to_string())?.1, V::I32 | V::I64) {
+                        return Err("unexpected P2 local".into());
+                    }
+                }
+                for op in body.get_operators_reader().map_err(|e| e.to_string())? {
+                    match op.map_err(|e| e.to_string())? {
+                        O::I32Const { .. }
+                        | O::LocalGet { .. }
+                        | O::LocalSet { .. }
+                        | O::Call { .. }
+                        | O::I32Eq
+                        | O::I32Eqz
+                        | O::I32Ne
+                        | O::I32Sub
+                        | O::I32Add
+                        | O::I64Eqz
+                        | O::I64LtU
+                        | O::I64ExtendI32U
+                        | O::I32WrapI64
+                        | O::I32Load { .. }
+                        | O::I32Load8U { .. }
+                        | O::I64Load { .. }
+                        | O::Drop
+                        | O::Br { .. }
+                        | O::BrIf { .. }
+                        | O::Block { .. }
+                        | O::Loop { .. }
+                        | O::If { .. }
+                        | O::Else
+                        | O::End
+                        | O::Return
+                        | O::Unreachable => {}
+                        other => return Err(format!("unverified P2 op {other:?}")),
+                    }
+                }
+            }
+            Payload::StartSection { .. }
+            | Payload::ComponentStartSection { .. }
+            | Payload::GlobalSection(_)
+            | Payload::TableSection(_)
+            | Payload::ElementSection(_)
+            | Payload::TagSection(_)
+            | Payload::ComponentSection { .. } => return Err("unexpected P2 section".into()),
+            _ => {}
+        }
+    }
+    if imports
+        != [
+            "wasi:io/error@0.2.12",
+            "wasi:io/poll@0.2.12",
+            "wasi:io/streams@0.2.12",
+            "wasi:cli/stdout@0.2.12",
+        ]
+        || exports != ["wasi:cli/run@0.2.12"]
+        || core_imports
+            != [
+                "memory",
+                "get",
+                "check",
+                "write",
+                "flush",
+                "subscribe",
+                "block",
+                "error-drop",
+                "pollable-drop",
+                "stream-drop",
+            ]
+        || modules != 2
+        || memory != 1
+        || data != 1
+        || drops.len() != 3
+        || plain_lower != 3
+        || memory_lower != 3
+        || lift != 1
+    {
+        return Err("unexpected native P2 command layout".into());
     }
     Ok(())
 }

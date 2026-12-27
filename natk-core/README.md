@@ -386,3 +386,52 @@ Controlled guest-host tests exercise partial writes, readiness, zero and errno;
 the external Wasmtime test covers actual output and /dev/full failure.
 Official snapshot ABI: [WASI snapshot-01 WITX](https://github.com/WebAssembly/WASI/blob/snapshot-01/phases/snapshot/witx/wasi_snapshot_preview1.witx),
 [typenames/layout](https://github.com/WebAssembly/WASI/blob/snapshot-01/phases/snapshot/witx/typenames.witx).
+
+## WASI Preview 2 command profile (0.2.12)
+
+```sh
+cargo run --offline --locked -p natk-core --example run -- examples/codes/hello-world.nk --target wasi-p2 --emit-wasm target/hello-p2.wasm
+wasm-tools component wit target/hello-p2.wasm
+wasmtime run target/hello-p2.wasm
+```
+
+`compile_wasi_p2` emits a **native** standard Component Model command,
+not a Preview1 module or adapter. Pinned stable 0.2.12 interfaces match
+the installed Wasmtime 49 runtime: `wasi:io/error`, `wasi:io/poll`,
+`wasi:io/streams`, `wasi:cli/stdout`, and `wasi:cli/run`.
+The source stdout owner is acquired using get-stdout; each write is limited
+to the actual check-write permit. A zero permit subscribes, blocks on the
+pollable, drops the child resource, and rechecks. A repeated false-ready
+notification violates the stream contract: the lowering settles outstanding
+writes via blocking-flush and returns failure, not a busy loop. Chunks are
+advanced only on successful write; blocking-flush confirms completion before
+successful stream drop. Closed/last-operation-failed residuals propagate to
+the nominal source Result and command error, and any uniquely owned error
+resource is dropped once. Every acquired pollable is dropped before its
+stream. Empty known input is specialized to a ready unit result with no
+write, permit, poll or flush calls. The P2 API cannot guarantee an exact
+externally committed byte count on failure; this restricted source propagates
+the unobservable error payload to the command boundary, without fabricating
+progress.
+
+This command uses a synchronous P2 command lift and native resource
+readiness APIs, not P3 callbacks or a general source-level async scheduler.
+The explicit one fixed-page buffer holds UTF-8 bytes at 0..16 and canonical
+result area at 16..32. Source validation/finite representation are shared
+with the other targets; no implicit allocator, guest shadow/call/spill stack,
+memory growth, or P1 host imports. External forced host cancellation and
+general multiplexed async operations remain outside this single-operation
+implementation. The existing Core and P3 targets retain their distinct
+semantics/ABI. Unsupported source is diagnosed, never silently switched to
+another target.
+
+Tests run the actual nested guest core module with controlled canonical
+functions to force permit chunks, readiness/block and resource drops,
+write/check/flush errors and closed cases; actual stock Wasmtime tests
+confirm output, changed UTF-8, empty, escaped bytes and /dev/full failure.
+Official [WASI 0.2.12 streams](https://github.com/WebAssembly/WASI/blob/v0.2.12/proposals/io/wit/streams.wit),
+[poll](https://github.com/WebAssembly/WASI/blob/v0.2.12/proposals/io/wit/poll.wit),
+[stdio](https://github.com/WebAssembly/WASI/blob/v0.2.12/proposals/cli/wit/stdio.wit),
+[run](https://github.com/WebAssembly/WASI/blob/v0.2.12/proposals/cli/wit/run.wit).
+Run external P1/P2 tests with `cargo test --offline --locked -p natk-core
+--test wasi_p1 --test wasi_p2 -- --ignored`.
