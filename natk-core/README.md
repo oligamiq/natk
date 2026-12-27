@@ -359,3 +359,30 @@ General async functions, multi-I/O/join/select, dynamic strings, other WASI
 interfaces and arbitrary P3 program shapes are still unsupported by this
 initial target. An unsupported source receives a diagnostic; no silent
 fallback to the custom Core ABI.
+
+## WASI Preview 1 command profile
+
+```sh
+cargo run --offline --locked -p natk-core --example run -- examples/codes/hello-world.nk --target wasi-p1 --emit-wasm target/hello-p1.wasm
+wasmtime run target/hello-p1.wasm
+```
+
+`compile_wasi_p1` emits standard Core Wasm importing only
+`wasi_snapshot_preview1.fd_write`, `poll_oneoff` and `proc_exit`.
+The `_start` export returns normally on success; the source's nominal Try
+residual maps to a nonzero process exit. The same validated bounded UTF-8
+source plan is used. One fixed memory page contains source bytes (0..16),
+ciovec (16..24), nwritten (24..28), subscription (32..80), event (80..112)
+and nevents (112..116). No memory growth, guest allocator, shadow/call/spill
+stack or P2/P3 shim. Writes advance by actual successful nwritten, reject
+zero/oversized progress and errno. AGAIN invokes a real fd-write subscription
+and poll_oneoff; one further AGAIN without progress is an error rather than
+spinning. A valid write resets the retry bound. P1 has no separate fallible
+stdout acquisition; fd 1 is the standard CLI capability. This is the
+blocking P1 command ABI for one source-level operation, not a general
+multiplexed async scheduler. No invented confirmed byte count on error;
+the restricted command only exposes success/failure at the exit boundary.
+Controlled guest-host tests exercise partial writes, readiness, zero and errno;
+the external Wasmtime test covers actual output and /dev/full failure.
+Official snapshot ABI: [WASI snapshot-01 WITX](https://github.com/WebAssembly/WASI/blob/snapshot-01/phases/snapshot/witx/wasi_snapshot_preview1.witx),
+[typenames/layout](https://github.com/WebAssembly/WASI/blob/snapshot-01/phases/snapshot/witx/typenames.witx).

@@ -7,8 +7,9 @@ mod parser;
 
 pub use ast::*;
 pub use compiler::{
-    Artifact, AsyncReport, ScalarType, Value, WasiP3Artifact, compile, compile_wasi_p3, execute,
-    execute_with_output, execute_with_report, verify_artifact, verify_memoryless, verify_wasi_p3,
+    Artifact, AsyncReport, ScalarType, Value, WasiLegacyArtifact, WasiP3Artifact, compile,
+    compile_wasi_p1, compile_wasi_p3, execute, execute_with_output, execute_with_report,
+    verify_artifact, verify_memoryless, verify_wasi_p1, verify_wasi_p3,
 };
 pub use lexer::{Token, lex};
 pub use parser::parse;
