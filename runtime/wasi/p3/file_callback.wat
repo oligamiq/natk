@@ -7,4 +7,4 @@
           (call $subtask-drop (local.get $handle))
           (global.set $subtask (i32.const 0))
           (if (i32.ne (local.get $copy) (i32.const 2)) (then unreachable))
-          (if (i32.eq (global.get $phase) (i32.const 3)) (then (return (call $opened))) (else (return (call $synced))))))
+          (if (i32.eq (global.get $phase) (i32.const 3)) (then (return (call $opened (global.get $dir) (global.get $cancelled)))) (else (return (call $synced (global.get $fd) (global.get $cancelled)))))))

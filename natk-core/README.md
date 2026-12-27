@@ -1037,3 +1037,68 @@ was rejected by all three without publishing output. This establishes
 self-hosting for the implemented synchronous Core bootstrap subset;
 it does not establish full-language, WASI-target, async-runtime or
 optimization-specification coverage.
+
+### Async optimization of the current Rust bootstrap targets
+
+The compiler distinguishes a statically proven Ready operation from a
+genuine Pending interest. A closed scalar Ready call chain can be
+specialized away after the ordinary type/ownership checks. The finite
+evaluator accepts only ordinary source scalar functions and explicit
+await; unsupported effects, traps and evaluation-budget exhaustion
+retain the original code. A typed test Pending operation inside a
+provably excluded branch is never executed; a surviving Pending origin
+cannot be emitted by the pure backend as a fake Ready result.
+
+For the strict Core stdout target, the empty-source operation has a
+separate verified Ready-only ABI: `open`, `finish_empty` and an ordinary
+Result return. It retains capability acquisition, cancellation, the
+source transfer policy and settlement, without a worker, continuation
+token, Pending-state test, or resume import/export. Whole-module
+`no_suspend`, `async_suspend`, `async_save`, `async_restore` and
+`async_state_transition` can be verified for that artifact. Host
+allocation remains Unknown where the concrete runtime contract does not
+prove its absence.
+
+The initial general Pending scalar slice accepts a single top-level
+`let ... = await test::pending_once(...)` in a straight-line `u64`
+main. Backwards liveness identifies values read after the suspension,
+killing the previous value on overwrite. The entry returns status,
+token and at most 16 live scalar values; resume receives the same
+token/values from an explicitly bounded host continuation record. Dead
+values are not saved. Their initializer evaluation (including possible
+checked traps) is not silently discarded. Runtime reports count saved
+and restored scalar lanes and actual Pending/register/recheck/resume
+events; final-byte evidence identifies actual save and restore loads.
+This is not yet arbitrary multi-await or owner-bearing continuation
+lowering.
+
+Native WASI P3 retains the actual stream/future and asynchronous file
+subtask protocol. Stream/future handles, sent progress, failure and file
+descriptor stay in ordinary scalar parameters/locals through a Ready
+path; only canonical Pending paths store the needed continuation values
+and nonzero phase before joining the waitable. Callback phase loads and
+nonzero phase stores in final emitted bytes are the save/restore/state
+transition witnesses, not the existence of unrelated globals. Forced
+canonical callbacks test Ready, partial progress, Pending, cancellation,
+and exact resource settlement on actual generated core modules. The
+standard command also runs with stock Wasmtime. The emitted command is
+larger in bytes (stdout 2,276 to 2,712 bytes in the measured example);
+the optimization targets runtime Ready-path state traffic, not an
+unconditional code-size or machine-register guarantee.
+
+The explicit synchronous input/storage backing target now analyzes the
+final direct-call graph under the independently checked exact host ABI.
+It distinguishes a reachable semantic block allocation from structural
+guest memory absence and proves no suspension for its synchronous
+backing primitives. Unverified external host effects, unresolved
+source scope and unsupported optimizations remain Unknown; hard
+requirements fail and expectations report the status without granting
+permission to alter program semantics.
+
+These changes concern currently executable Rust bootstrap profiles.
+The Natk-written self-hosting compiler remains a synchronous Core
+subset with its independently verified fixed point. Full async
+composition, generalized MustSettle/ownership across arbitrary
+suspension, generic/refinement specialization, full target-specific
+source provenance and the entire ratified optimization system remain
+separate unfinished work.

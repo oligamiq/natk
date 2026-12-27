@@ -51,38 +51,196 @@ pub(super) fn constant(expr: &Spanned<Expr<'_>>) -> Option<Constant> {
                 return Some(Bool(true));
             }
             let b = constant(rhs)?;
-            match (a, b) {
-                (U64(a), U64(b)) => match op {
-                    Add => a.checked_add(b).map(U64),
-                    Sub => a.checked_sub(b).map(U64),
-                    Mul => a.checked_mul(b).map(U64),
-                    Div => a.checked_div(b).map(U64),
-                    Rem => a.checked_rem(b).map(U64),
-                    Shl => Some(U64(a.wrapping_shl(b as u32))),
-                    Shr => Some(U64(a.wrapping_shr(b as u32))),
-                    BitAnd => Some(U64(a & b)),
-                    BitOr => Some(U64(a | b)),
-                    BitXor => Some(U64(a ^ b)),
-                    Eq => Some(Bool(a == b)),
-                    Ne => Some(Bool(a != b)),
-                    Lt => Some(Bool(a < b)),
-                    Le => Some(Bool(a <= b)),
-                    Gt => Some(Bool(a > b)),
-                    Ge => Some(Bool(a >= b)),
-                    _ => None,
-                },
-                (Bool(a), Bool(b)) => match op {
-                    Eq => Some(Bool(a == b)),
-                    Ne => Some(Bool(a != b)),
-                    And => Some(Bool(a && b)),
-                    Or => Some(Bool(a || b)),
-                    _ => None,
-                },
-                _ => None,
-            }
+            checked_binary(*op, a, b)
         }
         _ => None,
     }
+}
+
+// Evaluate only finite closed scalar computations. This is not execution of
+// an async driver: reaching a host/opaque call, unsupported statement, loan,
+// resource, trap or budget limit aborts the optimization. All source paths
+// must still pass the ordinary type and ownership checker in lower().
+fn checked_binary(op: BinaryOp, a: Constant, b: Constant) -> Option<Constant> {
+    use BinaryOp::*;
+    use Constant::*;
+    match (a, b) {
+        (U64(a), U64(b)) => match op {
+            Add => a.checked_add(b).map(U64),
+            Sub => a.checked_sub(b).map(U64),
+            Mul => a.checked_mul(b).map(U64),
+            Div => a.checked_div(b).map(U64),
+            Rem => a.checked_rem(b).map(U64),
+            Shl => Some(U64(a.wrapping_shl(b as u32))),
+            Shr => Some(U64(a.wrapping_shr(b as u32))),
+            BitAnd => Some(U64(a & b)),
+            BitOr => Some(U64(a | b)),
+            BitXor => Some(U64(a ^ b)),
+            Eq => Some(Bool(a == b)),
+            Ne => Some(Bool(a != b)),
+            Lt => Some(Bool(a < b)),
+            Le => Some(Bool(a <= b)),
+            Gt => Some(Bool(a > b)),
+            Ge => Some(Bool(a >= b)),
+            _ => None,
+        },
+        (Bool(a), Bool(b)) => match op {
+            Eq => Some(Bool(a == b)),
+            Ne => Some(Bool(a != b)),
+            And => Some(Bool(a && b)),
+            Or => Some(Bool(a || b)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+// A bounded concrete ready specialization. The user-selected async operation
+// executes no body until its explicit await. This pass removes the call only
+// when the actual awaited body reduces to a scalar and no suspend/effect/trap
+// is encountered. The normal lowered bodies remain independently verified.
+pub(super) fn ready_constant<'src>(
+    expr: &Spanned<Expr<'src>>,
+    functions: &HashMap<&'src str, &Function<'src>>,
+) -> Option<Constant> {
+    if !matches!(
+        &expr.value,
+        Expr::Unary {
+            op: UnaryOp::Await,
+            ..
+        }
+    ) {
+        return None;
+    }
+    let mut fuel = 256;
+    eval_ready(expr, &HashMap::new(), functions, &mut fuel, 0)
+}
+fn eval_ready<'src>(
+    expr: &Spanned<Expr<'src>>,
+    env: &HashMap<&'src str, Constant>,
+    functions: &HashMap<&'src str, &Function<'src>>,
+    fuel: &mut usize,
+    depth: usize,
+) -> Option<Constant> {
+    if *fuel == 0 || depth >= 32 {
+        return None;
+    }
+    *fuel -= 1;
+    use Constant::*;
+    match &expr.value {
+        Expr::Number(_) | Expr::Bool(_) => constant(expr),
+        Expr::Name(name) => env.get(name).copied(),
+        Expr::Group(e) => eval_ready(e, env, functions, fuel, depth + 1),
+        Expr::Member { .. } | Expr::Index { .. } => constant(expr),
+        Expr::Unary {
+            op: UnaryOp::Await,
+            operand,
+        } => eval_ready_call(operand, true, env, functions, fuel, depth + 1),
+        Expr::Unary { op, operand } => {
+            match (op, eval_ready(operand, env, functions, fuel, depth + 1)?) {
+                (UnaryOp::Not, Bool(v)) => Some(Bool(!v)),
+                (UnaryOp::Not | UnaryOp::BitNot, U64(v)) => Some(U64(!v)),
+                (UnaryOp::Neg, U64(0)) => Some(U64(0)),
+                _ => None,
+            }
+        }
+        Expr::Binary { op, lhs, rhs } => {
+            let a = eval_ready(lhs, env, functions, fuel, depth + 1)?;
+            if (*op, a) == (BinaryOp::And, Bool(false)) {
+                return Some(Bool(false));
+            }
+            if (*op, a) == (BinaryOp::Or, Bool(true)) {
+                return Some(Bool(true));
+            }
+            let b = eval_ready(rhs, env, functions, fuel, depth + 1)?;
+            checked_binary(*op, a, b)
+        }
+        Expr::Call { .. } => eval_ready_call(expr, false, env, functions, fuel, depth + 1),
+        _ => None,
+    }
+}
+fn scalar_matches(ty: &Type<'_>, value: Constant) -> bool {
+    matches!(
+        (ty, value),
+        (Type::Named("u64"), Constant::U64(_)) | (Type::Named("bool"), Constant::Bool(_))
+    )
+}
+fn eval_ready_call<'src>(
+    expr: &Spanned<Expr<'src>>,
+    awaited: bool,
+    env: &HashMap<&'src str, Constant>,
+    functions: &HashMap<&'src str, &Function<'src>>,
+    fuel: &mut usize,
+    depth: usize,
+) -> Option<Constant> {
+    if *fuel == 0 || depth >= 32 {
+        return None;
+    }
+    *fuel -= 1;
+    let Expr::Call { callee, arguments } = &expr.value else {
+        return None;
+    };
+    let Expr::Name(name) = callee.value else {
+        return None;
+    };
+    // A lexical value is not callable. Only ordinary source functions, not
+    // externs or test/Io primitives, participate in this finite proof.
+    if env.contains_key(name) {
+        return None;
+    }
+    let f = functions.get(name)?;
+    if f.is_async != awaited || f.parameters.len() != arguments.len() {
+        return None;
+    }
+    let mut local = HashMap::new();
+    for (parameter, arg) in f.parameters.iter().zip(arguments) {
+        let val = eval_ready(arg, env, functions, fuel, depth + 1)?;
+        if !scalar_matches(&parameter.value.ty.value, val) {
+            return None;
+        }
+        local.insert(parameter.value.name.value, val);
+    }
+    let result = f.result.as_ref()?;
+    let mut value = None;
+    for stmt in &f.body.value.statements {
+        if *fuel == 0 {
+            return None;
+        }
+        *fuel -= 1;
+        match &stmt.value {
+            Statement::Let {
+                mutable: false,
+                name,
+                ty,
+                value: init,
+            } => {
+                let v = eval_ready(init, &local, functions, fuel, depth + 1)?;
+                if ty.as_ref().is_some_and(|t| !scalar_matches(&t.value, v)) {
+                    return None;
+                }
+                if local.insert(name.value, v).is_some() {
+                    return None;
+                }
+            }
+            Statement::Return(Some(v)) => {
+                value = Some(eval_ready(v, &local, functions, fuel, depth + 1)?);
+                break;
+            }
+            _ => return None,
+        }
+    }
+    let value = if let Some(v) = value {
+        v
+    } else {
+        eval_ready(
+            f.body.value.tail.as_ref()?,
+            &local,
+            functions,
+            fuel,
+            depth + 1,
+        )?
+    };
+    scalar_matches(&result.value, value).then_some(value)
 }
 
 use std::ops::Range;
@@ -173,46 +331,90 @@ pub(super) fn verify(
     } else {
         verify_memoryless(bytes).map_err(internal)?;
     }
-    // The known storage ABI performs a semantic allocation attempt at
-    // block_alloc. Trace actual final direct calls transitively, not symbols
-    // or compiler intent. Host internals outside this known ABI stay unknown.
-    let mut allocating = std::collections::HashSet::new();
-    if host.storage() {
-        let mut graph = Vec::new();
+    // A signature alone does not establish an effect. The versioned backing
+    // ABI has already been independently checked above against the concrete
+    // runtime bindings. Only these synchronous, checked operations have a
+    // contract excluding Pending/continuations. Input is supplied by the
+    // caller; provider_open merely opens an existing budget domain; push/set
+    // use pre-reserved backing; publish transfers ownership without copying.
+    // block_alloc alone requests new language-level storage. Host error
+    // diagnostics/engine bookkeeping are not language-level allocations.
+    // Unknown future imports stay opaque even if the ABI verifier evolves.
+    let mut allocating: HashMap<u32, Option<Range<usize>>> = HashMap::new();
+    let mut opaque = std::collections::HashSet::new();
+    type FinalCall = (u32, Range<usize>);
+    type FinalBody = (Range<usize>, Vec<FinalCall>);
+    let mut graph: Vec<FinalBody> = Vec::new();
+    let mut import_range = None;
+    if host.backing() {
         let mut import_index = 0u32;
         for section in Parser::new(0).parse_all(bytes) {
             match section.map_err(|e| internal(e.to_string()))? {
                 Payload::ImportSection(section) => {
+                    import_range = Some(section.range());
                     for i in section.into_imports() {
                         let i = i.map_err(|e| internal(e.to_string()))?;
-                        if i.module == host_storage::ABI && i.name == "block_alloc" {
-                            allocating.insert(import_index);
+                        match (i.module, i.name) {
+                            (host_storage::ABI, "block_alloc") => {
+                                allocating.insert(import_index, None);
+                            }
+                            (
+                                host_input::ABI,
+                                "input_open" | "input_len" | "input_byte" | "input_close",
+                            )
+                            | (
+                                host_storage::ABI,
+                                "provider_open" | "block_len" | "block_get" | "block_push"
+                                | "block_set" | "block_close" | "provider_close",
+                            )
+                            | (host_storage::OUTPUT_ABI, "block_publish") => {}
+                            _ => {
+                                opaque.insert(import_index);
+                            }
                         }
                         import_index += 1;
                     }
                 }
                 Payload::CodeSectionEntry(body) => {
                     let mut calls = Vec::new();
-                    for op in body
+                    let mut reader = body
                         .get_operators_reader()
-                        .map_err(|e| internal(e.to_string()))?
-                    {
+                        .map_err(|e| internal(e.to_string()))?;
+                    while !reader.eof() {
+                        let start = reader.original_position();
                         if let O::Call { function_index } =
-                            op.map_err(|e| internal(e.to_string()))?
+                            reader.read().map_err(|e| internal(e.to_string()))?
                         {
-                            calls.push(function_index);
+                            calls.push((function_index, start..reader.original_position()));
                         }
                     }
-                    graph.push(calls);
+                    graph.push((body.range(), calls));
                 }
                 _ => {}
             }
         }
+        if import_index != imports || graph.len() != traces.len() {
+            return Err(internal("final backing call graph/trace mismatch".into()));
+        }
+        // Least fixed point, including recursive call cycles. A defined
+        // allocating function retains an actual call range to block_alloc,
+        // propagated from the leaf rather than inferred from source names.
         loop {
             let mut changed = false;
-            for (index, calls) in graph.iter().enumerate() {
-                if calls.iter().any(|c| allocating.contains(c)) {
-                    changed |= allocating.insert(import_index + index as u32);
+            for (index, (_, calls)) in graph.iter().enumerate() {
+                let index = import_index + index as u32;
+                if !allocating.contains_key(&index)
+                    && let Some(leaf) = calls.iter().find_map(|(c, range)| {
+                        allocating
+                            .get(c)
+                            .map(|leaf| leaf.clone().unwrap_or_else(|| range.clone()))
+                    })
+                {
+                    allocating.insert(index, Some(leaf));
+                    changed = true;
+                }
+                if calls.iter().any(|(c, _)| opaque.contains(c)) {
+                    changed |= opaque.insert(index);
                 }
             }
             if !changed {
@@ -244,49 +446,54 @@ pub(super) fn verify(
         for request in &trace.requests {
             let mut ranges: Vec<Range<usize>> = Vec::new();
             let mut witness = None;
-            let known = (!host.backing()
-                || !matches!(
-                    request.property,
-                    "no_alloc"
-                        | "allocation"
-                        | "no_suspend"
-                        | "async_suspend"
-                        | "async_save"
-                        | "async_restore"
-                        | "async_state_transition"
-                ))
-                && matches!(
-                    request.property,
-                    "branch"
-                        | "computation"
-                        | "call"
-                        | "dynamic_dispatch"
-                        | "no_alloc"
-                        | "no_suspend"
-                        | "allocation"
-                        | "memory"
-                        | "memory_read"
-                        | "memory_write"
-                        | "guest_memory"
-                        | "guest_memory_growth"
-                        | "guest_alloc"
-                        | "guest_dynamic_alloc"
-                        | "guest_memory_read"
-                        | "guest_memory_write"
-                        | "guest_global_read"
-                        | "guest_global_write"
-                        | "overflow_check"
-                        | "bounds_check"
-                        | "async_suspend"
-                        | "async_save"
-                        | "async_restore"
-                        | "async_state_transition"
-                );
+            let allocation_property = matches!(request.property, "no_alloc" | "allocation");
+            let async_property = matches!(
+                request.property,
+                "no_suspend"
+                    | "async_suspend"
+                    | "async_save"
+                    | "async_restore"
+                    | "async_state_transition"
+            );
+            let backing_property = host.backing() && (allocation_property || async_property);
+            let mut reachable = Vec::new();
+            let mut opaque_scope = false;
+            let known = matches!(
+                request.property,
+                "branch"
+                    | "computation"
+                    | "call"
+                    | "dynamic_dispatch"
+                    | "no_alloc"
+                    | "no_suspend"
+                    | "allocation"
+                    | "memory"
+                    | "memory_read"
+                    | "memory_write"
+                    | "guest_memory"
+                    | "guest_memory_growth"
+                    | "guest_alloc"
+                    | "guest_dynamic_alloc"
+                    | "guest_memory_read"
+                    | "guest_memory_write"
+                    | "guest_global_read"
+                    | "guest_global_write"
+                    | "overflow_check"
+                    | "bounds_check"
+                    | "async_suspend"
+                    | "async_save"
+                    | "async_restore"
+                    | "async_state_transition"
+            );
             for (id, range, op) in rows.iter().filter(|(id, _, _)| request.ids.contains(id)) {
                 if let Some(last) = ranges.last_mut().filter(|last| last.end == range.start) {
                     last.end = range.end;
                 } else {
                     ranges.push(range.clone());
+                }
+                if backing_property && let O::Call { function_index } = op {
+                    reachable.push(*function_index);
+                    opaque_scope |= opaque.contains(function_index);
                 }
                 let retained = match request.property {
                     "branch" => matches!(op, O::If { .. } | O::BrIf { .. } | O::BrTable { .. }),
@@ -307,7 +514,7 @@ pub(super) fn verify(
                     "overflow_check" => trace.checked.contains(id) && matches!(op, O::Unreachable),
                     "bounds_check" => trace.bounds.contains(id) && matches!(op, O::Unreachable),
                     "no_alloc" | "allocation" => {
-                        matches!(op,O::Call{function_index} if allocating.contains(function_index))
+                        matches!(op,O::Call{function_index} if allocating.contains_key(function_index))
                     }
                     // The independent strict module verifier has already excluded
                     // memory, indirect dispatch, imports, any host suspension ABI
@@ -315,25 +522,86 @@ pub(super) fn verify(
                     _ => false,
                 };
                 if retained && witness.is_none() {
-                    witness = Some(if matches!(request.property, "no_alloc" | "allocation") {
+                    witness = Some(if allocation_property {
+                        let O::Call { function_index } = op else {
+                            unreachable!()
+                        };
+                        let leaf = allocating
+                            .get(function_index)
+                            .and_then(|r| r.as_ref())
+                            .unwrap_or(range);
                         format!(
-                            "{op:?} at Wasm byte {} reaches explicit block_alloc ABI",
-                            range.start
+                            "{op:?} at Wasm byte {} reaches explicit block_alloc ABI at bytes {}..{}",
+                            range.start, leaf.start, leaf.end
                         )
                     } else {
                         format!("{op:?} at Wasm byte {}", range.start)
                     });
                 }
             }
+            // Absence depends on every direct/transitive callee of the
+            // selected final source scope. Include their actual body ranges
+            // and the exact import section in the evidence; do not expand to
+            // unrelated allocating callers. Recursive cycles are visited once.
+            if backing_property {
+                let mut seen = std::collections::HashSet::new();
+                let mut reaches_import = false;
+                while let Some(callee) = reachable.pop() {
+                    if !seen.insert(callee) {
+                        continue;
+                    }
+                    if callee < imports {
+                        reaches_import = true;
+                    } else {
+                        let (range, calls) = graph
+                            .get((callee - imports) as usize)
+                            .ok_or_else(|| internal("invalid final backing callee".into()))?;
+                        ranges.push(range.clone());
+                        reachable.extend(calls.iter().map(|(c, _)| *c));
+                    }
+                }
+                if reaches_import && let Some(range) = &import_range {
+                    ranges.push(range.clone());
+                }
+            }
             let status = if witness.is_some() {
                 OptimizationStatus::Retained
-            } else if !known {
+            } else if !known || opaque_scope {
                 OptimizationStatus::Unknown
             } else {
                 OptimizationStatus::Verified
             };
             if status == OptimizationStatus::Unknown {
-                witness = Some("property has no sound proof in this concrete target subset".into());
+                witness = Some(if opaque_scope {
+                    "selected final call graph reaches an opaque host effect".into()
+                } else {
+                    "property has no sound proof in this concrete target subset".into()
+                });
+            }
+            let module_wide_proof = status == OptimizationStatus::Verified
+                && known
+                && !matches!(
+                    request.property,
+                    "branch" | "call" | "computation" | "overflow_check" | "bounds_check"
+                )
+                && (!backing_property
+                    || (opaque.is_empty() && (!allocation_property || allocating.is_empty())));
+            if backing_property {
+                if module_wide_proof {
+                    // The absence proof uses the complete validated module,
+                    // not only the selected function's own origin ranges.
+                    ranges.push(0..bytes.len());
+                }
+                ranges.sort_unstable_by_key(|r| (r.start, r.end));
+                let mut merged: Vec<Range<usize>> = Vec::new();
+                for r in ranges {
+                    if let Some(last) = merged.last_mut().filter(|last| last.end >= r.start) {
+                        last.end = last.end.max(r.end);
+                    } else {
+                        merged.push(r);
+                    }
+                }
+                ranges = merged;
             }
             if request.required && status != OptimizationStatus::Verified {
                 return Err(Diagnostic {
@@ -370,11 +638,7 @@ pub(super) fn verify(
                     _ => "core-memoryless",
                 }
                 .into(),
-                module_wide_proof: known
-                    && !matches!(
-                        request.property,
-                        "branch" | "call" | "computation" | "overflow_check" | "bounds_check"
-                    ),
+                module_wide_proof,
                 byte_ranges: ranges,
                 witness,
             });
@@ -534,6 +798,8 @@ struct EffectFacts {
     global_write: Option<Fact>,
     continuation_read: Option<Fact>,
     continuation_write: Option<Fact>,
+    scalar_save: Option<Fact>,
+    scalar_restore: Option<Fact>,
     indirect: Option<Fact>,
     branch: Option<Fact>,
     callback: Option<Fact>,
@@ -546,12 +812,34 @@ fn effect_facts(bytes: &[u8], host: Option<HostKind>) -> Result<EffectFacts, Str
     use wasmparser::{CanonicalFunction as C, CanonicalOption as Opt};
     let mut facts = EffectFacts::default();
     let mut core_module = 0;
+    let mut program_imported = 0u32;
+    let mut program_body = 0u32;
+    let mut callback_index = None;
+    let mut pending_body = 0usize;
     for section in Parser::new(0).parse_all(bytes) {
         match section.map_err(|e| e.to_string())? {
             Payload::Version {
                 encoding: wasmparser::Encoding::Module,
                 ..
             } => core_module += 1,
+            Payload::ImportSection(s) if core_module == 2 => {
+                for item in s.into_imports() {
+                    if matches!(
+                        item.map_err(|e| e.to_string())?.ty,
+                        wasmparser::TypeRef::Func(_)
+                    ) {
+                        program_imported += 1;
+                    }
+                }
+            }
+            Payload::ExportSection(s) if core_module == 2 => {
+                for item in s {
+                    let e = item.map_err(|e| e.to_string())?;
+                    if e.kind == wasmparser::ExternalKind::Func && e.name == "callback" {
+                        callback_index = Some(e.index);
+                    }
+                }
+            }
             Payload::MemorySection(s) if s.count() > 0 => {
                 facts.memory = Some(Fact {
                     range: s.range(),
@@ -585,6 +873,17 @@ fn effect_facts(bytes: &[u8], host: Option<HostKind>) -> Result<EffectFacts, Str
             Payload::CodeSectionEntry(body) => {
                 let mut reader = body.get_operators_reader().map_err(|e| e.to_string())?;
                 let mut previous = [None; 3];
+                let mut previous_i32 = None;
+                let mut began = false;
+                let pending_body_index = pending_body;
+                if matches!(host, Some(HostKind::PendingSlice { .. })) {
+                    pending_body += 1;
+                }
+                let is_callback =
+                    core_module == 2 && callback_index == Some(program_imported + program_body);
+                if core_module == 2 {
+                    program_body += 1;
+                }
                 while !reader.eof() {
                     let start = reader.original_position();
                     let op = reader.read().map_err(|e| e.to_string())?;
@@ -593,13 +892,72 @@ fn effect_facts(bytes: &[u8], host: Option<HostKind>) -> Result<EffectFacts, Str
                         range: range.clone(),
                         detail: format!("{op:?} at byte {start}"),
                     };
-                    if core_module == 2 {
+                    if let Some(HostKind::PendingSlice { live }) = host {
+                        // The exact validated finite-lane ABI returns
+                        // (pending,token,captures...) from body 0 and receives
+                        // (token,captures...) in body 1. The loads below are
+                        // actual final-byte transfers of the live values, not
+                        // merely the existence of a host interest.
                         match op {
-                            O::GlobalGet { .. } if facts.continuation_read.is_none() => {
-                                facts.continuation_read = Some(fact())
+                            O::Call { function_index: 0 } if pending_body_index == 0 => {
+                                began = true
                             }
-                            O::GlobalSet { .. } if facts.continuation_write.is_none() => {
-                                facts.continuation_write = Some(fact())
+                            O::LocalGet { .. }
+                                if pending_body_index == 0
+                                    && began
+                                    && live > 0
+                                    && facts.scalar_save.is_none() =>
+                            {
+                                facts.scalar_save = Some(Fact {
+                                    range: range.clone(),
+                                    detail: format!(
+                                        "live scalar returned with Pending token at byte {start}"
+                                    ),
+                                });
+                            }
+                            O::LocalGet { local_index }
+                                if pending_body_index == 1
+                                    && local_index >= 1
+                                    && local_index <= live as u32
+                                    && facts.scalar_restore.is_none() =>
+                            {
+                                facts.scalar_restore = Some(Fact {
+                                    range: range.clone(),
+                                    detail: format!(
+                                        "restored live continuation lane {local_index} at byte {start}"
+                                    ),
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                    if core_module == 2 {
+                        // The independently validated P3 program ABI uses global
+                        // lane 4 for the resume phase. A nonzero phase is persisted
+                        // only by the corresponding Pending save path; zero is
+                        // terminal cleanup, not a continuation save. Callback phase
+                        // reads really select the continuation state on reentry.
+                        match op {
+                            O::GlobalGet { global_index: 4 }
+                                if is_callback && facts.continuation_read.is_none() =>
+                            {
+                                facts.continuation_read = Some(Fact {
+                                    range: range.clone(),
+                                    detail: format!(
+                                        "callback continuation phase load at byte {start}"
+                                    ),
+                                });
+                            }
+                            O::GlobalSet { global_index: 4 }
+                                if matches!(previous_i32, Some(1..=4))
+                                    && facts.continuation_write.is_none() =>
+                            {
+                                facts.continuation_write = Some(Fact {
+                                    range: range.clone(),
+                                    detail: format!(
+                                        "Pending continuation phase save at byte {start}"
+                                    ),
+                                });
                             }
                             _ => {}
                         }
@@ -622,10 +980,14 @@ fn effect_facts(bytes: &[u8], host: Option<HostKind>) -> Result<EffectFacts, Str
                             Some(&mut facts.branch)
                         }
                         O::Call { function_index } => match host {
-                            Some(HostKind::PendingTest) if function_index == 0 => {
+                            Some(HostKind::PendingTest | HostKind::PendingSlice { .. })
+                                if function_index == 0 =>
+                            {
                                 Some(&mut facts.begin)
                             }
-                            Some(HostKind::PendingTest) if function_index == 1 => {
+                            Some(HostKind::PendingTest | HostKind::PendingSlice { .. })
+                                if function_index == 1 =>
+                            {
                                 Some(&mut facts.resume)
                             }
                             Some(HostKind::Stdout { file, .. }) if function_index == 1 => {
@@ -645,6 +1007,11 @@ fn effect_facts(bytes: &[u8], host: Option<HostKind>) -> Result<EffectFacts, Str
                     {
                         *slot = Some(fact());
                     }
+                    previous_i32 = if let O::I32Const { value } = op {
+                        Some(value)
+                    } else {
+                        None
+                    };
                     previous.rotate_left(1);
                     previous[2] = if let O::I64Const { value } = op {
                         Some(value)
@@ -658,7 +1025,10 @@ fn effect_facts(bytes: &[u8], host: Option<HostKind>) -> Result<EffectFacts, Str
     }
     if facts.begin.is_some()
         && facts.resume.is_some()
-        && (host == Some(HostKind::PendingTest) || facts.nonempty_begin)
+        && (matches!(
+            host,
+            Some(HostKind::PendingTest | HostKind::PendingSlice { .. })
+        ) || facts.nonempty_begin)
     {
         facts.pending = facts.begin.as_ref().map(|f| Fact {
             range: f.range.clone(),
@@ -687,6 +1057,21 @@ pub(super) fn verify_effect_backend(
         span: (0..0).into(),
         message,
     })?;
+    // verify_artifact has independently matched the entire exact Ready-only
+    // import/function/export ABI. Both imports are closed synchronous
+    // contracts (open and finish_empty); the latter consumes the capability,
+    // checks cancellation and evaluates the ordinary bounded source policy,
+    // but creates no slot, wait interest, residual, or resume path.
+    let ready_only = matches!(
+        host,
+        Some(HostKind::Stdout {
+            ready_only: true,
+            file: false,
+            ..
+        })
+    ) && facts.resume.is_none()
+        && facts.callback.is_none()
+        && facts.indirect.is_none();
     let reason = format!(
         "{target} final artifact is validated but this source scope has no proven source-operation provenance"
     );
@@ -702,6 +1087,15 @@ pub(super) fn verify_effect_backend(
     {
         let entry_scope = whole_function && function == "main";
         let absence_fact: Option<Option<&Fact>> = match property.as_str() {
+            "no_suspend"
+            | "async_suspend"
+            | "async_save"
+            | "async_restore"
+            | "async_state_transition"
+                if ready_only =>
+            {
+                Some(None)
+            }
             "guest_memory" => Some(facts.memory.as_ref()),
             "guest_memory_growth" => Some(facts.grow.as_ref()),
             "guest_alloc" | "guest_dynamic_alloc" => {
@@ -721,11 +1115,21 @@ pub(super) fn verify_effect_backend(
         };
         let retained = if entry_scope {
             match property.as_str() {
-                "no_suspend" | "async_suspend" | "async_state_transition" => {
+                "no_suspend" | "async_suspend" => {
                     facts.pending.as_ref().or(facts.callback.as_ref())
                 }
+                "async_state_transition" if facts.callback.is_some() => {
+                    facts.continuation_write.as_ref()
+                }
+                "async_state_transition" => facts.pending.as_ref(),
                 "async_save" if facts.callback.is_some() => facts.continuation_write.as_ref(),
                 "async_restore" if facts.callback.is_some() => facts.continuation_read.as_ref(),
+                "async_save" if facts.pending.is_some() => {
+                    facts.scalar_save.as_ref().or(facts.begin.as_ref())
+                }
+                "async_restore" if facts.pending.is_some() => {
+                    facts.scalar_restore.as_ref().or(facts.resume.as_ref())
+                }
                 _ => absence_fact.flatten(),
             }
         } else {

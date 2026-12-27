@@ -51,3 +51,77 @@ fn explicit_abi_validation_and_registered_wake_are_observed() {
     );
     assert!(report.rechecks >= 2); // pending predicate then ready predicate
 }
+
+#[test]
+fn one_pending_suspension_saves_only_live_scalar_values() {
+    let src = r#"
+        async fn main()->u64 {
+            let unused:u64=20*3;
+            let carry:u64=6;
+            let mut overwritten:u64=99;
+            let answer:u64=await test::pending_once(7);
+            overwritten=4;
+            return carry+answer+overwritten;
+        }
+    "#;
+    let a = compile(src).unwrap();
+    natk_core::verify_artifact(&a).unwrap();
+    let (value, report) = natk_core::execute_with_report(&a, 100_000).unwrap();
+    assert_eq!(value, Value::U64(17));
+    assert_eq!(
+        (report.pending, report.registrations, report.resumes),
+        (1, 1, 1)
+    );
+    assert_eq!(
+        (report.saved_scalar_lanes, report.restored_scalar_lanes),
+        (1, 1)
+    );
+    let mut signature_lens = Vec::new();
+    for p in wasmparser::Parser::new(0).parse_all(a.wasm()) {
+        match p.unwrap() {
+            wasmparser::Payload::TypeSection(s) => {
+                for t in s.into_iter_err_on_gc_types() {
+                    let t = t.unwrap();
+                    signature_lens.push((t.params().len(), t.results().len()));
+                }
+            }
+            wasmparser::Payload::MemorySection(_) | wasmparser::Payload::DataSection(_) => {
+                panic!("guest memory")
+            }
+            _ => {}
+        }
+    }
+    // Existing begin/resume import type + start(status,token,carry), resume(token,carry).
+    assert_eq!(signature_lens, [(1, 1), (0, 3), (2, 1)]);
+    let dead_src = src.replace(
+        "return carry+answer+overwritten",
+        "return answer+overwritten",
+    );
+    let dead = compile(&dead_src).unwrap();
+    let (value, report) = natk_core::execute_with_report(&dead, 100_000).unwrap();
+    assert_eq!(value, Value::U64(11));
+    assert_eq!(
+        (report.saved_scalar_lanes, report.restored_scalar_lanes),
+        (0, 0)
+    );
+    let start_width = wasmparser::Parser::new(0)
+        .parse_all(dead.wasm())
+        .find_map(|p| match p.unwrap() {
+            wasmparser::Payload::TypeSection(s) => Some(
+                s.into_iter_err_on_gc_types()
+                    .nth(1)
+                    .unwrap()
+                    .unwrap()
+                    .results()
+                    .len(),
+            ),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(start_width, 2);
+    let trapped = src.replace("20*3", "1/0");
+    assert!(
+        execute(&compile(&trapped).unwrap(), 100_000).is_err(),
+        "unused computation may still trap before suspension"
+    );
+}

@@ -16,6 +16,11 @@ use wasmi::{Caller, Config, Engine, Error, Linker, Store};
 pub(super) const RESUME: &str = "__natk_resume";
 const ABI: &str = "natk.test.v1";
 const TOKEN: i64 = 1;
+#[path = "host_pending.rs"]
+mod pending;
+pub(super) fn try_lower_slice(module: &crate::Module<'_>) -> Option<CResult<Artifact>> {
+    pending::try_lower(module)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct AsyncReport {
@@ -24,6 +29,8 @@ pub struct AsyncReport {
     pub rechecks: usize,
     pub wakes: usize,
     pub resumes: usize,
+    pub saved_scalar_lanes: usize,
+    pub restored_scalar_lanes: usize,
 }
 
 pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>> {
@@ -162,7 +169,35 @@ pub(super) fn verify_imports(bytes: &[u8], kind: HostKind) -> Result<(), String>
             _ => {}
         }
     }
-    if let HostKind::Stdout { file, .. } = kind {
+    if let HostKind::Stdout {
+        file, ready_only, ..
+    } = kind
+    {
+        if ready_only {
+            if file
+                || types
+                    != [
+                        (vec![], vec![V::I64; 2]),
+                        (vec![V::I64], vec![V::I64]),
+                        (vec![], vec![V::I64; 2]),
+                        (vec![V::I64; 2], vec![V::I64]),
+                    ]
+                || imports
+                    != [
+                        (super::host_stdout::ABI, "open", TypeRef::Func(0)),
+                        (super::host_stdout::ABI, "finish_empty", TypeRef::Func(1)),
+                    ]
+                || functions != [2, 3]
+                || exports
+                    != [
+                        (ENTRY, ExternalKind::Func, 2),
+                        ("__natk_policy", ExternalKind::Func, 3),
+                    ]
+            {
+                return Err("unexpected typed Ready-only stdout host ABI".into());
+            }
+            return Ok(());
+        }
         let scalar = V::I64;
         let mut expected_types = vec![
             (if file { vec![scalar; 3] } else { vec![] }, vec![scalar; 2]),
@@ -195,6 +230,30 @@ pub(super) fn verify_imports(bytes: &[u8], kind: HostKind) -> Result<(), String>
             || exports != expected_exports
         {
             return Err("unexpected typed stdout host ABI".into());
+        }
+        return Ok(());
+    }
+    if let HostKind::PendingSlice { live } = kind {
+        if live > 16
+            || types
+                != [
+                    (vec![V::I64], vec![V::I64]),
+                    (vec![], vec![V::I64; 2 + live as usize]),
+                    (vec![V::I64; 1 + live as usize], vec![V::I64]),
+                ]
+            || imports
+                != [
+                    (ABI, "begin", TypeRef::Func(0)),
+                    (ABI, "resume", TypeRef::Func(0)),
+                ]
+            || functions != [1, 2]
+            || exports
+                != [
+                    (ENTRY, ExternalKind::Func, 2),
+                    (RESUME, ExternalKind::Func, 3),
+                ]
+        {
+            return Err("unexpected typed finite-lane continuation ABI".into());
         }
         return Ok(());
     }
@@ -369,6 +428,43 @@ pub(super) fn execute(artifact: &Artifact, fuel: u64) -> Result<(Value, AsyncRep
     let instance = linker
         .instantiate_and_start(&mut store, &module)
         .map_err(|e| e.to_string())?;
+    if let HostKind::PendingSlice { live } = artifact.host {
+        let start = instance.get_func(&store, ENTRY).ok_or("missing start")?;
+        let resume = instance.get_func(&store, RESUME).ok_or("missing resume")?;
+        // Explicit finite scalar continuation lanes in host-owned return
+        // values. No persistent guest storage or register/dynamic stack claim.
+        let mut storage: [wasmi::Val; 18] = std::array::from_fn(|_| wasmi::Val::I64(0));
+        let parked = &mut storage[..2 + live as usize];
+        start
+            .call(&mut store, &[], parked)
+            .map_err(|e| e.to_string())?;
+        if !matches!(parked[0], wasmi::Val::I64(1)) || !matches!(parked[1], wasmi::Val::I64(TOKEN))
+        {
+            return Err("invalid pending continuation".into());
+        }
+        {
+            let state = store.data_mut();
+            state.report.saved_scalar_lanes = live as usize;
+            state
+                .slot
+                .as_mut()
+                .ok_or("missing pending slot")?
+                .wait(&mut state.report)?;
+        }
+        let mut result = [wasmi::Val::I64(0)];
+        resume
+            .call(&mut store, &parked[1..], &mut result)
+            .map_err(|e| e.to_string())?;
+        let state = store.data_mut();
+        state.report.restored_scalar_lanes = live as usize;
+        if state.slot.is_some() || state.report.resumes != 1 {
+            return Err("unsettled interest".into());
+        }
+        let wasmi::Val::I64(value) = result[0] else {
+            return Err("invalid continuation result".into());
+        };
+        return Ok((Value::U64(value as u64), state.report));
+    }
     let start = instance
         .get_typed_func::<(), (i64, i64)>(&store, ENTRY)
         .map_err(|e| e.to_string())?;

@@ -193,8 +193,8 @@ pub(super) fn emit_template(
 (export "desc-drop" (func $desc-drop))
 (export "subtask-drop" (func $subtask-drop))"#);},
             "P3_GLOBAL" => assembly.push_str("(global $failed (mut i32) (i32.const 0))"),
-            "P3_RESET" => assembly.push_str("(global.set $failed (i32.const 0))"),
-            "P3_FAILED" => assembly.push_str("(global.get $failed)"),
+            "P3_SAVE_DESCRIPTOR" => if plan.destination.is_file(){assembly.push_str("(global.set $fd (local.get $descriptor))");},
+            "P3_GET_DESCRIPTOR" => assembly.push_str(if plan.destination.is_file(){"(global.get $fd)"}else{"(i32.const 0)"}),
             "P3_DRIVE" => emit_template(
                 assembly,
                 include_str!("../../runtime/wasi/p3/policy_drive.wat"),

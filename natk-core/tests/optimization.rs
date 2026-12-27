@@ -263,3 +263,136 @@ fn native_async_continuation_has_actual_save_restore_and_transition_witnesses() 
         assert_eq!(r.status, Unknown);
     }
 }
+
+#[test]
+fn empty_stdout_ready_lowering_has_no_pending_continuation_in_final_artifact() {
+    use natk_core::OptimizationStatus::*;
+    let empty=include_str!("../../examples/codes/hello-world.nk")
+        .replace("Hello, world!\\n","")
+        .replace("async fn main","#[require(no_suspend, async_suspend, async_save, async_restore, async_state_transition)] #[expect(no_alloc)] async fn main");
+    let art = compile(&empty).unwrap();
+    natk_core::verify_artifact(&art).unwrap();
+    let mut imported = Vec::new();
+    let mut exported = Vec::new();
+    for p in Parser::new(0).parse_all(art.wasm()) {
+        match p.unwrap() {
+            Payload::ImportSection(s) => {
+                for v in s.into_imports() {
+                    imported.push(v.unwrap().name);
+                }
+            }
+            Payload::ExportSection(s) => {
+                for v in s {
+                    exported.push(v.unwrap().name);
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(imported, ["open", "finish_empty"]);
+    assert_eq!(exported, ["_start", "__natk_policy"]);
+    assert!(
+        art.optimization_report()
+            .iter()
+            .filter(|x| x.required)
+            .all(|r| r.status == Verified && r.module_wide_proof && !r.byte_ranges.is_empty())
+    );
+    assert!(
+        art.optimization_report()
+            .iter()
+            .any(|r| r.property == "no_alloc" && r.status == Unknown)
+    );
+}
+
+#[test]
+fn p3_async_evidence_points_to_real_continuation_phase_save_and_callback_restore() {
+    use natk_core::OptimizationStatus::*;
+    let source = include_str!("../../examples/codes/hello-world.nk").replace(
+        "async fn main",
+        "#[expect_eliminated(async_save,async_restore,async_state_transition)] async fn main",
+    );
+    let a = natk_core::compile_wasi_p3(&source).unwrap();
+    let mut phase_sets = Vec::new();
+    let mut phase_gets = Vec::new();
+    for p in Parser::new(0).parse_all(a.wasm()) {
+        if let Payload::CodeSectionEntry(b) = p.unwrap() {
+            let mut r = b.get_operators_reader().unwrap();
+            let mut previous = None;
+            while !r.eof() {
+                let start = r.original_position();
+                let op = r.read().unwrap();
+                match op {
+                    Operator::GlobalSet { global_index: 4 } if matches!(previous, Some(1..=4)) => {
+                        phase_sets.push(start..r.original_position())
+                    }
+                    Operator::GlobalGet { global_index: 4 } => {
+                        phase_gets.push(start..r.original_position())
+                    }
+                    _ => {}
+                }
+                previous = if let Operator::I32Const { value } = op {
+                    Some(value)
+                } else {
+                    None
+                };
+            }
+        }
+    }
+    for r in a.optimization_report() {
+        assert_eq!(r.status, Retained);
+        let actual = if r.property == "async_restore" {
+            &phase_gets
+        } else {
+            &phase_sets
+        };
+        assert!(r.byte_ranges.iter().any(|x| actual.contains(x)), "{r:?}");
+    }
+}
+
+#[test]
+fn finite_pending_scalar_save_and_restore_evidence_uses_actual_lane_transfers() {
+    use natk_core::OptimizationStatus::*;
+    let source = r#"#[expect_eliminated(async_save,async_restore,async_state_transition)] async fn main()->u64 {
+        let a:u64=10;let dead:u64=20;let value:u64=await test::pending_once(2);return a+value;
+    }"#;
+    let a = compile(source).unwrap();
+    let mut saves = Vec::new();
+    let mut restores = Vec::new();
+    let mut body_index = 0;
+    for p in Parser::new(0).parse_all(a.wasm()) {
+        if let Payload::CodeSectionEntry(b) = p.unwrap() {
+            let mut r = b.get_operators_reader().unwrap();
+            let mut begin = false;
+            while !r.eof() {
+                let start = r.original_position();
+                let op = r.read().unwrap();
+                if matches!(op, Operator::Call { function_index: 0 }) {
+                    begin = true;
+                }
+                if matches!(op, Operator::LocalGet { .. }) && body_index == 0 && begin {
+                    saves.push(start..r.original_position());
+                }
+                if matches!(op, Operator::LocalGet { local_index: 1 }) && body_index == 1 {
+                    restores.push(start..r.original_position());
+                }
+            }
+            body_index += 1;
+        }
+    }
+    for r in a.optimization_report() {
+        assert_eq!(r.status, Retained);
+        if r.property == "async_save" {
+            assert!(r.byte_ranges.iter().any(|x| saves.contains(x)));
+        }
+        if r.property == "async_restore" {
+            assert!(r.byte_ranges.iter().any(|x| restores.contains(x)));
+        }
+    }
+    assert!(
+        compile(&source.replace(
+            "expect_eliminated(async_save,async_restore,async_state_transition)",
+            "require(no_suspend)"
+        ))
+        .is_err()
+    );
+}

@@ -43,6 +43,9 @@ pub use wasi_p3::{WasiP3Artifact, compile_wasi_p3, compile_wasi_p3_with_modules,
 enum HostKind {
     Pure,
     PendingTest,
+    PendingSlice {
+        live: u8,
+    },
     Input,
     Storage,
     InputStorage,
@@ -52,6 +55,7 @@ enum HostKind {
         success: u64,
         residual: u64,
         file: bool,
+        ready_only: bool,
     },
 }
 
@@ -357,6 +361,21 @@ struct Binding {
     moved: bool,
     borrowed: Option<bool>,
 }
+fn pending_test_arguments<'a, 'src>(
+    expr: &'a Spanned<Expr<'src>>,
+) -> Option<&'a [Spanned<Expr<'src>>]> {
+    let Expr::Call { callee, arguments } = &expr.value else {
+        return None;
+    };
+    let Expr::Path {
+        namespace: "test",
+        name,
+    } = &callee.value
+    else {
+        return None;
+    };
+    (name.value == "pending_once").then_some(arguments)
+}
 struct Body<'src, 'sig> {
     signatures: &'sig HashMap<&'src str, Signature>,
     enums: &'sig [EnumDef<'src>],
@@ -367,6 +386,8 @@ struct Body<'src, 'sig> {
     active_transfers: usize,
     is_async: bool,
     awaiting_call: bool,
+    ready_functions: Option<&'sig HashMap<&'src str, &'sig Function<'src>>>,
+    unresolved_pending: Vec<(usize, Span)>,
     code: Vec<I<'static>>,
     origins: Vec<usize>,
     next_origin: usize,
@@ -394,6 +415,8 @@ impl<'src, 'sig> Body<'src, 'sig> {
             active_transfers: 0,
             is_async: false,
             awaiting_call: false,
+            ready_functions: None,
+            unresolved_pending: Vec::new(),
             code: Vec::new(),
             origins: Vec::new(),
             next_origin: 0,
@@ -686,6 +709,10 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 }
                 Some(ScalarType::U64)
             }
+            Expr::Unary {
+                op: UnaryOp::Await,
+                operand,
+            } if pending_test_arguments(operand).is_some() => Some(ScalarType::U64),
             Expr::Unary { op, operand } => match op {
                 UnaryOp::Neg | UnaryOp::Not | UnaryOp::BitNot | UnaryOp::Await => {
                     self.known(operand)?
@@ -951,18 +978,32 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 if !self.is_async {
                     return fail(node.span, "await outside async function");
                 }
-                let Expr::Call { callee, .. } = &operand.value else {
-                    return fail(
-                        node.span,
-                        "initial Ready subset requires direct awaited call",
-                    );
-                };
-                let sig = self.signature(callee)?;
-                if !sig.is_async {
-                    return fail(node.span, "await requires cold async call");
+                if let Some(arguments) = pending_test_arguments(operand) {
+                    require_type(node.span, ty, ScalarType::U64)?;
+                    let [arg] = arguments else {
+                        return fail(node.span, "pending_once takes exactly one u64");
+                    };
+                    self.expr(arg, Some(ScalarType::U64))?;
+                    self.push(I::Drop);
+                    // This marker is not a runnable implementation. It lets the
+                    // ordinary type checker check dead source, while the final
+                    // pure lowerer rejects ANY surviving pending origin.
+                    self.unresolved_pending.push((self.next_origin, node.span));
+                    self.push(I::Unreachable);
+                } else {
+                    let Expr::Call { callee, .. } = &operand.value else {
+                        return fail(
+                            node.span,
+                            "initial Ready subset requires direct awaited call",
+                        );
+                    };
+                    let sig = self.signature(callee)?;
+                    if !sig.is_async {
+                        return fail(node.span, "await requires cold async call");
+                    }
+                    self.awaiting_call = true;
+                    self.expr(operand, Some(ty))?;
                 }
-                self.awaiting_call = true;
-                self.expr(operand, Some(ty))?;
             }
             Expr::Unary { op, operand } => {
                 self.expr(operand, Some(ty))?;
@@ -986,7 +1027,11 @@ impl<'src, 'sig> Body<'src, 'sig> {
         }
         // Only closed values with no evaluated failure/effect are folded.
         // Keep typing/ownership diagnostics from ordinary lowering first.
-        let folded = match (ty, optimization::constant(node)) {
+        let known_constant = optimization::constant(node).or_else(|| {
+            self.ready_functions
+                .and_then(|functions| optimization::ready_constant(node, functions))
+        });
+        let folded = match (ty, known_constant) {
             (ScalarType::U64, Some(optimization::Constant::U64(v))) => Some(I::I64Const(v as i64)),
             (ScalarType::Bool, Some(optimization::Constant::Bool(v))) => {
                 Some(I::I32Const(i32::from(v)))
@@ -1404,8 +1449,12 @@ impl<'src, 'sig> Body<'src, 'sig> {
                     "non-unit function lacks a result on a reachable path",
                 );
             }
-            // Structured Wasm validation need not infer both if paths return.
-            self.push(I::Unreachable);
+            // A direct return already puts Wasm validation in the unreachable
+            // state. Structured branches may still need a typed terminal
+            // sentinel; do not emit a redundant one after a direct return.
+            if !matches!(self.code.last(), Some(I::Return)) {
+                self.push(I::Unreachable);
+            }
         }
         self.finish_scope(block.span)?;
         self.scopes.pop();
@@ -1462,14 +1511,16 @@ impl<'src, 'sig> Body<'src, 'sig> {
         )
     }
 }
-fn lower_function<'src>(
+fn lower_function<'src, 'sig>(
     function: &Function<'src>,
-    signatures: &HashMap<&'src str, Signature>,
-    enums: &[EnumDef<'src>],
+    signatures: &'sig HashMap<&'src str, Signature>,
+    enums: &'sig [EnumDef<'src>],
+    ready_functions: &'sig HashMap<&'src str, &'sig Function<'src>>,
 ) -> CResult<(wasm_encoder::Function, optimization::Trace<'src>)> {
     let sig = &signatures[function.name.value];
     let mut body = Body::new(signatures, enums, Some(sig.result));
     body.is_async = function.is_async;
+    body.ready_functions = Some(ready_functions);
     body.params = sig.parameters.iter().map(|t| t.layout().len() as u32).sum();
     let mut offset = 0;
     for (index, param) in function.parameters.iter().enumerate() {
@@ -1489,6 +1540,16 @@ fn lower_function<'src>(
         offset += sig.parameters[index].layout().len() as u32;
     }
     body.block(&function.body, Some(sig.result))?;
+    if let Some((_, span)) = body
+        .unresolved_pending
+        .iter()
+        .find(|(id, _)| body.origins.contains(id))
+    {
+        return fail(
+            *span,
+            "reachable host Pending requires supported continuation lowering; cannot emit it as Ready",
+        );
+    }
     body.no_live_owned(function.body.span)?;
     body.append_owners();
     body.assertions.extend(optimization::requests(
@@ -1949,10 +2010,21 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
     let Some(main) = sigs.get("main") else {
         return fail(module_span, "missing main: executable requires fn main()");
     };
+    let ready_functions: HashMap<_, _> = module
+        .items
+        .iter()
+        .filter_map(|item| {
+            if let Item::Function(f) = &item.value {
+                Some((f.name.value, f))
+            } else {
+                None
+            }
+        })
+        .collect();
     let mut traces = Vec::new();
     for item in &module.items {
         if let Item::Function(function) = &item.value {
-            let (body, trace) = lower_function(function, &sigs, &enums)?;
+            let (body, trace) = lower_function(function, &sigs, &enums, &ready_functions)?;
             code.function(&body);
             traces.push((function.name.value, trace));
         }
@@ -2013,6 +2085,7 @@ fn compile_module(
         lower(module, (0..source_len).into())
     } else {
         match host_async::try_lower(&effect_module)
+            .or_else(|| host_async::try_lower_slice(&effect_module))
             .or_else(|| host_stdout::try_lower(&effect_module))
         {
             Some(x) => x,
@@ -2029,7 +2102,7 @@ fn compile_module(
     })?;
     if matches!(
         artifact.host,
-        HostKind::PendingTest | HostKind::Stdout { .. }
+        HostKind::PendingTest | HostKind::PendingSlice { .. } | HostKind::Stdout { .. }
     ) {
         artifact.optimization = optimization::verify_effect_backend(
             opaque,
@@ -2148,7 +2221,7 @@ pub fn verify_artifact(artifact: &Artifact) -> Result<(), String> {
             verify_inner(artifact.wasm(), true)?;
             host_input::verify_imports(artifact.wasm(), artifact.host)
         }
-        HostKind::PendingTest | HostKind::Stdout { .. } => {
+        HostKind::PendingTest | HostKind::PendingSlice { .. } | HostKind::Stdout { .. } => {
             verify_inner(artifact.wasm(), true)?;
             host_async::verify_imports(artifact.wasm(), artifact.host)
         }
@@ -2256,7 +2329,9 @@ fn verify_inner(bytes: &[u8], host: bool) -> Result<(), String> {
 pub fn execute_with_report(artifact: &Artifact, fuel: u64) -> Result<(Value, AsyncReport), String> {
     verify_artifact(artifact)?;
     match artifact.host {
-        HostKind::PendingTest => host_async::execute(artifact, fuel),
+        HostKind::PendingTest | HostKind::PendingSlice { .. } => {
+            host_async::execute(artifact, fuel)
+        }
         HostKind::Input
         | HostKind::Storage
         | HostKind::InputStorage

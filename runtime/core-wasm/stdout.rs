@@ -36,6 +36,7 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
              }| {
                 let sigs = HashMap::new();
                 let mut body = Body::new(&sigs, &[], None);
+                let ready_only = len == 0 && !destination.is_file();
                 let value = body.fresh_local(ScalarType::U64);
                 let status = body.fresh_local(ScalarType::U64);
                 if let Destination::File { path, len } = destination {
@@ -54,33 +55,41 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
                 body.push(I::I64Eqz);
                 body.push(I::I32Eqz);
                 body.push(I::If(BlockType::Empty));
-                body.push(I::I64Const(0));
+                if !ready_only {
+                    body.push(I::I64Const(0));
+                }
                 body.push(I::I64Const(err as i64));
                 body.push(I::LocalGet(value));
                 body.push(I::Return);
                 body.push(I::End);
                 body.push(I::LocalGet(value)); // consume capability into bounded operation
-                body.push(I::I64Const(len as i64));
-                body.push(I::I64Const(i64::from_le_bytes(
-                    bytes[..8].try_into().unwrap(),
-                )));
-                body.push(I::I64Const(i64::from_le_bytes(
-                    bytes[8..].try_into().unwrap(),
-                )));
-                body.push(I::Call(1)); // status, token or typed completion error
-                body.push(I::LocalSet(value));
-                body.push(I::LocalSet(status));
-                body.push(I::LocalGet(status));
-                body.push(I::I64Const(1));
-                body.push(I::I64Eq);
-                body.push(I::If(BlockType::Empty));
-                body.push(I::I64Const(1));
-                body.push(I::LocalGet(value));
-                body.push(I::I64Const(0));
-                body.push(I::Return);
-                body.push(I::End);
-                body.push(I::I64Const(0)); // immediate completion (empty/error), no continuation
-                append_result(&mut body, value, ok, err);
+                if ready_only {
+                    body.push(I::Call(1)); // finish_empty: no Pending status or token
+                    body.push(I::LocalSet(value));
+                    append_result(&mut body, value, ok, err);
+                } else {
+                    body.push(I::I64Const(len as i64));
+                    body.push(I::I64Const(i64::from_le_bytes(
+                        bytes[..8].try_into().unwrap(),
+                    )));
+                    body.push(I::I64Const(i64::from_le_bytes(
+                        bytes[8..].try_into().unwrap(),
+                    )));
+                    body.push(I::Call(1)); // status, token or typed completion error
+                    body.push(I::LocalSet(value));
+                    body.push(I::LocalSet(status));
+                    body.push(I::LocalGet(status));
+                    body.push(I::I64Const(1));
+                    body.push(I::I64Eq);
+                    body.push(I::If(BlockType::Empty));
+                    body.push(I::I64Const(1));
+                    body.push(I::LocalGet(value));
+                    body.push(I::I64Const(0));
+                    body.push(I::Return);
+                    body.push(I::End);
+                    body.push(I::I64Const(0)); // immediate completion (empty/error), no continuation
+                    append_result(&mut body, value, ok, err);
+                }
                 let start = body.finish();
                 let mut resume_body = Body::new(&sigs, &[], None);
                 resume_body.params = 1;
@@ -97,27 +106,40 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
                 } else {
                     types.ty().function([], [i, i]);
                 } // open
-                types.ty().function([i; 4], [i, i]); // cap,length,lo,hi
-                types.ty().function([i], [i]); // resume import
-                types.ty().function([], [i, i, i]); // start
-                types.ty().function([i], [i, i]); // resume export
+                if ready_only {
+                    types.ty().function([i], [i]); // consume empty output capability
+                    types.ty().function([], [i, i]); // result only
+                } else {
+                    types.ty().function([i; 4], [i, i]); // cap,length,lo,hi
+                    types.ty().function([i], [i]); // resume import
+                    types.ty().function([], [i, i, i]); // start
+                    types.ty().function([i], [i, i]); // resume export
+                }
                 types.ty().function([i, i], [i]);
                 let mut imports = ImportSection::new();
                 let abi = if destination.is_file() { FILE_ABI } else { ABI };
                 imports.import(abi, "open", EntityType::Function(0));
-                imports.import(abi, "begin_write", EntityType::Function(1));
-                imports.import(abi, "resume_write", EntityType::Function(2));
                 let mut functions = FunctionSection::new();
-                functions.function(3);
-                functions.function(4);
-                functions.function(5);
                 let mut exports = ExportSection::new();
-                exports.export(ENTRY, ExportKind::Func, 3);
-                exports.export(RESUME, ExportKind::Func, 4);
-                exports.export("__natk_policy", ExportKind::Func, 5);
                 let mut code = CodeSection::new();
                 code.function(&start);
-                code.function(&resume);
+                if ready_only {
+                    imports.import(abi, "finish_empty", EntityType::Function(1));
+                    functions.function(2);
+                    functions.function(3);
+                    exports.export(ENTRY, ExportKind::Func, 2);
+                    exports.export("__natk_policy", ExportKind::Func, 3);
+                } else {
+                    imports.import(abi, "begin_write", EntityType::Function(1));
+                    imports.import(abi, "resume_write", EntityType::Function(2));
+                    functions.function(3);
+                    functions.function(4);
+                    functions.function(5);
+                    exports.export(ENTRY, ExportKind::Func, 3);
+                    exports.export(RESUME, ExportKind::Func, 4);
+                    exports.export("__natk_policy", ExportKind::Func, 5);
+                    code.function(&resume);
+                }
                 code.function(&policy.function);
                 let mut module = Module::new();
                 module
@@ -134,6 +156,7 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
                         success: ok as u64,
                         residual: err as u64,
                         file: destination.is_file(),
+                        ready_only,
                     },
                 }
             },
@@ -177,7 +200,7 @@ impl PolicyRunner {
             .map_err(|e| e.to_string())
     }
 }
-fn extract_policy(bytes: &[u8]) -> Result<Vec<u8>, String> {
+fn extract_policy(bytes: &[u8], ready_only: bool) -> Result<Vec<u8>, String> {
     // The actual emitted guest policy is the third core function body, exported
     // in the verified module. Isolate exactly those bytes in an import-free
     // policy instance for worker-local calls (no guest source re-interpretation).
@@ -187,8 +210,9 @@ fn extract_policy(bytes: &[u8]) -> Result<Vec<u8>, String> {
             bodies.push(body);
         }
     }
-    let [_, _, body] = bodies.as_slice() else {
-        return Err("invalid policy body count".into());
+    let body = match (ready_only, bodies.as_slice()) {
+        (true, [_, body]) | (false, [_, _, body]) => body,
+        _ => return Err("invalid policy body count".into()),
     };
     for op in body.get_operators_reader().map_err(|e| e.to_string())? {
         if matches!(
@@ -292,6 +316,7 @@ pub(super) fn execute(
         success,
         residual,
         file,
+        ready_only,
     } = artifact.host
     else {
         return Err("not a stdout artifact".into());
@@ -309,7 +334,7 @@ pub(super) fn execute(
             slot: None,
             report: AsyncReport::default(),
             cancel,
-            policy: Some(extract_policy(artifact.wasm())?),
+            policy: Some(extract_policy(artifact.wasm(), ready_only)?),
             fuel,
         },
     );
@@ -375,106 +400,152 @@ pub(super) fn execute(
             )
             .map_err(|e| e.to_string())?;
     }
-    linker
-        .func_wrap(
-            abi,
-            "begin_write",
-            move |mut ctx: Caller<'_, State>,
-                  cap: i64,
-                  len: i64,
-                  lo: i64,
-                  hi: i64|
-                  -> Result<(i64, i64), Error> {
-                let state = ctx.data_mut();
-                if cap != CAP || !state.opened || state.slot.is_some() || !(0..=16).contains(&len) {
-                    return Err(Error::new("invalid stdout owner or finite buffer"));
-                }
-                let mut bytes = [0; 16];
-                bytes[..8].copy_from_slice(&lo.to_le_bytes());
-                bytes[8..].copy_from_slice(&hi.to_le_bytes());
-                if std::str::from_utf8(&bytes[..len as usize]).is_err() {
-                    return Err(Error::new("invalid UTF-8 boundary"));
-                }
-                let writer = state
-                    .writer
-                    .take()
-                    .ok_or_else(|| Error::new("missing stdout owner"))?;
-                state.opened = false; // ownership transferred, never duplicated
-                if state.cancel.load(Ordering::Acquire) {
-                    return Ok((0, io_error(4, 0) as i64));
-                }
-                let policy = state
-                    .policy
-                    .take()
-                    .ok_or_else(|| Error::new("missing source transfer policy"))?;
-                let fuel = state.fuel;
-                if len == 0 && !file {
+    if ready_only {
+        linker
+            .func_wrap(
+                ABI,
+                "finish_empty",
+                |mut ctx: Caller<'_, State>, cap: i64| -> Result<i64, Error> {
+                    let state = ctx.data_mut();
+                    if cap != CAP || !state.opened || state.slot.is_some() {
+                        return Err(Error::new("invalid ready output owner"));
+                    }
+                    let writer = state
+                        .writer
+                        .take()
+                        .ok_or_else(|| Error::new("missing stdout owner"))?;
+                    state.opened = false;
+                    if state.cancel.load(Ordering::Acquire) {
+                        return Ok(io_error(4, 0) as i64);
+                    }
+                    let policy = state
+                        .policy
+                        .take()
+                        .ok_or_else(|| Error::new("missing source transfer policy"))?;
                     let request =
-                        PolicyRunner::new(&policy, fuel).and_then(|mut p| p.request(0, 0));
+                        PolicyRunner::new(&policy, state.fuel).and_then(|mut p| p.request(0, 0));
+                    drop(writer); // preserves the existing empty-output settlement; no worker or flush
                     if request != Ok(0) {
-                        return Ok((0, io_error(6, 0) as i64));
+                        return Ok(io_error(6, 0) as i64);
                     }
-                    return Ok((0, 0));
-                } // Ready; no worker, no pending slot.
-                let cancel = Arc::clone(&state.cancel);
-                let slot = Slot::new_work(move |local| {
-                    drive_write(writer, bytes, len as usize, &cancel, local, policy, fuel)
-                });
-                match slot {
-                    Ok(slot) => {
-                        state.slot = Some(slot);
-                        state.report.pending += 1;
-                        Ok((1, TOKEN))
+                    Ok(0)
+                },
+            )
+            .map_err(|e| e.to_string())?;
+    } else {
+        linker
+            .func_wrap(
+                abi,
+                "begin_write",
+                move |mut ctx: Caller<'_, State>,
+                      cap: i64,
+                      len: i64,
+                      lo: i64,
+                      hi: i64|
+                      -> Result<(i64, i64), Error> {
+                    let state = ctx.data_mut();
+                    if cap != CAP
+                        || !state.opened
+                        || state.slot.is_some()
+                        || !(0..=16).contains(&len)
+                    {
+                        return Err(Error::new("invalid stdout owner or finite buffer"));
                     }
-                    Err(_) => Ok((0, io_error(5, 0) as i64)),
-                }
-            },
-        )
-        .map_err(|e| e.to_string())?;
-    linker
-        .func_wrap(
-            abi,
-            "resume_write",
-            |mut ctx: Caller<'_, State>, token: i64| -> Result<i64, Error> {
-                let state = ctx.data_mut();
-                if token != TOKEN {
-                    return Err(Error::new("invalid stdout continuation token"));
-                }
-                let mut slot = state
-                    .slot
-                    .take()
-                    .ok_or_else(|| Error::new("no live stdout interest"))?;
-                let result = slot.take_ready().map_err(Error::new)?;
-                drop(slot); // confirms worker cessation before returning Result
-                state.report.resumes += 1;
-                Ok(result as i64)
-            },
-        )
-        .map_err(|e| e.to_string())?;
+                    let mut bytes = [0; 16];
+                    bytes[..8].copy_from_slice(&lo.to_le_bytes());
+                    bytes[8..].copy_from_slice(&hi.to_le_bytes());
+                    if std::str::from_utf8(&bytes[..len as usize]).is_err() {
+                        return Err(Error::new("invalid UTF-8 boundary"));
+                    }
+                    let writer = state
+                        .writer
+                        .take()
+                        .ok_or_else(|| Error::new("missing stdout owner"))?;
+                    state.opened = false; // ownership transferred, never duplicated
+                    if state.cancel.load(Ordering::Acquire) {
+                        return Ok((0, io_error(4, 0) as i64));
+                    }
+                    let policy = state
+                        .policy
+                        .take()
+                        .ok_or_else(|| Error::new("missing source transfer policy"))?;
+                    let fuel = state.fuel;
+                    if len == 0 && !file {
+                        let request =
+                            PolicyRunner::new(&policy, fuel).and_then(|mut p| p.request(0, 0));
+                        if request != Ok(0) {
+                            return Ok((0, io_error(6, 0) as i64));
+                        }
+                        return Ok((0, 0));
+                    } // Ready; no worker, no pending slot.
+                    let cancel = Arc::clone(&state.cancel);
+                    let slot = Slot::new_work(move |local| {
+                        drive_write(writer, bytes, len as usize, &cancel, local, policy, fuel)
+                    });
+                    match slot {
+                        Ok(slot) => {
+                            state.slot = Some(slot);
+                            state.report.pending += 1;
+                            Ok((1, TOKEN))
+                        }
+                        Err(_) => Ok((0, io_error(5, 0) as i64)),
+                    }
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        linker
+            .func_wrap(
+                abi,
+                "resume_write",
+                |mut ctx: Caller<'_, State>, token: i64| -> Result<i64, Error> {
+                    let state = ctx.data_mut();
+                    if token != TOKEN {
+                        return Err(Error::new("invalid stdout continuation token"));
+                    }
+                    let mut slot = state
+                        .slot
+                        .take()
+                        .ok_or_else(|| Error::new("no live stdout interest"))?;
+                    let result = slot.take_ready().map_err(Error::new)?;
+                    drop(slot); // confirms worker cessation before returning Result
+                    state.report.resumes += 1;
+                    Ok(result as i64)
+                },
+            )
+            .map_err(|e| e.to_string())?;
+    }
     let instance = linker
         .instantiate_and_start(&mut store, &module)
         .map_err(|e| e.to_string())?;
-    let (status, tag_or_token, payload) = instance
-        .get_typed_func::<(), (i64, i64, i64)>(&store, ENTRY)
-        .map_err(|e| e.to_string())?
-        .call(&mut store, ())
-        .map_err(|e| e.to_string())?;
-    let (tag, payload) = match status {
-        0 => (tag_or_token, payload),
-        1 if tag_or_token == TOKEN && payload == 0 => {
-            let state = store.data_mut();
-            state
-                .slot
-                .as_mut()
-                .ok_or("missing stdout interest")?
-                .wait(&mut state.report)?;
-            instance
-                .get_typed_func::<i64, (i64, i64)>(&store, RESUME)
-                .map_err(|e| e.to_string())?
-                .call(&mut store, tag_or_token)
-                .map_err(|e| e.to_string())?
+    let (tag, payload) = if ready_only {
+        instance
+            .get_typed_func::<(), (i64, i64)>(&store, ENTRY)
+            .map_err(|e| e.to_string())?
+            .call(&mut store, ())
+            .map_err(|e| e.to_string())?
+    } else {
+        let (status, tag_or_token, payload) = instance
+            .get_typed_func::<(), (i64, i64, i64)>(&store, ENTRY)
+            .map_err(|e| e.to_string())?
+            .call(&mut store, ())
+            .map_err(|e| e.to_string())?;
+        match status {
+            0 => (tag_or_token, payload),
+            1 if tag_or_token == TOKEN && payload == 0 => {
+                let state = store.data_mut();
+                state
+                    .slot
+                    .as_mut()
+                    .ok_or("missing stdout interest")?
+                    .wait(&mut state.report)?;
+                instance
+                    .get_typed_func::<i64, (i64, i64)>(&store, RESUME)
+                    .map_err(|e| e.to_string())?
+                    .call(&mut store, tag_or_token)
+                    .map_err(|e| e.to_string())?
+            }
+            _ => return Err("invalid stdout continuation".into()),
         }
-        _ => return Err("invalid stdout continuation".into()),
     };
     let state = store.data();
     if state.slot.is_some() || state.opened || state.report.pending != state.report.resumes {
