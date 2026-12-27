@@ -3,9 +3,14 @@ use natk_core::{
 };
 const INPUT_LEXER: &str = include_str!("../../bootstrap/lexer_input.nk");
 const BOUNDED: &str = include_str!("../../bootstrap/lexer.nk");
+const UNICODE: &str = include_str!("../../bootstrap/unicode.nk");
 fn artifact() -> natk_core::Artifact {
     let mut modules = STANDARD_MODULES.to_vec();
     modules.extend([
+        SourceModule {
+            path: "bootstrap::unicode",
+            source: UNICODE,
+        },
         SourceModule {
             path: "bootstrap::lexer",
             source: BOUNDED,
@@ -45,6 +50,7 @@ fn natk_file_lexer_matches_actual_stage0_on_entire_independent_sources() {
         "/* start */\nfn main()->u64 {let numerical_identifier_far_beyond_sixteen_bytes:u64=0x2a;return numerical_identifier_far_beyond_sixteen_bytes<<2;}\n".to_owned(),
         "let one=12.34e-2;let two=0x1.fp+3;let s=\"竹\\n\"; // more\nstruct S {x:u64}\n".repeat(12),
         include_str!("../../bootstrap/lexer.nk").to_owned(),
+        "let 日本語=1;　let αβ=日本語;let café=αβ;".to_owned(),
         String::new(),
     ]{
         let expected=oracle(&source);
@@ -71,6 +77,10 @@ fn arbitrary_host_bytes_need_real_utf8_and_lexical_validation() {
 fn individual_file_token_spans_beyond_first_scalar_chunk_are_exact() {
     let mut modules = STANDARD_MODULES.to_vec();
     modules.extend([
+        SourceModule {
+            path: "bootstrap::unicode",
+            source: UNICODE,
+        },
         SourceModule {
             path: "bootstrap::lexer",
             source: BOUNDED,

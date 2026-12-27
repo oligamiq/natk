@@ -6,12 +6,38 @@ use std::io::input::byte;
 use bootstrap::lexer::Token;
 use bootstrap::lexer::Span;
 use bootstrap::lexer::span;
-use bootstrap::lexer::space;
-use bootstrap::lexer::alpha;
+use bootstrap::unicode::unicode_space;
+use bootstrap::unicode::xid_start;
+use bootstrap::unicode::xid_continue;
 use bootstrap::lexer::digit;
 use bootstrap::lexer::pair;
 use bootstrap::lexer::single;
 
+#[copy]
+struct Decoded{scalar:u64,width:u64}
+fn invalid()->Decoded{return Decoded{scalar:0,width:0};}
+fn decode(s:&Input,at:u64,len:u64)->Decoded{
+    if at>=len{return invalid();}
+    let a:u64=byte(&s,at);
+    if a<128{return Decoded{scalar:a,width:1};}
+    let mut n:u64=0;
+    let mut scalar:u64=0;
+    if a>=194&&a<=223{n=2;scalar=a&31;}
+    if a>=224&&a<=239{n=3;scalar=a&15;}
+    if a>=240&&a<=244{n=4;scalar=a&7;}
+    if n==0||n>len-at{return invalid();}
+    let b:u64=byte(&s,at+1);
+    if b<128||b>191{return invalid();}
+    if (a==224&&b<160)||(a==237&&b>159)||(a==240&&b<144)||(a==244&&b>143){return invalid();}
+    let mut k:u64=1;
+    while k<n{
+        let c:u64=byte(&s,at+k);
+        if c<128||c>191{return invalid();}
+        scalar=(scalar<<6)|(c&63);
+        k=k+1;
+    }
+    return Decoded{scalar:scalar,width:n};
+}
 fn same(src:&Input,start:u64,end:u64,word:str16)->bool {
     if end-start != word.byte_len { return false; }
     let mut i:u64=0;
@@ -57,7 +83,9 @@ pub fn next(s:&Input,offset:u64)->Token {
     if offset>len { return Token::Error(span(len,len)); }
     let mut at:u64=offset;
     while at<len {
-        if space(byte(&s,at)) { at=at+1; continue; }
+        let cp:Decoded=decode(&s,at,len);
+        if cp.width==0{return Token::Error(span(at,at+1));}
+        if unicode_space(cp.scalar) { at=at+cp.width; continue; }
         if at+1<len && byte(&s,at)==47 && byte(&s,at+1)==47 {
             at=at+2;
             while at<len && byte(&s,at)!=10 { at=at+1; }
@@ -76,10 +104,17 @@ pub fn next(s:&Input,offset:u64)->Token {
     if at==len {return Token::End(span(at,at));}
     let start:u64=at;
     let b:u64=byte(&s,at);
-    if alpha(b) {
-        at=at+1;
-        while at<len && (alpha(byte(&s,at))||digit(byte(&s,at),10)) {at=at+1;}
-        if keyword(&s,start,at) {return Token::Keyword(span(start,at));}
+    let first:Decoded=decode(&s,at,len);
+    if first.width==0{return Token::Error(span(start,at+1));}
+    if xid_start(first.scalar) {
+        at=at+first.width;
+        while at<len {
+            let cp:Decoded=decode(&s,at,len);
+            if cp.width==0{return Token::Error(span(at,at+1));}
+            if !xid_continue(cp.scalar){break;}
+            at=at+cp.width;
+        }
+        if keyword(&s,start,at){return Token::Keyword(span(start,at));}
         return Token::Identifier(span(start,at));
     }
     if digit(b,10) {
@@ -126,28 +161,13 @@ pub fn next(s:&Input,offset:u64)->Token {
 // Validate the actual entire byte sequence once before lexical use.
 // RFC 3629: reject overlong encodings, surrogate values, truncated
 // sequences, lone continuation bytes and scalars beyond U+10FFFF.
-pub fn valid_utf8(s:&Input)->bool {
+pub fn valid_utf8(s:&Input)->bool{
     let len:u64=length(&s);
-    let mut i:u64=0;
-    while i<len {
-        let a:u64=byte(&s,i);
-        if a<128 {i=i+1;continue;}
-        let mut n:u64=0;
-        if a>=194 && a<=223 {n=2;}
-        if a>=224 && a<=239 {n=3;}
-        if a>=240 && a<=244 {n=4;}
-        if n==0 || n>len-i {return false;}
-        let b:u64=byte(&s,i+1);
-        if b<128 || b>191 {return false;}
-        if (a==224 && b<160) || (a==237 && b>159) ||
-           (a==240 && b<144) || (a==244 && b>143) {return false;}
-        let mut k:u64=2;
-        while k<n {
-            let c:u64=byte(&s,i+k);
-            if c<128 || c>191 {return false;}
-            k=k+1;
-        }
-        i=i+n;
+    let mut at:u64=0;
+    while at<len{
+        let cp:Decoded=decode(&s,at,len);
+        if cp.width==0{return false;}
+        at=at+cp.width;
     }
     return true;
 }
