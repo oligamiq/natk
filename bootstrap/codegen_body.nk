@@ -26,6 +26,7 @@ use bootstrap::syntax::type_parse;
 use bootstrap::syntax::empty;
 use bootstrap::semantic::CheckResult;
 use bootstrap::semantic::ScalarConstant;
+use bootstrap::semantic::closed_scalar;
 use bootstrap::semantic::constant_unknown;
 use bootstrap::semantic::constant_literal;
 use bootstrap::semantic::constant_unary;
@@ -103,6 +104,27 @@ fn expected_local_type(s:&Input,layout:&Block,sigs:&Block,owner:u64,n:SyntaxNode
     }
 }
 
+// Replace a fully emitted closed conditional by its selected already
+// checked instruction region under one empty Block label. Preserve all
+// relative branch depths and retain declaration slots conservatively.
+fn compact_if_arm(code:&mut Block,dest:u64,first:u64,last:u64)->bool{
+    let end:u64=length(&code);
+    if dest>end||end-dest<3||first<dest+2||first>last||last>=end{return false;}
+    let size:u64=last-first;
+    if size>end-dest-3{return false;}
+    if !sequence_set(&mut code,dest,2)||!sequence_set(&mut code,dest+1,64){return false;}
+    // Source range cannot precede the destination. Forward copy therefore
+    // reads every original byte before any overlapping destination write.
+    let mut i:u64=0;
+    while i<size{
+        let op:u64=read_word(&code,first+i);
+        if op>255||!sequence_set(&mut code,dest+2+i,op){return false;}
+        i=i+1;
+    }
+    let final_end:u64=dest+2+size;
+    if !sequence_set(&mut code,final_end,11){return false;}
+    match truncate(&mut code,final_end+1){Status::Ok=>{return true;},Status::Err(e)=>{return false;},}
+}
 pub fn emit_block(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,owner:u64,base:u64,decl_start:u64,start:u64,end:u64,scope:u64,depth:u64,loop_depth:u64,root:bool)->CheckResult{
     let t:Token=next(&s,start);
     if symbol(&s,t)!=123{return bad(1,start,end);}
@@ -217,17 +239,33 @@ fn emit_stmt(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block
         if !byte(&mut code,11){return emit_error(n);}return r;
     }
     if n.kind==38{
+        let code_start:u64=length(&code);
         if !emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,decl_start,n.name_start,n.name_end,2)||!byte(&mut code,4)||!byte(&mut code,64){return emit_error(n);}
+        // Only the strict, typed literal tree with a nontrapping boolean
+        // result permits selecting an arm. Original expression lowering
+        // has already checked the whole condition.
+        let mut selected:u64=2;
+        match grouped_expression(&s,n.name_start,n.name_end){
+            Parse::Ok(c)=>{
+                let v:ScalarConstant=closed_scalar(&s,c);
+                if v.ty==2&&v.value<=1{selected=v.value;}
+            },
+            Parse::Err(e)=>{return bad(1,e.start,e.end);},
+        }
+        let yes_begin:u64=length(&code);
         let initial:OwnerResult=snapshot(&locals,&mut states);if initial.code!=0{return owner_error(initial);}
         let mut yes:SyntaxNode=empty();
         match block(&s,n.body_start,n.body_end){Parsed::Ok(b)=>{yes=b;},Parsed::Err(e)=>{return bad(1,e.start,e.end);},}
         let a:CheckResult=emit_block(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,decl_start,yes.start,yes.end,scope+1,depth+1,loop_depth,false);
         if a.code!=0{return a;}
+        let yes_end:u64=length(&code);
         let true_state:OwnerResult=snapshot(&locals,&mut states);if true_state.code!=0{return owner_error(true_state);}
         let restore:OwnerResult=restore_snapshot(&mut locals,&states,initial.value);if restore.code!=0{return owner_error(restore);}
         let mut b:CheckResult=good(0);
+        let mut no_begin:u64=yes_end;
         if n.aux!=0{
             if !byte(&mut code,5){return emit_error(n);}
+            no_begin=length(&code);
             let keyword:Token=next(&s,yes.end);
             match statement(&s,token_span(keyword).end,n.end,false){
                 Parsed::Ok(no)=>{b=emit_stmt(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,decl_start,no,scope,depth+1,loop_depth);},
@@ -235,7 +273,22 @@ fn emit_stmt(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block
             }
             if b.code!=0{return b;}
         }
+        let no_end:u64=length(&code);
         if !byte(&mut code,11){return emit_error(n);}
+        if selected<=1{
+            let mut result:u64=b.value;let mut first:u64=no_begin;let mut last:u64=no_end;
+            if selected==1{
+                let r:OwnerResult=restore_snapshot(&mut locals,&states,true_state.value);
+                if r.code!=0{return owner_error(r);}
+                result=a.value;first=yes_begin;last=yes_end;
+            }
+            // Both arms were checked against the actual initial state;
+            // only the reachable arm's owner state and terminality survive.
+            let released:OwnerResult=release_snapshot(&mut states,initial.value);
+            if released.code!=0{return owner_error(released);}
+            if !compact_if_arm(&mut code,code_start,first,last){return emit_error(n);}
+            return good(result);
+        }
         if b.value==1{
             let r:OwnerResult=restore_snapshot(&mut locals,&states,true_state.value);if r.code!=0{return owner_error(r);}
         }else if a.value==0{

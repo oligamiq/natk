@@ -2001,7 +2001,7 @@ fn selfhost_hard_operation_requirements_reject_retained_or_unsupported_evidence(
     for source in [
         "#[require(computation)]fn f(x:u64)->u64{x+1}fn main()->u64{f(41)}",
         "#[require(branch)]fn f(x:u64)->u64{x+1}fn main()->u64{f(41)}",
-        "#[require(branch)]fn main()->u64{if true{return 42;}else{return 0;}}",
+        "#[require(branch)]fn f(b:bool)->u64{if b{return 42;}else{return 0;}}fn main()->u64{f(true)}",
         "#[require(computation)]fn main()->u64{return 42;}",
         "#[require(computation)]fn main()->u64{18446744073709551615+1}",
         "#[require(computation)]fn f()->u64{4}#[require(computation)]fn main()->u64{f()}",
@@ -2068,5 +2068,124 @@ fn selfhost_hard_operation_requirements_admit_only_actual_eliminated_body_ops() 
         let (status, bytes) = output(&compiler, framed(source, &[]));
         assert_eq!(status, Value::U64(0), "{source}");
         assert_eq!(run(&bytes.unwrap()), value);
+    }
+}
+
+#[test]
+fn selfhost_literal_statement_if_removes_actual_final_branches() {
+    use wasmparser::{Operator, Parser, Payload};
+    let compiler = compiler();
+    let source = "#[require(branch)]fn main()->u64{let mut n:u64=4;if true{n=9;}else{n=7;}if false{n=2;}return n;}";
+    let (status, bytes) = output(&compiler, framed(source, &[]));
+    assert_eq!(status, Value::U64(0), "{source}");
+    let bytes = bytes.unwrap();
+    assert_eq!(run(&bytes), 9);
+    for p in Parser::new(0).parse_all(&bytes) {
+        if let Payload::CodeSectionEntry(body) = p.unwrap() {
+            assert!(
+                body.get_operators_reader()
+                    .unwrap()
+                    .into_iter()
+                    .all(|op| !matches!(op.unwrap(), Operator::If { .. } | Operator::BrIf { .. }))
+            );
+        }
+    }
+}
+
+#[test]
+fn selfhost_literal_statement_if_preserves_labels_terminators_and_traps() {
+    use natk_core::{execute, load_bootstrap_artifact};
+    use wasmparser::{Operator, Parser, Payload};
+    let compiler = compiler();
+    for (source, value) in [
+        ("#[require(branch)]fn main()->u64{if true{return 42;}}", 42),
+        (
+            "#[require(branch)]fn main()->u64{if false{return 1;}else if !false{return 42;}else{return 3;}}",
+            42,
+        ),
+        (
+            "#[require(branch)]fn main()->u64{let mut out:u64=3;if (true&&false)||!false{{out=42;}}else{out=0;}return out;}",
+            42,
+        ),
+        (
+            "fn main()->u64{let mut i:u64=0;while i<6{i=i+1;if true{if false{break;}else{continue;}}}return i;}",
+            6,
+        ),
+        (
+            "fn main()->u64{let mut i:u64=0;while i<9{i=i+1;if false{continue;}else{break;}}return i;}",
+            1,
+        ),
+        (
+            "fn main()->u64{let x:u64=18446744073709551615;if false{return x+1;}else{return 42;}}",
+            42,
+        ),
+    ] {
+        let (status, bytes) = output(&compiler, framed(source, &[]));
+        assert_eq!(status, Value::U64(0), "{source}");
+        let bytes = bytes.unwrap();
+        wasmparser::Validator::new().validate_all(&bytes).unwrap();
+        assert_eq!(run(&bytes), value, "{source}");
+        if source.starts_with("#[require") {
+            for p in Parser::new(0).parse_all(&bytes) {
+                if let Payload::CodeSectionEntry(body) = p.unwrap() {
+                    assert!(
+                        body.get_operators_reader()
+                            .unwrap()
+                            .into_iter()
+                            .all(|op| !matches!(
+                                op.unwrap(),
+                                Operator::If { .. } | Operator::BrIf { .. }
+                            ))
+                    );
+                }
+            }
+        }
+    }
+    for source in [
+        "fn main()->u64{let x:u64=18446744073709551615;if true{return x+1;}else{return 42;}}",
+        "fn main()->u64{let x:u64=1;if x/0>0{return 4;}else{return 42;}}",
+    ] {
+        let (status, bytes) = output(&compiler, framed(source, &[]));
+        assert_eq!(status, Value::U64(0), "{source}");
+        let a = load_bootstrap_artifact(bytes.unwrap()).unwrap();
+        assert!(execute(&a, 100_000).is_err(), "{source}");
+    }
+    for source in [
+        "fn main()->u64{if true{return 42;}else{return missing;}}",
+        "fn main()->u64{if false{return true;}else{return 42;}}",
+        "fn main()->u64{if true{return 42;}else{break;}}",
+        "fn main()->u64{if false{return 42;}}",
+        "#[require(branch)]fn f(b:bool)->u64{if b{return 42;}else{return 0;}}fn main()->u64{f(true)}",
+        "#[require(computation)]fn main()->u64{if true{return 42;}else{return 0;}}",
+    ] {
+        let (status, bytes) = output(&compiler, framed(source, &[]));
+        assert_ne!(status, Value::U64(0), "{source}");
+        assert!(bytes.is_none());
+    }
+}
+#[test]
+fn selfhost_literal_statement_if_selects_actual_owner_state_and_checks_dead_arm() {
+    let compiler = compiler();
+    let common = "#[noncopy]enum E{V(u64)}fn finish(e:E)->u64{match e{E::V(x)=>{return x;},}}";
+    for select in [true, false] {
+        let suffix = if select {
+            "fn main()->u64{let e:E=E::V(42);let mut result:u64=0;if true{result=finish(e);}else{result=7;}return result;}"
+        } else {
+            "fn main()->u64{let e:E=E::V(42);let mut result:u64=0;if false{result=finish(e);}else{result=7;}return finish(e);}"
+        };
+        let source = format!("{common}{suffix}");
+        let (status, bytes) = output(&compiler, framed(&source, &[]));
+        assert_eq!(status, Value::U64(0), "{source}");
+        assert_eq!(run(&bytes.unwrap()), 42);
+    }
+    for suffix in [
+        "fn main()->u64{let e:E=E::V(42);if false{finish(e);finish(e);}return finish(e);}",
+        "fn main()->u64{let e:E=E::V(42);if true{finish(e);}else{let leaked:E=E::V(3);}return 42;}",
+        "fn main()->u64{let e:E=E::V(42);if true{finish(e);}return finish(e);}",
+    ] {
+        let source = format!("{common}{suffix}");
+        let (status, bytes) = output(&compiler, framed(&source, &[]));
+        assert_ne!(status, Value::U64(0), "{source}");
+        assert!(bytes.is_none());
     }
 }

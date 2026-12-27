@@ -1656,3 +1656,31 @@ instructions and verifies the hard branch-elimination property,
 while the real pending/resume effect remains and a hard no-suspend
 requirement still fails. Invalid dead arms and selected argument
 traps remain checked.
+
+### Closed ordinary statement conditions
+
+The Natk-written ordinary `if` lowering now uses the same proven
+typed literal evaluator to eliminate a genuinely known condition.
+Both arms are ordinarily checked and emitted first, with distinct
+ownership snapshots. The compiler retains the selected snapshot
+and actual terminality, then compacts the selected instruction
+range with explicit bounded writes and truncation. Replacing the
+conditional label with an unconditional Wasm block preserves nested
+break/continue targets. Declaration slots remain conservative when
+removing them could change surviving local indices. Dynamic or
+unproved conditions retain their original branch and ordinary
+join; invalid dead source and selected traps still reject or trap.
+Context-free unresolved numeric comparison typing is not bypassed
+by the optimizer merely because the independent scalar evaluator
+could compute a result.
+
+The 655,563-byte, 23-unit bundle (SHA-256
+`99cd0b1db59311bbe6fd1a4e867db596902c14280901bc18fc283b618a863563`)
+generated identical 239,550-byte stage1/2/3 artifacts, SHA-256
+`95b126b0ae445ef80629d8ba566a7d30af6144fa3d39dd0110979a7373ec3f2e`.
+All twenty-seven independent positive and ten negative fixtures
+were checked across every stage. The hard branch-requirement
+example is 74 bytes, returns 42 and contains the actual selected
+assignment in a Block with no If/BrIf or cold-arm division. Other
+real local operations remain; this is not a computation-absence
+claim.
