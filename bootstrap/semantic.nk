@@ -168,7 +168,7 @@ fn absence_property(s:&Input,p:Span)->bool{
     }
     return false;
 }
-fn require_attributes(s:&Input,a:SyntaxNode)->CheckResult{
+pub fn require_attributes(s:&Input,a:SyntaxNode)->CheckResult{
     let mut pos:u64=a.start;
     while pos<a.end{
         let mark:Token=next(&s,pos);

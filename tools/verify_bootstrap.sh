@@ -57,13 +57,14 @@ write("arith", "use arithmetic::square; fn main()->u64 {let mut n:u64=4;while n<
 write("nominal", "#[copy] struct P{x:u64,y:u64} enum E{A(P),B}fn main()->u64{match E::A(P{x:4,y:2}){E::A(p)=>{return p.x*10+p.y;},E::B=>{return 9;},}}")
 write("borrow", "#[noncopy] enum E{Owned(u64)} fn update(e:&mut E){e.payload=e.payload+1;}fn take(e:E)->u64{match e{E::Owned(v)=>{return v;},}}fn main()->u64{let mut e:E=E::Owned(9);update(&mut e);return take(e);}")
 write("invalid", "fn main()->u64{return false;}")
-write("ready_async", "use arithmetic::step; async fn main()->u64{let a:u64=await step(38);return await step(a);}",
-      [("arithmetic", "pub async fn step(n:u64)->u64{return n+2;}")])
+write("ready_async", "use arithmetic::step; #[require(no_suspend,async_save,async_restore,async_state_transition)] async fn main()->u64{let a:u64=await step(38);return await step(a);}",
+      [("arithmetic", "#[require(no_alloc)] pub async fn step(n:u64)->u64{return n+2;}")])
 write("async_input", "use std::io::input::Open;use std::io::input::acquire;use std::io::input::length;use std::io::input::byte;use std::io::input::release;async fn take(o:Open)->u64{match o{Open::Ok(s)=>{let x:u64=length(&s)+byte(&s,0);release(s);return x;},Open::Err(e)=>{return e;},}}async fn main()->u64{let owner:Open=acquire();return await take(owner);}",
       [("std::io::input", Path("library/std/io/input.nk").read_bytes())])
 write("invalid_pending", "async fn main()->u64{return await test::pending_once(42);}")
 write("invalid_implicit", "async fn step()->u64{return 42;}async fn main()->u64{return step();}")
 write("invalid_sync_await", "async fn step()->u64{return 42;}fn main()->u64{return await step();}")
+write("invalid_require_call", "#[require(call)] async fn main()->u64{return 42;}")
 write("publish", Path("examples/codes/publish-bytes.nk").read_bytes(),
       [("alloc::words", Path("library/alloc/words.nk").read_bytes()),
        ("alloc::publish", Path("library/alloc/publish.nk").read_bytes())])
@@ -93,7 +94,7 @@ for n in 1 2 3; do
         esac
         echo "stage$n $sample verified"
     done
-    for invalid in invalid invalid_pending invalid_implicit invalid_sync_await; do
+    for invalid in invalid invalid_pending invalid_implicit invalid_sync_await invalid_require_call; do
         if "$runner" --run-wasm "$d/stage$n.wasm" --input-file "$q/$invalid.nkb" \
                 --arena-words 131072 --fuel 500000000 --output-file "$q/$invalid.stage$n.wasm"; then
             echo "$invalid source unexpectedly succeeded" >&2

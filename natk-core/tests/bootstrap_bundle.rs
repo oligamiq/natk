@@ -340,3 +340,41 @@ async fn main()->u64{
     assert_ne!(status, Value::U64(0));
     assert!(bytes.is_none());
 }
+
+#[test]
+fn selfhost_pure_ready_hard_requirements_use_final_module_absence_not_async_guessing() {
+    let a = compiler();
+    let source = r#"
+#[require(no_suspend,async_suspend,async_save,async_restore,no_alloc)]
+async fn step(n:u64)->u64{return n+1;}
+#[require(async_state_transition,guest_memory,guest_alloc)]
+async fn main()->u64{return await step(41);}
+"#;
+    let (status, bytes) = output(&a, framed(source, &[]));
+    assert_eq!(status, Value::U64(0));
+    let bytes = bytes.unwrap();
+    natk_core::verify_memoryless(&bytes).unwrap();
+    assert_eq!(run(&bytes), 42);
+    for bad in [
+        source.replace("no_alloc", "call"),
+        source.replace("no_alloc", "computation"),
+        source.replace("require(no_suspend", "expect(no_suspend"),
+        source.replace(
+            "return await step(41)",
+            "return await test::pending_once(42)",
+        ),
+    ] {
+        let (status, bytes) = output(&a, framed(&bad, &[]));
+        assert_ne!(status, Value::U64(0), "{bad}");
+        assert!(bytes.is_none());
+    }
+    let backing = r#"use std::io::input::Open;use std::io::input::acquire;use std::io::input::release;
+#[require(no_alloc)] async fn main()->u64{match acquire(){Open::Ok(input)=>{release(input);return 42;},Open::Err(e)=>{return e;},}}"#;
+    let mods = [(
+        "std::io::input",
+        include_str!("../../library/std/io/input.nk"),
+    )];
+    let (status, bytes) = output(&a, framed(backing, &mods));
+    assert_ne!(status, Value::U64(0));
+    assert!(bytes.is_none());
+}

@@ -1057,6 +1057,24 @@ Pending, implicit async calls and await in synchronous functions were
 rejected without publishing output. This is a Ready-only extension of
 the self-hosted subset, not full async self-hosting or native WASI codegen.
 
+A later run extends the pure source-compiler profile with function-level
+hard requirements for verifiable module-wide absence (including
+`no_suspend`, async save/restore/state-transition absence and `no_alloc`).
+The independent final byte verifier, rather than an async source flag,
+establishes this proof. Local operation-level, unsupported properties,
+warning assertions and opaque backing allocation requirements are
+rejected rather than silently accepted. With these changes, the 538,753
+byte source bundle (SHA-256
+`6f06ff54e6d4d068d6f1b454a86a0fcf8dbc97142ab278cd90bdd7c4ac3d4b9d`)
+produced identical 177,896-byte stage 1/2/3 Wasm artifacts (SHA-256
+`7a006a56b707f7725cc7e6fc35c1b802ea899e00f30d6866698c44813850e57f`);
+each compiled the same Ready async fixture with actual hard requirements
+and rejected an unprovable call-elimination assertion without publishing.
+The loader also recognizes the exact bounded terminal PendingTest
+artifact protocol from bytes (no mixed backing authorities), validates
+the final begin/resume body structure and run-time generation; this
+does not mean the current Natk source emitter already produces it.
+
 ### Async optimization of the current Rust bootstrap targets
 
 The compiler distinguishes a statically proven Ready operation from a
@@ -1099,8 +1117,9 @@ argument execute before one common begin/resume boundary. Neither the branch
 selector nor the overwritten destination is parked. Constant conditions
 are eliminated only after both arms are type checked; runtime traps remain
 on the selected path. Liveness in other nested scopes is conservative. Proven immutable closed
-u64/bool initializers are reconstructed after a real resume in the bounded
-sequence backend rather than occupying a saved lane. Dynamic, mutable and
+u64/bool initializers are reconstructed after a real resume in both the
+bounded sequence and the non-tail inline backend rather than occupying a
+saved lane. Dynamic, mutable and
 nonCopy values are not assumed constant. This reduces runtime state, not
 necessarily emitted code size.
 
@@ -1124,7 +1143,8 @@ remains. Acyclic non-tail named let-await calls with finite scalar, Copy
 product and nominal nonCopy values are statically expanded: caller and
 callee lexical scopes are distinct, and only their live typed lanes are
 carried over a true suspension. A Copy product now contributes only the
-fields demanded by actual suffix reads across inline frames; assignment
+fields demanded by actual suffix reads across inline frames or the bounded
+sequence; assignment
 kills the overwritten field, while whole-value use retains its required
 lanes. A sparse product reconstructs only its actual captured scalar lanes
 in ordinary Wasm locals, with no additional host or guest storage. There

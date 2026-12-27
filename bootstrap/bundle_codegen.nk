@@ -13,6 +13,7 @@ use bootstrap::lexer_input::next;
 use bootstrap::parser::token_span;
 use bootstrap::parser::symbol;
 use bootstrap::syntax::Parsed;
+use bootstrap::syntax::attributes;
 use bootstrap::module_parser::item;
 use bootstrap::resolve::Resolution;
 use bootstrap::resolve::build;
@@ -37,6 +38,7 @@ use bootstrap::wasm_writer::end_section;
 use bootstrap::wasm_writer::magic;
 use bootstrap::codegen_body::emit_function_result;
 use bootstrap::semantic::CheckResult;
+use bootstrap::semantic::require_attributes;
 use bootstrap::artifact_verify::pure_scalar_wasm;
 
 fn missing()->u64{return 18446744073709551615;}
@@ -107,7 +109,9 @@ fn main_index(s:&Input,sigs:&Block)->u64{
     return missing();
 }
 // Root executable statements are not a language entry point; ordinary
-// Function assertions remain rejected until exact source-scope proof exists.
+// Module-wide absence proves function-level hard requirements only for the
+// pure artifact, after independent pure_scalar_wasm verification below.
+// Backing effect and local operation-level assertions remain unsupported.
 // Async ordinary functions are Ready-only in this closed target: all host
 // primitives remain explicit synchronous backing; no Pending ABI is admitted.
 fn supported(s:&Input,symbols:&Block,sigs:&Block)->bool{
@@ -119,7 +123,17 @@ fn supported(s:&Input,symbols:&Block,sigs:&Block)->bool{
                 let owner:u64=record_field(&sigs,i,1);
                 let st:u64=symbol_field(&symbols,owner,4);
                 let t:Token=next(&s,st);
-                if symbol(&s,t)==35{return false;}
+                if symbol(&s,t)==35{
+                    if host_count(&sigs)!=0{return false;}
+                    let end:u64=symbol_field(&symbols,owner,5);
+                    match attributes(&s,st,end){
+                        Parsed::Ok(a)=>{
+                            let checked:CheckResult=require_attributes(&s,a);
+                            if a.count==0||checked.code!=0{return false;}
+                        },
+                        Parsed::Err(e)=>{return false;},
+                    }
+                }
                 if asynchronous{
                     let mut param:u64=0;
                     while param<record_field(&sigs,i,7){
