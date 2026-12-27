@@ -36,7 +36,7 @@ pub(super) fn sequence_shape(
     bool,
 )> {
     match kind {
-        HostKind::PendingSlice { live, bools } => {
+        HostKind::PendingSlice { live, bools, .. } => {
             let mut widths = [0; MAX_PENDING_STAGES];
             let mut masks = [0; MAX_PENDING_STAGES];
             widths[0] = live;
@@ -48,6 +48,7 @@ pub(super) fn sequence_shape(
             widths,
             bools,
             optional_final,
+            ..
         } => Some((count as usize, widths, bools, optional_final)),
         _ => None,
     }
@@ -64,8 +65,15 @@ fn lane_types(width: u8, bools: u16) -> Vec<ValType> {
         .collect()
 }
 
+#[path = "host_inline.rs"]
+mod inline;
+#[path = "host_async_input.rs"]
+mod input_support;
 #[path = "host_pending.rs"]
 mod pending;
+pub(super) fn try_lower_inline(module: &crate::Module) -> Option<CResult<Artifact>> {
+    inline::try_lower(module)
+}
 pub(super) fn try_lower_slice(module: &crate::Module<'_>) -> Option<CResult<Artifact>> {
     pending::try_lower(module)
 }
@@ -307,9 +315,46 @@ pub(super) fn verify_imports(bytes: &[u8], kind: HostKind) -> Result<(), String>
         };
         let mut start = vec![i; 2];
         start.extend(lanes(0));
-        let mut want_types = vec![(vec![i], vec![i]), (vec![], start)];
-        let mut want_functions = vec![1];
-        let mut want_exports = vec![(ENTRY, ExternalKind::Func, 2)];
+        let (input, helpers) = match kind {
+            HostKind::PendingSlice { input, helpers, .. }
+            | HostKind::PendingSequence { input, helpers, .. } => (input, helpers as usize),
+            _ => unreachable!(),
+        };
+        let mut want_types = vec![(vec![i], vec![i])];
+        let mut want_imports = vec![
+            (ABI, "begin", TypeRef::Func(0)),
+            (ABI, "resume", TypeRef::Func(0)),
+        ];
+        if input {
+            for (name, params, results) in [
+                ("input_open", vec![], vec![i, i]),
+                ("input_len", vec![i], vec![i, i]),
+                ("input_byte", vec![i, i], vec![i, i]),
+                ("input_close", vec![i], vec![]),
+            ] {
+                want_imports.push((
+                    host_input::ABI,
+                    name,
+                    TypeRef::Func(want_types.len() as u32),
+                ));
+                want_types.push((params, results));
+            }
+        }
+        let prefix = want_types.len();
+        if imports != want_imports
+            || types.len() != prefix + helpers + count + 1
+            || functions.len() != helpers + count + 1
+            || types[..prefix] != want_types
+            || functions
+                .iter()
+                .enumerate()
+                .any(|(n, &t)| t as usize != prefix + n)
+        {
+            return Err("unexpected exact finite continuation imports or helper layout".into());
+        }
+        let base = (imports.len() + helpers) as u32;
+        let mut want_stages = vec![(vec![], start)];
+        let mut want_exports = vec![(ENTRY, ExternalKind::Func, base)];
         for (stage, _) in widths[..count].iter().enumerate() {
             let results = if stage + 1 < count {
                 let mut v = vec![i; 2];
@@ -320,19 +365,14 @@ pub(super) fn verify_imports(bytes: &[u8], kind: HostKind) -> Result<(), String>
             };
             let mut params = vec![i];
             params.extend(lanes(stage));
-            want_types.push((params, results));
-            want_functions.push(2 + stage as u32);
-            want_exports.push((RESUME_NAMES[stage], ExternalKind::Func, 3 + stage as u32));
+            want_stages.push((params, results));
+            want_exports.push((
+                RESUME_NAMES[stage],
+                ExternalKind::Func,
+                base + 1 + stage as u32,
+            ));
         }
-        if types != want_types
-            || imports
-                != [
-                    (ABI, "begin", TypeRef::Func(0)),
-                    (ABI, "resume", TypeRef::Func(0)),
-                ]
-            || functions != want_functions
-            || exports != want_exports
-        {
+        if types[prefix + helpers..] != want_stages || exports != want_exports {
             return Err("unexpected exact finite continuation sequence ABI".into());
         }
         return Ok(());
@@ -458,17 +498,41 @@ impl Drop for Slot {
         }
     }
 }
-#[derive(Default)]
 struct HostState {
+    input: host_input::InputOwner,
     slot: Option<Slot>,
     report: AsyncReport,
 }
 pub(super) fn execute(artifact: &Artifact, fuel: u64) -> Result<(Value, AsyncReport), String> {
+    execute_pending(artifact, fuel, None)
+}
+pub(super) fn execute_input(
+    artifact: &Artifact,
+    fuel: u64,
+    bytes: Vec<u8>,
+) -> Result<(Value, AsyncReport), String> {
+    execute_pending(artifact, fuel, Some(bytes))
+}
+fn execute_pending(
+    artifact: &Artifact,
+    fuel: u64,
+    bytes: Option<Vec<u8>>,
+) -> Result<(Value, AsyncReport), String> {
+    if artifact.host.input() != bytes.is_some() {
+        return Err("explicit input authorization required".into());
+    }
     let mut config = Config::default();
     config.consume_fuel(true);
     let engine = Engine::new(&config);
     let module = wasmi::Module::new(&engine, artifact.wasm()).map_err(|e| e.to_string())?;
-    let mut store = Store::new(&engine, HostState::default());
+    let mut store = Store::new(
+        &engine,
+        HostState {
+            input: host_input::InputOwner::optional(bytes)?,
+            slot: None,
+            report: AsyncReport::default(),
+        },
+    );
     store.set_fuel(fuel).map_err(|e| e.to_string())?;
     let sequence = sequence_shape(artifact.host);
     let max_stages = sequence.map_or(1, |(count, _, _, _)| count);
@@ -513,6 +577,9 @@ pub(super) fn execute(artifact: &Artifact, fuel: u64) -> Result<(Value, AsyncRep
             },
         )
         .map_err(|e| e.to_string())?;
+    if artifact.host.input() {
+        host_input::register_input(&mut linker, |s| &mut s.input)?;
+    }
     let instance = linker
         .instantiate_and_start(&mut store, &module)
         .map_err(|e| e.to_string())?;
@@ -529,7 +596,8 @@ pub(super) fn execute(artifact: &Artifact, fuel: u64) -> Result<(Value, AsyncRep
         for (stage, &live) in widths[..count].iter().enumerate() {
             if optional_final && stage + 1 == count && matches!(parked[0], wasmi::Val::I64(0)) {
                 let state = store.data();
-                if state.slot.is_some()
+                if !state.input.settled()
+                    || state.slot.is_some()
                     || state.report.pending != stage
                     || state.report.resumes != stage
                 {
@@ -580,7 +648,11 @@ pub(super) fn execute(artifact: &Artifact, fuel: u64) -> Result<(Value, AsyncRep
             std::mem::swap(&mut parked, &mut next);
         }
         let state = store.data();
-        if state.slot.is_some() || state.report.resumes != count || state.report.pending != count {
+        if !state.input.settled()
+            || state.slot.is_some()
+            || state.report.resumes != count
+            || state.report.pending != count
+        {
             return Err("unsettled interest sequence".into());
         }
         let wasmi::Val::I64(value) = parked[0] else {

@@ -75,13 +75,38 @@ pub(super) fn verify_imports(bytes: &[u8], host: HostKind) -> Result<(), String>
     }
     Ok(())
 }
-struct State {
+/// One execution's explicitly authorized, uniquely owned input backing.
+/// The original byte vector is moved into the state, never copied; no path
+/// or filesystem authority is stored here or exposed by the guest ABI.
+pub(super) struct InputOwner {
     bytes: Option<Vec<u8>>,
     live: bool,
     opened: bool,
-    storage: Option<host_storage::Storage>,
 }
-impl State {
+impl InputOwner {
+    pub(super) fn new(bytes: Vec<u8>) -> Result<Self, String> {
+        if bytes.len() > MAX_INPUT_BYTES {
+            return Err("authorized input exceeds 64 MiB bound".into());
+        }
+        Ok(Self {
+            bytes: Some(bytes),
+            live: false,
+            opened: false,
+        })
+    }
+    pub(super) fn optional(bytes: Option<Vec<u8>>) -> Result<Self, String> {
+        match bytes {
+            Some(bytes) => Self::new(bytes),
+            None => Ok(Self {
+                bytes: None,
+                live: false,
+                opened: false,
+            }),
+        }
+    }
+    pub(super) fn settled(&self) -> bool {
+        !self.live
+    }
     fn check(&self, handle: i64) -> Result<&[u8], Error> {
         if !self.live || handle != HANDLE {
             return Err(Error::new("invalid or expired input owner"));
@@ -90,6 +115,81 @@ impl State {
             .as_deref()
             .ok_or_else(|| Error::new("input not authorized"))
     }
+    fn open(&mut self) -> (i64, i64) {
+        if self.opened || self.bytes.is_none() {
+            (1, 1)
+        } else {
+            self.opened = true;
+            self.live = true;
+            (0, HANDLE)
+        }
+    }
+    fn len(&self, handle: i64) -> Result<(i64, i64), Error> {
+        Ok((self.check(handle)?.len() as i64, handle))
+    }
+    fn byte(&self, handle: i64, index: i64) -> Result<(i64, i64), Error> {
+        let bytes = self.check(handle)?;
+        let byte = bytes
+            .get(
+                usize::try_from(index as u64)
+                    .map_err(|_| Error::new("input offset out of bounds"))?,
+            )
+            .ok_or_else(|| Error::new("input offset out of bounds"))?;
+        Ok((i64::from(*byte), handle))
+    }
+    fn close(&mut self, handle: i64) -> Result<(), Error> {
+        self.check(handle)?;
+        self.live = false;
+        Ok(())
+    }
+}
+
+/// Register the exact same input protocol for any execution state containing
+/// an InputOwner. The accessor selects only that execution's owned backing.
+pub(super) fn register_input<S: 'static>(
+    linker: &mut Linker<S>,
+    access: fn(&mut S) -> &mut InputOwner,
+) -> Result<(), String> {
+    linker
+        .func_wrap(ABI, "input_open", move |mut c: Caller<'_, S>| {
+            access(c.data_mut()).open()
+        })
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap(
+            ABI,
+            "input_len",
+            move |mut c: Caller<'_, S>, handle: i64| -> Result<(i64, i64), Error> {
+                access(c.data_mut()).len(handle)
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap(
+            ABI,
+            "input_byte",
+            move |mut c: Caller<'_, S>, handle: i64, index: i64| -> Result<(i64, i64), Error> {
+                access(c.data_mut()).byte(handle, index)
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap(
+            ABI,
+            "input_close",
+            move |mut c: Caller<'_, S>, handle: i64| -> Result<(), Error> {
+                access(c.data_mut()).close(handle)
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+struct State {
+    input: InputOwner,
+    storage: Option<host_storage::Storage>,
+}
+impl State {
     fn storage(&self) -> Result<&host_storage::Storage, Error> {
         self.storage
             .as_ref()
@@ -115,73 +215,16 @@ pub(super) fn execute(
     {
         return Err("explicit input/storage authorizations must match the artifact".into());
     }
-    if bytes.as_ref().is_some_and(|b| b.len() > MAX_INPUT_BYTES) {
-        return Err("authorized input exceeds 64 MiB bound".into());
-    }
+    let input = InputOwner::optional(bytes)?;
     let storage = words.map(host_storage::Storage::new).transpose()?;
     let mut config = Config::default();
     config.consume_fuel(true);
     let engine = Engine::new(&config);
     let module = WasmiModule::new(&engine, artifact.wasm()).map_err(|e| e.to_string())?;
-    let mut store = Store::new(
-        &engine,
-        State {
-            bytes,
-            live: false,
-            opened: false,
-            storage,
-        },
-    );
+    let mut store = Store::new(&engine, State { input, storage });
     store.set_fuel(fuel).map_err(|e| e.to_string())?;
     let mut linker = Linker::<State>::new(&engine);
-    linker
-        .func_wrap(ABI, "input_open", |mut c: Caller<'_, State>| {
-            let s = c.data_mut();
-            if s.opened || s.bytes.is_none() {
-                (1i64, 1i64)
-            } else {
-                s.opened = true;
-                s.live = true;
-                (0i64, HANDLE)
-            }
-        })
-        .map_err(|e| e.to_string())?;
-    linker
-        .func_wrap(
-            ABI,
-            "input_len",
-            |c: Caller<'_, State>, handle: i64| -> Result<(i64, i64), Error> {
-                Ok((c.data().check(handle)?.len() as i64, handle))
-            },
-        )
-        .map_err(|e| e.to_string())?;
-    linker
-        .func_wrap(
-            ABI,
-            "input_byte",
-            |c: Caller<'_, State>, handle: i64, index: i64| -> Result<(i64, i64), Error> {
-                let bytes = c.data().check(handle)?;
-                let byte = bytes
-                    .get(
-                        usize::try_from(index as u64)
-                            .map_err(|_| Error::new("input offset out of bounds"))?,
-                    )
-                    .ok_or_else(|| Error::new("input offset out of bounds"))?;
-                Ok((i64::from(*byte), handle))
-            },
-        )
-        .map_err(|e| e.to_string())?;
-    linker
-        .func_wrap(
-            ABI,
-            "input_close",
-            |mut c: Caller<'_, State>, handle: i64| -> Result<(), Error> {
-                c.data().check(handle)?;
-                c.data_mut().live = false;
-                Ok(())
-            },
-        )
-        .map_err(|e| e.to_string())?;
+    register_input(&mut linker, |s| &mut s.input)?;
     let abi = host_storage::ABI;
     linker
         .func_wrap(
@@ -293,7 +336,8 @@ pub(super) fn execute(
         .map_err(|e| e.to_string())?
         .call(&mut store, ())
         .map_err(|e| e.to_string())?;
-    if store.data().live || store.data().storage.as_ref().is_some_and(|s| !s.settled()) {
+    if !store.data().input.settled() || store.data().storage.as_ref().is_some_and(|s| !s.settled())
+    {
         return Err("explicit backing owner/domain was not settled".into());
     }
     let publication = store
@@ -304,4 +348,85 @@ pub(super) fn execute(
         .transpose()?
         .flatten();
     Ok((Value::U64(result as u64), publication))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reusable_input_owner_enforces_single_open_and_exact_handle() {
+        let mut owner = InputOwner::new(vec![9, 27]).unwrap();
+        assert!(owner.settled());
+        assert!(owner.len(HANDLE).is_err());
+        assert_eq!(owner.open(), (0, HANDLE));
+        assert!(!owner.settled());
+        assert_eq!(owner.open(), (1, 1));
+        assert!(owner.len(HANDLE + 1).is_err());
+        assert_eq!(owner.len(HANDLE).unwrap(), (2, HANDLE));
+        assert_eq!(owner.byte(HANDLE, 1).unwrap(), (27, HANDLE));
+        assert!(owner.byte(HANDLE, -1).is_err());
+        assert!(owner.byte(HANDLE, 2).is_err());
+        assert!(owner.close(HANDLE + 1).is_err());
+        assert!(!owner.settled());
+        owner.close(HANDLE).unwrap();
+        assert!(owner.settled());
+        assert!(owner.close(HANDLE).is_err());
+        assert_eq!(owner.open(), (1, 1));
+    }
+
+    #[test]
+    fn exact_imports_register_in_an_independent_execution_state() {
+        struct OtherState {
+            input: InputOwner,
+            marker: u64,
+        }
+        let engine = Engine::default();
+        let mut linker = Linker::<OtherState>::new(&engine);
+        register_input(&mut linker, |state| &mut state.input).unwrap();
+        let module = WasmiModule::new(
+            &engine,
+            wat::parse_str(
+                r#"(module
+                    (import "natk.input.v1" "input_open" (func $open (result i64 i64)))
+                    (import "natk.input.v1" "input_len" (func $len (param i64) (result i64 i64)))
+                    (import "natk.input.v1" "input_byte" (func $byte (param i64 i64) (result i64 i64)))
+                    (import "natk.input.v1" "input_close" (func $close (param i64)))
+                    (func (export "run") (result i64) (local $handle i64) (local $n i64)
+                        call $open local.set $handle drop
+                        local.get $handle call $len local.set $handle local.set $n
+                        local.get $handle i64.const 0 call $byte local.set $handle
+                        local.get $n i64.add
+                        local.get $handle call $close))"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut store = Store::new(
+            &engine,
+            OtherState {
+                input: InputOwner::new(vec![80, 90]).unwrap(),
+                marker: 7,
+            },
+        );
+        let instance = linker.instantiate_and_start(&mut store, &module).unwrap();
+        assert_eq!(
+            instance
+                .get_typed_func::<(), i64>(&store, "run")
+                .unwrap()
+                .call(&mut store, ())
+                .unwrap(),
+            82
+        );
+        assert!(store.data().input.settled());
+        assert_eq!(store.data().marker, 7);
+    }
+
+    #[test]
+    fn absent_input_authority_stays_settled() {
+        let mut owner = InputOwner::optional(None).unwrap();
+        assert_eq!(owner.open(), (1, 1));
+        assert!(owner.settled());
+        assert!(owner.byte(HANDLE, 0).is_err());
+    }
 }

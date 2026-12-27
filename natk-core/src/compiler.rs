@@ -46,12 +46,18 @@ enum HostKind {
     PendingSlice {
         live: u8,
         bools: u16,
+        input: bool,
+        helpers: u16,
+        inline_non_tail: bool,
     },
     PendingSequence {
         count: u8,
         widths: [u8; 8],
         bools: [u16; 8],
         optional_final: bool,
+        input: bool,
+        helpers: u16,
+        inline_non_tail: bool,
     },
     Input,
     Storage,
@@ -70,7 +76,11 @@ impl HostKind {
     fn input(self) -> bool {
         matches!(
             self,
-            Self::Input | Self::InputStorage | Self::InputStorageOutput
+            Self::Input
+                | Self::InputStorage
+                | Self::InputStorageOutput
+                | Self::PendingSlice { input: true, .. }
+                | Self::PendingSequence { input: true, .. }
         )
     }
     fn storage(self) -> bool {
@@ -2098,16 +2108,18 @@ fn compile_module(
     // annotations must become explicit Unknown reports, never disappear.
     let (effect_module, opaque) = optimization::effect_source(module).map_err(|e| vec![e])?;
     let input_mode=module.items.iter().any(|i|matches!(&i.value,Item::Host(h) if h.attributes.iter().any(|a|a.value.name.value=="host"&&a.value.arguments.first().is_some_and(|p|host_input::primitive(p.value)||storage_primitive(p.value)||p.value=="block_publish"))));
-    let mut artifact = if input_mode {
-        lower(module, (0..source_len).into())
-    } else {
-        match host_async::try_lower(&effect_module)
-            .or_else(|| host_async::try_lower_slice(&effect_module))
-            .or_else(|| host_stdout::try_lower(&effect_module))
-        {
-            Some(x) => x,
-            None => lower(module, (0..source_len).into()),
-        }
+    let mut artifact = match host_async::try_lower(&effect_module)
+        .or_else(|| host_async::try_lower_inline(&effect_module))
+        .or_else(|| host_async::try_lower_slice(&effect_module))
+        .or_else(|| {
+            if input_mode {
+                None
+            } else {
+                host_stdout::try_lower(&effect_module)
+            }
+        }) {
+        Some(x) => x,
+        None => lower(module, (0..source_len).into()),
     }
     .map_err(|e| vec![e])?;
     verify_artifact(&artifact).map_err(|message| {
@@ -2126,7 +2138,13 @@ fn compile_module(
     ) {
         let finite_sequence = matches!(
             artifact.host,
-            HostKind::PendingSlice { .. } | HostKind::PendingSequence { .. }
+            HostKind::PendingSlice {
+                inline_non_tail: false,
+                ..
+            } | HostKind::PendingSequence {
+                inline_non_tail: false,
+                ..
+            }
         );
         let transitive: Vec<_> = if finite_sequence {
             module
@@ -2134,7 +2152,7 @@ fn compile_module(
                 .iter()
                 .filter_map(|i| {
                     if let Item::Function(f) = &i.value {
-                        Some(f.name.value)
+                        f.is_async.then_some(f.name.value)
                     } else {
                         None
                     }
@@ -2409,8 +2427,23 @@ pub fn execute_with_report(artifact: &Artifact, fuel: u64) -> Result<(Value, Asy
 }
 /// Execute with exactly one caller-provided owned input byte buffer.
 pub fn execute_with_input(artifact: &Artifact, fuel: u64, bytes: Vec<u8>) -> Result<Value, String> {
+    execute_with_input_and_report(artifact, fuel, bytes).map(|(v, _)| v)
+}
+pub fn execute_with_input_and_report(
+    artifact: &Artifact,
+    fuel: u64,
+    bytes: Vec<u8>,
+) -> Result<(Value, AsyncReport), String> {
     verify_artifact(artifact)?;
-    host_input::execute(artifact, fuel, Some(bytes), None, false).map(|(v, _)| v)
+    if matches!(
+        artifact.host,
+        HostKind::PendingSlice { input: true, .. } | HostKind::PendingSequence { input: true, .. }
+    ) {
+        host_async::execute_input(artifact, fuel, bytes)
+    } else {
+        host_input::execute(artifact, fuel, Some(bytes), None, false)
+            .map(|(v, _)| (v, AsyncReport::default()))
+    }
 }
 /// Execute with an explicit caller-provided word budget, no input file.
 pub fn execute_with_storage(artifact: &Artifact, fuel: u64, words: usize) -> Result<Value, String> {

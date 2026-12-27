@@ -1,0 +1,20 @@
+
+use std::io::input::Input;
+use std::io::input::Open;
+use std::io::input::acquire;
+use std::io::input::length;
+use std::io::input::byte;
+use std::io::input::release;
+async fn main()->u64{
+    let acquired:Open=acquire();
+    let n:u64=await test::pending_once(2);
+    match acquired {
+        Open::Ok(input)=>{
+            let size:u64=length(&input);
+            let first:u64=byte(&input,0);
+            release(input);
+            return size+first+n;
+        },
+        Open::Err(e)=>{return e;},
+    }
+}

@@ -1080,18 +1080,29 @@ and dynamic branches is deliberately conservative.
 A nonCopy nominal owner remains live even when ordinary scalar data-flow
 would mark it unused. Moved bindings are not captured, and all normally
 reachable exits must consume or return the unique owner. The source
-compiler rejects unsupported host-resource or borrowed-owner continuations
-rather than manufacturing a value. Dead initializer evaluation (including
-possible checked traps) is not silently discarded. A dynamic conditional
+compiler supports the explicit Input acquisition enum carrying an authorized
+host-owned input handle through Pending. The four input primitives and
+ordinary synchronous source wrappers keep their independently checked ABI;
+the runtime requires the same explicit input authorization and exactly one
+settlement of a live owner. Bare unsupported resource layouts and borrowed
+continuations are rejected rather than manufacturing a value. Dead
+initializer evaluation (including possible checked traps) is not silently discarded. A dynamic conditional
 that returns Ready creates no new pending interest; its other path can
 perform the actual operation, preserve its generation and settle on
 resume. Actual final byte evidence identifies scalar transfer lanes;
 whole-function no-suspend requests across a verified fused tail chain
 are transitive. A source-local direct tail-call assertion can verify
 elimination of that call boundary while the real begin/resume operation
-remains. This does not cover arbitrary non-tail suspended calls, loops
-containing await, general branching state graphs, arbitrary owner/lease
-layouts, or multi-operation co-drive composition.
+remains. Acyclic non-tail named let-await calls in Copy scalar functions
+are also statically expanded: caller and callee lexical scopes are distinct,
+and only their live typed lanes are carried over a true suspension. There
+is no extra coroutine stack for the expanded call. Per-source non-tail
+scope proof is conservative. This does not cover arbitrary non-tail
+suspended expressions, loops containing await, general branching state
+graphs, arbitrary owner/lease layouts, or multi-operation co-drive composition.
+Try `examples/codes/async-pending-non-tail.nk` with the Core runner (17)
+and `examples/codes/async-pending-input.nk --input-file <authorized-file>`
+with a nonempty authorized file (length + first byte + 2).
 
 Native WASI P3 retains the actual stream/future and asynchronous file
 subtask protocol. Stream/future handles, sent progress, failure and file

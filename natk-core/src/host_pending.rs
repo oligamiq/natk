@@ -317,6 +317,8 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
             }
             Item::Enum(e) if e.name.value != "test" => {}
             Item::Struct(e) if e.name.value != "test" => {}
+            Item::Resource(e) if e.name.value != "test" => {}
+            Item::Host(_) => {}
             _ => return None,
         }
     }
@@ -347,7 +349,7 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
     }
     let stage_count = splits.len() + usize::from(branch.is_some() || direct.is_some());
     Some((|| {
-        if duplicate || seen.len() != functions.len() {
+        if duplicate || seen.len() != functions.values().filter(|f| f.is_async).count() {
             return fail(
                 item_span,
                 "finite tail sequence requires unique fully checked source chain",
@@ -376,8 +378,9 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
             .transpose()?
             .unwrap_or(ScalarType::Unit);
         require_type(item_span, result, ScalarType::U64)?;
-        let sigs = HashMap::new();
-        let mut body = Body::new(&sigs, &enums, Some(ScalarType::U64));
+        let mut prep = input_support::prepare(module, &enums)?;
+        let sigs = &prep.sigs;
+        let mut body = Body::new(sigs, &enums, Some(ScalarType::U64));
         body.is_async = true;
         for (caller, callee, prefix, args) in &chain {
             if !caller.is_async || !callee.is_async || !caller.attributes.is_empty() {
@@ -536,7 +539,7 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
                 );
             }
             bodies.push(body.finish());
-            body = Body::new(&sigs, &enums, Some(ScalarType::U64));
+            body = Body::new(sigs, &enums, Some(ScalarType::U64));
             body.is_async = true;
             body.params = 1 + widths[stage] as u32;
             // Dead lexical bindings survive for assignment/type checking but
@@ -610,7 +613,7 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
                 );
             }
             bodies.push(body.finish());
-            let mut terminal = Body::new(&sigs, &enums, Some(ScalarType::U64));
+            let mut terminal = Body::new(sigs, &enums, Some(ScalarType::U64));
             terminal.params = 1;
             terminal.push(I::LocalGet(0));
             terminal.push(I::Call(1));
@@ -636,7 +639,7 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
                 );
             }
             bodies.push(body.finish());
-            let mut terminal = Body::new(&sigs, &enums, Some(ScalarType::U64));
+            let mut terminal = Body::new(sigs, &enums, Some(ScalarType::U64));
             terminal.params = 1;
             terminal.push(I::LocalGet(0));
             terminal.push(I::Call(1));
@@ -667,12 +670,10 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
             bodies.push(body.finish());
         }
         let count = stage_count;
-        let mut types = TypeSection::new();
         let i = ValType::I64;
-        types.ty().function([i], [i]);
         let mut start = vec![i; 2];
         start.extend(lane_types(widths[0], masks[0]));
-        types.ty().function([], start);
+        prep.types.ty().function([], start);
         for (stage, &live) in widths[..count].iter().enumerate() {
             let results = if stage + 1 < count {
                 {
@@ -685,34 +686,45 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
             };
             let mut params = vec![i];
             params.extend(lane_types(live, masks[stage]));
-            types.ty().function(params, results);
+            prep.types.ty().function(params, results);
         }
-        let mut imports = ImportSection::new();
-        imports.import(ABI, "begin", EntityType::Function(0));
-        imports.import(ABI, "resume", EntityType::Function(0));
-        let mut functions = FunctionSection::new();
         let mut exports = ExportSection::new();
-        functions.function(1);
-        exports.export(ENTRY, ExportKind::Func, 2);
+        prep.functions.function(prep.next_type);
+        exports.export(ENTRY, ExportKind::Func, prep.next_function);
         for (stage, &name) in RESUME_NAMES[..count].iter().enumerate() {
-            functions.function(2 + stage as u32);
-            exports.export(name, ExportKind::Func, 3 + stage as u32);
+            prep.functions.function(prep.next_type + 1 + stage as u32);
+            exports.export(
+                name,
+                ExportKind::Func,
+                prep.next_function + 1 + stage as u32,
+            );
         }
-        let mut code = CodeSection::new();
         for body in &bodies {
-            code.function(body);
+            prep.code.function(body);
         }
+        let input = prep.input;
+        let helpers =
+            u16::try_from(prep.next_function - (if input { 6 } else { 2 })).map_err(|_| {
+                Diagnostic {
+                    phase: Phase::Type,
+                    span: item_span,
+                    message: "too many synchronous helpers".into(),
+                }
+            })?;
         let mut module = Module::new();
         module
-            .section(&types)
-            .section(&imports)
-            .section(&functions)
+            .section(&prep.types)
+            .section(&prep.imports)
+            .section(&prep.functions)
             .section(&exports)
-            .section(&code);
+            .section(&prep.code);
         let host = if count == 1 && !optional_final {
             HostKind::PendingSlice {
                 live: widths[0],
                 bools: masks[0],
+                input,
+                helpers,
+                inline_non_tail: false,
             }
         } else {
             HostKind::PendingSequence {
@@ -720,6 +732,9 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
                 widths,
                 bools: masks,
                 optional_final,
+                input,
+                helpers,
+                inline_non_tail: false,
             }
         };
         Ok(Artifact {

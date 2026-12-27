@@ -399,7 +399,10 @@ impl<'a, 'src: 'a> Resolver<'a, 'src> {
             Expr::Path { namespace, name } => {
                 if let Some(t) = self.lookup(namespace, Kind::Type) {
                     *namespace = t;
-                } else {
+                } else if !(*namespace == "test"
+                    && name.value == "pending_once"
+                    && !self.bindings.contains_key(*namespace))
+                {
                     self.unresolved(name.span, namespace);
                 }
             }

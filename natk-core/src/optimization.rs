@@ -818,6 +818,13 @@ fn effect_facts(bytes: &[u8], host: Option<HostKind>) -> Result<EffectFacts, Str
     let mut callback_index = None;
     let mut pending_body = 0usize;
     let pending_shape = host.and_then(host_async::sequence_shape);
+    let (pending_helpers, pending_imports) = match host {
+        Some(
+            HostKind::PendingSlice { helpers, input, .. }
+            | HostKind::PendingSequence { helpers, input, .. },
+        ) => (helpers as usize, if input { 6 } else { 2 }),
+        _ => (0, 2),
+    };
     for section in Parser::new(0).parse_all(bytes) {
         match section.map_err(|e| e.to_string())? {
             Payload::Version {
@@ -877,7 +884,9 @@ fn effect_facts(bytes: &[u8], host: Option<HostKind>) -> Result<EffectFacts, Str
                 let mut previous = [None; 3];
                 let mut previous_i32 = None;
                 let mut began = false;
-                let pending_body_index = pending_body;
+                let pending_body_index = pending_body
+                    .checked_sub(pending_helpers)
+                    .unwrap_or(usize::MAX);
                 if pending_shape.is_some() {
                     pending_body += 1;
                 }
@@ -895,7 +904,7 @@ fn effect_facts(bytes: &[u8], host: Option<HostKind>) -> Result<EffectFacts, Str
                         detail: format!("{op:?} at byte {start}"),
                     };
                     if let Some((count, widths, _, _)) = pending_shape {
-                        if matches!(op,O::Call{function_index} if function_index>=2) {
+                        if matches!(op,O::Call{function_index} if function_index>=pending_imports) {
                             facts.defined_call = true;
                         }
                         let outgoing = if pending_body_index < count {
