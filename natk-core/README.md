@@ -197,3 +197,13 @@ live by-value nonCopy owner across a branch, loop, early residual exit, or
 scope exit is rejected rather than unsoundly assuming branch-sensitive joins.
 General Drop/MustSettle, arbitrary field borrowing and aggregate ownership
 remain unimplemented; nonCopy in this subset requires explicit consumption.
+
+### Stage 4: cold, statically Ready async subset
+
+`examples/codes/async-ready.nk` uses async function declarations and direct
+await of a named async call. A cold async call may only be evaluated through
+an explicit await in an async function; a stored cold computation and general
+async references/Producer remain unsupported. With every supported call
+statically Ready, emitted bytes are exactly equal to the equivalent
+synchronous source. No continuation state, host imports, or suspension.
+An assertion require(no_alloc,no_suspend) is checked on the emitted bytes.

@@ -46,6 +46,7 @@ pub struct Attribute<'src> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Function<'src> {
+    pub is_async: bool,
     pub attributes: Vec<Spanned<Attribute<'src>>>,
     pub name: Spanned<&'src str>,
     pub parameters: Vec<Spanned<Parameter<'src>>>,
@@ -150,6 +151,7 @@ pub enum Expr<'src> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnaryOp {
+    Await,
     Neg,
     Not,
     BitNot,

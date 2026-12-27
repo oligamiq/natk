@@ -186,6 +186,7 @@ fn literal_u64(raw: &str, span: Span) -> CResult<u64> {
 #[derive(Debug, Clone)]
 struct Signature {
     index: u32,
+    is_async: bool,
     parameters: Vec<ScalarType>,
     refs: Vec<Option<bool>>,
     result: ScalarType,
@@ -206,6 +207,8 @@ struct Body<'src, 'sig> {
     params: u32,
     returned_owners: Vec<(u32, ScalarType)>,
     active_transfers: usize,
+    is_async: bool,
+    awaiting_call: bool,
     code: Vec<I<'static>>,
     scratch: Option<(u32, u32)>,
     depth: u32,
@@ -226,6 +229,8 @@ impl<'src, 'sig> Body<'src, 'sig> {
             params: 0,
             returned_owners: Vec::new(),
             active_transfers: 0,
+            is_async: false,
+            awaiting_call: false,
             code: Vec::new(),
             scratch: None,
             depth: 0,
@@ -429,7 +434,9 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 Some(ScalarType::U64)
             }
             Expr::Unary { op, operand } => match op {
-                UnaryOp::Neg | UnaryOp::Not | UnaryOp::BitNot => self.known(operand)?,
+                UnaryOp::Neg | UnaryOp::Not | UnaryOp::BitNot | UnaryOp::Await => {
+                    self.known(operand)?
+                }
                 _ => return fail(expr.span, "ownership/reference lowering not implemented"),
             },
             Expr::Binary { op, lhs, rhs } => match op {
@@ -550,6 +557,12 @@ impl<'src, 'sig> Body<'src, 'sig> {
                     return Ok(ty);
                 }
                 let sig = self.signature(callee)?;
+                if sig.is_async != std::mem::take(&mut self.awaiting_call) {
+                    return fail(
+                        node.span,
+                        "cold async call must be explicitly awaited; synchronously callable function cannot be awaited",
+                    );
+                }
                 if sig.parameters.len() != arguments.len() {
                     return fail(node.span, "wrong argument count");
                 }
@@ -590,6 +603,26 @@ impl<'src, 'sig> Body<'src, 'sig> {
                     self.set_moved(name, false);
                     self.active_transfers -= 1;
                 }
+            }
+            Expr::Unary {
+                op: UnaryOp::Await,
+                operand,
+            } => {
+                if !self.is_async {
+                    return fail(node.span, "await outside async function");
+                }
+                let Expr::Call { callee, .. } = &operand.value else {
+                    return fail(
+                        node.span,
+                        "initial Ready subset requires direct awaited call",
+                    );
+                };
+                let sig = self.signature(callee)?;
+                if !sig.is_async {
+                    return fail(node.span, "await requires cold async call");
+                }
+                self.awaiting_call = true;
+                self.expr(operand, Some(ty))?;
             }
             Expr::Unary { op, operand } => {
                 self.expr(operand, Some(ty))?;
@@ -983,6 +1016,7 @@ fn lower_function<'src>(
 ) -> CResult<wasm_encoder::Function> {
     let sig = &signatures[function.name.value];
     let mut body = Body::new(signatures, enums, Some(sig.result));
+    body.is_async = function.is_async;
     body.attributes(&function.attributes)?;
     body.params = sig.parameters.iter().map(|t| t.layout().len() as u32).sum();
     let mut offset = 0;
@@ -1116,6 +1150,7 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
         let index = sigs.len() as u32;
         let sig = Signature {
             index,
+            is_async: f.is_async,
             parameters,
             refs,
             result,

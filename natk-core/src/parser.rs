@@ -70,6 +70,7 @@ where
             Spanned { value, span: e.span() }
         }).boxed();
         let unary_op = choice((
+            kw("await").to(UnaryOp::Await),
             sym("&").then(kw("mut")).to(UnaryOp::RefMut),
             sym("-").to(UnaryOp::Neg), sym("!").to(UnaryOp::Not),
             sym("~").to(UnaryOp::BitNot), kw("frozen").to(UnaryOp::Frozen),
@@ -255,6 +256,7 @@ where
     let function = attr
         .repeated()
         .collect()
+        .then(kw("async").or_not())
         .then_ignore(kw("fn"))
         .then(ident)
         .then(
@@ -266,15 +268,18 @@ where
         )
         .then(sym("->").ignore_then(ty.clone()).or_not())
         .then(block)
-        .map(|((((attributes, name), parameters), result), body)| {
-            Item::Function(Function {
-                attributes,
-                name,
-                parameters,
-                result,
-                body,
-            })
-        })
+        .map(
+            |(((((attributes, is_async), name), parameters), result), body)| {
+                Item::Function(Function {
+                    is_async: is_async.is_some(),
+                    attributes,
+                    name,
+                    parameters,
+                    result,
+                    body,
+                })
+            },
+        )
         .map_with(|value, e| Spanned {
             value,
             span: e.span(),

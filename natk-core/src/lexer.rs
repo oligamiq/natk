@@ -26,6 +26,8 @@ fn lexer<'src>()
     let ident = text::unicode::ident().map(|s: &str| match s {
         "enum" => Token::Keyword("enum"),
         "match" => Token::Keyword("match"),
+        "async" => Token::Keyword("async"),
+        "await" => Token::Keyword("await"),
         "fn" => Token::Keyword("fn"),
         "let" => Token::Keyword("let"),
         "mut" => Token::Keyword("mut"),
