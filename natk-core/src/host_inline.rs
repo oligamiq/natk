@@ -1,12 +1,13 @@
 //! Finite non-tail async call expansion. The compiler owns the lexical
 //! frames; the guest owns no persistent stack. At each real Pending boundary
-//! only the live finite Copy lanes of the current callee and its suspended
-//! callers are returned through the explicit bounded sequence ABI.
+//! live Copy lanes and every unsettled unique owner of the current callee
+//! and suspended callers pass through the explicit bounded sequence ABI.
 //!
 //! This slice is intentionally straight-line: direct, acyclic named async
 //! awaits in let bindings or terminal results, and ordinary scalar statements
-//! between them. Unsupported control/effects and non-Copy contracts fail
-//! rather than being inferred or silently erased.
+//! between them. Nominal finite values and the exact authorized Input owner
+//! are supported; loans crossing a suspension and unsupported control/effects
+//! fail rather than being inferred or silently erased.
 use super::*;
 use std::collections::HashSet;
 use std::ops::Range;
@@ -98,13 +99,22 @@ fn suffix_live<'src>(
                 collect_reads(&value.value, &mut live);
             }
             Statement::Assign { target, value } => {
-                let Expr::Name(name) = target.value else {
-                    return fail(
-                        target.span,
-                        "inline continuation requires named scalar assignment",
-                    );
-                };
-                live.remove(name);
+                match &target.value {
+                    Expr::Name(name) => {
+                        live.remove(name);
+                    }
+                    // Changing one member preserves the other lanes of its
+                    // nominal value; never kill the whole binding here.
+                    Expr::Member { value: owner, .. } if matches!(owner.value, Expr::Name(_)) => {
+                        collect_reads(&owner.value, &mut live);
+                    }
+                    _ => {
+                        return fail(
+                            target.span,
+                            "inline continuation requires named assignment or member",
+                        );
+                    }
+                }
                 collect_reads(&value.value, &mut live);
             }
             Statement::Expr(e) => collect_reads(&e.value, &mut live),
@@ -123,26 +133,104 @@ fn suffix_live<'src>(
     Ok(live)
 }
 
-fn copy_scalar(ty: &Spanned<Type<'_>>) -> CResult<ScalarType> {
-    let kind = scalar(ty, &[])?;
-    if matches!(kind, ScalarType::U64 | ScalarType::Bool | ScalarType::Str16) {
-        Ok(kind)
-    } else {
-        fail(ty.span, "non-tail continuation requires finite Copy scalar")
+// A physically emitted Return from ordinary Try would bypass the suspended
+// caller. Sync helper bodies are lowered independently by Prepared, so
+// they may use Try. Nested await is ordinary-typechecked, with surviving
+// unresolved Pending origins rejected; proven-dead Pending keeps its checks.
+fn ordinary_expr(node: &Spanned<Expr<'_>>) -> CResult<()> {
+    match &node.value {
+        Expr::Try(_) => {
+            return fail(
+                node.span,
+                "Try in non-tail inline expression is unsupported",
+            );
+        }
+        Expr::Unary { operand, .. } | Expr::Group(operand) => ordinary_expr(operand)?,
+        Expr::Binary { lhs, rhs, .. } => {
+            ordinary_expr(lhs)?;
+            ordinary_expr(rhs)?;
+        }
+        Expr::Call { callee, arguments } => {
+            ordinary_expr(callee)?;
+            for a in arguments {
+                ordinary_expr(a)?;
+            }
+        }
+        Expr::StructLiteral { fields, .. } => {
+            for (_, v) in fields {
+                ordinary_expr(v)?;
+            }
+        }
+        Expr::Member { value, .. } => ordinary_expr(value)?,
+        Expr::Index { value, index } => {
+            ordinary_expr(value)?;
+            ordinary_expr(index)?;
+        }
+        _ => {}
     }
+    Ok(())
 }
-fn result_type(f: &Function<'_>) -> CResult<ScalarType> {
+
+fn finite_layout(
+    ty: ScalarType,
+    enums: &[EnumDef<'_>],
+    input_owner: Option<ScalarType>,
+    span: Span,
+) -> CResult<ScalarType> {
+    let valid_resource = |t| !matches!(t, ScalarType::Resource(_)) || Some(t) == input_owner;
+    // collect_nominal_layouts supports only unit/u64/Copy u64 products/
+    // resource payloads, never nested enums. Check the closed shape here too
+    // so a future layout extension cannot silently add arbitrary authority.
+    let valid_variant = |t| {
+        matches!(
+            t,
+            ScalarType::Unit
+                | ScalarType::U64
+                | ScalarType::Product { .. }
+                | ScalarType::Resource(_)
+        ) && valid_resource(t)
+    };
+    if ty.layout().is_empty()
+        || ty.layout().len() > MAX_LIVE
+        || !valid_resource(ty)
+        || ty.enum_id().is_some_and(|id| {
+            enums[id as usize]
+                .variants
+                .iter()
+                .any(|(_, t)| !valid_variant(*t))
+        })
+    {
+        return fail(
+            span,
+            "non-tail continuation requires finite nominal value or exact authorized Input owner",
+        );
+    }
+    Ok(ty)
+}
+fn finite_type(
+    ty: &Spanned<Type<'_>>,
+    enums: &[EnumDef<'_>],
+    input_owner: Option<ScalarType>,
+) -> CResult<ScalarType> {
+    if matches!(ty.value, Type::Reference { .. }) {
+        return fail(ty.span, "borrowed async parameter or result is unsupported");
+    }
+    finite_layout(scalar(ty, enums)?, enums, input_owner, ty.span)
+}
+fn result_type(
+    f: &Function<'_>,
+    enums: &[EnumDef<'_>],
+    input_owner: Option<ScalarType>,
+) -> CResult<ScalarType> {
     if !f.is_async || !f.attributes.is_empty() {
         return fail(f.body.span, "unsupported non-tail async function contract");
     }
-    f.result
-        .as_ref()
-        .ok_or_else(|| Diagnostic {
-            phase: Phase::Type,
-            span: f.body.span,
-            message: "inline async function requires explicit finite scalar result".into(),
-        })
-        .and_then(copy_scalar)
+    let ty = f.result.as_ref().ok_or_else(|| Diagnostic {
+        phase: Phase::Type,
+        span: f.body.span,
+        message: "inline async function requires explicit finite result".into(),
+    })?;
+    finite_type(ty, enums, input_owner)
 }
 
 struct Frozen<'src> {
@@ -176,6 +264,10 @@ struct EmittedScope<'src> {
 }
 #[derive(Default, Debug)]
 pub(crate) struct InlineTrace<'src> {
+    // The independently validated Prepared helper/import prefix precedes
+    // continuation stages; origin IDs are stage-relative, not body ordinal.
+    helpers: usize,
+    input: bool,
     // Actual final origin IDs in operator order, one row per Wasm body.
     ids: Vec<Vec<usize>>,
     // Every invocation, including repeated expansion of the same source site.
@@ -186,6 +278,7 @@ pub(crate) struct InlineTrace<'src> {
 struct Inline<'src, 'sig> {
     body: Body<'src, 'sig>,
     functions: &'sig HashMap<&'src str, &'sig Function<'src>>,
+    input_owner: Option<ScalarType>,
     frozen: Vec<Frozen<'src>>,
     active: HashSet<&'src str>,
     used: HashSet<&'src str>,
@@ -195,18 +288,31 @@ struct Inline<'src, 'sig> {
     trace: InlineTrace<'src>,
 }
 
-// A lexical name resolves to the innermost binding of its own frame only.
-// Different invocations may use the same name and must retain independent
-// scalar values. Their current Wasm local indices are unique.
-fn visible_captures(scopes: &Scopes<'_>, live: &Live<'_>, out: &mut Vec<Binding>) {
+// Copy captures follow lexical visibility and suffix reads; unique owners
+// remain obligations even under shadowing or syntactically dead names. A
+// moved source binding is metadata only, never another captured owner.
+fn visible_captures(
+    body: &Body<'_, '_>,
+    scopes: &Scopes<'_>,
+    live: &Live<'_>,
+    input_owner: Option<ScalarType>,
+    span: Span,
+    out: &mut Vec<Binding>,
+) -> CResult<()> {
     let mut seen = HashSet::new();
     for scope in scopes.iter().rev() {
         for (&name, &b) in scope {
-            if seen.insert(name) && live.contains(name) {
+            let visible = seen.insert(name);
+            finite_layout(b.ty, body.enums, input_owner, span)?;
+            if b.borrowed.is_some() {
+                return fail(span, "borrowed owner cannot cross an inline suspension");
+            }
+            if !b.moved && (body.noncopy(b.ty) || visible && live.contains(name)) {
                 out.push(b);
             }
         }
     }
+    Ok(())
 }
 
 // Rebuild dead declarations for type checking and later reassignment, but
@@ -263,9 +369,9 @@ impl<'src, 'sig> Inline<'src, 'sig> {
             );
         }
         // Cold means no begin until after argument evaluation succeeds.
+        ordinary_expr(arg)?;
         self.body.push(I::I64Const(1));
         self.body.expr(arg, Some(ScalarType::U64))?;
-        self.body.no_live_owned(arg.span)?;
         if self.body.active_transfers != 0 {
             return fail(arg.span, "borrow transfer must settle before suspension");
         }
@@ -279,10 +385,30 @@ impl<'src, 'sig> Inline<'src, 'sig> {
         }
         let mut bindings = Vec::new();
         for frame in &self.frozen {
-            visible_captures(&frame.scopes, &frame.live, &mut bindings);
+            visible_captures(
+                &self.body,
+                &frame.scopes,
+                &frame.live,
+                self.input_owner,
+                arg.span,
+                &mut bindings,
+            )?;
         }
-        visible_captures(&self.body.scopes, live, &mut bindings);
+        visible_captures(
+            &self.body,
+            &self.body.scopes,
+            live,
+            self.input_owner,
+            arg.span,
+            &mut bindings,
+        )?;
         bindings.sort_unstable_by_key(|b| b.index);
+        if bindings
+            .windows(2)
+            .any(|w| w[0].index + w[0].ty.layout().len() as u32 > w[1].index)
+        {
+            return fail(arg.span, "duplicate or overlapping inline capture");
+        }
         let lanes: Vec<_> = bindings
             .iter()
             .flat_map(|b| b.ty.layout().iter().copied())
@@ -349,7 +475,7 @@ impl<'src, 'sig> Inline<'src, 'sig> {
         let Some(&callee) = self.functions.get(name) else {
             return fail(span, format!("unknown async function {name}"));
         };
-        let result = result_type(callee)?;
+        let result = result_type(callee, self.body.enums, self.input_owner)?;
         if self.active.contains(name) {
             return fail(span, "recursive non-tail async expansion is unsupported");
         }
@@ -358,7 +484,8 @@ impl<'src, 'sig> Inline<'src, 'sig> {
         }
         let mut parameters = Vec::new();
         for (p, arg) in callee.parameters.iter().zip(args) {
-            let ty = copy_scalar(&p.value.ty)?;
+            let ty = finite_type(&p.value.ty, self.body.enums, self.input_owner)?;
+            ordinary_expr(arg)?;
             self.body.expr(arg, Some(ty))?;
             let index = self.body.fresh_local(ty);
             self.body.store(index, ty);
@@ -373,7 +500,9 @@ impl<'src, 'sig> Inline<'src, 'sig> {
                 },
             ));
         }
-        self.body.no_live_owned(span)?;
+        if self.body.active_transfers != 0 {
+            return fail(span, "borrow transfer must settle before inline await");
+        }
         // Keep the caller's own lexical environment in a compile-time frame.
         // The callee cannot refer to it by name, even when local names coincide.
         let caller = Frozen {
@@ -421,7 +550,7 @@ impl<'src, 'sig> Inline<'src, 'sig> {
 
     fn function(&mut self, f: &Function<'src>) -> CResult<ScalarType> {
         let invocation = self.point();
-        let result = result_type(f)?;
+        let result = result_type(f, self.body.enums, self.input_owner)?;
         let statements = &f.body.value.statements;
         let (prefix, terminal) = if let Some(tail) = f.body.value.tail.as_deref() {
             (statements.len(), tail)
@@ -458,7 +587,11 @@ impl<'src, 'sig> Inline<'src, 'sig> {
                 };
                 let actual = self.await_value(operation, live, value.span)?;
                 if let Some(ty) = ty {
-                    require_type(ty.span, actual, copy_scalar(ty)?)?;
+                    require_type(
+                        ty.span,
+                        actual,
+                        finite_type(ty, self.body.enums, self.input_owner)?,
+                    )?;
                 }
                 let index = self.body.fresh_local(actual);
                 self.body.store(index, actual);
@@ -475,7 +608,15 @@ impl<'src, 'sig> Inline<'src, 'sig> {
                 self.record_scope(f, statement.span, kind, start);
             } else {
                 match &statement.value {
-                    Statement::Let { .. } | Statement::Assign { .. } | Statement::Expr(_) => {
+                    Statement::Let { value, .. } | Statement::Expr(value) => {
+                        ordinary_expr(value)?;
+                        let start = self.point();
+                        self.body.stmt(statement)?;
+                        self.record_scope(f, statement.span, ScopeKind::Ordinary, start);
+                    }
+                    Statement::Assign { target, value } => {
+                        ordinary_expr(target)?;
+                        ordinary_expr(value)?;
                         let start = self.point();
                         self.body.stmt(statement)?;
                         self.record_scope(f, statement.span, ScopeKind::Ordinary, start);
@@ -498,6 +639,7 @@ impl<'src, 'sig> Inline<'src, 'sig> {
             }
             actual
         } else {
+            ordinary_expr(terminal)?;
             let start = self.point();
             let actual = self.body.expr(terminal, Some(result))?;
             if let Some(statement) = statements.get(prefix) {
@@ -535,8 +677,11 @@ pub(super) fn try_lower<'src>(
     let mut true_pending = false;
     for item in &module.items {
         let Item::Function(f) = &item.value else {
-            return None;
+            continue;
         };
+        if !f.is_async {
+            continue;
+        }
         duplicate |= functions.insert(f.name.value, f).is_some();
         for stmt in &f.body.value.statements {
             match &stmt.value {
@@ -569,21 +714,53 @@ pub(super) fn try_lower<'src>(
                 "inline source requires unique functions and main()",
             );
         }
-        require_type(root.body.span, result_type(root)?, ScalarType::U64)?;
-        let sigs = HashMap::new();
-        let mut body = Body::new(&sigs, &[], Some(ScalarType::U64));
+        for item in &module.items {
+            let declared_name = match &item.value {
+                Item::Resource(d) => Some(d.name.value),
+                Item::Struct(d) => Some(d.name.value),
+                Item::Enum(d) => Some(d.name.value),
+                Item::Function(d) => Some(d.name.value),
+                Item::Host(d) => Some(d.name.value),
+                _ => None,
+            };
+            if declared_name == Some("test") {
+                return fail(
+                    item.span,
+                    "explicit nominal/callable name conflicts with the Pending test namespace",
+                );
+            }
+        }
+        let enums = collect_nominal_layouts(module)?;
+        let mut prepared = input_support::prepare(module, &enums)?;
+        require_type(
+            root.body.span,
+            result_type(root, &enums, prepared.input_owner)?,
+            ScalarType::U64,
+        )?;
+        let helpers = prepared.functions.len() as usize;
+        let helpers_u16 = u16::try_from(helpers).map_err(|_| Diagnostic {
+            phase: Phase::Type,
+            span: root.body.span,
+            message: "too many synchronous helpers".into(),
+        })?;
+        let mut body = Body::new(&prepared.sigs, &enums, Some(ScalarType::U64));
         body.is_async = true;
         body.scopes.push(HashMap::new());
         let mut inline = Inline {
             body,
             functions: &functions,
+            input_owner: prepared.input_owner,
             frozen: Vec::new(),
             active: HashSet::from(["main"]),
             used: HashSet::from(["main"]),
             widths: [0; MAX_PENDING_STAGES],
             masks: [0; MAX_PENDING_STAGES],
             bodies: Vec::new(),
-            trace: InlineTrace::default(),
+            trace: InlineTrace {
+                helpers,
+                input: prepared.input,
+                ..InlineTrace::default()
+            },
         };
         inline.function(root)?;
         if inline.used.len() != functions.len() {
@@ -604,12 +781,10 @@ pub(super) fn try_lower<'src>(
         let (body, terminal_trace) = inline.body.finish_traced();
         inline.bodies.push(body);
         inline.trace.ids.push(terminal_trace.ids);
-        let mut types = TypeSection::new();
         let i = ValType::I64;
-        types.ty().function([i], [i]);
         let mut start = vec![i; 2];
         start.extend(lane_types(widths[0], bools[0]));
-        types.ty().function([], start);
+        prepared.types.ty().function([], start);
         for stage in 0..count {
             let mut params = vec![i];
             params.extend(lane_types(widths[stage], bools[stage]));
@@ -620,30 +795,31 @@ pub(super) fn try_lower<'src>(
             } else {
                 vec![i]
             };
-            types.ty().function(params, results);
+            prepared.types.ty().function(params, results);
         }
-        let mut imports = ImportSection::new();
-        imports.import(ABI, "begin", EntityType::Function(0));
-        imports.import(ABI, "resume", EntityType::Function(0));
-        let mut functions = FunctionSection::new();
         let mut exports = ExportSection::new();
-        functions.function(1);
-        exports.export(ENTRY, ExportKind::Func, 2);
+        prepared.functions.function(prepared.next_type);
+        exports.export(ENTRY, ExportKind::Func, prepared.next_function);
         for (stage, &name) in RESUME_NAMES[..count].iter().enumerate() {
-            functions.function(2 + stage as u32);
-            exports.export(name, ExportKind::Func, 3 + stage as u32);
+            prepared
+                .functions
+                .function(prepared.next_type + 1 + stage as u32);
+            exports.export(
+                name,
+                ExportKind::Func,
+                prepared.next_function + 1 + stage as u32,
+            );
         }
-        let mut code = CodeSection::new();
         for body in &inline.bodies {
-            code.function(body);
+            prepared.code.function(body);
         }
         let mut module = Module::new();
         module
-            .section(&types)
-            .section(&imports)
-            .section(&functions)
+            .section(&prepared.types)
+            .section(&prepared.imports)
+            .section(&prepared.functions)
             .section(&exports)
-            .section(&code);
+            .section(&prepared.code);
         Ok((
             Artifact {
                 wasm: module.finish(),
@@ -653,8 +829,8 @@ pub(super) fn try_lower<'src>(
                     widths,
                     bools,
                     optional_final: false,
-                    input: false,
-                    helpers: 0,
+                    input: prepared.input,
+                    helpers: helpers_u16,
                     inline_non_tail: true,
                 },
                 optimization: vec![],
@@ -669,6 +845,7 @@ enum FinalEffect {
     None,
     Begin,
     Resume,
+    SyncCall,
 }
 struct FinalOperator {
     point: Point,
@@ -718,6 +895,16 @@ pub(super) fn verify_trace(
     }
     let mut operators = Vec::new();
     let mut imports = Vec::new();
+    let mut expected_imports = vec![(ABI, "begin"), (ABI, "resume")];
+    if trace.input {
+        expected_imports.extend(
+            ["input_open", "input_len", "input_byte", "input_close"]
+                .map(|name| (host_input::ABI, name)),
+        );
+    }
+    let helper_end = (expected_imports.len() + trace.helpers) as u32;
+    let synchronous = |index: u32| index >= 2 && index < helper_end;
+    let mut ordinal = 0;
     let mut stage = 0;
     for payload in Parser::new(0).parse_all(bytes) {
         match payload.map_err(|e| proof_error(e.to_string()))? {
@@ -731,13 +918,37 @@ pub(super) fn verify_trace(
                 }
             }
             Payload::CodeSectionEntry(body) => {
+                let body_index = ordinal;
+                ordinal += 1;
+                let mut reader = body
+                    .get_operators_reader()
+                    .map_err(|e| proof_error(e.to_string()))?;
+                if body_index < trace.helpers {
+                    // No stage-relative ID trace exists for helpers. They
+                    // execute synchronously and cannot reach begin/resume or
+                    // any continuation function, even via another helper.
+                    while !reader.eof() {
+                        match reader.read().map_err(|e| proof_error(e.to_string()))? {
+                            Operator::Call { function_index } if synchronous(function_index) => {}
+                            Operator::Call { .. }
+                            | Operator::CallIndirect { .. }
+                            | Operator::ReturnCall { .. }
+                            | Operator::ReturnCallIndirect { .. }
+                            | Operator::CallRef { .. }
+                            | Operator::ReturnCallRef { .. } => {
+                                return Err(proof_error(
+                                    "unexpected continuation/effect call in synchronous helper",
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+                    continue;
+                }
                 let ids = trace
                     .ids
                     .get(stage)
                     .ok_or_else(|| proof_error("missing inline body origin trace"))?;
-                let mut reader = body
-                    .get_operators_reader()
-                    .map_err(|e| proof_error(e.to_string()))?;
                 let mut unique = HashSet::new();
                 let mut began = None;
                 let mut resumed = None;
@@ -762,6 +973,9 @@ pub(super) fn verify_trace(
                                 return Err(proof_error("invalid actual inline resume ordering"));
                             }
                             FinalEffect::Resume
+                        }
+                        Operator::Call { function_index } if synchronous(function_index) => {
+                            FinalEffect::SyncCall
                         }
                         Operator::Call { .. }
                         | Operator::CallIndirect { .. }
@@ -801,7 +1015,10 @@ pub(super) fn verify_trace(
             _ => {}
         }
     }
-    if imports != [(ABI, "begin"), (ABI, "resume")] || stage != trace.ids.len() {
+    if imports != expected_imports
+        || stage != trace.ids.len()
+        || ordinal != trace.helpers + trace.ids.len()
+    {
         return Err(proof_error("final inline ABI/trace mismatch"));
     }
     // Ensure every recorded invocation/await begins and ends inside actual
@@ -895,17 +1112,14 @@ pub(super) fn verify_trace(
             continue;
         }
         let retained: Vec<_> = if call {
-            if kind == ScopeKind::TestAwait {
-                selected
-                    .iter()
-                    .filter(|op| op.effect == FinalEffect::Begin)
-                    .map(|op| op.range.clone())
-                    .collect()
-            } else {
-                // Actual named boundary expanded without a defined Wasm call.
-                // Real host begin/resume in nested code are still present.
-                vec![]
-            }
+            selected
+                .iter()
+                .filter(|op| {
+                    op.effect == FinalEffect::SyncCall
+                        || kind == ScopeKind::TestAwait && op.effect == FinalEffect::Begin
+                })
+                .map(|op| op.range.clone())
+                .collect()
         } else {
             selected
                 .iter()
@@ -924,7 +1138,9 @@ pub(super) fn verify_trace(
                 retained,
                 Some(format!(
                     "actual inline {} at Wasm bytes {locations}",
-                    if effect == Some(FinalEffect::Resume) {
+                    if call {
+                        "retained call"
+                    } else if effect == Some(FinalEffect::Resume) {
                         "resume/restore"
                     } else {
                         "begin/Pending"
@@ -965,6 +1181,92 @@ pub(super) fn verify_trace(
 #[cfg(test)]
 mod trace_tests {
     use super::*;
+
+    #[test]
+    fn helper_prefix_and_stage_calls_cannot_hide_continuation_edges() {
+        use wasmparser::{Operator, Parser, Payload};
+        let module = crate::parse(
+            "fn inc(x:u64)->u64{return x+1;} fn chain(x:u64)->u64{return inc(x);}
+             async fn leaf(x:u64)->u64{return await test::pending_once(x);}
+             async fn main()->u64{let n:u64=await leaf(chain(1));return n+1;}",
+        )
+        .unwrap();
+        let (artifact, trace) = try_lower(&module).unwrap().unwrap();
+        verify_artifact(&artifact).unwrap();
+        assert_eq!(trace.helpers, 2);
+        let scope = trace
+            .scopes
+            .iter()
+            .find(|s| s.function == "main" && s.kind == ScopeKind::WholeFunction)
+            .unwrap()
+            .source;
+        let requests = [optimization::OpaqueRequest {
+            function: "main".into(),
+            property: "no_suspend".into(),
+            required: false,
+            span: scope,
+            scope,
+            whole_function: true,
+        }];
+        assert!(verify_trace(artifact.wasm(), &trace, &requests, "test").is_ok());
+        let mut helper_call = None;
+        let mut stage_call = None;
+        let mut ordinal = 0;
+        for payload in Parser::new(0).parse_all(artifact.wasm()) {
+            if let Payload::CodeSectionEntry(body) = payload.unwrap() {
+                let mut r = body.get_operators_reader().unwrap();
+                while !r.eof() {
+                    let start = r.original_position();
+                    if let Operator::Call { function_index } = r.read().unwrap()
+                        && function_index >= 2
+                    {
+                        assert_eq!(r.original_position() - start, 2);
+                        if ordinal < trace.helpers {
+                            helper_call = Some(start + 1);
+                        } else {
+                            stage_call = Some(start + 1);
+                        }
+                    }
+                }
+                ordinal += 1;
+            }
+        }
+        let mut altered = artifact.wasm().to_vec();
+        altered[helper_call.unwrap()] = 0; // forbidden helper -> begin
+        assert!(verify_trace(&altered, &trace, &requests, "test").is_err());
+        altered = artifact.wasm().to_vec();
+        altered[stage_call.unwrap()] = 2 + trace.helpers as u8; // forbidden stage -> stage
+        assert!(verify_trace(&altered, &trace, &requests, "test").is_err());
+    }
+
+    #[test]
+    fn finite_authority_layout_admits_only_the_exact_input_resource() {
+        let module = crate::parse(
+            "resource Input; resource Other; #[noncopy] enum Wrapped { V(Other) }
+             fn f(a:Input,b:Other,c:Wrapped)->u64{return 0;}",
+        )
+        .unwrap();
+        let enums = collect_nominal_layouts(&module).unwrap();
+        let f = module
+            .items
+            .iter()
+            .find_map(|i| {
+                if let Item::Function(f) = &i.value {
+                    Some(f)
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        let a = &f.parameters[0].value.ty;
+        let b = &f.parameters[1].value.ty;
+        let c = &f.parameters[2].value.ty;
+        let role = scalar(a, &enums).unwrap();
+        assert!(finite_type(a, &enums, Some(role)).is_ok());
+        assert!(finite_type(a, &enums, None).is_err());
+        assert!(finite_type(b, &enums, Some(role)).is_err());
+        assert!(finite_type(c, &enums, Some(role)).is_err());
+    }
 
     #[test]
     fn final_inline_proof_rejects_mismatched_origins_or_suspension_points() {

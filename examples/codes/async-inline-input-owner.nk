@@ -1,0 +1,26 @@
+use std::io::input::Open;
+use std::io::input::acquire;
+use std::io::input::length;
+use std::io::input::byte;
+use std::io::input::release;
+fn consume(acquired:Open,n:u64)->u64{
+    match acquired{
+        Open::Ok(input)=>{
+            let size:u64=length(&input);
+            let first:u64=byte(&input,0);
+            release(input);
+            return size+first+n;
+        },
+        Open::Err(e)=>{return e;},
+    }
+}
+
+async fn step(acquired:Open,x:u64)->u64{
+    let n:u64=await test::pending_once(x);
+    return consume(acquired,n);
+}
+async fn main()->u64{
+    let acquired:Open=acquire();
+    let n:u64=await step(acquired,2);
+    return n+1;
+}

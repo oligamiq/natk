@@ -1,6 +1,7 @@
 //! One genuine asynchronous interest with an explicit finite live-scalar
 //! continuation. This local-liveness slice supports sequential top-level
-//! awaited test operations and same-target two-Pending branch joins
+//! awaited test operations, same-target two-Pending branch joins, and a
+//! zero-capture final Ready/Pending assignment with a pure scalar suffix
 //! in a finite u64 function. All
 //! source statements go through the ordinary typed Body lowering. Unsupported
 //! effects/control-flow are errors, never fabricated Ready results.
@@ -52,9 +53,9 @@ enum PendingSplit<'a, 'src> {
     Let(PendingBinding<'a, 'src>),
     Branch(PendingBranchAssignment<'a, 'src>),
 }
-fn branch_assignment<'a, 'src>(
+fn branch_assignment_value<'a, 'src>(
     block: &'a Block<'src>,
-) -> Option<(Spanned<&'src str>, &'a [Spanned<Expr<'src>>])> {
+) -> Option<(Spanned<&'src str>, &'a Spanned<Expr<'src>>)> {
     if block.tail.is_some() {
         return None;
     }
@@ -72,8 +73,14 @@ fn branch_assignment<'a, 'src>(
             value: name,
             span: target.span,
         },
-        awaited_test(value)?,
+        value,
     ))
+}
+fn branch_assignment<'a, 'src>(
+    block: &'a Block<'src>,
+) -> Option<(Spanned<&'src str>, &'a [Spanned<Expr<'src>>])> {
+    let (target, value) = branch_assignment_value(block)?;
+    Some((target, awaited_test(value)?))
 }
 fn pending_branch_assignment<'a, 'src>(
     statement: &'a Statement<'src>,
@@ -178,6 +185,265 @@ fn emit_branch_argument<'src>(
     // The selected argument remains on the operand stack and the caller
     // emits precisely one common begin after the structured branch.
     Ok(())
+}
+
+/// A last optional operation with a common straight-line pure suffix.
+/// Its Ready path computes the actual result locally; only the selected
+/// Pending path acquires a host slot. No continuation lanes are permitted.
+struct OptionalBranchAssignment<'a, 'src> {
+    target: Spanned<&'src str>,
+    condition: &'a Spanned<Expr<'src>>,
+    pending: &'a [Spanned<Expr<'src>>],
+    ready: &'a Spanned<Expr<'src>>,
+    pending_when_true: bool,
+}
+impl OptionalBranchAssignment<'_, '_> {
+    fn selects_pending(&self) -> Option<bool> {
+        match optimization::constant(self.condition) {
+            Some(optimization::Constant::Bool(value)) => Some(value == self.pending_when_true),
+            _ => None,
+        }
+    }
+}
+fn optional_branch_assignment<'a, 'src>(
+    statement: &'a Statement<'src>,
+) -> Option<OptionalBranchAssignment<'a, 'src>> {
+    let Statement::If {
+        condition,
+        then_block,
+        otherwise: Some(other),
+    } = statement
+    else {
+        return None;
+    };
+    let Statement::Block(no_block) = &other.value else {
+        return None;
+    };
+    let (target, yes) = branch_assignment_value(&then_block.value)?;
+    let (other_target, no) = branch_assignment_value(&no_block.value)?;
+    if target.value != other_target.value {
+        return None;
+    }
+    let (pending, ready, pending_when_true) = match (awaited_test(yes), awaited_test(no)) {
+        (Some(pending), None) => (pending, no, true),
+        (None, Some(pending)) => (pending, yes, false),
+        _ => return None,
+    };
+    Some(OptionalBranchAssignment {
+        target,
+        condition,
+        pending,
+        ready,
+        pending_when_true,
+    })
+}
+fn proven_ready_assignment(statement: &Statement<'_>) -> bool {
+    optional_branch_assignment(statement).is_some_and(|p| p.selects_pending() == Some(false))
+}
+/// This bounded suffix is pure scalar computation: no calls, borrows,
+/// suspension, early Try return, or nested control. Checked arithmetic and
+/// text indexing remain ordinary operations and may trap.
+fn pure_suffix_expr(expr: &Expr<'_>) -> bool {
+    match expr {
+        Expr::Name(_) | Expr::Number(_) | Expr::Bool(_) | Expr::StringLiteral(_) => true,
+        Expr::Group(e) => pure_suffix_expr(&e.value),
+        Expr::Unary {
+            op: UnaryOp::Neg | UnaryOp::Not | UnaryOp::BitNot,
+            operand,
+        } => pure_suffix_expr(&operand.value),
+        Expr::Binary { lhs, rhs, .. } => {
+            pure_suffix_expr(&lhs.value) && pure_suffix_expr(&rhs.value)
+        }
+        Expr::Member { value, .. } => pure_suffix_expr(&value.value),
+        Expr::Index { value, index } => {
+            pure_suffix_expr(&value.value) && pure_suffix_expr(&index.value)
+        }
+        _ => false,
+    }
+}
+struct PureSuffix<'a, 'src> {
+    prefix: &'a [Spanned<Statement<'src>>],
+    result: &'a Spanned<Expr<'src>>,
+}
+fn pure_suffix<'a, 'src>(
+    statements: &'a [Spanned<Statement<'src>>],
+    tail: Option<&'a Spanned<Expr<'src>>>,
+    span: Span,
+) -> CResult<PureSuffix<'a, 'src>> {
+    let (prefix, result) = if let Some(tail) = tail {
+        (statements, tail)
+    } else {
+        let Some((last, prefix)) = statements.split_last() else {
+            return fail(span, "optional Pending branch requires pure result suffix");
+        };
+        let Statement::Return(Some(result)) = &last.value else {
+            return fail(
+                last.span,
+                "optional Pending branch requires a final scalar return",
+            );
+        };
+        (prefix, result)
+    };
+    for stmt in prefix {
+        let valid = match &stmt.value {
+            Statement::Let { value, .. } | Statement::Expr(value) => pure_suffix_expr(&value.value),
+            Statement::Assign { target, value } => {
+                matches!(target.value, Expr::Name(_)) && pure_suffix_expr(&value.value)
+            }
+            _ => false,
+        };
+        if !valid {
+            return fail(
+                stmt.span,
+                "optional Pending suffix must be straight-line pure scalar computation",
+            );
+        }
+    }
+    if !pure_suffix_expr(&result.value) {
+        return fail(
+            result.span,
+            "optional Pending suffix must return pure scalar computation",
+        );
+    }
+    Ok(PureSuffix { prefix, result })
+}
+fn emit_pure_suffix<'src>(
+    body: &mut Body<'src, '_>,
+    suffix: &PureSuffix<'_, 'src>,
+    tagged_ready: bool,
+) -> CResult<()> {
+    for stmt in suffix.prefix {
+        body.stmt(stmt)?;
+    }
+    if tagged_ready {
+        body.push(I::I64Const(0));
+    }
+    body.expr(suffix.result, Some(ScalarType::U64))?;
+    body.no_live_owned(suffix.result.span)?;
+    body.push(I::Return);
+    Ok(())
+}
+
+type OwnerScopes<'src> = Vec<HashMap<&'src str, Binding>>;
+fn emit_optional_arm<'src>(
+    body: &mut Body<'src, '_>,
+    branch: &OptionalBranchAssignment<'_, 'src>,
+    pending: bool,
+    suffix: &PureSuffix<'_, 'src>,
+) -> CResult<OwnerScopes<'src>> {
+    if pending {
+        let [arg] = branch.pending else {
+            return fail(branch.condition.span, "pending_once takes exactly one u64");
+        };
+        body.push(I::I64Const(1));
+        body.expr(arg, Some(ScalarType::U64))?;
+        if body.active_transfers != 0 {
+            return fail(
+                arg.span,
+                "borrow transfer must settle before optional suspension",
+            );
+        }
+        body.no_live_owned(arg.span)?;
+        body.push(I::Call(0));
+        body.push(I::Return);
+        Ok(body.scopes.clone())
+    } else {
+        let binding = body.lookup(branch.target.value, branch.target.span)?;
+        body.expr(branch.ready, Some(ScalarType::U64))?;
+        if body.active_transfers != 0 {
+            return fail(
+                branch.ready.span,
+                "borrow transfer must settle before Ready suffix",
+            );
+        }
+        body.store(binding.index, binding.ty);
+        let state = body.scopes.clone();
+        emit_pure_suffix(body, suffix, true)?;
+        Ok(state)
+    }
+}
+fn emit_optional_branch<'src>(
+    body: &mut Body<'src, '_>,
+    branch: &OptionalBranchAssignment<'_, 'src>,
+    suffix: &PureSuffix<'_, 'src>,
+) -> CResult<Vec<(&'src str, Binding)>> {
+    let binding = body.lookup(branch.target.value, branch.target.span)?;
+    require_type(branch.target.span, binding.ty, ScalarType::U64)?;
+    if !binding.mutable || binding.borrowed.is_some() {
+        return fail(
+            branch.target.span,
+            "optional Pending assignment requires an outer mutable u64",
+        );
+    }
+    let start = body.code.len();
+    body.expr(branch.condition, Some(ScalarType::Bool))?;
+    if body.active_transfers != 0 {
+        return fail(
+            branch.condition.span,
+            "borrow transfer must settle before optional branch",
+        );
+    }
+    let entry = body.scopes.clone();
+    body.push(I::If(BlockType::Empty));
+    body.depth += 1;
+    let then_start = body.code.len();
+    let yes = emit_optional_arm(body, branch, branch.pending_when_true, suffix)?;
+    let then_end = body.code.len();
+    body.scopes = entry;
+    body.push(I::Else);
+    let else_start = body.code.len();
+    let no = emit_optional_arm(body, branch, !branch.pending_when_true, suffix)?;
+    let else_end = body.code.len();
+    body.depth -= 1;
+    body.push(I::End);
+    // The selected constant Pending arm is the only reachable code. The
+    // unselected Ready arm and its suffix are still typechecked.
+    if branch.selects_pending() == Some(true) {
+        let range = if branch.pending_when_true {
+            then_start..then_end
+        } else {
+            else_start..else_end
+        };
+        let selected_origins: Vec<_> = body.origins.drain(range.clone()).collect();
+        let selected_code: Vec<_> = body.code.drain(range).collect();
+        body.code.truncate(start);
+        body.origins.truncate(start);
+        body.code.extend(selected_code);
+        body.origins.extend(selected_origins);
+    } else {
+        body.join_owners(&yes, &no, branch.condition.span)?;
+        body.push(I::Unreachable);
+    }
+    body.scopes = if branch.pending_when_true { yes } else { no };
+    let mut bindings: Vec<_> = body.scopes[0].iter().map(|(&name, &b)| (name, b)).collect();
+    bindings.sort_by_key(|(_, b)| b.index);
+    let mut live = suffix_live(suffix.prefix, Some(suffix.result))?;
+    live.remove(branch.target.value);
+    if bindings.iter().any(|(name, b)| {
+        b.borrowed.is_some() || (!b.moved && (live.contains(name) || body.noncopy(b.ty)))
+    }) {
+        return fail(
+            branch.condition.span,
+            "optional final Pending branch requires zero continuation lanes",
+        );
+    }
+    if bindings.iter().any(|(_, b)| b.ty.layout().is_empty()) {
+        return fail(
+            branch.condition.span,
+            "unsupported zero-lane local in optional continuation",
+        );
+    }
+    if body
+        .unresolved_pending
+        .iter()
+        .any(|(id, _)| body.origins.contains(id))
+    {
+        return fail(
+            branch.condition.span,
+            "optional branch contains unsupported reachable Pending",
+        );
+    }
+    Ok(bindings)
 }
 
 fn collect_reads<'src>(e: &Expr<'src>, live: &mut HashSet<&'src str>) {
@@ -297,6 +563,19 @@ fn suffix_live<'src>(
                 for arg in branch.no {
                     collect_reads(&arg.value, &mut live);
                 }
+            }
+            continue;
+        }
+        if let Some(branch) = optional_branch_assignment(&stmt.value) {
+            live.remove(branch.target.value);
+            collect_reads(&branch.condition.value, &mut live);
+            if branch.selects_pending() != Some(false) {
+                for arg in branch.pending {
+                    collect_reads(&arg.value, &mut live);
+                }
+            }
+            if branch.selects_pending() != Some(true) {
+                collect_reads(&branch.ready.value, &mut live);
             }
             continue;
         }
@@ -502,12 +781,22 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
         .enumerate()
         .filter_map(|(i, s)| pending_split(&s.value).map(|_| i))
         .collect();
+    let optional_assignments: Vec<_> = statements
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| {
+            let branch = optional_branch_assignment(&s.value)?;
+            (branch.selects_pending() != Some(false)).then_some((i, branch))
+        })
+        .collect();
+    let optional = optional_assignments.first();
     let branch = tail_branch(f);
     let direct = tail_expr(f).filter(|(_, e)| awaited_test(e).is_some());
-    if splits.is_empty() && branch.is_none() && direct.is_none() {
+    if splits.is_empty() && branch.is_none() && direct.is_none() && optional.is_none() {
         return None;
     }
-    let stage_count = splits.len() + usize::from(branch.is_some() || direct.is_some());
+    let stage_count =
+        splits.len() + usize::from(branch.is_some() || direct.is_some() || optional.is_some());
     Some((|| {
         if duplicate || seen.len() != functions.values().filter(|f| f.is_async).count() {
             return fail(
@@ -523,6 +812,17 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
         }
         if !f.attributes.is_empty() {
             return fail(item_span, "unsupported async function attribute");
+        }
+        if let Some((last, _)) = optional
+            && (optional_assignments.len() != 1
+                || splits.iter().any(|i| i > last)
+                || branch.is_some()
+                || direct.is_some())
+        {
+            return fail(
+                item_span,
+                "optional assignment Pending must be the final suspension",
+            );
         }
         if stage_count > MAX_PENDING_STAGES {
             return fail(
@@ -559,6 +859,7 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
             for stmt in &caller.body.value.statements[..*prefix] {
                 match &stmt.value {
                     Statement::Let { .. } | Statement::Assign { .. } | Statement::Expr(_) => {}
+                    _ if proven_ready_assignment(&stmt.value) => {}
                     _ => {
                         return fail(
                             stmt.span,
@@ -625,6 +926,7 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
             for stmt in &statements[begin..split] {
                 match &stmt.value {
                     Statement::Let { .. } | Statement::Assign { .. } | Statement::Expr(_) => {}
+                    _ if proven_ready_assignment(&stmt.value) => {}
                     _ => {
                         return fail(
                             stmt.span,
@@ -751,14 +1053,58 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
             }
             begin = split + 1;
         }
-        let optional_final = branch.as_ref().is_some_and(|b| b.optional);
-        if let Some(branch) = branch {
+        let optional_final = branch.as_ref().is_some_and(|b| b.optional)
+            || optional.is_some_and(|(_, b)| b.selects_pending().is_none());
+        if let Some((split, plan)) = optional {
+            for stmt in &statements[begin..*split] {
+                match &stmt.value {
+                    Statement::Let { .. } | Statement::Assign { .. } | Statement::Expr(_) => {}
+                    _ if proven_ready_assignment(&stmt.value) => {}
+                    _ => {
+                        return fail(
+                            stmt.span,
+                            "unsupported control before optional Pending assignment",
+                        );
+                    }
+                }
+                body.stmt(stmt)?;
+            }
+            let suffix = pure_suffix(
+                &statements[*split + 1..],
+                f.body.value.tail.as_deref(),
+                statements[*split].span,
+            )?;
+            let bindings = emit_optional_branch(&mut body, plan, &suffix)?;
+            // All prior values are dead here; the actual Pending result
+            // defines the target and the lexical declarations alone survive.
+            bodies.push(body.finish());
+            let mut terminal = Body::new(sigs, &enums, Some(ScalarType::U64));
+            terminal.is_async = true;
+            terminal.params = 1;
+            for (name, b) in bindings {
+                let index = terminal.fresh_local(b.ty);
+                terminal.bind(
+                    &Spanned {
+                        value: name,
+                        span: plan.target.span,
+                    },
+                    Binding { index, ..b },
+                )?;
+            }
+            terminal.push(I::LocalGet(0));
+            terminal.push(I::Call(1));
+            let binding = terminal.lookup(plan.target.value, plan.target.span)?;
+            terminal.store(binding.index, binding.ty);
+            emit_pure_suffix(&mut terminal, &suffix, false)?;
+            bodies.push(terminal.finish());
+        } else if let Some(branch) = branch {
             // A single final dynamic choice; both outcomes are typed before
             // code publication. Ready returns a result without acquiring a slot;
             // Pending starts exactly the chosen cold operation.
             for stmt in &statements[begin..statements.len() - 1] {
                 match &stmt.value {
                     Statement::Let { .. } | Statement::Assign { .. } | Statement::Expr(_) => {}
+                    _ if proven_ready_assignment(&stmt.value) => {}
                     _ => {
                         return fail(
                             stmt.span,
@@ -796,6 +1142,7 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
             for stmt in &statements[begin..end] {
                 match &stmt.value {
                     Statement::Let { .. } | Statement::Assign { .. } | Statement::Expr(_) => {}
+                    _ if proven_ready_assignment(&stmt.value) => {}
                     _ => return fail(stmt.span, "unsupported control before direct Pending tail"),
                 }
                 body.stmt(stmt)?;

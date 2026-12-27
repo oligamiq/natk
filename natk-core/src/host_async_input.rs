@@ -14,6 +14,7 @@ pub(super) struct Prepared<'src> {
     pub(super) next_type: u32,
     pub(super) next_function: u32,
     pub(super) input: bool,
+    pub(super) input_owner: Option<ScalarType>,
 }
 
 fn signature(
@@ -166,10 +167,12 @@ pub(super) fn prepare<'src>(
     imports.import(ABI, "begin", EntityType::Function(0));
     imports.import(ABI, "resume", EntityType::Function(0));
     let mut next_function = 2;
+    let mut input_owner = None;
     if input {
         let open = host_decls[PRIMITIVES[0]];
         let open_sig = signature(&open.parameters, open.result.as_ref(), enums, next_function)?;
         let owner = input_role(&open_sig, enums, open.name.span)?;
+        input_owner = Some(owner);
         for name in PRIMITIVES {
             let h = host_decls[name];
             let sig = signature(&h.parameters, h.result.as_ref(), enums, next_function)?;
@@ -241,6 +244,7 @@ pub(super) fn prepare<'src>(
         next_type,
         next_function,
         input,
+        input_owner,
     })
 }
 

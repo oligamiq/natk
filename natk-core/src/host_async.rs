@@ -206,7 +206,16 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
 }
 
 pub(super) fn verify_imports(bytes: &[u8], kind: HostKind) -> Result<(), String> {
-    use wasmparser::{ExternalKind, Payload, TypeRef, ValType as V};
+    use wasmparser::{ExternalKind, Operator, Payload, TypeRef, ValType as V};
+    let finite = match kind {
+        HostKind::PendingSlice { input, helpers, .. }
+        | HostKind::PendingSequence { input, helpers, .. } => Some((
+            helpers as usize,
+            u32::from(helpers) + if input { 6 } else { 2 },
+        )),
+        _ => None,
+    };
+    let mut body_index = 0;
     let mut types = Vec::new();
     let mut imports = Vec::new();
     let mut functions = Vec::new();
@@ -235,6 +244,35 @@ pub(super) fn verify_imports(bytes: &[u8], kind: HostKind) -> Result<(), String>
                     let e = e.map_err(|e| e.to_string())?;
                     exports.push((e.name, e.kind, e.index));
                 }
+            }
+            Payload::CodeSectionEntry(body) if finite.is_some() => {
+                let (helpers, first_stage) = finite.unwrap();
+                for op in body.get_operators_reader().map_err(|e| e.to_string())? {
+                    match op.map_err(|e| e.to_string())? {
+                        Operator::Call { function_index } if function_index >= first_stage => {
+                            return Err("a finite continuation body cannot directly call a continuation entry".into());
+                        }
+                        Operator::Call { function_index }
+                            if body_index < helpers && function_index < 2 =>
+                        {
+                            return Err(
+                                "synchronous helper cannot begin/resume a Pending interest".into(),
+                            );
+                        }
+                        Operator::CallIndirect { .. }
+                        | Operator::ReturnCall { .. }
+                        | Operator::ReturnCallIndirect { .. }
+                        | Operator::CallRef { .. }
+                        | Operator::ReturnCallRef { .. } => {
+                            return Err(
+                                "finite continuation ABI excludes indirect and tail guest calls"
+                                    .into(),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                body_index += 1;
             }
             _ => {}
         }
@@ -714,5 +752,68 @@ mod tests {
         let mut slot = Slot::new(42).unwrap();
         assert!(slot.take_ready().is_err());
         drop(slot); // worker receives cancellation and joins, no detached task
+    }
+    fn test_helper_artifact(helper: &str, start: &str) -> Artifact {
+        let wasm=wat::parse_str(format!(r#"(module
+            (type $operation (func (param i64) (result i64)))
+            (type $helper_type (func (result i64)))
+            (type $start_type (func (result i64 i64)))
+            (type $resume_type (func (param i64) (result i64)))
+            (import "natk.test.v1" "begin" (func $begin (type $operation)))
+            (import "natk.test.v1" "resume" (func $resume (type $operation)))
+            (func $helper (type $helper_type) {helper})
+            (func (export "_start") (type $start_type) {start})
+            (func $continuation (export "__natk_resume") (type $resume_type) local.get 0 call $resume))"#)).unwrap();
+        let mut stripped = Module::new();
+        for payload in wasmparser::Parser::new(0).parse_all(&wasm) {
+            if let Some((id, range)) = payload.unwrap().as_section()
+                && id != 0
+            {
+                stripped.section(&wasm_encoder::RawSection {
+                    id,
+                    data: &wasm[range],
+                });
+            }
+        }
+        Artifact {
+            wasm: stripped.finish(),
+            entry_type: ScalarType::U64,
+            host: HostKind::PendingSlice {
+                live: 0,
+                bools: 0,
+                input: false,
+                helpers: 1,
+                inline_non_tail: false,
+            },
+            optimization: vec![],
+        }
+    }
+    #[test]
+    fn finite_helper_and_stage_call_closure_is_verified_from_actual_bytecode() {
+        let normal = test_helper_artifact("i64.const 42", "i64.const 1 call $helper call $begin");
+        verify_artifact(&normal).unwrap();
+        assert_eq!(execute(&normal, 100_000).unwrap().0, Value::U64(42));
+        for invalid in [
+            test_helper_artifact(
+                "i64.const 42 call $begin",
+                "i64.const 1 call $helper call $begin",
+            ),
+            test_helper_artifact(
+                "i64.const 42 call $resume",
+                "i64.const 1 call $helper call $begin",
+            ),
+            test_helper_artifact(
+                "i64.const 42 call $continuation",
+                "i64.const 1 call $helper call $begin",
+            ),
+            test_helper_artifact(
+                "i64.const 42",
+                "i64.const 1 call $helper call $continuation",
+            ),
+        ] {
+            // Signature and Core Wasm validation alone are insufficient.
+            verify_inner(invalid.wasm(), true, 18).unwrap();
+            assert!(verify_artifact(&invalid).is_err());
+        }
     }
 }

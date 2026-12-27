@@ -1091,17 +1091,24 @@ the runtime requires the same explicit input authorization and exactly one
 settlement of a live owner. Bare unsupported resource layouts and borrowed
 continuations are rejected rather than manufacturing a value. Dead
 initializer evaluation (including possible checked traps) is not silently
-discarded. A dynamic conditional that returns Ready creates no new pending interest; its other path can
-perform the actual operation, preserve its generation and settle on
+discarded. A dynamic conditional that returns Ready creates no new pending
+interest; its other path can perform the actual operation, preserve its generation and settle on
 resume. Actual final byte evidence identifies scalar transfer lanes;
 whole-function no-suspend requests across a verified fused tail chain
 are transitive. A source-local direct tail-call assertion can verify
 elimination of that call boundary while the real begin/resume operation
-remains. Acyclic non-tail named let-await calls in Copy scalar functions
-are also statically expanded: caller and callee lexical scopes are distinct,
-and only their live typed lanes are carried over a true suspension. There
-is no extra coroutine stack for the expanded call. The non-tail inline lowerer
-records actual emitted instruction origins for each invocation and named await. An independent scan matches them against the
+remains. Acyclic non-tail named let-await calls with finite scalar, Copy
+product and nominal nonCopy values are statically expanded: caller and
+callee lexical scopes are distinct, and only their live typed lanes are
+carried over a true suspension. There
+is no extra coroutine stack for the expanded call. A real authorized Input
+acquisition owner may survive in a frozen caller, move into a suspended
+callee or return to its caller. Moved source bindings do not produce
+duplicate capture lanes; unfinished or double-consumed ownership fails
+checking. Sync helpers use their ordinary independently validated signatures
+and cannot call the continuation functions or the Pending imports. The
+non-tail inline lowerer records actual emitted instruction origins for each
+invocation and named await. An independent scan matches them against the
 final Wasm operators and exact ABI. Ready-only helpers/awaits have local
 no-suspend/save/restore/state-transition evidence even when neighboring code
 contains a real Pending. Retained witnesses point to real begin/resume
@@ -1115,6 +1122,15 @@ and `examples/codes/async-pending-input.nk --input-file <authorized-file>`
 with a nonempty authorized file (length + first byte + 2). The examples
 `async-pending-branch.nk` (42) and `async-inline-proof.nk` (4, use
 `--optimization-report`) exercise the shared continuation and scoped proof.
+`async-inline-input-owner.nk --input-file <authorized-file>` moves an
+actual Input-bearing owner into an inline suspended function and settles
+it in an ordinary helper. A final same-target Ready/Pending assignment
+with a pure straight-line checked suffix and zero live captured lanes
+computes that suffix directly on Ready (no new interest or resume); the
+Pending arm resumes before computing it. `async-optional-branch.nk` returns
+42 on the Pending arm or 8 on the Ready arm, whose earlier Pending is the
+only runtime interest. Nonzero capture or further suspension in this
+optional shape is still explicitly unsupported.
 
 Native WASI P3 retains the actual stream/future and asynchronous file
 subtask protocol. Stream/future handles, sent progress, failure and file
