@@ -1,40 +1,23 @@
-use chumsky::prelude::*;
+//! Initial natk source frontend. This is syntax analysis, not type checking.
 
-#[derive(Debug)]
-enum Expr<'src> {
-    Num(f64),
-    Var(&'src str),
+mod ast;
+mod lexer;
+mod parser;
 
-    Neg(Box<Expr<'src>>),
-    Add(Box<Expr<'src>>, Box<Expr<'src>>),
-    Sub(Box<Expr<'src>>, Box<Expr<'src>>),
-    Mul(Box<Expr<'src>>, Box<Expr<'src>>),
-    Div(Box<Expr<'src>>, Box<Expr<'src>>),
+pub use ast::*;
+pub use lexer::{Token, lex};
+pub use parser::parse;
 
-    Call(&'src str, Vec<Expr<'src>>),
-    Let {
-        name: &'src str,
-        rhs: Box<Expr<'src>>,
-        then: Box<Expr<'src>>,
-    },
-    Fn {
-        name: &'src str,
-        args: Vec<&'src str>,
-        body: Box<Expr<'src>>,
-        then: Box<Expr<'src>>,
-    },
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    Lex,
+    Parse,
 }
 
-#[derive(Clone, Debug)]
-enum Instr {}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
-    }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Diagnostic {
+    pub phase: Phase,
+    pub span: Span,
+    /// Allocated only for reported diagnostics, not for source lexemes.
+    pub message: String,
 }

@@ -1,0 +1,282 @@
+use crate::Spanned;
+use crate::*;
+use chumsky::{input::ValueInput, prelude::*};
+
+fn parser<'tokens, 'src: 'tokens, I>()
+-> impl Parser<'tokens, I, Module<'src>, extra::Err<Rich<'tokens, Token<'src>>>>
+where
+    I: ValueInput<'tokens, Token = Token<'src>, Span = Span>,
+{
+    let sym = |s: &'static str| just(Token::Symbol(s));
+    let kw = |s: &'static str| just(Token::Keyword(s));
+    let ident = select! { Token::Ident(s) => s }
+        .map_with(|value, e| Spanned {
+            value,
+            span: e.span(),
+        })
+        .labelled("identifier");
+    let ty = recursive(|ty| {
+        choice((
+            kw("frozen")
+                .ignore_then(ty.clone())
+                .map(|inner| Type::Frozen(Box::new(inner))),
+            sym("&")
+                .ignore_then(kw("mut").or_not())
+                .then(ty.clone())
+                .map(|(m, inner)| Type::Reference {
+                    mutable: m.is_some(),
+                    inner: Box::new(inner),
+                }),
+            ident.map(|name| Type::Named(name.value)),
+        ))
+        .map_with(|value, e| Spanned {
+            value,
+            span: e.span(),
+        })
+    })
+    .boxed();
+
+    let expr = recursive(|expr| {
+        let atom = select! {
+            Token::Ident(s) => Expr::Name(s),
+            Token::Number(v) => Expr::Number(v),
+            Token::StringLiteral(s) => Expr::StringLiteral(s),
+            Token::Keyword("true") => Expr::Bool(true),
+            Token::Keyword("false") => Expr::Bool(false),
+        }.map_with(|value, e| Spanned { value, span: e.span() })
+            .or(expr.clone().delimited_by(sym("("), sym(")"))
+                .map_with(|node: Spanned<Expr<'src>>, e| Spanned { value: Expr::Group(Box::new(node)), span: e.span() }))
+            .boxed();
+
+        enum Postfix<'src> {
+            Call(Vec<Spanned<Expr<'src>>>),
+            Index(Spanned<Expr<'src>>),
+            Member(Spanned<&'src str>),
+        }
+        let postfix = expr.clone().separated_by(sym(",")).allow_trailing().collect()
+            .delimited_by(sym("("), sym(")")).map(Postfix::Call)
+            .or(expr.clone().delimited_by(sym("["), sym("]")).map(Postfix::Index))
+            .or(sym(".").ignore_then(ident).map(Postfix::Member));
+        let call = atom.foldl_with(postfix.repeated(), |base, post, e| {
+            let value = match post {
+                Postfix::Call(arguments) => Expr::Call { callee: Box::new(base), arguments },
+                Postfix::Index(index) => Expr::Index { value: Box::new(base), index: Box::new(index) },
+                Postfix::Member(name) => Expr::Member { value: Box::new(base), name },
+            };
+            Spanned { value, span: e.span() }
+        }).boxed();
+        let unary_op = choice((
+            sym("&").then(kw("mut")).to(UnaryOp::RefMut),
+            sym("-").to(UnaryOp::Neg), sym("!").to(UnaryOp::Not),
+            sym("~").to(UnaryOp::BitNot), kw("frozen").to(UnaryOp::Frozen),
+            sym("&").to(UnaryOp::Ref),
+        )).map_with(|op, e| (op, e.span()));
+        let unary = unary_op.repeated().foldr(call, |(op, span): (UnaryOp, Span), operand: Spanned<Expr<'src>>| {
+            let end = operand.span.end;
+            Spanned { value: Expr::Unary { op, operand: Box::new(operand) }, span: (span.start..end).into() }
+        }).boxed();
+        macro_rules! layer {
+            ($prev:expr, $($s:literal => $op:ident),+ $(,)?) => {{
+                let operators = choice(($(sym($s).to(BinaryOp::$op),)+));
+                let prev = $prev;
+                prev.clone().foldl_with(operators.then(prev).repeated(), |lhs, (op, rhs), e| {
+                    Spanned { value: Expr::Binary { op, lhs: Box::new(lhs), rhs: Box::new(rhs) }, span: e.span() }
+                }).boxed()
+            }};
+        }
+        let mul = layer!(unary, "*" => Mul, "/" => Div, "%" => Rem);
+        let add = layer!(mul, "+" => Add, "-" => Sub);
+        let shift = layer!(add, "<<" => Shl, ">>" => Shr);
+        let bitand = layer!(shift, "&" => BitAnd);
+        let bitxor = layer!(bitand, "^" => BitXor);
+        let bitor = layer!(bitxor, "|" => BitOr);
+        let compare = layer!(bitor, "<" => Lt, "<=" => Le, ">" => Gt, ">=" => Ge);
+        let equality = layer!(compare, "==" => Eq, "!=" => Ne);
+        let and = layer!(equality, "&&" => And);
+        layer!(and, "||" => Or).labelled("expression")
+    }).boxed();
+
+    let mut block = Recursive::declare();
+    let if_stmt = recursive(|if_stmt| {
+        kw("if")
+            .ignore_then(expr.clone())
+            .then(block.clone())
+            .then(
+                kw("else")
+                    .ignore_then(if_stmt.or(block.clone().map_with(|body, e| Spanned {
+                        value: Statement::Block(body),
+                        span: e.span(),
+                    })))
+                    .or_not(),
+            )
+            .map_with(|((condition, then_block), otherwise), e| Spanned {
+                value: Statement::If {
+                    condition,
+                    then_block,
+                    otherwise: otherwise.map(Box::new),
+                },
+                span: e.span(),
+            })
+    });
+    let let_stmt = kw("let")
+        .ignore_then(kw("mut").or_not())
+        .then(ident)
+        .then(sym(":").ignore_then(ty.clone()).or_not())
+        .then_ignore(sym("="))
+        .then(expr.clone())
+        .then_ignore(sym(";"))
+        .map(|(((mutable, name), ty), value)| Statement::Let {
+            mutable: mutable.is_some(),
+            name,
+            ty,
+            value,
+        });
+    let while_stmt = kw("while")
+        .ignore_then(expr.clone())
+        .then(block.clone())
+        .map(|(condition, body)| Statement::While { condition, body });
+    let expr_stmt = expr
+        .clone()
+        .then(sym("=").ignore_then(expr.clone()).or_not())
+        .then_ignore(sym(";"))
+        .map(|(expr, value)| match value {
+            Some(value) => Statement::Assign {
+                target: expr,
+                value,
+            },
+            None => Statement::Expr(expr),
+        });
+    let attr = sym("#")
+        .ignore_then(sym("["))
+        .ignore_then(ident)
+        .then(
+            ident
+                .separated_by(sym(","))
+                .allow_trailing()
+                .collect::<Vec<_>>()
+                .delimited_by(sym("("), sym(")"))
+                .or_not(),
+        )
+        .then_ignore(sym("]"))
+        .map_with(|(name, arguments), e| Spanned {
+            value: Attribute {
+                name,
+                arguments: arguments.unwrap_or_default(),
+            },
+            span: e.span(),
+        });
+    let stmt_core = choice((
+        let_stmt,
+        while_stmt,
+        kw("return")
+            .ignore_then(expr.clone().or_not())
+            .then_ignore(sym(";"))
+            .map(Statement::Return),
+        kw("break").then_ignore(sym(";")).to(Statement::Break),
+        kw("continue").then_ignore(sym(";")).to(Statement::Continue),
+        block.clone().map(Statement::Block),
+        expr_stmt,
+    ))
+    .map_with(|value, e| Spanned {
+        value,
+        span: e.span(),
+    })
+    .or(if_stmt)
+    .boxed();
+    let stmt = attr
+        .repeated()
+        .collect::<Vec<_>>()
+        .then(stmt_core)
+        .map_with(|(attributes, statement), e| {
+            if attributes.is_empty() {
+                statement
+            } else {
+                Spanned {
+                    value: Statement::Attributed {
+                        attributes,
+                        statement: Box::new(statement),
+                    },
+                    span: e.span(),
+                }
+            }
+        })
+        .boxed();
+    block.define(
+        stmt.clone()
+            .repeated()
+            .collect()
+            .then(expr.clone().or_not())
+            .delimited_by(sym("{"), sym("}"))
+            .map_with(|(statements, tail), e| Spanned {
+                value: Block {
+                    statements,
+                    tail: tail.map(Box::new),
+                },
+                span: e.span(),
+            }),
+    );
+    let parameter = ident
+        .then_ignore(sym(":"))
+        .then(ty.clone())
+        .map_with(|(name, ty), e| Spanned {
+            value: Parameter { name, ty },
+            span: e.span(),
+        });
+    let function = attr
+        .repeated()
+        .collect()
+        .then_ignore(kw("fn"))
+        .then(ident)
+        .then(
+            parameter
+                .separated_by(sym(","))
+                .allow_trailing()
+                .collect()
+                .delimited_by(sym("("), sym(")")),
+        )
+        .then(sym("->").ignore_then(ty).or_not())
+        .then(block)
+        .map(|((((attributes, name), parameters), result), body)| {
+            Item::Function(Function {
+                attributes,
+                name,
+                parameters,
+                result,
+                body,
+            })
+        })
+        .map_with(|value, e| Spanned {
+            value,
+            span: e.span(),
+        });
+    function
+        .or(stmt.map(|s| Spanned {
+            value: Item::Statement(s.value),
+            span: s.span,
+        }))
+        .repeated()
+        .collect()
+        .then_ignore(end())
+        .map(|items| Module { items })
+}
+
+pub fn parse(source: &str) -> Result<Module<'_>, Vec<Diagnostic>> {
+    let tokens = lex(source)?;
+    parser()
+        .parse(
+            tokens
+                .as_slice()
+                .map((source.len()..source.len()).into(), |t| (&t.value, &t.span)),
+        )
+        .into_result()
+        .map_err(|errors| {
+            errors
+                .into_iter()
+                .map(|error| Diagnostic {
+                    phase: Phase::Parse,
+                    span: *error.span(),
+                    message: error.to_string(),
+                })
+                .collect()
+        })
+}

@@ -1,0 +1,153 @@
+//! Borrowed syntax tree. Spans are half-open UTF-8 byte offsets into the source.
+
+pub type Span = chumsky::span::SimpleSpan<usize>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Spanned<T> {
+    pub value: T,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Module<'src> {
+    pub items: Vec<Spanned<Item<'src>>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Item<'src> {
+    Function(Function<'src>),
+    Statement(Statement<'src>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attribute<'src> {
+    pub name: Spanned<&'src str>,
+    pub arguments: Vec<Spanned<&'src str>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Function<'src> {
+    pub attributes: Vec<Spanned<Attribute<'src>>>,
+    pub name: Spanned<&'src str>,
+    pub parameters: Vec<Spanned<Parameter<'src>>>,
+    pub result: Option<Spanned<Type<'src>>>,
+    pub body: Spanned<Block<'src>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Parameter<'src> {
+    pub name: Spanned<&'src str>,
+    pub ty: Spanned<Type<'src>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Type<'src> {
+    Named(&'src str),
+    Frozen(Box<Spanned<Self>>),
+    Reference {
+        mutable: bool,
+        inner: Box<Spanned<Self>>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Block<'src> {
+    pub statements: Vec<Spanned<Statement<'src>>>,
+    pub tail: Option<Box<Spanned<Expr<'src>>>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Statement<'src> {
+    Attributed {
+        attributes: Vec<Spanned<Attribute<'src>>>,
+        statement: Box<Spanned<Self>>,
+    },
+    Let {
+        mutable: bool,
+        name: Spanned<&'src str>,
+        ty: Option<Spanned<Type<'src>>>,
+        value: Spanned<Expr<'src>>,
+    },
+    Assign {
+        target: Spanned<Expr<'src>>,
+        value: Spanned<Expr<'src>>,
+    },
+    Expr(Spanned<Expr<'src>>),
+    While {
+        condition: Spanned<Expr<'src>>,
+        body: Spanned<Block<'src>>,
+    },
+    If {
+        condition: Spanned<Expr<'src>>,
+        then_block: Spanned<Block<'src>>,
+        otherwise: Option<Box<Spanned<Statement<'src>>>>,
+    },
+    Block(Spanned<Block<'src>>),
+    Return(Option<Spanned<Expr<'src>>>),
+    Break,
+    Continue,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Expr<'src> {
+    Name(&'src str),
+    Group(Box<Spanned<Self>>),
+    /// Keep the original literal text: no premature size/rounding decision.
+    Number(&'src str),
+    Bool(bool),
+    /// Complete raw literal spelling, including delimiters/escape sequences.
+    StringLiteral(&'src str),
+    Unary {
+        op: UnaryOp,
+        operand: Box<Spanned<Self>>,
+    },
+    Binary {
+        op: BinaryOp,
+        lhs: Box<Spanned<Self>>,
+        rhs: Box<Spanned<Self>>,
+    },
+    Call {
+        callee: Box<Spanned<Self>>,
+        arguments: Vec<Spanned<Self>>,
+    },
+    Index {
+        value: Box<Spanned<Self>>,
+        index: Box<Spanned<Self>>,
+    },
+    Member {
+        value: Box<Spanned<Self>>,
+        name: Spanned<&'src str>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnaryOp {
+    Neg,
+    Not,
+    BitNot,
+    Frozen,
+    Ref,
+    RefMut,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinaryOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Shl,
+    Shr,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Eq,
+    Ne,
+    BitAnd,
+    BitOr,
+    BitXor,
+    And,
+    Or,
+}
