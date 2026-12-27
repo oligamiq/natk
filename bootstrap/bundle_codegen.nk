@@ -792,21 +792,21 @@ fn emit_sequence(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut B
 fn choice_store(code:&mut Block,at:u64,value:u64)->bool{
     match set(&mut code,at,value){Status::Ok=>{return true;},Status::Err(e)=>{return false;},}
 }
-fn compact_selected_choice(code:&mut Block,prefix:u64,first:u64,last:u64,pending:bool)->bool{
+fn compact_selected_choice(code:&mut Block,prefix_start:u64,prefix:u64,first:u64,last:u64,pending:bool)->bool{
     let old:u64=length(&code);
-    if first<4||prefix>first-4||first>=last||last>=old{return false;}
+    if first<4||prefix_start>prefix||prefix>first-4||first>=last||last>=old{return false;}
     let mut dest:u64=prefix;
     if pending{
-        // Destination is inside the obsolete condition/arm header. Copy
-        // backwards so shifting the ordinary prefix cannot destroy itself
-        // or any byte of the later selected expression.
+        // Shift only the ordinary prefix after any real resume token/result
+        // consumption. Earlier body bytes remain at their original offsets.
+        // Destination is inside the obsolete condition/arm header.
         let mut i:u64=prefix;
-        while i>0{
+        while i>prefix_start{
             i=i-1;
             let op:u64=seq_word(&code,i);
             if op>255||!choice_store(&mut code,i+4,op){return false;}
         }
-        if !choice_store(&mut code,0,66)||!choice_store(&mut code,1,1)||!choice_store(&mut code,2,2)||!choice_store(&mut code,3,126){return false;}
+        if !choice_store(&mut code,prefix_start,66)||!choice_store(&mut code,prefix_start+1,1)||!choice_store(&mut code,prefix_start+2,2)||!choice_store(&mut code,prefix_start+3,126){return false;}
         dest=prefix+4;
     }
     // The selected expression moves only leftward (or stays in place).
@@ -834,40 +834,84 @@ fn ready_choice_header(out:&mut Block)->bool{
     let e:u64=begin_section(&mut out,7);
     return e!=missing()&&uleb(&mut out,1)&&emit_name(&mut out,"_start")&&byte(&mut out,0)&&uleb(&mut out,0)&&end_section(&mut out,e);
 }
-fn specialize_one_choice(states:&Block,decls:&Block,code:&mut Block,out:&mut Block,resume:u64)->u64{
-    let pointer:u64=seq_word(&states,7);
+fn serialize_sequence_stages(states:&Block,decls:&Block,code:&Block,out:&mut Block,count:u64)->bool{
+    let mut stage:u64=0;
+    while stage<count{
+        let p:u64=stage*14;
+        if !serialize_body_range(&decls,&code,&mut out,seq_word(&states,p+10),seq_word(&states,p+11),seq_word(&states,p+12),seq_word(&states,p+13)){return false;}
+        stage=stage+1;
+    }
+    return true;
+}
+fn raw_choice_resume(out:&mut Block)->bool{
+    return uleb(&mut out,6)&&uleb(&mut out,0)&&byte(&mut out,32)&&uleb(&mut out,0)&&byte(&mut out,16)&&uleb(&mut out,1)&&byte(&mut out,11);
+}
+fn specialize_choice(states:&mut Block,decls:&Block,code:&mut Block,out:&mut Block,resume:u64,count:u64)->u64{
+    if count==0||count>8{return 104;}
+    let rec:u64=(count-1)*14;
+    let pointer:u64=seq_word(&states,rec+7);
     if pointer==0{return 0;}
-    // Offset+1 denotes an exact four-word selection record immediately
-    // preceding the final resume's two range markers.
+    // The five-word source-emitter record follows the entire fixed record
+    // array and previous capture triples. It precedes the two resume offsets.
     let n:u64=length(&states);
-    if pointer<15||resume>n||n-resume!=2||pointer>resume||resume-pointer!=3{return 104;}
+    if pointer<count*14+1||resume>n||n-resume!=2||pointer>resume||resume-pointer!=4{return 104;}
     let at:u64=pointer-1;let selected:u64=seq_word(&states,at);
-    let prefix:u64=seq_word(&states,at+1);let first:u64=seq_word(&states,at+2);let last:u64=seq_word(&states,at+3);
-    let mode:u64=seq_word(&states,0);let decl_end:u64=seq_word(&states,11);let old_end:u64=seq_word(&states,13);
-    if mode<4||mode>6||seq_word(&states,8)!=0||seq_word(&states,9)!=0||seq_word(&states,10)!=0||seq_word(&states,12)!=0{return 104;}
+    let prefix_start:u64=seq_word(&states,at+1);let prefix:u64=seq_word(&states,at+2);
+    let first:u64=seq_word(&states,at+3);let last:u64=seq_word(&states,at+4);
+    let mode:u64=seq_word(&states,rec);
+    let decl_start:u64=seq_word(&states,rec+10);let decl_end:u64=seq_word(&states,rec+11);
+    let code_start:u64=seq_word(&states,rec+12);let old_end:u64=seq_word(&states,rec+13);
+    if mode<4||mode>6||seq_word(&states,rec+8)!=0||seq_word(&states,rec+9)!=0{return 104;}
     if selected!=1&&selected!=2{return 104;}
     if selected==1&&mode==6{return 104;}
-    if decl_end!=seq_word(&states,resume)||decl_end!=length(&decls)||old_end!=seq_word(&states,resume+1)||old_end>length(&code){return 104;}
-    if first<4||prefix>first-4||first>=last||last>=old_end||old_end-last<5{return 104;}
+    if decl_start>decl_end||decl_end!=seq_word(&states,resume)||decl_end!=length(&decls)||code_start>prefix_start||old_end!=seq_word(&states,resume+1)||old_end>length(&code){return 104;}
+    if count==1{
+        if decl_start!=0||code_start!=0||prefix_start!=0{return 104;}
+    }else{
+        let prev:u64=rec-14;
+        if seq_word(&states,prev)!=3||seq_word(&states,prev+11)!=decl_start||seq_word(&states,prev+13)!=code_start||prefix_start<=code_start{return 104;}
+    }
+    if first<4||prefix_start>prefix||prefix>first-4||first>=last||last>=old_end||old_end-last<5{return 104;}
     let tag:u64=selected-1;
     if seq_word(&code,first-4)!=66||seq_word(&code,first-3)!=tag||seq_word(&code,first-2)!=2||seq_word(&code,first-1)!=126||seq_word(&code,last)!=11{return 104;}
     if selected==2{
         if old_end-last<7||seq_word(&code,last+1)!=16||seq_word(&code,last+2)!=0||seq_word(&code,last+3)!=15{return 104;}
     }else if seq_word(&code,last+1)!=15{return 104;}
     let pending:bool=selected==2;
-    if !compact_selected_choice(&mut code,prefix,first,last,pending)||!clear_scratch(&mut out){return 102;}
-    if pending{
-        if !emit_pending_header(&mut out,false,0,0){return 102;}
-    }else if !ready_choice_header(&mut out){return 102;}
-    let bodies:u64=begin_section(&mut out,10);
-    let mut count:u64=1;if pending{count=2;}
+    if !compact_selected_choice(&mut code,prefix_start,prefix,first,last,pending)||!clear_scratch(&mut out){return 102;}
     let end_code:u64=length(&code);
-    if bodies==missing()||!uleb(&mut out,count)||!serialize_body_range(&decls,&code,&mut out,0,decl_end,0,end_code){return 102;}
-    if pending&&(!uleb(&mut out,6)||!uleb(&mut out,0)||!byte(&mut out,32)||!uleb(&mut out,0)||!byte(&mut out,16)||!uleb(&mut out,1)||!byte(&mut out,11)){return 102;}
-    if !end_section(&mut out,bodies){return 102;}
+    if count==1{
+        if pending{
+            if !emit_pending_header(&mut out,false,0,0){return 102;}
+        }else if !ready_choice_header(&mut out){return 102;}
+        let bodies:u64=begin_section(&mut out,10);
+        let mut body_count:u64=1;if pending{body_count=2;}
+        if bodies==missing()||!uleb(&mut out,body_count)||!serialize_body_range(&decls,&code,&mut out,0,decl_end,0,end_code){return 102;}
+        if pending&&!raw_choice_resume(&mut out){return 102;}
+        if !end_section(&mut out,bodies){return 102;}
+        if pending{
+            if !pending_test_wasm(&out){return 104;}
+        }else if !pure_scalar_wasm(&out){return 104;}
+        return 0;
+    }
+    // Actual earlier interests retain their exact typed capture records and
+    // serialized bodies. Only the last prospective interest's ABI changes.
+    let mut actual:u64=count;
     if pending{
-        if !pending_test_wasm(&out){return 104;}
-    }else if !pure_scalar_wasm(&out){return 104;}
+        if !choice_store(&mut states,rec,1)||!choice_store(&mut states,rec+13,end_code){return 102;}
+    }else{actual=count-1;}
+    if !emit_sequence_header(&mut out,&states,actual){return 102;}
+    let bodies:u64=begin_section(&mut out,10);
+    if bodies==missing()||!uleb(&mut out,actual+1)||!serialize_sequence_stages(&states,&decls,&code,&mut out,actual){return 102;}
+    if pending{
+        if !raw_choice_resume(&mut out){return 102;}
+    }else{
+        // No new Begin: this is the final ordinary result of the preceding
+        // real resume, with its token consumption prefix still intact.
+        if !serialize_body_range(&decls,&code,&mut out,decl_start,decl_end,code_start,end_code){return 102;}
+    }
+    if !end_section(&mut out,bodies){return 102;}
+    if !pending_sequence_wasm(&out,&states,actual){return 104;}
     return 0;
 }
 fn emit_sequence_from(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,owner:u64,count:u64,root:u64,chain_count:u64)->u64{
@@ -877,19 +921,16 @@ fn emit_sequence_from(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&
     if !emit_sequence_header(&mut out,&states,count){return 102;}
     let bodies:u64=begin_section(&mut out,10);
     if bodies==missing()||!uleb(&mut out,count+1){return 102;}
-    let mut stage:u64=0;
-    while stage<count{
-        let p:u64=stage*14;
-        if !serialize_body_range(&decls,&code,&mut out,seq_word(&states,p+10),seq_word(&states,p+11),seq_word(&states,p+12),seq_word(&states,p+13)){return 102;}
-        stage=stage+1;
-    }
+    if !serialize_sequence_stages(&states,&decls,&code,&mut out,count){return 102;}
     let end_decl:u64=length(&decls);let end_code:u64=length(&code);
     if !serialize_body_range(&decls,&code,&mut out,seq_word(&states,prepared.value),end_decl,seq_word(&states,prepared.value+1),end_code)||!end_section(&mut out,bodies){return 102;}
     if !pending_sequence_wasm(&out,&states,count){return 104;}
-    // Only this one-prospective-interest slice may remove the complete
-    // optional ABI. Earlier real suspensions retain the existing path.
-    if count==1&&seq_word(&states,0)>=4&&seq_word(&states,0)<=6{
-        return specialize_one_choice(&states,&decls,&mut code,&mut out,prepared.value);
+    // The unmodified optional candidate has already been verified,
+    // including both cold and selected arms. Specialization may now
+    // remove the prospective interest while preserving earlier real waits.
+    let last_mode:u64=seq_word(&states,(count-1)*14);
+    if last_mode>=4&&last_mode<=6{
+        return specialize_choice(&mut states,&decls,&mut code,&mut out,prepared.value,count);
     }
     return 0;
 }

@@ -851,19 +851,17 @@ fn emit_choice_arm(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut
         Parse::Err(e)=>{return bad(1,e.start,e.end);},
     }
 }
-// A known count-one choice may supply source-backed evidence to the
+// A known terminal choice may supply source-backed evidence to the
 // caller, but this emitter always lowers both exact original arms. Success
 // start/end here are scratch operator offsets, value 1=Ready/2=Pending;
 // value 0 has no selection proof. Errors still carry source spans.
-fn emit_terminal_choice(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,decls:&mut Block,code:&mut Block,owner:u64,base:u64,begin_decl:u64,n:SyntaxNode,mode:u64,yes_start:u64,no_start:u64,track:bool)->CheckResult{
+fn emit_terminal_choice(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,decls:&mut Block,code:&mut Block,owner:u64,base:u64,begin_decl:u64,n:SyntaxNode,mode:u64,yes_start:u64,no_start:u64)->CheckResult{
     let cond:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&locals,owner,n.name_start,n.name_end,2);
     if cond.code!=0{return cond;}
     if !emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,begin_decl,n.name_start,n.name_end,2){return emit_error(n);}
     let mut selected:u64=2;
-    if track{
-        let v:ScalarConstant=known_scalar_span(&s,&locals,n.name_start,n.name_end);
-        if v.ty==2&&v.value<=1{selected=v.value;}
-    }
+    let v:ScalarConstant=known_scalar_span(&s,&locals,n.name_start,n.name_end);
+    if v.ty==2&&v.value<=1{selected=v.value;}
     if !byte(&mut code,4)||!byte(&mut code,64){return emit_error(n);}
     let mut proof:CheckResult=good(0);
     let mut i:u64=0;
@@ -1045,6 +1043,9 @@ pub fn prepare_sequence_from(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,l
             let resumed:CheckResult=sequence_resume(&s,&layout,&mut locals,&states,&mut decls,&mut code,rec-14,begin_decl,end);
             if resumed.code!=0{return resumed;}base=resumed.value;
         }
+        // For an actual resumed stage this excludes the real token consume
+        // and result bind; at stage zero it includes the named prelude.
+        let prefix_start:u64=length(&code);
         if !choice_mode(mode)&&(!byte(&mut code,66)||!byte(&mut code,1)||!byte(&mut code,2)||!byte(&mut code,126)){return bad(101,start,end);}
         if stage==0&&chain_count>1{
             let prelude:CheckResult=tail_sequence_prelude(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,root,owner,chain_count);
@@ -1063,14 +1064,15 @@ pub fn prepare_sequence_from(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,l
         if choice_mode(mode){
             if stage+1!=count||n.kind!=38||n.name_start!=read_word(&states,rec+3)||n.name_end!=read_word(&states,rec+4){return bad(2,n.start,n.end);}
             let prefix_end:u64=length(&code);
-            let selected:CheckResult=emit_terminal_choice(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,begin_decl,n,mode,test_start,test_end,count==1);
+            let selected:CheckResult=emit_terminal_choice(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,begin_decl,n,mode,test_start,test_end);
             if selected.code!=0{return selected;}
-            if count==1&&selected.value!=0{
-                if selected.value>2||stage!=0||begin_code!=0||read_word(&states,rec+7)!=0||selected.start<prefix_end+4||selected.end<=selected.start||selected.end>length(&code){return bad(11,n.start,n.end);}
+            if selected.value!=0{
+                if selected.value>2||read_word(&states,rec+7)!=0||prefix_start<begin_code||prefix_end<prefix_start||(stage==0&&prefix_start!=begin_code)||(stage>0&&prefix_start==begin_code)||selected.start<prefix_end+4||selected.end<=selected.start||selected.end>length(&code){return bad(11,n.start,n.end);}
                 let metadata:u64=length(&states);
-                // Four exact proof words precede the usual two resume-body
-                // offsets. No original choice code, signature or mode changes.
-                if metadata==missing()||!capture_word(&mut states,selected.value)||!capture_word(&mut states,prefix_end)||!capture_word(&mut states,selected.start)||!capture_word(&mut states,selected.end)||!sequence_set(&mut states,rec+7,metadata+1){return bad(11,n.start,n.end);}
+                // Five exact proof words follow all prior captures and precede
+                // the two raw final-resume offsets. The choice's original code,
+                // mode and signature remain unchanged until independent proof.
+                if metadata==missing()||!capture_word(&mut states,selected.value)||!capture_word(&mut states,prefix_start)||!capture_word(&mut states,prefix_end)||!capture_word(&mut states,selected.start)||!capture_word(&mut states,selected.end)||!sequence_set(&mut states,rec+7,metadata+1){return bad(11,n.start,n.end);}
             }
         }else{
         if mode==3{

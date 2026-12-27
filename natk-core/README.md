@@ -1855,3 +1855,36 @@ current Natk compilers changed selected Pending from 186 to 158 bytes,
 selected Ready from 184 to 71 bytes, and the named Ready example
 from 183 to 71 bytes. The new selected Ready modules execute under
 stock Wasmtime without a custom host, and all three sources return 42.
+
+### Known terminal choices after earlier real waits
+
+The same strict selected-choice proof now applies after one or more
+actual Pending continuations. Each selection record includes the exact
+start of the ordinary stage prefix, after the real resume-token
+consumption and result binding. The complete original sequence artifact
+is independently verified before mutation; earlier stage code and
+typed capture offsets remain unchanged.
+
+A selected Ready terminal expression becomes the final ordinary resume
+body of the preceding true wait, so the prospective extra interest's
+type, body, and export vanish. A selected Pending expression becomes
+the normal protected direct begin in that stage followed by the exact
+raw terminal resume. The actual remaining sequence is independently
+verified again, preserving the original earlier interests, real
+token consumption, actual result binding, dynamic capture lane order,
+and selected traps. Dynamic/unknown choices still retain the optional
+protocol. The prior capture analysis is conservatively based on the
+union of both arms; no path-specific capture reduction is claimed in
+this milestone. Both branches undergo their original source checks,
+including rejected invalid dead expressions.
+
+The 686,803-byte, 23-unit source bundle (SHA-256
+`eb210efb9ea626abccce78a9383dd41e91b2a59f312c14f9c546fd24ca02faf7`)
+produced identical 253,281-byte stage1/2/3 artifacts, SHA-256
+`4ee84cafd3aa1240d66252eb7b6f9b59ee5caf9bd1e3632fc59bc9e6fb845320`.
+Forty independent positive and fifteen negative inputs were verified
+at every stage. Same-source previous/current compiler comparison
+for selected Ready after a true wait was 236→176 bytes,
+selected Pending after a true wait was 235→215 bytes, and named
+selected Ready after two true waits was 287→227 bytes. All three
+validate and execute their real remaining interests and return 43.
