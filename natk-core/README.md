@@ -744,3 +744,30 @@ The Unicode data license is included in `bootstrap/unicode-LICENSE.txt`.
 Range trees avoid guest data-memory/hidden allocator requirements in the
 current strict target; a later explicit data backing may compact this
 representation without changing the lexical contract.
+
+### Natk-written expression parser
+
+`bootstrap/parser.nk` is a Pratt parser over the actual file lexer,
+covering the current expression forms: literal/name/bool, qualified paths,
+grouping, prefix operators (including await/frozen/ref/ref-mut),
+all binary precedence layers, call arguments and trailing commas,
+index/member/try postfix, and named struct literals with lookahead to
+distinguish a following block. It returns an ordinary typed
+`Parse::Ok(ExprNode)` or `Parse::Err(Span)` with exact source byte spans.
+The first AST representation is source-backed: a node retains child
+source spans, its kind/op/arity and a test fingerprint. Child nodes can
+be recovered through the same bounded-by-span parser. No string or
+heap tree is copied; general owned mutable AST arena/IR storage,
+statement/declaration/module grammar and semantic checking are still
+upcoming. The test fingerprint is not the compiler IR or a substitute
+for AST nodes. Tests compare full expression tree structure against
+stage0 Chumsky, exact child spans/reparse, and malformed syntax.
+
+```sh
+cargo run -p natk-core --example run -- examples/codes/bootstrap-parser-file.nk \
+  --module bootstrap::lexer bootstrap/lexer.nk \
+  --module bootstrap::lexer_input bootstrap/lexer_input.nk \
+  --module bootstrap::unicode bootstrap/unicode.nk \
+  --module bootstrap::parser bootstrap/parser.nk \
+  --input-file expression.txt
+```

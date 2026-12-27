@@ -1,0 +1,19 @@
+use std::io::input::Input;
+use std::io::input::Open;
+use std::io::input::acquire;
+use std::io::input::release;
+use bootstrap::parser::parse_whole;
+use bootstrap::parser::Parse;
+
+fn digest(input:&Input)->u64 {
+    match parse_whole(&input) {
+        Parse::Ok(node)=>{return node.hash;},
+        Parse::Err(error)=>{return 18446744073709551615;},
+    }
+}
+fn main()->u64 {
+    match acquire() {
+        Open::Ok(input)=>{let result:u64=digest(&input);release(input);return result;},
+        Open::Err(error)=>{return error;},
+    }
+}

@@ -1,0 +1,313 @@
+// Natk-written expression parser. Source-backed typed AST nodes carry exact
+// child spans and structural fingerprints; child trees can be revisited by
+// parsing their spans. No pointer or hidden allocation is needed for this
+// initial parser representation. Whole-module owned AST storage is later.
+use std::io::input::Input;
+use std::io::input::length;
+use std::io::input::byte;
+use bootstrap::lexer::Token;
+use bootstrap::lexer::Span;
+use bootstrap::lexer::span;
+use bootstrap::lexer_input::next;
+use bootstrap::lexer_input::valid_utf8;
+
+#[copy]
+pub struct ExprNode {
+    pub kind:u64,pub op:u64,pub start:u64,pub end:u64,
+    pub left_start:u64,pub left_end:u64,pub right_start:u64,pub right_end:u64,
+    pub arity:u64,pub hash:u64
+}
+pub enum Parse { Ok(ExprNode), Err(Span) }
+
+fn rot(n:u64,k:u64)->u64{return (n<<k)|(n>>(64-k));}
+fn node(kind:u64,op:u64,start:u64,end:u64,ls:u64,le:u64,rs:u64,re:u64,arity:u64,left:u64,right:u64)->ExprNode {
+    let hash:u64=(kind<<56)^(op<<40)^(start<<20)^end^(arity<<8)^rot(left,13)^rot(right,31);
+    return ExprNode {kind:kind,op:op,start:start,end:end,left_start:ls,left_end:le,right_start:rs,right_end:re,arity:arity,hash:hash};
+}
+fn leaf(kind:u64,op:u64,p:Span)->ExprNode{return node(kind,op,p.start,p.end,0,0,0,0,0,0,0);}
+fn empty()->ExprNode{return leaf(0,0,span(0,0));}
+fn token_span(t:Token)->Span{
+    match t{
+        Token::End(p)=>{return p;},
+        Token::Identifier(p)=>{return p;},
+        Token::Keyword(p)=>{return p;},
+        Token::Number(p)=>{return p;},
+        Token::String(p)=>{return p;},
+        Token::Symbol(p)=>{return p;},
+        Token::Error(p)=>{return p;},
+    }
+}
+fn symbol(s:&Input,t:Token)->u64{
+    match t{
+        Token::Symbol(p)=>{
+            let a:u64=byte(&s,p.start);
+            if p.end-p.start==2{return a|(byte(&s,p.start+1)<<8);}
+            return a;
+        },
+        Token::End(p)=>{return 0;},
+        Token::Identifier(p)=>{return 0;},
+        Token::Keyword(p)=>{return 0;},
+        Token::Number(p)=>{return 0;},
+        Token::String(p)=>{return 0;},
+        Token::Error(p)=>{return 0;},
+    }
+}
+fn same(s:&Input,p:Span,w:str16)->bool{
+    if p.end-p.start!=w.byte_len{return false;}
+    let mut i:u64=0;
+    while i<w.byte_len{
+        if byte(&s,p.start+i)!=w[i]{return false;}
+        i=i+1;
+    }
+    return true;
+}
+fn keyword(s:&Input,t:Token,w:str16)->bool{
+    match t{
+        Token::Keyword(p)=>{return same(&s,p,w);},
+        Token::End(p)=>{return false;},
+        Token::Identifier(p)=>{return false;},
+        Token::Number(p)=>{return false;},
+        Token::String(p)=>{return false;},
+        Token::Symbol(p)=>{return false;},
+        Token::Error(p)=>{return false;},
+    }
+}
+fn identity(t:Token)->bool{
+    match t{
+        Token::Identifier(p)=>{return true;},
+        Token::End(p)=>{return false;},
+        Token::Keyword(p)=>{return false;},
+        Token::Number(p)=>{return false;},
+        Token::String(p)=>{return false;},
+        Token::Symbol(p)=>{return false;},
+        Token::Error(p)=>{return false;},
+    }
+}
+fn bp(op:u64)->u64{
+    if op==42||op==47||op==37{return 10;}
+    if op==43||op==45{return 9;}
+    if op==15420||op==15934{return 8;}
+    if op==38{return 7;}
+    if op==94{return 6;}
+    if op==124{return 5;}
+    if op==60||op==62||op==15676||op==15678{return 4;}
+    if op==15677||op==15649{return 3;}
+    if op==9766{return 2;}
+    if op==31868{return 1;}
+    return 0;
+}
+
+fn struct_literal(s:&Input,name:Span,open:Span,limit:u64)->Parse{
+    let name_node:ExprNode=leaf(3,0,name);
+    let mut at:u64=open.end;
+    let mut count:u64=0;
+    let mut hash:u64=0;
+    while at<limit{
+        let field:Token=next(&s,at);
+        let p:Span=token_span(field);
+        if !identity(field)||p.end>limit{return Parse::Err(p);}
+        let colon:Token=next(&s,p.end);
+        let q:Span=token_span(colon);
+        if symbol(&s,colon)!=58||q.end>limit{return Parse::Err(q);}
+        let mut value:ExprNode=empty();
+        match expression(&s,q.end,1,limit){
+            Parse::Ok(n)=>{value=n;},
+            Parse::Err(e)=>{return Parse::Err(e);},
+        }
+        count=count+1;
+        let field_node:ExprNode=leaf(3,0,p);
+        hash=rot(hash,7)^field_node.hash^rot(value.hash,17);
+        let sep:Token=next(&s,value.end);
+        let sep_span:Span=token_span(sep);
+        let delim:u64=symbol(&s,sep);
+        if sep_span.end>limit{return Parse::Err(sep_span);}
+        if delim==125{return Parse::Ok(node(13,0,name.start,sep_span.end,name.start,name.end,open.end,sep_span.start,count,name_node.hash,hash));}
+        if delim!=44{return Parse::Err(sep_span);}
+        let end_token:Token=next(&s,sep_span.end);
+        let end_span:Span=token_span(end_token);
+        if symbol(&s,end_token)==125&&end_span.end<=limit{return Parse::Ok(node(13,0,name.start,end_span.end,name.start,name.end,open.end,end_span.start,count,name_node.hash,hash));}
+        at=sep_span.end;
+    }
+    return Parse::Err(span(at,at));
+}
+fn atom(s:&Input,t:Token,limit:u64)->Parse{
+    let p:Span=token_span(t);
+    if p.start>=limit||p.end>limit{return Parse::Err(p);}
+    match t{
+        Token::Number(q)=>{return Parse::Ok(leaf(1,0,q));},
+        Token::String(q)=>{return Parse::Ok(leaf(2,0,q));},
+        Token::Identifier(q)=>{
+            let following:Token=next(&s,q.end);
+            let f:Span=token_span(following);
+            if symbol(&s,following)==14906&&f.end<=limit{
+                let id:Token=next(&s,f.end);
+                let r:Span=token_span(id);
+                if !identity(id)||r.end>limit{return Parse::Err(r);}
+                let lhs:ExprNode=leaf(3,0,q);
+                let rhs:ExprNode=leaf(3,0,r);
+                return Parse::Ok(node(5,0,q.start,r.end,q.start,q.end,r.start,r.end,2,lhs.hash,rhs.hash));
+            }
+            if symbol(&s,following)==123&&f.end<=limit{
+                // Field-name/colon lookahead distinguishes a literal from
+                // an ordinary block after a condition identifier.
+                let field:Token=next(&s,f.end);
+                let k:Span=token_span(field);
+                if identity(field)&&k.end<=limit {
+                    let colon:Token=next(&s,k.end);
+                    if symbol(&s,colon)==58{return struct_literal(&s,q,f,limit);}
+                }
+            }
+            return Parse::Ok(leaf(3,0,q));
+        },
+        Token::Keyword(q)=>{
+            if same(&s,q,"true"){return Parse::Ok(leaf(4,1,q));}
+            if same(&s,q,"false"){return Parse::Ok(leaf(4,0,q));}
+            return Parse::Err(q);
+        },
+        Token::Symbol(q)=>{
+            if symbol(&s,t)!=40{return Parse::Err(q);}
+            match expression(&s,q.end,1,limit){
+                Parse::Ok(inner)=>{
+                    let close:Token=next(&s,inner.end);
+                    let r:Span=token_span(close);
+                    if symbol(&s,close)!=41||r.end>limit{return Parse::Err(r);}
+                    return Parse::Ok(node(6,0,q.start,r.end,inner.start,inner.end,0,0,1,inner.hash,0));
+                },
+                Parse::Err(e)=>{return Parse::Err(e);},
+            }
+        },
+        Token::End(q)=>{return Parse::Err(q);},
+        Token::Error(q)=>{return Parse::Err(q);},
+    }
+}
+fn call(s:&Input,callee:ExprNode,open:Span,limit:u64)->Parse{
+    let mut at:u64=open.end;
+    let mut hash:u64=0;
+    let mut count:u64=0;
+    while at<limit{
+        let t:Token=next(&s,at);
+        let p:Span=token_span(t);
+        if p.end>limit{return Parse::Err(p);}
+        if symbol(&s,t)==41{return Parse::Ok(node(9,0,callee.start,p.end,callee.start,callee.end,open.end,p.start,count,callee.hash,hash));}
+        let mut arg:ExprNode=empty();
+        match expression(&s,at,1,limit){
+            Parse::Ok(n)=>{arg=n;},
+            Parse::Err(e)=>{return Parse::Err(e);},
+        }
+        count=count+1;
+        hash=rot(hash,7)^arg.hash;
+        let sep:Token=next(&s,arg.end);
+        let q:Span=token_span(sep);
+        if q.end>limit{return Parse::Err(q);}
+        if symbol(&s,sep)==41{return Parse::Ok(node(9,0,callee.start,q.end,callee.start,callee.end,open.end,q.start,count,callee.hash,hash));}
+        if symbol(&s,sep)!=44{return Parse::Err(q);}
+        at=q.end;
+    }
+    return Parse::Err(span(at,at));
+}
+fn postfix(s:&Input,t:Token,limit:u64)->Parse{
+    let mut base:ExprNode=empty();
+    match atom(&s,t,limit){
+        Parse::Ok(n)=>{base=n;},
+        Parse::Err(e)=>{return Parse::Err(e);},
+    }
+    while base.end<limit{
+        let following:Token=next(&s,base.end);
+        let p:Span=token_span(following);
+        if p.start>=limit{break;}
+        let op:u64=symbol(&s,following);
+        if op==40{
+            match call(&s,base,p,limit){
+                Parse::Ok(n)=>{base=n;},
+                Parse::Err(e)=>{return Parse::Err(e);},
+            }
+            continue;
+        }
+        if op==91{
+            match expression(&s,p.end,1,limit){
+                Parse::Ok(index)=>{
+                    let close:Token=next(&s,index.end);
+                    let q:Span=token_span(close);
+                    if symbol(&s,close)!=93||q.end>limit{return Parse::Err(q);}
+                    base=node(10,0,base.start,q.end,base.start,base.end,index.start,index.end,2,base.hash,index.hash);
+                },
+                Parse::Err(e)=>{return Parse::Err(e);},
+            }
+            continue;
+        }
+        if op==46{
+            let member:Token=next(&s,p.end);
+            let q:Span=token_span(member);
+            if !identity(member)||q.end>limit{return Parse::Err(q);}
+            let rhs:ExprNode=leaf(3,0,q);
+            base=node(11,0,base.start,q.end,base.start,base.end,q.start,q.end,2,base.hash,rhs.hash);
+            continue;
+        }
+        if op==63&&p.end<=limit{
+            base=node(12,0,base.start,p.end,base.start,base.end,0,0,1,base.hash,0);
+            continue;
+        }
+        break;
+    }
+    return Parse::Ok(base);
+}
+fn prefix(s:&Input,at:u64,limit:u64)->Parse{
+    let t:Token=next(&s,at);
+    let p:Span=token_span(t);
+    if p.start>=limit||p.end>limit{return Parse::Err(p);}
+    let mut op:u64=symbol(&s,t);
+    let mut start:u64=p.end;
+    if keyword(&s,t,"await"){op=1001;}
+    if keyword(&s,t,"frozen"){op=1002;}
+    if op==38{
+        let m:Token=next(&s,start);
+        if keyword(&s,m,"mut"){op=1003;start=token_span(m).end;}
+    }
+    if op==45||op==33||op==126||op==38||op==1001||op==1002||op==1003{
+        match prefix(&s,start,limit){
+            Parse::Ok(n)=>{return Parse::Ok(node(7,op,p.start,n.end,n.start,n.end,0,0,1,n.hash,0));},
+            Parse::Err(e)=>{return Parse::Err(e);},
+        }
+    }
+    return postfix(&s,t,limit);
+}
+pub fn expression(s:&Input,at:u64,minimum:u64,limit:u64)->Parse{
+    let mut lhs:ExprNode=empty();
+    match prefix(&s,at,limit){
+        Parse::Ok(n)=>{lhs=n;},
+        Parse::Err(e)=>{return Parse::Err(e);},
+    }
+    while lhs.end<limit{
+        let operator:Token=next(&s,lhs.end);
+        let p:Span=token_span(operator);
+        if p.start>=limit{break;}
+        let op:u64=symbol(&s,operator);
+        let power:u64=bp(op);
+        if power==0||power<minimum{break;}
+        if p.end>limit{return Parse::Err(p);}
+        match expression(&s,p.end,power+1,limit){
+            Parse::Ok(rhs)=>{lhs=node(8,op,lhs.start,rhs.end,lhs.start,lhs.end,rhs.start,rhs.end,2,lhs.hash,rhs.hash);},
+            Parse::Err(e)=>{return Parse::Err(e);},
+        }
+    }
+    return Parse::Ok(lhs);
+}
+pub fn parse_whole(s:&Input)->Parse{
+    let len:u64=length(&s);
+    if !valid_utf8(&s){return Parse::Err(span(0,len));}
+    match expression(&s,0,1,len){
+        Parse::Ok(node)=>{
+            let trailing:Token=next(&s,node.end);
+            match trailing{
+                Token::End(p)=>{return Parse::Ok(node);},
+                Token::Identifier(p)=>{return Parse::Err(p);},
+                Token::Keyword(p)=>{return Parse::Err(p);},
+                Token::Number(p)=>{return Parse::Err(p);},
+                Token::String(p)=>{return Parse::Err(p);},
+                Token::Symbol(p)=>{return Parse::Err(p);},
+                Token::Error(p)=>{return Parse::Err(p);},
+            }
+        },
+        Parse::Err(e)=>{return Parse::Err(e);},
+    }
+}
