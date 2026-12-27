@@ -27,6 +27,8 @@ use bootstrap::semantic::check_result;
 use bootstrap::semantic::check_expression;
 use bootstrap::semantic::known_expression;
 use bootstrap::semantic::number_value;
+use bootstrap::semantic::TextValue;
+use bootstrap::semantic::string_value;
 use bootstrap::semantic::scalar_type;
 use bootstrap::semantic::record_count;
 use bootstrap::semantic::record_field;
@@ -52,7 +54,30 @@ fn fail()->Walk{return Walk{code:100,next:0};}
 fn missing()->u64{return 18446744073709551615;}
 fn empty_expr()->ExprNode{return ExprNode{kind:0,op:0,start:0,end:0,left_start:0,left_end:0,right_start:0,right_end:0,arity:0,hash:0};}
 fn empty_stmt()->SyntaxNode{return SyntaxNode{kind:0,start:0,end:0,name_start:0,name_end:0,body_start:0,body_end:0,count:0,hash:0,aux:0};}
-fn type_byte(ty:u64)->u64{if ty==1{return 126;}if ty==2{return 127;}return 64;}
+fn type_byte(ty:u64)->u64{if ty==1||ty==4{return 126;}if ty==2{return 127;}return 64;}
+fn lanes(ty:u64)->u64{if ty==3{return 0;}if ty==4{return 3;}return 1;}
+fn parameter_lanes(table:&Block,owner:u64)->u64{
+    let n:u64=record_field(&table,owner,6);
+    let mut i:u64=0;let mut total:u64=0;
+    while i<n{total=total+lanes(parameter_type(&table,owner,i));i=i+1;}
+    return total;
+}
+fn binding_index(table:&Block,owner:u64,row:u64)->u64{
+    let index:u64=record_field(&table,row,7);
+    if record_field(&table,row,0)!=2{return index;}
+    let mut i:u64=0;let mut total:u64=0;
+    while i<index{total=total+lanes(parameter_type(&table,owner,i));i=i+1;}
+    return total;
+}
+fn load(out:&mut Block,index:u64,ty:u64)->bool{
+    let mut i:u64=0;while i<lanes(ty){if !local_get(&mut out,index+i){return false;}i=i+1;}return true;
+}
+fn store(out:&mut Block,index:u64,ty:u64)->bool{
+    let mut i:u64=lanes(ty);while i>0{i=i-1;if !local_set(&mut out,index+i){return false;}}return true;
+}
+fn drop_value(out:&mut Block,ty:u64)->bool{
+    let mut i:u64=0;while i<lanes(ty){if !emit8(&mut out,26){return false;}i=i+1;}return true;
+}
 fn local_get(out:&mut Block,index:u64)->bool{return emit8(&mut out,32)&&uleb(&mut out,index);}
 fn local_set(out:&mut Block,index:u64)->bool{return emit8(&mut out,33)&&uleb(&mut out,index);}
 fn i64_const(out:&mut Block,v:u64)->bool{return emit8(&mut out,66)&&sleb(&mut out,v);}
@@ -115,12 +140,28 @@ fn emit_expr(s:&Input,table:&Block,out:&mut Block,owner:u64,n:ExprNode,expected:
         if v.code!=0{return false;}
         return i64_const(&mut out,v.value);
     }
+    if n.kind==2{
+        let t:TextValue=string_value(&s,n.start,n.end);
+        return t.code==0&&i64_const(&mut out,t.len)&&i64_const(&mut out,t.lo)&&i64_const(&mut out,t.hi);
+    }
+    if n.kind==10||n.kind==11{
+        if !emit_span(&s,&table,&mut out,owner,n.left_start,n.left_end,4,a,b){return false;}
+        if n.kind==11{return emit8(&mut out,26)&&emit8(&mut out,26);}
+        if !emit_span(&s,&table,&mut out,owner,n.right_start,n.right_end,1,a,b){return false;}
+        // Both value and index have been evaluated on the operand stack; nested
+        // operations are completed before shared scratch is written.
+        let len:u64=a+2;let lo:u64=a+3;let hi:u64=a+4;let idx:u64=a+5;
+        if !local_set(&mut out,idx)||!local_set(&mut out,hi)||!local_set(&mut out,lo)||!local_set(&mut out,len){return false;}
+        if !local_get(&mut out,idx)||!local_get(&mut out,len)||!emit8(&mut out,90)||!trap_if(&mut out){return false;}
+        if !local_get(&mut out,idx)||!i64_const(&mut out,8)||!emit8(&mut out,84)||!emit8(&mut out,4)||!emit8(&mut out,126)||!local_get(&mut out,lo)||!emit8(&mut out,5)||!local_get(&mut out,hi)||!emit8(&mut out,11){return false;}
+        return local_get(&mut out,idx)&&i64_const(&mut out,7)&&emit8(&mut out,131)&&i64_const(&mut out,3)&&emit8(&mut out,134)&&emit8(&mut out,136)&&i64_const(&mut out,255)&&emit8(&mut out,131);
+    }
     if n.kind==4{return i32_const(&mut out,n.op);}
     if n.kind==3{
         let row:u64=local_lookup(&s,&table,owner,n.start,n.end);
         if row==missing(){return false;}
-        let index:u64=record_field(&table,row,7);
-        return local_get(&mut out,index);
+        let index:u64=binding_index(&table,owner,row);
+        return load(&mut out,index,ty);
     }
     if n.kind==6{return emit_span(&s,&table,&mut out,owner,n.left_start,n.left_end,ty,a,b);}
     if n.kind==7{
@@ -208,7 +249,7 @@ fn walk_block(s:&Input,table:&mut Block,out:&mut Block,owner:u64,start:u64,end:u
     let mut pos:u64=token_span(open).end;
     let mut idx:u64=index;
     let mut tail:bool=false;
-    let arity:u64=record_field(&table,owner,6);
+    let arity:u64=parameter_lanes(&table,owner);
     while pos<end{
         let token:Token=next(&s,pos);
         if symbol(&s,token)==125{
@@ -227,7 +268,7 @@ fn walk_block(s:&Input,table:&mut Block,out:&mut Block,owner:u64,start:u64,end:u
                         if root{expected=ret;}
                         let result:CheckResult=check_expression(&s,&table,owner,n.body_start,n.body_end,expected);
                         if result.code!=0||!emit_span(&s,&table,&mut out,owner,n.body_start,n.body_end,expected,arity,arity+1){return fail();}
-                        if !root&&result.value!=3&&!emit8(&mut out,26){return fail();}
+                        if !root&&!drop_value(&mut out,result.value){return fail();}
                     }
                 }else{
                     let r:Walk=walk_stmt(&s,&mut table,&mut out,owner,n,scope,mode,idx,depth,loop_depth,ret);
@@ -243,25 +284,25 @@ fn walk_block(s:&Input,table:&mut Block,out:&mut Block,owner:u64,start:u64,end:u
 }
 
 fn walk_stmt(s:&Input,table:&mut Block,out:&mut Block,owner:u64,n:SyntaxNode,scope:u64,mode:u64,index:u64,depth:u64,loop_depth:u64,ret:u64)->Walk{
-    let arity:u64=record_field(&table,owner,6);
+    let arity:u64=parameter_lanes(&table,owner);
     if n.kind==31{
         let ty:u64=local_type(&s,&table,owner,n);
-        if ty!=1&&ty!=2{return fail();}
+        if ty!=1&&ty!=2&&ty!=4{return fail();}
         if mode==0{
-            if !uleb(&mut out,1)||!emit8(&mut out,type_byte(ty)){return fail();}
+            let mut lane:u64=0;while lane<lanes(ty){if !uleb(&mut out,1)||!emit8(&mut out,type_byte(ty)){return fail();}lane=lane+1;}
         }else{
-            if !emit_span(&s,&table,&mut out,owner,n.body_start,n.body_end,ty,arity,arity+1)||!local_set(&mut out,index){return fail();}
+            if !emit_span(&s,&table,&mut out,owner,n.body_start,n.body_end,ty,arity,arity+1)||!store(&mut out,index,ty){return fail();}
         }
         if !bind(&s,&mut table,owner,n,ty,scope,index){return fail();}
-        return ok(index+1);
+        return ok(index+lanes(ty));
     }
     if n.kind==32{
         if mode==1{
             let row:u64=local_lookup(&s,&table,owner,n.name_start,n.name_end);
             if row==missing(){return fail();}
             let ty:u64=record_field(&table,row,3);
-            let idx:u64=record_field(&table,row,7);
-            if !emit_span(&s,&table,&mut out,owner,n.body_start,n.body_end,ty,arity,arity+1)||!local_set(&mut out,idx){return fail();}
+            let idx:u64=binding_index(&table,owner,row);
+            if !emit_span(&s,&table,&mut out,owner,n.body_start,n.body_end,ty,arity,arity+1)||!store(&mut out,idx,ty){return fail();}
         }
         return ok(index);
     }
@@ -269,7 +310,7 @@ fn walk_stmt(s:&Input,table:&mut Block,out:&mut Block,owner:u64,n:SyntaxNode,sco
         if mode==1{
             let result:CheckResult=check_expression(&s,&table,owner,n.body_start,n.body_end,0);
             if result.code!=0||!emit_span(&s,&table,&mut out,owner,n.body_start,n.body_end,0,arity,arity+1){return fail();}
-            if result.value!=3&&!emit8(&mut out,26){return fail();}
+            if !drop_value(&mut out,result.value){return fail();}
         }
         return ok(index);
     }
@@ -331,14 +372,14 @@ fn emit_function(s:&Input,table:&mut Block,out:&mut Block,owner:u64)->bool{
     let start:u64=record_field(&table,owner,7);
     let end:u64=record_field(&table,owner,8);
     let ret:u64=record_field(&table,owner,3);
-    let arity:u64=record_field(&table,owner,6);
+    let arity:u64=parameter_lanes(&table,owner);
     let body_slot:u64=u32_patch_slot(&mut out);
     let local_slot:u64=u32_patch_slot(&mut out);
     if body_slot==missing()||local_slot==missing(){return false;}
-    if !uleb(&mut out,1)||!emit8(&mut out,126)||!uleb(&mut out,1)||!emit8(&mut out,126){return false;}
-    let locals:Walk=walk_block(&s,&mut table,&mut out,owner,start,end,1,0,arity+2,0,missing(),ret,true);
+    let mut scratch:u64=0;while scratch<6{if !uleb(&mut out,1)||!emit8(&mut out,126){return false;}scratch=scratch+1;}
+    let locals:Walk=walk_block(&s,&mut table,&mut out,owner,start,end,1,0,arity+6,0,missing(),ret,true);
     if locals.code!=0||!patch_u32(&mut out,local_slot,locals.next-arity){return false;}
-    let body:Walk=walk_block(&s,&mut table,&mut out,owner,start,end,1,1,arity+2,0,missing(),ret,true);
+    let body:Walk=walk_block(&s,&mut table,&mut out,owner,start,end,1,1,arity+6,0,missing(),ret,true);
     return body.code==0&&body.next==locals.next&&emit8(&mut out,11)&&end_section(&mut out,body_slot);
 }
 fn is_main(s:&Input,table:&Block,i:u64)->bool{
@@ -369,16 +410,17 @@ pub fn compile_module(s:&Input,table:&mut Block,out:&mut Block)->u64{
     while i<decls{
         if record_field(&table,i,0)==1{
             let arity:u64=record_field(&table,i,6);
-            if !emit8(&mut out,96)||!uleb(&mut out,arity){return 100;}
+            let param_count:u64=parameter_lanes(&table,i);
+            if !emit8(&mut out,96)||!uleb(&mut out,param_count){return 100;}
             let mut p:u64=0;
             while p<arity{
                 let ty:u64=parameter_type(&table,i,p);
-                if !emit8(&mut out,type_byte(ty)){return 100;}
+                let mut lane:u64=0;while lane<lanes(ty){if !emit8(&mut out,type_byte(ty)){return 100;}lane=lane+1;}
                 p=p+1;
             }
             let ret:u64=record_field(&table,i,3);
             if ret==3{if !uleb(&mut out,0){return 100;}}
-            else{if !uleb(&mut out,1)||!emit8(&mut out,type_byte(ret)){return 100;}}
+            else{if !uleb(&mut out,lanes(ret)){return 100;}let mut lane:u64=0;while lane<lanes(ret){if !emit8(&mut out,type_byte(ret)){return 100;}lane=lane+1;}}
         }
         i=i+1;
     }

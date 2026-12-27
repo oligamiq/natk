@@ -866,7 +866,7 @@ declaration collection and source-backed lexical symbol/type checking
 using the caller-authorized Block. It checks forward references,
 ordinary scalar local bindings/assignment mutability, exact u64 literal
 range and context, function arity/types, control conditions, return
-types, lexical scopes and loop control. Diagnostic codes carry exact
+types, lexical scopes and loop control. Finite str16 values support validated UTF-8 escapes, byte length and checked byte indexing. Diagnostic codes carry exact
 source byte spans. The symbol table retains nine-word function/parameter
 records, and reuses inactive local records without copying names.
 Unsupported aggregate, resource, host, async, attribute and module
@@ -881,8 +881,9 @@ Core Wasm. `bootstrap/wasm_writer.nk` provides checked byte writes, minimal
 signed/unsigned LEB128, and padded u32 section-length fixups over explicit
 owned storage. The compiler emits type/function/export/code sections with
 ordinary direct calls, local scopes and mutation, structured control flow,
-boolean and u64 expressions, and checked arithmetic. The two scratch locals
-are explicit Wasm locals, not guest stack or allocated memory. The output
+boolean and u64 expressions, checked arithmetic, and finite str16 values
+passed and returned as length/low/high i64 lanes. Six scratch locals are
+explicit Wasm locals, not guest stack or allocated memory. The output
 artifact is published by moving the initialized byte Block to the caller.
 A failure returns a nonzero diagnostic code and no published artifact.
 

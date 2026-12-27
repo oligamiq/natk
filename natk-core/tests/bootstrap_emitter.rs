@@ -211,3 +211,47 @@ fn sieve_fully_generated_without_guest_memory_or_imports() {
     assert_eq!(status, Value::U64(0));
     assert_eq!(bytes, second.unwrap());
 }
+
+#[test]
+fn str16_uses_multivalue_locals_and_checked_byte_index() {
+    let a = compiler();
+    for s in [
+        r#"fn main()->u64 {let s:str16="hello";return s.byte_len+s[1];}"#,
+        r#"fn f(s:str16,i:u64)->u64{return s[i];} fn main()->u64{return f("0123456789abc",10);}"#,
+        r#"fn f(s:str16)->str16{return s;} fn main()->u64{let mut s:str16=f("あ");s=f("0123456789");return s[9];}"#,
+        r#"fn main()->u64 {let s:str16="\u{1f600}\n\0";return s.byte_len+s[0]+s[4];}"#,
+        r#"fn f(s:str16,i:u64)->u64{return s[i];} fn main()->u64{return f("abcdef",f("\0",0));}"#,
+    ] {
+        let (status, bytes) = output(&a, s);
+        assert_eq!(status, Value::U64(0), "{s}");
+        let bytes = bytes.unwrap();
+        wasmparser::Validator::new().validate_all(&bytes).unwrap();
+        assert_eq!(
+            Value::U64(run_u64(&bytes).unwrap()),
+            execute(&compile(s).unwrap(), 1_000_000).unwrap(),
+            "{s}"
+        );
+    }
+}
+
+#[test]
+fn str16_rejects_invalid_utf8_escapes_capacity_and_traps_dynamic_bounds() {
+    let a = compiler();
+    for s in [
+        r#"fn main()->str16{return "\u{d800}";}"#,
+        r#"fn main()->str16{return "\u{110000}";}"#,
+        r#"fn main()->str16{return "\u{}";}"#,
+        r#"fn main()->str16{return "\z";}"#,
+        r#"fn main()->str16{return "0123456789abcdefg";}"#,
+    ] {
+        let (status, bytes) = output(&a, s);
+        assert_ne!(status, Value::U64(0), "{s}");
+        assert!(bytes.is_none());
+        assert!(compile(s).is_err());
+    }
+    let s = r#"fn main()->u64{let s:str16="x";let i:u64=1;return s[i];}"#;
+    let (status, bytes) = output(&a, s);
+    assert_eq!(status, Value::U64(0));
+    assert!(run_u64(&bytes.unwrap()).is_err());
+    assert!(execute(&compile(s).unwrap(), 1_000_000).is_err());
+}

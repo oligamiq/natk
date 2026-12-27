@@ -127,7 +127,6 @@ fn unsupported_language_features_do_not_false_pass() {
         "async fn main()->u64{1}",
         "struct X{a:u64}fn main()->u64{1}",
         "use m::f;fn main()->u64{1}",
-        "fn main()->str16{\"a\"}",
         "fn main()->u64{let x:u64=;return x;}",
     ] {
         assert_ne!(
