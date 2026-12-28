@@ -172,3 +172,14 @@ problem, not license to force extra frame/yield; design separate.
 - [x] 14 driver tests green; 100×14 repeated actual driver tests green.
 - [x] Independent actual review, full regression, exact native fixedpoint,
   push. Subsequent separate parent graph ABI and source ParentWait stage.
+
+### R20 protected parent raw graph runtime
+
+- [x] RED six parent raw tests missing exact parent capability/API.
+- [x] Distinct raw graph namespace, physical explicit marker Return, exact
+  marker lanes + appended real host reason on resume; separate explicit
+  scoped event queue/API, ordinary cross-use rejected, transfer freeze.
+- [x] Raw reason0/1/2 actual dispositions and both permits, queued Stop
+  registration-only, malformed shapes, child stop/release race. Six green,
+  100×5 non-watchdog repetitions green, strict clippy.
+- [x] Independent review/full regression/fixedpoint/push, then source.

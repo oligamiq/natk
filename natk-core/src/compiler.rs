@@ -2995,7 +2995,7 @@ pub fn load_bootstrap_artifact(bytes: Vec<u8>) -> Result<Artifact, String> {
                         (host_storage::DIAG_ABI, "block_report") => diagnostics = true,
                         (host_async::ABI, "begin" | "resume" | "begin_final") => pending = true,
                         (CODRIVE_ABI, name) if codrive_primitive(name) => codrive = true,
-                        (host_codrive::GRAPH_ABI, name)
+                        (host_codrive::GRAPH_ABI | host_codrive::PARENT_GRAPH_ABI, name)
                             if host_codrive::graph_edge_index(name).is_some() =>
                         {
                             codrive = true
@@ -3285,6 +3285,16 @@ pub fn execute_with_codrive_wakes(
 ) -> Result<(Value, crate::codrive::DriveReport), String> {
     verify_artifact(artifact)?;
     host_codrive::execute_with_wakes(artifact, fuel, wakes)
+}
+/// Explicit protected parent graph test capability; events are assigned
+/// only to actual registrations in the exact returned guest frame.
+pub fn execute_with_codrive_parent_events(
+    artifact: &Artifact,
+    fuel: u64,
+    events: impl IntoIterator<Item = crate::codrive::ParentEvent>,
+) -> Result<(Value, crate::codrive::DriveReport), String> {
+    verify_artifact(artifact)?;
+    host_codrive::execute_with_parent_events(artifact, fuel, events)
 }
 /// Execute with exactly one caller-provided owned input byte buffer.
 pub fn execute_with_input(artifact: &Artifact, fuel: u64, bytes: Vec<u8>) -> Result<Value, String> {

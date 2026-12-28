@@ -3032,3 +3032,51 @@ driver foundation only; existing ordinary raw/source graph ABI has no
 parent outcome injection yet. General TaskHandle/MustSettle, persistent
 parent scopes, cold child cancellation, deadline settlement policies and
 production/native/WASI integration remain distinct.
+
+### Exact protected parent graph raw runtime
+
+R20 adds the separate explicit test-only raw capability
+`natk.codrive.test.parent_graph.v1` with the existing dense forward edge
+names and exact typed marker captures. Each marker takes `(i64 pair, up to
+16 live guest lanes)` and returns the token; admitted parent marker calls
+immediately precede an explicit physical Return. `_start` and each resume
+return `(i32 status,i64 payload)`; the actual corresponding resume takes
+exact marker params **plus one appended host-provided i64 reason** (max18
+parameters): 0 actual Observed, 1 actual TimedOut, 2 actual ParentStopped.
+The reason is not saved guest state. Runtime validates exact group, namespace,
+unique defined exports, schema and strictly forward edges, rejects direct
+guest resume calls, marker misuse/mixing/malformed routes, freezes captured
+owner access until physical guest return, and validates original armed
+pair token. No general guest stack, linear memory or ambient reason flag.
+
+`execute_with_codrive_parent_events(artifact,fuel,events)` is the explicit
+parent-graph execution API; `ParentEvent::{Left,Right,Stop}` is a distinct
+test event schedule. Ordinary Co-Drive report/wake APIs reject parent
+artifacts and the parent API rejects ordinary artifacts. Only after physical
+guest Return does the host create a fresh R19 scope and protected wait;
+actual observed/timeout/accepted parent decision supplies reason and actual
+permits into the real resumed frame. Accepted parent stop cannot return
+before both actual terminal acknowledgements. Guest still owns the pair
+and must explicitly consume both operations. Controller event reserved only
+on real registration; preconfirmed readiness leaves the next event queued.
+Late scoped stop after normal atomic close is benign/no accepted parent
+counter; a child release racing actual prior explicit stop/already-release
+is benign only for those precise controller errors, never creates readiness.
+
+Actual raw tests: Left/Right normal reason0 results1011/1022, one actual
+registration/resume, explicit caller stop of loser; real watchdog reason1
+result11100, parent counter0, caller explicitly stops/settles both; actual
+external Stop reason2 result21100, parent stop1/parent terminal ack1, child
+stops2, actual reaps2. The reason2 guest deliberately does not call
+observe/stop/terminal before consuming both permits, proving host ack is
+real. Preconfirmed both result33, physical explicit raw resume but zero
+registration/parent stop; next real registration still consumes queued
+Stop (two-edge result21133). Multiple real scoped edges result22111/22122,
+malformed marker/reason/route and explicit cross-API failures checked. Race
+pre-stop left with scheduled Left yields actual Observed1100 without fake
+parent decision, registration may be zero/one, both explicit child
+settlements. Six raw tests pass and five non-watchdog tests repeated100
+(500 actual successful raw test invocations). Ordinary raw/source ABI
+remains compatible. Ordinary source `ParentWait` authority and final
+source proof are the next separate milestone, not yet implemented here;
+no generic TaskHandle/MustSettle claim.

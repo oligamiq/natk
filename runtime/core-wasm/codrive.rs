@@ -4,13 +4,14 @@
 use super::host_async::{MAX_PENDING_STAGES, RESUME_NAMES};
 use super::*;
 use crate::codrive::{
-    ColdOp, Completion, DriveError, DriveReport, Driver, ParkedOp, ResumePermit, Step, TestWake,
-    WakeSet,
+    ColdOp, Completion, DriveError, DriveReport, Driver, ParentEvent, ParentWait, ParkedOp,
+    ResumePermit, Step, TestWake, WakeSet,
 };
 use std::{collections::VecDeque, time::Duration};
 use wasmi::{Caller, Config, Engine, Error, Linker, Module as WasmiModule, Store};
 
 pub(super) const GRAPH_ABI: &str = "natk.codrive.test.graph.v1";
+pub(super) const PARENT_GRAPH_ABI: &str = "natk.codrive.test.parent_graph.v1";
 pub(super) const GRAPH_EDGE_NAMES: [&str; MAX_PENDING_STAGES] = [
     "edge_0", "edge_1", "edge_2", "edge_3", "edge_4", "edge_5", "edge_6", "edge_7",
 ];
@@ -24,13 +25,15 @@ pub(super) fn verify_imports(bytes: &[u8]) -> Result<(), String> {
 
 // Exact graph edge parameter schema derived from the actual module. Empty
 // means the legacy synchronous or sequential profile, never a graph frame.
-fn inspect_imports(bytes: &[u8]) -> Result<Vec<Vec<wasmparser::ValType>>, String> {
+type EdgeSchemas = Vec<Vec<wasmparser::ValType>>;
+fn inspect_imports(bytes: &[u8]) -> Result<(EdgeSchemas, bool), String> {
     use wasmparser::{ExternalKind, Parser, Payload, TypeRef, ValType as V};
     let mut types = Vec::new();
     let mut names = std::collections::HashSet::new();
     let mut functions = Vec::new();
     let mut exports = Vec::new();
     let mut graph_edges: [Option<(u32, Vec<V>)>; MAX_PENDING_STAGES] = Default::default();
+    let mut graph_abi = None;
     let mut imported = 0u32;
     let mut body_count = 0u32;
     let mut calls = Vec::new();
@@ -51,7 +54,11 @@ fn inspect_imports(bytes: &[u8]) -> Result<Vec<Vec<wasmparser::ValType>>, String
                     imported = imported
                         .checked_add(1)
                         .ok_or("Co-Drive import count overflow")?;
-                    if i.module == GRAPH_ABI {
+                    if matches!(i.module, GRAPH_ABI | PARENT_GRAPH_ABI) {
+                        if graph_abi.is_some_and(|abi| abi != i.module) {
+                            return Err("Co-Drive graph namespaces cannot be mixed".into());
+                        }
+                        graph_abi = Some(i.module);
                         let edge = graph_edge_index(i.name).ok_or("unknown Co-Drive graph edge")?;
                         let ty = types
                             .get(idx as usize)
@@ -115,12 +122,24 @@ fn inspect_imports(bytes: &[u8]) -> Result<Vec<Vec<wasmparser::ValType>>, String
                         .checked_add(body_count)
                         .ok_or("Co-Drive body index overflow")?;
                     let mut reader = body.get_operators_reader().map_err(|e| e.to_string())?;
+                    let mut parent_marker = false;
                     while !reader.eof() {
-                        if let wasmparser::Operator::Call { function_index } =
-                            reader.read().map_err(|e| e.to_string())?
-                        {
-                            calls.push((index, function_index));
+                        let op = reader.read().map_err(|e| e.to_string())?;
+                        if parent_marker && !matches!(op, wasmparser::Operator::Return) {
+                            return Err("protected parent marker must immediately Return".into());
                         }
+                        parent_marker = false;
+                        if let wasmparser::Operator::Call { function_index } = op {
+                            calls.push((index, function_index));
+                            parent_marker = graph_abi == Some(PARENT_GRAPH_ABI)
+                                && graph_edges
+                                    .iter()
+                                    .flatten()
+                                    .any(|(idx, _)| *idx == function_index);
+                        }
+                    }
+                    if parent_marker {
+                        return Err("protected parent marker missing Return".into());
                     }
                 }
                 body_count = body_count
@@ -146,6 +165,7 @@ fn inspect_imports(bytes: &[u8]) -> Result<Vec<Vec<wasmparser::ValType>>, String
     };
     let (entry_index, entry) =
         defined_export(ENTRY).ok_or("Co-Drive exact defined entry required")?;
+    let parent = graph_abi == Some(PARENT_GRAPH_ABI);
     let graph_count = graph_edges.iter().flatten().count();
     if graph_count != 0 {
         if asynchronous
@@ -163,8 +183,12 @@ fn inspect_imports(bytes: &[u8]) -> Result<Vec<Vec<wasmparser::ValType>>, String
             };
             let (index, resume) =
                 defined_export(*name).ok_or("Co-Drive graph resume export missing")?;
+            let mut expected = params.clone();
+            if parent {
+                expected.push(V::I64);
+            }
             if indices.contains(&index)
-                || resume.params() != params
+                || resume.params() != expected
                 || resume.results() != [V::I32, V::I64]
             {
                 return Err("Co-Drive graph resume layout mismatch".into());
@@ -195,13 +219,13 @@ fn inspect_imports(bytes: &[u8]) -> Result<Vec<Vec<wasmparser::ValType>>, String
         if used.iter().any(|x| !x) {
             return Err("Co-Drive graph edge has no physical marker call".into());
         }
-        return Ok(schemas);
+        return Ok((schemas, parent));
     }
     if !asynchronous {
         if exports.len() != 1 || !entry.params().is_empty() || entry.results() != [V::I64] {
             return Err("Co-Drive entry must be defined ()->u64".into());
         }
-        return Ok(vec![]);
+        return Ok((vec![], false));
     }
     let count = exports
         .len()
@@ -228,7 +252,7 @@ fn inspect_imports(bytes: &[u8]) -> Result<Vec<Vec<wasmparser::ValType>>, String
         }
         results = resume.results();
     }
-    Ok(vec![])
+    Ok((vec![], false))
 }
 const POOL: i64 = 1;
 const WATCHDOG: Duration = Duration::from_secs(5);
@@ -272,6 +296,76 @@ fn wait_with_wakes(
     });
     if registered {
         let _ = wakes.pop_front();
+    }
+    result
+}
+
+// A fresh scope nonce belongs to this physical returned guest frame.
+// Parent controller signal is not child stop or terminal acknowledgement;
+// only Driver's protected decision can accept it. A late signal after the
+// atomic scope close is benign, never retargeted to another scope.
+fn wait_with_parent_events(
+    driver: &Driver,
+    left: &ParkedOp,
+    right: &ParkedOp,
+    events: &mut VecDeque<ParentEvent>,
+) -> Result<ParentWait, DriveError> {
+    let scope = driver.open_parent_scope(left, right)?;
+    let Some(event) = events.front().copied() else {
+        let result = driver.wait_parent_timeout(left, right, &scope, WATCHDOG);
+        if result.is_err() {
+            let _ = driver.close_parent_scope(&scope);
+        }
+        return result;
+    };
+    let left_key = left.interest_key();
+    let right_key = right.interest_key();
+    let controller = driver.event_source();
+    let signal_key = scope.clone();
+    let mut registered = false;
+    let result = std::thread::scope(|s| {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let signal = s.spawn(move || {
+            if receiver.recv_timeout(WATCHDOG).is_ok() {
+                match event {
+                    ParentEvent::Left | ParentEvent::Right => {
+                        let key = match event {
+                            ParentEvent::Left => &left_key,
+                            ParentEvent::Right => &right_key,
+                            ParentEvent::Stop => unreachable!(),
+                        };
+                        // A child may already be released, stopping or
+                        // terminal by the time registration notifies us.
+                        // Only actual driver publication can settle it.
+                        match controller.release(key) {
+                            Ok(()) | Err(DriveError::AlreadyReleased | DriveError::NotReady) => {}
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    ParentEvent::Stop => match controller.request_parent_stop(&signal_key) {
+                        Ok(_) | Err(DriveError::StaleParentScope) => {}
+                        Err(error) => return Err(error),
+                    },
+                }
+            }
+            Ok::<(), DriveError>(())
+        });
+        let did_register = &mut registered;
+        let result = driver.wait_parent_timeout_notify(left, right, &scope, WATCHDOG, move || {
+            *did_register = true;
+            let _ = sender.send(());
+        });
+        signal.join().map_err(|_| DriveError::HostFailure)??;
+        result
+    });
+    // No event is consumed for an atomic immediate-ready observation; a
+    // real registration reserves this schedule item even if its scoped
+    // Stop signal races too late and is never accepted.
+    if registered {
+        let _ = events.pop_front();
+    }
+    if result.is_err() {
+        let _ = driver.close_parent_scope(&scope);
     }
     result
 }
@@ -383,6 +477,7 @@ struct State {
     next: i64,
     entries: [Option<(i64, Owned)>; 2],
     wakes: VecDeque<TestWake>,
+    parent_events: VecDeque<ParentEvent>,
     stage_active: bool,
     armed_pair: Option<i64>,
     graph_stage: Option<usize>,
@@ -399,6 +494,7 @@ impl State {
             next: 2,
             entries: Default::default(),
             wakes: VecDeque::new(),
+            parent_events: VecDeque::new(),
             stage_active: false,
             armed_pair: None,
             graph_stage: None,
@@ -633,6 +729,46 @@ impl State {
         b.permit(permits.take_right());
         Ok((mask, t))
     }
+    // Protected reason is computed only after the guest returned. The
+    // exact same existing Pair retains both operations and any new actual
+    // permits, including the still-live pair on an ordinary deadline.
+    fn pair_wait_parent(&mut self, t: i64) -> Result<i64, Error> {
+        if self.armed_pair.is_some() || self.graph_frame.is_some() || self.stage_active {
+            return Err(invalid("protected wait requires physical guest return"));
+        }
+        let i = self.index(t)?;
+        let Some((_, Owned::Pair([a, b]))) = &self.entries[i] else {
+            return Err(invalid("expected protected pair owner"));
+        };
+        let (Some(left), Some(right)) = (a.parked(), b.parked()) else {
+            return Err(invalid("protected wait requires two parked interests"));
+        };
+        let outcome = wait_with_parent_events(&self.driver, left, right, &mut self.parent_events)
+            .map_err(host_error)?;
+        let (reason, mut permits) = match outcome {
+            ParentWait::TimedOut => return Ok(1),
+            ParentWait::Observed(wake) => {
+                if wake.mask() == 0 {
+                    return Err(invalid("protected observation returned no ready interest"));
+                }
+                (0, wake)
+            }
+            ParentWait::ParentStopped(wake) => {
+                if wake.mask() != 3 {
+                    return Err(invalid(
+                        "parent stop has incomplete terminal acknowledgement",
+                    ));
+                }
+                (2, wake)
+            }
+        };
+        let Some((_, Owned::Pair([a, b]))) = &mut self.entries[i] else {
+            unreachable!()
+        };
+        a.permit(permits.take_left());
+        b.permit(permits.take_right());
+        Ok(reason)
+    }
     fn pair_finish(&mut self, t: i64, right: i32) -> Result<i64, Error> {
         let side = Self::side(right)?;
         let (_, Owned::Pair([a, b])) =
@@ -759,16 +895,41 @@ pub(super) fn execute_with_wakes(
     fuel: u64,
     wakes: impl IntoIterator<Item = TestWake>,
 ) -> Result<(Value, DriveReport), String> {
+    execute_impl(artifact, fuel, wakes.into_iter().collect(), None)
+}
+
+pub(super) fn execute_with_parent_events(
+    artifact: &Artifact,
+    fuel: u64,
+    events: impl IntoIterator<Item = ParentEvent>,
+) -> Result<(Value, DriveReport), String> {
+    execute_impl(
+        artifact,
+        fuel,
+        VecDeque::new(),
+        Some(events.into_iter().collect()),
+    )
+}
+fn execute_impl(
+    artifact: &Artifact,
+    fuel: u64,
+    wakes: VecDeque<TestWake>,
+    parent_events: Option<VecDeque<ParentEvent>>,
+) -> Result<(Value, DriveReport), String> {
     if artifact.host != HostKind::CoDriveTest {
         return Err("explicit codrive test capability required".into());
     }
-    let graph = inspect_imports(artifact.wasm())?;
+    let (graph, parent) = inspect_imports(artifact.wasm())?;
+    if parent != parent_events.is_some() {
+        return Err("explicit protected parent graph execution capability mismatch".into());
+    }
     let mut config = Config::default();
     config.consume_fuel(true);
     let engine = Engine::new(&config);
     let module = WasmiModule::new(&engine, artifact.wasm()).map_err(|e| e.to_string())?;
     let mut state = State::new();
-    state.wakes = wakes.into_iter().collect();
+    state.wakes = wakes;
+    state.parent_events = parent_events.unwrap_or_default();
     let mut store = Store::new(&engine, state);
     store.set_fuel(fuel).map_err(|e| e.to_string())?;
     let mut linker = Linker::<State>::new(&engine);
@@ -858,7 +1019,7 @@ pub(super) fn execute_with_wakes(
         });
         linker
             .func_new(
-                GRAPH_ABI,
+                if parent { PARENT_GRAPH_ABI } else { GRAPH_ABI },
                 GRAPH_EDGE_NAMES[edge],
                 wasmi::FuncType::new(params, [wasmi::ValType::I64]),
                 move |mut c: Caller<'_, State>, args: &[wasmi::Val], results: &mut [wasmi::Val]| {
@@ -922,9 +1083,17 @@ pub(super) fn execute_with_wakes(
                     state.armed_pair = None;
                     // Frame ownership is kept only while no guest stack is
                     // live. A timeout resumes with precisely the same pair.
-                    state.pair_wait(payload).map_err(|e| e.to_string())?;
+                    let reason = if parent {
+                        Some(state.pair_wait_parent(payload).map_err(|e| e.to_string())?)
+                    } else {
+                        state.pair_wait(payload).map_err(|e| e.to_string())?;
+                        None
+                    };
                     ordinal = frame.edge + 1;
                     args = frame.args;
+                    if let Some(reason) = reason {
+                        args.push(wasmi::Val::I64(reason));
+                    }
                     stage = instance
                         .get_func(&store, RESUME_NAMES[frame.edge])
                         .ok_or("missing Co-Drive graph destination")?;

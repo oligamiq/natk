@@ -127,6 +127,14 @@ pub enum TestWake {
     Left,
     Right,
 }
+/// Explicit protected-wait controller schedule. Unlike ordinary TestWake,
+/// Stop can signal only the freshly opened parent scope of a real wait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParentEvent {
+    Left,
+    Right,
+    Stop,
+}
 #[must_use]
 #[derive(Debug)]
 pub struct ParkedOp {
