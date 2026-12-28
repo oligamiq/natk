@@ -2333,7 +2333,7 @@ fn selfhost_statement_proofs_require_actual_retained_range_and_check_sibling_bod
     for source in [
         "fn main()->u64{if false{#[require(computation)]let x:u64=42;}return 0;}",
         "fn main()->u64{#[require(branch)]if true{#[require(computation)]let x:u64=7;}return 42;}",
-        "fn main()->u64{#[expect(computation)]return 42;}",
+        "fn main()->u64{#[expect(unrecognized)]return 42;}",
         "fn main()->u64{#[require(call)]return 42;}",
         "async fn main()->u64{#[require(no_suspend)]let n=await test::pending_once(1);return n;}",
         "fn main()->u64{#[require(computation)]let x:u64=42;return missing;}",

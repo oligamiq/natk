@@ -2019,8 +2019,29 @@ source order even when module imports name a different order. All
 hard requirements succeed before any warning is collected. Selected
 pure Ready, actual real Pending, and physical/opaque host distinctions
 remain exact. Nonroot expectation scopes in a fused finite effect
-closure and mixed function expectation/statement proof backing still
-reject explicitly; they are not silently dropped.
+closure still reject explicitly; they are not silently dropped.
+
+Pure ordinary root-statement assertions may mix hard and advisory
+properties, including adjacent attributes, and coexist with
+whole-function assertions. Supported marked statements remain
+let, assignment, expression, explicit return, block and if. The
+same six-word proof row records the actual post-compaction body
+range and the union of hard/advisory operator bits. The final
+verifier rechecks every proof row and original source group, including
+exact function ordinal, source spans, nonoverlapping operator
+boundaries and operator mask. An invalid range or unmappable body
+fails structurally (107) even if all assertions are advisory; a
+valid direct call with unproved transitive branches instead emits a
+branch-Unknown warning. All hard and structural checks precede
+warning collection, which interleaves whole-function and statement
+groups in original framed source order. The driver reserves the
+proof and diagnostic Blocks separately before allocating output,
+under the same explicit provider budget, and settles both on all
+paths. Old APIs with only one or neither evidence owner reject
+requests requiring both, even if all expectations happen to be
+proved. Nested statement attributes, unsupported statement
+constructs and finite/backing effects with statement assertions
+remain explicit rejections.
 
 Verified self-host evidence: stage1/2/3 are byte-identical 261760 B,
 SHA-256 df03aab7deface67e401b4ea63ad24162e5121cdae4d7129af6e41234a353cd5.
@@ -2042,3 +2063,15 @@ negative fixtures were updated to unsupported finite-effect/unknown
 property cases and individually reran successfully; all other
 workspace tests and five native tests passed, and fmt/check/Clippy
 are clean.
+
+Combined exact statement evidence: stage1/2/3 are byte-identical
+266787 B SHA-256
+7447097779e13508580c8f5f6c3a4efd300d1485ad721493388d819dfbbf2d9e.
+51 positive and 24 negative fixtures repeat across all stages.
+Mixed requirement/expectation output (76 B), multi-module interleaved
+output (141 B), and all-proved statement output (67 B) each return
+42, with exact warning rows or silence as appropriate. All 431
+workspace/native tests, fmt, check, strict Clippy and diff verification
+passed. Tests include actual malformed compiler-owned provenance
+(operand-midpoint, source-attribute position, wrong callable ordinal)
+and backing capacity failures, which never publish warning or artifact.

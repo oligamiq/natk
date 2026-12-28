@@ -27,6 +27,8 @@ use bootstrap::syntax::type_parse;
 use bootstrap::syntax::empty;
 use bootstrap::semantic::CheckResult;
 use bootstrap::semantic::bundle_require_attributes;
+use bootstrap::semantic::OptimizationGroup;
+use bootstrap::semantic::optimization_group;
 use bootstrap::semantic::ScalarConstant;
 use bootstrap::semantic::constant_unknown;
 use bootstrap::semantic::constant_literal;
@@ -177,7 +179,7 @@ pub fn emit_block(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut 
 // ordinary emitter (which rejects them), including the unselected arm of a
 // compacted if. A whole attributed if/block is recorded only after all its
 // ordinary lowering and byte compaction finish. No nested rows are moved.
-fn emit_proven_root_node(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,proofs:&mut Block,owner:u64,base:u64,decl_start:u64,code_start:u64,n:SyntaxNode,limit:u64)->CheckResult{
+fn emit_proven_root_node(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,proofs:&mut Block,owner:u64,base:u64,decl_start:u64,code_start:u64,n:SyntaxNode,limit:u64,allow_expect:bool)->CheckResult{
     if n.kind!=43{return emit_block_node(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,decl_start,n,1,0,missing(),true);}
     let mut attrs:SyntaxNode=empty();
     match attributes(&s,n.start,n.body_start){
@@ -189,8 +191,19 @@ fn emit_proven_root_node(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,local
     }
     let child_start:Token=next(&s,attrs.end);
     if token_span(child_start).start!=n.body_start{return bad(2,n.start,n.body_start);}
-    let required:CheckResult=bundle_require_attributes(&s,attrs);
-    if required.code!=0{return required;}
+    let mut operation_mask:u64=0;
+    if allow_expect{
+        let group:OptimizationGroup=optimization_group(&s,attrs);
+        if group.code!=0{return bad(group.code,group.start,group.end);}
+        // Both kinds of assertion share one exact emitted range. Keep the
+        // original six-word row format: only source operation bits occupy
+        // the last word; module-wide absence is proved separately.
+        operation_mask=(group.hard|group.expected)&3;
+    }else{
+        let required:CheckResult=bundle_require_attributes(&s,attrs);
+        if required.code!=0{return required;}
+        operation_mask=required.value;
+    }
     let mut child:SyntaxNode=empty();
     match statement(&s,n.body_start,limit,false){
         Parsed::Ok(inner)=>{
@@ -210,10 +223,10 @@ fn emit_proven_root_node(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,local
     // Relative to the actual scratch body operator start, not source text or
     // declarations. The final verifier independently relocates into the
     // serialized code body; previous rows survive scratch block reuse.
-    if !capture_word(&mut proofs,index)||!capture_word(&mut proofs,attrs.start)||!capture_word(&mut proofs,attrs.end)||!capture_word(&mut proofs,first-code_start)||!capture_word(&mut proofs,last-code_start)||!capture_word(&mut proofs,required.value){return bad(11,attrs.start,attrs.end);}
+    if !capture_word(&mut proofs,index)||!capture_word(&mut proofs,attrs.start)||!capture_word(&mut proofs,attrs.end)||!capture_word(&mut proofs,first-code_start)||!capture_word(&mut proofs,last-code_start)||!capture_word(&mut proofs,operation_mask){return bad(11,attrs.start,attrs.end);}
     return r;
 }
-fn emit_proven_root(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,proofs:&mut Block,owner:u64,base:u64,decl_start:u64,code_start:u64,start:u64,end:u64)->CheckResult{
+fn emit_proven_root(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,proofs:&mut Block,owner:u64,base:u64,decl_start:u64,code_start:u64,start:u64,end:u64,allow_expect:bool)->CheckResult{
     let open:Token=next(&s,start);
     if symbol(&s,open)!=123{return bad(1,start,end);}
     let mut pos:u64=token_span(open).end;let mut terminal:u64=0;let mut tail:bool=false;
@@ -223,7 +236,7 @@ fn emit_proven_root(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mu
         if symbol(&s,token)==125{return finish_block(&mut locals,&mut code,start,end,1,true,ret,terminal,tail);}
         match statement(&s,pos,end,true){
             Parsed::Ok(n)=>{
-                let r:CheckResult=emit_proven_root_node(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut proofs,owner,base,decl_start,code_start,n,end);
+                let r:CheckResult=emit_proven_root_node(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut proofs,owner,base,decl_start,code_start,n,end,allow_expect);
                 if r.code!=0{return r;}
                 if r.value==1{terminal=1;}if r.value==2{tail=true;}
                 if n.end<=pos{return bad(1,pos,pos);}
@@ -723,15 +736,27 @@ pub fn emit_function_result(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,lo
 }
 // Explicit caller-owned proof backing. Existing emit_function_result
 // deliberately has no such authority and still rejects statement wrappers.
-pub fn emit_function_result_with_proofs(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,proofs:&mut Block,owner:u64)->CheckResult{
+fn emit_function_result_proofs(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,proofs:&mut Block,owner:u64,allow_expect:bool)->CheckResult{
     let begin_decl:u64=length(&decls);let begin_code:u64=length(&code);
     let start:u64=sig_field(&sigs,owner,8);let end:u64=sig_field(&sigs,owner,9);
     if length(&proofs)%6!=0{return bad(11,start,end);}
     let begun:CheckResult=begin_function(&s,&layout,&sigs,&mut locals,&mut states,owner);
     if begun.code!=0{return begun;}
-    let r:CheckResult=emit_proven_root(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut proofs,owner,begun.value,begin_decl,begin_code,start,end);
+    let r:CheckResult=emit_proven_root(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut proofs,owner,begun.value,begin_decl,begin_code,start,end,allow_expect);
     if r.code!=0{return r;}
     return finish_function(&layout,&sigs,&mut locals,&decls,&mut code,&mut out,owner,begin_decl,begin_code,start,end);
+}
+
+// Old callers cannot discard an advisory requirement by omitting the
+// diagnostics-aware compilation path. Both wrappers emit identical ordinary
+// code and exact proof ranges for hard-only attributes.
+pub fn emit_function_result_with_proofs(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,proofs:&mut Block,owner:u64)->CheckResult{
+    return emit_function_result_proofs(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,&mut proofs,owner,false);
+}
+// Caller must independently verify the actual final range and publish every
+// retained/unproved advisory diagnostic; no warning is inferred here.
+pub fn emit_function_result_with_diagnostics_and_proofs(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,proofs:&mut Block,owner:u64)->CheckResult{
+    return emit_function_result_proofs(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,&mut proofs,owner,true);
 }
 
 pub fn emit_function(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,owner:u64)->bool{

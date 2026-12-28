@@ -102,6 +102,12 @@ write("expect_function_scope", "#[expect(computation,branch)]fn folded()->u64{6*
 write("expect_function_modules", "use z::run;use a::also;#[expect(computation)]fn main()->u64{run(also(40))}", [("z", "#[expect(computation,branch)]pub fn run(x:u64)->u64{if x==41{return x+1;}else{return 0;}}"), ("a", "#[expect(computation)]pub fn also(x:u64)->u64{x+1}")])
 write("invalid_expect_function_hard", "#[expect(computation)]fn f(x:u64)->u64{x+1}#[require(computation)]fn g(x:u64)->u64{x+1}fn main()->u64{g(f(40))}")
 write("invalid_expect_function_effect", "#[expect(computation)]async fn f(x:u64)->u64{return await test::pending_once(x+1);}async fn main()->u64{return await f(41);}")
+write("expect_statement_scope", "#[expect(computation)]fn main()->u64{let mut x:u64=42;#[require(branch)]#[expect(computation)]let n:u64=x|0;#[expect(branch)]return n;}")
+write("expect_statement_modules", "use a::f;use b::g;#[expect(computation)]fn main()->u64{#[expect(branch)]let x=g(20);#[expect(computation)]return f(x);}", [("b", "#[expect(branch)]pub fn g(x:u64)->u64{#[expect(computation)]let y=x|1;return y;}"), ("a", "#[expect(computation,branch)]pub fn f(x:u64)->u64{#[expect(branch,computation)]return x+21;}")])
+write("expect_statement_verified", "fn main()->u64{#[expect(computation,branch,no_alloc,no_suspend)]let k:u64=6*7;#[expect(computation,branch)]return k;}")
+write("invalid_expect_statement_nested", "fn main()->u64{if false{#[expect(computation)]let x:u64=42;}return 42;}")
+write("invalid_expect_statement_hard", "fn main()->u64{let mut x:u64=41;#[expect(computation)]let y:u64=x|1;#[require(computation)]return y+1;}")
+write("invalid_expect_statement_effect", "async fn main()->u64{#[expect(no_suspend)]let n=await test::pending_once(42);return n;}")
 write("invalid_expect_hard", "#[expect(branch)]#[require(computation)]fn main()->u64{let mut x:u64=6;x*7}")
 write("fold_ops", "#[require_eliminated(computation,branch)] fn main()->u64{2*3+36}")
 write("fold_scoped", "#[require(computation,branch)] fn folded()->u64{2*3+36} fn sibling(x:u64)->u64{return x+1;} fn main()->u64{return folded();}")
@@ -132,7 +138,7 @@ write("input", "use std::io::input::Input;use std::io::input::Open;use std::io::
 PY
 q="$d/samples"
 for n in 1 2 3; do
-    for sample in arith nominal borrow publish input ready_async async_input terminal_pending terminal_pending_tail pending_slice pending_overwrite pending_sequence pending_sequence_tail pending_remat pending_remat_sequence pending_slotless pending_slotless_mixed choice_ready choice_pending choice_both named_tail named_tail_import named_single named_multi named_choice_pending named_choice_ready known_choice_pending known_choice_ready known_named_ready known_resumed_ready known_resumed_pending known_resumed_named required_effect_ready required_effect_pending required_effect_resumed expect_warning expect_pending expect_verified expect_function_scope expect_function_modules fold_ops fold_scoped fold_if stmt_fold stmt_return immutable_fold immutable_shadow immutable_branch; do
+    for sample in arith nominal borrow publish input ready_async async_input terminal_pending terminal_pending_tail pending_slice pending_overwrite pending_sequence pending_sequence_tail pending_remat pending_remat_sequence pending_slotless pending_slotless_mixed choice_ready choice_pending choice_both named_tail named_tail_import named_single named_multi named_choice_pending named_choice_ready known_choice_pending known_choice_ready known_named_ready known_resumed_ready known_resumed_pending known_resumed_named required_effect_ready required_effect_pending required_effect_resumed expect_warning expect_pending expect_verified expect_function_scope expect_function_modules expect_statement_scope expect_statement_modules expect_statement_verified fold_ops fold_scoped fold_if stmt_fold stmt_return immutable_fold immutable_shadow immutable_branch; do
         if [[ $sample == expect_* ]]; then
             "$runner" --run-wasm "$d/stage$n.wasm" --input-file "$q/$sample.nkb" \
                 --arena-words 131072 --fuel 500000000 --output-file "$q/$sample.stage$n.wasm" \
@@ -185,6 +191,22 @@ for n in 1 2 3; do
                 [[ $(grep -c '^warning: optimization expectation branch retained at source bytes ' "$q/$sample.stage$n.warnings") == 1 ]]
                 [[ $(wc -l < "$q/$sample.stage$n.warnings") == 4 ]]
                 ;;
+            expect_statement_scope)
+                [[ $(wasmtime run "$q/$sample.stage$n.wasm") == 42 ]]
+                [[ $(grep -c '^warning: optimization expectation computation retained at source bytes ' "$q/$sample.stage$n.warnings") == 2 ]]
+                [[ $(wc -l < "$q/$sample.stage$n.warnings") == 2 ]]
+                ;;
+            expect_statement_modules)
+                [[ $(wasmtime run "$q/$sample.stage$n.wasm") == 42 ]]
+                [[ $(grep -c '^warning: optimization expectation computation retained at source bytes ' "$q/$sample.stage$n.warnings") == 5 ]]
+                [[ $(grep -c '^warning: optimization expectation branch retained at source bytes ' "$q/$sample.stage$n.warnings") == 2 ]]
+                [[ $(grep -c '^warning: optimization expectation branch unproved at source bytes ' "$q/$sample.stage$n.warnings") == 1 ]]
+                [[ $(wc -l < "$q/$sample.stage$n.warnings") == 8 ]]
+                ;;
+            expect_statement_verified)
+                [[ $(wasmtime run "$q/$sample.stage$n.wasm") == 42 ]]
+                [[ ! -s "$q/$sample.stage$n.warnings" ]]
+                ;;
             expect_verified)
                 [[ $(wasmtime run "$q/$sample.stage$n.wasm") == 42 ]]
                 [[ ! -s "$q/$sample.stage$n.warnings" ]]
@@ -198,7 +220,7 @@ for n in 1 2 3; do
         esac
         echo "stage$n $sample verified"
     done
-    for invalid in invalid invalid_pending invalid_pending_sync invalid_pending_require invalid_implicit invalid_sync_await invalid_require_call invalid_require_computation invalid_require_branch_call invalid_require_branch_dynamic invalid_stmt_computation invalid_stmt_branch_call invalid_immutable_trap invalid_choice_dead_arm invalid_resumed_choice_dead_arm invalid_effect_save invalid_effect_alloc invalid_effect_dynamic_branch invalid_expect_hard invalid_expect_function_hard invalid_expect_function_effect; do
+    for invalid in invalid invalid_pending invalid_pending_sync invalid_pending_require invalid_implicit invalid_sync_await invalid_require_call invalid_require_computation invalid_require_branch_call invalid_require_branch_dynamic invalid_stmt_computation invalid_stmt_branch_call invalid_immutable_trap invalid_choice_dead_arm invalid_resumed_choice_dead_arm invalid_effect_save invalid_effect_alloc invalid_effect_dynamic_branch invalid_expect_hard invalid_expect_function_hard invalid_expect_function_effect invalid_expect_statement_nested invalid_expect_statement_hard invalid_expect_statement_effect; do
         if "$runner" --run-wasm "$d/stage$n.wasm" --input-file "$q/$invalid.nkb" \
                 --arena-words 131072 --fuel 500000000 --output-file "$q/$invalid.stage$n.wasm"; then
             echo "$invalid source unexpectedly succeeded" >&2

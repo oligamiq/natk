@@ -281,7 +281,7 @@ fn unsupported_expect_scopes_reject_without_partial_report_or_artifact() {
     );
     reject(
         &c,
-        "#[expect(computation)]fn main()->u64{#[require(computation)]let x:u64=42;return x;}",
+        "#[expect(computation)]fn main()->u64{#[expect(unrecognized)]let x:u64=42;return x;}",
         &[],
         107,
     );

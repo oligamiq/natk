@@ -292,7 +292,7 @@ fn hard_sibling_failure_never_leaks_an_earlier_warning() {
     reject(&c, root, &[("f", module)], 106);
 }
 #[test]
-fn fused_finite_leaf_and_mixed_statement_expect_scopes_remain_unsupported() {
+fn fused_finite_leaf_and_finite_statement_expect_scopes_remain_unsupported() {
     let c = compiler();
     let leaf = "#[expect(no_suspend)]pub async fn leaf(k:u64,flag:bool)->u64{if flag{return k;}else{return await test::pending_once(k);}}";
     for flag in ["true", "false"] {
@@ -301,7 +301,7 @@ fn fused_finite_leaf_and_mixed_statement_expect_scopes_remain_unsupported() {
     }
     reject(
         &c,
-        "#[expect(computation)]fn f(x:u64)->u64{x+1}fn main()->u64{#[require(computation)]let x:u64=41;return f(x);}",
+        "#[expect(computation)]async fn f(x:u64)->u64{return await test::pending_once(x+1);}async fn main()->u64{#[require(computation)]let x:u64=41;return await f(x);}",
         &[],
         107,
     );

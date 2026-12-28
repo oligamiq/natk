@@ -51,6 +51,7 @@ use bootstrap::wasm_writer::end_section;
 use bootstrap::wasm_writer::magic;
 use bootstrap::codegen_body::emit_function_result;
 use bootstrap::codegen_body::emit_function_result_with_proofs;
+use bootstrap::codegen_body::emit_function_result_with_diagnostics_and_proofs;
 use bootstrap::codegen_body::emit_terminal_pending;
 use bootstrap::codegen_body::prepare_pending_slice;
 use bootstrap::codegen_body::serialize_slice_start;
@@ -213,7 +214,7 @@ fn final_function_requirements(s:&Input,symbols:&Block,sigs:&Block,out:&Block)->
                         let group:OptimizationGroup=optimization_group(&s,a);
                         if group.code!=0{return pack_status(107,a.start,a.end);}
                         let hard:u64=group.hard&3;
-                        if hard!=0{
+                        if hard!=0||group.warning_words!=0{
                             let index:u64=record_field(&sigs,i,11);
                             let retained:u64=function_operations(&out,index);
                             if retained==missing(){return pack_status(107,a.start,a.end);}
@@ -621,40 +622,77 @@ fn finite_statement_effect(s:&Input,symbols:&Block,sigs:&Block)->bool{
     }
     return false;
 }
-fn statement_proof_words(s:&Input,symbols:&Block,sigs:&Block)->CheckResult{
-    let mut i:u64=0;let mut words:u64=0;
+#[copy]
+struct StatementEvidence{code:u64,start:u64,end:u64,proof_words:u64,diagnostic_words:u64,warning_start:u64,warning_end:u64}
+fn invalid_statement_evidence(code:u64,start:u64,end:u64)->StatementEvidence{
+    return StatementEvidence{code:code,start:start,end:end,proof_words:0,diagnostic_words:0,warning_start:0,warning_end:0};
+}
+fn statement_evidence(s:&Input,symbols:&Block,sigs:&Block)->StatementEvidence{
+    let mut i:u64=0;let mut words:u64=0;let mut diagnostic:u64=0;
+    let mut first:u64=0;let mut last:u64=0;let mut warn_start:u64=0;let mut warn_end:u64=0;
     while i<record_count(&sigs){
         if record_field(&sigs,i,0)==1&&record_field(&sigs,i,10)==0{
             let start:u64=record_field(&sigs,i,8);let end:u64=record_field(&sigs,i,9);
             let open:Token=next(&s,start);let mut pos:u64=token_span(open).end;
-            if symbol(&s,open)!=123{return CheckResult{code:1,start:start,end:end,value:0};}
+            if symbol(&s,open)!=123{return invalid_statement_evidence(1,start,end);}
             while pos<end{
                 let t:Token=next(&s,pos);
                 if symbol(&s,t)==125{break;}
                 match statement(&s,pos,end,true){
                     Parsed::Ok(n)=>{
                         if n.kind==43{
-                            match attributes(&s,n.start,n.end){
+                            match attributes(&s,n.start,n.body_start){
                                 Parsed::Ok(a)=>{
-                                    let checked:CheckResult=bundle_require_attributes(&s,a);
-                                    if a.count==0||checked.code!=0||host_count(&sigs)!=0{return CheckResult{code:2,start:a.start,end:a.end,value:0};}
-                                    if words==0&&finite_statement_effect(&s,&symbols,&sigs){return CheckResult{code:2,start:a.start,end:a.end,value:0};}
+                                    let group:OptimizationGroup=optimization_group(&s,a);
+                                    if a.count==0||a.count!=n.count||a.start!=n.start||a.end>n.body_start||group.code!=0||host_count(&sigs)!=0{return invalid_statement_evidence(2,a.start,a.end);}
+                                    if words==0{
+                                        if finite_statement_effect(&s,&symbols,&sigs){return invalid_statement_evidence(2,a.start,a.end);}
+                                        first=a.start;last=a.end;
+                                    }
+                                    if group.warning_words!=0{
+                                        if diagnostic>missing()-group.warning_words{return invalid_statement_evidence(11,a.start,a.end);}
+                                        if diagnostic==0{warn_start=a.start;warn_end=a.end;}
+                                        diagnostic=diagnostic+group.warning_words;
+                                    }
                                 },
-                                Parsed::Err(e)=>{return CheckResult{code:1,start:e.start,end:e.end,value:0};},
+                                Parsed::Err(e)=>{return invalid_statement_evidence(1,e.start,e.end);},
                             }
-                            if words>missing()-6{return CheckResult{code:11,start:n.start,end:n.end,value:0};}
+                            if words>missing()-6{return invalid_statement_evidence(11,n.start,n.end);}
                             words=words+6;
                         }
-                        if n.end<=pos{return CheckResult{code:1,start:pos,end:end,value:0};}
+                        if n.end<=pos{return invalid_statement_evidence(1,pos,end);}
                         pos=n.end;
                     },
-                    Parsed::Err(e)=>{return CheckResult{code:1,start:e.start,end:e.end,value:0};},
+                    Parsed::Err(e)=>{return invalid_statement_evidence(1,e.start,e.end);},
                 }
             }
         }
         i=i+1;
     }
-    return CheckResult{code:0,start:0,end:0,value:words};
+    return StatementEvidence{code:0,start:first,end:last,proof_words:words,diagnostic_words:diagnostic,warning_start:warn_start,warning_end:warn_end};
+}
+fn combined_warning_catalog(functions:CheckResult,statements:StatementEvidence)->CheckResult{
+    if functions.code!=0{return functions;}
+    if statements.code!=0{return CheckResult{code:statements.code,start:statements.start,end:statements.end,value:0};}
+    if functions.value>missing()-statements.diagnostic_words{return CheckResult{code:11,start:statements.warning_start,end:statements.warning_end,value:0};}
+    let mut start:u64=functions.start;let mut end:u64=functions.end;
+    if statements.diagnostic_words!=0&&(functions.value==0||statements.warning_start<start){
+        start=statements.warning_start;end=statements.warning_end;
+    }
+    return CheckResult{code:0,start:start,end:end,value:functions.value+statements.diagnostic_words};
+}
+// Match exact compiler-owned provenance row to its actual final function
+// instruction boundaries. A missing range is structural failure, never an
+// advisory Unknown optimization result.
+fn statement_row_operations(out:&Block,proofs:&Block,group:OptimizationGroup,index:u64,row:u64,previous:u64)->CheckResult{
+    if group.code!=0||row>length(&proofs)||length(&proofs)-row<6{return CheckResult{code:2,start:group.start,end:group.end,value:0};}
+    let mask:u64=(group.hard|group.expected)&3;
+    if seq_word(&proofs,row)!=index||seq_word(&proofs,row+1)!=group.start||seq_word(&proofs,row+2)!=group.end||seq_word(&proofs,row+5)!=mask{return CheckResult{code:2,start:group.start,end:group.end,value:0};}
+    let first:u64=seq_word(&proofs,row+3);let last:u64=seq_word(&proofs,row+4);
+    if first<previous||last<first{return CheckResult{code:2,start:group.start,end:group.end,value:0};}
+    let retained:u64=function_range_operations(&out,index,first,last);
+    if retained==missing(){return CheckResult{code:2,start:group.start,end:group.end,value:0};}
+    return CheckResult{code:0,start:first,end:last,value:retained};
 }
 // Rewalk source in defined-function order and match every exact proof row.
 // All byte observations use the final already-validated pure scalar module.
@@ -675,16 +713,14 @@ fn final_statement_requirements(s:&Input,sigs:&Block,out:&Block,proofs:&Block)->
                         if n.kind==43{
                             match attributes(&s,n.start,n.end){
                                 Parsed::Ok(a)=>{
-                                    let required:CheckResult=bundle_require_attributes(&s,a);
-                                    if required.code!=0||a.count==0||row>length(&proofs)||length(&proofs)-row<6{return pack_status(107,a.start,a.end);}
-                                    if seq_word(&proofs,row)!=index||seq_word(&proofs,row+1)!=a.start||seq_word(&proofs,row+2)!=a.end||seq_word(&proofs,row+5)!=required.value{return pack_status(107,a.start,a.end);}
-                                    let first:u64=seq_word(&proofs,row+3);let last:u64=seq_word(&proofs,row+4);
-                                    if first<previous||last<first{return pack_status(107,a.start,a.end);}
-                                    let retained:u64=function_range_operations(&out,index,first,last);
-                                    if retained==missing(){return pack_status(107,a.start,a.end);}
-                                    if (required.value&retained)!=0{return pack_status(106,a.start,a.end);}
-                                    if (required.value&2)!=0&&(retained&4)!=0{return pack_status(107,a.start,a.end);}
-                                    previous=last;row=row+6;
+                                    let group:OptimizationGroup=optimization_group(&s,a);
+                                    if group.code!=0||a.count==0||a.count!=n.count||a.start!=n.start||a.end>n.body_start{return pack_status(107,a.start,a.end);}
+                                    let ops:CheckResult=statement_row_operations(&out,&proofs,group,index,row,previous);
+                                    if ops.code!=0{return pack_status(107,a.start,a.end);}
+                                    let hard:u64=group.hard&3;
+                                    if (hard&ops.value)!=0{return pack_status(106,a.start,a.end);}
+                                    if (hard&2)!=0&&(ops.value&4)!=0{return pack_status(107,a.start,a.end);}
+                                    previous=ops.end;row=row+6;
                                 },
                                 Parsed::Err(e)=>{return pack_status(107,e.start,e.end);},
                             }
@@ -729,10 +765,10 @@ pub fn prepare_bundle(s:&Input,symbols:&mut Block,layout:&mut Block,sigs:&mut Bl
         i=i+1;
     }
     if max_span==0{return preparation(100,0);}
-    let evidence:CheckResult=statement_proof_words(&s,&symbols,&sigs);
-    if evidence.code!=0{return preparation(pack_status(107,evidence.start,evidence.end),0);}
-    if warnings.value!=0&&evidence.value!=0{return preparation(pack_status(107,warnings.start,warnings.end),0);}
-    return Prepared{code:0,body_span:max_span,proof_words:evidence.value,diagnostic_words:warnings.value};
+    let evidence:StatementEvidence=statement_evidence(&s,&symbols,&sigs);
+    let combined:CheckResult=combined_warning_catalog(warnings,evidence);
+    if combined.code!=0{return preparation(pack_status(107,combined.start,combined.end),0);}
+    return Prepared{code:0,body_span:max_span,proof_words:evidence.proof_words,diagnostic_words:combined.value};
 }
 fn clear_scratch(b:&mut Block)->bool{
     match truncate(&mut b,0){Status::Ok=>{return true;},Status::Err(e)=>{return false;},}
@@ -753,6 +789,8 @@ fn compiled(code:u64,closed_effect:bool)->Compilation{let mut kind:u64=0;if clos
 pub fn compile_prepared(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block)->u64{
     let warnings:CheckResult=warning_catalog(&s,&symbols,&sigs);
     if warnings.code!=0||warnings.value!=0{return pack_status(107,warnings.start,warnings.end);}
+    let evidence:StatementEvidence=statement_evidence(&s,&symbols,&sigs);
+    if evidence.code!=0||evidence.proof_words!=0{return pack_status(107,evidence.start,evidence.end);}
     let result:Compilation=compile_prepared_inner(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out);
     return result.code;
 }
@@ -812,6 +850,7 @@ fn collect_function_expectations(s:&Input,symbols:&Block,sigs:&Block,out:&Block,
                 previous=group.end;
                 let index:u64=record_field(&sigs,i,11);
                 let retained:u64=function_operations(&out,index);
+                if retained==missing(){return pack_status(107,group.start,group.end);}
                 let status:u64=collect_expectations(&s,group,retained,false,&mut diagnostics);
                 if status!=0{return status;}
                 planned=planned+group.warning_words;
@@ -822,6 +861,58 @@ fn collect_function_expectations(s:&Input,symbols:&Block,sigs:&Block,out:&Block,
     if planned!=warnings.value||length(&diagnostics)>planned{return pack_status(107,warnings.start,warnings.end);}
     return 0;
 }
+fn collect_combined_expectations(s:&Input,symbols:&Block,sigs:&Block,out:&Block,proofs:&Block,diagnostics:&mut Block,warnings:CheckResult)->u64{
+    if host_count(&sigs)!=0||length(&proofs)%6!=0{return pack_status(107,warnings.start,warnings.end);}
+    let mut planned:u64=0;let mut previous:u64=0;let mut i:u64=0;let mut row:u64=0;
+    while i<record_count(&sigs){
+        if record_field(&sigs,i,0)==1&&record_field(&sigs,i,10)==0{
+            let index:u64=record_field(&sigs,i,11);
+            let group:OptimizationGroup=function_optimization(&s,&symbols,&sigs,i);
+            if group.code!=0{return pack_status(107,group.start,group.end);}
+            if group.warning_words!=0{
+                if group.start<previous||group.end<=group.start||planned>warnings.value||group.warning_words>warnings.value-planned{return pack_status(107,group.start,group.end);}
+                let retained:u64=function_operations(&out,index);
+                if retained==missing(){return pack_status(107,group.start,group.end);}
+                let status:u64=collect_expectations(&s,group,retained,false,&mut diagnostics);
+                if status!=0{return status;}
+                previous=group.end;planned=planned+group.warning_words;
+            }
+            let start:u64=record_field(&sigs,i,8);let end:u64=record_field(&sigs,i,9);
+            let mut pos:u64=token_span(next(&s,start)).end;let mut prev_code:u64=0;
+            while pos<end{
+                let token:Token=next(&s,pos);
+                if symbol(&s,token)==125{break;}
+                match statement(&s,pos,end,true){
+                    Parsed::Ok(n)=>{
+                        if n.kind==43{
+                            match attributes(&s,n.start,n.body_start){
+                                Parsed::Ok(a)=>{
+                                    let stmt:OptimizationGroup=optimization_group(&s,a);
+                                    if stmt.code!=0||a.count==0||a.count!=n.count||a.start!=n.start||a.end>n.body_start{return pack_status(107,a.start,a.end);}
+                                    let ops:CheckResult=statement_row_operations(&out,&proofs,stmt,index,row,prev_code);
+                                    if ops.code!=0{return pack_status(107,a.start,a.end);}
+                                    prev_code=ops.end;row=row+6;
+                                    if stmt.warning_words!=0{
+                                        if stmt.start<previous||stmt.end<=stmt.start||planned>warnings.value||stmt.warning_words>warnings.value-planned{return pack_status(107,a.start,a.end);}
+                                        let status:u64=collect_expectations(&s,stmt,ops.value,false,&mut diagnostics);
+                                        if status!=0{return status;}
+                                        previous=stmt.end;planned=planned+stmt.warning_words;
+                                    }
+                                },
+                                Parsed::Err(e)=>{return pack_status(107,e.start,e.end);},
+                            }
+                        }
+                        if n.end<=pos{return pack_status(107,pos,end);}pos=n.end;
+                    },
+                    Parsed::Err(e)=>{return pack_status(107,e.start,e.end);},
+                }
+            }
+        }
+        i=i+1;
+    }
+    if row!=length(&proofs)||planned!=warnings.value||length(&diagnostics)>planned{return pack_status(107,warnings.start,warnings.end);}
+    return 0;
+}
 // Diagnostics backing is explicitly reserved by the caller for the maximum
 // cardinality of all supported whole-function expectation groups. Hard
 // checks complete first, before any warning can be published.
@@ -829,9 +920,8 @@ pub fn compile_prepared_with_diagnostics(s:&Input,symbols:&Block,layout:&Block,s
     if length(&diagnostics)!=0{return 100;}
     let warnings:CheckResult=warning_catalog(&s,&symbols,&sigs);
     if warnings.code!=0||warnings.value==0{return pack_status(107,warnings.start,warnings.end);}
-    let evidence:CheckResult=statement_proof_words(&s,&symbols,&sigs);
-    if evidence.code!=0{return pack_status(107,evidence.start,evidence.end);}
-    if evidence.value!=0{return pack_status(107,warnings.start,warnings.end);}
+    let evidence:StatementEvidence=statement_evidence(&s,&symbols,&sigs);
+    if evidence.code!=0||evidence.proof_words!=0{return pack_status(107,evidence.start,evidence.end);}
     let result:Compilation=compile_prepared_inner(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out);
     if result.code!=0{return result.code;}
     if result.closed_effect!=0{
@@ -911,24 +1001,46 @@ fn compile_prepared_inner(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,loca
 // initially empty caller-authorized proof Block. No Pending or backing
 // code generation is admitted on this exact root-statement proof path.
 pub fn compile_prepared_with_proofs(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,proofs:&mut Block)->u64{
-    if length(&symbols)==0||length(&sigs)==0||length(&locals)!=0||length(&states)!=0||length(&decls)!=0||length(&code)!=0||length(&out)!=0||length(&proofs)!=0||host_count(&sigs)!=0{return 107;}
     let warnings:CheckResult=warning_catalog(&s,&symbols,&sigs);
-    if warnings.code!=0||warnings.value!=0{return pack_status(107,warnings.start,warnings.end);}
-    let evidence:CheckResult=statement_proof_words(&s,&symbols,&sigs);
-    if evidence.code!=0||evidence.value==0{return pack_status(107,evidence.start,evidence.end);}
+    let evidence:StatementEvidence=statement_evidence(&s,&symbols,&sigs);
+    let combined:CheckResult=combined_warning_catalog(warnings,evidence);
+    if combined.code!=0||combined.value!=0{return pack_status(107,combined.start,combined.end);}
+    if evidence.proof_words==0{return pack_status(107,evidence.start,evidence.end);}
+    return emit_proven_bundle(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,&mut proofs,evidence.proof_words,false);
+}
+// Both independently reserved owners are required for a pure ordinary
+// statement proof with any advisory scope. No Pending or backing emission.
+pub fn compile_prepared_with_proofs_and_diagnostics(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,proofs:&mut Block,diagnostics:&mut Block)->u64{
+    if length(&diagnostics)!=0{return 100;}
+    let warnings:CheckResult=warning_catalog(&s,&symbols,&sigs);
+    let evidence:StatementEvidence=statement_evidence(&s,&symbols,&sigs);
+    let combined:CheckResult=combined_warning_catalog(warnings,evidence);
+    if combined.code!=0||combined.value==0{return pack_status(107,combined.start,combined.end);}
+    if evidence.proof_words==0{return pack_status(107,evidence.start,evidence.end);}
+    let emitted:u64=emit_proven_bundle(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,&mut proofs,evidence.proof_words,true);
+    if emitted!=0{return emitted;}
+    return collect_combined_expectations(&s,&symbols,&sigs,&out,&proofs,&mut diagnostics,combined);
+}
+fn emit_proven_bundle(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,proofs:&mut Block,proof_words:u64,advisory:bool)->u64{
+    if length(&symbols)==0||length(&sigs)==0||length(&locals)!=0||length(&states)!=0||length(&decls)!=0||length(&code)!=0||length(&out)!=0||length(&proofs)!=0||host_count(&sigs)!=0{return 107;}
     if !emit_header(&s,&layout,&sigs,&mut out){return 102;}
     let bodies:u64=begin_section(&mut out,10);let count:u64=callable_count(&sigs);
     if bodies==missing()||!uleb(&mut out,count){return 102;}
     let mut i:u64=0;
     while i<record_count(&sigs){
         if record_field(&sigs,i,0)==1&&record_field(&sigs,i,10)==0{
-            let emitted:CheckResult=emit_function_result_with_proofs(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,&mut proofs,i);
+            let mut emitted:CheckResult=CheckResult{code:0,start:0,end:0,value:0};
+            if advisory{
+                emitted=emit_function_result_with_diagnostics_and_proofs(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,&mut proofs,i);
+            }else{
+                emitted=emit_function_result_with_proofs(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,&mut proofs,i);
+            }
             if emitted.code!=0{return pack_status(200+emitted.code,emitted.start,emitted.end);}
             if !clear_scratch(&mut locals)||!clear_scratch(&mut states)||!clear_scratch(&mut decls)||!clear_scratch(&mut code){return 105;}
         }
         i=i+1;
     }
-    if length(&proofs)!=evidence.value{return 107;}
+    if length(&proofs)!=proof_words{return 107;}
     if !end_section(&mut out,bodies){return 102;}
     if !pure_scalar_wasm(&out){return 104;}
     let global:u64=final_function_requirements(&s,&symbols,&sigs,&out);
