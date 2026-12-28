@@ -50,6 +50,9 @@ pub struct DriveReport {
     pub resumes: u64,
     pub stop_requests: u64,
     pub settled: u64,
+    /// Actual returned guest entry / separately invoked guest continuation.
+    pub guest_start_returns: u64,
+    pub guest_resume_calls: u64,
 }
 
 #[derive(Debug, Clone, Copy)]

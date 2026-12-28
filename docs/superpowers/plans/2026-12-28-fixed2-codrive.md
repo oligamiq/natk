@@ -8,3 +8,16 @@ Reference: accepted async r1.24, SW-CON-001/002/004/005/015/016/018/020/024, FAI
 4. Optimize only with proof of known Ready/parked, preserving residual identity, completion/error/stop ordering. Verify surviving operations, registration, actual continuation save/restore and allocation/dispatch independently; Unknown remains a hard require failure. Compare real artifact bytes and actual execution counters. Keep general arbitrary async values, multi-op scheduling, non-Copy continuations, parent cancellation, source fair cursor and target-specific async ABI as separate explicitly tracked acceptance gaps until actually implemented.
 
 After each meaningful independently runnable slice: TDD, compiler/runtime actual entry, strict checks, workspace/native regressions, existing self-host fixed point, scoped commit and ordinary verified push. Do not present bounded test runtime or source step alone as complete select2.
+
+R5: self-hosted pure nominal match parity implemented and verified; no
+native Co-Drive host capability or general multi-interest continuation claim.
+
+R6: bounded real guest boundary with exact explicit `pair_wait_async`
+contract and owned-pair result. Straight-line root let-await compiles actual
+entry return/host wait/reentry, with exact live lanes and explicit unique
+owners, not Wasmi stack suspension. Tests cover raw ABI and ordinary source
+aliases, nominal roles, residual settlement, real wake, timeout, invalid
+marker and lane shape, and legacy compatibility. Direct async source
+assertions and arbitrary control still fail closed. R7: terminal match/if
+around ordinary source select2_step; actual Ready path and proven-known
+branch erase continuation/state, then broaden named async composition.

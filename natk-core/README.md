@@ -2472,3 +2472,41 @@ immutable alias and nonCopy wrapper examples all have final branch absence;
 the wrapper call remains. Dynamic tag and erroneous dead arm are negative
 fixtures. This is pure-source parity, not native Co-Drive capability support
 or general multi-operation async lowering.
+
+### Real fixed-two guest await continuation (experimental bounded profile)
+
+An explicit owned-pair asynchronous backing declaration is provided by
+`std::task::test_async::wait_owned_pair`. The resolved primitive
+`pair_wait_async` takes and returns the exact nominal pair owner. Ordinary
+source `async fn main` can use a direct let-await of it in a straight-line
+prefix and continuation; other async control/composition is intentionally
+rejected in this slice. No library function name is intrinsic.
+
+The emitted `_start` returns `(status, payload, live lanes...)`; pending
+status transfers the real pair token and only live scalar lanes and all
+unsettled unique owners. Rematerializable immutable constants and dead
+Copy lanes do not cross the boundary. `__natk_resume` takes exactly that
+pair and lane layout. The host import only marks the owner; the actual
+atomic wait happens after `_start` physically returns, then the separate
+resume function runs. No guest stack, memory or globals survive the wait.
+A watchdog timeout returns the same owned pair, so the source continuation
+observes and settles it explicitly. The host verifies the exact import and
+entry/continuation signatures, checks one-shot marker identity and owner
+role, and rejects armed Ready, invalid status, mismatched or duplicate
+markers. Existing 18/19-function capabilities remain valid. Generic
+execution still refuses this explicitly opted-in test backing.
+
+Counters `guest_start_returns` and `guest_resume_calls` reflect actual
+entry return and continuation invocation, separately from operation
+resumptions. Raw Ready status bypasses host wait and resume; the compiler's
+ordinary source dynamic Ready/select2 branch elimination and final-byte
+assertions for the new async stage are not yet implemented. The compiler
+rejects unsupported async assertions rather than reporting a false proof.
+
+The concrete standard-library fixture produces 2456 bytes with only
+`_start` and `__natk_resume` exports, no memory/table/global. Actual CLI
+source execution selects right (1099); reloaded binary selects left
+(1042). Both runs start 2 workers, register once, return the guest entry
+once, separately invoke the guest continuation once, explicitly stop one
+loser and settle both. A root-local value shadowing the authority name is
+rejected by ordinary lexical callable resolution before any marker is emitted.

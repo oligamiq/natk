@@ -830,3 +830,203 @@ fn nominal_match_selected_block_preserves_continue_depth_and_termination() {
         natk_core::OptimizationStatus::Verified
     );
 }
+
+#[test]
+fn ordinary_async_root_wait_yields_guest_and_preserves_owned_and_live_lanes() {
+    let abi = format!("{ABI}\n#[host(pair_wait_async)]pub extern async fn wait_owned(p:Duo)->Duo;");
+    let (prefix, _) = USER.split_once("fn main()->u64{").unwrap();
+    let src = format!(
+        "{prefix}\n{}",
+        r#"
+use demo::wait_owned as wait_for_pair;
+fn get_pool()->Bucket{
+    match open(){BucketResult::Ok(p)=>{return p;},BucketResult::Err(e)=>{return get_pool();},}
+}
+fn get_op(p:&mut Bucket,v:u64)->Ticket{
+    match allocate(&mut p,true,v){TicketResult::Ok(o)=>{return o;},TicketResult::Err(e)=>{return get_op(&mut p,v);},}
+}
+fn finish_wait(p:Duo,pool:Bucket,k:u64,flag:bool)->u64{
+    let mut p:Duo=p;
+    let mask:u64=ready_mask(&mut p);
+    let mut k:u64=k;
+    if !flag{k=k+100;}
+    if (mask&1)==1{
+        let v:u64=finish_winner(take_winner(p,false));
+        return v+settle(pool)+k;
+    }
+    if (mask&2)==2{
+        let v:u64=finish_winner(take_winner(p,true));
+        return v+settle(pool)+k;
+    }
+    return abort_pair(p)+settle(pool)+k;
+}
+async fn main()->u64{
+    let mut pool:Bucket=get_pool();
+    let a:Ticket=get_op(&mut pool,11);
+    let b:Ticket=get_op(&mut pool,22);
+    let mut pair:Duo=combine(a,b);
+    start(&mut pair,false);
+    start(&mut pair,true);
+    let k:u64=35;
+    let mut live:u64=7;
+    let dead:u64=999;
+    let mut flag:bool=true;
+    let returned:Duo=await wait_for_pair(pair);
+    return finish_wait(returned,pool,k+live,flag);
+}
+"#
+    );
+    let a = compile_source(&src, &abi);
+    let compile_bad = |src: &str, abi: &str| {
+        compile_with_modules(
+            src,
+            &[SourceModule {
+                path: "demo",
+                source: abi,
+            }],
+        )
+        .is_err()
+    };
+    for bad in [
+        src.replace("finish_wait(returned,pool,k+live,flag)","finish_wait(pair,pool,k+live,flag)"),
+        src.replace("return finish_wait(returned,pool,k+live,flag);","return 0;"),
+        src.replace("return finish_wait(returned,pool,k+live,flag);","let again:Duo=await wait_for_pair(returned);return finish_wait(again,pool,k+live,flag);"),
+        src.replace("async fn main()->u64","#[require(no_suspend)]async fn main()->u64"),
+        src.replace("async fn main()->u64","fn main()->u64"),
+    ] {assert!(compile_bad(&bad,&abi),"{bad}");}
+    assert!(compile_bad(
+        &src,
+        &abi.replace("wait_owned(p:Duo)", "wait_owned(p:&mut Duo)")
+    ));
+    assert!(compile_bad(
+        &src,
+        &abi.replace("extern async fn wait_owned", "extern fn wait_owned")
+    ));
+    // Root declarations keep their canonical spelling after linking; the
+    // special staged boundary must still perform ordinary lexical resolution.
+    let root_authority = src.replace(
+        "use demo::wait_owned as wait_for_pair;",
+        "#[host(pair_wait_async)]extern async fn wait_for_pair(p:Duo)->Duo;",
+    );
+    assert!(!compile_bad(&root_authority, ABI));
+    let shadowed = root_authority.replace(
+        "let returned:Duo=await wait_for_pair(pair);",
+        "let wait_for_pair:u64=0;let returned:Duo=await wait_for_pair(pair);",
+    );
+    assert_ne!(shadowed, root_authority);
+    assert!(compile_bad(&shadowed, ABI), "local shadow is not callable");
+    let false_flag = compile_source(
+        &src.replace("let mut flag:bool=true", "let mut flag:bool=false"),
+        &abi,
+    );
+    assert_eq!(
+        natk_core::execute_with_codrive_wake(
+            &false_flag,
+            5_000_000,
+            natk_core::codrive::TestWake::Left
+        )
+        .unwrap()
+        .0,
+        Value::U64(111142)
+    );
+    let b = load_bootstrap_artifact(a.wasm().to_vec()).unwrap();
+    for artifact in [&a, &b] {
+        for (side, expected) in [
+            (natk_core::codrive::TestWake::Left, 111042),
+            (natk_core::codrive::TestWake::Right, 221042),
+        ] {
+            let (v, r) = natk_core::execute_with_codrive_wake(artifact, 5_000_000, side).unwrap();
+            assert_eq!(v, Value::U64(expected));
+            assert_eq!(
+                (
+                    r.guest_start_returns,
+                    r.guest_resume_calls,
+                    r.registrations,
+                    r.workers_started,
+                    r.stop_requests,
+                    r.settled
+                ),
+                (1, 1, 1, 2, 1, 2)
+            );
+        }
+    }
+    let mut types = Vec::new();
+    let mut imports = 0;
+    let mut funcs = Vec::new();
+    let mut entries = Vec::new();
+    for item in Parser::new(0).parse_all(a.wasm()) {
+        match item.unwrap() {
+            Payload::TypeSection(s) => {
+                types.extend(s.into_iter_err_on_gc_types().map(Result::unwrap))
+            }
+            Payload::ImportSection(s) => imports = s.count(),
+            Payload::FunctionSection(s) => funcs.extend(s.into_iter().map(Result::unwrap)),
+            Payload::ExportSection(s) => entries.extend(s.into_iter().map(Result::unwrap)),
+            _ => {}
+        }
+    }
+    use wasmparser::ValType as V;
+    let signature = |name: &str| {
+        &types[funcs[(entries.iter().find(|x| x.name == name).unwrap().index - imports) as usize]
+            as usize]
+    };
+    assert_eq!(
+        signature("_start").results(),
+        &[V::I32, V::I64, V::I64, V::I64, V::I32]
+    );
+    assert_eq!(
+        signature("__natk_resume").params(),
+        &[V::I64, V::I64, V::I64, V::I32]
+    );
+}
+
+#[test]
+fn standard_owned_pair_async_backing_is_explicit_source_module() {
+    let (prefix, _) = STANDARD_SELECT_SOURCE
+        .split_once("fn main()->u64{")
+        .unwrap();
+    let source = format!(
+        "{prefix}\n{}",
+        r#"
+use std::task::test::advance_pair;
+use std::task::test_async::wait_owned_pair;
+fn acquire_pool()->TestPool{match open(){PoolResult::Ok(p)=>{return p;},PoolResult::Err(e)=>{return acquire_pool();},}}
+fn acquire_op(p:&mut TestPool,n:u64)->TestOp{match create(&mut p,true,n){OpResult::Ok(o)=>{return o;},OpResult::Err(e)=>{return acquire_op(&mut p,n);},}}
+fn select_observed(p:TestPair,pool:TestPool)->u64{
+    let mut p:TestPair=p;
+    let mask:u64=observe_pair(&mut p);
+    if (mask&1)==1{return settle_winner(finish_pair(p,false))+finish(pool);}
+    if (mask&2)==2{return settle_winner(finish_pair(p,true))+finish(pool);}
+    return pending(p)+finish(pool);
+}
+async fn main()->u64{
+    let mut pool:TestPool=acquire_pool();
+    let a:TestOp=acquire_op(&mut pool,42);
+    let b:TestOp=acquire_op(&mut pool,99);
+    let mut p:TestPair=pair(a,b);
+    advance_pair(&mut p,false);
+    advance_pair(&mut p,true);
+    let settled:TestPair=await wait_owned_pair(p);
+    return select_observed(settled,pool);
+}
+"#
+    );
+    let artifact = compile(&source).unwrap();
+    let (v, r) = natk_core::execute_with_codrive_wake(
+        &artifact,
+        1_000_000,
+        natk_core::codrive::TestWake::Right,
+    )
+    .unwrap();
+    assert_eq!(v, Value::U64(1099));
+    assert_eq!(
+        (
+            r.guest_start_returns,
+            r.guest_resume_calls,
+            r.registrations,
+            r.stop_requests,
+            r.settled
+        ),
+        (1, 1, 1, 1, 2)
+    );
+}

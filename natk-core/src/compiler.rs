@@ -14,10 +14,14 @@ use wasm_encoder::{
 // This aliases the real typed source function directly, not a wrapper or a
 // Wasm start section (which cannot return a value).
 const ENTRY: &str = "_start";
+#[path = "host_inline_liveness.rs"]
+mod continuation_liveness;
 #[path = "host_async.rs"]
 mod host_async;
 #[path = "../../runtime/core-wasm/codrive.rs"]
 mod host_codrive;
+#[path = "host_codrive_stage.rs"]
+mod host_codrive_stage;
 #[path = "../../runtime/core-wasm/input.rs"]
 mod host_input;
 #[path = "../../runtime/core-wasm/storage.rs"]
@@ -112,7 +116,7 @@ impl HostKind {
         self.input() || self.storage()
     }
 }
-const CODRIVE_NAMES: [&str; 19] = [
+const CODRIVE_NAMES: [&str; 20] = [
     "pool_open",
     "op_new",
     "pair_make",
@@ -132,6 +136,7 @@ const CODRIVE_NAMES: [&str; 19] = [
     "pair_stop",
     "test_pair_terminal",
     "pair_wait",
+    "pair_wait_async",
 ];
 fn codrive_primitive(name: &str) -> bool {
     CODRIVE_NAMES.contains(&name)
@@ -2071,6 +2076,7 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
         .collect();
     let mut roles: [Option<ScalarType>; 7] = [None; 7]; // input, provider, block, pool, op, pair, winner
     let mut has_codrive = false;
+    let mut async_codrive_authority = None;
     let mut has_input = false;
     let mut has_storage = false;
     let mut has_output = false;
@@ -2084,7 +2090,7 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
             return fail(attr.span, "one host backing primitive required");
         };
         if attr.value.name.value != "host"
-            || h.is_async
+            || h.is_async != (kind.value == "pair_wait_async")
             || (!host_input::primitive(kind.value)
                 && !storage_primitive(kind.value)
                 && kind.value != "block_publish"
@@ -2094,6 +2100,9 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
             return fail(attr.span, "unsupported host backing primitive");
         }
         has_codrive |= codrive_primitive(kind.value);
+        if kind.value == "pair_wait_async" {
+            async_codrive_authority = Some(h.name.value);
+        }
         has_input |= host_input::primitive(kind.value);
         has_storage |= storage_primitive(kind.value);
         has_output |= kind.value == "block_publish";
@@ -2155,6 +2164,7 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
             + usize::from(has_diagnostics)
             + 18 * usize::from(has_codrive)
             + usize::from(names.contains("pair_wait"))
+            + usize::from(names.contains("pair_wait_async"))
         || has_codrive
             && (has_input
                 || has_storage
@@ -2241,6 +2251,7 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
             "pair_advance" | "test_pair_release" | "test_pair_terminal" => {
                 parameters == [pair, boolean] && refs == [Some(true), None] && result == word
             }
+            "pair_wait_async" => parameters == [pair] && refs == [None] && result == pair,
             "pair_observe" | "pair_wait" => {
                 parameters == [pair] && refs == [Some(true)] && result == word
             }
@@ -2320,7 +2331,7 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
         let index = sigs.len() as u32;
         let sig = Signature {
             index,
-            is_async: false,
+            is_async: h.is_async,
             parameters,
             refs,
             result,
@@ -2377,6 +2388,17 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
                 "top-level executable statements are unsupported; put them in fn main",
             );
         };
+        if async_codrive_authority.is_some() {
+            if f.name.value == "main" {
+                continue;
+            }
+            if f.is_async {
+                return fail(
+                    f.name.span,
+                    "bounded Co-Drive await currently supports only async main",
+                );
+            }
+        }
         let mut refs = Vec::new();
         let mut parameters = Vec::new();
         for p in &f.parameters {
@@ -2437,9 +2459,6 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
         funcs.function(index);
         sigs.insert(f.name.value, sig);
     }
-    let Some(main) = sigs.get("main") else {
-        return fail(module_span, "missing main: executable requires fn main()");
-    };
     let ready_functions: HashMap<_, _> = module
         .items
         .iter()
@@ -2454,6 +2473,9 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
     let mut traces = Vec::new();
     for item in &module.items {
         if let Item::Function(function) = &item.value {
+            if async_codrive_authority.is_some() && function.name.value == "main" {
+                continue;
+            }
             let (body, trace) = lower_function(
                 function,
                 &sigs,
@@ -2466,6 +2488,58 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
             traces.push((function.name.value, trace));
         }
     }
+    if let Some(authority) = async_codrive_authority {
+        let mut mains = module.items.iter().filter_map(|i| match &i.value {
+            Item::Function(f) if f.name.value == "main" => Some(f),
+            _ => None,
+        });
+        let main = mains.next().ok_or_else(|| Diagnostic {
+            phase: Phase::Type,
+            span: module_span,
+            message: "missing main for Co-Drive await".into(),
+        })?;
+        if mains.next().is_some() || sigs.contains_key("main") {
+            return fail(main.name.span, "duplicate main");
+        }
+        if traces.iter().any(|(_, trace)| !trace.requests.is_empty()) {
+            return fail(
+                main.name.span,
+                "Co-Drive await helper assertion requires final-artifact proof",
+            );
+        }
+        let stages = host_codrive_stage::lower(main, &sigs, &enums, &ready_functions, authority)?;
+        let first = sigs.len() as u32;
+        let start_ty = types.len();
+        let mut results = vec![ValType::I32, ValType::I64];
+        results.extend_from_slice(&stages.lanes);
+        types.ty().function([], results);
+        let mut params = vec![ValType::I64];
+        params.extend_from_slice(&stages.lanes);
+        types.ty().function(params, [ValType::I64]);
+        funcs.function(start_ty);
+        funcs.function(start_ty + 1);
+        code.function(&stages.start);
+        code.function(&stages.resume);
+        let mut exports = ExportSection::new();
+        exports.export(ENTRY, ExportKind::Func, first);
+        exports.export(host_async::RESUME, ExportKind::Func, first + 1);
+        let mut module = Module::new();
+        module
+            .section(&types)
+            .section(&imports)
+            .section(&funcs)
+            .section(&exports)
+            .section(&code);
+        return Ok(Artifact {
+            wasm: module.finish(),
+            entry_type: ScalarType::U64,
+            host: HostKind::CoDriveTest,
+            optimization: vec![],
+        });
+    }
+    let Some(main) = sigs.get("main") else {
+        return fail(module_span, "missing main: executable requires fn main()");
+    };
     let entry_type = main.result;
     if imported > 0 && entry_type != ScalarType::U64 {
         return fail(
@@ -2520,17 +2594,27 @@ fn compile_module(
     // annotations must become explicit Unknown reports, never disappear.
     let (effect_module, opaque) = optimization::effect_source(module).map_err(|e| vec![e])?;
     let input_mode=module.items.iter().any(|i|matches!(&i.value,Item::Host(h) if h.attributes.iter().any(|a|a.value.name.value=="host"&&a.value.arguments.first().is_some_and(|p|host_input::primitive(p.value)||storage_primitive(p.value)||p.value=="block_publish"||p.value=="block_report"||codrive_primitive(p.value)))));
+    let codrive_mode=module.items.iter().any(|i|matches!(&i.value,Item::Host(h) if h.attributes.iter().any(|a|a.value.name.value=="host"&&a.value.arguments.first().is_some_and(|p|codrive_primitive(p.value)))));
     let mut inline_trace = None;
-    let mut artifact = match host_async::try_lower(&effect_module)
+    let mut artifact = match (!codrive_mode)
+        .then(|| host_async::try_lower(&effect_module))
+        .flatten()
         .or_else(|| {
-            host_async::try_lower_inline(&effect_module).map(|r| {
-                r.map(|(artifact, trace)| {
-                    inline_trace = Some(trace);
-                    artifact
+            (!codrive_mode)
+                .then(|| host_async::try_lower_inline(&effect_module))
+                .flatten()
+                .map(|r| {
+                    r.map(|(artifact, trace)| {
+                        inline_trace = Some(trace);
+                        artifact
+                    })
                 })
-            })
         })
-        .or_else(|| host_async::try_lower_slice(&effect_module))
+        .or_else(|| {
+            (!codrive_mode)
+                .then(|| host_async::try_lower_slice(&effect_module))
+                .flatten()
+        })
         .or_else(|| {
             if input_mode {
                 None
@@ -2807,6 +2891,8 @@ pub fn load_bootstrap_artifact(bytes: Vec<u8>) -> Result<Artifact, String> {
     }
     let host = if pending {
         infer_pending_kind(&bytes, &imports, &exports, &types, &functions)?
+    } else if codrive {
+        HostKind::CoDriveTest
     } else {
         let [(ENTRY, entry)] = exports.as_slice() else {
             return Err("bootstrap artifact requires exactly one _start function export".into());
@@ -2857,7 +2943,7 @@ pub fn verify_artifact(artifact: &Artifact) -> Result<(), String> {
     match artifact.host {
         HostKind::Pure => verify_memoryless(artifact.wasm()),
         HostKind::CoDriveTest => {
-            verify_inner(artifact.wasm(), true, 16)?;
+            verify_inner(artifact.wasm(), true, 18)?;
             host_codrive::verify_imports(artifact.wasm())
         }
         HostKind::Input

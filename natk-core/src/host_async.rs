@@ -88,8 +88,7 @@ fn lane_types(width: u8, bools: u16) -> Vec<ValType> {
 mod inline;
 #[path = "host_async_input.rs"]
 mod input_support;
-#[path = "host_inline_liveness.rs"]
-mod liveness;
+use super::continuation_liveness as liveness;
 #[path = "host_pending.rs"]
 mod pending;
 pub(super) use inline::InlineTrace;

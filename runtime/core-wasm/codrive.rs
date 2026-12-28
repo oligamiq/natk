@@ -36,6 +36,7 @@ pub(super) fn verify_imports(bytes: &[u8]) -> Result<(), String> {
                         }
                         "pair_observe" | "pair_wait" | "op_advance" | "test_op_release"
                         | "test_op_terminal" => (vec![V::I64], vec![V::I64; 2]),
+                        "pair_wait_async" => (vec![V::I64], vec![V::I64]),
                         "pair_finish" | "pair_stop" => (vec![V::I64, V::I32], vec![V::I64]),
                         "winner_completion" => (vec![V::I64], vec![V::I64; 3]),
                         "winner_take_loser" | "op_stop" => (vec![V::I64], vec![V::I64]),
@@ -67,18 +68,40 @@ pub(super) fn verify_imports(bytes: &[u8]) -> Result<(), String> {
             _ => {}
         }
     }
-    if names.len() != 18 + usize::from(names.contains("pair_wait")) {
+    let asynchronous = names.contains("pair_wait_async");
+    if names.len() != 18 + usize::from(names.contains("pair_wait")) + usize::from(asynchronous) {
         return Err("incomplete Co-Drive ABI group".into());
     }
-    let [(ENTRY, ExternalKind::Func, entry)] = exports.as_slice() else {
-        return Err("Co-Drive exact entry required".into());
+    let defined_export = |name| {
+        let (_, _, entry) = exports
+            .iter()
+            .find(|(n, k, _)| *n == name && *k == ExternalKind::Func)?;
+        (*entry as usize)
+            .checked_sub(names.len())
+            .and_then(|i| functions.get(i))
+            .and_then(|i| types.get(*i as usize))
     };
-    let ty = (*entry as usize)
-        .checked_sub(names.len())
-        .and_then(|i| functions.get(i))
-        .and_then(|i| types.get(*i as usize));
-    if !ty.is_some_and(|ty| ty.params().is_empty() && ty.results() == [V::I64]) {
-        return Err("Co-Drive entry must be defined ()->u64".into());
+    let entry = defined_export(ENTRY).ok_or("Co-Drive exact defined entry required")?;
+    if !asynchronous {
+        if exports.len() != 1 || !entry.params().is_empty() || entry.results() != [V::I64] {
+            return Err("Co-Drive entry must be defined ()->u64".into());
+        }
+        return Ok(());
+    }
+    const RESUME: &str = "__natk_resume";
+    let resume = defined_export(RESUME).ok_or("Co-Drive exact defined resume required")?;
+    let results = entry.results();
+    if exports.len() != 2
+        || !entry.params().is_empty()
+        || !(2..=18).contains(&results.len())
+        || results[..2] != [V::I32, V::I64]
+        || !results[2..].iter().all(|v| matches!(v, V::I32 | V::I64))
+        || resume.params().len() != results.len() - 1
+        || resume.params().first() != Some(&V::I64)
+        || resume.params()[1..] != results[2..]
+        || resume.results() != [V::I64]
+    {
+        return Err("Co-Drive async entry/resume layout mismatch".into());
     }
     Ok(())
 }
@@ -184,6 +207,10 @@ struct State {
     next: i64,
     entries: [Option<(i64, Owned)>; 2],
     wake: Option<TestWake>,
+    start_active: bool,
+    armed_pair: Option<i64>,
+    guest_start_returns: u64,
+    guest_resume_calls: u64,
 }
 impl State {
     fn new() -> Self {
@@ -194,6 +221,10 @@ impl State {
             next: 2,
             entries: Default::default(),
             wake: None,
+            start_active: false,
+            armed_pair: None,
+            guest_start_returns: 0,
+            guest_resume_calls: 0,
         }
     }
     fn check_pool(&self, p: i64) -> Result<(), Error> {
@@ -343,7 +374,31 @@ impl State {
         self.put(slot, t, Owned::Pair([a, b]));
         Ok((mask, t))
     }
+    fn validate_parked_pair(&self, t: i64) -> Result<(), Error> {
+        let Some((_, Owned::Pair([a, b]))) = &self.entries[self.index(t)?] else {
+            return Err(invalid("expected pair owner"));
+        };
+        if a.parked().is_none() || b.parked().is_none() {
+            return Err(invalid("async wait requires two parked interests"));
+        }
+        Ok(())
+    }
+    // The guest's last explicit ownership transfer arms a marker only.
+    // No worker release, registration, wait, permit issuance or callback.
+    fn pair_wait_async(&mut self, t: i64) -> Result<i64, Error> {
+        if !self.start_active || self.armed_pair.is_some() {
+            return Err(invalid("async pair already armed or outside entry stage"));
+        }
+        self.validate_parked_pair(t)?;
+        self.armed_pair = Some(t);
+        Ok(t)
+    }
     fn pair_wait(&mut self, t: i64) -> Result<(i64, i64), Error> {
+        if self.armed_pair.is_some() {
+            return Err(invalid(
+                "armed pair cannot block before guest entry returns",
+            ));
+        }
         // A nonblocking snapshot is always attempted first. Known ready
         // and already-issued permissions do not arm a waiter.
         let (mask, _) = self.pair_observe(t)?;
@@ -497,10 +552,14 @@ impl State {
         Ok((0, 0))
     }
     fn finish(&self) -> Result<DriveReport, String> {
-        if self.live || self.logical_count() != 0 {
+        if self.live || self.logical_count() != 0 || self.armed_pair.is_some() || self.start_active
+        {
             return Err("codrive owner/domain was not settled".into());
         }
-        self.driver.finish().map_err(|e| format!("codrive {e:?}"))
+        let mut report = self.driver.finish().map_err(|e| format!("codrive {e:?}"))?;
+        report.guest_start_returns = self.guest_start_returns;
+        report.guest_resume_calls = self.guest_resume_calls;
+        Ok(report)
     }
 }
 
@@ -549,6 +608,9 @@ pub(super) fn execute(
     host!("pair_wait", |mut c: Caller<'_, State>, t: i64| c
         .data_mut()
         .pair_wait(t));
+    host!("pair_wait_async", |mut c: Caller<'_, State>, t: i64| c
+        .data_mut()
+        .pair_wait_async(t));
     host!("pair_finish", |mut c: Caller<'_, State>, t: i64, r: i32| c
         .data_mut()
         .pair_finish(t, r));
@@ -593,11 +655,80 @@ pub(super) fn execute(
     let instance = linker
         .instantiate_and_start(&mut store, &module)
         .map_err(|e| e.to_string())?;
-    let result = instance
-        .get_typed_func::<(), i64>(&store, ENTRY)
-        .map_err(|e| e.to_string())?
-        .call(&mut store, ())
-        .map_err(|e| e.to_string())?;
+    let result = if let Some(resume) = instance.get_func(&store, "__natk_resume") {
+        let start = instance
+            .get_func(&store, ENTRY)
+            .ok_or("missing Co-Drive entry")?;
+        let ty = start.ty(&store);
+        let mut returned: Vec<wasmi::Val> = ty
+            .results()
+            .iter()
+            .copied()
+            .map(wasmi::Val::default)
+            .collect();
+        store.data_mut().start_active = true;
+        start
+            .call(&mut store, &[], &mut returned)
+            .map_err(|e| e.to_string())?;
+        // This statement is reached only after Wasmi has returned the actual
+        // guest call; no guest stack is live during the host wait.
+        store.data_mut().start_active = false;
+        store.data_mut().guest_start_returns += 1;
+        let [
+            wasmi::Val::I32(status),
+            wasmi::Val::I64(payload),
+            lanes @ ..,
+        ] = returned.as_slice()
+        else {
+            return Err("invalid Co-Drive async stage result".into());
+        };
+        match *status {
+            0 => {
+                if store.data().armed_pair.is_some()
+                    || !lanes
+                        .iter()
+                        .all(|v| matches!(v, wasmi::Val::I32(0) | wasmi::Val::I64(0)))
+                {
+                    return Err(
+                        "Ready branch abandoned an armed pair or returned nonzero frame".into(),
+                    );
+                }
+                *payload
+            }
+            1 => {
+                let state = store.data_mut();
+                if state.armed_pair != Some(*payload) {
+                    return Err("Co-Drive pending marker/pair mismatch".into());
+                }
+                state
+                    .validate_parked_pair(*payload)
+                    .map_err(|e| e.to_string())?;
+                state.armed_pair = None;
+                // Atomically recheck/register/wait after the guest call
+                // returned. Timeout deliberately leaves the same pair owned.
+                state.pair_wait(*payload).map_err(|e| e.to_string())?;
+                let mut args = Vec::with_capacity(1 + lanes.len());
+                args.push(wasmi::Val::I64(*payload));
+                args.extend_from_slice(lanes);
+                let mut result = [wasmi::Val::I64(0)];
+                store.data_mut().guest_resume_calls += 1;
+                resume
+                    .call(&mut store, &args, &mut result)
+                    .map_err(|e| e.to_string())?;
+                let wasmi::Val::I64(result) = result[0] else {
+                    return Err("invalid Co-Drive resume result".into());
+                };
+                result
+            }
+            _ => return Err("invalid Co-Drive async stage status".into()),
+        }
+    } else {
+        instance
+            .get_typed_func::<(), i64>(&store, ENTRY)
+            .map_err(|e| e.to_string())?
+            .call(&mut store, ())
+            .map_err(|e| e.to_string())?
+    };
     Ok((Value::U64(result as u64), store.data().finish()?))
 }
 

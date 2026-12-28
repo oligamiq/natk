@@ -1,0 +1,7 @@
+// Bounded fixed-two experimental test backing. Ownership is transferred
+// across a real guest return / host interest wait / guest resume boundary.
+// The original pair is returned on completion or watchdog expiry; the
+// caller observes and settles it explicitly. No implicit cancellation.
+use std::task::test::TestPair;
+#[host(pair_wait_async)]
+pub extern async fn wait_owned_pair(p:TestPair)->TestPair;
