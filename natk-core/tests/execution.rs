@@ -71,7 +71,7 @@ fn unsupported_or_ill_typed_programs_fail_before_emission() {
         "fn f(x: u64) -> u64 { x } fn main() -> u64 { return f(true); }",
         "fn main() -> u64 { }",
         "fn f(x: &mut u64) -> u64 { 1 } fn main() -> u64 { return 0; }",
-        "fn f() -> bool {true} fn main() -> u64 { #[require_eliminated(branch)] if f() { return 1; } 0 }",
+        "fn f(x: bool) -> bool {x} fn main() -> u64 { #[require_eliminated(branch)] if f(true) { return 1; } 0 }",
         "fn main() -> u64 { #[require(no_alloc, invented)] let x: u64 = 1; x }",
         "fn main() { let x = \"text\"; }",
         "fn main() { break; }",
@@ -116,6 +116,12 @@ fn final_artifact_verifier_rejects_memory_and_opaque_imports() {
 
 #[test]
 fn nested_arithmetic_and_explicit_return_paths() {
+    assert_eq!(
+        eval(
+            "fn f() -> bool {true} fn main() -> u64 { #[require_eliminated(branch)] if f() { return 1; } 0 }"
+        ),
+        Value::U64(1)
+    );
     assert_eq!(
         eval("fn main() -> u64 { return (4 + 5) * (2 + 3); }"),
         Value::U64(45)

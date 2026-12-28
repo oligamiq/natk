@@ -106,6 +106,56 @@ fn checked_binary(op: BinaryOp, a: Constant, b: Constant) -> Option<Constant> {
     }
 }
 
+// Strict closed syntax, separate from value evaluation: both operands must
+// belong to this narrow scalar tree even if a short-circuit result need not
+// execute the RHS. The existing checked evaluator can then safely decline a
+// reachable trap without expanding calls, names, or effectful operations.
+fn closed_sync_tree(expr: &Spanned<Expr<'_>>, fuel: &mut usize, depth: usize) -> bool {
+    if *fuel == 0 || depth >= 32 {
+        return false;
+    }
+    *fuel -= 1;
+    match &expr.value {
+        Expr::Number(_) | Expr::Bool(_) => true,
+        Expr::Group(inner) => closed_sync_tree(inner, fuel, depth + 1),
+        Expr::Unary {
+            op: UnaryOp::Neg | UnaryOp::Not | UnaryOp::BitNot,
+            operand,
+        } => closed_sync_tree(operand, fuel, depth + 1),
+        Expr::Binary { lhs, rhs, .. } => {
+            closed_sync_tree(lhs, fuel, depth + 1) && closed_sync_tree(rhs, fuel, depth + 1)
+        }
+        _ => false,
+    }
+}
+
+/// A zero-argument synchronous function's sole scalar expression. The
+/// caller has already checked and emitted the actual named call; ordinary
+/// lowering still checks and emits every independently defined callee,
+/// including its type, checked operations and optimization assertions.
+/// This is deliberately not the broader Ready interpreter.
+pub(super) fn closed_sync_function(function: &Function<'_>) -> Option<Constant> {
+    if function.is_async || !function.parameters.is_empty() {
+        return None;
+    }
+    let result = function.result.as_ref()?;
+    let body = &function.body.value;
+    let expr = match (body.statements.as_slice(), body.tail.as_deref()) {
+        ([], Some(tail)) => tail,
+        ([statement], None) => match &statement.value {
+            Statement::Return(Some(value)) => value,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let mut fuel = 256;
+    if !closed_sync_tree(expr, &mut fuel, 0) {
+        return None;
+    }
+    let value = constant(expr)?;
+    scalar_matches(&result.value, value).then_some(value)
+}
+
 // A bounded concrete ready specialization. The user-selected async operation
 // executes no body until its explicit await. This pass removes the call only
 // when the actual awaited body reduces to a scalar and no suspend/effect/trap

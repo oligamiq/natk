@@ -437,6 +437,10 @@ struct Body<'src, 'sig> {
     is_async: bool,
     awaiting_call: bool,
     ready_functions: Option<&'sig HashMap<&'src str, &'sig Function<'src>>>,
+    // Only ordinary no-import lowering has complete independent callee
+    // validation for this call-boundary optimization. Pending helper and
+    // backing paths leave their original direct calls unchanged.
+    allow_closed_sync_calls: bool,
     // Ordinary lowered functions track source-proven immutable scalar
     // identities. Specialized Pending emitters keep their explicit
     // continuation-local provenance and do not use this separate pass.
@@ -470,6 +474,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
             is_async: false,
             awaiting_call: false,
             ready_functions: None,
+            allow_closed_sync_calls: false,
             folded_scalars: None,
             unresolved_pending: Vec::new(),
             code: Vec::new(),
@@ -815,10 +820,35 @@ impl<'src, 'sig> Body<'src, 'sig> {
         .then_some(value)
     }
 
+    fn closed_sync_candidate(&self, node: &Spanned<Expr<'src>>) -> Option<optimization::Constant> {
+        if !self.allow_closed_sync_calls {
+            return None;
+        }
+        let Expr::Call { callee, arguments } = &ungroup(node).value else {
+            return None;
+        };
+        if !arguments.is_empty() {
+            return None;
+        }
+        let Expr::Name(name) = callee.value else {
+            return None;
+        };
+        let sig = self.signature(callee).ok()?;
+        if sig.is_async
+            || !sig.parameters.is_empty()
+            || !matches!(sig.result, ScalarType::U64 | ScalarType::Bool)
+        {
+            return None;
+        }
+        let function = self.ready_functions?.get(name)?;
+        optimization::closed_sync_function(function)
+    }
+
     fn constant_candidate(&self, node: &Spanned<Expr<'src>>) -> Option<optimization::Constant> {
         optimization::constant_with(node, &|name| {
             self.immutable_value(self.lookup(name, node.span).ok()?)
         })
+        .or_else(|| self.closed_sync_candidate(node))
         .or_else(|| {
             if !matches!(
                 &node.value,
@@ -1640,12 +1670,14 @@ fn lower_function<'src, 'sig>(
     signatures: &'sig HashMap<&'src str, Signature>,
     enums: &'sig [EnumDef<'src>],
     ready_functions: &'sig HashMap<&'src str, &'sig Function<'src>>,
+    allow_closed_sync_calls: bool,
 ) -> CResult<(wasm_encoder::Function, optimization::Trace<'src>)> {
     let sig = &signatures[function.name.value];
     let mut body = Body::new(signatures, enums, Some(sig.result));
     body.folded_scalars = Some(HashMap::new());
     body.is_async = function.is_async;
     body.ready_functions = Some(ready_functions);
+    body.allow_closed_sync_calls = allow_closed_sync_calls;
     body.params = sig.parameters.iter().map(|t| t.layout().len() as u32).sum();
     let mut offset = 0;
     for (index, param) in function.parameters.iter().enumerate() {
@@ -2177,7 +2209,8 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
     let mut traces = Vec::new();
     for item in &module.items {
         if let Item::Function(function) = &item.value {
-            let (body, trace) = lower_function(function, &sigs, &enums, &ready_functions)?;
+            let (body, trace) =
+                lower_function(function, &sigs, &enums, &ready_functions, imported == 0)?;
             code.function(&body);
             traces.push((function.name.value, trace));
         }

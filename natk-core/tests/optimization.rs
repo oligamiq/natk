@@ -88,7 +88,7 @@ fn main()->u64 {
 fn hard_assertion_reports_retained_or_unknown_from_final_artifact() {
     for (src, reason) in [
         (
-            "#[require_eliminated(call)] fn main()->u64{return f();} fn f()->u64{return 1;}",
+            "#[require_eliminated(call)] fn main()->u64{return f(1);} fn f(x:u64)->u64{return x;}",
             "retained",
         ),
         (

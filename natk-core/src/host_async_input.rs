@@ -222,7 +222,7 @@ pub(super) fn prepare<'src>(
     let ready_functions: HashMap<_, _> =
         sync_functions.iter().map(|f| (f.name.value, *f)).collect();
     for f in sync_functions {
-        let (body, trace) = lower_function(f, &sigs, enums, &ready_functions)?;
+        let (body, trace) = lower_function(f, &sigs, enums, &ready_functions, false)?;
         // Pending stage bodies have a separate final-byte verifier. Until
         // helper traces are carried through that verifier, do not silently
         // accept any assertion, including a nested statement assertion.

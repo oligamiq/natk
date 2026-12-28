@@ -2136,3 +2136,30 @@ Verified stage1/2/3 byte-identical 268236 B SHA-256
 (73 B), imported explicit return (83 B) and Bool (93 B) examples
 return 42. All 440 workspace/native tests, fmt/check/strict Clippy and
 diff verification passed.
+
+The Rust stage-zero ordinary no-import compiler now has the same
+narrow synchronous closed-call optimization, through its existing
+post-typecheck instruction and origin-trace replacement path. A
+separate bounded closed-syntax predicate (depth 32, fuel 256)
+requires both operands to be syntactically closed even when the
+checked evaluator short-circuits. Budget or eligibility failures
+leave the call unchanged. The actual final caller operation proof
+still comes from the emitted artifact and origin ranges. The
+existing Ready evaluator and the separately lowered Pending/input
+helper path are unchanged; the latter explicitly disables this
+optimization. The complete ordinary module still independently
+lowers every callee and diagnoses invalid bodies and hard assertions.
+
+Actual Rust CLI source with `#[require(call,computation)]` emits a
+49 B valid Wasm module containing two bodies, each `i64.const 42`,
+and both the Rust runner and stock Wasmtime return 42. The
+host-backed stage0-built compiler itself remains bit-identical to
+the previous one (SHA-256
+7c1c73ac0e05ab72a8e1e4058b8036a81e20c3c4ec1dc887346ca828a04e7592);
+stage1/2/3 remain the previous 268236 B fixed point, with 58 positive
+and 28 negative fixtures. 444 workspace/native tests passed: one
+obsolete negative expecting retained branch through a constant Bool
+call became an independently reverified positive and the negative
+was replaced by a genuinely unspecialized parameterized call.
+All others passed in the initial full run; updated execution tests
+(10/10), native tests and strict Clippy/fmt checks passed freshly.
