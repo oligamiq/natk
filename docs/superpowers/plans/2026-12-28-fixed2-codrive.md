@@ -358,3 +358,22 @@ problem, not license to force extra frame/yield; design separate.
   stage1-produced profiles, independent raw positive/negative mutations;
   publication requires profile. Rust full validator remains separate.
 - [x] Independent actual review/full regression/exact native fixedpoint/push.
+
+### R32 actual native direct single-edge Co-Drive graph
+
+- [x] Actual native stage1 RED valid direct source could not publish;
+  native independent graph verifier missing; invalid source stayed rejected.
+- [x] Exact source-only async owned-pair authority, existing raw graph
+  edge0, physical i32 status/token Return and exact typed resume;
+  actual dynamic Ready terminal guard, owner/frame transfer, no hidden
+  guest state or sync substitution; conservative dynamic scalar captures.
+- [x] Actual stage1 source2 + independent verifier1 grouped tests GREEN.
+  Actual pending/Ready native 2326B, exact marker/resume5 params (pair plus
+  four guest lanes: pool/mask/saved/flag). Left1049/Right1106 actual
+  registration1/worker2/reap2/guest resume1, Ready1042 reg0/resume0.
+  Five valid Core physical graph mutation negatives and source authority/
+  owner/unsupported form negatives. Rust full validator remains separate.
+- [x] Full workspace tests 650/650 plus ignored suite; strict Clippy found
+  two collapsible test scanner ifs. Equivalent let-chain style fix only;
+  recheck affected native source/graph verifier plus workspace strict tools.
+- [x] Independent actual review/full regression/exact native fixedpoint/push.

@@ -3623,3 +3623,517 @@ fn selfhost_codrive_final_byte_verifier_exact_entry_scalar_sections_and_bodies()
     wasmparser::Validator::new().validate_all(&bad).unwrap();
     assert!(!r31_prove(&verifier, &bad));
 }
+// R32 actual native direct single-edge CoDrive. Append after R30/R31
+// to bootstrap_bundle.rs; no ordinary named-async graph claim.
+const R32_ASYNC: &str = include_str!("../../library/std/task/test_async.nk");
+
+fn r32_direct_source(left_pending: bool) -> String {
+    let prefix = R30_STD_SOURCE
+        .split("fn choose(")
+        .next()
+        .unwrap()
+        .replace("use std::task::select2::select2_step;", "")
+        .replace("use std::task::select2::SelectStep;", "");
+    format!(
+        r#"{prefix}
+use std::task::test::advance_pair;
+use std::task::test_async::wait_owned_pair as wait_owned;
+fn open_owner()->TestPool{{
+    match open(){{PoolResult::Ok(p)=>{{return p;}},PoolResult::Err(e)=>{{return open_owner();}},}}
+}}
+fn create_owner(p:&mut TestPool,pending:bool,value:u64)->TestOp{{
+    match create(&mut p,pending,value){{OpResult::Ok(o)=>{{return o;}},OpResult::Err(e)=>{{return create_owner(&mut p,pending,value);}},}}
+}}
+fn park_pair(p:&mut TestPair)->u64{{
+    let left:u64=advance_pair(&mut p,false);
+    if left==1{{return left;}}
+    return advance_pair(&mut p,true);
+}}
+fn settle_pair(p:TestPair)->u64{{
+    let mut p:TestPair=p;
+    let m:u64=observe_pair(&mut p);
+    if (m&1)==1{{return settle_winner(finish_pair(p,false));}}
+    if (m&2)==2{{return settle_winner(finish_pair(p,true));}}
+    return pending(p);
+}}
+fn finish_bucket(p:TestPool)->u64{{
+    match close(p){{Closing::Closed=>{{return 0;}},Closing::Busy(p)=>{{return finish_bucket(p);}},}}
+}}
+fn adjust(n:u64,flag:bool)->u64{{if flag{{return n;}}return n+100;}}
+fn pass_pair(p:TestPair)->TestPair{{return p;}}
+async fn main()->u64{{
+    let mut pool:TestPool=open_owner();
+    let a:TestOp=create_owner(&mut pool,{left_pending},42);
+    let b:TestOp=create_owner(&mut pool,true,99);
+    let mut p:TestPair=pair(a,b);
+    park_pair(&mut p);
+    let mask:u64=observe_pair(&mut p);
+    if mask!=0{{return settle_pair(p)+finish_bucket(pool);}}
+    let saved:u64=mask+7;
+    let flag:bool=mask==0;
+    let p2:TestPair=await wait_owned(p);
+    return settle_pair(p2)+finish_bucket(pool)+adjust(saved,flag);
+}}
+"#
+    )
+}
+
+fn r32_modules(authority: &str) -> [(&str, &str); 2] {
+    [
+        ("std::task::test", R30_STD_TEST),
+        ("std::task::test_async", authority),
+    ]
+}
+
+fn r32_graph_bytes(bytes: &[u8]) {
+    use wasmparser::{
+        ExternalKind, Operator, Parser, Payload, TypeRef,
+        ValType::{I32, I64},
+    };
+    let mut types = Vec::new();
+    let mut functions = Vec::new();
+    let mut graph = None;
+    let mut exports = Vec::new();
+    let mut host_count = 0;
+    let mut marker_calls = Vec::new();
+    let mut body_count = 0usize;
+    wasmparser::Validator::new().validate_all(bytes).unwrap();
+    for p in Parser::new(0).parse_all(bytes) {
+        match p.unwrap() {
+            Payload::TypeSection(s) => {
+                for t in s.into_iter_err_on_gc_types() {
+                    types.push(t.unwrap());
+                }
+            }
+            Payload::ImportSection(s) => {
+                for i in s.into_imports() {
+                    let i = i.unwrap();
+                    let TypeRef::Func(t) = i.ty else {
+                        panic!("not function import")
+                    };
+                    let index = functions.len();
+                    functions.push(t);
+                    if i.module == "natk.codrive.test.graph.v1" {
+                        assert_eq!(i.name, "edge_0");
+                        assert!(graph.replace(index).is_none());
+                    } else {
+                        assert_eq!(i.module, "natk.codrive.test.v1");
+                        assert_ne!(i.name, "pair_wait_async");
+                        host_count += 1;
+                    }
+                }
+            }
+            Payload::FunctionSection(s) => {
+                for t in s {
+                    functions.push(t.unwrap());
+                }
+            }
+            Payload::ExportSection(s) => {
+                for e in s {
+                    exports.push(e.unwrap());
+                }
+            }
+            Payload::CodeSectionEntry(body) => {
+                let mut reader = body.get_operators_reader().unwrap();
+                while !reader.eof() {
+                    if let Operator::Call { function_index } = reader.read().unwrap()
+                        && Some(function_index as usize) == graph
+                    {
+                        assert!(
+                            matches!(reader.read().unwrap(), Operator::Return),
+                            "actual marker must immediately Return"
+                        );
+                        marker_calls.push(body_count);
+                    }
+                }
+                body_count += 1;
+            }
+            Payload::MemorySection(_)
+            | Payload::TableSection(_)
+            | Payload::GlobalSection(_)
+            | Payload::DataSection(_)
+            | Payload::ElementSection(_)
+            | Payload::StartSection { .. } => {
+                panic!("native graph must not retain hidden guest state")
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(host_count, 19);
+    let marker = graph.expect("actual graph edge_0");
+    let marker_type = &types[functions[marker] as usize];
+    assert_eq!(marker_type.results(), &[I64]);
+    let captured = marker_type.params();
+    eprintln!(
+        "actual native graph {} bytes, marker parameters {captured:?}",
+        bytes.len()
+    );
+    // At minimum actual pair token, live pool, host-dependent scalar saved
+    // and independently live bool. Additional conservatively live scalar
+    // lanes are allowed in this bounded initial implementation.
+    assert!(captured.len() >= 4 && captured.len() <= 17);
+    assert_eq!(captured[0], I64);
+    assert!(captured[1..].contains(&I32));
+    assert!(captured[1..].iter().filter(|&&t| t == I64).count() >= 2);
+    assert_eq!(exports.len(), 2);
+    let start = exports.iter().find(|e| e.name == "_start").unwrap();
+    let resume = exports.iter().find(|e| e.name == "__natk_resume").unwrap();
+    assert_eq!(start.kind, ExternalKind::Func);
+    assert_eq!(resume.kind, ExternalKind::Func);
+    assert_ne!(start.index, resume.index);
+    assert!(start.index as usize > host_count && resume.index as usize > host_count);
+    let start_type = &types[functions[start.index as usize] as usize];
+    let resume_type = &types[functions[resume.index as usize] as usize];
+    assert!(start_type.params().is_empty());
+    assert_eq!(start_type.results(), &[I32, I64]);
+    assert_eq!(resume_type.params(), captured);
+    assert_eq!(resume_type.results(), &[I32, I64]);
+    assert_eq!(marker_calls, vec![start.index as usize - (host_count + 1)]);
+    assert_eq!(body_count, functions.len() - (host_count + 1));
+}
+fn r32_publish(stage1: &Artifact, source: &str) -> Artifact {
+    let (status, bytes) = output(stage1, framed(source, &r32_modules(R32_ASYNC)));
+    assert_eq!(status, Value::U64(0), "{source}");
+    let bytes = bytes.expect("actual native graph publication");
+    r32_graph_bytes(&bytes);
+    let artifact = natk_core::load_bootstrap_artifact(bytes).unwrap();
+    assert!(execute(&artifact, 1_000_000).is_err());
+    artifact
+}
+
+#[test]
+fn selfhost_codrive_direct_graph_real_pending_and_ready_paths() {
+    use natk_core::{codrive::TestWake, execute_with_codrive_wake};
+    let stage1 = compiler();
+    let pending = r32_direct_source(true);
+    let a = r32_publish(&stage1, &pending);
+    // Stage0 direct prefix deliberately rejects early Return; its existing
+    // terminal branch graph admits the semantically equivalent explicit
+    // else. Compare execution, not a fictitious same-source parity claim.
+    let oracle_source = pending
+        .replace(
+            "if mask!=0{return settle_pair(p)+finish_bucket(pool);}",
+            "if mask!=0{return settle_pair(p)+finish_bucket(pool);}else{",
+        )
+        .replace(
+            "return settle_pair(p2)+finish_bucket(pool)+adjust(saved,flag);",
+            "return settle_pair(p2)+finish_bucket(pool)+adjust(saved,flag);}",
+        );
+    assert_ne!(oracle_source, pending);
+    let baseline = natk_core::compile(&oracle_source).unwrap();
+    for (wake, want) in [(TestWake::Left, 1049), (TestWake::Right, 1106)] {
+        let (v, r) = execute_with_codrive_wake(&a, 1_000_000, wake).unwrap();
+        let (bv, br) = execute_with_codrive_wake(&baseline, 1_000_000, wake).unwrap();
+        assert_eq!(v, bv);
+        assert_eq!(v, Value::U64(want));
+        assert_eq!(
+            (
+                r.pending,
+                r.workers_started,
+                r.registrations,
+                r.stop_requests,
+                r.resumes,
+                r.settled,
+                r.guest_start_returns,
+                r.guest_resume_calls
+            ),
+            (2, 2, 1, 1, 2, 2, 1, 1)
+        );
+        assert_eq!(
+            (
+                r.pending,
+                r.workers_started,
+                r.registrations,
+                r.stop_requests,
+                r.resumes,
+                r.settled
+            ),
+            (
+                br.pending,
+                br.workers_started,
+                br.registrations,
+                br.stop_requests,
+                br.resumes,
+                br.settled
+            )
+        );
+        assert!(r.rechecks >= 1);
+    }
+    // The guard actually evaluates host readiness. No compile-time host
+    // fact or stripped graph is claimed: the live graph exists in bytes,
+    // but this execution never calls its edge or registers/resumes.
+    let ready = r32_direct_source(false);
+    let a = r32_publish(&stage1, &ready);
+    let (v, r) = execute_with_codrive_wake(&a, 1_000_000, TestWake::Right).unwrap();
+    assert_eq!(v, Value::U64(1042));
+    assert_eq!(
+        (
+            r.ready,
+            r.pending,
+            r.workers_started,
+            r.registrations,
+            r.guest_start_returns,
+            r.guest_resume_calls
+        ),
+        (1, 0, 0, 0, 1, 0)
+    );
+}
+
+#[test]
+fn selfhost_codrive_direct_graph_rejects_wrong_authority_and_owner_loss() {
+    let stage1 = compiler();
+    let source = r32_direct_source(true);
+    for authority in [
+        R32_ASYNC.replace("extern async fn", "extern fn"),
+        R32_ASYNC.replace("p:TestPair", "p:&mut TestPair"),
+        R32_ASYNC.replace("->TestPair;", "->u64;"),
+        R32_ASYNC.replace("pair_wait_async", "pair_wait_asyn"),
+        R32_ASYNC
+            .replace(
+                "use std::task::test::TestPair;",
+                "use std::task::test::TestPair;use std::task::test::TestOp;",
+            )
+            .replace("p:TestPair)->TestPair", "p:TestOp)->TestOp"),
+    ] {
+        assert_ne!(authority, R32_ASYNC);
+        let (status, bytes) = output(&stage1, framed(&source, &r32_modules(&authority)));
+        assert_ne!(status, Value::U64(0), "{authority}");
+        assert!(bytes.is_none());
+    }
+    for bad in [
+        source.replace("await wait_owned(p)","wait_owned(p)"),
+        source.replace("settle_pair(p2)+finish_bucket(pool)+adjust(saved,flag)","settle_pair(p2)+adjust(saved,flag)"),
+        source.replace("settle_pair(p2)+finish_bucket(pool)+adjust(saved,flag)","settle_pair(p)+finish_bucket(pool)+adjust(saved,flag)"),
+        source.replace("let tail:u64=settle_op(residual(w));","let tail:u64=0;"),
+        // This milestone explicitly supports one direct named owned-pair
+        // operand only, not a second edge or arbitrary operand expression.
+        source.replace("return settle_pair(p2)+finish_bucket(pool)+adjust(saved,flag);","let p3:TestPair=await wait_owned(p2);return settle_pair(p3)+finish_bucket(pool)+adjust(saved,flag);"),
+        source.replace("await wait_owned(p)","await wait_owned(pass_pair(p))"),
+    ] {
+        assert_ne!(bad,source);
+        let(status,bytes)=output(&stage1,framed(&bad,&r32_modules(R32_ASYNC)));
+        assert_ne!(status,Value::U64(0),"{bad}");
+        assert!(bytes.is_none());
+    }
+}
+// R32 independent native final-byte graph verifier adversarial checks.
+// Append to bootstrap_bundle.rs after R31 and R32 source tests.
+fn r32_replace_section(
+    bytes: &[u8],
+    wanted: u8,
+    replacement: &impl wasm_encoder::Section,
+) -> Vec<u8> {
+    let mut out = wasm_encoder::Module::new();
+    let mut replaced = false;
+    for payload in wasmparser::Parser::new(0).parse_all(bytes) {
+        if let Some((id, range)) = payload.unwrap().as_section() {
+            if id == wanted {
+                assert!(!replaced);
+                out.section(replacement);
+                replaced = true;
+            } else {
+                out.section(&wasm_encoder::RawSection {
+                    id,
+                    data: &bytes[range],
+                });
+            }
+        }
+    }
+    assert!(replaced);
+    out.finish()
+}
+
+#[test]
+fn selfhost_codrive_graph_final_byte_verifier_rejects_tampered_physical_boundary() {
+    use wasm_encoder::{CodeSection, Encode, ExportKind, ExportSection, TypeSection};
+    use wasmparser::{Operator, Parser, Payload, TypeRef, ValType};
+
+    let verifier = natk_pending_verifier(
+        &VERIFY_PENDING
+            .replace("::pending_test_wasm;", "::codrive_graph_wasm;")
+            .replace("pending_test_wasm(&b)", "codrive_graph_wasm(&b)"),
+    );
+    let stage1 = compiler();
+    let artifact = r32_publish(&stage1, &r32_direct_source(true));
+    let bytes = artifact.wasm();
+    assert!(r31_prove(&verifier, bytes));
+
+    let mut types = Vec::new();
+    let mut funcs = Vec::new();
+    let mut imported = 0usize;
+    let mut graph = None;
+    let mut other = None;
+    let mut start = None;
+    let mut resume = None;
+    let mut marker_call = None;
+    let mut body_ranges = Vec::new();
+    for payload in Parser::new(0).parse_all(bytes) {
+        match payload.unwrap() {
+            Payload::TypeSection(s) => {
+                for t in s.into_iter_err_on_gc_types() {
+                    types.push(t.unwrap());
+                }
+            }
+            Payload::ImportSection(s) => {
+                for i in s.into_imports() {
+                    let i = i.unwrap();
+                    let TypeRef::Func(ty) = i.ty else {
+                        panic!("non-function import")
+                    };
+                    funcs.push(ty);
+                    if i.module == "natk.codrive.test.graph.v1" {
+                        assert!(graph.replace(imported as u32).is_none());
+                    } else if i.name == "op_stop" {
+                        assert!(other.replace(imported as u32).is_none());
+                    }
+                    imported += 1;
+                }
+            }
+            Payload::FunctionSection(s) => {
+                for ty in s {
+                    funcs.push(ty.unwrap());
+                }
+            }
+            Payload::ExportSection(s) => {
+                for e in s {
+                    let e = e.unwrap();
+                    match e.name {
+                        "_start" => start = Some(e.index),
+                        "__natk_resume" => resume = Some(e.index),
+                        _ => panic!("unexpected export"),
+                    }
+                }
+            }
+            Payload::CodeSectionEntry(body) => {
+                let ordinal = body_ranges.len();
+                body_ranges.push(body.range());
+                let mut reader = body.get_operators_reader().unwrap();
+                while !reader.eof() {
+                    let at = reader.original_position();
+                    if let Operator::Call { function_index } = reader.read().unwrap()
+                        && Some(function_index) == graph
+                    {
+                        let after = reader.original_position();
+                        assert!(matches!(reader.read().unwrap(), Operator::Return));
+                        assert!(marker_call.replace((ordinal, at, after)).is_none());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let graph = graph.unwrap();
+    let other = other.unwrap();
+    let start = start.unwrap();
+    let resume = resume.unwrap();
+    let (ordinal, at, after) = marker_call.unwrap();
+    assert_eq!(ordinal + imported, start as usize);
+    let shape = &types[funcs[graph as usize] as usize];
+    let capture_count = shape.params().len() - 1;
+    assert!(capture_count >= 3);
+    assert_eq!(
+        types[funcs[other as usize] as usize].params(),
+        &[ValType::I64]
+    );
+    assert_eq!(
+        types[funcs[other as usize] as usize].results(),
+        &[ValType::I64]
+    );
+    let reject = |bad: Vec<u8>, why: &str| {
+        // All these cases remain valid Core Wasm; the rejection is by the
+        // narrow native graph profile, not malformed Wasm or Rust proof.
+        wasmparser::Validator::new().validate_all(&bad).unwrap();
+        assert!(!r31_prove(&verifier, &bad), "{why}");
+    };
+
+    let mut wrong_edge = bytes.to_vec();
+    let edge = wrong_edge
+        .windows(b"edge_0".len())
+        .position(|w| w == b"edge_0")
+        .unwrap();
+    wrong_edge[edge + b"edge_0".len() - 1] = b'1';
+    reject(wrong_edge, "single edge must be the exact physical edge_0");
+
+    // Keep the original marker arguments and actual status prefix, but
+    // discard guest capture lanes and redirect Call to an existing
+    // same-one-token result host signature. Core stack typing still holds,
+    // yet there is no actual marker call: verification must fail.
+    let mut code = CodeSection::new();
+    for (i, range) in body_ranges.iter().enumerate() {
+        if i == ordinal {
+            let mut body = bytes[range.start..at].to_vec();
+            body.extend(std::iter::repeat_n(0x1a, capture_count)); // Drop lanes
+            body.push(0x10);
+            other.encode(&mut body);
+            body.extend(&bytes[after..range.end]);
+            code.raw(&body);
+        } else {
+            code.raw(&bytes[range.clone()]);
+        }
+    }
+    reject(
+        r32_replace_section(bytes, 10, &code),
+        "marker target removed, host signature remains valid",
+    );
+
+    // Actual original marker now followed by Nop rather than Return.
+    // Function-end fallthrough has the same two-result Wasm stack.
+    assert_eq!(bytes[after], 0x0f);
+    assert_eq!(bytes[after + 1], 0x0b);
+    let mut not_return = bytes.to_vec();
+    not_return[after] = 0x01;
+    reject(
+        not_return,
+        "marker not immediately followed by physical Return",
+    );
+
+    // Deliberately change just one captured parameter type on resume;
+    // replace its body with a valid trivial two-result body so Wasm stack
+    // validation cannot obscure the raw edge/resume schema mismatch.
+    let resume_ty = funcs[resume as usize] as usize;
+    let resume_ordinal = resume as usize - imported;
+    let mut new_types = TypeSection::new();
+    let scalar = |v: ValType| match v {
+        ValType::I32 => wasm_encoder::ValType::I32,
+        ValType::I64 => wasm_encoder::ValType::I64,
+        other => panic!("unexpected scalar {other:?}"),
+    };
+    for (i, ty) in types.iter().enumerate() {
+        let mut params = ty.params().to_vec();
+        if i == resume_ty {
+            let lane = params.last_mut().unwrap();
+            *lane = if *lane == ValType::I32 {
+                ValType::I64
+            } else {
+                ValType::I32
+            };
+        }
+        new_types.ty().function(
+            params.into_iter().map(scalar),
+            ty.results().iter().copied().map(scalar),
+        );
+    }
+    let mut resume_code = CodeSection::new();
+    for (i, range) in body_ranges.iter().enumerate() {
+        if i == resume_ordinal {
+            // 0 local declaration groups; i32.const 0; i64.const 0; End
+            resume_code.raw(&[0, 0x41, 0, 0x42, 0, 0x0b]);
+        } else {
+            resume_code.raw(&bytes[range.clone()]);
+        }
+    }
+    let wrong_type = r32_replace_section(bytes, 1, &new_types);
+    reject(
+        r32_replace_section(&wrong_type, 10, &resume_code),
+        "marker/resume live lane type mismatch",
+    );
+
+    let mut exports = ExportSection::new();
+    exports.export("_start", ExportKind::Func, start);
+    exports.export("__natk_resume", ExportKind::Func, resume);
+    exports.export("extra", ExportKind::Func, start);
+    reject(
+        r32_replace_section(bytes, 7, &exports),
+        "unexpected third export",
+    );
+}

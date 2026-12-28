@@ -92,6 +92,13 @@ pub fn remap_copy_index(b:&mut Block,row:u64,index:u64)->bool{
     return index!=missing()&&local_state(&b,row)==1&&local_mode(&b,row)==0&&local_noncopy(&b,row)==0&&change(&mut b,row,7,index);
 }
 
+// A direct graph frame transfers every lane of this available owner or
+// Copy row. Only the graph builder invokes this after serializing its exact
+// old lane vector; mode/transfers and lexical identity are never reset.
+pub fn remap_graph_index(b:&mut Block,row:u64,index:u64)->bool{
+    return index!=missing()&&local_state(&b,row)==1&&local_mode(&b,row)==0&&!local_known(&b,row)&&change(&mut b,row,7,index);
+}
+
 // A proven immutable scalar retains its lexical identity and exact payload
 // across suspension without reserving an otherwise unused Wasm local.
 // Repeated virtualization is safe; ordinary physical remapping remains

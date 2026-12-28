@@ -3451,3 +3451,42 @@ operators and truncation. Rust loader/full Wasm validator remains a
 separate stronger validation boundary (this native scan does not prove
 all stack/local typing). This is structural final-byte validation only,
 not no_alloc/no_suspend/host-effect absence or native async graph proof.
+
+### Native direct single-edge Co-Drive async graph (R32)
+
+The Natk-written bootstrap compiler now accepts the exact source-only
+async `#[host(pair_wait_async)]` authority owned Pair -> same Pair with
+its validated ordinary host group. Initial native source graph supports
+flat ordinary root prefixes, canonical dynamic terminal Ready guard, one
+direct named owned Pair await, then checked flat suffix/terminal return.
+The actual source authority slot is relocated to existing graph namespace
+`natk.codrive.test.graph.v1` `edge_0`; ordinary helper indices are stable.
+The real root returns `(status:i32, payload:i64)` with status1 and the
+actual armed pair token after marker, then host waits after physical
+Return. Defined `__natk_resume` receives the same pair and exact typed
+captured lanes, returns status0/result. No guest call stack is retained,
+no memory/table/global or hidden timer/storage, no fake synchronous await.
+Live owners move all actual lanes; moved/loaned owners cannot be restored
+as live, scalar rematerialization only proven immutable facts. This first
+slice conservatively saves dynamic Copy lanes even if dead after await;
+full optimal frame minimization/static Ready elimination not yet claimed.
+Unsupported multiple, nested and complex owner await forms fail closed.
+
+Actual native stage1-produced graph with pending pair 2326 B emitted exact
+marker/resume `[i64 pair, i64 pool, i64 mask, i64 saved, i32 flag]` schema.
+Independent strict Rust loader executed physical guest return1/resume1,
+actual Left1049/Right1106 with registration1, worker2, stop1, explicit reaps2.
+Dynamic actual Ready variant 2326 B takes real guard before marker, result
+1042, ready1/worker0/reg0/guest resume0 (graph still present in bytes; no
+static elimination claim). Stage0 semantic oracle uses its equivalent
+explicit terminal if/else source shape, not a same-source parity claim.
+Native `codrive_graph_wasm` independently checks exact ordinary host
+schemas plus one graph edge, actual defined entry/resume signatures and
+physical marker immediately Return, no guest calls to exported stages.
+Actual valid Core Wasm mutations (edge name, marker removal, immediate
+Return, resume schema, extra export) reject. Full Rust Wasm validator and
+actual host runtime ownership/permit checks remain separate. This is a
+real native direct async graph milestone, not full native source select2
+wrapper/general graph/parent/deadline/fairness/structural task metadata or
+native optimizer/Cross-WASI parity. Further state/suspend proofs require
+actual optimized graph bytes.
