@@ -211,6 +211,7 @@ fn parse_optimization_attribute(s:&Input,at:u64,limit:u64,mode:u64)->Optimizatio
         let mut effect:u64=effect_property(&s,p);
         if mode!=0&&word(&s,p.start,p.end,"computation"){effect=1;}
         if mode!=0&&word(&s,p.start,p.end,"branch"){effect=2;}
+        if mode!=0&&word(&s,p.start,p.end,"call"){effect=262144;}
         if effect==0{return attr_bad(p.start,p.end);}
         mask=mask|effect;
         let sep:Token=next(&s,p.end);let q:Span=token_span(sep);
@@ -242,8 +243,16 @@ fn require_attributes_impl(s:&Input,a:SyntaxNode,mode:u64)->CheckResult{
     }
     if count!=a.count||pos!=a.end{return bad(2,a.start,a.end);}
     if mode==0{return good(0);}
-    if mode==1{return good(mask&3);}
+    if mode==1{return good(operation_mask(mask));}
     return good(mask);
+}
+// Source property 4 is logical allocation, not the final scanner's direct
+// Call fact (4). Keep them in separate domains and map only actual operation
+// properties into the six-word statement evidence's final fact mask.
+pub fn operation_mask(mask:u64)->u64{
+    let mut facts:u64=mask&3;
+    if (mask&262144)!=0{facts=facts|4;}
+    return facts;
 }
 pub fn require_attributes(s:&Input,a:SyntaxNode)->CheckResult{return require_attributes_impl(&s,a,0);}
 pub fn bundle_require_attributes(s:&Input,a:SyntaxNode)->CheckResult{return require_attributes_impl(&s,a,1);}

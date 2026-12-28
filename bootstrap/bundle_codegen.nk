@@ -64,7 +64,7 @@ use bootstrap::codegen_body::tail_target;
 use bootstrap::codegen_body::emit_named_terminal_pending;
 use bootstrap::type_checker::grouped_expression;
 use bootstrap::semantic::CheckResult;
-use bootstrap::semantic::bundle_require_attributes;
+use bootstrap::semantic::operation_mask;
 use bootstrap::semantic::OptimizationGroup;
 use bootstrap::semantic::OptimizationAttr;
 use bootstrap::semantic::optimization_group;
@@ -213,7 +213,7 @@ fn final_function_requirements(s:&Input,symbols:&Block,sigs:&Block,out:&Block)->
                         if a.count==0{return pack_status(107,a.start,a.end);}
                         let group:OptimizationGroup=optimization_group(&s,a);
                         if group.code!=0{return pack_status(107,a.start,a.end);}
-                        let hard:u64=group.hard&3;
+                        let hard:u64=operation_mask(group.hard);
                         if hard!=0||group.warning_words!=0{
                             let index:u64=record_field(&sigs,i,11);
                             let retained:u64=function_operations(&out,index);
@@ -515,7 +515,7 @@ fn finish_effect_requirements(required:CheckResult,out:&Block,states:&Block,emit
     let retained:u64=closed_effect_operations(&out,&states);
     if retained==missing(){return pack_status(107,required.start,required.end);}
     let pending:bool=(retained&8)!=0;
-    if ((required.value&3)&retained)!=0||(pending&&(required.value&120)!=0){return pack_status(106,required.start,required.end);}
+    if (operation_mask(required.value)&retained)!=0||(pending&&(required.value&120)!=0){return pack_status(106,required.start,required.end);}
     // The closed memoryless guest ABI proves guest physical absence, but
     // not whether its real Pending host op performs semantic allocation.
     if pending&&(required.value&4)!=0{return pack_status(107,required.start,required.end);}
@@ -686,7 +686,7 @@ fn combined_warning_catalog(functions:CheckResult,statements:StatementEvidence)-
 // advisory Unknown optimization result.
 fn statement_row_operations(out:&Block,proofs:&Block,group:OptimizationGroup,index:u64,row:u64,previous:u64)->CheckResult{
     if group.code!=0||row>length(&proofs)||length(&proofs)-row<6{return CheckResult{code:2,start:group.start,end:group.end,value:0};}
-    let mask:u64=(group.hard|group.expected)&3;
+    let mask:u64=operation_mask(group.hard|group.expected);
     if seq_word(&proofs,row)!=index||seq_word(&proofs,row+1)!=group.start||seq_word(&proofs,row+2)!=group.end||seq_word(&proofs,row+5)!=mask{return CheckResult{code:2,start:group.start,end:group.end,value:0};}
     let first:u64=seq_word(&proofs,row+3);let last:u64=seq_word(&proofs,row+4);
     if first<previous||last<first{return CheckResult{code:2,start:group.start,end:group.end,value:0};}
@@ -717,7 +717,7 @@ fn final_statement_requirements(s:&Input,sigs:&Block,out:&Block,proofs:&Block)->
                                     if group.code!=0||a.count==0||a.count!=n.count||a.start!=n.start||a.end>n.body_start{return pack_status(107,a.start,a.end);}
                                     let ops:CheckResult=statement_row_operations(&out,&proofs,group,index,row,previous);
                                     if ops.code!=0{return pack_status(107,a.start,a.end);}
-                                    let hard:u64=group.hard&3;
+                                    let hard:u64=operation_mask(group.hard);
                                     if (hard&ops.value)!=0{return pack_status(106,a.start,a.end);}
                                     if (hard&2)!=0&&(ops.value&4)!=0{return pack_status(107,a.start,a.end);}
                                     previous=ops.end;row=row+6;
@@ -798,8 +798,12 @@ pub fn compile_prepared(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals
 // stays Unknown rather than being inferred from optimized source syntax.
 fn expectation_status(bit:u64,retained:u64,closed_effect:bool)->u64{
     if retained==missing(){return 107;}
-    if (bit&3)!=0{
-        if (bit&retained)!=0{return 106;}
+    // Source property 4 is logical allocation, whereas decoded opcode
+    // fact 4 means a direct Call. Keep these independent even for the
+    // exact finite root, whose real begin/resume are actual Call opcodes.
+    let operation:u64=operation_mask(bit);
+    if operation!=0{
+        if (operation&retained)!=0{return 106;}
         if bit==2&&!closed_effect&&(retained&4)!=0{return 107;}
         return 0;
     }
@@ -817,7 +821,7 @@ fn collect_expectations(s:&Input,root:OptimizationGroup,retained:u64,closed_effe
         if attr.code!=0||attr.start<pos||attr.end<=attr.start||attr.end>root.end{return pack_status(107,root.start,root.end);}
         if attr.required==0{
             let mut bit:u64=1;
-            while bit<=131072{
+            while bit<=262144{
                 if (attr.mask&bit)!=0{
                     words=words+4;
                     if words>root.warning_words{return pack_status(107,attr.start,attr.end);}

@@ -362,7 +362,7 @@ async fn main()->u64{return await step(41);}
     natk_core::verify_memoryless(&bytes).unwrap();
     assert_eq!(run(&bytes), 42);
     for bad in [
-        source.replace("no_alloc", "call"),
+        source.replace("async_state_transition,guest_memory", "call,guest_memory"),
         source.replace("no_alloc", "computation"),
         source.replace("require(no_suspend", "expect(unrecognized"),
         source.replace(
@@ -2049,7 +2049,7 @@ fn selfhost_hard_operation_requirements_reject_retained_or_unsupported_evidence(
     assert_eq!(code & 1023, 107, "{opaque}");
     assert!(bytes.is_none());
     for source in [
-        "#[require(call)]fn main()->u64{42}",
+        "fn f(x:u64)->u64{x+1}#[require(call)]fn main()->u64{f(41)}",
         "#[expect(computation)]async fn helper()->u64{return await test::pending_once(42);}async fn main()->u64{return await helper();}",
         "#[require(unrecognized)]fn main()->u64{42}",
         "fn main()->u64{if true{#[require(computation)]let x:u64=42;}return 42;}",
@@ -2334,7 +2334,7 @@ fn selfhost_statement_proofs_require_actual_retained_range_and_check_sibling_bod
         "fn main()->u64{if false{#[require(computation)]let x:u64=42;}return 0;}",
         "fn main()->u64{#[require(branch)]if true{#[require(computation)]let x:u64=7;}return 42;}",
         "fn main()->u64{#[expect(unrecognized)]return 42;}",
-        "fn main()->u64{#[require(call)]return 42;}",
+        "fn f(x:u64)->u64{x+1}fn main()->u64{#[require(call)]return f(41);}",
         "async fn main()->u64{#[require(no_suspend)]let n=await test::pending_once(1);return n;}",
         "fn main()->u64{#[require(computation)]let x:u64=42;return missing;}",
         "fn unused()->u64{return missing;}fn main()->u64{#[require(computation)]return 42;}",

@@ -229,7 +229,7 @@ impl Storage {
             let row = DiagnosticRecord::from_words(words);
             let key = (row.start, row.end, row.property);
             if !row.property.is_power_of_two()
-                || row.property > 131072
+                || row.property > 262144
                 || !matches!(row.status, 106 | 107)
                 || row.start >= row.end
                 || row.end > input_len as u64
@@ -356,6 +356,7 @@ impl DiagnosticRecord {
             32768 => "guest_memory_write",
             65536 => "guest_global_read",
             131072 => "guest_global_write",
+            262144 => "call",
             _ => "unknown",
         }
     }
@@ -442,7 +443,7 @@ mod tests {
             vec![1, 106, 2],
             vec![0, 106, 2, 3],
             vec![3, 106, 2, 3],
-            vec![262144, 106, 2, 3],
+            vec![524288, 106, 2, 3],
             vec![1, 0, 2, 3],
             vec![1, 105, 2, 3],
             vec![1, 106, 2, 2],

@@ -211,3 +211,25 @@ fn warning_attribute_has_exact_range_and_does_not_consume_adjacent_attribute() {
     let d = c + second.len() as u64;
     assert_eq!(read(&art, &src), (a << 48) | (b << 32) | (c << 16) | d);
 }
+
+#[test]
+fn call_requirement_is_distinct_from_logical_allocation_and_computation() {
+    let detailed = driver("bundle_effect_requirements");
+    let bundle = driver("bundle_require_attributes");
+    let direct = driver("require_attributes");
+    let src = "#[require(call)] fn main()->u64{1}";
+    assert_eq!(read(&detailed, src), 262144);
+    assert_eq!(read(&bundle, src), 4);
+    assert_eq!(read(&direct, src), (2 << 56) | (10 << 36) | (14 << 18));
+    let src = "#[require_eliminated(call,no_alloc,computation,branch)] fn main()->u64{1}";
+    assert_eq!(read(&detailed, src), 262144 | 4 | 1 | 2);
+    assert_eq!(read(&bundle, src), 7);
+    let group = warning_driver(
+        "let r=optimization_group(&input,a);if r.code!=0{return 18446744073709551615;}return (r.warning_words<<40)|(r.hard<<20)|r.expected;",
+    );
+    let src = "#[require(call)] #[expect(call,no_alloc,call)] #[expect_eliminated(call)] fn main()->u64{1}";
+    assert_eq!(
+        read(&group, src),
+        (12 << 40) | (262144 << 20) | (262144 | 4)
+    );
+}

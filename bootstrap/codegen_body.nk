@@ -29,6 +29,7 @@ use bootstrap::semantic::CheckResult;
 use bootstrap::semantic::bundle_require_attributes;
 use bootstrap::semantic::OptimizationGroup;
 use bootstrap::semantic::optimization_group;
+use bootstrap::semantic::operation_mask as property_operation_mask;
 use bootstrap::semantic::ScalarConstant;
 use bootstrap::semantic::constant_unknown;
 use bootstrap::semantic::constant_literal;
@@ -198,7 +199,7 @@ fn emit_proven_root_node(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,local
         // Both kinds of assertion share one exact emitted range. Keep the
         // original six-word row format: only source operation bits occupy
         // the last word; module-wide absence is proved separately.
-        operation_mask=(group.hard|group.expected)&3;
+        operation_mask=property_operation_mask(group.hard|group.expected);
     }else{
         let required:CheckResult=bundle_require_attributes(&s,attrs);
         if required.code!=0{return required;}

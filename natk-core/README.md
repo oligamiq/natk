@@ -2075,3 +2075,33 @@ workspace/native tests, fmt, check, strict Clippy and diff verification
 passed. Tests include actual malformed compiler-owned provenance
 (operand-midpoint, source-attribute position, wrong callable ordinal)
 and backing capacity failures, which never publish warning or artifact.
+
+### Distinct final call-instruction evidence
+
+The existing provisional `call` property spelling now works in the
+self-host bundle compiler for pure whole functions, exact marked
+statement ranges, and the previously verified finite executable root.
+It has property bit 262144, distinct from logical allocation (bit 4),
+and maps to the independently decoded final operator fact 4 (direct
+Call). Proof rows still contain operator facts, not property masks.
+An actual direct Call is retained even when dynamic dispatch is
+structurally absent; a computation can remain with no Call. In the
+whole finite-root scope, real begin/resume protocol Calls are retained,
+while a pure selected Ready artifact containing no Call proves its
+absence. A source-local fused call interval outside that supported
+scope is not inferred from whole-root facts. This verifies absence
+of a machine Call, not elimination of the call's semantic computation
+or any external engine JIT action. Indirect dispatch stays excluded
+by the current admitted artifact shapes. The diagnostics transport
+accepts and names the new property, preserving the existing strict
+one-hot/status/range/source-order validation.
+
+Verified stage1/2/3 byte-identical at 266881 B, SHA-256
+d6ddc4e7533d1512b7e06d1ba003639f9db5de060ec0073e64001d364aa74015;
+55 positive and 26 negative fixtures repeat at all three stages.
+Actual pure 111 B artifact retains direct call warnings and reports
+unknown transitive branch; real Pending (146 B) retains call and
+suspension, with unknown host allocation; selected Ready (59 B)
+has no warnings. Each returns 42. All 436 workspace/native tests,
+fmt/check/strict Clippy and git diff checks passed, including
+actual diagnostic transport bounds and final Wasm opcode inspection.
