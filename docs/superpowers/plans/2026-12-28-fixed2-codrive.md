@@ -377,3 +377,15 @@ problem, not license to force extra frame/yield; design separate.
   two collapsible test scanner ifs. Equivalent let-chain style fix only;
   recheck affected native source/graph verifier plus workspace strict tools.
 - [x] Independent actual review/full regression/exact native fixedpoint/push.
+
+### R33 actual native direct graph scalar frame minimization
+
+- [x] Actual RED3 physical marker shape mismatch baseline5 vs4,
+  overwrite5 vs3, wide8 vs7; prior raw graph verifier pass.
+- [x] Actual suffix read-before-overwrite for dynamic eligible Copy scalar
+  old values, RHS before kill, conservative unknown paths; all owner/
+  aggregate exact lanes, fresh typed local and real prefix effects kept.
+- [x] Actual all4 targeted groups GREEN; baseline 2326→2324 B and marker
+  5→4; actual suffix read/overwrite and nested owner/capacity tests.
+  Both real wake paths and dynamic Ready unchanged; independent audit clean.
+- [x] Independent actual review/full regression/exact native fixedpoint/push.

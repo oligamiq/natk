@@ -3490,3 +3490,30 @@ real native direct async graph milestone, not full native source select2
 wrapper/general graph/parent/deadline/fairness/structural task metadata or
 native optimizer/Cross-WASI parity. Further state/suspend proofs require
 actual optimized graph bytes.
+
+### Native direct graph Copy capture liveness (R33)
+
+The native direct Co-Drive graph now removes a dynamic Copy scalar's old
+value from the physical continuation frame when actual flat suffix
+read-before-overwrite analysis proves no read. It recursively checks
+ordinary supported expressions (including actual nested call args),
+checks assignment RHS before any definite mutable scalar overwrite kill,
+and retains on unsupported/ambiguous paths. Eligible dynamic `u64` /
+`bool` only; all owner and aggregate lanes remain exact full captures,
+with prior immutable proven scalar rematerialization unchanged. An omitted
+old value gets a fresh typed resume local only after the actual physical
+parameter width is known; lexical identity and ordinary source checks
+remain authoritative. Prefix host observations and derived values are
+still executed; frame elimination does not claim opaque operation removal.
+
+Measured native baseline R32 2326 B -> R33 2324 B; actual marker/resume
+params 5 -> 4 `[i64 pair,i64 pool,i64 saved,i32 flag]`, dead host mask
+removed (one entire 64-bit saved lane). Actual suffix read of mask restores
+5 params; definite overwrite of old saved value reduces to3, RHS old
+saved read retains4. Real nested wide nonCopy owner captures every actual
+three lanes, preserves nonzero tags across real wait, and abandoned owner
+rejects. Seventeen dead dynamic Copy locals no longer exhaust fixed16
+capture budget; no added workers. Real pending Left1049/Right1106 and
+dynamic Ready1042 remain, exact native graph verification unchanged.
+No static host readiness/unused graph elimination/general wrapper/fair/
+parent/deadline native parity claim in this slice.

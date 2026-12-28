@@ -4137,3 +4137,189 @@ fn selfhost_codrive_graph_final_byte_verifier_rejects_tampered_physical_boundary
         "unexpected third export",
     );
 }
+// R33 actual native direct graph copy-capture liveness. Append after R32.
+fn r33_capture_profile(bytes: &[u8]) -> Vec<wasmparser::ValType> {
+    use wasmparser::{
+        Parser, Payload, TypeRef,
+        ValType::{I32, I64},
+    };
+    let mut types = Vec::new();
+    let mut funcs = Vec::new();
+    let mut marker = None;
+    let mut resume = None;
+    for p in Parser::new(0).parse_all(bytes) {
+        match p.unwrap() {
+            Payload::TypeSection(s) => {
+                for t in s.into_iter_err_on_gc_types() {
+                    types.push(t.unwrap());
+                }
+            }
+            Payload::ImportSection(s) => {
+                for i in s.into_imports() {
+                    let i = i.unwrap();
+                    let TypeRef::Func(t) = i.ty else {
+                        panic!("non-function import")
+                    };
+                    if i.module == "natk.codrive.test.graph.v1" {
+                        assert_eq!(i.name, "edge_0");
+                        assert!(marker.replace(t).is_none());
+                    }
+                    funcs.push(t);
+                }
+            }
+            Payload::FunctionSection(s) => {
+                for f in s {
+                    funcs.push(f.unwrap());
+                }
+            }
+            Payload::ExportSection(s) => {
+                for e in s {
+                    let e = e.unwrap();
+                    if e.name == "__natk_resume" {
+                        resume = Some(e.index);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let marker = &types[marker.unwrap() as usize];
+    let resume = &types[funcs[resume.unwrap() as usize] as usize];
+    assert_eq!(marker.results(), &[I64]);
+    assert_eq!(resume.results(), &[I32, I64]);
+    assert_eq!(marker.params(), resume.params());
+    marker.params().to_vec()
+}
+fn r33_publish(stage1: &Artifact, source: &str, expected: &[wasmparser::ValType]) -> Artifact {
+    let (status, bytes) = output(stage1, framed(source, &r32_modules(R32_ASYNC)));
+    assert_eq!(status, Value::U64(0), "{source}");
+    let bytes = bytes.expect("actual native graph publication");
+    wasmparser::Validator::new().validate_all(&bytes).unwrap();
+    assert_eq!(r33_capture_profile(&bytes), expected);
+    let artifact = natk_core::load_bootstrap_artifact(bytes).unwrap();
+    assert!(execute(&artifact, 1_000_000).is_err());
+    artifact
+}
+fn r33_wakes(a: &Artifact, left: u64, right: u64) {
+    use natk_core::{codrive::TestWake, execute_with_codrive_wake};
+    for (wake, want) in [(TestWake::Left, left), (TestWake::Right, right)] {
+        let (v, r) = execute_with_codrive_wake(a, 1_000_000, wake).unwrap();
+        assert_eq!(v, Value::U64(want));
+        assert_eq!(
+            (
+                r.pending,
+                r.workers_started,
+                r.registrations,
+                r.stop_requests,
+                r.resumes,
+                r.settled,
+                r.guest_start_returns,
+                r.guest_resume_calls
+            ),
+            (2, 2, 1, 1, 2, 2, 1, 1)
+        );
+    }
+}
+#[test]
+fn selfhost_codrive_graph_omits_dead_scalar_capture_but_retains_actual_host_observation() {
+    use wasmparser::ValType::{I32, I64};
+    let stage1 = compiler();
+    let source = r32_direct_source(true);
+    // R32 baseline had [pair,pool,mask,saved,flag]. The actual mask remains
+    // needed pre-await (guard and derived values), but not in resumed code.
+    let reduced = r33_publish(&stage1, &source, &[I64, I64, I64, I32]);
+    r33_wakes(&reduced, 1049, 1106);
+    let live = source.replace("adjust(saved,flag);", "adjust(saved,flag)+mask;");
+    assert_ne!(source, live);
+    let retained = r33_publish(&stage1, &live, &[I64, I64, I64, I64, I32]);
+    r33_wakes(&retained, 1049, 1106);
+    assert!(reduced.wasm().len() < retained.wasm().len());
+    let ready = r33_publish(&stage1, &r32_direct_source(false), &[I64, I64, I64, I32]);
+    let (v, r) = natk_core::execute_with_codrive_wake(
+        &ready,
+        1_000_000,
+        natk_core::codrive::TestWake::Right,
+    )
+    .unwrap();
+    assert_eq!(v, Value::U64(1042));
+    assert_eq!(
+        (
+            r.workers_started,
+            r.registrations,
+            r.guest_start_returns,
+            r.guest_resume_calls
+        ),
+        (0, 0, 1, 0)
+    );
+}
+#[test]
+fn selfhost_codrive_graph_scalar_old_value_dead_before_overwrite_but_rhs_reads_retained() {
+    use wasmparser::ValType::{I32, I64};
+    let stage1 = compiler();
+    let source = r32_direct_source(true).replace("let saved:u64", "let mut saved:u64");
+    let old_dead = source.replace(
+        "let p2:TestPair=await wait_owned(p);",
+        "let p2:TestPair=await wait_owned(p);saved=13;",
+    );
+    let old_live = source.replace(
+        "let p2:TestPair=await wait_owned(p);",
+        "let p2:TestPair=await wait_owned(p);saved=saved+6;",
+    );
+    assert_ne!(old_dead, source);
+    assert_ne!(old_live, source);
+    // One actual fresh local initialized by overwrite, versus a genuinely
+    // read old scalar on RHS. Same deterministic values distinguish proof
+    // of old value liveness, not result arithmetic.
+    let a = r33_publish(&stage1, &old_dead, &[I64, I64, I32]);
+    let b = r33_publish(&stage1, &old_live, &[I64, I64, I64, I32]);
+    r33_wakes(&a, 1055, 1112);
+    r33_wakes(&b, 1055, 1112);
+    let duplicate = source.replace(
+        "let p2:TestPair=await wait_owned(p);",
+        "let p2:TestPair=await wait_owned(p);let mask:u64=42;",
+    );
+    let (status, bytes) = output(&stage1, framed(&duplicate, &r32_modules(R32_ASYNC)));
+    assert_ne!(status, Value::U64(0));
+    assert!(
+        bytes.is_none(),
+        "same-scope duplicate must not be hidden by dead capture"
+    );
+}
+#[test]
+fn selfhost_codrive_graph_dead_copy_elision_preserves_complete_nested_owner_and_capacity() {
+    use wasmparser::ValType::{I32, I64};
+    let stage1 = compiler();
+    let source = r32_direct_source(true);
+    // A real wider nonCopy nominal value lives across the edge. Nonzero
+    // nested tags ensure loss/zero-fill of its complete lanes is observable.
+    let extra=source.replace("async fn main()->u64{",r#"
+#[noncopy]enum Extra{Empty,Held(u64)}
+#[noncopy]enum Wrapped{Empty,Held(Extra)}
+fn take_extra(x:Extra)->u64{match x{Extra::Empty=>{return 0;},Extra::Held(n)=>{return n;},}}
+fn take_wrap(x:Wrapped)->u64{match x{Wrapped::Empty=>{return 0;},Wrapped::Held(e)=>{return take_extra(e);},}}
+async fn main()->u64{"#)
+        .replace("let p2:TestPair=await wait_owned(p);","let extra:Wrapped=Wrapped::Held(Extra::Held(9));let p2:TestPair=await wait_owned(p);")
+        .replace("adjust(saved,flag);","adjust(saved,flag)+take_wrap(extra);");
+    assert_ne!(extra, source);
+    let a = r33_publish(&stage1, &extra, &[I64, I64, I64, I32, I64, I64, I64]);
+    r33_wakes(&a, 1058, 1115);
+    let lost = extra.replace("+take_wrap(extra)", "");
+    let (status, bytes) = output(&stage1, framed(&lost, &r32_modules(R32_ASYNC)));
+    assert_ne!(status, Value::U64(0));
+    assert!(
+        bytes.is_none(),
+        "unused nonCopy must not disappear from actual frame"
+    );
+
+    // Exceed R32's conservative frame budget entirely with dead dynamic
+    // scalar values. No fabricated third operation or extra host event.
+    let dead: String = (0..17)
+        .map(|i| format!("let dead{i}:u64=mask+{i};"))
+        .collect();
+    let expanded = source.replace(
+        "let p2:TestPair=await wait_owned(p);",
+        &format!("{dead}let p2:TestPair=await wait_owned(p);"),
+    );
+    let a = r33_publish(&stage1, &expanded, &[I64, I64, I64, I32]);
+    r33_wakes(&a, 1049, 1106);
+}

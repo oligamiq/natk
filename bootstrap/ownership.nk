@@ -99,6 +99,13 @@ pub fn remap_graph_index(b:&mut Block,row:u64,index:u64)->bool{
     return index!=missing()&&local_state(&b,row)==1&&local_mode(&b,row)==0&&!local_known(&b,row)&&change(&mut b,row,7,index);
 }
 
+// Graph builder only, after source old-value liveness proved no read
+// before definite overwrite/exit. Do not mark known, moved or Copy owner.
+pub fn evict_graph_dead_scalar(b:&mut Block,row:u64)->bool{
+    let ty:u64=local_type(&b,row);
+    return (ty==1||ty==2)&&local_state(&b,row)==1&&local_mode(&b,row)==0&&local_noncopy(&b,row)==0&&!local_known(&b,row)&&local_index(&b,row)!=missing()&&change(&mut b,row,7,missing());
+}
+
 // A proven immutable scalar retains its lexical identity and exact payload
 // across suspension without reserving an otherwise unused Wasm local.
 // Repeated virtualization is safe; ordinary physical remapping remains
