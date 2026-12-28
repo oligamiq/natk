@@ -275,7 +275,7 @@ fn unsupported_expect_scopes_reject_without_partial_report_or_artifact() {
     reject(&c, "#[expect(unrecognized)]fn main()->u64{42}", &[], 107);
     reject(
         &c,
-        "#[expect(computation)]fn f(x:u64)->u64{x+1}fn main()->u64{f(41)}",
+        "#[expect(computation)]async fn f(x:u64)->u64{return await test::pending_once(x+1);}async fn main()->u64{return await f(41);}",
         &[],
         107,
     );

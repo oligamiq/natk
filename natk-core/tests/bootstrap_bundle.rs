@@ -364,7 +364,7 @@ async fn main()->u64{return await step(41);}
     for bad in [
         source.replace("no_alloc", "call"),
         source.replace("no_alloc", "computation"),
-        source.replace("require(no_suspend", "expect(no_suspend"),
+        source.replace("require(no_suspend", "expect(unrecognized"),
         source.replace(
             "return await step(41)",
             "return await test::pending_once(42)",
@@ -2050,7 +2050,7 @@ fn selfhost_hard_operation_requirements_reject_retained_or_unsupported_evidence(
     assert!(bytes.is_none());
     for source in [
         "#[require(call)]fn main()->u64{42}",
-        "#[expect(computation)]fn helper()->u64{42}fn main()->u64{helper()}",
+        "#[expect(computation)]async fn helper()->u64{return await test::pending_once(42);}async fn main()->u64{return await helper();}",
         "#[require(unrecognized)]fn main()->u64{42}",
         "fn main()->u64{if true{#[require(computation)]let x:u64=42;}return 42;}",
         "#[require(computation)]async fn main()->u64{return await test::pending_once(42);}",

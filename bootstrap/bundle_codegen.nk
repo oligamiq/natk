@@ -151,7 +151,6 @@ fn main_index(s:&Input,sigs:&Block)->u64{
 // The ordinary closed target admits only Ready calls. A separate finite
 // terminal-effect plan is checked before ordinary emission.
 fn supported(s:&Input,symbols:&Block,sigs:&Block)->bool{
-    let root:u64=entry_owner(&s,&sigs);
     let mut i:u64=0;
     while i<record_count(&sigs){
         if record_field(&sigs,i,0)==1{
@@ -166,13 +165,8 @@ fn supported(s:&Input,symbols:&Block,sigs:&Block)->bool{
                     match attributes(&s,st,end){
                         Parsed::Ok(a)=>{
                             if a.count==0{return false;}
-                            if i==root{
-                                let group:OptimizationGroup=optimization_group(&s,a);
-                                if group.code!=0{return false;}
-                            }else{
-                                let checked:CheckResult=bundle_require_attributes(&s,a);
-                                if checked.code!=0{return false;}
-                            }
+                            let group:OptimizationGroup=optimization_group(&s,a);
+                            if group.code!=0{return false;}
                         },
                         Parsed::Err(e)=>{return false;},
                     }
@@ -206,7 +200,6 @@ fn supported(s:&Input,symbols:&Block,sigs:&Block)->bool{
 // is evidence. In the closed target there are no imported function indices.
 fn final_function_requirements(s:&Input,symbols:&Block,sigs:&Block,out:&Block)->u64{
     if host_count(&sigs)!=0{return 107;}
-    let root:u64=entry_owner(&s,&sigs);
     let mut i:u64=0;
     while i<record_count(&sigs){
         if record_field(&sigs,i,0)==1&&record_field(&sigs,i,10)==0{
@@ -217,16 +210,9 @@ fn final_function_requirements(s:&Input,symbols:&Block,sigs:&Block,out:&Block)->
                 match attributes(&s,start,end){
                     Parsed::Ok(a)=>{
                         if a.count==0{return pack_status(107,a.start,a.end);}
-                        let mut hard:u64=0;
-                        if i==root{
-                            let group:OptimizationGroup=optimization_group(&s,a);
-                            if group.code!=0{return pack_status(107,a.start,a.end);}
-                            hard=group.hard&3;
-                        }else{
-                            let required:CheckResult=bundle_require_attributes(&s,a);
-                            if required.code!=0{return pack_status(107,a.start,a.end);}
-                            hard=required.value;
-                        }
+                        let group:OptimizationGroup=optimization_group(&s,a);
+                        if group.code!=0{return pack_status(107,a.start,a.end);}
+                        let hard:u64=group.hard&3;
                         if hard!=0{
                             let index:u64=record_field(&sigs,i,11);
                             let retained:u64=function_operations(&out,index);
@@ -464,18 +450,29 @@ fn root_optimization(s:&Input,symbols:&Block,sigs:&Block)->OptimizationGroup{
     let root:u64=entry_owner(&s,&sigs);
     return function_optimization(&s,&symbols,&sigs,root);
 }
-fn warning_scope_status(s:&Input,symbols:&Block,sigs:&Block,root:OptimizationGroup)->u64{
-    if root.code!=0{return pack_status(107,root.start,root.end);}
-    if root.warning_words!=0&&host_count(&sigs)!=0{return pack_status(107,root.start,root.end);}
-    let root_owner:u64=entry_owner(&s,&sigs);let mut i:u64=0;
+// Resolver scans framed modules and their items in absolute source order;
+// signatures retain that row order even when Wasm indices are assigned.
+// Count maximum diagnostic backing across actual defined source functions.
+fn warning_catalog(s:&Input,symbols:&Block,sigs:&Block)->CheckResult{
+    let mut words:u64=0;let mut first:u64=0;let mut last:u64=0;
+    let mut previous:u64=0;let mut i:u64=0;
     while i<record_count(&sigs){
-        if i!=root_owner&&record_field(&sigs,i,0)==1&&record_field(&sigs,i,10)==0{
-            let other:OptimizationGroup=function_optimization(&s,&symbols,&sigs,i);
-            if other.warning_words!=0{return pack_status(107,other.start,other.end);}
+        if record_field(&sigs,i,0)==1&&record_field(&sigs,i,10)==0{
+            let group:OptimizationGroup=function_optimization(&s,&symbols,&sigs,i);
+            if group.code!=0{return CheckResult{code:2,start:group.start,end:group.end,value:0};}
+            if group.hard!=0||group.warning_words!=0{
+                if group.start<previous||group.end<=group.start{return CheckResult{code:2,start:group.start,end:group.end,value:0};}
+                previous=group.end;
+            }
+            if group.warning_words!=0{
+                if host_count(&sigs)!=0||words>missing()-group.warning_words{return CheckResult{code:2,start:group.start,end:group.end,value:0};}
+                if words==0{first=group.start;last=group.end;}
+                words=words+group.warning_words;
+            }
         }
         i=i+1;
     }
-    return 0;
+    return CheckResult{code:0,start:first,end:last,value:words};
 }
 // Detailed finite-effect assertions are admitted at exactly the executable
 // root source function, never a fused callee or statement subrange.
@@ -719,9 +716,8 @@ pub fn prepare_bundle(s:&Input,symbols:&mut Block,layout:&mut Block,sigs:&mut Bl
     if l.code!=0{return preparation(pack_status(130+l.code,l.start,l.end),0);}
     let sig:SignatureResult=collect(&s,&symbols,&layout,&mut sigs);
     if sig.code!=0{return preparation(pack_status(150+sig.code,sig.start,sig.end),0);}
-    let root:OptimizationGroup=root_optimization(&s,&symbols,&sigs);
-    let scope:u64=warning_scope_status(&s,&symbols,&sigs,root);
-    if scope!=0{return preparation(scope,0);}
+    let warnings:CheckResult=warning_catalog(&s,&symbols,&sigs);
+    if warnings.code!=0{return preparation(pack_status(107,warnings.start,warnings.end),0);}
     if !supported(&s,&symbols,&sigs){return preparation(101,0);}
     let n:u64=input_length(&s);let mut max_span:u64=0;let mut i:u64=0;
     while i<record_count(&sigs){
@@ -735,8 +731,8 @@ pub fn prepare_bundle(s:&Input,symbols:&mut Block,layout:&mut Block,sigs:&mut Bl
     if max_span==0{return preparation(100,0);}
     let evidence:CheckResult=statement_proof_words(&s,&symbols,&sigs);
     if evidence.code!=0{return preparation(pack_status(107,evidence.start,evidence.end),0);}
-    if root.warning_words!=0&&evidence.value!=0{return preparation(pack_status(107,root.start,root.end),0);}
-    return Prepared{code:0,body_span:max_span,proof_words:evidence.value,diagnostic_words:root.warning_words};
+    if warnings.value!=0&&evidence.value!=0{return preparation(pack_status(107,warnings.start,warnings.end),0);}
+    return Prepared{code:0,body_span:max_span,proof_words:evidence.value,diagnostic_words:warnings.value};
 }
 fn clear_scratch(b:&mut Block)->bool{
     match truncate(&mut b,0){Status::Ok=>{return true;},Status::Err(e)=>{return false;},}
@@ -755,8 +751,8 @@ pub fn compile_bundle(s:&Input,symbols:&mut Block,layout:&mut Block,sigs:&mut Bl
 struct Compilation{code:u64,closed_effect:u64}
 fn compiled(code:u64,closed_effect:bool)->Compilation{let mut kind:u64=0;if closed_effect{kind=1;}return Compilation{code:code,closed_effect:kind};}
 pub fn compile_prepared(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block)->u64{
-    let root:OptimizationGroup=root_optimization(&s,&symbols,&sigs);
-    if root.code!=0||root.warning_words!=0{return pack_status(107,root.start,root.end);}
+    let warnings:CheckResult=warning_catalog(&s,&symbols,&sigs);
+    if warnings.code!=0||warnings.value!=0{return pack_status(107,warnings.start,warnings.end);}
     let result:Compilation=compile_prepared_inner(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out);
     return result.code;
 }
@@ -776,6 +772,7 @@ fn expectation_status(bit:u64,retained:u64,closed_effect:bool)->u64{
     return 0;
 }
 fn collect_expectations(s:&Input,root:OptimizationGroup,retained:u64,closed_effect:bool,diagnostics:&mut Block)->u64{
+    let base:u64=length(&diagnostics);
     let mut pos:u64=root.start;let mut words:u64=0;
     while pos<root.end{
         let attr:OptimizationAttr=optimization_attribute(&s,pos,root.end);
@@ -796,33 +793,56 @@ fn collect_expectations(s:&Input,root:OptimizationGroup,retained:u64,closed_effe
         }
         pos=attr.end;
     }
-    if pos!=root.end||words!=root.warning_words||length(&diagnostics)>words{return pack_status(107,root.start,root.end);}
+    let end:u64=length(&diagnostics);
+    if pos!=root.end||words!=root.warning_words||end<base||end-base>words{return pack_status(107,root.start,root.end);}
     return 0;
 }
-// Diagnostics backing is explicitly reserved by the caller for this one
-// maximum-cardinality whole-root expectation group. Hard checks complete
-// first, so no warning rows can bypass a source or hard-proof failure.
+// Ordinary pure functions retain their stable actual Wasm ordinal. Walk
+// advisory groups in the same absolute source order as cataloging; the
+// runtime also independently validates the published row ordering.
+fn collect_function_expectations(s:&Input,symbols:&Block,sigs:&Block,out:&Block,diagnostics:&mut Block,warnings:CheckResult)->u64{
+    if host_count(&sigs)!=0{return pack_status(107,warnings.start,warnings.end);}
+    let mut planned:u64=0;let mut previous:u64=0;let mut i:u64=0;
+    while i<record_count(&sigs){
+        if record_field(&sigs,i,0)==1&&record_field(&sigs,i,10)==0{
+            let group:OptimizationGroup=function_optimization(&s,&symbols,&sigs,i);
+            if group.code!=0{return pack_status(107,group.start,group.end);}
+            if group.warning_words!=0{
+                if group.start<previous||group.end<=group.start||planned>warnings.value||group.warning_words>warnings.value-planned{return pack_status(107,group.start,group.end);}
+                previous=group.end;
+                let index:u64=record_field(&sigs,i,11);
+                let retained:u64=function_operations(&out,index);
+                let status:u64=collect_expectations(&s,group,retained,false,&mut diagnostics);
+                if status!=0{return status;}
+                planned=planned+group.warning_words;
+            }
+        }
+        i=i+1;
+    }
+    if planned!=warnings.value||length(&diagnostics)>planned{return pack_status(107,warnings.start,warnings.end);}
+    return 0;
+}
+// Diagnostics backing is explicitly reserved by the caller for the maximum
+// cardinality of all supported whole-function expectation groups. Hard
+// checks complete first, before any warning can be published.
 pub fn compile_prepared_with_diagnostics(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,diagnostics:&mut Block)->u64{
     if length(&diagnostics)!=0{return 100;}
-    let root:OptimizationGroup=root_optimization(&s,&symbols,&sigs);
-    let scope:u64=warning_scope_status(&s,&symbols,&sigs,root);
-    if scope!=0{return scope;}
-    if root.warning_words==0{return pack_status(107,root.start,root.end);}
+    let warnings:CheckResult=warning_catalog(&s,&symbols,&sigs);
+    if warnings.code!=0||warnings.value==0{return pack_status(107,warnings.start,warnings.end);}
     let evidence:CheckResult=statement_proof_words(&s,&symbols,&sigs);
     if evidence.code!=0{return pack_status(107,evidence.start,evidence.end);}
-    if evidence.value!=0{return pack_status(107,root.start,root.end);}
+    if evidence.value!=0{return pack_status(107,warnings.start,warnings.end);}
     let result:Compilation=compile_prepared_inner(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out);
     if result.code!=0{return result.code;}
-    let mut retained:u64=missing();
     if result.closed_effect!=0{
-        retained=closed_effect_operations(&out,&states);
-    }else{
-        // Ordinary non-fused pure source uses its stable actual Wasm index;
-        // no other sibling function can supply evidence for this scope.
-        let index:u64=main_index(&s,&sigs);
-        if index!=missing(){retained=function_operations(&out,index);}
+        // A finite fused closure still only admits the executable root's
+        // whole-function attribute, enforced before emission.
+        let root:OptimizationGroup=root_optimization(&s,&symbols,&sigs);
+        if root.code!=0||root.warning_words!=warnings.value{return pack_status(107,warnings.start,warnings.end);}
+        let retained:u64=closed_effect_operations(&out,&states);
+        return collect_expectations(&s,root,retained,true,&mut diagnostics);
     }
-    return collect_expectations(&s,root,retained,result.closed_effect!=0,&mut diagnostics);
+    return collect_function_expectations(&s,&symbols,&sigs,&out,&mut diagnostics,warnings);
 }
 fn compile_prepared_inner(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block)->Compilation{
     if length(&symbols)==0||length(&sigs)==0||length(&locals)!=0||length(&states)!=0||length(&decls)!=0||length(&code)!=0||length(&out)!=0{return compiled(100,false);}
@@ -892,8 +912,8 @@ fn compile_prepared_inner(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,loca
 // code generation is admitted on this exact root-statement proof path.
 pub fn compile_prepared_with_proofs(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,proofs:&mut Block)->u64{
     if length(&symbols)==0||length(&sigs)==0||length(&locals)!=0||length(&states)!=0||length(&decls)!=0||length(&code)!=0||length(&out)!=0||length(&proofs)!=0||host_count(&sigs)!=0{return 107;}
-    let root:OptimizationGroup=root_optimization(&s,&symbols,&sigs);
-    if root.code!=0||root.warning_words!=0{return pack_status(107,root.start,root.end);}
+    let warnings:CheckResult=warning_catalog(&s,&symbols,&sigs);
+    if warnings.code!=0||warnings.value!=0{return pack_status(107,warnings.start,warnings.end);}
     let evidence:CheckResult=statement_proof_words(&s,&symbols,&sigs);
     if evidence.code!=0||evidence.value==0{return pack_status(107,evidence.start,evidence.end);}
     if !emit_header(&s,&layout,&sigs,&mut out){return 102;}

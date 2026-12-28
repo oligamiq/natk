@@ -2007,15 +2007,20 @@ artifact. The ordinary compiler artifact remains a standard Wasm byte
 publication independent of any report, and a successful warning-bearing
 result still has compile status zero.
 
-The supported scope here is the whole source root of an ordinary pure
-module or the previously certified finite effect/named-root closure.
-For ordinary pure root function evidence, a retained direct call is
+The supported scope includes every whole source-defined function
+in an ordinary pure module bundle and the previously certified finite
+effect/named-root closure's executable root. The pure-function path
+uses each actual defined body's stable Wasm ordinal; no sibling body
+supplies evidence for another function. A retained direct call is
 computation and unknown transitive branch evidence, not a fabricated
-branch-elimination proof. Selected pure Ready, actual real Pending,
-and physical/opaque host distinctions remain exact. Unsupported
-nonroot expectation scopes and the combination of root expectation
-and statement proof backing explicitly reject in this stage; they are
-not silently dropped.
+branch-elimination proof. Diagnostics aggregate the exact maximum
+cardinality across all defined functions and preserve absolute framed
+source order even when module imports name a different order. All
+hard requirements succeed before any warning is collected. Selected
+pure Ready, actual real Pending, and physical/opaque host distinctions
+remain exact. Nonroot expectation scopes in a fused finite effect
+closure and mixed function expectation/statement proof backing still
+reject explicitly; they are not silently dropped.
 
 Verified self-host evidence: stage1/2/3 are byte-identical 261760 B,
 SHA-256 df03aab7deface67e401b4ea63ad24162e5121cdae4d7129af6e41234a353cd5.
@@ -2026,3 +2031,14 @@ and retained suspension at bytes 4..34 and emits a 146 B module
 returning 42. A verified expectation emits no warning (59 B).
 The workspace and five native-target checks passed (415 tests total),
 including artifact validation, exact stderr checks, and strict Clippy.
+
+Ordinary-function scope extension evidence: stage1/2/3 match at
+262330 B, SHA-256 f848fe15fcccaf92675691e7996ec730f9a321a3c166cc13210464f370a48fa9.
+All 48 successful and 21 rejected fixtures repeat identically across
+the three stages; 158 B pure-function and 164 B multi-module warning
+fixtures both execute to 42 with identical exact stderr ranges.
+422 workspace/native tests passed: two obsolete nonroot-rejection
+negative fixtures were updated to unsupported finite-effect/unknown
+property cases and individually reran successfully; all other
+workspace tests and five native tests passed, and fmt/check/Clippy
+are clean.
