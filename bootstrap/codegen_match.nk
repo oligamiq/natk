@@ -44,7 +44,7 @@ fn ok(v:u64)->CheckResult{return CheckResult{code:0,start:0,end:0,value:v};}
 fn err(c:u64,a:u64,b:u64)->CheckResult{return CheckResult{code:c,start:a,end:b,value:0};}
 fn owner_error(r:OwnerResult)->CheckResult{return err(r.code+200,r.start,r.end);}
 
-pub fn emit_match(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,owner:u64,base:u64,decl_start:u64,n:SyntaxNode,scope:u64,depth:u64,loop_depth:u64)->CheckResult{
+pub fn emit_match(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,owner:u64,base:u64,decl_start:u64,n:SyntaxNode,scope:u64,depth:u64,loop_depth:u64,ordinary:bool)->CheckResult{
     let typed:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&locals,owner,n.name_start,n.name_end,0);
     if typed.code!=0{return typed;}
     let ty:u64=typed.value;
@@ -53,7 +53,7 @@ pub fn emit_match(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut 
     if count==0||count>64{return err(2,n.start,n.end);}
     let target:u64=fresh(&layout,&mut decls,base,decl_start,ty);
     if target==missing(){return err(11,n.start,n.end);}
-    if !emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,decl_start,n.name_start,n.name_end,ty)||!store(&layout,&mut code,target,ty){return err(100,n.name_start,n.name_end);}
+    if !emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,decl_start,n.name_start,n.name_end,ty,ordinary)||!store(&layout,&mut code,target,ty){return err(100,n.name_start,n.name_end);}
     let entry:OwnerResult=snapshot(&locals,&mut states);
     if entry.code!=0{return owner_error(entry);}
     let sc:u64=function_scope(&sigs,owner);
@@ -105,7 +105,7 @@ pub fn emit_match(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut 
         }
         match block(&s,token_span(after).end,n.body_end){
             Parsed::Ok(arm)=>{
-                let result:CheckResult=emit_block(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,decl_start,arm.start,arm.end,scope+1,depth+2,loop_depth,false);
+                let result:CheckResult=emit_block(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,decl_start,arm.start,arm.end,scope+1,depth+2,loop_depth,false,ordinary);
                 if result.code!=0{return result;}
                 if result.value==0{
                     if reachable==missing(){

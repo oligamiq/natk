@@ -2163,3 +2163,41 @@ call became an independently reverified positive and the negative
 was replaced by a genuinely unspecialized parameterized call.
 All others passed in the initial full run; updated execution tests
 (10/10), native tests and strict Clippy/fmt checks passed freshly.
+
+### Ordinary explicit-await Ready call constantization
+
+The self-host ordinary pure lowering path extends the same narrow
+closed scalar return proof to an actual explicit `await` of a
+resolved zero-argument asynchronous callable. The complete source
+callee must be a single typed closed nontrapping u64/bool
+tail/return, with no nested await/call or ownership/host effect.
+The original await's lowering still occurs before replacing the
+fresh emitted call suffix with a typed constant. Caller syntax,
+cold-call semantics, callee type/ownership checks and every
+independent defined body remain mandatory.
+
+An explicit ordinary-mode value travels through expression,
+argument, statement, block, match, and proof lowering, and is
+false at all finite dedicated Pending/named/slice/choice/sequence
+emitters. The separately checked pure-callable registry excludes
+backing imports even in ordinary lowering. This prevents a new
+Ready optimization from bypassing an exact real-interest ABI
+or its source validation. Parameterized and multi-statement Ready
+calls, recursive or trapping callees, and backing calls retain
+their prior behavior. The existing truly Pending host begin/resume
+calls are not treated as optimized-away source awaits.
+
+The same source `async fn main()->u64{await answer()}async fn
+answer()->u64{6*7}` produced 73 B before and after; the caller's
+actual Call became `i64.const 42`, both bodies remained independently
+defined, and both artifacts validated/ran to 42. The backing input
+example was separately compiled with the previous stage3 and
+current compiler, retaining real host calls and returning 294
+for explicit input `abc`.
+
+Verified stage1/2/3 byte-identical 268996 B SHA-256
+930000482ef6cedd8d893bad2da65d95ddb8a35b1e87647f6e884b8e712fbca1;
+61 positive and 30 negative fixtures repeat across the three stages.
+Actual Ready tail/import/Bool artifacts (73/83/93 B) return 42.
+All 449 workspace/native tests, fmt/check/strict Clippy and diff
+verification passed.

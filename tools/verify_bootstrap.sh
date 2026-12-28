@@ -115,6 +115,11 @@ write("expect_call_ready", "#[expect(call,no_alloc,no_suspend,dynamic_dispatch)]
 write("closed_call_tail", "#[require(call,computation,branch)]fn main()->u64{answer()}fn answer()->u64{6*7}")
 write("closed_call_import", "use dep::answer as a;fn main()->u64{#[require(call,computation)]let n:u64=a();return n;}", [("dep","pub fn answer()->u64{return 42;}")])
 write("closed_call_bool", "fn flag()->bool{(true&&false)||!false}fn main()->u64{#[require(call)]let p:bool=flag();if p{return 42;}else{return 0;}}")
+write("closed_ready_tail", "#[require(call,computation,no_suspend)]async fn main()->u64{await answer()}async fn answer()->u64{6*7}")
+write("closed_ready_import", "use dep::answer as a;async fn main()->u64{#[require(call,computation,no_suspend)]let n:u64=await a();return n;}", [("dep","pub async fn answer()->u64{return 42;}")])
+write("closed_ready_bool", "async fn flag()->bool{(true&&false)||!false}async fn main()->u64{#[require(call,no_suspend)]let p:bool=await flag();if p{return 42;}else{return 0;}}")
+write("invalid_closed_ready_trap", "async fn trap()->u64{1/0}#[require(call)]async fn main()->u64{await trap()}")
+write("invalid_closed_ready_callee", "async fn bad()->u64{true}#[require(call)]async fn main()->u64{await bad()}")
 write("invalid_closed_call_trap", "fn trap()->u64{1/0}#[require(call)]fn main()->u64{trap()}")
 write("invalid_closed_call_callee", "fn bad()->u64{true}#[require(call)]fn main()->u64{bad()}")
 write("invalid_require_call_pending", "#[require(call)]async fn main()->u64{return await test::pending_once(42);}")
@@ -149,7 +154,7 @@ write("input", "use std::io::input::Input;use std::io::input::Open;use std::io::
 PY
 q="$d/samples"
 for n in 1 2 3; do
-    for sample in arith nominal borrow publish input ready_async async_input terminal_pending terminal_pending_tail pending_slice pending_overwrite pending_sequence pending_sequence_tail pending_remat pending_remat_sequence pending_slotless pending_slotless_mixed choice_ready choice_pending choice_both named_tail named_tail_import named_single named_multi named_choice_pending named_choice_ready known_choice_pending known_choice_ready known_named_ready known_resumed_ready known_resumed_pending known_resumed_named required_effect_ready required_effect_pending required_effect_resumed expect_warning expect_pending expect_verified expect_function_scope expect_function_modules expect_statement_scope expect_statement_modules expect_statement_verified call_required expect_call_pure expect_call_pending expect_call_ready closed_call_tail closed_call_import closed_call_bool fold_ops fold_scoped fold_if stmt_fold stmt_return immutable_fold immutable_shadow immutable_branch; do
+    for sample in arith nominal borrow publish input ready_async async_input terminal_pending terminal_pending_tail pending_slice pending_overwrite pending_sequence pending_sequence_tail pending_remat pending_remat_sequence pending_slotless pending_slotless_mixed choice_ready choice_pending choice_both named_tail named_tail_import named_single named_multi named_choice_pending named_choice_ready known_choice_pending known_choice_ready known_named_ready known_resumed_ready known_resumed_pending known_resumed_named required_effect_ready required_effect_pending required_effect_resumed expect_warning expect_pending expect_verified expect_function_scope expect_function_modules expect_statement_scope expect_statement_modules expect_statement_verified call_required expect_call_pure expect_call_pending expect_call_ready closed_call_tail closed_call_import closed_call_bool closed_ready_tail closed_ready_import closed_ready_bool fold_ops fold_scoped fold_if stmt_fold stmt_return immutable_fold immutable_shadow immutable_branch; do
         if [[ $sample == expect_* ]]; then
             "$runner" --run-wasm "$d/stage$n.wasm" --input-file "$q/$sample.nkb" \
                 --arena-words 131072 --fuel 500000000 --output-file "$q/$sample.stage$n.wasm" \
@@ -218,7 +223,7 @@ for n in 1 2 3; do
                 [[ $(wasmtime run "$q/$sample.stage$n.wasm") == 42 ]]
                 [[ ! -s "$q/$sample.stage$n.warnings" ]]
                 ;;
-            call_required|closed_call_tail|closed_call_import|closed_call_bool) [[ $(wasmtime run "$q/$sample.stage$n.wasm") == 42 ]] ;;
+            call_required|closed_call_tail|closed_call_import|closed_call_bool|closed_ready_tail|closed_ready_import|closed_ready_bool) [[ $(wasmtime run "$q/$sample.stage$n.wasm") == 42 ]] ;;
             expect_call_pure)
                 [[ $(wasmtime run "$q/$sample.stage$n.wasm") == 42 ]]
                 [[ $(grep -c '^warning: optimization expectation call retained at source bytes ' "$q/$sample.stage$n.warnings") == 2 ]]
@@ -249,7 +254,7 @@ for n in 1 2 3; do
         esac
         echo "stage$n $sample verified"
     done
-    for invalid in invalid invalid_pending invalid_pending_sync invalid_pending_require invalid_implicit invalid_sync_await invalid_require_call invalid_require_computation invalid_require_branch_call invalid_require_branch_dynamic invalid_stmt_computation invalid_stmt_branch_call invalid_immutable_trap invalid_choice_dead_arm invalid_resumed_choice_dead_arm invalid_effect_save invalid_effect_alloc invalid_effect_dynamic_branch invalid_expect_hard invalid_expect_function_hard invalid_expect_function_effect invalid_expect_statement_nested invalid_expect_statement_hard invalid_expect_statement_effect invalid_require_call_pending invalid_require_call_statement invalid_closed_call_trap invalid_closed_call_callee; do
+    for invalid in invalid invalid_pending invalid_pending_sync invalid_pending_require invalid_implicit invalid_sync_await invalid_require_call invalid_require_computation invalid_require_branch_call invalid_require_branch_dynamic invalid_stmt_computation invalid_stmt_branch_call invalid_immutable_trap invalid_choice_dead_arm invalid_resumed_choice_dead_arm invalid_effect_save invalid_effect_alloc invalid_effect_dynamic_branch invalid_expect_hard invalid_expect_function_hard invalid_expect_function_effect invalid_expect_statement_nested invalid_expect_statement_hard invalid_expect_statement_effect invalid_require_call_pending invalid_require_call_statement invalid_closed_call_trap invalid_closed_call_callee invalid_closed_ready_trap invalid_closed_ready_callee; do
         if "$runner" --run-wasm "$d/stage$n.wasm" --input-file "$q/$invalid.nkb" \
                 --arena-words 131072 --fuel 500000000 --output-file "$q/$invalid.stage$n.wasm"; then
             echo "$invalid source unexpectedly succeeded" >&2

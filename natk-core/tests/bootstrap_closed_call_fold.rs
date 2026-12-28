@@ -343,7 +343,7 @@ fn trapping_and_nonclosed_calls_are_not_constantized() {
     let source = "fn main()->u64{f(42)}fn f(n:u64)->u64{n}";
     let bytes = compile_case(&c, source, &[], 42, 0, &[]);
     assert_eq!(call_count(&bytes), 1);
-    let source = "async fn main()->u64{return await f();}async fn f()->u64{42}";
+    let source = "async fn main()->u64{return await f();}async fn f()->u64{let n:u64=42;return n;}";
     let bytes = compile_case(&c, source, &[], 42, 0, &[]);
     assert_eq!(call_count(&bytes), 1);
     reject(
