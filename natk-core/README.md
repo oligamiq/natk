@@ -3678,3 +3678,20 @@ ordinary2152/2154 B, mandatory unused imports still present; hard proof
 and advisory exact rows/unchanged bytes validated. Reachable host helpers,
 overbound3192B and actual graph negative tests, raw backward call,
 literal immediate0x10, recursive closure and invalid index cases pass.
+
+### Whole dead Copy nominal frame omission (R41)
+
+Complete bounded Copy struct/enum values may be omitted from native
+suspension frames when their old value is not read before whole
+overwrite or scope exit. Every actual struct literal RHS is scanned;
+partial writes and unknown shapes conservatively retain full value
+(and any other candidates whose old-value proof is unknown). New full
+typed slots are supplied when overwritten, stale known nominal tag
+metadata is cleared, source initializer computation and required
+effects are preserved. This applies to direct and actual named Match
+caller frames, never partial nonCopy owners. Actual 4-lane compact
+vs 6-lane retained complete struct/enum, conservative partial case
+7 lanes including mask, real both wakes and raw decoded host-observation
+wrapper call retained even with dead enum. Nine dead Copy two-lane
+structs recover frame capacity; complete nested nonCopy 3 lanes remain
+in seven-lane frame and lost owner is rejected.

@@ -6832,3 +6832,176 @@ fn native_codrive_hostless_decoder_follows_actual_backward_calls_and_not_immedia
     bad[at + 1] = 127;
     assert!(!r31_prove(&verifier, &bad));
 }
+// R41: bounded whole Copy nominal old-value elision, never an owner lane.
+fn r41_copy_source(source: &str, initial: &str, suffix: &str, needle: &str) -> String {
+    source
+        .replace(
+            "async fn main()->u64{",
+            r#"
+#[copy]struct Saved{x:u64,y:u64}
+enum Tag{Empty,Number(u64)}
+fn make_saved(x:u64)->Saved{return Saved{x:x,y:x+2};}
+fn sum_saved(v:Saved)->u64{return v.x+v.y;}
+fn sum_tag(v:Tag)->u64{match v{Tag::Empty=>{return 0;},Tag::Number(x)=>{return x;},}}
+async fn main()->u64{"#,
+        )
+        .replace(needle, &format!("{initial}{needle}{suffix}"))
+}
+#[test]
+fn selfhost_codrive_graph_elides_whole_copy_struct_old_value_but_not_reads() {
+    use wasmparser::ValType::{I32, I64};
+    let c = compiler();
+    let source = r32_direct_source(true);
+    let needle = "let p2:TestPair=await wait_owned(p);";
+    let initial = "let mut boxy:Saved=make_saved(mask+9);";
+    let dead = r41_copy_source(&source, initial, "", needle);
+    let whole = r41_copy_source(&source, initial, "boxy=Saved{x:9,y:11};", needle)
+        .replace("adjust(saved,flag);", "adjust(saved,flag)+sum_saved(boxy);");
+    let rhs = r41_copy_source(&source, initial, "boxy=Saved{x:boxy.x,y:11};", needle)
+        .replace("adjust(saved,flag);", "adjust(saved,flag)+sum_saved(boxy);");
+    let partial = r41_copy_source(&source, initial, "boxy.x=9;", needle)
+        .replace("adjust(saved,flag);", "adjust(saved,flag)+sum_saved(boxy);");
+    let read = r41_copy_source(&source, initial, "", needle)
+        .replace("adjust(saved,flag);", "adjust(saved,flag)+boxy.x+boxy.y;");
+    let ordinary_rhs = r41_copy_source(&source, initial, "boxy=make_saved(9);", needle)
+        .replace("adjust(saved,flag);", "adjust(saved,flag)+sum_saved(boxy);");
+    let compact = [I64, I64, I64, I32];
+    let retained = [I64, I64, I64, I32, I64, I64];
+    let a = r33_publish(&c, &dead, &compact);
+    r33_wakes(&a, 1049, 1106);
+    for s in [&whole, &ordinary_rhs] {
+        let a = r33_publish(&c, s, &compact);
+        r33_wakes(&a, 1069, 1126);
+    }
+    for s in [&rhs, &read] {
+        let a = r33_publish(&c, s, &retained);
+        r33_wakes(&a, 1069, 1126);
+    }
+    // The existing unsupported partial-write path conservatively keeps
+    // every old candidate, including mask, not just the full struct.
+    let a = r33_publish(&c, &partial, &[I64, I64, I64, I64, I32, I64, I64]);
+    r33_wakes(&a, 1069, 1126);
+    // Whole overwriting a live immutable value is still a source error.
+    let immutable = whole.replace("let mut boxy:Saved", "let boxy:Saved");
+    let (status, bytes) = output(&c, framed(&immutable, &r32_modules(R32_ASYNC)));
+    assert_ne!(status, Value::U64(0));
+    assert!(bytes.is_none());
+}
+
+#[test]
+fn selfhost_codrive_graph_elides_copy_enum_and_keeps_initial_host_effect_in_named_match() {
+    use wasmparser::ValType::{I32, I64};
+    let c = compiler();
+    let source = r37b_source(true, true);
+    let needle = "let selected:SelectStep=await choose_selection(p);";
+    // This actual initializer observes the pair through the validated host
+    // contract. Removing its dead local lanes must not erase the host call.
+    let initial = "let mut tag:Tag=Tag::Number(observe_pair(&mut p)+9);";
+    let dead = r41_copy_source(&source, initial, "", needle);
+    let whole = r41_copy_source(&source, initial, "tag=Tag::Number(9);", needle)
+        .replace("adjust(saved,flag);", "adjust(saved,flag)+sum_tag(tag);");
+    let live = r41_copy_source(&source, initial, "", needle)
+        .replace("adjust(saved,flag);", "adjust(saved,flag)+sum_tag(tag);");
+    let compact = [I64, I64, I64, I32];
+    let retained = [I64, I64, I64, I32, I64, I64];
+    let modules = r37b_modules(R30_STD_SELECT, R37B_SELECT_ASYNC);
+    let publish = |s: &str, frame: &[wasmparser::ValType]| {
+        let (status, bytes) = output(&c, framed(s, &modules));
+        assert_eq!(status, Value::U64(0), "{s}");
+        let bytes = bytes.unwrap();
+        assert_eq!(r33_capture_profile(&bytes), frame);
+        natk_core::load_bootstrap_artifact(bytes).unwrap()
+    };
+    let a = publish(&dead, &compact);
+    r33_wakes(&a, 1049, 1106);
+    for (s, frame) in [(&whole, compact.as_slice()), (&live, retained.as_slice())] {
+        let a = publish(s, frame);
+        r33_wakes(&a, 1058, 1115);
+    }
+    // The original root also observes pair once for saved/flag. Compare
+    // actual calls in _start, not a synthetic counter or source spelling.
+    fn root_observes(bytes: &[u8]) -> usize {
+        use wasmparser::{Operator, Parser, Payload};
+        let mut imported = 0u32;
+        let mut observe = None;
+        let mut start = None;
+        let mut bodies = Vec::<Vec<u32>>::new();
+        for p in Parser::new(0).parse_all(bytes) {
+            match p.unwrap() {
+                Payload::ImportSection(s) => {
+                    for i in s.into_imports() {
+                        let i = i.unwrap();
+                        if i.name == "pair_observe" {
+                            observe = Some(imported);
+                        }
+                        imported += 1;
+                    }
+                }
+                Payload::ExportSection(s) => {
+                    for e in s {
+                        let e = e.unwrap();
+                        if e.name == "_start" {
+                            start = Some(e.index);
+                        }
+                    }
+                }
+                Payload::CodeSectionEntry(b) => {
+                    let mut calls = Vec::new();
+                    for op in b.get_operators_reader().unwrap() {
+                        if let Operator::Call { function_index } = op.unwrap() {
+                            calls.push(function_index);
+                        }
+                    }
+                    bodies.push(calls);
+                }
+                _ => {}
+            }
+        }
+        let observe = observe.unwrap();
+        let root = &bodies[(start.unwrap() - imported) as usize];
+        // The actual source ordinary observe_pair wrapper itself calls
+        // the raw import. Identify the wrapper by decoded body, not name.
+        root.iter()
+            .filter(|&&target| {
+                target == observe
+                    || target >= imported && bodies[(target - imported) as usize].contains(&observe)
+            })
+            .count()
+    }
+    let baseline = publish(&source, &compact);
+    assert_eq!(root_observes(a.wasm()), root_observes(baseline.wasm()) + 1);
+    // Mutable overwritten enum cannot inherit the old immutable tag metadata;
+    // actual selected new tag is observable after a real suspension.
+    let changed = whole.replace("tag=Tag::Number(9);", "tag=Tag::Empty;");
+    let a = publish(&changed, &compact);
+    r33_wakes(&a, 1049, 1106);
+}
+
+#[test]
+fn selfhost_codrive_graph_copy_aggregate_capacity_and_noncopied_owner_guard() {
+    use wasmparser::ValType::{I32, I64};
+    let c = compiler();
+    let source = r32_direct_source(true);
+    let needle = "let p2:TestPair=await wait_owned(p);";
+    let dead: String = (0..9)
+        .map(|i| format!("let dead{i}:Saved=make_saved(mask+{i});"))
+        .collect();
+    let expanded = r41_copy_source(&source, &dead, "", needle);
+    let a = r33_publish(&c, &expanded, &[I64, I64, I64, I32]);
+    r33_wakes(&a, 1049, 1106);
+    // A live nested nonCopy value cannot be evicted lane-by-lane, or
+    // treated as a dead Copy aggregate even when apparently unused.
+    let owned=expanded.replace("async fn main()->u64{",r#"
+#[noncopy]enum Guard{Empty,Owned(u64)}
+#[noncopy]enum NestedGuard{Empty,Owned(Guard)}
+fn settle_guard(g:NestedGuard)->u64{match g{NestedGuard::Empty=>{return 0;},NestedGuard::Owned(x)=>{match x{Guard::Empty=>{return 0;},Guard::Owned(v)=>{return v;},}},}}
+async fn main()->u64{"#)
+        .replace(needle,&format!("let guard:NestedGuard=NestedGuard::Owned(Guard::Owned(9));{needle}"))
+        .replace("adjust(saved,flag);","adjust(saved,flag)+settle_guard(guard);");
+    let a = r33_publish(&c, &owned, &[I64, I64, I64, I32, I64, I64, I64]);
+    r33_wakes(&a, 1058, 1115);
+    let lost = owned.replace("+settle_guard(guard)", "");
+    let (status, bytes) = output(&c, framed(&lost, &r32_modules(R32_ASYNC)));
+    assert_ne!(status, Value::U64(0));
+    assert!(bytes.is_none());
+}

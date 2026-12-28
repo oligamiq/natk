@@ -501,3 +501,17 @@ problem, not license to force extra frame/yield; design separate.
   host and overbound3192B, graph both wakes, exact hard/advisory.
   Independent actual audit and strict focused Clippy clean.
 - [x] Independent actual review/full regression/exact native fixedpoint/push.
+
+### R41 whole dead Copy nominal frame omission
+
+- [x] Actual RED3 shape/capacity positives.
+- [x] Whole Copy bounded struct/enum old-value liveness, literal RHS scan,
+  fresh typed slots, clear stale known tag; nonCopy full ownership and
+  actual initializer effects retained.
+- [x] Actual GREEN3. Initial fixture partial-write expected6 corrected to
+  conservative actual7 incl mask; actual root calls ordinary source
+  observe wrapper, verified decoded wrapper body instead of raw import
+  direct call. No compiler fix after GREEN candidate. Actual compact4/
+  live6/full nested nonCopy7/capacity, both wakes/owner negatives.
+  Independent actual audit and strict focused Clippy clean.
+- [x] Independent actual review/full regression/exact native fixedpoint/push.

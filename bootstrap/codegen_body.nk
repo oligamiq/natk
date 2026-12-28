@@ -73,7 +73,7 @@ use bootstrap::ownership::mark_local_nominal;
 use bootstrap::ownership::local_noncopy;
 use bootstrap::ownership::remap_copy_index;
 use bootstrap::ownership::remap_graph_index;
-use bootstrap::ownership::evict_graph_dead_scalar;
+use bootstrap::ownership::evict_graph_dead_copy;
 use bootstrap::ownership::use_value;
 use bootstrap::ownership::virtualize_copy_index;
 use bootstrap::ownership::bind_local;
@@ -1514,8 +1514,35 @@ fn graph_reads_expr(s:&Input,locals:&Block,row:u64,n:ExprNode)->bool{
         }
         return false;
     }
-    // Aggregate initializers, residual propagation and new expression kinds
-    // remain conservative. No inferred transitive function semantics.
+    if n.kind==13{
+        // A source struct literal evaluates field RHS expressions, not
+        // field identifiers. Check every actual parsed RHS; unsupported
+        // or malformed syntax cannot establish old-value absence.
+        let mut p:u64=n.right_start;let mut i:u64=0;
+        while i<n.arity{
+            let field:Token=next(&s,p);let fs:Span=token_span(field);
+            let colon:Token=next(&s,fs.end);let cs:Span=token_span(colon);
+            if !identity(field)||symbol(&s,colon)!=58||cs.end<=p||cs.end>n.right_end{return true;}
+            match expression(&s,cs.end,1,n.right_end){
+                Parse::Ok(arg)=>{
+                    if arg.end<=cs.end||arg.end>n.right_end||graph_reads_expr(&s,&locals,row,arg){return true;}
+                    let sep:Token=next(&s,arg.end);let sp:Span=token_span(sep);
+                    if i+1<n.arity{
+                        if symbol(&s,sep)!=44||sp.end<=p||sp.end>n.right_end{return true;}
+                        p=sp.end;
+                    }else if symbol(&s,sep)==44{
+                        let close:Token=next(&s,sp.end);
+                        if symbol(&s,close)!=125||token_span(close).start!=n.right_end{return true;}
+                    }else if symbol(&s,sep)!=125||sp.start!=n.right_end{return true;}
+                },
+                Parse::Err(e)=>{return true;},
+            }
+            i=i+1;
+        }
+        return false;
+    }
+    // Residual propagation and new expression kinds remain conservative.
+    // No inferred transitive function semantics.
     return true;
 }
 fn graph_copy_live(s:&Input,locals:&Block,row:u64,start:u64,end:u64)->bool{
@@ -1539,8 +1566,8 @@ fn graph_copy_live(s:&Input,locals:&Block,row:u64,start:u64,end:u64)->bool{
                         Parse::Ok(lhs)=>{
                             if lhs.kind!=3{return true;}
                             if find_local(&s,&locals,lhs.start,lhs.end)==row{
-                                // The ordinary scalar assignment checker
-                                // must still accept this complete overwrite.
+                                // The ordinary assignment checker must still
+                                // accept this entire typed overwrite.
                                 return local_mutable(&locals,row)!=1;
                             }
                         },
@@ -1616,6 +1643,14 @@ fn graph_match_wrapper(s:&Input,layout:&Block,sigs:&Block,wrapper:u64,root:u64,p
 }
 // Caller remains physically in the root local slots for Ready arms;
 // classify exactly which old values cross into the shared suffix.
+// Only scalar Copy or complete bounded nominal Copy aggregates.
+// String/other primitive representations and all nonCopy owners remain
+// outside this new aggregate-elision subset.
+fn graph_copy_slot(layout:&Block,ty:u64)->bool{
+    if ty==1||ty==2{return true;}
+    let kind:u64=type_kind(&layout,ty);let width:u64=type_lanes(&layout,ty);
+    return (kind==3||kind==4)&&!type_noncopy(&layout,ty)&&width!=0&&width<=16;
+}
 fn graph_caller_shape(s:&Input,layout:&Block,locals:&mut Block,start:u64,end:u64)->u64{
     let mut row:u64=0;let mut width:u64=0;let mut mask:u64=0;
     while row<local_count(&locals){
@@ -1624,7 +1659,7 @@ fn graph_caller_shape(s:&Input,layout:&Block,locals:&mut Block,start:u64,end:u64
             if local_mode(&locals,row)!=0{return missing();}
             let ty:u64=local_type(&locals,row);
             if local_known(&locals,row){if !virtualize_copy_index(&mut locals,row){return missing();}}
-            else if (ty==1||ty==2)&&local_noncopy(&locals,row)==0&&!graph_copy_live(&s,&locals,row,start,end){if !evict_graph_dead_scalar(&mut locals,row){return missing();}}
+            else if graph_copy_slot(&layout,ty)&&local_noncopy(&locals,row)==0&&!graph_copy_live(&s,&locals,row,start,end){if !evict_graph_dead_copy(&mut locals,row){return missing();}}
             else{
                 let n:u64=type_lanes(&layout,ty);
                 if n==0||n>16-width||local_index(&locals,row)==missing(){return missing();}
@@ -1652,7 +1687,7 @@ fn graph_load_caller(layout:&Block,states:&Block,code:&mut Block,frame:u64,shape
             let owned:u64=graph_snapshot_field(&states,frame,row,8);
             if graph_snapshot_field(&states,frame,row,4)!=0{return false;}
             if index==missing(){
-                if owned!=0||(ty!=1&&ty!=2){return false;}
+                if owned!=0||!graph_copy_slot(&layout,ty){return false;}
             }else{
                 let n:u64=type_lanes(&layout,ty);
                 if n==0||n>16-width{return false;}
@@ -1691,7 +1726,7 @@ fn graph_remap_caller(layout:&Block,locals:&mut Block,decls:&mut Block,result_wi
             let ty:u64=local_type(&locals,row);let index:u64=local_index(&locals,row);
             if index==missing(){
                 if !local_known(&locals,row){
-                    if local_noncopy(&locals,row)!=0||(ty!=1&&ty!=2){return false;}
+                    if local_noncopy(&locals,row)!=0||!graph_copy_slot(&layout,ty){return false;}
                     let fresh_index:u64=fresh(&layout,&mut decls,result_width+(shape&255),ds,ty);
                     if fresh_index==missing()||!remap_graph_index(&mut locals,row,fresh_index){return false;}
                 }
@@ -1987,8 +2022,8 @@ pub fn prepare_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,l
     let moved:OwnerResult=use_value(&mut locals,pair_row);
     if moved.code!=0{return graph_body_error(owner_error(moved));}
     if pair_index==missing()||!byte(&mut code,65)||!byte(&mut code,1)||!local_get(&mut code,pair_index){return graph_bad(101,split.start,split.end);}
-    // All live owner/aggregate lanes transfer in full. Known immutable
-    // scalars rematerialize; dynamic scalar Copy values are captured only
+    // Every live owner/aggregate transfers all its lanes. Known immutable
+    // scalars rematerialize; whole Copy values are captured only
     // when their old value may reach a read on the supported flat suffix.
     // Moved/inactive rows are never resurrected.
     // Remap only after writing each old local index. The first incoming
@@ -2002,8 +2037,8 @@ pub fn prepare_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,l
             let index:u64=local_index(&locals,row);
             if local_known(&locals,row){
                 if !virtualize_copy_index(&mut locals,row){return graph_bad(11,split.start,split.end);}
-            }else if (ty==1||ty==2)&&local_noncopy(&locals,row)==0&&!graph_copy_live(&s,&locals,row,split.end,end){
-                if !evict_graph_dead_scalar(&mut locals,row){return graph_bad(11,split.start,split.end);}
+            }else if graph_copy_slot(&layout,ty)&&local_noncopy(&locals,row)==0&&!graph_copy_live(&s,&locals,row,split.end,end){
+                if !evict_graph_dead_copy(&mut locals,row){return graph_bad(11,split.start,split.end);}
             }else{
                 let lanes:u64=type_lanes(&layout,ty);
                 if lanes==0||lanes>16-width||index==missing(){return graph_bad(11,split.start,split.end);}
@@ -2056,14 +2091,14 @@ pub fn prepare_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,l
         if restored.code!=0{return graph_body_error(owner_error(restored));}
     }
     let suffix_decl:u64=length(&decls);let suffix_code:u64=length(&code);
-    // Dead old scalar slots survive as lexical identities. A fresh typed
-    // local (not a capture) allows the ordinary suffix to assign them; the
+    // Dead old Copy slots survive as lexical identities. A fresh full
+    // typed local vector (not a capture) allows the ordinary suffix to assign them; the
     // old-value liveness proof guarantees no preceding observable read.
     row=0;
     while row<local_count(&locals){
         if local_state(&locals,row)==1&&local_index(&locals,row)==missing()&&!local_known(&locals,row){
             let ty:u64=local_type(&locals,row);
-            if (ty!=1&&ty!=2)||local_noncopy(&locals,row)!=0{return graph_bad(11,split.start,split.end);}
+            if !graph_copy_slot(&layout,ty)||local_noncopy(&locals,row)!=0{return graph_bad(11,split.start,split.end);}
             let fresh_index:u64=fresh(&layout,&mut decls,1+width,suffix_decl,ty);
             if fresh_index==missing()||!remap_graph_index(&mut locals,row,fresh_index){return graph_bad(11,split.start,split.end);}
         }

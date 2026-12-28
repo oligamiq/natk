@@ -100,10 +100,17 @@ pub fn remap_graph_index(b:&mut Block,row:u64,index:u64)->bool{
 }
 
 // Graph builder only, after source old-value liveness proved no read
-// before definite overwrite/exit. Do not mark known, moved or Copy owner.
+// before definite whole overwrite/exit. This is complete Copy value
+// eviction, never a partial lane/owner transfer. Compiler caller verifies
+// the concrete bounded Copy layout. Retire stale nominal-tag metadata too.
+pub fn evict_graph_dead_copy(b:&mut Block,row:u64)->bool{
+    let ty:u64=local_type(&b,row);
+    if ty==0||ty==3||ty==missing()||local_state(&b,row)!=1||local_mode(&b,row)!=0||local_noncopy(&b,row)!=0||local_known(&b,row)||local_index(&b,row)==missing(){return false;}
+    return change(&mut b,row,9,0)&&change(&mut b,row,10,0)&&change(&mut b,row,7,missing());
+}
 pub fn evict_graph_dead_scalar(b:&mut Block,row:u64)->bool{
     let ty:u64=local_type(&b,row);
-    return (ty==1||ty==2)&&local_state(&b,row)==1&&local_mode(&b,row)==0&&local_noncopy(&b,row)==0&&!local_known(&b,row)&&local_index(&b,row)!=missing()&&change(&mut b,row,7,missing());
+    return (ty==1||ty==2)&&evict_graph_dead_copy(&mut b,row);
 }
 
 // A proven immutable scalar retains its lexical identity and exact payload
