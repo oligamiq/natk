@@ -236,3 +236,16 @@ problem, not license to force extra frame/yield; design separate.
 - [x] Seven focused source tests and actual CLI/raw reload fast2800B 10148,
   settled3043B 20007. Independent actual diff review clean.
 - [x] Independent actual review/full regression/fixedpoint/push.
+
+### R25 in-flight by-value owner before call transfer
+
+- [x] Actual RED ordinary stage0 accepted earlier linear owner argument
+  followed by later `?` early Return, both pure nominal and real TestOp;
+  two failing test groups, three control groups passed.
+- [x] Separate in-flight by-value owner count, nested call preserves
+  enclosing count until actual invocation; `?` rejects abandonment,
+  borrowed owner transfer tracking unchanged.
+- [x] Actual GREEN five test groups incl pure nested/multiple/temp/dead,
+  real worker accounting and raw reload; no generalized MustSettle claim.
+- [x] Independent actual review/full regression/exact native fixedpoint/push.
+- [ ] Separate Natk-written bootstrap actual RED before parity change.

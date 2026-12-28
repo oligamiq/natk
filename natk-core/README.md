@@ -3231,3 +3231,22 @@ completion with no registration but still legally transfers through one
 physical marker/resume; not yet eliminated for that direct call. No
 native Co-Drive graph parity, WASI multi-I/O, production memory/timer
 provider, or general structural MustSettle claim.
+
+### In-flight by-value ownership during argument evaluation (R25)
+
+A moved lexical binding does not prove that its by-value owner has reached
+the callee. For `sink(owner, fail()?)`, the owner can still be on the
+operand stack while the later argument emits early Return. The prior
+stage0 compiler accepted this for a synthetic nonCopy enum and a real
+`TestOp` even though the callee was never entered. The stage0 emitter now
+tracks by-value nonCopy arguments in flight until the actual call;
+completed nested calls restore exactly the enclosing outstanding count.
+`?` cannot abandon any such operand, independently of borrowed-owner
+roundtrip checks. Explicit error matching/accounting, actual completed
+transfers, and nested successful arguments remain legal. Tests cover
+named/temporary/multiple/nested and dead-source cases, loan distinction,
+actual worker rejection, and actual explicit reaping on normal/error
+paths (stop0, resume1, settle1). This is a foundational ownership-safety
+slice, not a generalized structural MustSettle implementation. The
+Natk-written bootstrap emitter's equivalent path requires independent
+actual parity verification; no native parity claim is implied.

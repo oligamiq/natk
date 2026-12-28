@@ -529,6 +529,10 @@ struct Body<'src, 'sig> {
     locals: Vec<ValType>,
     params: u32,
     returned_owners: Vec<(u32, ScalarType)>,
+    // By-value nonCopy operands already evaluated but not yet transferred
+    // to a callee. Lexical moved=true is insufficient before actual Call.
+    // Keep this separate from borrowed owner roundtrip transfers.
+    active_owned_args: usize,
     active_transfers: usize,
     is_async: bool,
     awaiting_call: bool,
@@ -569,6 +573,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
             locals: Vec::new(),
             params: 0,
             returned_owners: Vec::new(),
+            active_owned_args: 0,
             active_transfers: 0,
             is_async: false,
             awaiting_call: false,
@@ -1216,6 +1221,12 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 let (enum_ty, _, error, payload) = self.try_info(operand)?;
                 self.expr(operand, Some(enum_ty))?;
                 self.no_live_owned(node.span)?;
+                if self.active_owned_args != 0 {
+                    return fail(
+                        node.span,
+                        "? cannot abandon an in-flight by-value owner argument",
+                    );
+                }
                 if self.active_transfers != 0 {
                     return fail(node.span, "? cannot abandon a transferred owner");
                 }
@@ -1261,6 +1272,10 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 if sig.parameters.len() != arguments.len() {
                     return fail(node.span, "wrong argument count");
                 }
+                // Each nested argument call may settle its own operands, but
+                // may neither erase nor claim the enclosing call's pending
+                // ownership. Only this actual call transfers this batch.
+                let outer_owned_args = self.active_owned_args;
                 let mut returned = Vec::new();
                 for ((arg, arg_ty), mode) in arguments.iter().zip(&sig.parameters).zip(&sig.refs) {
                     if let Some(mutable) = mode {
@@ -1290,9 +1305,13 @@ impl<'src, 'sig> Body<'src, 'sig> {
                         returned.push((name, b));
                     } else {
                         self.expr(arg, Some(*arg_ty))?;
+                        if self.noncopy(*arg_ty) {
+                            self.active_owned_args += 1;
+                        }
                     }
                 }
                 self.push(I::Call(sig.index));
+                self.active_owned_args = outer_owned_args;
                 for (name, b) in returned.into_iter().rev() {
                     self.store(b.index, b.ty);
                     self.set_moved(name, false);
