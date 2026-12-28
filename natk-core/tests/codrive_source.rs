@@ -1219,3 +1219,308 @@ fn terminal_select_capture_respects_nested_shadow_and_owned_pool() {
         &[V::I64, V::I64, V::I64]
     );
 }
+// Append after R7 source fixtures. Register std::task::select2_async with
+// the source file in STANDARD_MODULES before running.
+#[test]
+fn named_async_select_composes_caller_and_callee_ownership_frames() {
+    let source = standard_async_select_match(true, true);
+    let (prefix, _) = source.split_once("async fn main()->u64{").unwrap();
+    let source = format!(
+        "{prefix}{}",
+        r#"
+use std::task::select2_async::select2 as select_owned;
+fn settle_selection(selected:SelectStep,pool:TestPool,offset:u64)->u64{
+    match selected{
+        SelectStep::Left(w)=>{return settle_winner(w)+finish(pool)+offset;},
+        SelectStep::Right(w)=>{return settle_winner(w)+finish(pool)+offset;},
+        SelectStep::NeedWait(p)=>{return pending(p)+finish(pool)+offset;},
+        SelectStep::Refused(p)=>{return pending(p)+finish(pool)+offset;},
+    }
+}
+async fn main()->u64{
+    let mut pool:TestPool=acquire_pool();
+    let a:TestOp=acquire_op(&mut pool,true,42);
+    let b:TestOp=acquire_op(&mut pool,true,99);
+    let mut p:TestPair=pair(a,b);
+    let mut mask:u64=7;
+    let offset:u64=35;
+    let selected:SelectStep=await select_owned(p);
+    return settle_selection(selected,pool,offset+mask);
+}
+"#
+    );
+    for (source, side, expected, counts) in [
+        (
+            source.clone(),
+            natk_core::codrive::TestWake::Left,
+            1084,
+            (1, 1, 1),
+        ),
+        (
+            source.clone(),
+            natk_core::codrive::TestWake::Right,
+            1141,
+            (1, 1, 1),
+        ),
+        (
+            source.replace(
+                "acquire_op(&mut pool,true,42)",
+                "acquire_op(&mut pool,false,42)",
+            ),
+            natk_core::codrive::TestWake::Right,
+            1084,
+            (1, 0, 0),
+        ),
+    ] {
+        let a = compile(&source).unwrap();
+        let b = load_bootstrap_artifact(a.wasm().to_vec()).unwrap();
+        for artifact in [&a, &b] {
+            let (v, r) = natk_core::execute_with_codrive_wake(artifact, 1_000_000, side).unwrap();
+            assert_eq!(v, Value::U64(expected));
+            assert_eq!(
+                (r.guest_start_returns, r.guest_resume_calls, r.registrations),
+                counts
+            );
+        }
+    }
+    assert!(
+        compile(&source.replace(
+            "let selected:SelectStep=await select_owned(p);",
+            "let select_owned:u64=0;let selected:SelectStep=await select_owned(p);"
+        ))
+        .is_err()
+    );
+    assert!(compile(&format!("{source}\nasync fn unused()->u64{{return 42;}}")).is_err());
+    assert!(
+        compile(&source.replace(
+            "return settle_selection(selected,pool,offset+mask);",
+            "return 0;"
+        ))
+        .is_err()
+    );
+    assert!(
+        compile(&source.replace(
+            "return settle_selection(selected,pool,offset+mask);",
+            "return settle_selection(selected,pool,offset+true);"
+        ))
+        .is_err()
+    );
+}
+
+#[test]
+fn known_nominal_argument_elides_named_async_helper_wait_after_real_owner_evaluation() {
+    let sample = standard_async_select_match(false, true);
+    let (prefix, _) = sample.split_once("async fn main()->u64{").unwrap();
+    let source = format!(
+        "{prefix}{}",
+        r#"
+async fn classify(step:SelectStep)->SelectStep{
+    match step{
+        SelectStep::Left(w)=>{return SelectStep::Left(w);},
+        SelectStep::Right(w)=>{return SelectStep::Right(w);},
+        SelectStep::Refused(p)=>{return SelectStep::Refused(p);},
+        SelectStep::NeedWait(p)=>{let resumed:TestPair=await wait_owned_pair(p);return SelectStep::NeedWait(resumed);},
+    }
+}
+fn settle_selection(selected:SelectStep,pool:TestPool,offset:u64)->u64{
+    match selected{
+        SelectStep::Left(w)=>{return settle_winner(w)+finish(pool)+offset;},
+        SelectStep::Right(w)=>{return settle_winner(w)+finish(pool)+offset;},
+        SelectStep::NeedWait(p)=>{return pending(p)+finish(pool)+offset;},
+        SelectStep::Refused(p)=>{return pending(p)+finish(pool)+offset;},
+    }
+}
+async fn main()->u64{
+    let mut pool:TestPool=acquire_pool();
+    let a:TestOp=acquire_op(&mut pool,false,42);
+    let b:TestOp=acquire_op(&mut pool,true,99);
+    let mut p:TestPair=pair(a,b);
+    advance_pair(&mut p,false);
+    let w:TestWinner=finish_pair(p,false);
+    let selected:SelectStep=await classify(SelectStep::Left(w));
+    return settle_selection(selected,pool,7);
+}
+"#
+    );
+    let a = compile(&source).unwrap();
+    let mut imports = Vec::new();
+    let mut exports = Vec::new();
+    for payload in Parser::new(0).parse_all(a.wasm()) {
+        match payload.unwrap() {
+            Payload::ImportSection(s) => imports.extend(s.into_imports().map(|i| i.unwrap().name)),
+            Payload::ExportSection(s) => exports.extend(s.into_iter().map(|e| e.unwrap().name)),
+            _ => {}
+        }
+    }
+    assert_eq!(exports, ["_start"]);
+    assert!(!imports.contains(&"pair_wait_async"));
+    let b = load_bootstrap_artifact(a.wasm().to_vec()).unwrap();
+    for artifact in [&a, &b] {
+        let (v, r) = execute_with_codrive_report(artifact, 1_000_000).unwrap();
+        assert_eq!(v, Value::U64(1049));
+        assert_eq!(
+            (
+                r.ready,
+                r.workers_started,
+                r.registrations,
+                r.guest_start_returns,
+                r.guest_resume_calls
+            ),
+            (1, 0, 0, 0, 0)
+        );
+    }
+    let baseline = compile(&source.replace(
+        "let selected:SelectStep=await classify(SelectStep::Left(w));",
+        "let mut step:SelectStep=SelectStep::Left(w);let selected:SelectStep=await classify(step);",
+    ))
+    .unwrap();
+    assert!(baseline.wasm().len() > a.wasm().len());
+    let (v, r) = execute_with_codrive_report(&baseline, 1_000_000).unwrap();
+    assert_eq!(v, Value::U64(1049));
+    assert_eq!(
+        (r.guest_start_returns, r.guest_resume_calls, r.registrations),
+        (1, 0, 0)
+    );
+    assert!(
+        compile(&source.replace(
+            "return SelectStep::NeedWait(resumed);",
+            "return SelectStep::NeedWait(p);"
+        ))
+        .is_err()
+    );
+    assert!(
+        compile(&source.replace(
+            "return SelectStep::NeedWait(resumed);",
+            "return SelectStep::Left(resumed);"
+        ))
+        .is_err()
+    );
+}
+
+#[test]
+fn named_async_frames_isolate_same_local_name_and_transfer_both_live_values() {
+    let sample = standard_async_select_match(true, true);
+    let (prefix, _) = sample.split_once("async fn main()->u64{").unwrap();
+    let source = format!(
+        "{prefix}{}",
+        r#"
+fn observe_checked(p:TestPair,mask:u64)->SelectStep{
+    let mut p:TestPair=p;
+    if mask!=1{return SelectStep::Refused(p);}
+    let m:u64=observe_pair(&mut p);
+    if (m&1)==1{return SelectStep::Left(finish_pair(p,false));}
+    if (m&2)==2{return SelectStep::Right(finish_pair(p,true));}
+    return SelectStep::NeedWait(p);
+}
+async fn choose_local(p:TestPair,seed:u64)->SelectStep{
+    let mut mask:u64=1;
+    match select2_step(p){
+        SelectStep::Left(w)=>{return SelectStep::Left(w);},
+        SelectStep::Right(w)=>{return SelectStep::Right(w);},
+        SelectStep::Refused(p)=>{return SelectStep::Refused(p);},
+        SelectStep::NeedWait(p)=>{let resumed:TestPair=await wait_owned_pair(p);return observe_checked(resumed,mask|seed);},
+    }
+}
+fn settle_selection(selected:SelectStep,pool:TestPool,offset:u64)->u64{
+    match selected{
+        SelectStep::Left(w)=>{return settle_winner(w)+finish(pool)+offset;},
+        SelectStep::Right(w)=>{return settle_winner(w)+finish(pool)+offset;},
+        SelectStep::NeedWait(p)=>{return pending(p)+finish(pool)+offset;},
+        SelectStep::Refused(p)=>{return pending(p)+finish(pool)+offset;},
+    }
+}
+async fn main()->u64{
+    let mut pool:TestPool=acquire_pool();
+    let a:TestOp=acquire_op(&mut pool,true,42);
+    let b:TestOp=acquire_op(&mut pool,true,99);
+    let p:TestPair=pair(a,b);
+    let mut mask:u64=7;
+    let seed:u64=0;
+    let selected:SelectStep=await choose_local(p,seed);
+    return settle_selection(selected,pool,mask);
+}
+"#
+    );
+    let a = compile(&source).unwrap();
+    let (v, r) =
+        natk_core::execute_with_codrive_wake(&a, 1_000_000, natk_core::codrive::TestWake::Left)
+            .unwrap();
+    assert_eq!(v, Value::U64(1049));
+    assert_eq!(r.guest_resume_calls, 1);
+    let mut types = Vec::new();
+    let mut imports = 0;
+    let mut funcs = Vec::new();
+    let mut resume = None;
+    for item in Parser::new(0).parse_all(a.wasm()) {
+        match item.unwrap() {
+            Payload::TypeSection(s) => {
+                types.extend(s.into_iter_err_on_gc_types().map(Result::unwrap))
+            }
+            Payload::ImportSection(s) => imports = s.count(),
+            Payload::FunctionSection(s) => funcs.extend(s.into_iter().map(Result::unwrap)),
+            Payload::ExportSection(s) => {
+                for e in s {
+                    let e = e.unwrap();
+                    if e.name == "__natk_resume" {
+                        resume = Some(e.index);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    use wasmparser::ValType as V;
+    assert_eq!(
+        types[funcs[(resume.unwrap() - imports) as usize] as usize].params(),
+        &[V::I64, V::I64, V::I64, V::I64]
+    );
+    assert!(
+        compile(&source.replace("let mut mask:u64=1;", "")).is_err(),
+        "callee cannot capture caller's lexical mask"
+    );
+}
+
+#[test]
+fn composed_match_scrutinee_cannot_early_return_past_caller_suffix() {
+    let sample = standard_async_select_match(true, true);
+    let (prefix, _) = sample.split_once("async fn main()->u64{").unwrap();
+    let source = format!(
+        "{prefix}{}",
+        r#"
+#[try(Good,Bad)]enum R{Good(u64),Bad(u64)}
+enum Branch{A(u64),B}
+fn check()->R{return R::Bad(7);}
+fn decode(r:R)->u64{match r{R::Good(n)=>{return n;},R::Bad(n)=>{return n;},}}
+async fn try_case()->R{
+    match Branch::A(check()?){
+        Branch::A(n)=>{return R::Good(n);},
+        Branch::B=>{
+            let mut pool:TestPool=acquire_pool();
+            let a:TestOp=acquire_op(&mut pool,true,42);
+            let b:TestOp=acquire_op(&mut pool,true,99);
+            let mut p:TestPair=pair(a,b);
+            advance_pair(&mut p,false);
+            advance_pair(&mut p,true);
+            let resumed:TestPair=await wait_owned_pair(p);
+            return R::Good(select_observed(resumed,pool));
+        },
+    }
+}
+async fn main()->u64{let r:R=await try_case();return decode(r)+100;}
+"#
+    );
+    match compile(&source) {
+        Ok(a) => {
+            let result = execute_with_codrive_report(&a, 1_000_000).map(|x| x.0);
+            panic!(
+                "unsupported early callee result was emitted; actual result {result:?}, source requires U64(107)"
+            );
+        }
+        Err(errors) => assert!(
+            errors.iter().any(|e| e
+                .message
+                .contains("unsupported early result or effect in composed match scrutinee")),
+            "{errors:?}"
+        ),
+    }
+}

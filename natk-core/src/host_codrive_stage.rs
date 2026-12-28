@@ -260,6 +260,20 @@ pub(super) fn lower<'src, 'sig>(
         .transpose()?
         .unwrap_or(ScalarType::Unit);
     require_type(f.body.span, result, ScalarType::U64)?;
+    let named = named_boundary(&f.body.value, authority, ready_functions);
+    let helpers = ready_functions
+        .values()
+        .filter(|h| h.is_async && h.name.value != f.name.value)
+        .count();
+    if named.is_some() && helpers != 1 || named.is_none() && helpers != 0 {
+        return fail(
+            f.body.span,
+            "bounded Co-Drive composition requires exactly its one used named async helper",
+        );
+    }
+    if let Some(at) = named {
+        return lower_composed(f, sigs, enums, ready_functions, authority, at);
+    }
     let mut start = Body::new(sigs, enums, Some(result));
     start.folded_scalars = Some(HashMap::new());
     start.folded_nominals = Some(HashMap::new());
@@ -412,6 +426,639 @@ pub(super) fn lower<'src, 'sig>(
         let code = std::mem::take(&mut start.code);
         let origins = std::mem::take(&mut start.origins);
         for (i, id) in code.into_iter().zip(origins) {
+            if matches!(i, I::Return) && id != split.return_origin {
+                start.push(I::LocalSet(out));
+                start.push(I::I32Const(0));
+                start.push(I::LocalGet(out));
+                for ty in &split.lanes {
+                    match ty {
+                        ValType::I64 => start.push(I::I64Const(0)),
+                        ValType::I32 => start.push(I::I32Const(0)),
+                        _ => unreachable!(),
+                    }
+                }
+            }
+            start.code.push(i);
+            start.origins.push(id);
+        }
+        Ok(Stages {
+            start: start.finish(),
+            resume: Some(split.resume),
+            lanes: split.lanes,
+        })
+    } else {
+        Ok(Stages {
+            start: start.finish(),
+            resume: None,
+            lanes: vec![],
+        })
+    }
+}
+
+// One ordinary named helper's lexical frame and its caller continuation.
+// Neither frame is in the other's source name lookup chain.
+type Scopes<'src> = Vec<HashMap<&'src str, Binding>>;
+struct Caller<'a, 'src> {
+    scopes: Scopes<'src>,
+    suffix: &'a [Spanned<Statement<'src>>],
+    tail: Option<&'a Spanned<Expr<'src>>>,
+    name: &'a Spanned<&'src str>,
+    mutable: bool,
+    ty: ScalarType,
+}
+fn named_boundary<'src>(
+    block: &Block<'src>,
+    authority: &str,
+    functions: &HashMap<&'src str, &Function<'src>>,
+) -> Option<usize> {
+    block.statements.iter().enumerate().find_map(|(i, s)| {
+        let Statement::Let { value, .. } = &s.value else {
+            return None;
+        };
+        let Expr::Call { callee, .. } = &awaited_operand(value)?.value else {
+            return None;
+        };
+        let Expr::Name(name) = callee.value else {
+            return None;
+        };
+        (name != authority && functions.get(name).is_some_and(|f| f.is_async)).then_some(i)
+    })
+}
+// Straight-line region with a typed result; no return instruction is emitted
+// until the caller has actually completed. Reject earlier returns/Try paths.
+fn region_value<'src>(
+    body: &mut Body<'src, '_>,
+    statements: &[Spanned<Statement<'src>>],
+    tail: Option<&Spanned<Expr<'src>>>,
+    ty: ScalarType,
+    span: Span,
+) -> CResult<()> {
+    let (prefix_stmts, value) = if let Some(tail) = tail {
+        (statements, tail)
+    } else {
+        let Some((last, prefix)) = statements.split_last() else {
+            return fail(span, "region requires typed result");
+        };
+        let Statement::Return(Some(value)) = &last.value else {
+            return fail(last.span, "region requires terminal return");
+        };
+        (prefix, value)
+    };
+    prefix(body, prefix_stmts)?;
+    let first = body.code.len();
+    body.expr(value, Some(ty))?;
+    if body.code[first..].iter().any(|i| matches!(i, I::Return))
+        || body.active_transfers != 0
+        || !body.unresolved_pending.is_empty()
+        || !body.assertions.is_empty()
+    {
+        return fail(
+            value.span,
+            "unsupported return/loan/effect in composed region",
+        );
+    }
+    body.no_live_owned(value.span)
+}
+fn finish_caller<'src>(
+    body: &mut Body<'src, '_>,
+    caller: &Caller<'_, 'src>,
+    scopes: Scopes<'src>,
+    span: Span,
+) -> CResult<usize> {
+    // Callee result already on stack, complete its lexical ownership first.
+    let local = body.fresh_local(caller.ty);
+    body.store(local, caller.ty);
+    let saved = std::mem::replace(&mut body.scopes, scopes);
+    let old_result = body.result;
+    body.result = Some(ScalarType::U64);
+    body.bind(
+        caller.name,
+        Binding {
+            index: local,
+            ty: caller.ty,
+            mutable: caller.mutable,
+            moved: false,
+            borrowed: None,
+        },
+    )?;
+    region_value(body, caller.suffix, caller.tail, ScalarType::U64, span)?;
+    let origin = body.next_origin;
+    body.push(I::Return);
+    body.scopes = saved;
+    body.result = old_result;
+    Ok(origin)
+}
+type FrameBinding<'src> = (usize, &'src str, Binding, bool);
+// Capture a lexical frame using its own suffix demand. NonCopy authorities
+// are always captured, independent of scalar demand or lexical shadowing.
+fn frame_bindings<'src>(scopes: &Scopes<'src>) -> Vec<FrameBinding<'src>> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (level, scope) in scopes.iter().enumerate().rev() {
+        for (&n, &b) in scope {
+            out.push((level, n, b, seen.insert(n)));
+        }
+    }
+    out.sort_unstable_by_key(|(level, n, b, _)| (b.index, *level, *n));
+    out
+}
+fn capture_frame<'src>(
+    start: &mut Body<'src, '_>,
+    bindings: &[FrameBinding<'src>],
+    live: &liveness::Live<'src>,
+    lanes: &mut Vec<ValType>,
+    captures: &mut HashMap<u32, u32>,
+    remat: &mut HashMap<u32, optimization::Constant>,
+    span: Span,
+) -> CResult<()> {
+    for &(_, n, b, visible) in bindings {
+        if b.borrowed.is_some() {
+            return fail(span, "borrowed authority crossing composed Co-Drive await");
+        }
+        if b.moved {
+            continue;
+        }
+        let wanted = if start.noncopy(b.ty) {
+            (0..b.ty.layout().len() as u32).collect()
+        } else if visible {
+            live.lanes(n, b.ty, start.enums)
+        } else {
+            vec![]
+        };
+        if wanted.is_empty() {
+            continue;
+        }
+        if !b.mutable
+            && let Some(value) = start
+                .folded_scalars
+                .as_ref()
+                .and_then(|m| m.get(&b.index))
+                .copied()
+        {
+            remat.insert(b.index, value);
+            continue;
+        }
+        for lane in wanted {
+            if lanes.len() == 16 {
+                return fail(span, "composed Co-Drive await exceeds 16 live lanes");
+            }
+            let index = b.index + lane;
+            let param = 1 + lanes.len() as u32;
+            if captures.insert(index, param).is_some() {
+                return fail(span, "duplicate captured lane");
+            }
+            lanes.push(b.ty.layout()[lane as usize]);
+            start.push(I::LocalGet(index));
+        }
+    }
+    Ok(())
+}
+fn restore_frame<'src>(
+    resume: &mut Body<'src, '_>,
+    start: &Body<'src, '_>,
+    depth: usize,
+    bindings: Vec<FrameBinding<'src>>,
+    captures: &HashMap<u32, u32>,
+    remat: &HashMap<u32, optimization::Constant>,
+) -> Scopes<'src> {
+    let mut scopes = vec![HashMap::new(); depth];
+    for (level, n, mut b, _) in bindings {
+        let old = b.index;
+        let width = b.ty.layout().len() as u32;
+        if let Some(first) = captures.get(&old).copied().filter(|&first| {
+            (0..width).all(|lane| captures.get(&(old + lane)) == Some(&(first + lane)))
+        }) {
+            b.index = first;
+        } else {
+            b.index = resume.fresh_local(b.ty);
+            if let Some(value) = remat.get(&old) {
+                match *value {
+                    optimization::Constant::U64(v) => resume.push(I::I64Const(v as i64)),
+                    optimization::Constant::Bool(v) => resume.push(I::I32Const(i32::from(v))),
+                }
+                resume.push(I::LocalSet(b.index));
+                resume
+                    .folded_scalars
+                    .as_mut()
+                    .unwrap()
+                    .insert(b.index, *value);
+            } else {
+                for lane in 0..width {
+                    if let Some(&p) = captures.get(&(old + lane)) {
+                        resume.push(I::LocalGet(p));
+                        resume.push(I::LocalSet(b.index + lane));
+                    }
+                }
+            }
+        }
+        if let Some(&proof) = start.folded_nominals.as_ref().unwrap().get(&old) {
+            resume
+                .folded_nominals
+                .as_mut()
+                .unwrap()
+                .insert(b.index, proof);
+        }
+        scopes[level].insert(n, b);
+    }
+    scopes
+}
+fn split_composed<'src, 'sig>(
+    start: &mut Body<'src, 'sig>,
+    block: &Spanned<Block<'src>>,
+    authority: &'src str,
+    caller: &Caller<'_, 'src>,
+) -> CResult<Split> {
+    let signatures = start.signatures;
+    let wait = &signatures[authority];
+    let (at, callee, args) = boundary(&block.value, authority).ok_or_else(|| Diagnostic {
+        phase: Phase::Type,
+        span: block.span,
+        message: "composed helper requires direct owned-pair await".into(),
+    })?;
+    let [arg] = args else {
+        return fail(block.span, "pair await requires one owner");
+    };
+    let Statement::Let {
+        mutable, name, ty, ..
+    } = &block.value.statements[at].value
+    else {
+        unreachable!()
+    };
+    let pair = wait.result;
+    if let Some(t) = ty {
+        require_type(t.span, scalar(t, start.enums)?, pair)?;
+    }
+    prefix(start, &block.value.statements[..at])?;
+    if start.signature(callee)?.index != wait.index {
+        return fail(callee.span, "Co-Drive await authority resolution mismatch");
+    }
+    if start.scopes.last().unwrap().contains_key(name.value) {
+        return fail(name.span, "duplicate binding in same scope");
+    }
+    let first = start.code.len();
+    start.push(I::I32Const(1));
+    start.expr(arg, Some(pair))?;
+    if start.active_transfers != 0
+        || start.code[first..].iter().any(|i| matches!(i, I::Return))
+        || !start.unresolved_pending.is_empty()
+        || !start.assertions.is_empty()
+    {
+        return fail(arg.span, "unsupported additional effect in composed prefix");
+    }
+    start.push(I::Call(wait.index));
+    let suffix = &block.value.statements[at + 1..];
+    let mut callee_live = liveness::suffix_live(suffix, block.value.tail.as_deref())?;
+    callee_live.remove(name.value);
+    let mut caller_live = liveness::suffix_live(caller.suffix, caller.tail)?;
+    caller_live.remove(caller.name.value);
+    let caller_bindings = frame_bindings(&caller.scopes);
+    let callee_bindings = frame_bindings(&start.scopes);
+    let mut lanes = vec![];
+    let mut captures = HashMap::new();
+    let mut remat = HashMap::new();
+    // Distinct caller and callee lexical names may coincide; physical
+    // indices were allocated from one Body and are intentionally unique.
+    capture_frame(
+        start,
+        &caller_bindings,
+        &caller_live,
+        &mut lanes,
+        &mut captures,
+        &mut remat,
+        arg.span,
+    )?;
+    capture_frame(
+        start,
+        &callee_bindings,
+        &callee_live,
+        &mut lanes,
+        &mut captures,
+        &mut remat,
+        arg.span,
+    )?;
+    let return_origin = start.next_origin;
+    start.push(I::Return);
+    let mut resume = Body::new(start.signatures, start.enums, Some(caller.ty));
+    resume.params = 1 + lanes.len() as u32;
+    resume.ready_functions = start.ready_functions;
+    resume.folded_scalars = Some(HashMap::new());
+    resume.folded_nominals = Some(HashMap::new());
+    let caller_scopes = restore_frame(
+        &mut resume,
+        start,
+        caller.scopes.len(),
+        caller_bindings,
+        &captures,
+        &remat,
+    );
+    let callee_scopes = restore_frame(
+        &mut resume,
+        start,
+        start.scopes.len(),
+        callee_bindings,
+        &captures,
+        &remat,
+    );
+    resume.scopes = callee_scopes;
+    resume.bind(
+        name,
+        Binding {
+            index: 0,
+            ty: pair,
+            mutable: *mutable,
+            moved: false,
+            borrowed: None,
+        },
+    )?;
+    region_value(
+        &mut resume,
+        suffix,
+        block.value.tail.as_deref(),
+        caller.ty,
+        block.span,
+    )?;
+    finish_caller(&mut resume, caller, caller_scopes, block.span)?;
+    // Ownership moved into the actual continuation, only after that
+    // continuation has independently checked every callee and caller owner.
+    let enums = start.enums;
+    for scope in &mut start.scopes {
+        for b in scope.values_mut() {
+            if b.borrowed.is_none()
+                && (matches!(b.ty, ScalarType::Resource(_))
+                    || b.ty.enum_id().is_some_and(|id| enums[id as usize].noncopy))
+            {
+                b.moved = true;
+            }
+        }
+    }
+    Ok(Split {
+        resume: resume.finish(),
+        lanes,
+        return_origin,
+    })
+}
+fn lower_composed<'src, 'sig>(
+    f: &Function<'src>,
+    sigs: &'sig HashMap<&'src str, Signature>,
+    enums: &'sig [EnumDef<'src>],
+    functions: &'sig HashMap<&'src str, &'sig Function<'src>>,
+    authority: &'src str,
+    at: usize,
+) -> CResult<Stages> {
+    let statements = &f.body.value.statements;
+    let Statement::Let {
+        value,
+        name,
+        mutable,
+        ty,
+    } = &statements[at].value
+    else {
+        unreachable!()
+    };
+    let Expr::Call { callee, arguments } = &awaited_operand(value).unwrap().value else {
+        unreachable!()
+    };
+    let Expr::Name(helper_name) = callee.value else {
+        unreachable!()
+    };
+    let helper = functions[helper_name];
+    if helper_name == f.name.value || !helper.is_async || !helper.attributes.is_empty() {
+        return fail(callee.span, "unsupported async helper");
+    }
+    let result = helper
+        .result
+        .as_ref()
+        .map(|t| scalar(t, enums))
+        .transpose()?
+        .unwrap_or(ScalarType::Unit);
+    if result.enum_id().is_none() {
+        return fail(
+            callee.span,
+            "composed helper requires a finite nominal result",
+        );
+    }
+    if let Some(t) = ty {
+        require_type(t.span, scalar(t, enums)?, result)?;
+    }
+    if helper.parameters.len() != arguments.len() {
+        return fail(callee.span, "wrong async helper argument count");
+    }
+    let mut start = Body::new(sigs, enums, Some(ScalarType::U64));
+    start.ready_functions = Some(functions);
+    start.folded_scalars = Some(HashMap::new());
+    start.folded_nominals = Some(HashMap::new());
+    prefix(&mut start, &statements[..at])?;
+    if start.scopes.iter().any(|s| s.contains_key(helper_name)) {
+        return fail(callee.span, "local values are not callable");
+    }
+    if start.scopes.last().unwrap().contains_key(name.value) {
+        return fail(name.span, "duplicate binding in same scope");
+    }
+    let mut parameters = Vec::new();
+    for (arg, p) in arguments.iter().zip(&helper.parameters) {
+        if matches!(p.value.ty.value, Type::Reference { .. }) {
+            return fail(p.span, "composed helper only accepts by-value arguments");
+        }
+        let t = scalar(&p.value.ty, enums)?;
+        if t == ScalarType::Unit {
+            return fail(p.span, "composed helper parameter requires a value");
+        }
+        // Resolve the discriminant before moving a noncopy argument. Its
+        // actual payload and all side effects are evaluated below; only a
+        // proven tag is propagated to the immutable callee parameter.
+        let nominal = start.nominal_candidate(arg).filter(|(ty, _)| *ty == t);
+        let constant = start.constant_candidate(arg).filter(|c| {
+            matches!(
+                (t, c),
+                (ScalarType::U64, optimization::Constant::U64(_))
+                    | (ScalarType::Bool, optimization::Constant::Bool(_))
+            )
+        });
+        let first = start.code.len();
+        start.expr(arg, Some(t))?;
+        if start.code[first..].iter().any(|i| matches!(i, I::Return))
+            || start.active_transfers != 0
+            || !start.unresolved_pending.is_empty()
+            || !start.assertions.is_empty()
+        {
+            return fail(
+                arg.span,
+                "unsupported early result in async helper arguments",
+            );
+        }
+        let index = start.fresh_local(t);
+        start.store(index, t);
+        parameters.push((&p.value.name, t, index, nominal, constant));
+    }
+    let caller = Caller {
+        scopes: std::mem::replace(&mut start.scopes, vec![HashMap::new()]),
+        suffix: &statements[at + 1..],
+        tail: f.body.value.tail.as_deref(),
+        name,
+        mutable: *mutable,
+        ty: result,
+    };
+    // No caller lexical names are visible while lowering helper.
+    start.result = Some(result);
+    for (name, ty, index, nominal, constant) in parameters {
+        if let Some(value) = constant {
+            start.folded_scalars.as_mut().unwrap().insert(index, value);
+        }
+        if let Some(proof) = nominal {
+            start.folded_nominals.as_mut().unwrap().insert(index, proof);
+        }
+        start.bind(
+            name,
+            Binding {
+                index,
+                ty,
+                mutable: false,
+                moved: false,
+                borrowed: None,
+            },
+        )?;
+    }
+    start.scopes.push(HashMap::new());
+    let (last, initial) = helper
+        .body
+        .value
+        .statements
+        .split_last()
+        .ok_or_else(|| Diagnostic {
+            phase: Phase::Type,
+            span: helper.body.span,
+            message: "async helper requires one terminal match".into(),
+        })?;
+    if helper.body.value.tail.is_some() {
+        return fail(helper.body.span, "async helper must use a terminal match");
+    }
+    let Statement::Match { value, arms } = &last.value else {
+        return fail(last.span, "async helper requires one terminal match");
+    };
+    prefix(&mut start, initial)?;
+    let nominal = start.nominal_candidate(value);
+    let first = start.code.len();
+    let actual = start.expr(value, None)?;
+    // A callee-local Try return cannot become a physical root Return:
+    // the caller suffix and its owner obligations still have to run.
+    if start.code[first..].iter().any(|i| matches!(i, I::Return))
+        || start.active_transfers != 0
+        || !start.unresolved_pending.is_empty()
+        || !start.assertions.is_empty()
+    {
+        return fail(
+            value.span,
+            "unsupported early result or effect in composed match scrutinee",
+        );
+    }
+    let selected = nominal.filter(|(t, _)| *t == actual).map(|(_, tag)| tag);
+    let Some(id) = actual.enum_id() else {
+        return fail(value.span, "match requires nominal enum");
+    };
+    let entry = start.scopes.clone();
+    let local = start.fresh_local(actual);
+    start.store(local, actual);
+    let prefix_end = start.code.len();
+    let mut seen = vec![false; enums[id as usize].variants.len()];
+    let mut chosen = None;
+    let mut continuation = None;
+    let mut pending_tag = None;
+    for arm in arms {
+        start.scopes = entry.clone();
+        let arm = &arm.value;
+        let (arm_ty, tag, payload) =
+            start.enum_variant(arm.enum_name.value, arm.variant.value, arm.variant.span)?;
+        require_type(arm.variant.span, arm_ty, actual)?;
+        if seen[tag] {
+            return fail(arm.variant.span, "duplicate match arm");
+        }
+        seen[tag] = true;
+        if arm.binding.is_some() != (payload != ScalarType::Unit) {
+            return fail(arm.variant.span, "pattern payload mismatch");
+        }
+        start.push(I::LocalGet(local));
+        start.push(I::I64Const(tag as i64));
+        start.push(I::I64Eq);
+        start.push(I::If(BlockType::Empty));
+        let arm_start = start.code.len();
+        start.depth += 1;
+        start.scopes.push(HashMap::new());
+        if let Some(name) = &arm.binding {
+            let index = start.fresh_local(payload);
+            start.load(local + 1, payload);
+            start.store(index, payload);
+            start.bind(
+                name,
+                Binding {
+                    index,
+                    ty: payload,
+                    mutable: false,
+                    moved: false,
+                    borrowed: None,
+                },
+            )?;
+        }
+        start.scopes.push(HashMap::new());
+        if boundary(&arm.body.value, authority).is_some() {
+            if continuation.is_some() {
+                return fail(arm.body.span, "one composed await arm supported");
+            }
+            continuation = Some(split_composed(&mut start, &arm.body, authority, &caller)?);
+            pending_tag = Some(tag);
+        } else {
+            region_value(
+                &mut start,
+                &arm.body.value.statements,
+                arm.body.value.tail.as_deref(),
+                result,
+                arm.body.span,
+            )?;
+            finish_caller(&mut start, &caller, caller.scopes.clone(), arm.body.span)?;
+        }
+        start.finish_scope(arm.body.span)?;
+        start.scopes.pop();
+        start.finish_scope(arm.body.span)?;
+        start.scopes.pop();
+        if selected == Some(tag) {
+            chosen = Some(arm_start..start.code.len());
+        }
+        start.depth -= 1;
+        start.push(I::End);
+    }
+    if seen.iter().any(|s| !*s) {
+        return fail(last.span, "non-exhaustive match");
+    }
+    if continuation.is_none() {
+        return fail(
+            last.span,
+            "composed async helper requires explicit await arm",
+        );
+    }
+    if let Some(range) = chosen {
+        let ids: Vec<_> = start.origins.drain(range.clone()).collect();
+        let code: Vec<_> = start.code.drain(range).collect();
+        start.code.truncate(prefix_end);
+        start.origins.truncate(prefix_end);
+        start.push(I::Block(BlockType::Empty));
+        start.code.extend(code);
+        start.origins.extend(ids);
+        start.push(I::End);
+        if selected != pending_tag {
+            continuation = None;
+        }
+    }
+    if !start.assertions.is_empty() || !start.unresolved_pending.is_empty() {
+        return fail(
+            last.span,
+            "unsupported composed optimization or await effect",
+        );
+    }
+    start.push(I::Unreachable);
+    if let Some(split) = continuation {
+        let out = start.fresh_local(ScalarType::U64);
+        let code = std::mem::take(&mut start.code);
+        let ids = std::mem::take(&mut start.origins);
+        for (i, id) in code.into_iter().zip(ids) {
             if matches!(i, I::Return) && id != split.return_origin {
                 start.push(I::LocalSet(out));
                 start.push(I::I32Const(0));

@@ -2542,3 +2542,40 @@ source with two pending operations: 2633 bytes, result1099 for actual right
 wake, 2 workers, 1 registration, 1 guest resume, 1 explicit loser stop,
 2 settlements. Ordinary named async composition and async-stage source
 assertion proof still remain separate bounded work.
+
+### Named ordinary async select2 composition with owned result
+
+`std::task::select2_async::select2` is ordinary .nk source. It returns
+`SelectStep::Left/Right(TestWinner)` with the actual owned residual inside,
+`NeedWait(TestPair)` on watchdog timeout, or `Refused(TestPair)`. Only the
+NeedWait arm awaits the explicit owned-pair backing. The compiler's bounded
+named async composition uses the resolved source helper, not a recognized
+library name. It evaluates each actual argument before binding the helper's
+immutable parameters, maintains distinct caller/callee lexical scopes,
+checks every source arm and transfers the actual nominal result into the
+caller continuation. Actual live scalar lanes are captured separately for
+each frame; all unique owners cross exactly once, and proved immutable
+scalar and nominal facts are propagated without skipping argument or
+payload evaluation. Same-named caller/callee locals remain independent.
+Unused async helpers, shadowed callable names, unsupported nested suspension,
+loans or unconsumed ownership are rejected. The bounded profile also rejects
+callee-local early Try returns in match scrutinees, which must not bypass
+the caller suffix before general early-result composition is implemented.
+
+Actual standard named `await select2(pair)` source: 3082-byte Wasm for both
+Ready and two-Pending fixture. Ready returns 1084 including caller scalar,
+with 0 workers, 0 registrations and no guest resume. On actual right worker
+wake, pending returns 1141 with 2 workers, 1 registration, 1 guest resume,
+1 explicitly requested loser stop and 2 settlements. In a separate ordinary
+named helper which receives an actual immutable tagged Ready selection, the
+proof propagates that discriminant across parameter binding: same-result
+mutable vs known argument artifacts 2931 -> 2722 bytes, both result1049.
+Known removes async import and entire continuation; mutable preserves the
+possible continuation but actually executes Ready with no guest resume.
+The compiler still checks invalid moved-owner/type dead NeedWait arms.
+
+This is bounded one named by-value async helper, one terminal match and one
+actual await arm, with a straight-line caller suffix and finite nominal
+result. General arbitrary async composition, fair cursor, parent stop
+concurrency, native selfhost support for the new Co-Drive ABI and final
+source assertion proof are separate remaining work.

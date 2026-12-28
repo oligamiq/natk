@@ -1,0 +1,24 @@
+// One explicit bounded asynchronous selection helper, ordinary source.
+use std::task::test::TestPair;
+use std::task::test::observe_pair;
+use std::task::test::finish_pair;
+use std::task::select2::SelectStep;
+use std::task::select2::select2_step;
+use std::task::test_async::wait_owned_pair;
+pub async fn select2(p:TestPair)->SelectStep{
+    match select2_step(p){
+        SelectStep::Left(w)=>{return SelectStep::Left(w);},
+        SelectStep::Right(w)=>{return SelectStep::Right(w);},
+        SelectStep::Refused(p)=>{return SelectStep::Refused(p);},
+        SelectStep::NeedWait(p)=>{
+            let mut pair:TestPair=await wait_owned_pair(p);
+            let mask:u64=observe_pair(&mut pair);
+            return choose_observed(pair,mask);
+        },
+    }
+}
+fn choose_observed(pair:TestPair,mask:u64)->SelectStep{
+    if (mask&1)==1{return SelectStep::Left(finish_pair(pair,false));}
+    if (mask&2)==2{return SelectStep::Right(finish_pair(pair,true));}
+    return SelectStep::NeedWait(pair);
+}

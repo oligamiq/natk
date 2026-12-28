@@ -2377,6 +2377,7 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
         );
     }
     let imported = sigs.len() as u32;
+    let mut skipped_async = std::collections::HashSet::new();
     for item in &module.items {
         if matches!(
             item.value,
@@ -2390,16 +2391,11 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
                 "top-level executable statements are unsupported; put them in fn main",
             );
         };
-        if async_codrive_authority.is_some() {
-            if f.name.value == "main" {
-                continue;
+        if async_codrive_authority.is_some() && (f.name.value == "main" || f.is_async) {
+            if !skipped_async.insert(f.name.value) || sigs.contains_key(f.name.value) {
+                return fail(f.name.span, "duplicate async function or callable");
             }
-            if f.is_async {
-                return fail(
-                    f.name.span,
-                    "bounded Co-Drive await currently supports only async main",
-                );
-            }
+            continue;
         }
         let mut refs = Vec::new();
         let mut parameters = Vec::new();
@@ -2434,7 +2430,7 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
             refs,
             result,
         };
-        if sigs.contains_key(f.name.value) {
+        if sigs.contains_key(f.name.value) || skipped_async.contains(f.name.value) {
             return fail(f.name.span, "duplicate function");
         }
         if f.name.value == "main" && !sig.parameters.is_empty() {
@@ -2475,7 +2471,9 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
     let mut traces = Vec::new();
     for item in &module.items {
         if let Item::Function(function) = &item.value {
-            if async_codrive_authority.is_some() && function.name.value == "main" {
+            if async_codrive_authority.is_some()
+                && (function.name.value == "main" || function.is_async)
+            {
                 continue;
             }
             let (body, trace) = lower_function(

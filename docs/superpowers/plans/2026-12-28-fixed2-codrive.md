@@ -29,3 +29,12 @@ reencoding validates all surviving indices. Same-result mutable/immutable
 fixture 2658->2441B. R8 composes ordinary named async callee with a finite
 nominal return and caller suffix (separate caller/callee lexical scope and
 live ownership), followed by final-byte optimization assertions.
+
+R8: ordinary named async `std::task::select2_async::select2` returns typed
+owned winner+residual/Pair to caller. Actual caller/callee frames have
+separate lexical lookup and exact live lanes; immutable argument tag/scalar
+facts propagated only after actual evaluation and independent source arm
+checking. Known tagged selection in ordinary named helper removes async
+import and entire resume artifact (2931->2722B, same1049). R9 actual
+final-byte source requirement evidence for guest state absence/retained
+marker, with opaque host effects remaining Unknown.
