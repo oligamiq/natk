@@ -530,3 +530,18 @@ problem, not license to force extra frame/yield; design separate.
   reason mutation reject. Strict focused Clippy style-only test scanner
   let-chain corrected; independent actual audit clean.
 - [x] Independent actual review/full regression/exact native fixedpoint/push.
+
+### R43 actual native direct fast/settled deadline semantic dependency
+
+- [x] Actual RED three source/proof/verifier positives fail, invalid
+  authority/owner/scope group passes.
+- [x] Genuine exact separate deadline authority/nominal, command typed
+  literals/locals, command prefix separate from captures and injected
+  actual reason, independent raw verifier checks reconstruction.
+- [x] Actual GREEN4: zero/positive actual 20ms fast live residual explicit
+  reap200159 no stop/ack vs settled302018 real two stops/ack then explicit
+  reaps, actual wakes101060/101117, preconfirmed100159, exact maximum and
+  independent suffix-live captures, invalid roles/commands/owners/raw
+  reason mutation. Independent actual audit, strict focused Clippy after
+  style-only test scanner let-chain.
+- [x] Independent actual review/full regression/exact native fixedpoint/push.

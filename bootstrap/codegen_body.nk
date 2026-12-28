@@ -1950,14 +1950,17 @@ fn prepare_codrive_match(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,local
 pub fn prepare_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,owner:u64,authority:u64)->GraphBody{
     let start:u64=sig_field(&sigs,owner,8);let end:u64=sig_field(&sigs,owner,9);
     if length(&locals)!=0||length(&states)!=0||length(&decls)!=0||length(&code)!=0||sig_field(&sigs,owner,7)!=0||sig_field(&sigs,owner,5)!=1||(sig_field(&sigs,owner,6)&2)==0{return graph_bad(2,start,end);}
-    let parent:bool=sig_field(&sigs,authority,10)==36;
+    let protected:bool=sig_field(&sigs,authority,10)>=36;
+    let deadline:bool=sig_field(&sigs,authority,10)==37;
     let param:u64=parameter_at(&sigs,authority,0);
     let pair_ty:u64=sig_field(&sigs,param,5);
     let authority_result:u64=sig_field(&sigs,authority,5);
-    if parent&&(type_kind(&layout,authority_result)!=4||type_lanes(&layout,authority_result)!=2||!type_noncopy(&layout,authority_result)){return graph_bad(2,start,end);}
+    if protected&&(type_kind(&layout,authority_result)!=4||type_lanes(&layout,authority_result)!=2||!type_noncopy(&layout,authority_result)){return graph_bad(2,start,end);}
     if type_kind(&layout,pair_ty)!=2||type_lanes(&layout,pair_ty)!=1{return graph_bad(2,start,end);}
     let open:Token=next(&s,start);if symbol(&s,open)!=123{return graph_bad(1,start,end);}
     let mut pos:u64=token_span(open).end;let mut split:SyntaxNode=empty();let mut pair_row:u64=missing();
+    let mut duration_start:u64=0;let mut duration_end:u64=0;
+    let mut policy_start:u64=0;let mut policy_end:u64=0;
     let mut seen_guard:bool=false;let mut ready_decl:u64=0;let mut ready_code:u64=0;let mut wrapper:u64=missing();let mut match_mode:bool=false;
     while pos<end{
         match statement(&s,pos,end,true){
@@ -1969,10 +1972,11 @@ pub fn prepare_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,l
                             if a.kind==7&&a.op==1001{
                                 match grouped_expression(&s,a.left_start,a.left_end){
                                     Parse::Ok(call)=>{
-                                        if call.kind!=9||call.arity!=1{return graph_bad(2,n.start,n.end);}
+                                        let mut arity:u64=1;if deadline{arity=3;}
+                                        if call.kind!=9||call.arity!=arity{return graph_bad(2,n.start,n.end);}
                                         let f:u64=function_at(&s,&symbols,&sigs,&locals,owner,call.left_start,call.left_end);
                                         if f!=authority{
-                                            if parent{return graph_bad(2,n.start,n.end);}
+                                            if protected{return graph_bad(2,n.start,n.end);}
                                             if !graph_tail_wrapper(&s,&symbols,&sigs,f,authority,owner,pair_ty){
                                                 if !graph_match_wrapper(&s,&layout,&sigs,f,owner,pair_ty){return graph_bad(2,n.start,n.end);}
                                                 match_mode=true;
@@ -1984,6 +1988,31 @@ pub fn prepare_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,l
                                                 if arg.kind!=3{return graph_bad(2,arg.start,arg.end);}
                                                 pair_row=find_local(&s,&locals,arg.start,arg.end);
                                                 if pair_row==missing()||local_state(&locals,pair_row)!=1||local_mode(&locals,pair_row)!=0||local_type(&locals,pair_row)!=pair_ty||local_noncopy(&locals,pair_row)!=1{return graph_bad(2,arg.start,arg.end);}
+                                                if deadline{
+                                                    // The initial direct deadline slice admits only literal
+                                                    // or local scalar commands. Compute arbitrary duration
+                                                    // or policy expressions in prior ordinary source lets.
+                                                    // No early ?, call or owner transfer under an already
+                                                    // moved pair operand is admitted at this boundary.
+                                                    let comma:Token=next(&s,arg.end);
+                                                    if symbol(&s,comma)!=44{return graph_bad(2,arg.start,arg.end);}
+                                                    match expression(&s,token_span(comma).end,1,call.right_end){
+                                                        Parse::Ok(d)=>{
+                                                            if d.kind!=1&&d.kind!=3{return graph_bad(2,d.start,d.end);}
+                                                            duration_start=d.start;duration_end=d.end;
+                                                            let sep:Token=next(&s,d.end);
+                                                            if symbol(&s,sep)!=44{return graph_bad(2,d.start,d.end);}
+                                                            match expression(&s,token_span(sep).end,1,call.right_end){
+                                                                Parse::Ok(policy)=>{
+                                                                    if policy.kind!=3&&policy.kind!=4{return graph_bad(2,policy.start,policy.end);}
+                                                                    policy_start=policy.start;policy_end=policy.end;
+                                                                },
+                                                                Parse::Err(e)=>{return graph_bad(1,e.start,e.end);},
+                                                            }
+                                                        },
+                                                        Parse::Err(e)=>{return graph_bad(1,e.start,e.end);},
+                                                    }
+                                                }
                                             },
                                             Parse::Err(e)=>{return graph_bad(1,e.start,e.end);},
                                         }
@@ -2002,7 +2031,7 @@ pub fn prepare_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,l
                     let selected:bool=known.ty==2&&known.value==1;
                     // Static first guard only; an earlier dynamic Return
                     // would already have physical graph status shape.
-                    if selected&&(seen_guard||parent){return graph_bad(2,n.start,n.end);}
+                    if selected&&(seen_guard||protected){return graph_bad(2,n.start,n.end);}
                     let r:CheckResult=graph_ready_guard(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,n,selected);
                     if r.code!=0{return graph_body_error(r);}
                     if selected{ready_decl=length(&decls);ready_code=length(&code);}
@@ -2027,6 +2056,12 @@ pub fn prepare_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,l
     let moved:OwnerResult=use_value(&mut locals,pair_row);
     if moved.code!=0{return graph_body_error(owner_error(moved));}
     if pair_index==missing()||!byte(&mut code,65)||!byte(&mut code,1)||!local_get(&mut code,pair_index){return graph_bad(101,split.start,split.end);}
+    if deadline{
+        // Explicit host commands precede all guest captures. The pair has
+        // already moved; these restricted scalar reads cannot lose it via
+        // early return. Actual dynamic values are passed once, not guessed.
+        if duration_end<=duration_start||policy_end<=policy_start||!emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,0,0,duration_start,duration_end,1,false)||!emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,0,0,policy_start,policy_end,2,false){return graph_bad(5,split.start,split.end);}
+    }
     // Every live owner/aggregate transfers all its lanes. Known immutable
     // scalars rematerialize; whole Copy values are captured only
     // when their old value may reach a read on the supported flat suffix.
@@ -2097,9 +2132,9 @@ pub fn prepare_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,l
     }
     let suffix_decl:u64=length(&decls);let suffix_code:u64=length(&code);
     let mut resume_base:u64=1+width;
-    if parent{resume_base=resume_base+1;}
+    if protected{resume_base=resume_base+1;}
     let mut result_index:u64=0;
-    if parent{
+    if protected{
         // The raw host resumes with pair, exact captures, then reason.
         // Reconstruct the two-lane owned source result in fresh locals.
         // Neither reason nor this reconstructed result is a saved lane.

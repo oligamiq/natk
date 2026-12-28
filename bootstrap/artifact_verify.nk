@@ -946,10 +946,9 @@ fn codrive_name_parts(b:&Block,p:u64,limit:u64,head:str16,tail:str16)->u64{
     while j<tail.byte_len{if byte(&b,d.next+i+j,limit)!=tail[j]{return missing();}j=j+1;}
     return d.next+d.value;
 }
-fn parent_graph_name(b:&Block,p:u64,limit:u64)->u64{
+fn protected_graph_name(b:&Block,p:u64,limit:u64,mid:str16)->u64{
     let d:Decoded=u32_leb(&b,p,limit);
     let head:str16="natk.codrive.";
-    let mid:str16="test.parent_";
     let tail:str16="graph.v1";
     if d.next==missing()||d.next>limit||d.value!=head.byte_len+mid.byte_len+tail.byte_len||d.value>limit-d.next{return missing();}
     let mut i:u64=0;while i<head.byte_len{if byte(&b,d.next+i,limit)!=head[i]{return missing();}i=i+1;}
@@ -1089,13 +1088,15 @@ pub fn codrive_scalar_wasm(out:&Block)->bool{
 
 // Derive single ordinary graph edge schema from the actual import type.
 // Return packed width | i32-mask<<8, or missing.
-fn graph_marker_shape(b:&Block,t:Section,index:u64)->u64{
+fn graph_marker_shape(b:&Block,t:Section,index:u64,deadline:bool)->u64{
     let shape:Section=codrive_type(&b,t,index);if shape.start==missing(){return missing();}
     let args:Decoded=u32_leb(&b,shape.start,shape.end);
-    if args.next==missing()||args.value<1||args.value>17||args.next>shape.end||args.value>shape.end-args.next||byte(&b,args.next,shape.end)!=126{return missing();}
-    let width:u64=args.value-1;let mut mask:u64=0;let mut i:u64=0;
+    let mut prefix:u64=1;if deadline{prefix=3;}
+    if args.next==missing()||args.value<prefix||args.value>prefix+16||args.next>shape.end||args.value>shape.end-args.next||byte(&b,args.next,shape.end)!=126{return missing();}
+    if deadline&&(byte(&b,args.next+1,shape.end)!=126||byte(&b,args.next+2,shape.end)!=127){return missing();}
+    let width:u64=args.value-prefix;let mut mask:u64=0;let mut i:u64=0;
     while i<width{
-        let lane:u64=byte(&b,args.next+1+i,shape.end);
+        let lane:u64=byte(&b,args.next+prefix+i,shape.end);
         if lane==127{mask=mask|(1<<i);}else if lane!=126{return missing();}i=i+1;
     }
     if i64_vec(&b,args.next+args.value,shape.end,1)!=shape.end{return missing();}
@@ -1111,9 +1112,13 @@ fn graph_imports(b:&Block,t:Section,sec:Section)->GraphImports{
     let mut marker:u64=missing();let mut shape:u64=missing();
     while i<count.value{
         let mut graph_end:u64=codrive_name_parts(&b,p,sec.end,"natk.codrive.","test.graph.v1");
-        let mut parent:bool=false;
+        let mut protected:bool=false;let mut deadline:bool=false;
         if graph_end==missing(){
-            graph_end=parent_graph_name(&b,p,sec.end);parent=graph_end!=missing();
+            graph_end=protected_graph_name(&b,p,sec.end,"test.parent_");protected=graph_end!=missing();
+        }
+        if graph_end==missing(){
+            graph_end=protected_graph_name(&b,p,sec.end,"test.deadline_");
+            deadline=graph_end!=missing();protected=deadline;
         }
         if graph_end!=missing(){
             if marker!=missing(){return graph_no_imports();}
@@ -1121,8 +1126,8 @@ fn graph_imports(b:&Block,t:Section,sec:Section)->GraphImports{
             if field_end==missing()||byte(&b,field_end,sec.end)!=0{return graph_no_imports();}
             p=exact_u32(&b,field_end+1,sec.end,i);
             if p==missing(){return graph_no_imports();}
-            shape=graph_marker_shape(&b,t,i);if shape==missing(){return graph_no_imports();}marker=i;
-            if parent{shape=shape|(1<<24);}
+            shape=graph_marker_shape(&b,t,i,deadline);if shape==missing(){return graph_no_imports();}marker=i;
+            if protected{shape=shape|(1<<24);}
         }else{
             p=codrive_name_parts(&b,p,sec.end,"natk.codrive.","test.v1");
             if p==missing(){return graph_no_imports();}

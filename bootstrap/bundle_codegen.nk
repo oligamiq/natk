@@ -120,9 +120,8 @@ fn emit_name_parts(out:&mut Block,head:str16,tail:str16)->bool{
     while i<tail.byte_len{if !byte(&mut out,tail[i]){return false;}i=i+1;}
     return true;
 }
-fn emit_parent_graph_name(out:&mut Block)->bool{
+fn emit_protected_graph_name(out:&mut Block,mid:str16)->bool{
     let head:str16="natk.codrive.";
-    let mid:str16="test.parent_";
     let tail:str16="graph.v1";
     if !uleb(&mut out,head.byte_len+mid.byte_len+tail.byte_len){return false;}
     let mut i:u64=0;while i<head.byte_len{if !byte(&mut out,head[i]){return false;}i=i+1;}
@@ -289,8 +288,9 @@ fn emit_header_mode(s:&Input,layout:&Block,sigs:&Block,out:&mut Block,graph:bool
     if length(&out)!=0||width>16||(mask>>width)!=0{return false;}
     let mut extra:u64=0;if graph{extra=1;}
     let authority:u64=codrive_graph_authority(&sigs);
-    let parent:bool=graph&&authority!=missing()&&record_field(&sigs,authority,10)==36;
-    if parent&&(wrapper!=missing()||shared){return false;}
+    let protected:bool=graph&&authority!=missing()&&record_field(&sigs,authority,10)>=36;
+    let deadline:bool=graph&&authority!=missing()&&record_field(&sigs,authority,10)==37;
+    if protected&&(wrapper!=missing()||shared){return false;}
     if shared{if !graph||wrapper==missing(){return false;}extra=2;}
     let count:u64=callable_count(&sigs);
     let imports:u64=host_count(&sigs);
@@ -310,7 +310,10 @@ fn emit_header_mode(s:&Input,layout:&Block,sigs:&Block,out:&mut Block,graph:bool
         if record_field(&sigs,i,0)==1&&record_field(&sigs,i,10)!=0{
             if record_field(&sigs,i,11)!=index{return false;}
             if graph&&record_field(&sigs,i,10)>=35{
-                if !byte(&mut out,96)||!uleb(&mut out,1+width)||!byte(&mut out,126)||!emit_capture_types(&mut out,width,mask)||!uleb(&mut out,1)||!byte(&mut out,126){return false;}
+                let mut inputs:u64=1+width;if deadline{inputs=inputs+2;}
+                if !byte(&mut out,96)||!uleb(&mut out,inputs)||!byte(&mut out,126){return false;}
+                if deadline&&(!byte(&mut out,126)||!byte(&mut out,127)){return false;}
+                if !emit_capture_types(&mut out,width,mask)||!uleb(&mut out,1)||!byte(&mut out,126){return false;}
             }else if !emit_type(&layout,&sigs,&mut out,i){return false;}
             index=index+1;
         }
@@ -322,7 +325,7 @@ fn emit_header_mode(s:&Input,layout:&Block,sigs:&Block,out:&mut Block,graph:bool
             if record_field(&sigs,i,11)!=index{return false;}
             if i!=wrapper{
                 if graph&&index==main{
-                    if !graph_stage_emit(&mut out,false,width,mask,parent){return false;}
+                    if !graph_stage_emit(&mut out,false,width,mask,protected){return false;}
                 }else if !emit_type(&layout,&sigs,&mut out,i){return false;}
             }
             index=index+1;
@@ -336,7 +339,7 @@ fn emit_header_mode(s:&Input,layout:&Block,sigs:&Block,out:&mut Block,graph:bool
         let result:u64=record_field(&sigs,wrapper,5);let lanes_count:u64=type_lanes(&layout,result);
         if lanes_count==0||lanes_count>2||!byte(&mut out,96)||!uleb(&mut out,lanes_count+width)||!lanes(&layout,&mut out,result)||!emit_capture_types(&mut out,width,mask)||!uleb(&mut out,1)||!byte(&mut out,126){return false;}
     }
-    if graph&&!graph_stage_emit(&mut out,true,width,mask,parent){return false;}
+    if graph&&!graph_stage_emit(&mut out,true,width,mask,protected){return false;}
     if index!=count||!end_section(&mut out,types){return false;}
     if imports!=0{
         let section:u64=begin_section(&mut out,2);
@@ -347,7 +350,8 @@ fn emit_header_mode(s:&Input,layout:&Block,sigs:&Block,out:&mut Block,graph:bool
                 let primitive:u64=record_field(&sigs,i,10);
                 if primitive!=0{
                     if graph&&primitive>=35{
-                        if primitive==36{if !emit_parent_graph_name(&mut out){return false;}}
+                        if primitive==37{if !emit_protected_graph_name(&mut out,"test.deadline_"){return false;}}
+                        else if primitive==36{if !emit_protected_graph_name(&mut out,"test.parent_"){return false;}}
                         else if !emit_name_parts(&mut out,"natk.codrive.","test.graph.v1"){return false;}
                         if !emit_name(&mut out,"edge_0"){return false;}
                     }else if !emit_name_parts(&mut out,primitive_abi_head(primitive),primitive_abi_tail(primitive))||!emit_name_parts(&mut out,primitive_name_head(primitive),primitive_name_tail(primitive)){return false;}

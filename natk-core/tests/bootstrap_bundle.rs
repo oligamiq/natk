@@ -7360,3 +7360,416 @@ fn native_codrive_protected_parent_verifier_checks_actual_reason_reconstruction(
     Validator::new().validate_all(&bad).unwrap();
     assert!(!r31_prove(&verifier, &bad));
 }
+// R43 actual native direct user-deadline boundary; command operands are
+// passed to host once, distinct from actual saved lanes/host reason.
+const R43_DEADLINE: &str = include_str!("../../library/std/task/test_deadline_async.nk");
+fn r43_modules(deadline: &str) -> [(&str, &str); 2] {
+    [
+        ("std::task::test", R30_STD_TEST),
+        ("std::task::test_deadline_async", deadline),
+    ]
+}
+fn r43_source(
+    settled: bool,
+    duration: u64,
+    preconfirmed: bool,
+    extra: usize,
+    local_commands: bool,
+) -> String {
+    let call = if local_commands {
+        format!(
+            "let mut duration:u64=mask;duration=duration+{duration};let mut policy:bool={};let returned:DeadlineWait=await deadline_wait(p,duration,policy);",
+            if settled { "flag" } else { "!flag" }
+        )
+    } else {
+        format!("let returned:DeadlineWait=await deadline_wait(p,{duration},{settled});")
+    };
+    r42_source(preconfirmed,extra)
+        .replace("std::task::test_parent_async","std::task::test_deadline_async")
+        .replace("ParentWait","DeadlineWait").replace("wait_parent_pair as protected_wait","wait_deadline_pair as deadline_wait")
+        .replace("ParentStopped","SettledExpired").replace("TimedOut","FastExpired")
+        .replace("let returned:DeadlineWait=await protected_wait(p);",&call)
+        // Fast expiry leaves both operations live. Explicit source release
+        // after return obtains actual values, demonstrating no hidden stop.
+        .replace("DeadlineWait::FastExpired(p)=>{return 200000+pending(p);},",
+                 "DeadlineWait::FastExpired(p)=>{let mut p:TestPair=p;test_release_pair(&mut p,false);test_release_pair(&mut p,true);return 200000+settle_pair(p);},")
+}
+fn r43_shape(bytes: &[u8], captures: usize, live_commands: bool) {
+    use wasmparser::{
+        Operator, Parser, Payload, TypeRef,
+        ValType::{I32, I64},
+    };
+    let mut ts = Vec::new();
+    let mut fs = Vec::new();
+    let mut imports = 0usize;
+    let mut edge = None;
+    let mut root = None;
+    let mut resume = None;
+    let mut physical = 0usize;
+    let mut reconstruct = Vec::new();
+    let mut marker_calls = 0;
+    let mut export_count = 0;
+    for p in Parser::new(0).parse_all(bytes) {
+        match p.unwrap() {
+            Payload::TypeSection(s) => ts.extend(s.into_iter_err_on_gc_types().map(Result::unwrap)),
+            Payload::ImportSection(s) => {
+                for i in s.into_imports() {
+                    let i = i.unwrap();
+                    let TypeRef::Func(t) = i.ty else {
+                        panic!("not scalar function")
+                    };
+                    assert_eq!(t as usize, imports);
+                    if i.module == "natk.codrive.test.deadline_graph.v1" {
+                        assert_eq!(i.name, "edge_0");
+                        assert!(edge.replace(imports).is_none());
+                    } else {
+                        assert_eq!(i.module, "natk.codrive.test.v1");
+                    }
+                    assert!(!matches!(
+                        i.name,
+                        "pair_wait_async" | "pair_wait_parent_async" | "pair_wait_deadline_async"
+                    ));
+                    fs.push(t);
+                    imports += 1;
+                }
+            }
+            Payload::FunctionSection(s) => fs.extend(s.into_iter().map(Result::unwrap)),
+            Payload::ExportSection(s) => {
+                for e in s {
+                    let e = e.unwrap();
+                    export_count += 1;
+                    match e.name {
+                        "_start" => root = Some(e.index as usize),
+                        "__natk_resume" => resume = Some(e.index as usize),
+                        _ => panic!("extra export"),
+                    }
+                }
+            }
+            Payload::CodeSectionEntry(b) => {
+                let idx = imports + physical;
+                physical += 1;
+                let ops = b
+                    .get_operators_reader()
+                    .unwrap()
+                    .into_iter()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap();
+                for (j, op) in ops.iter().enumerate() {
+                    if let Operator::Call { function_index } = op
+                        && Some(*function_index as usize) == edge
+                    {
+                        assert_eq!(Some(idx), root);
+                        assert!(matches!(ops[j + 1], Operator::Return));
+                        marker_calls += 1;
+                    }
+                }
+                if Some(idx) == resume {
+                    reconstruct = ops
+                        .iter()
+                        .take(4)
+                        .map(|op| match op {
+                            Operator::LocalGet { local_index } => (32, *local_index),
+                            Operator::LocalSet { local_index } => (33, *local_index),
+                            _ => panic!("not actual reason reconstruction"),
+                        })
+                        .collect();
+                }
+            }
+            Payload::Version { .. } | Payload::CodeSectionStart { .. } | Payload::End(_) => {}
+            _ => panic!("unexpected hidden state/section"),
+        }
+    }
+    assert_eq!(imports, 20);
+    assert_eq!(export_count, 2);
+    assert_eq!(marker_calls, 1);
+    let marker = &ts[fs[edge.unwrap()] as usize];
+    let mut lanes = vec![I64, I64, I32, I64, I64]; // pool,saved,flag,Carry(2)
+    lanes.splice(
+        3..3,
+        std::iter::repeat_n(I64, captures - 5 - if live_commands { 2 } else { 0 }),
+    );
+    if live_commands {
+        lanes.extend([I64, I32]);
+    }
+    let mut commands = vec![I64, I64, I32];
+    commands.extend_from_slice(&lanes);
+    assert_eq!(marker.params(), commands);
+    assert_eq!(marker.results(), [I64]);
+    let r = &ts[fs[resume.unwrap()] as usize];
+    let mut resumed = vec![I64];
+    resumed.extend(lanes);
+    resumed.push(I64);
+    assert_eq!(r.params(), resumed);
+    assert_eq!(r.results(), [I32, I64]);
+    let root = &ts[fs[root.unwrap()] as usize];
+    assert!(root.params().is_empty());
+    assert_eq!(root.results(), [I32, I64]);
+    let reason = 1 + captures as u32;
+    assert_eq!(
+        reconstruct,
+        [(32, reason), (32, 0), (33, reason + 2), (33, reason + 1)]
+    );
+}
+fn r43_publish(
+    c: &Artifact,
+    source: &str,
+    deadline: &str,
+    captures: usize,
+    live_commands: bool,
+) -> Artifact {
+    let (status, bytes) = output(c, framed(source, &r43_modules(deadline)));
+    assert_eq!(status, Value::U64(0), "{source}");
+    let bytes = bytes.unwrap();
+    r43_shape(&bytes, captures, live_commands);
+    natk_core::load_bootstrap_artifact(bytes).unwrap()
+}
+#[test]
+fn selfhost_codrive_deadline_real_fast_residual_settled_ack_positive_and_zero() {
+    use natk_core::codrive::TestWake::{Left, Right};
+    use std::time::{Duration, Instant};
+    let c = compiler();
+    for settled in [false, true] {
+        for (duration, local) in [(0, false), (20, true)] {
+            let a = r43_publish(
+                &c,
+                &r43_source(settled, duration, false, 0, local),
+                R43_DEADLINE,
+                5,
+                false,
+            );
+            assert!(execute(&a, 1_000_000).is_err());
+            assert!(natk_core::execute_with_codrive_report(&a, 3_000_000).is_err());
+            assert!(natk_core::execute_with_codrive_parent_events(&a, 3_000_000, []).is_err());
+            assert!(natk_core::execute_with_codrive_wake(&a, 3_000_000, Left).is_err());
+            let before = Instant::now();
+            let (v, r) = natk_core::execute_with_codrive_deadline_wakes(&a, 3_000_000, []).unwrap();
+            assert!(before.elapsed() >= Duration::from_millis(duration));
+            assert_eq!(v, Value::U64(if settled { 302018 } else { 200159 }));
+            assert_eq!(
+                (
+                    r.deadline_fast_expiries,
+                    r.deadline_settled_expiries,
+                    r.deadline_terminal_acks,
+                    r.stop_requests,
+                    r.parent_stop_requests,
+                    r.parent_terminal_acks,
+                    r.guest_start_returns,
+                    r.guest_resume_calls,
+                    r.workers_started,
+                    r.settled
+                ),
+                (
+                    u64::from(!settled),
+                    u64::from(settled),
+                    u64::from(settled),
+                    2 * u64::from(settled),
+                    0,
+                    0,
+                    1,
+                    1,
+                    2,
+                    2
+                )
+            );
+            if duration == 0 {
+                assert_eq!(r.registrations, 0);
+            } else {
+                assert!(r.registrations <= 1);
+            }
+        }
+        let a = r43_publish(
+            &c,
+            &r43_source(settled, 5000, false, 0, true),
+            R43_DEADLINE,
+            5,
+            false,
+        );
+        for (wake, want) in [(Left, 101060), (Right, 101117)] {
+            let (v, r) =
+                natk_core::execute_with_codrive_deadline_wakes(&a, 3_000_000, [wake]).unwrap();
+            assert_eq!(v, Value::U64(want));
+            assert_eq!(
+                (
+                    r.deadline_fast_expiries,
+                    r.deadline_settled_expiries,
+                    r.deadline_terminal_acks,
+                    r.stop_requests,
+                    r.registrations,
+                    r.guest_resume_calls,
+                    r.settled
+                ),
+                (0, 0, 0, 1, 1, 1, 2)
+            );
+        }
+        let a = r43_publish(
+            &c,
+            &r43_source(settled, 0, true, 0, false),
+            R43_DEADLINE,
+            5,
+            false,
+        );
+        let (v, r) = natk_core::execute_with_codrive_deadline_wakes(&a, 3_000_000, []).unwrap();
+        assert_eq!(v, Value::U64(100159));
+        assert_eq!(
+            (
+                r.deadline_fast_expiries,
+                r.deadline_settled_expiries,
+                r.deadline_terminal_acks,
+                r.stop_requests,
+                r.registrations,
+                r.guest_start_returns,
+                r.guest_resume_calls,
+                r.settled
+            ),
+            (0, 0, 0, 0, 0, 1, 1, 2)
+        );
+    }
+}
+#[test]
+fn selfhost_codrive_deadline_exact_separate_command_reason_and_live_lanes() {
+    let c = compiler();
+    let source = r43_source(true, 0, false, 11, true);
+    let a = r43_publish(&c, &source, R43_DEADLINE, 16, false);
+    let (v, r) = natk_core::execute_with_codrive_deadline_wakes(&a, 3_000_000, []).unwrap();
+    assert_eq!(v, Value::U64(302084));
+    assert_eq!((r.deadline_terminal_acks, r.settled), (1, 2));
+    // Commands may also be live caller variables, but then independently
+    // appear in the saved region (not via marker command slots).
+    let live=r43_source(false,0,false,0,true).replace("+settle_carry(carry);","+settle_carry(carry)+duration+parent_flag_for_deadline(policy);")
+        .replace("async fn main()->u64{","fn parent_flag_for_deadline(b:bool)->u64{if b{return 1;}return 0;}async fn main()->u64{");
+    let a = r43_publish(&c, &live, R43_DEADLINE, 7, true);
+    let (v, r) = natk_core::execute_with_codrive_deadline_wakes(&a, 3_000_000, []).unwrap();
+    assert_eq!(v, Value::U64(200159));
+    assert_eq!((r.deadline_fast_expiries, r.settled), (1, 2));
+    let attr = "#[expect(async_save,async_restore,async_state_transition,no_suspend,no_alloc)]";
+    let annotated = r35_annotate(&source, attr);
+    let modules = r43_modules(R43_DEADLINE);
+    let (status, bytes, rows) = r35_diag(&c, &annotated, &modules);
+    assert_eq!(status, Value::U64(0));
+    let baseline = r43_publish(&c, &source, R43_DEADLINE, 16, false);
+    assert_eq!(bytes.unwrap().as_slice(), baseline.wasm());
+    assert_eq!(
+        rows.unwrap(),
+        r35_rows(
+            &annotated,
+            &modules,
+            &[(attr, &[(4, 107), (8, 106), (16, 106), (32, 106), (64, 106)])]
+        )
+    );
+    r35_reject(
+        &c,
+        &r35_annotate(&source, "#[require(async_restore)]"),
+        &modules,
+        Some(106),
+    );
+    r35_reject(&c, &r43_source(true, 0, false, 12, true), &modules, None);
+    let invalid = r43_publish(
+        &c,
+        &r43_source(false, 5001, false, 0, false),
+        R43_DEADLINE,
+        5,
+        false,
+    );
+    assert!(natk_core::execute_with_codrive_deadline_wakes(&invalid, 3_000_000, []).is_err());
+}
+#[test]
+fn selfhost_codrive_deadline_rejects_wrong_authority_commands_owners_and_scope() {
+    let c = compiler();
+    let source = r43_source(false, 0, false, 0, false);
+    for d in [
+        R43_DEADLINE.replace(
+            "FastExpired(TestPair),SettledExpired(TestPair)",
+            "SettledExpired(TestPair),FastExpired(TestPair)",
+        ),
+        R43_DEADLINE.replace("SettledExpired(TestPair)", "SettledExpired(u64)"),
+        R43_DEADLINE.replace("SettledExpired(TestPair)", "TimedOut(TestPair)"),
+        R43_DEADLINE.replace(
+            "duration_ms:u64,settled:bool",
+            "duration_ms:bool,settled:u64",
+        ),
+        R43_DEADLINE.replace("p:TestPair", "p:&mut TestPair"),
+        R43_DEADLINE.replace("extern async fn", "extern fn"),
+    ] {
+        assert_ne!(d, R43_DEADLINE);
+        r35_reject(&c, &source, &r43_modules(&d), None);
+    }
+    for s in [
+        source.replace("deadline_wait(p,0,false)","deadline_wait(p,false,0)"),
+        source.replace("deadline_wait(p,0,false)","deadline_wait(p,0,0)"),
+        source.replace("deadline_wait(p,0,false)","deadline_wait(p,0+0,false)"),
+        source.replace("deadline_wait(p,0,false)","deadline_wait(p,adjust(0,true),false)"),
+        source.replace("deadline_wait(p,0,false)","deadline_wait(p,0,mask==0)"),
+        source.replace("deadline_wait(p,0,false)","deadline_wait(&mut p,0,false)"),
+        source.replace("await deadline_wait(p,0,false)","deadline_wait(p,0,false)"),
+        source.replace("return 300000+first+code(take(loser));","return 300000+first;"),
+        source.replace("return settle_parent(returned)+finish_bucket(pool)","return settle_parent(returned)"),
+        source.replace("+settle_carry(carry)",""),
+        source.replace("async fn main()->u64{","async fn relay(p:TestPair)->DeadlineWait{return await deadline_wait(p,0,false);}async fn main()->u64{").replace("let returned:DeadlineWait=await deadline_wait(p,0,false);","let returned:DeadlineWait=await relay(p);"),
+    ]{assert_ne!(s,source);r35_reject(&c,&s,&r43_modules(R43_DEADLINE),None);}
+    let mixed = format!("use std::task::test_parent_async::wait_parent_pair;{source}");
+    let modules = [
+        ("std::task::test", R30_STD_TEST),
+        ("std::task::test_deadline_async", R43_DEADLINE),
+        ("std::task::test_parent_async", R42_PARENT),
+    ];
+    r35_reject(&c, &mixed, &modules, None);
+}
+#[test]
+fn native_codrive_deadline_verifier_checks_actual_distinct_reason() {
+    use wasmparser::{Operator, Parser, Payload, Validator};
+    let verifier = natk_pending_verifier(
+        &VERIFY_PENDING
+            .replace("::pending_test_wasm;", "::codrive_graph_wasm;")
+            .replace("pending_test_wasm(&b)", "codrive_graph_wasm(&b)"),
+    );
+    let c = compiler();
+    let a = r43_publish(
+        &c,
+        &r43_source(false, 0, false, 0, true),
+        R43_DEADLINE,
+        5,
+        false,
+    );
+    assert!(r31_prove(&verifier, a.wasm()));
+    let mut imported = 0u32;
+    let mut physical = 0u32;
+    let mut resume = None;
+    let mut bad = None;
+    for p in Parser::new(0).parse_all(a.wasm()) {
+        match p.unwrap() {
+            Payload::ImportSection(s) => {
+                for i in s.into_imports() {
+                    i.unwrap();
+                    imported += 1;
+                }
+            }
+            Payload::ExportSection(s) => {
+                for e in s {
+                    let e = e.unwrap();
+                    if e.name == "__natk_resume" {
+                        resume = Some(e.index);
+                    }
+                }
+            }
+            Payload::CodeSectionEntry(b) => {
+                if Some(imported + physical) == resume {
+                    let mut reader = b.get_operators_reader().unwrap();
+                    let at = reader.original_position();
+                    assert!(matches!(
+                        reader.read().unwrap(),
+                        Operator::LocalGet { local_index: 6 }
+                    ));
+                    assert_eq!(&a.wasm()[at..reader.original_position()], &[32, 6]);
+                    let mut bytes = a.wasm().to_vec();
+                    bytes[at + 1] = 0;
+                    bad = Some(bytes);
+                }
+                physical += 1;
+            }
+            _ => {}
+        }
+    }
+    let bad = bad.unwrap();
+    Validator::new().validate_all(&bad).unwrap();
+    assert!(!r31_prove(&verifier, &bad));
+}

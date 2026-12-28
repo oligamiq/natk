@@ -3714,3 +3714,23 @@ separate reason accepted, overflow rejected. Final graph properties
 Retained; allocation Unknown. Wrong role/order/scope/authority, named
 variant or selected static guard unsupported, lost owner rejected.
 No generalized MustSettle or native named protected graph claim.
+
+### Native direct actual fast versus settled deadline (R43)
+
+The direct native root now accepts genuine deadline authority ID37,
+exact nonCopy DeadlineWait nominal and separate by-value Pair,
+duration:u64 and policy:bool commands. Initial command operands are
+typed literals or scalar locals; explicit preceding source statements
+can compute them. Commands emit before capture selection, do not become
+saved state unless independently suffix-live. Marker keeps actual
+command prefix distinct from full typed captures; resume appends actual
+reason after Pair/captures, exact native verifier checks reconstruction.
+Real zero/20ms fast expiry200159 returns live residual and source
+explicitly releases/reaps both (no stop/ack). Settled expiry302018
+requests two actual stops and awaits terminal acknowledgement before
+source explicit reaps; no parent stop. Real Left101060/Right101117 with
+positive deadline, preconfirmed100159 no registration; physical
+return/resume remains actual. Max16 captures separate from command and
+reason; invalid authority, group, command, scope, owner and reason
+mutation rejected. Graph effects Retained, allocation Unknown. Named
+deadline wrappers and generalized MustSettle remain separate.
