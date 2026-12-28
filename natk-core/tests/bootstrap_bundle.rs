@@ -8501,3 +8501,348 @@ fn selfhost_codrive_terminal_branch_rejects_wrong_scope_owner_third_or_known_con
         source.replace("await wait_owned(p)","await wait_owned(&mut p)"),
     ]{assert_ne!(bad,source);r35_reject(&c,&bad,&modules,None);}
 }
+// R44c actual unmodified standard fair source. Explicit reusable cursor,
+// actual ordinary priority reserve, real deferred ticket (not host flag).
+const R44C_FAIR: &str = include_str!("../../library/std/task/select2_fair.nk");
+const R44C_FAIR_ASYNC: &str = include_str!("../../library/std/task/select2_fair_async.nk");
+fn r44c_modules(choose: &str) -> [(&str, &str); 5] {
+    [
+        ("std::task::test", R30_STD_TEST),
+        ("std::task::test_async", R32_ASYNC),
+        ("std::task::select2", R30_STD_SELECT),
+        ("std::task::select2_fair", R44C_FAIR),
+        ("std::task::select2_fair_async", choose),
+    ]
+}
+fn r44c_source(right: bool, pending: bool, confirmed: bool) -> String {
+    let source = r32_direct_source(true);
+    let (prefix, _) = source.split_once("async fn main()->u64{").unwrap();
+    format!(
+        r#"{prefix}
+use std::task::select2::SelectStep;
+use std::task::select2_fair::FairCursor;
+use std::task::select2_fair::FairStep;
+use std::task::select2_fair::new_fair_cursor;
+use std::task::select2_fair::finish_fair_cursor;
+use std::task::select2_fair::select_fair_begin as begin;
+use std::task::select2_fair::select_fair_wait as finish_fair;
+use std::task::select2_fair_async::select_fair as drive_fair;
+use std::task::test::test_release_pair;
+fn fair_tagged(s:SelectStep)->u64{{
+    match s{{
+        SelectStep::Left(w)=>{{return 10000+settle_winner(w);}},
+        SelectStep::Right(w)=>{{return settle_winner(w);}},
+        SelectStep::NeedWait(p)=>{{return 20000+pending(p);}},
+        SelectStep::Refused(p)=>{{return 30000+pending(p);}},
+    }}
+}}
+fn make_pair(pool:&mut TestPool,wait:bool)->TestPair{{
+    let a:TestOp=create_owner(&mut pool,wait,42);
+    let b:TestOp=create_owner(&mut pool,wait,99);
+    return pair(a,b);
+}}
+fn confirm_ticket(step:FairStep)->FairStep{{
+    match step{{
+        FairStep::Left(w)=>{{return FairStep::Left(w);}},
+        FairStep::Right(w)=>{{return FairStep::Right(w);}},
+        FairStep::Refused(p)=>{{return FairStep::Refused(p);}},
+        FairStep::NeedWaitLeft(p)=>{{
+            let mut pair:TestPair=p;
+            test_release_pair(&mut pair,false);test_release_pair(&mut pair,true);
+            test_terminal_pair(&mut pair,false);test_terminal_pair(&mut pair,true);
+            return FairStep::NeedWaitLeft(pair);
+        }},
+        FairStep::NeedWaitRight(p)=>{{
+            let mut pair:TestPair=p;
+            test_release_pair(&mut pair,false);test_release_pair(&mut pair,true);
+            test_terminal_pair(&mut pair,false);test_terminal_pair(&mut pair,true);
+            return FairStep::NeedWaitRight(pair);
+        }},
+    }}
+}}
+async fn main()->u64{{
+    let mut pool:TestPool=open_owner();
+    let mut c:FairCursor=new_fair_cursor();
+    let cold:TestPair=make_pair(&mut pool,false);
+    let first:FairStep=begin(cold,&mut c);
+    let result1:u64=fair_tagged(finish_fair(first));
+    {}
+    let p:TestPair=make_pair(&mut pool,{pending});
+    let second:FairStep=begin(p,&mut c);
+    {}
+    let mut flag:bool=true;
+    let result2:SelectStep=await drive_fair({});
+    return adjust(result1*10,flag)+fair_tagged(result2)+finish_fair_cursor(c)+finish_bucket(pool);
+}}"#,
+        if right {
+            ""
+        } else {
+            "let extra:TestPair=make_pair(&mut pool,false);let extra_step:FairStep=begin(extra,&mut c);let ignored:u64=fair_tagged(finish_fair(extra_step));"
+        },
+        if confirmed {
+            "let confirmed:FairStep=confirm_ticket(second);"
+        } else {
+            ""
+        },
+        if confirmed { "confirmed" } else { "second" }
+    )
+}
+fn r44c_shape(bytes: &[u8]) {
+    use wasmparser::{
+        Operator, Parser, Payload, TypeRef,
+        ValType::{I32, I64},
+    };
+    let mut types = Vec::new();
+    let mut functions = Vec::new();
+    let mut imported = 0usize;
+    let (mut edge0, mut edge1, mut root, mut resume0, mut resume1) = (None, None, None, None, None);
+    let mut bodies = Vec::new();
+    let mut exports = 0;
+    for p in Parser::new(0).parse_all(bytes) {
+        match p.unwrap() {
+            Payload::TypeSection(s) => {
+                types.extend(s.into_iter_err_on_gc_types().map(Result::unwrap))
+            }
+            Payload::ImportSection(s) => {
+                for i in s.into_imports() {
+                    let i = i.unwrap();
+                    let TypeRef::Func(t) = i.ty else {
+                        panic!("nonfunction")
+                    };
+                    assert_eq!(t as usize, imported);
+                    if i.module == "natk.codrive.test.graph.v1" {
+                        match i.name {
+                            "edge_0" => assert!(edge0.replace(imported).is_none()),
+                            "edge_1" => assert!(edge1.replace(imported).is_none()),
+                            _ => panic!("extra edge"),
+                        }
+                    } else {
+                        assert_eq!(i.module, "natk.codrive.test.v1");
+                    }
+                    functions.push(t);
+                    imported += 1;
+                }
+            }
+            Payload::FunctionSection(s) => {
+                for f in s {
+                    let f = f.unwrap();
+                    assert_eq!(f as usize, functions.len());
+                    functions.push(f);
+                }
+            }
+            Payload::ExportSection(s) => {
+                for e in s {
+                    let e = e.unwrap();
+                    exports += 1;
+                    match e.name {
+                        "_start" => root = Some(e.index as usize),
+                        "__natk_resume" => resume0 = Some(e.index as usize),
+                        "__natk_resume_1" => resume1 = Some(e.index as usize),
+                        _ => panic!("extra export"),
+                    }
+                }
+            }
+            Payload::CodeSectionEntry(b) => bodies.push(
+                b.get_operators_reader()
+                    .unwrap()
+                    .into_iter()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap(),
+            ),
+            Payload::Version { .. } | Payload::CodeSectionStart { .. } | Payload::End(_) => {}
+            _ => panic!("hidden state/section"),
+        }
+    }
+    assert_eq!(imported, 21);
+    assert_eq!(exports, 3);
+    let (edge0, edge1, root, resume0, resume1) = (
+        edge0.unwrap(),
+        edge1.unwrap(),
+        root.unwrap(),
+        resume0.unwrap(),
+        resume1.unwrap(),
+    );
+    assert_eq!(resume0, functions.len() - 2);
+    assert_eq!(resume1, functions.len() - 1);
+    let suffix = functions.len() - 3;
+    assert_ne!(root, suffix);
+    let sig = |f: usize| &types[functions[f] as usize];
+    // Pair token + Pool + full FairCursor two-lane owner + result1 + flag.
+    let frame = [I64, I64, I64, I64, I64, I32];
+    for (e, r) in [(edge0, resume0), (edge1, resume1)] {
+        assert_eq!(sig(e).params(), frame);
+        assert_eq!(sig(e).results(), [I64]);
+        assert_eq!(sig(r).params(), frame);
+        assert_eq!(sig(r).results(), [I32, I64]);
+    }
+    assert!(sig(root).params().is_empty());
+    assert_eq!(sig(root).results(), [I32, I64]);
+    // Actual result tag+payload, then independent complete caller frame.
+    assert_eq!(sig(suffix).params(), [I64, I64, I64, I64, I64, I64, I32]);
+    assert_eq!(sig(suffix).results(), [I64]);
+    let mut markers = Vec::new();
+    let mut shared = Vec::new();
+    for (idx, ops) in bodies.iter().enumerate() {
+        let physical = imported + idx;
+        for (j, op) in ops.iter().enumerate() {
+            if let Operator::Call { function_index } = op {
+                let callee = *function_index as usize;
+                assert!(callee != root && callee != resume0 && callee != resume1);
+                if callee == edge0 || callee == edge1 {
+                    assert!(matches!(ops[j + 1], Operator::Return));
+                    markers.push((physical, callee));
+                }
+                if callee == suffix {
+                    assert!(matches!(ops[j + 1], Operator::Return));
+                    shared.push(physical);
+                }
+            }
+        }
+    }
+    assert_eq!(markers, [(root, edge0), (root, edge1)]);
+    assert_eq!(
+        shared.iter().filter(|&&i| i == root).count(),
+        5,
+        "three ordinary arms and two actual reobserve Ready arms"
+    );
+    assert_eq!(shared.iter().filter(|&&i| i == resume0).count(), 1);
+    assert_eq!(shared.iter().filter(|&&i| i == resume1).count(), 1);
+    assert_eq!(shared.len(), 7);
+}
+fn r44c_publish(c: &Artifact, source: &str, choose: &str) -> Artifact {
+    let (status, bytes) = output(c, framed(source, &r44c_modules(choose)));
+    assert_eq!(status, Value::U64(0), "{source}");
+    let bytes = bytes.unwrap();
+    r44c_shape(&bytes);
+    natk_core::load_bootstrap_artifact(bytes).unwrap()
+}
+#[test]
+fn selfhost_codrive_actual_standard_fair_cursor_both_pending_priorities_and_explicit_timeout() {
+    use natk_core::codrive::TestWake::{Left, Right};
+    let c = compiler();
+    for right in [false, true] {
+        let source = r44c_source(right, true, false);
+        let a = r44c_publish(&c, &source, R44C_FAIR_ASYNC);
+        let extra = u64::from(!right);
+        for (wake, want) in [(Left, 121462 + extra), (Right, 111519 + extra)] {
+            let (v, r) = natk_core::execute_with_codrive_wake(&a, 3_000_000, wake).unwrap();
+            assert_eq!(v, Value::U64(want));
+            // One actual pending marker/resume, actual worker chosen by
+            // wake (even opposite preference). Only explicit caller
+            // settlement stops loser, not the fair driver.
+            assert_eq!(
+                (
+                    r.registrations,
+                    r.guest_start_returns,
+                    r.guest_resume_calls,
+                    r.workers_started,
+                    r.stop_requests,
+                    r.settled
+                ),
+                (1, 1, 1, 2, 1, 2)
+            );
+        }
+        let (v, r) = natk_core::execute_with_codrive_report(&a, 3_000_000).unwrap();
+        assert_eq!(v, Value::U64(132420 + extra));
+        assert_eq!(
+            (
+                r.registrations,
+                r.guest_resume_calls,
+                r.workers_started,
+                r.stop_requests,
+                r.settled
+            ),
+            (1, 1, 2, 2, 2)
+        );
+    }
+}
+#[test]
+fn selfhost_codrive_actual_standard_fair_cold_and_delayed_confirmed_tie_skip_markers() {
+    let c = compiler();
+    for right in [false, true] {
+        for (pending, confirmed, want, workers, settled) in [
+            (false, false, if right { 111519 } else { 121463 }, 0, 0),
+            (true, true, if right { 110561 } else { 120562 }, 2, 2),
+        ] {
+            let a = r44c_publish(&c, &r44c_source(right, pending, confirmed), R44C_FAIR_ASYNC);
+            let (v, r) = natk_core::execute_with_codrive_report(&a, 3_000_000).unwrap();
+            assert_eq!(v, Value::U64(want));
+            assert_eq!(
+                (
+                    r.registrations,
+                    r.guest_start_returns,
+                    r.guest_resume_calls,
+                    r.workers_started,
+                    r.stop_requests,
+                    r.settled
+                ),
+                (0, 1, 0, workers, 0, settled)
+            );
+        }
+    }
+}
+#[test]
+fn selfhost_codrive_actual_standard_fair_proof_and_source_owner_scope_rejection() {
+    let c = compiler();
+    let source = r44c_source(true, true, false);
+    let modules = r44c_modules(R44C_FAIR_ASYNC);
+    let a = r44c_publish(&c, &source, R44C_FAIR_ASYNC);
+    let attr = "#[expect(async_save,async_restore,async_state_transition,no_suspend,no_alloc)]";
+    let annotated = r35_annotate(&source, attr);
+    let (status, bytes, rows) = r35_diag(&c, &annotated, &modules);
+    assert_eq!(status, Value::U64(0));
+    assert_eq!(bytes.unwrap().as_slice(), a.wasm());
+    assert_eq!(
+        rows.unwrap(),
+        r35_rows(
+            &annotated,
+            &modules,
+            &[(attr, &[(4, 107), (8, 106), (16, 106), (32, 106), (64, 106)])]
+        )
+    );
+    r35_reject(
+        &c,
+        &r35_annotate(&source, "#[require(async_restore)]"),
+        &modules,
+        Some(106),
+    );
+    for s in [
+        source.replace("let cold:TestPair=","let copied_cursor:FairCursor=c;let cold:TestPair="),
+        source.replace("let result2:SelectStep=await drive_fair(second);","let duplicate:FairStep=second;let result2:SelectStep=await drive_fair(second);"),
+        source.replace("+finish_fair_cursor(c)",""),
+        source.replace("+finish_bucket(pool)",""),
+        source.replace("+fair_tagged(result2)",""),
+        source.replace("await drive_fair(second)","await drive_fair(&mut second)"),
+        source.replace("await drive_fair(second)","await drive_fair(confirm_ticket(second))"),
+        source.replace("let result2:SelectStep=await drive_fair(second);","let result2:SelectStep=await drive_fair(second);let extra:SelectStep=await drive_fair(second);"),
+        source.replace("let result2:SelectStep=await drive_fair(second);","let drive_fair:u64=9;let result2:SelectStep=await drive_fair(second);"),
+        format!("{source}\nasync fn extra(s:FairStep)->SelectStep{{return await drive_fair(s);}}"),
+    ]{assert_ne!(s,source);r35_reject(&c,&s,&modules,None);}
+    for m in [
+        R44C_FAIR_ASYNC.replace("step:FairStep","step:&mut FairStep"),
+        R44C_FAIR_ASYNC.replace("FairStep::Refused(p)=>{return SelectStep::Refused(p);},",""),
+        R44C_FAIR_ASYNC.replace("return choose_fair_observed(resumed,mask,false);","return choose_fair_observed(resumed,mask+before,false);"),
+        R44C_FAIR_ASYNC.replace("return choose_fair_observed(resumed,mask,true);","return choose_fair_observed(pair,mask,true);"),
+        R44C_FAIR_ASYNC.replace("if before!=0","if true"),
+        R44C_FAIR_ASYNC.replace("await wait_owned_pair(pair)","await wait_owned_pair(&mut pair)"),
+        R44C_FAIR_ASYNC.replace("let mask:u64=observe_pair(&mut resumed);","let third:TestPair=await wait_owned_pair(resumed);let mask:u64=observe_pair(&mut third);"),
+    ]{assert_ne!(m,R44C_FAIR_ASYNC);r35_reject(&c,&source,&r44c_modules(&m),None);}
+}
+#[test]
+fn native_codrive_actual_standard_fair_two_edge_verifier_checks_physical_module() {
+    let verifier = natk_pending_verifier(
+        &VERIFY_PENDING
+            .replace("::pending_test_wasm;", "::codrive_two_graph_wasm;")
+            .replace("pending_test_wasm(&b)", "codrive_two_graph_wasm(&b)"),
+    );
+    let c = compiler();
+    let a = r44c_publish(&c, &r44c_source(true, true, false), R44C_FAIR_ASYNC);
+    assert!(r31_prove(&verifier, a.wasm()));
+    // Both physical marker signatures are equal; duplicate actual field
+    // name is Core-well-formed but not exact capability topology.
+    let mut bad = a.wasm().to_vec();
+    let at = bad.windows(6).position(|w| w == b"edge_1").unwrap();
+    bad[at + 5] = b'0';
+    wasmparser::Validator::new().validate_all(&bad).unwrap();
+    assert!(!r31_prove(&verifier, &bad));
+}

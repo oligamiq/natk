@@ -3772,3 +3772,26 @@ Nested nonCopy full branch-specific vectors and actual settlement
 verified, invalid unselected-arm owner/scope/third/known guard rejected.
 The current bounded shape requires a dynamic branch and terminal
 suffixes, not generalized arbitrary graph.
+
+### Actual native standard fair nominal graph (R44c)
+
+The native compiler now executes the unchanged ordinary standard fair
+async selection source: actual resolved owned FairStep input, actual
+exhaustive five-arm Match with two NeedWait arms, each ordinary source
+reobservation guard and direct authorized Pair await. Actual Ready
+returns from the selected source arm or reobserve guard and both
+physical resumes forward the full nominal result to the same unexported
+ordinary caller suffix. Caller-owned FairCursor/pool and typed frame
+stay explicit, all callee ownership checked independently and cursor
+rotation is the ordinary standard source (no host fairness intrinsic).
+Actual cursor reuse and rotation, both pending priorities and either
+genuine child wake even opposite preference; timeout returns residual
+and source explicitly settles. Pending one registration/physical resume,
+two workers/reaps and one explicit loser stop. Cold and delayed confirmed
+ties bypass both physical markers with zero registration/resume and
+actual cursor-dependent selection. Exact two alternative marker types,
+complete caller frame, actual shared suffix, final proof diagnostics and
+valid-Core duplicate edge mutation verified. Invalid additional await,
+callee owner/capture, scope and caller owner lost rejected. This bounded
+actual fair profile is one named await; general arbitrary async graphs
+and generic TaskHandle are not claimed.

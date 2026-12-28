@@ -573,3 +573,18 @@ problem, not license to force extra frame/yield; design separate.
   rows, invalid unselected-arm owner/scope/third/known guard rejection.
   Independent actual audit, strict focused Clippy scanner-only fix.
 - [x] Independent actual review/full regression/exact native fixedpoint/push.
+
+### R44c actual standard fair source two alternative edges
+
+- [x] Actual RED three standard source/runtime/native verifier positives
+  fail, bounded source negative group passes.
+- [x] Actual unchanged ordinary standard fair resolved input/result Match
+  with two NeedWait reobserve guards, isolated full callee source checks,
+  one shared ordinary caller suffix full cursor/owner/typed result,
+  two alternative actual physical markers/resumes.
+- [x] Actual GREEN4 cursor reuse/rotation, both priorities and real child
+  wakes, timeout explicit residual settlement, cold/delayed confirmed tie
+  actual zero registration/resume, complete caller frame, final proof/
+  invalid source owner+valid-Core duplicate marker negatives. Independent
+  actual audit and strict focused Clippy clean, EOF whitespace only fixed.
+- [x] Independent actual review/full regression/exact native fixedpoint/push.

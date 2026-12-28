@@ -86,6 +86,8 @@ use bootstrap::codegen_body::branch_graph_site;
 use bootstrap::codegen_body::prepare_codrive_branch;
 use bootstrap::codegen_body::prepare_codrive_two;
 use bootstrap::codegen_body::insert_graph_calls;
+use bootstrap::codegen_body::insert_named_graph_calls;
+use bootstrap::codegen_body::emit_function_inserting_named_graph;
 use bootstrap::codegen_body::emit_function_inserting_graph;
 use bootstrap::codegen_body::remap_graph_calls;
 use bootstrap::codegen_body::remap_graph_calls_two;
@@ -1595,6 +1597,7 @@ fn emit_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&
     // exact frame shape comes from real local layout and transfer.
     let graph:GraphBody=prepare_codrive_graph(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,authority);
     if graph.code!=0{return pack_status(200+graph.code,graph.start,graph.end);}
+    if graph.wrapper!=missing()&&length(&states)==4{return emit_codrive_nominal_two(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,owner,authority,graph);}
     let last_decl:u64=length(&decls);let last_code:u64=length(&code);
     let static_ready:bool=graph.end!=0;
     // The nominal match preparation always source-checks its complete
@@ -1848,10 +1851,16 @@ fn emit_two_marker_import(out:&mut Block,index:u64,right:bool)->bool{
     else if !emit_name(&mut out,"edge_0"){return false;}
     return byte(&mut out,0)&&uleb(&mut out,index);
 }
-fn emit_two_graph_header(s:&Input,layout:&Block,sigs:&Block,out:&mut Block,authority:u64,shape0:u64,shape1:u64)->bool{
+fn emit_two_graph_header(s:&Input,layout:&Block,sigs:&Block,out:&mut Block,authority:u64,shape0:u64,shape1:u64,wrapper:u64)->bool{
     if length(&out)!=0||record_field(&sigs,authority,10)!=35{return false;}
     let count:u64=callable_count(&sigs);let imports:u64=host_count(&sigs);let main:u64=main_index(&s,&sigs);
     if main==missing()||main<imports||main>=count||!magic(&mut out){return false;}
+    let mut physical_main:u64=main+1;
+    if wrapper!=missing(){
+        let w:u64=record_field(&sigs,wrapper,11);
+        if record_field(&sigs,wrapper,0)!=1||record_field(&sigs,wrapper,10)!=0||w<imports||w>=count||w==main||shape0!=shape1{return false;}
+        if w<main{physical_main=main;}
+    }
     let t:u64=begin_section(&mut out,1);
     if t==missing()||!uleb(&mut out,count+3){return false;}
     let mut i:u64=0;let mut index:u64=0;
@@ -1869,11 +1878,17 @@ fn emit_two_graph_header(s:&Input,layout:&Block,sigs:&Block,out:&mut Block,autho
     while i<record_count(&sigs){
         if record_field(&sigs,i,0)==1&&record_field(&sigs,i,10)==0{
             if record_field(&sigs,i,11)!=index{return false;}
-            if index==main{if !graph_stage_emit(&mut out,false,0,0,false){return false;}}
-            else if !emit_type(&layout,&sigs,&mut out,i){return false;}
+            if i!=wrapper{
+                if index==main{if !graph_stage_emit(&mut out,false,0,0,false){return false;}}
+                else if !emit_type(&layout,&sigs,&mut out,i){return false;}
+            }
             index=index+1;
         }
         i=i+1;
+    }
+    if wrapper!=missing(){
+        let result:u64=record_field(&sigs,wrapper,5);let width:u64=shape0&255;let mask:u64=shape0>>8;
+        if type_lanes(&layout,result)!=2||!byte(&mut out,96)||!uleb(&mut out,2+width)||!lanes(&layout,&mut out,result)||!emit_capture_types(&mut out,width,mask)||!uleb(&mut out,1)||!byte(&mut out,126){return false;}
     }
     if index!=count||!graph_stage_emit(&mut out,true,shape0&255,shape0>>8,false)||!graph_stage_emit(&mut out,true,shape1&255,shape1>>8,false)||!end_section(&mut out,t){return false;}
     let imp:u64=begin_section(&mut out,2);if imp==missing()||!uleb(&mut out,imports+1){return false;}
@@ -1894,7 +1909,7 @@ fn emit_two_graph_header(s:&Input,layout:&Block,sigs:&Block,out:&mut Block,autho
     i=imports+1;while i<count+3{if !uleb(&mut out,i){return false;}i=i+1;}
     if !end_section(&mut out,f){return false;}
     let e:u64=begin_section(&mut out,7);
-    if e==missing()||!uleb(&mut out,3)||!emit_name(&mut out,"_start")||!byte(&mut out,0)||!uleb(&mut out,main+1)||!emit_sequence_name(&mut out,0)||!byte(&mut out,0)||!uleb(&mut out,count+1)||!emit_sequence_name(&mut out,1)||!byte(&mut out,0)||!uleb(&mut out,count+2){return false;}
+    if e==missing()||!uleb(&mut out,3)||!emit_name(&mut out,"_start")||!byte(&mut out,0)||!uleb(&mut out,physical_main)||!emit_sequence_name(&mut out,0)||!byte(&mut out,0)||!uleb(&mut out,count+1)||!emit_sequence_name(&mut out,1)||!byte(&mut out,0)||!uleb(&mut out,count+2){return false;}
     return end_section(&mut out,e);
 }
 fn emit_codrive_two(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,owner:u64,authority:u64,branched:bool)->u64{
@@ -1908,7 +1923,7 @@ fn emit_codrive_two(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mu
     let last_decl:u64=length(&decls);let last_code:u64=length(&code);
     if d0>d1||d1>last_decl||c0==0||c0>=c1||c1>=last_code{return 102;}
     let count:u64=callable_count(&sigs);let imports:u64=host_count(&sigs);let marker:u64=record_field(&sigs,authority,11);
-    if !insert_graph_calls(&mut code,0,last_code,imports,count,marker,true)||!emit_two_graph_header(&s,&layout,&sigs,&mut out,authority,shape0,shape1){return 102;}
+    if !insert_graph_calls(&mut code,0,last_code,imports,count,marker,true)||!emit_two_graph_header(&s,&layout,&sigs,&mut out,authority,shape0,shape1,missing()){return 102;}
     let bodies:u64=begin_section(&mut out,10);
     if bodies==missing()||!uleb(&mut out,count-imports+2){return 102;}
     let mut i:u64=0;
@@ -1926,5 +1941,40 @@ fn emit_codrive_two(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mu
         i=i+1;
     }
     if !serialize_body_range(&decls,&code,&mut out,d0,d1,c0,c1)||!serialize_body_range(&decls,&code,&mut out,d1,last_decl,c1,last_code)||!end_section(&mut out,bodies){return 102;}
+    if !codrive_graph_wasm(&out){return 104;}return 0;
+}
+
+// Two actual nominal match arms use the same owned caller continuation.
+// Physical funcs: added marker import replaces the omitted wrapper's slot
+// in total cardinality, then suffix C, resume0 C+1, resume1 C+2.
+fn emit_codrive_nominal_two(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,owner:u64,authority:u64,graph:GraphBody)->u64{
+    if graph.wrapper==missing()||graph.wrapper==owner||graph.start!=0||graph.end!=0||length(&states)!=4{return 102;}
+    let shape:u64=graph.width|(graph.mask<<8);
+    let d1:u64=seq_word(&states,0);let c1:u64=seq_word(&states,1);
+    let ds:u64=seq_word(&states,2);let cs:u64=seq_word(&states,3);
+    let last_decl:u64=length(&decls);let last_code:u64=length(&code);
+    if graph.first_decl>d1||d1>ds||ds>last_decl||graph.first_code==0||graph.first_code>=c1||c1>=cs||cs>=last_code{return 102;}
+    let count:u64=callable_count(&sigs);let imports:u64=host_count(&sigs);
+    let marker:u64=record_field(&sigs,authority,11);let wrapper:u64=record_field(&sigs,graph.wrapper,11);
+    if !insert_named_graph_calls(&mut code,0,cs,imports,count,marker,wrapper,true)||!insert_named_graph_calls(&mut code,cs,last_code,imports,count,marker,wrapper,false)||!emit_two_graph_header(&s,&layout,&sigs,&mut out,authority,shape,shape,graph.wrapper){return 102;}
+    let bodies:u64=begin_section(&mut out,10);
+    if bodies==missing()||!uleb(&mut out,count-imports+2){return 102;}
+    let mut i:u64=0;
+    while i<record_count(&sigs){
+        if record_field(&sigs,i,0)==1&&record_field(&sigs,i,10)==0&&i!=graph.wrapper{
+            if i==owner{
+                if !serialize_body_range(&decls,&code,&mut out,0,graph.first_decl,0,graph.first_code){return 102;}
+            }else{
+                if !clear_scratch(&mut locals)||!clear_scratch(&mut states){return 105;}
+                let r:CheckResult=emit_function_inserting_named_graph(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,i,imports,count,marker,wrapper);
+                if r.code!=0{return pack_status(200+r.code,r.start,r.end);}
+                if !trim_graph_scratch(&mut decls,last_decl)||!trim_graph_scratch(&mut code,last_code){return 105;}
+            }
+        }
+        i=i+1;
+    }
+    // Scratch order root/resume0/resume1/suffix. Actual single shared
+    // ordinary suffix is unexported and physically precedes both resumes.
+    if !serialize_body_range(&decls,&code,&mut out,ds,last_decl,cs,last_code)||!serialize_body_range(&decls,&code,&mut out,graph.first_decl,d1,graph.first_code,c1)||!serialize_body_range(&decls,&code,&mut out,d1,ds,c1,cs)||!end_section(&mut out,bodies){return 102;}
     if !codrive_graph_wasm(&out){return 104;}return 0;
 }
