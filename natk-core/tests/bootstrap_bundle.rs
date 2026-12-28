@@ -5026,3 +5026,277 @@ fn selfhost_codrive_root_proof_scope_rejects_unrelated_attributes_and_preserves_
         Value::U64(42)
     );
 }
+// R36 concrete native single named ordinary async tail-forwarding helper.
+// Append after R35 in bootstrap_bundle.rs, with r36-remapper-tests.rs.
+const R36_TAIL_MODULE: &str = r#"
+use std::task::test::TestPair as P;
+use std::task::test_async::wait_owned_pair as host_edge;
+pub async fn handoff(value:P)->P{return await host_edge(value);}
+"#;
+fn r36_modules(wrapper: &str) -> [(&str, &str); 3] {
+    [
+        ("relay", wrapper),
+        ("std::task::test_async", R32_ASYNC),
+        ("std::task::test", R30_STD_TEST),
+    ]
+}
+fn r36_external(source: &str) -> String {
+    let source = source.replace(
+        "use std::task::test_async::wait_owned_pair as wait_owned;",
+        "use relay::handoff as wait_owned;",
+    );
+    // This caller lexical binding must not influence resolution of the
+    // wrapper's independently scoped imported authority alias.
+    source.replace(
+        "let p2:TestPair=await wait_owned(p);",
+        "let host_edge:u64=77;let p2:TestPair=await wait_owned(p);",
+    )
+}
+fn r36_local(source: &str) -> String {
+    source.replace("use std::task::test_async::wait_owned_pair as wait_owned;","use std::task::test_async::wait_owned_pair as host_edge;")
+        .replace("async fn main()->u64{","async fn relay_before_main(value:TestPair)->TestPair{return await host_edge(value);}\nasync fn main()->u64{")
+        .replace("await wait_owned(p)","await relay_before_main(p)")
+}
+fn r36_type_counts(bytes: &[u8]) -> (u32, u32) {
+    use wasmparser::{Parser, Payload};
+    let mut types = None;
+    let mut defs = None;
+    for payload in Parser::new(0).parse_all(bytes) {
+        match payload.unwrap() {
+            Payload::TypeSection(s) => types = Some(s.count()),
+            Payload::FunctionSection(s) => defs = Some(s.count()),
+            _ => {}
+        }
+    }
+    (types.unwrap(), defs.unwrap())
+}
+fn r36_graph_publish(c: &Artifact, source: &str, modules: &[(&str, &str)]) -> Artifact {
+    let (status, bytes) = output(c, framed(source, modules));
+    assert_eq!(status, Value::U64(0), "{source}");
+    let bytes = bytes.expect("actual named-wrapper artifact");
+    r32_graph_bytes(&bytes);
+    assert_eq!(
+        r33_capture_profile(&bytes),
+        vec![
+            wasmparser::ValType::I64,
+            wasmparser::ValType::I64,
+            wasmparser::ValType::I64,
+            wasmparser::ValType::I32
+        ]
+    );
+    let a = natk_core::load_bootstrap_artifact(bytes).unwrap();
+    assert!(execute(&a, 1_000_000).is_err());
+    a
+}
+#[test]
+fn selfhost_codrive_named_tail_wrapper_actual_single_edge_and_lexical_alias() {
+    let c = compiler();
+    let direct = r32_direct_source(true);
+    let baseline = r32_publish(&c, &direct);
+    let counts = r36_type_counts(baseline.wasm());
+    // External imported aliases and local wrapper before main exercise
+    // both sides of the omitted defined function's original index.
+    let external = r36_external(&direct);
+    let a = r36_graph_publish(&c, &external, &r36_modules(R36_TAIL_MODULE));
+    let local = r36_local(&direct);
+    let b = r36_graph_publish(&c, &local, &r32_modules(R32_ASYNC));
+    for artifact in [&a, &b] {
+        assert_eq!(
+            r36_type_counts(artifact.wasm()),
+            counts,
+            "omitted wrapper cannot remain as unused type/function"
+        );
+        r33_wakes(artifact, 1049, 1106);
+    }
+    let ready = r36_external(&r32_direct_source(false));
+    let a = r36_graph_publish(&c, &ready, &r36_modules(R36_TAIL_MODULE));
+    let (v, r) =
+        natk_core::execute_with_codrive_wake(&a, 1_000_000, natk_core::codrive::TestWake::Right)
+            .unwrap();
+    assert_eq!(v, Value::U64(1042));
+    assert_eq!(
+        (
+            r.workers_started,
+            r.registrations,
+            r.guest_start_returns,
+            r.guest_resume_calls
+        ),
+        (0, 0, 1, 0)
+    );
+
+    // Named wrapper source does not grant ordinary static state proof on
+    // a retained actual graph. Exact R35 root proof remains retained.
+    let attr = "#[expect(async_save,async_restore,async_state_transition)]";
+    let annotated = r35_annotate(&external, attr);
+    let modules = r36_modules(R36_TAIL_MODULE);
+    let (status, bytes, rows) = r35_diag(&c, &annotated, &modules);
+    assert_eq!(status, Value::U64(0));
+    assert_eq!(
+        bytes.unwrap(),
+        r36_graph_publish(&c, &external, &modules).wasm()
+    );
+    assert_eq!(
+        rows.unwrap(),
+        r35_rows(
+            &annotated,
+            &modules,
+            &[(attr, &[(16, 106), (32, 106), (64, 106)])]
+        )
+    );
+}
+
+#[test]
+fn selfhost_codrive_named_tail_static_removes_both_source_wrapper_and_host_authority() {
+    let c = compiler();
+    let direct = r34_source(false, "true", false);
+    let baseline = r34_ordinary(&c, &direct, &r32_modules(R32_ASYNC), true);
+    let counts = r36_type_counts(baseline.wasm());
+    let hard = "#[require(async_save,async_restore,async_state_transition)]";
+    let external = r35_annotate(&r36_external(&direct), hard);
+    let local = r35_annotate(&r36_local(&direct), hard);
+    let a = r34_ordinary(&c, &external, &r36_modules(R36_TAIL_MODULE), true);
+    let b = r34_ordinary(&c, &local, &r32_modules(R32_ASYNC), true);
+    for artifact in [&a, &b] {
+        assert_eq!(
+            r36_type_counts(artifact.wasm()),
+            counts,
+            "both source authority and wrapper physically omitted"
+        );
+        let (v, r) = natk_core::execute_with_codrive_report(artifact, 1_000_000).unwrap();
+        assert_eq!(v, Value::U64(1042));
+        assert_eq!(
+            (r.registrations, r.guest_start_returns, r.guest_resume_calls),
+            (0, 0, 0)
+        );
+    }
+    // Static guard over actual pending children still performs actual
+    // explicit cancellation/settlement, not a host Ready inference.
+    let pending = r36_external(&r34_source(true, "true", false));
+    let a = r34_ordinary(&c, &pending, &r36_modules(R36_TAIL_MODULE), true);
+    let (v, r) = natk_core::execute_with_codrive_report(&a, 1_000_000).unwrap();
+    assert_eq!(v, Value::U64(2000));
+    assert_eq!(
+        (
+            r.pending,
+            r.workers_started,
+            r.stop_requests,
+            r.resumes,
+            r.settled,
+            r.registrations,
+            r.guest_resume_calls
+        ),
+        (2, 2, 2, 2, 2, 0, 0)
+    );
+}
+
+#[test]
+fn selfhost_codrive_named_tail_rejects_wrong_resolved_wrapper_extra_use_and_owner_loss() {
+    let c = compiler();
+    let source = r36_external(&r32_direct_source(true));
+    for bad in [
+        R36_TAIL_MODULE.replace("pub async fn", "pub fn"),
+        R36_TAIL_MODULE.replace("value:P)->P", "value:&mut P)->P"),
+        R36_TAIL_MODULE.replace("value:P)->P", "value:P)->u64"),
+        R36_TAIL_MODULE.replace(
+            "return await host_edge(value);",
+            "let n:u64=9;return await host_edge(value);",
+        ),
+        R36_TAIL_MODULE.replace(
+            "return await host_edge(value);",
+            "return await handoff(value);",
+        ),
+        R36_TAIL_MODULE.replace(
+            "handoff(value:P)->P{return await host_edge(value);}",
+            "handoff(host_edge:P)->P{return await host_edge(host_edge);}",
+        ),
+        R36_TAIL_MODULE.replace(
+            "return await host_edge(value);",
+            "return await host_edge();",
+        ),
+        R36_TAIL_MODULE.replace(
+            "return await host_edge(value);",
+            "return await unknown(value);",
+        ),
+        R36_TAIL_MODULE.replace("pub async fn", "#[expect(async_restore)]pub async fn"),
+    ] {
+        assert_ne!(bad, R36_TAIL_MODULE);
+        let (status, bytes) = output(&c, framed(&source, &r36_modules(&bad)));
+        assert_ne!(status, Value::U64(0), "{bad}");
+        assert!(bytes.is_none());
+    }
+    let static_source = r36_external(&r34_source(false, "true", false));
+    for original in [&source, &static_source] {
+        for bad in [
+            original.replace("let p2:TestPair=await wait_owned(p);","let wait_owned:u64=9;let p2:TestPair=await wait_owned(p);"),
+            original.replace("settle_pair(p2)+finish_bucket(pool)+adjust(saved,flag)","settle_pair(p2)+adjust(saved,flag)"),
+            original.replace("settle_pair(p2)+finish_bucket(pool)+adjust(saved,flag)","settle_pair(p)+finish_bucket(pool)+adjust(saved,flag)"),
+            original.replace("return settle_pair(p2)+finish_bucket(pool)+adjust(saved,flag);","let p3:TestPair=await wait_owned(p2);return settle_pair(p3)+finish_bucket(pool)+adjust(saved,flag);"),
+            format!("{original}\nasync fn extra(v:TestPair)->TestPair{{return await wait_owned(v);}}"),
+        ]{
+            assert_ne!(&bad,original);
+            let(status,bytes)=output(&c,framed(&bad,&r36_modules(R36_TAIL_MODULE)));
+            assert_ne!(status,Value::U64(0),"{bad}");
+            assert!(bytes.is_none(),"invalid/dead additional call or ownership may not publish");
+        }
+    }
+}
+// R36 independent actual code-word remapper; both omitted indexes use
+// their original source numbering, no sequential renumbering ambiguity.
+#[test]
+fn native_codrive_two_omissions_remap_actual_calls_once() {
+    let source = R34_REMAP_DRIVER
+        .replace("use bootstrap::codegen_body::remap_graph_calls;", "use bootstrap::codegen_body::remap_graph_calls_two;")
+        .replace("byte(&s,i+2)", "byte(&s,i+5)")
+        .replace("byte(&s,2+n+i)", "byte(&s,5+n+i)")
+        .replace("let ok:bool=remap_graph_calls(&mut b,0,n,1,130);",
+            "let first:u64=byte(&s,2);let mut second:u64=byte(&s,3);if second==255{second=18446744073709551615;}let total:u64=byte(&s,4);let ok:bool=remap_graph_calls_two(&mut b,0,n,first,second,total);");
+    assert_ne!(source, R34_REMAP_DRIVER);
+    let mut registry = STANDARD_MODULES.to_vec();
+    registry.extend_from_slice(MODULES);
+    let verifier = compile_with_modules(&source, &registry).unwrap();
+    let check = |first: u8, second: u8, raw: &[u8], expected: Option<&[u8]>| {
+        let mut input = vec![
+            u8::from(expected.is_some()),
+            raw.len().try_into().unwrap(),
+            first,
+            second,
+            130,
+        ];
+        input.extend(raw);
+        if let Some(want) = expected {
+            assert_eq!(raw.len(), want.len());
+            input.extend(want);
+        }
+        let budget = input.len() + 1;
+        assert_eq!(
+            natk_core::execute_with_input_and_storage(&verifier, 100_000_000, input, budget)
+                .unwrap(),
+            Value::U64(1),
+            "{first}/{second}: {raw:?} -> {expected:?}"
+        );
+    };
+    // First omission at 1, second at 127. Original call0 unchanged,
+    // call2->1, call126->125, call128->126 as FE00, call129->127
+    // as FF00. Constant16 and local.get16 remain their actual operands.
+    let raw = &[
+        0x42, 0x10, 0x20, 0x10, 0x10, 0, 0x10, 2, 0x10, 126, 0x10, 0x80, 1, 0x10, 0x81, 1, 0x0b,
+    ];
+    let want = &[
+        0x42, 0x10, 0x20, 0x10, 0x10, 0, 0x10, 1, 0x10, 125, 0x10, 0xfe, 0, 0x10, 0xff, 0, 0x0b,
+    ];
+    check(1, 127, raw, Some(want));
+    check(127, 1, raw, Some(want)); // order independent
+    check(1, 255, &[0x10, 0x80, 1, 0x0b], Some(&[0x10, 0xff, 0, 0x0b])); // one omission
+    for bad in [
+        vec![0x10, 1, 0x0b],
+        vec![0x10, 127, 0x0b],
+        vec![0x10, 0x82, 1, 0x0b], // index130 outside total
+        vec![0x10, 0x80],          // malformed ULEB
+        vec![0xff, 0x0b],          // unsupported opcode
+    ] {
+        check(1, 127, &bad, None);
+    }
+    check(1, 1, &[0x0b], None); // duplicate removal
+    check(130, 1, &[0x0b], None); // first out of bounds
+    check(1, 130, &[0x0b], None); // second out of bounds
+}

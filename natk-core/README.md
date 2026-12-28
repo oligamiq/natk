@@ -3567,3 +3567,25 @@ or diagnostics. Advisories retain exact existing property/status/source
 span rows and unchanged output bytes. Helper/statement attribution and
 ordinary host-only proof remain unsupported, existing pure/synthetic
 profiles unchanged. Actual native focused tests 3/3 pass.
+
+### Native source-resolved named direct tail Co-Drive wrapper (R36)
+
+The bounded ordinary async wrapper is resolved in caller source scope,
+then checked against its own exact lexical authority binding, one owned
+nominal Pair parameter, same Pair result, and sole explicit terminal
+return await authority(parameter). The checked transfer is inlined into
+the existing actual direct edge, not inferred from a function name. The
+wrapper type/function/body is physically omitted. All retained function
+call operands are decoded and mapped once against original indexes;
+static guard elimination can omit both authority import and wrapper
+definition. Malformed calls, retained extra wrapper calls and extra
+root scratch calls (including checked dead suffix) are rejected. Other
+helper source is checked before omission/remap. This does not yet lower
+general named async continuations or the complete select2_async match.
+
+Actual source tests: independent imported renamed helper and local helper
+before entry; graph 2331 B versus direct 2324 B, same four marker
+parameters and actual Ready/Left/Right; static ordinary 2122 B, actual
+pending explicit stop/reap2000, state proof retained. Both omission
+orders and padded decoded ULEB remap verified; invalid wrapper roles,
+scope, extra retained calls and lost/stale owners rejected.

@@ -419,3 +419,16 @@ problem, not license to force extra frame/yield; design separate.
 - [x] Actual 3 focused tests GREEN and strict test Clippy; independent actual
   diff review clean.
 - [x] Independent actual review/full regression/exact native fixedpoint/push.
+
+### R36 actual native source-resolved named direct-tail wrapper
+
+- [x] Actual RED two source positives fail and existing negative group
+  passes.
+- [x] Exact own lexical authority and source owned Pair signature, sole
+  terminal return-await; physical wrapper omission and one-pass retained
+  call remap including static double omission; existing final proof.
+- [x] Actual source3 + decoder1 GREEN; graph2331B versus direct2324B,
+  same four params, both actual wakes/Ready; ordinary2122B pending stop
+  and reap plus state proof; independent actual audit and strict focused
+  Clippy clean.
+- [x] Independent actual review/full regression/exact native fixedpoint/push.

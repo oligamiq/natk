@@ -2,6 +2,7 @@
 // Every function has separate source scopes and explicit Wasm locals. Code,
 // declarations, branch snapshots and symbol rows all use caller-owned Blocks.
 use std::io::input::Input;
+use std::io::input::byte as source_byte;
 use alloc::words::Block;
 use alloc::words::Word;
 use alloc::words::Status;
@@ -18,6 +19,8 @@ use bootstrap::parser::Parse;
 use bootstrap::parser::expression;
 use bootstrap::parser::token_span;
 use bootstrap::parser::symbol;
+use bootstrap::parser::identity;
+use bootstrap::resolve::lookup;
 use bootstrap::syntax::SyntaxNode;
 use bootstrap::syntax::Parsed;
 use bootstrap::syntax::statement;
@@ -51,6 +54,7 @@ use bootstrap::layout::member_lookup;
 use bootstrap::layout::member_ordinal;
 use bootstrap::signatures::record_field as sig_field;
 use bootstrap::signatures::parameter_at;
+use bootstrap::signatures::find_callable;
 use bootstrap::ownership::OwnerResult;
 use bootstrap::ownership::find_local;
 use bootstrap::ownership::local_type;
@@ -1396,8 +1400,8 @@ fn tail_sequence_prelude(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,local
 // carry the retained ordinary declaration/code cut (both zero for graph).
 // Keep result+eight borrowed backing roundtrips within the 16-lane ABI.
 #[copy]
-pub struct GraphBody{pub code:u64,pub start:u64,pub end:u64,pub width:u64,pub mask:u64,pub first_decl:u64,pub first_code:u64}
-fn graph_body_error(r:CheckResult)->GraphBody{return GraphBody{code:r.code,start:r.start,end:r.end,width:0,mask:0,first_decl:0,first_code:0};}
+pub struct GraphBody{pub code:u64,pub start:u64,pub end:u64,pub width:u64,pub mask:u64,pub first_decl:u64,pub first_code:u64,pub wrapper:u64}
+fn graph_body_error(r:CheckResult)->GraphBody{return GraphBody{code:r.code,start:r.start,end:r.end,width:0,mask:0,first_decl:0,first_code:0,wrapper:missing()};}
 fn graph_bad(c:u64,a:u64,b:u64)->GraphBody{return graph_body_error(bad(c,a,b));}
 fn graph_return(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,owner:u64,base:u64,ds:u64,n:SyntaxNode)->CheckResult{
     // Only explicit u64 root returns are admitted. The actual expression
@@ -1540,6 +1544,50 @@ fn graph_copy_live(s:&Input,locals:&Block,row:u64,start:u64,end:u64)->bool{
     return true;
 }
 
+// The first named dependency is one source-resolved sole tail transfer.
+// The wrapper's only lexical local is its one owned parameter; caller
+// locals must never participate in resolution of its actual authority.
+fn graph_same_word(s:&Input,a:u64,b:u64,c:u64,d:u64)->bool{
+    if b<a||d<c||b-a!=d-c{return false;}
+    let mut i:u64=0;while i<b-a{if source_byte(&s,a+i)!=source_byte(&s,c+i){return false;}i=i+1;}return true;
+}
+fn graph_tail_wrapper(s:&Input,symbols:&Block,sigs:&Block,wrapper:u64,authority:u64,root:u64,pair_ty:u64)->bool{
+    if wrapper==missing()||wrapper==root||wrapper==authority||sig_field(&sigs,wrapper,0)!=1||sig_field(&sigs,wrapper,10)!=0||(sig_field(&sigs,wrapper,6)&2)==0||sig_field(&sigs,wrapper,7)!=1||sig_field(&sigs,wrapper,5)!=pair_ty{return false;}
+    let param:u64=parameter_at(&sigs,wrapper,0);
+    if param==missing()||sig_field(&sigs,param,5)!=pair_ty||sig_field(&sigs,param,6)!=0{return false;}
+    let a:u64=sig_field(&sigs,param,3);let b:u64=sig_field(&sigs,param,4);
+    let start:u64=sig_field(&sigs,wrapper,8);let end:u64=sig_field(&sigs,wrapper,9);
+    let open:Token=next(&s,start);if symbol(&s,open)!=123{return false;}
+    match statement(&s,token_span(open).end,end,true){
+        Parsed::Ok(n)=>{
+            if n.kind!=34||n.aux==0{return false;}
+            let close:Token=next(&s,n.end);if symbol(&s,close)!=125||token_span(close).end!=end{return false;}
+            match grouped_expression(&s,n.body_start,n.body_end){
+                Parse::Ok(awaited)=>{
+                    if awaited.kind!=7||awaited.op!=1001{return false;}
+                    match grouped_expression(&s,awaited.left_start,awaited.left_end){
+                        Parse::Ok(call)=>{
+                            if call.kind!=9||call.arity!=1{return false;}
+                            let name:Token=next(&s,call.left_start);let span:Span=token_span(name);
+                            if !identity(name)||span.start!=call.left_start||span.end!=call.left_end||graph_same_word(&s,a,b,span.start,span.end){return false;}
+                            let scope:u64=sig_field(&sigs,wrapper,2);
+                            let sym:u64=lookup(&s,&symbols,scope,span.start,span.end);
+                            if sym==missing()||find_callable(&sigs,sym)!=authority{return false;}
+                            match expression(&s,call.right_start,1,call.right_end){
+                                Parse::Ok(arg)=>{return arg.kind==3&&graph_same_word(&s,a,b,arg.start,arg.end);},
+                                Parse::Err(e)=>{return false;},
+                            }
+                        },
+                        Parse::Err(e)=>{return false;},
+                    }
+                },
+                Parse::Err(e)=>{return false;},
+            }
+        },
+        Parsed::Err(e)=>{return false;},
+    }
+}
+
 pub fn prepare_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,owner:u64,authority:u64)->GraphBody{
     let start:u64=sig_field(&sigs,owner,8);let end:u64=sig_field(&sigs,owner,9);
     if length(&locals)!=0||length(&states)!=0||length(&decls)!=0||length(&code)!=0||sig_field(&sigs,owner,7)!=0||sig_field(&sigs,owner,5)!=1||(sig_field(&sigs,owner,6)&2)==0{return graph_bad(2,start,end);}
@@ -1547,7 +1595,7 @@ pub fn prepare_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,l
     if type_kind(&layout,pair_ty)!=2||type_lanes(&layout,pair_ty)!=1{return graph_bad(2,start,end);}
     let open:Token=next(&s,start);if symbol(&s,open)!=123{return graph_bad(1,start,end);}
     let mut pos:u64=token_span(open).end;let mut split:SyntaxNode=empty();let mut pair_row:u64=missing();
-    let mut seen_guard:bool=false;let mut ready_decl:u64=0;let mut ready_code:u64=0;
+    let mut seen_guard:bool=false;let mut ready_decl:u64=0;let mut ready_code:u64=0;let mut wrapper:u64=missing();
     while pos<end{
         match statement(&s,pos,end,true){
             Parsed::Err(e)=>{return graph_bad(1,e.start,e.end);},
@@ -1560,7 +1608,10 @@ pub fn prepare_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,l
                                     Parse::Ok(call)=>{
                                         if call.kind!=9||call.arity!=1{return graph_bad(2,n.start,n.end);}
                                         let f:u64=function_at(&s,&symbols,&sigs,&locals,owner,call.left_start,call.left_end);
-                                        if f!=authority{return graph_bad(2,n.start,n.end);}
+                                        if f!=authority{
+                                            if !graph_tail_wrapper(&s,&symbols,&sigs,f,authority,owner,pair_ty){return graph_bad(2,n.start,n.end);}
+                                            wrapper=f;
+                                        }
                                         match expression(&s,call.right_start,1,call.right_end){
                                             Parse::Ok(arg)=>{
                                                 if arg.kind!=3{return graph_bad(2,arg.start,arg.end);}
@@ -1669,7 +1720,7 @@ pub fn prepare_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,l
                     if !byte(&mut code,11){return graph_bad(101,n.start,n.end);}
                     let cleared:OwnerResult=reset(&mut locals);
                     if cleared.code!=0{return graph_body_error(owner_error(cleared));}
-                    return GraphBody{code:0,start:ready_decl,end:ready_code,width:width,mask:mask,first_decl:first_decl,first_code:first_code};
+                    return GraphBody{code:0,start:ready_decl,end:ready_code,width:width,mask:mask,first_decl:first_decl,first_code:first_code,wrapper:wrapper};
                 }
                 if n.kind!=31&&n.kind!=32&&n.kind!=33{return graph_bad(2,n.start,n.end);}
                 let r:CheckResult=emit_stmt(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,1+width,first_decl,n,1,0,missing(),false);
@@ -1721,7 +1772,18 @@ fn graph_plain_op(op:u64)->bool{
         ||op==131||op==132||op==133||op==134||op==136;
 }
 pub fn remap_graph_calls(code:&mut Block,begin:u64,end:u64,removed:u64,total:u64)->bool{
-    if begin>end||end>length(&code)||total>4294967295||removed>=total{return false;}
+    return remap_graph_calls_two(&mut code,begin,end,removed,missing(),total);
+}
+pub fn remap_graph_calls_two(code:&mut Block,begin:u64,end:u64,first:u64,second:u64,total:u64)->bool{
+    return graph_remap_mode(&mut code,begin,end,first,second,total,true);
+}
+// Read-only decoded check of even dead root scratch. An extra await of
+// the omitted source wrapper cannot hide in the discarded suffix.
+pub fn check_graph_no_call(code:&mut Block,begin:u64,end:u64,first:u64,total:u64)->bool{
+    return graph_remap_mode(&mut code,begin,end,first,missing(),total,false);
+}
+fn graph_remap_mode(code:&mut Block,begin:u64,end:u64,first:u64,second:u64,total:u64,rewrite:bool)->bool{
+    if begin>end||end>length(&code)||total>4294967295||first>=total||(second!=missing()&&(second>=total||second==first)){return false;}
     let mut p:u64=begin;
     while p<end{
         let word:u64=read_word(&code,p);if !valid_code_word(word){return false;}
@@ -1734,9 +1796,12 @@ pub fn remap_graph_calls(code:&mut Block,begin:u64,end:u64,removed:u64,total:u64
             let arg:GraphLeb=graph_u32(&code,p,end);
             if arg.end==missing(){return false;}
             if op==16{
-                if arg.value>=total||arg.value==removed{return false;}
-                if arg.value>removed{
-                    let mut value:u64=arg.value-1;let mut q:u64=p;
+                if arg.value>=total||arg.value==first||arg.value==second{return false;}
+                let mut physical:u64=arg.value;
+                if arg.value>first{physical=physical-1;}
+                if second!=missing()&&arg.value>second{physical=physical-1;}
+                if rewrite&&physical!=arg.value{
+                    let mut value:u64=physical;let mut q:u64=p;
                     while q<arg.end{
                         let mut x:u64=value&127;value=value>>7;
                         if q+1<arg.end{x=x|128;}
@@ -1757,6 +1822,9 @@ pub fn remap_graph_calls(code:&mut Block,begin:u64,end:u64,removed:u64,total:u64
 // Only its already encoded direct-call operands are remapped before bytes
 // are serialized. The original signature table and source IDs remain intact.
 pub fn emit_function_omitting_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,owner:u64,removed:u64,total:u64)->CheckResult{
+    return emit_function_omitting_two(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,owner,removed,missing(),total);
+}
+pub fn emit_function_omitting_two(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,owner:u64,first:u64,second:u64,total:u64)->CheckResult{
     let begin_decl:u64=length(&decls);let begin_code:u64=length(&code);
     let begun:CheckResult=begin_function(&s,&layout,&sigs,&mut locals,&mut states,owner);
     if begun.code!=0{return begun;}
@@ -1768,6 +1836,6 @@ pub fn emit_function_omitting_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&
     if !return_owners(&layout,&sigs,&mut code,owner)||!byte(&mut code,11){return bad(101,start,end);}
     let cleared:OwnerResult=reset(&mut locals);if cleared.code!=0{return owner_error(cleared);}
     let last:u64=length(&code);
-    if !remap_graph_calls(&mut code,begin_code,last,removed,total)||!serialize_body(&decls,&code,&mut out,begin_decl,begin_code){return bad(101,start,end);}
+    if !remap_graph_calls_two(&mut code,begin_code,last,first,second,total)||!serialize_body(&decls,&code,&mut out,begin_decl,begin_code){return bad(101,start,end);}
     return good(0);
 }

@@ -81,7 +81,10 @@ use bootstrap::artifact_verify::codrive_async_shape;
 use bootstrap::codegen_body::GraphBody;
 use bootstrap::codegen_body::prepare_codrive_graph;
 use bootstrap::codegen_body::remap_graph_calls;
+use bootstrap::codegen_body::remap_graph_calls_two;
+use bootstrap::codegen_body::check_graph_no_call;
 use bootstrap::codegen_body::emit_function_omitting_graph;
+use bootstrap::codegen_body::emit_function_omitting_two;
 use bootstrap::artifact_verify::function_operations;
 use bootstrap::artifact_verify::function_range_operations;
 use bootstrap::artifact_verify::function_check_operations;
@@ -261,7 +264,7 @@ fn final_function_requirements(s:&Input,symbols:&Block,sigs:&Block,out:&Block)->
     return 0;
 }
 pub fn emit_header(s:&Input,layout:&Block,sigs:&Block,out:&mut Block)->bool{
-    return emit_header_mode(&s,&layout,&sigs,&mut out,false,0,0);
+    return emit_header_mode(&s,&layout,&sigs,&mut out,false,0,0,missing());
 }
 fn graph_stage_emit(out:&mut Block,resume:bool,width:u64,mask:u64)->bool{
     if !byte(&mut out,96){return false;}
@@ -270,15 +273,21 @@ fn graph_stage_emit(out:&mut Block,resume:bool,width:u64,mask:u64)->bool{
     }else if !uleb(&mut out,0){return false;}
     return uleb(&mut out,2)&&byte(&mut out,127)&&byte(&mut out,126);
 }
-fn emit_header_mode(s:&Input,layout:&Block,sigs:&Block,out:&mut Block,graph:bool,width:u64,mask:u64)->bool{
+fn emit_header_mode(s:&Input,layout:&Block,sigs:&Block,out:&mut Block,graph:bool,width:u64,mask:u64,wrapper:u64)->bool{
     if length(&out)!=0||width>16||(mask>>width)!=0{return false;}
     let mut extra:u64=0;if graph{extra=1;}
     let count:u64=callable_count(&sigs);
     let imports:u64=host_count(&sigs);
     let main:u64=main_index(&s,&sigs);
-    if count==0||main==missing()||main<imports||!magic(&mut out){return false;}
+    if count==0||main==missing()||main<imports||main>=count||!magic(&mut out){return false;}
+    let mut skip:u64=0;let mut physical_main:u64=main;
+    if wrapper!=missing(){
+        let w:u64=record_field(&sigs,wrapper,11);
+        if !graph||record_field(&sigs,wrapper,0)!=1||record_field(&sigs,wrapper,10)!=0||w<imports||w>=count||w==main{return false;}
+        skip=1;if w<main{physical_main=main-1;}
+    }
     let types:u64=begin_section(&mut out,1);
-    if types==missing()||!uleb(&mut out,count+extra){return false;}
+    if types==missing()||!uleb(&mut out,count-skip+extra){return false;}
     let mut i:u64=0;
     let mut index:u64=0;
     while i<record_count(&sigs){
@@ -295,9 +304,11 @@ fn emit_header_mode(s:&Input,layout:&Block,sigs:&Block,out:&mut Block,graph:bool
     while i<record_count(&sigs){
         if record_field(&sigs,i,0)==1&&record_field(&sigs,i,10)==0{
             if record_field(&sigs,i,11)!=index{return false;}
-            if graph&&index==main{
-                if !graph_stage_emit(&mut out,false,width,mask){return false;}
-            }else if !emit_type(&layout,&sigs,&mut out,i){return false;}
+            if i!=wrapper{
+                if graph&&index==main{
+                    if !graph_stage_emit(&mut out,false,width,mask){return false;}
+                }else if !emit_type(&layout,&sigs,&mut out,i){return false;}
+            }
             index=index+1;
         }
         i=i+1;
@@ -323,13 +334,13 @@ fn emit_header_mode(s:&Input,layout:&Block,sigs:&Block,out:&mut Block,graph:bool
         if !end_section(&mut out,section){return false;}
     }
     let functions:u64=begin_section(&mut out,3);
-    if functions==missing()||!uleb(&mut out,count-imports+extra){return false;}
+    if functions==missing()||!uleb(&mut out,count-imports-skip+extra){return false;}
     i=imports;
-    while i<count+extra{if !uleb(&mut out,i){return false;}i=i+1;}
+    while i<count-skip+extra{if !uleb(&mut out,i){return false;}i=i+1;}
     if !end_section(&mut out,functions){return false;}
     let exports:u64=begin_section(&mut out,7);
-    if exports==missing()||!uleb(&mut out,1+extra)||!emit_name(&mut out,"_start")||!byte(&mut out,0)||!uleb(&mut out,main){return false;}
-    if graph&&(!emit_name(&mut out,"__natk_resume")||!byte(&mut out,0)||!uleb(&mut out,count)){return false;}
+    if exports==missing()||!uleb(&mut out,1+extra)||!emit_name(&mut out,"_start")||!byte(&mut out,0)||!uleb(&mut out,physical_main){return false;}
+    if graph&&(!emit_name(&mut out,"__natk_resume")||!byte(&mut out,0)||!uleb(&mut out,count-skip)){return false;}
     return end_section(&mut out,exports);
 }
 // Source-backed explicit effect plan. Code 0 = no admitted effect; 1 =
@@ -1547,19 +1558,33 @@ fn emit_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&
     let static_ready:bool=graph.end!=0;
     let count:u64=callable_count(&sigs);let imports:u64=host_count(&sigs);
     let removed:u64=record_field(&sigs,authority,11);
+    let mut wrapper_index:u64=missing();let mut skip:u64=0;
+    if graph.wrapper!=missing(){
+        wrapper_index=record_field(&sigs,graph.wrapper,11);
+        if graph.wrapper==owner||record_field(&sigs,graph.wrapper,0)!=1||record_field(&sigs,graph.wrapper,10)!=0||wrapper_index<imports||wrapper_index>=count{return 102;}
+        skip=1;
+        // Check even dead source scratch for an additional physical call
+        // to the eliminated wrapper, without changing any original index.
+        if !check_graph_no_call(&mut code,0,last_code,wrapper_index,count){return 102;}
+    }
     let mut extra:u64=1;
     if static_ready{
-        if graph.end>=graph.first_code||graph.start>graph.first_decl||!emit_header_omitting_graph(&s,&layout,&sigs,&mut out,authority){return 102;}
+        if graph.end>=graph.first_code||graph.start>graph.first_decl||!emit_header_omitting_graph(&s,&layout,&sigs,&mut out,authority,graph.wrapper){return 102;}
         // The dead graph is fully source-checked but absent from the final
         // retained prefix. Remap only that exact prefix's actual calls.
-        if !remap_graph_calls(&mut code,0,graph.end,removed,count){return 102;}
+        if !remap_graph_calls_two(&mut code,0,graph.end,removed,wrapper_index,count){return 102;}
         extra=0;
-    }else if !emit_header_mode(&s,&layout,&sigs,&mut out,true,graph.width,graph.mask){return 102;}
+    }else{
+        if !emit_header_mode(&s,&layout,&sigs,&mut out,true,graph.width,graph.mask,graph.wrapper){return 102;}
+        // Both prepared physical bodies are contiguous scratch ranges.
+        // The imported marker precedes any omitted defined wrapper.
+        if wrapper_index!=missing()&&!remap_graph_calls(&mut code,0,last_code,wrapper_index,count){return 102;}
+    }
     let bodies:u64=begin_section(&mut out,10);
-    if bodies==missing()||!uleb(&mut out,count-imports+extra){return 102;}
+    if bodies==missing()||!uleb(&mut out,count-imports-skip+extra){return 102;}
     let mut i:u64=0;
     while i<record_count(&sigs){
-        if record_field(&sigs,i,0)==1&&record_field(&sigs,i,10)==0{
+        if record_field(&sigs,i,0)==1&&record_field(&sigs,i,10)==0&&i!=graph.wrapper{
             if i==owner{
                 if static_ready{
                     if !serialize_body_range(&decls,&code,&mut out,0,graph.start,0,graph.end){return 102;}
@@ -1567,7 +1592,8 @@ fn emit_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&
             }else{
                 if !clear_scratch(&mut locals)||!clear_scratch(&mut states){return 105;}
                 let mut r:CheckResult=CheckResult{code:0,start:0,end:0,value:0};
-                if static_ready{r=emit_function_omitting_graph(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,i,removed,count);}
+                if static_ready{r=emit_function_omitting_two(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,i,removed,wrapper_index,count);}
+                else if wrapper_index!=missing(){r=emit_function_omitting_graph(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,i,wrapper_index,count);}
                 else{r=emit_function_result(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,i);}
                 if r.code!=0{return pack_status(200+r.code,r.start,r.end);}
                 // Helper scratch begins after BOTH physical graph bodies.
@@ -1586,13 +1612,19 @@ fn emit_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&
 // Emit the actual ordinary capability with exactly one validated source
 // authority omitted. Original source symbol/function ordinals stay stable;
 // physical type/function indexes shift past the omitted import.
-fn emit_header_omitting_graph(s:&Input,layout:&Block,sigs:&Block,out:&mut Block,authority:u64)->bool{
+fn emit_header_omitting_graph(s:&Input,layout:&Block,sigs:&Block,out:&mut Block,authority:u64,wrapper:u64)->bool{
     if length(&out)!=0||record_field(&sigs,authority,0)!=1||record_field(&sigs,authority,10)!=35{return false;}
     let count:u64=callable_count(&sigs);let imports:u64=host_count(&sigs);
     let removed:u64=record_field(&sigs,authority,11);let main:u64=main_index(&s,&sigs);
     if count<=imports||imports<19||removed>=imports||main<imports||main>=count||!magic(&mut out){return false;}
+    let mut skip:u64=0;let mut physical_main:u64=main-1;
+    if wrapper!=missing(){
+        let w:u64=record_field(&sigs,wrapper,11);
+        if record_field(&sigs,wrapper,0)!=1||record_field(&sigs,wrapper,10)!=0||w<imports||w>=count||w==main{return false;}
+        skip=1;if w<main{physical_main=physical_main-1;}
+    }
     let types:u64=begin_section(&mut out,1);
-    if types==missing()||!uleb(&mut out,count-1){return false;}
+    if types==missing()||!uleb(&mut out,count-1-skip){return false;}
     let mut i:u64=0;let mut index:u64=0;
     while i<record_count(&sigs){
         if record_field(&sigs,i,0)==1&&record_field(&sigs,i,10)!=0{
@@ -1606,7 +1638,8 @@ fn emit_header_omitting_graph(s:&Input,layout:&Block,sigs:&Block,out:&mut Block,
     i=0;
     while i<record_count(&sigs){
         if record_field(&sigs,i,0)==1&&record_field(&sigs,i,10)==0{
-            if record_field(&sigs,i,11)!=index||!emit_type(&layout,&sigs,&mut out,i){return false;}index=index+1;
+            if record_field(&sigs,i,11)!=index{return false;}
+            if i!=wrapper&&!emit_type(&layout,&sigs,&mut out,i){return false;}index=index+1;
         }
         i=i+1;
     }
@@ -1630,12 +1663,12 @@ fn emit_header_omitting_graph(s:&Input,layout:&Block,sigs:&Block,out:&mut Block,
     }
     if index!=imports||!end_section(&mut out,imp){return false;}
     let funcs:u64=begin_section(&mut out,3);
-    if funcs==missing()||!uleb(&mut out,count-imports){return false;}
+    if funcs==missing()||!uleb(&mut out,count-imports-skip){return false;}
     i=imports-1;
-    while i<count-1{if !uleb(&mut out,i){return false;}i=i+1;}
+    while i<count-1-skip{if !uleb(&mut out,i){return false;}i=i+1;}
     if !end_section(&mut out,funcs){return false;}
     let exports:u64=begin_section(&mut out,7);
-    return exports!=missing()&&uleb(&mut out,1)&&emit_name(&mut out,"_start")&&byte(&mut out,0)&&uleb(&mut out,main-1)&&end_section(&mut out,exports);
+    return exports!=missing()&&uleb(&mut out,1)&&emit_name(&mut out,"_start")&&byte(&mut out,0)&&uleb(&mut out,physical_main)&&end_section(&mut out,exports);
 }
 
 // Explicit native test graph proof scope. Source authority must already
