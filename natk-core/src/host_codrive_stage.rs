@@ -1,6 +1,8 @@
 //! Bounded Co-Drive entry/continuation with ordinary terminal source dispatch.
 use super::continuation_liveness as liveness;
 use super::*;
+#[path = "host_codrive_graph_stage.rs"]
+pub(super) mod graph_stage;
 
 pub(super) struct Stages {
     pub(super) start: wasm_encoder::Function,

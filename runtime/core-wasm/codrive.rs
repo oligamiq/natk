@@ -10,12 +10,30 @@ use crate::codrive::{
 use std::{collections::VecDeque, time::Duration};
 use wasmi::{Caller, Config, Engine, Error, Linker, Module as WasmiModule, Store};
 
+pub(super) const GRAPH_ABI: &str = "natk.codrive.test.graph.v1";
+pub(super) const GRAPH_EDGE_NAMES: [&str; MAX_PENDING_STAGES] = [
+    "edge_0", "edge_1", "edge_2", "edge_3", "edge_4", "edge_5", "edge_6", "edge_7",
+];
+pub(super) fn graph_edge_index(name: &str) -> Option<usize> {
+    GRAPH_EDGE_NAMES.iter().position(|n| *n == name)
+}
+
 pub(super) fn verify_imports(bytes: &[u8]) -> Result<(), String> {
+    inspect_imports(bytes).map(|_| ())
+}
+
+// Exact graph edge parameter schema derived from the actual module. Empty
+// means the legacy synchronous or sequential profile, never a graph frame.
+fn inspect_imports(bytes: &[u8]) -> Result<Vec<Vec<wasmparser::ValType>>, String> {
     use wasmparser::{ExternalKind, Parser, Payload, TypeRef, ValType as V};
     let mut types = Vec::new();
     let mut names = std::collections::HashSet::new();
     let mut functions = Vec::new();
     let mut exports = Vec::new();
+    let mut graph_edges: [Option<(u32, Vec<V>)>; MAX_PENDING_STAGES] = Default::default();
+    let mut imported = 0u32;
+    let mut body_count = 0u32;
+    let mut calls = Vec::new();
     for p in Parser::new(0).parse_all(bytes) {
         match p.map_err(|e| e.to_string())? {
             Payload::TypeSection(s) => {
@@ -29,6 +47,28 @@ pub(super) fn verify_imports(bytes: &[u8]) -> Result<(), String> {
                     let TypeRef::Func(idx) = i.ty else {
                         return Err("Co-Drive imports must be functions".into());
                     };
+                    let index = imported;
+                    imported = imported
+                        .checked_add(1)
+                        .ok_or("Co-Drive import count overflow")?;
+                    if i.module == GRAPH_ABI {
+                        let edge = graph_edge_index(i.name).ok_or("unknown Co-Drive graph edge")?;
+                        let ty = types
+                            .get(idx as usize)
+                            .ok_or("missing Co-Drive graph edge type")?;
+                        let params = ty.params();
+                        if !(1..=17).contains(&params.len())
+                            || params[0] != V::I64
+                            || !params[1..].iter().all(|v| matches!(v, V::I32 | V::I64))
+                            || ty.results() != [V::I64]
+                            || graph_edges[edge]
+                                .replace((index, params.to_vec()))
+                                .is_some()
+                        {
+                            return Err("Co-Drive graph edge signature mismatch".into());
+                        }
+                        continue;
+                    }
                     let (params, results) = match i.name {
                         "pool_open" => (vec![], vec![V::I64; 2]),
                         "op_new" => (vec![V::I64, V::I32, V::I64], vec![V::I64; 3]),
@@ -67,6 +107,26 @@ pub(super) fn verify_imports(bytes: &[u8]) -> Result<(), String> {
                     exports.push((e.name, e.kind, e.index));
                 }
             }
+            Payload::CodeSectionEntry(body) => {
+                // Collect calls only for graph topology; legacy validation is
+                // unchanged. All imports precede bodies in a validated module.
+                if graph_edges.iter().any(Option::is_some) {
+                    let index = imported
+                        .checked_add(body_count)
+                        .ok_or("Co-Drive body index overflow")?;
+                    let mut reader = body.get_operators_reader().map_err(|e| e.to_string())?;
+                    while !reader.eof() {
+                        if let wasmparser::Operator::Call { function_index } =
+                            reader.read().map_err(|e| e.to_string())?
+                        {
+                            calls.push((index, function_index));
+                        }
+                    }
+                }
+                body_count = body_count
+                    .checked_add(1)
+                    .ok_or("Co-Drive body count overflow")?;
+            }
             _ => {}
         }
     }
@@ -79,18 +139,69 @@ pub(super) fn verify_imports(bytes: &[u8]) -> Result<(), String> {
             .iter()
             .find(|(n, k, _)| *n == name && *k == ExternalKind::Func)?;
         (*entry as usize)
-            .checked_sub(names.len())
+            .checked_sub(imported as usize)
             .and_then(|i| functions.get(i))
             .and_then(|i| types.get(*i as usize))
             .map(|ty| (*entry, ty))
     };
     let (entry_index, entry) =
         defined_export(ENTRY).ok_or("Co-Drive exact defined entry required")?;
+    let graph_count = graph_edges.iter().flatten().count();
+    if graph_count != 0 {
+        if asynchronous
+            || exports.len() != graph_count + 1
+            || !entry.params().is_empty()
+            || entry.results() != [V::I32, V::I64]
+        {
+            return Err("mixed or malformed Co-Drive graph ABI".into());
+        }
+        let mut indices = vec![entry_index];
+        let mut schemas = vec![];
+        for (edge, name) in RESUME_NAMES[..graph_count].iter().enumerate() {
+            let Some((_, params)) = graph_edges[edge].as_ref() else {
+                return Err("Co-Drive graph edges must be contiguous".into());
+            };
+            let (index, resume) =
+                defined_export(*name).ok_or("Co-Drive graph resume export missing")?;
+            if indices.contains(&index)
+                || resume.params() != params
+                || resume.results() != [V::I32, V::I64]
+            {
+                return Err("Co-Drive graph resume layout mismatch".into());
+            }
+            indices.push(index);
+            schemas.push(params.clone());
+        }
+        let mut used = vec![false; graph_count];
+        for (caller, callee) in calls {
+            if indices.contains(&callee) {
+                return Err("Co-Drive graph stages may only be invoked by the host".into());
+            }
+            if let Some(edge) = graph_edges[..graph_count]
+                .iter()
+                .position(|e| e.as_ref().is_some_and(|(index, _)| *index == callee))
+            {
+                let producer = indices
+                    .iter()
+                    .position(|index| *index == caller)
+                    .ok_or("Co-Drive graph marker outside physical stage")?;
+                // _start is ordinal zero, edge_k resumes at ordinal k+1.
+                if edge < producer {
+                    return Err("Co-Drive graph edge must advance to a later stage".into());
+                }
+                used[edge] = true;
+            }
+        }
+        if used.iter().any(|x| !x) {
+            return Err("Co-Drive graph edge has no physical marker call".into());
+        }
+        return Ok(schemas);
+    }
     if !asynchronous {
         if exports.len() != 1 || !entry.params().is_empty() || entry.results() != [V::I64] {
             return Err("Co-Drive entry must be defined ()->u64".into());
         }
-        return Ok(());
+        return Ok(vec![]);
     }
     let count = exports
         .len()
@@ -117,7 +228,7 @@ pub(super) fn verify_imports(bytes: &[u8]) -> Result<(), String> {
         }
         results = resume.results();
     }
-    Ok(())
+    Ok(vec![])
 }
 const POOL: i64 = 1;
 const WATCHDOG: Duration = Duration::from_secs(5);
@@ -257,6 +368,14 @@ enum Owned {
     Winner(Completion, Operation),
 }
 
+// Explicit graph ABI frame: only the exact typed arguments passed to one
+// admitted edge marker; no detached guest stack or ambient memory policy.
+struct GraphFrame {
+    edge: usize,
+    pair: i64,
+    args: Vec<wasmi::Val>,
+}
+
 struct State {
     driver: Driver,
     opened: bool,
@@ -266,6 +385,8 @@ struct State {
     wakes: VecDeque<TestWake>,
     stage_active: bool,
     armed_pair: Option<i64>,
+    graph_stage: Option<usize>,
+    graph_frame: Option<GraphFrame>,
     guest_start_returns: u64,
     guest_resume_calls: u64,
 }
@@ -280,11 +401,20 @@ impl State {
             wakes: VecDeque::new(),
             stage_active: false,
             armed_pair: None,
+            graph_stage: None,
+            graph_frame: None,
             guest_start_returns: 0,
             guest_resume_calls: 0,
         }
     }
+    fn ensure_graph_frame_open(&self) -> Result<(), Error> {
+        if self.graph_frame.is_some() {
+            return Err(invalid("graph frame already transferred"));
+        }
+        Ok(())
+    }
     fn check_pool(&self, p: i64) -> Result<(), Error> {
+        self.ensure_graph_frame_open()?;
         if self.live && p == POOL {
             Ok(())
         } else {
@@ -300,6 +430,7 @@ impl State {
         (0, POOL)
     }
     fn index(&self, token: i64) -> Result<usize, Error> {
+        self.ensure_graph_frame_open()?;
         if !self.live {
             return Err(invalid("codrive pool closed"));
         }
@@ -452,6 +583,24 @@ impl State {
         self.armed_pair = Some(t);
         Ok(t)
     }
+    fn graph_mark(&mut self, edge: usize, args: &[wasmi::Val]) -> Result<i64, Error> {
+        let ordinal = self
+            .graph_stage
+            .ok_or_else(|| invalid("graph marker outside guest stage"))?;
+        if edge < ordinal || self.graph_frame.is_some() || args.len() > 17 {
+            return Err(invalid("invalid or duplicate Co-Drive graph edge"));
+        }
+        let Some(wasmi::Val::I64(pair)) = args.first() else {
+            return Err(invalid("Co-Drive graph marker missing pair token"));
+        };
+        self.pair_wait_async(*pair)?;
+        self.graph_frame = Some(GraphFrame {
+            edge,
+            pair: *pair,
+            args: args.to_vec(),
+        });
+        Ok(*pair)
+    }
     fn pair_wait(&mut self, t: i64) -> Result<(i64, i64), Error> {
         if self.armed_pair.is_some() {
             return Err(invalid(
@@ -581,7 +730,12 @@ impl State {
         Ok((0, 0))
     }
     fn finish(&self) -> Result<DriveReport, String> {
-        if self.live || self.logical_count() != 0 || self.armed_pair.is_some() || self.stage_active
+        if self.live
+            || self.logical_count() != 0
+            || self.armed_pair.is_some()
+            || self.stage_active
+            || self.graph_stage.is_some()
+            || self.graph_frame.is_some()
         {
             return Err("codrive owner/domain was not settled".into());
         }
@@ -608,6 +762,7 @@ pub(super) fn execute_with_wakes(
     if artifact.host != HostKind::CoDriveTest {
         return Err("explicit codrive test capability required".into());
     }
+    let graph = inspect_imports(artifact.wasm())?;
     let mut config = Config::default();
     config.consume_fuel(true);
     let engine = Engine::new(&config);
@@ -624,7 +779,13 @@ pub(super) fn execute_with_wakes(
                 .map_err(|e| e.to_string())?;
         };
     }
-    host!("pool_open", |mut c: Caller<'_, State>| c.data_mut().open());
+    host!(
+        "pool_open",
+        |mut c: Caller<'_, State>| -> Result<(i64, i64), Error> {
+            c.data().ensure_graph_frame_open()?;
+            Ok(c.data_mut().open())
+        }
+    );
     host!("op_new", |mut c: Caller<'_, State>,
                      p: i64,
                      pending: i32,
@@ -689,10 +850,89 @@ pub(super) fn execute_with_wakes(
     host!("test_op_terminal", |c: Caller<'_, State>, t: i64| c
         .data()
         .op_event(t, false));
+    for (edge, schema) in graph.iter().enumerate() {
+        let params = schema.iter().map(|v| match v {
+            wasmparser::ValType::I32 => wasmi::ValType::I32,
+            wasmparser::ValType::I64 => wasmi::ValType::I64,
+            _ => unreachable!("verified graph scalar"),
+        });
+        linker
+            .func_new(
+                GRAPH_ABI,
+                GRAPH_EDGE_NAMES[edge],
+                wasmi::FuncType::new(params, [wasmi::ValType::I64]),
+                move |mut c: Caller<'_, State>, args: &[wasmi::Val], results: &mut [wasmi::Val]| {
+                    let token = c.data_mut().graph_mark(edge, args)?;
+                    results[0] = wasmi::Val::I64(token);
+                    Ok(())
+                },
+            )
+            .map_err(|e| e.to_string())?;
+    }
     let instance = linker
         .instantiate_and_start(&mut store, &module)
         .map_err(|e| e.to_string())?;
-    let result = if instance.get_func(&store, RESUME_NAMES[0]).is_some() {
+    let result = if !graph.is_empty() {
+        let mut stage = instance
+            .get_func(&store, ENTRY)
+            .ok_or("missing Co-Drive graph entry")?;
+        let mut args = Vec::new();
+        let mut ordinal = 0usize;
+        loop {
+            let mut returned = [wasmi::Val::I32(0), wasmi::Val::I64(0)];
+            store.data_mut().graph_stage = Some(ordinal);
+            store.data_mut().stage_active = true;
+            if ordinal != 0 {
+                store.data_mut().guest_resume_calls += 1;
+            }
+            stage
+                .call(&mut store, &args, &mut returned)
+                .map_err(|e| e.to_string())?;
+            store.data_mut().stage_active = false;
+            store.data_mut().graph_stage = None;
+            if ordinal == 0 {
+                store.data_mut().guest_start_returns += 1;
+            }
+            let [wasmi::Val::I32(status), wasmi::Val::I64(payload)] = returned else {
+                return Err("invalid Co-Drive graph stage result".into());
+            };
+            match status {
+                0 => {
+                    if store.data().armed_pair.is_some() || store.data().graph_frame.is_some() {
+                        return Err("Co-Drive graph Ready abandoned armed edge".into());
+                    }
+                    break payload;
+                }
+                1 => {
+                    let state = store.data_mut();
+                    let frame = state
+                        .graph_frame
+                        .take()
+                        .ok_or("Co-Drive graph pending without marker")?;
+                    if state.armed_pair != Some(payload)
+                        || frame.pair != payload
+                        || frame.edge < ordinal
+                        || frame.edge >= graph.len()
+                    {
+                        return Err("Co-Drive graph pending marker/pair/edge mismatch".into());
+                    }
+                    state
+                        .validate_parked_pair(payload)
+                        .map_err(|e| e.to_string())?;
+                    state.armed_pair = None;
+                    // Frame ownership is kept only while no guest stack is
+                    // live. A timeout resumes with precisely the same pair.
+                    state.pair_wait(payload).map_err(|e| e.to_string())?;
+                    ordinal = frame.edge + 1;
+                    args = frame.args;
+                    stage = instance
+                        .get_func(&store, RESUME_NAMES[frame.edge])
+                        .ok_or("missing Co-Drive graph destination")?;
+                }
+                _ => return Err("invalid Co-Drive graph stage status".into()),
+            }
+        }
+    } else if instance.get_func(&store, RESUME_NAMES[0]).is_some() {
         let mut stage = instance
             .get_func(&store, ENTRY)
             .ok_or("missing Co-Drive entry")?;

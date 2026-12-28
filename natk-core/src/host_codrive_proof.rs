@@ -19,6 +19,7 @@ struct Boundary {
     producer_body: Range<usize>,
     consumer_body: Range<usize>,
     frame_lanes: usize,
+    graph: bool,
 }
 struct Facts {
     boundaries: Vec<Boundary>,
@@ -27,6 +28,7 @@ struct Facts {
     export_section: Range<usize>,
     branch_present: bool,
     stripped: bool,
+    graph: bool,
 }
 fn inspect(bytes: &[u8]) -> Result<Facts, String> {
     // Recheck the actual final bytes, not compiler metadata, including
@@ -39,6 +41,9 @@ fn inspect(bytes: &[u8]) -> Result<Facts, String> {
     let mut exports = HashMap::new();
     let mut imported = 0u32;
     let mut marker_index = None;
+    let mut graph_markers = HashMap::new();
+    let mut graph_calls = Vec::new();
+    let mut graph_returns = Vec::new();
     let mut marker_calls = vec![];
     let mut marker_returns = vec![];
     let mut token_accesses = vec![];
@@ -69,6 +74,13 @@ fn inspect(bytes: &[u8]) -> Result<Facts, String> {
                         }
                         marker_index = Some(imported);
                     }
+                    if imp.module == host_codrive::GRAPH_ABI {
+                        let edge = host_codrive::graph_edge_index(imp.name)
+                            .ok_or("Co-Drive proof invalid graph edge name")?;
+                        if graph_markers.insert(imported, (edge, ty)).is_some() {
+                            return Err("Co-Drive proof duplicate graph marker".into());
+                        }
+                    }
                     imported = imported
                         .checked_add(1)
                         .ok_or("Co-Drive evidence import count overflow")?;
@@ -94,6 +106,7 @@ fn inspect(bytes: &[u8]) -> Result<Facts, String> {
                     .ok_or("Co-Drive evidence function count overflow")?;
                 let mut reader = body.get_operators_reader().map_err(|e| e.to_string())?;
                 let mut active_marker: Option<(usize, usize)> = None;
+                let mut active_graph: Option<(usize, usize)> = None;
                 while !reader.eof() {
                     let begin = reader.original_position();
                     let op = reader.read().map_err(|e| e.to_string())?;
@@ -110,6 +123,12 @@ fn inspect(bytes: &[u8]) -> Result<Facts, String> {
                                     .into(),
                             ),
                         }
+                    }
+                    if let Some((edge, first)) = active_graph.take() {
+                        if !matches!(op, Operator::Return) {
+                            return Err("Co-Drive graph proof requires actual Return immediately after edge marker".into());
+                        }
+                        graph_returns.push((index, edge, first..end));
                     }
                     match op {
                         Operator::LocalGet { local_index: 0 } => {
@@ -128,13 +147,20 @@ fn inspect(bytes: &[u8]) -> Result<Facts, String> {
                             marker_calls.push((index, begin..reader.original_position()));
                             active_marker = Some((end, 0));
                         }
+                        Operator::Call { function_index }
+                            if graph_markers.contains_key(&function_index) =>
+                        {
+                            let (edge, _) = graph_markers[&function_index];
+                            graph_calls.push((index, edge, begin..end));
+                            active_graph = Some((edge, end));
+                        }
                         Operator::If { .. } | Operator::BrIf { .. } | Operator::BrTable { .. } => {
                             branch_present = true
                         }
                         _ => {}
                     }
                 }
-                if active_marker.is_some() {
+                if active_marker.is_some() || active_graph.is_some() {
                     return Err("Co-Drive proof missing actual guest Return after marker".into());
                 }
                 bodies.push(body.range());
@@ -157,7 +183,8 @@ fn inspect(bytes: &[u8]) -> Result<Facts, String> {
     let type_section = type_section.ok_or("Co-Drive evidence missing type bounds")?;
     let export_section = export_section.ok_or("Co-Drive evidence missing export bounds")?;
     let mut boundaries = vec![];
-    let stripped = marker_index.is_none();
+    let graph = !graph_markers.is_empty();
+    let stripped = marker_index.is_none() && !graph;
     if stripped {
         if exports.len() != 1
             || !marker_calls.is_empty()
@@ -166,6 +193,78 @@ fn inspect(bytes: &[u8]) -> Result<Facts, String> {
             || start_ty.results() != [V::I64]
         {
             return Err("Co-Drive Ready evidence layout mismatch".into());
+        }
+    } else if graph {
+        let count = graph_markers.len();
+        if marker_index.is_some()
+            || exports.len() != count + 1
+            || !start_ty.params().is_empty()
+            || start_ty.results() != [V::I32, V::I64]
+            || graph_calls.len() != graph_returns.len()
+        {
+            return Err("Co-Drive graph proof layout mismatch".into());
+        }
+        let mut stages = HashMap::from([(start_index, (ENTRY, 0usize))]);
+        for (edge, &name) in host_async::RESUME_NAMES[..count].iter().enumerate() {
+            let index = *exports
+                .get(name)
+                .ok_or("Co-Drive graph proof missing resume")?;
+            let (ty, _) = function(index).ok_or("Co-Drive graph proof undefined resume")?;
+            let (_, marker_ty) = graph_markers
+                .values()
+                .find(|(id, _)| *id == edge)
+                .ok_or("Co-Drive graph proof missing exact edge marker")?;
+            let sig = &types[*marker_ty as usize];
+            if ty.params() != sig.params()
+                || ty.results() != [V::I32, V::I64]
+                || sig.params().first() != Some(&V::I64)
+                || sig.results() != [V::I64]
+                || stages.insert(index, (name, edge + 1)).is_some()
+            {
+                return Err("Co-Drive graph proof exact typed resume mismatch".into());
+            }
+            if !graph_calls.iter().any(|(_, id, _)| *id == edge) {
+                return Err("Co-Drive graph proof edge has no physical marker call".into());
+            }
+        }
+        for ((producer, edge, marker), (save_producer, save_edge, save)) in
+            graph_calls.iter().zip(graph_returns.iter())
+        {
+            if producer != save_producer || edge != save_edge || marker.end != save.start {
+                return Err("Co-Drive graph proof marker/Return mismatch".into());
+            }
+            let &(producer_name, producer_order) = stages
+                .get(producer)
+                .ok_or("Co-Drive graph proof marker outside exported stage")?;
+            let consumer_name = host_async::RESUME_NAMES[*edge];
+            let consumer = exports[consumer_name];
+            if producer_order > *edge {
+                return Err("Co-Drive graph proof backward edge".into());
+            }
+            let (consumer_ty, consumer_body) =
+                function(consumer).ok_or("Co-Drive graph proof missing target body")?;
+            let (_, producer_body) =
+                function(*producer).ok_or("Co-Drive graph proof missing producer body")?;
+            let (_, read, restore) = token_accesses
+                .iter()
+                .find(|(f, _, _)| *f == consumer)
+                .ok_or("Co-Drive graph proof resume did not read owned token")?;
+            if !*read {
+                return Err("Co-Drive graph proof resume overwrote owned token".into());
+            }
+            boundaries.push(Boundary {
+                producer: *producer,
+                consumer,
+                producer_name,
+                consumer_name,
+                marker: marker.clone(),
+                save: save.clone(),
+                restore: restore.clone(),
+                producer_body,
+                consumer_body,
+                frame_lanes: consumer_ty.params().len() - 1,
+                graph: true,
+            });
         }
     } else {
         let count = exports
@@ -246,6 +345,7 @@ fn inspect(bytes: &[u8]) -> Result<Facts, String> {
                 producer_body,
                 consumer_body,
                 frame_lanes: *lanes,
+                graph: false,
             });
             producer = consumer;
             producer_name = consumer_name;
@@ -258,6 +358,7 @@ fn inspect(bytes: &[u8]) -> Result<Facts, String> {
         export_section,
         branch_present,
         stripped,
+        graph,
     })
 }
 fn whole_module(bytes: &[u8]) -> Vec<Range<usize>> {
@@ -291,10 +392,10 @@ pub(super) fn verify(
         span: (0..0).into(),
         message,
     })?;
-    // The source lowerer still permits only one ultimate callee and its
-    // acyclic tail-forwarding chain. Multiple sequential boundaries all
-    // belong to that verified callee region (or directly to main); the
-    // actual caller suffix executes only after the final typed result.
+    // Sequential legacy helpers form one verified tail chain. General
+    // graph edges may originate from distinct ordinary call sites;
+    // attribute retained graph witnesses only to the whole root until
+    // exact per-call-site source-to-byte provenance exists.
 
     let mut report = Vec::new();
     for OpaqueRequest {
@@ -306,8 +407,9 @@ pub(super) fn verify(
         whole_function,
     } in requests
     {
-        let entry_scope =
-            whole_function && (function == "main" || inlined_helpers.contains(&function.as_str()));
+        let entry_scope = whole_function
+            && (function == "main"
+                || (!facts.graph && inlined_helpers.contains(&function.as_str())));
         let state_property = matches!(
             property.as_str(),
             "async_save" | "async_restore" | "async_state_transition"
@@ -347,26 +449,51 @@ pub(super) fn verify(
             let mut details = vec![];
             for boundary in &facts.boundaries {
                 ranges.push(boundary.marker.clone());
-                let detail = format!(
-                    "actual pair_wait_async call at Wasm bytes {}..{} in {} (function {}); returns i32 status, i64 token and {} live frame lane(s); defined {} (function {}) accepts i64 token plus same lanes",
-                    boundary.marker.start,
-                    boundary.marker.end,
-                    boundary.producer_name,
-                    boundary.producer,
-                    boundary.frame_lanes,
-                    boundary.consumer_name,
-                    boundary.consumer
-                );
-                details.push(match property.as_str(){
-                    "async_save"=>{
-                        ranges.extend([boundary.save.clone(),boundary.producer_body.clone()]);
-                        format!("{detail}; actual guest Return at saved-frame bytes {}..{} carries ownership/frame",boundary.save.start,boundary.save.end)
+                let detail = if boundary.graph {
+                    format!(
+                        "actual graph edge marker call at Wasm bytes {}..{} in {} (function {}); exact typed host frame with {} lane(s); defined {} (function {}) accepts owned token plus same lanes",
+                        boundary.marker.start,
+                        boundary.marker.end,
+                        boundary.producer_name,
+                        boundary.producer,
+                        boundary.frame_lanes,
+                        boundary.consumer_name,
+                        boundary.consumer
+                    )
+                } else {
+                    format!(
+                        "actual pair_wait_async call at Wasm bytes {}..{} in {} (function {}); returns i32 status, i64 token and {} live frame lane(s); defined {} (function {}) accepts i64 token plus same lanes",
+                        boundary.marker.start,
+                        boundary.marker.end,
+                        boundary.producer_name,
+                        boundary.producer,
+                        boundary.frame_lanes,
+                        boundary.consumer_name,
+                        boundary.consumer
+                    )
+                };
+                details.push(match property.as_str() {
+                    "async_save" => {
+                        ranges.extend([boundary.save.clone(), boundary.producer_body.clone()]);
+                        format!(
+                            "{detail}; actual guest Return at saved-frame bytes {}..{} {}",
+                            boundary.save.start,
+                            boundary.save.end,
+                            if boundary.graph {
+                                "carries status/token after explicit host capture"
+                            } else {
+                                "carries ownership/frame"
+                            }
+                        )
                     }
-                    "async_restore"=>{
-                        ranges.extend([boundary.restore.clone(),boundary.consumer_body.clone()]);
-                        format!("{detail}; actual resume reads owned token at Wasm bytes {}..{}",boundary.restore.start,boundary.restore.end)
+                    "async_restore" => {
+                        ranges.extend([boundary.restore.clone(), boundary.consumer_body.clone()]);
+                        format!(
+                            "{detail}; actual resume reads owned token at Wasm bytes {}..{}",
+                            boundary.restore.start, boundary.restore.end
+                        )
                     }
-                    _=>detail,
+                    _ => detail,
                 });
             }
             (

@@ -2561,3 +2561,279 @@ fn final_byte_proof_reports_each_actual_pair_await_boundary() {
         (2, 1, 2)
     );
 }
+// Append to codrive_source.rs after R12 fixtures.
+fn r13_two_named_await_source(
+    left_first: bool,
+    left_second: bool,
+    dynamic_first: bool,
+    dynamic_second: bool,
+) -> String {
+    let sample = standard_async_select_match(true, true);
+    let (prefix, _) = sample.split_once("async fn main()->u64{").unwrap();
+    let source = format!(
+        "{prefix}{}",
+        r#"
+use std::task::select2_async::select2 as select_owned;
+fn settle_selected(s:SelectStep)->u64{
+    match s{
+        SelectStep::Left(w)=>{return settle_winner(w);},
+        SelectStep::Right(w)=>{return settle_winner(w);},
+        SelectStep::NeedWait(p)=>{return pending(p);},
+        SelectStep::Refused(p)=>{return pending(p);},
+    }
+}
+async fn main()->u64{
+    let mut pool:TestPool=acquire_pool();
+    FIRST_FLAG
+    let a:TestOp=acquire_op(&mut pool,FIRST_VALUE,42);
+    let b:TestOp=acquire_op(&mut pool,true,99);
+    let p:TestPair=pair(a,b);
+    let selected:SelectStep=await select_owned(p);
+    let first:u64=settle_selected(selected);
+    SECOND_FLAG
+    let c:TestOp=acquire_op(&mut pool,SECOND_VALUE,66);
+    let d:TestOp=acquire_op(&mut pool,true,77);
+    let q:TestPair=pair(c,d);
+    let selected2:SelectStep=await select_owned(q);
+    return first+settle_selected(selected2)+finish(pool);
+}
+"#
+    );
+    source
+        .replace(
+            "FIRST_FLAG",
+            &if dynamic_first {
+                format!("let mut flag1:bool={left_first};")
+            } else {
+                String::new()
+            },
+        )
+        .replace(
+            "FIRST_VALUE",
+            &if dynamic_first {
+                "flag1".into()
+            } else {
+                left_first.to_string()
+            },
+        )
+        .replace(
+            "SECOND_FLAG",
+            &if dynamic_second {
+                format!("let mut flag2:bool={left_second};")
+            } else {
+                String::new()
+            },
+        )
+        .replace(
+            "SECOND_VALUE",
+            &if dynamic_second {
+                "flag2".into()
+            } else {
+                left_second.to_string()
+            },
+        )
+}
+fn r13_graph_shape(bytes: &[u8]) -> (usize, usize) {
+    let mut edges = vec![];
+    let mut exports = vec![];
+    for p in Parser::new(0).parse_all(bytes) {
+        match p.unwrap() {
+            Payload::ImportSection(s) => {
+                for i in s.into_imports() {
+                    let i = i.unwrap();
+                    assert_ne!(
+                        i.name, "pair_wait_async",
+                        "graph never mixes legacy async marker"
+                    );
+                    if i.module == "natk.codrive.test.graph.v1" {
+                        edges.push(i.name.to_string());
+                    }
+                }
+            }
+            Payload::ExportSection(s) => {
+                exports.extend(s.into_iter().map(|e| e.unwrap().name.to_string()))
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        edges,
+        (0..edges.len())
+            .map(|i| format!("edge_{i}"))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(exports.len(), edges.len() + 1);
+    assert_eq!(exports[0], "_start");
+    (edges.len(), exports.len())
+}
+#[test]
+fn ordinary_named_select_twice_routes_only_actual_pending_edges() {
+    use natk_core::codrive::TestWake::{Left, Right};
+    for (first, second, dynamic_first, dynamic_second, wakes, expected, workers, resumes) in [
+        (false, true, false, true, vec![Right], 2119, 2, 1),
+        (false, true, true, true, vec![Right], 2119, 2, 1),
+        (true, false, true, false, vec![Left], 2108, 2, 1),
+        (true, false, true, true, vec![Left], 2108, 2, 1),
+        (true, true, true, true, vec![Left, Right], 2119, 4, 2),
+        (false, false, false, false, vec![], 2108, 0, 0),
+    ] {
+        let source = r13_two_named_await_source(first, second, dynamic_first, dynamic_second);
+        let artifact = compile(&source).unwrap();
+        let (edges, _) = r13_graph_shape(artifact.wasm());
+        if resumes == 0 {
+            assert_eq!(edges, 0);
+        } else {
+            assert!(edges >= resumes as usize && edges <= 8);
+        }
+        if dynamic_first && dynamic_second {
+            assert!(
+                edges > 1,
+                "graph permits alternate actual pending destination"
+            );
+        }
+        let raw = load_bootstrap_artifact(artifact.wasm().to_vec()).unwrap();
+        for a in [&artifact, &raw] {
+            let (v, r) =
+                natk_core::execute_with_codrive_wakes(a, 2_000_000, wakes.clone()).unwrap();
+            assert_eq!(v, Value::U64(expected));
+            assert_eq!(
+                (
+                    r.workers_started,
+                    r.registrations,
+                    r.guest_resume_calls,
+                    r.settled
+                ),
+                (workers, resumes, resumes, workers)
+            );
+            assert_eq!(r.guest_start_returns, u64::from(edges != 0));
+        }
+    }
+}
+#[test]
+fn two_named_select_graph_proof_and_ownership_fail_closed() {
+    use natk_core::OptimizationStatus as S;
+    let ready = r13_two_named_await_source(false, false, false, false);
+    let annotated = ready.replace(
+        "async fn main",
+        "#[require(async_save,async_restore,async_state_transition)]async fn main",
+    );
+    let a = compile(&annotated).unwrap();
+    assert_eq!(r13_graph_shape(a.wasm()), (0, 1));
+    assert_eq!(a.wasm(), compile(&ready).unwrap().wasm());
+    assert!(
+        a.optimization_report()
+            .iter()
+            .all(|e| e.status == S::Verified && e.module_wide_proof)
+    );
+    let dynamic = r13_two_named_await_source(true, true, true, true);
+    let annotated = dynamic.replace(
+        "async fn main",
+        "#[expect(async_save,async_restore,async_state_transition)]async fn main",
+    );
+    let a = compile(&annotated).unwrap();
+    assert_eq!(a.wasm(), compile(&dynamic).unwrap().wasm());
+    assert!(
+        a.optimization_report()
+            .iter()
+            .all(|e| e.status == S::Retained)
+    );
+    assert!(
+        compile(&dynamic.replace("async fn main", "#[require(async_save)]async fn main")).is_err()
+    );
+    // First nominal result is not still owned after real settlement.
+    assert!(
+        compile(&dynamic.replace(
+            "return first+settle_selected(selected2)+finish(pool);",
+            "return first+settle_selected(selected)+settle_selected(selected2)+finish(pool);"
+        ))
+        .is_err()
+    );
+    assert!(
+        compile(&dynamic.replace(
+            "return first+settle_selected(selected2)+finish(pool);",
+            "return first;"
+        ))
+        .is_err()
+    );
+}
+// Optional additional R13 coverage, append after graph fixtures.
+#[test]
+fn graph_mutable_caller_mask_and_actual_settlement_survive_both_physical_edges() {
+    use natk_core::codrive::TestWake::{Left, Right};
+    for (left1, left2, wakes, expected, registers) in [
+        (true, true, vec![Left, Right], 2126, 2),
+        (false, true, vec![Right], 2126, 1),
+    ] {
+        let source = r13_two_named_await_source(left1, left2, true, true)
+            .replace(
+                "let selected:SelectStep=await select_owned(p);",
+                "let mut mask:u64=5;let selected:SelectStep=await select_owned(p);",
+            )
+            .replace(
+                "let first:u64=settle_selected(selected);",
+                "let first:u64=settle_selected(selected);mask=mask+2;",
+            )
+            .replace(
+                "return first+settle_selected(selected2)+finish(pool);",
+                "return first+settle_selected(selected2)+mask+finish(pool);",
+            );
+        // Both the caller and standard select2 helper use spelling "mask";
+        // the latter must not alias either captured caller scalar.
+        let a = compile(&source).unwrap();
+        let loaded = load_bootstrap_artifact(a.wasm().to_vec()).unwrap();
+        for artifact in [&a, &loaded] {
+            let (v, r) =
+                natk_core::execute_with_codrive_wakes(artifact, 2_000_000, wakes.clone()).unwrap();
+            assert_eq!(v, Value::U64(expected));
+            assert_eq!(
+                (r.registrations, r.guest_resume_calls),
+                (registers, registers)
+            );
+        }
+    }
+}
+
+#[test]
+fn graph_dead_await_arm_is_checked_before_transactional_edge_rollback() {
+    let source=r13_two_named_await_source(false,false,false,false)
+        .replace("use std::task::select2_async::select2 as select_owned;",r#"
+async fn select_owned(p:TestPair)->SelectStep{
+    match select2_step(p){
+        SelectStep::Left(w)=>{return SelectStep::Left(w);},
+        SelectStep::Right(w)=>{return SelectStep::Right(w);},
+        SelectStep::Refused(p)=>{return SelectStep::Refused(p);},
+        SelectStep::NeedWait(p)=>{let residual:TestPair=await wait_owned_pair(p);return SelectStep::NeedWait(residual);},
+    }
+}
+"#);
+    let a = compile(&source).unwrap();
+    assert_eq!(r13_graph_shape(a.wasm()), (0, 1));
+    assert_eq!(
+        execute_with_codrive_report(&a, 1_000_000).unwrap().0,
+        Value::U64(2108)
+    );
+    let bad = source.replace(
+        "return SelectStep::NeedWait(residual);",
+        "return SelectStep::NeedWait(p);",
+    );
+    assert_ne!(bad, source);
+    assert!(
+        compile(&bad).is_err(),
+        "moved pair in erased await arm still rejected"
+    );
+}
+#[test]
+fn opaque_mutable_pair_roundtrip_invalidates_second_graph_ready_fact() {
+    let source = r13_two_named_await_source(false, false, false, false).replace(
+        "let q:TestPair=pair(c,d);",
+        "let mut q:TestPair=pair(c,d);observe_pair(&mut q);",
+    );
+    let a = compile(&source).unwrap();
+    assert!(r13_graph_shape(a.wasm()).0 > 0);
+    let (v, r) = execute_with_codrive_report(&a, 1_000_000).unwrap();
+    assert_eq!(v, Value::U64(2108));
+    assert_eq!((r.registrations, r.guest_resume_calls), (0, 0));
+    assert!(
+        compile(&source.replace("async fn main", "#[require(async_save)]async fn main")).is_err()
+    );
+}

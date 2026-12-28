@@ -2725,3 +2725,53 @@ library tail chain may encompass the same ultimate multi-await helper;
 whole-helper proof is transitive, not a claim of a separate wrapper frame.
 Still bounded sequential stage routing, not an arbitrary non-tail named
 call graph with dynamic Ready/Pending continuation IDs.
+
+### Ordinary non-tail named Co-Drive continuation graph
+
+The experimental explicit test-provider profile additionally admits two
+ordinary named `let result = await helper(owner)` calls in one root caller.
+Each helper returns a finite scalar or nominal value after a direct owned
+pair await or terminal exhaustive selection match. The Ready arms execute
+the actual ordinary caller suffix in the same guest invocation, including
+any subsequent named call; only actual Pending branches produce a marker
+and physical guest Return. The versioned `natk.codrive.test.graph.v1`
+capability imports exact edge-specific typed frames `(i64 pair, live lanes...)
+-> i64 pair`, and `_start`/defined resume stages return `(i32 status,i64
+payload)`. Resume exports accept the independently validated marker's exact
+parameter schema. Eight dense graph edges, forward-only physical routing,
+no direct guest calls to stage exports, and no mixing with the old async
+marker are admitted. A host test frame contains only the typed args of one
+actual armed edge; ownership mutation is blocked until the physical guest
+return. The marker and returned token must agree. Ready may skip an edge
+without registration, fake yield, or queued wake consumption.
+
+This is an explicit test host-frame capability, not a production global
+allocator or implicit guest memory. No linear guest memory/table/global
+is introduced. All live nonCopy owners cross the edge and only needed Copy
+lanes are captured; immutable constants may be rematerialized. The ordinary
+caller and callee lexical frames are kept separate; all original source arms
+are type/ownership checked before any impossible branch/code/graph subtree
+is removed. The finite cold-Ready analysis seeds prior await values Unknown
+and proves only reconstructed normal-return owner facts in the actual
+subsequent source prefix. All-Ready strips the entire marker/resume graph;
+opaque calls remain opaque. Runtime Ready can still skip potential edges.
+
+Actual standard `select2` twice: both compile-known Ready 3003B, result2108,
+zero graph markers, registrations or resumes. First compile-known Ready and
+second dynamic Pending3542B; first dynamic Ready and second Pending4649B;
+first Pending and second compile-known Ready3585B; both dynamic4649B with
+five potential edges and actual two resumes, 4 workers/settlements, 2 stop
+requests, result2119 for wakes left/right. Raw and source agree. Both-known
+hard state proofs Verified in final ordinary bytes; dynamic root state
+expectations Retained from all actual marker/Return/token-read byte ranges.
+Annotated/unannotated bytes identical. Graph helper scope retention is
+Unknown (no exact per-call-site source attribution), not fabricated from
+root-wide evidence; module-wide guest-state absence still applies. General
+host no_alloc/no_suspend is not established by guest state elimination.
+
+Current graph source scope is two sequential named calls, not arbitrary
+nested named control or recursion. Caller suffix duplication across distinct
+Ready arms currently grows graph/code; subsequent common-join lowering is
+needed before more named calls are admitted. Native selfhost/WASI graph
+parity, production memory providers, fairness and parent cancellation
+remain separate from this bounded test-provider implementation.

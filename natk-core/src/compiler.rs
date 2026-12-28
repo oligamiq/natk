@@ -22,6 +22,8 @@ mod host_async;
 mod host_codrive;
 #[path = "host_codrive_facts.rs"]
 mod host_codrive_facts;
+#[path = "host_codrive_graph_reencode.rs"]
+mod host_codrive_graph_reencode;
 #[path = "host_codrive_proof.rs"]
 mod host_codrive_proof;
 #[path = "host_codrive_stage.rs"]
@@ -2513,6 +2515,87 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
                 "Co-Drive await helper assertion requires final-artifact proof",
             );
         }
+        // An ordinary caller with two named awaits requires an actual
+        // continuation graph (Ready does not manufacture a sequential yield).
+        if host_codrive_stage::graph_stage::named_count(
+            &main.body.value,
+            authority,
+            &ready_functions,
+        ) > 1
+        {
+            let graph = host_codrive_stage::graph_stage::lower(
+                main,
+                &sigs,
+                &enums,
+                &ready_functions,
+                authority,
+                &host_contracts,
+            )?;
+            let edge_count = graph.edges.len();
+            let first = sigs.len() as u32; // original function index space, relocated below
+            let mut exports = ExportSection::new();
+            exports.export(ENTRY, ExportKind::Func, first);
+            // Temporarily retain the old async import's original index;
+            // graph marker types are exact and append without renumbering
+            // any existing type. Temporary Call sentinels are resolved
+            // along with all ordinary calls/exports before publication.
+            for (i, (lanes, _)) in graph.edges.iter().enumerate() {
+                let ty = types.len();
+                let mut params = vec![ValType::I64];
+                params.extend_from_slice(lanes);
+                types.ty().function(params, [ValType::I64]);
+                imports.import(
+                    host_codrive::GRAPH_ABI,
+                    host_codrive::GRAPH_EDGE_NAMES[i],
+                    wasm_encoder::EntityType::Function(ty),
+                );
+            }
+            let ty = types.len();
+            if edge_count == 0 {
+                types.ty().function([], [ValType::I64]);
+            } else {
+                types.ty().function([], [ValType::I32, ValType::I64]);
+            }
+            funcs.function(ty);
+            code.function(&graph.start);
+            for (i, (lanes, body)) in graph.edges.into_iter().enumerate() {
+                let ty = types.len();
+                let mut params = vec![ValType::I64];
+                params.extend(lanes);
+                types.ty().function(params, [ValType::I32, ValType::I64]);
+                funcs.function(ty);
+                code.function(&body);
+                exports.export(
+                    host_async::RESUME_NAMES[i],
+                    ExportKind::Func,
+                    first + 1 + i as u32,
+                );
+            }
+            let mut temporary = Module::new();
+            temporary
+                .section(&types)
+                .section(&imports)
+                .section(&funcs)
+                .section(&exports)
+                .section(&code);
+            let wasm = host_codrive_graph_reencode::relocate(
+                &temporary.finish(),
+                imported,
+                sigs[authority].index,
+                edge_count,
+            )
+            .map_err(|message| Diagnostic {
+                phase: Phase::Verify,
+                span: main.body.span,
+                message,
+            })?;
+            return Ok(Artifact {
+                wasm,
+                entry_type: ScalarType::U64,
+                host: HostKind::CoDriveTest,
+                optimization: vec![],
+            });
+        }
         let stages = host_codrive_stage::lower(
             main,
             &sigs,
@@ -2916,6 +2999,11 @@ pub fn load_bootstrap_artifact(bytes: Vec<u8>) -> Result<Artifact, String> {
                         (host_storage::DIAG_ABI, "block_report") => diagnostics = true,
                         (host_async::ABI, "begin" | "resume" | "begin_final") => pending = true,
                         (CODRIVE_ABI, name) if codrive_primitive(name) => codrive = true,
+                        (host_codrive::GRAPH_ABI, name)
+                            if host_codrive::graph_edge_index(name).is_some() =>
+                        {
+                            codrive = true
+                        }
                         _ => return Err("unrecognized bootstrap backing capability import".into()),
                     }
                     imports.push((imp.module, imp.name));
@@ -2929,7 +3017,7 @@ pub fn load_bootstrap_artifact(bytes: Vec<u8>) -> Result<Artifact, String> {
                         + usize::from(imports.contains(&(host_storage::DIAG_ABI, "block_report")));
                     if imports.len()
                         > if codrive {
-                            CODRIVE_NAMES.len()
+                            CODRIVE_NAMES.len() + host_async::MAX_PENDING_STAGES
                         } else {
                             max_imports
                         }

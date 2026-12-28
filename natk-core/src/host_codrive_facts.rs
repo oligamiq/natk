@@ -835,3 +835,62 @@ pub(super) fn possible_chain_match_tags<'src>(
     tags.dedup();
     (!tags.is_empty()).then_some((t, tags))
 }
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn graph_match_tags<'src>(
+    initial_visible_names: &[(&'src str, bool)],
+    root_prefix: &[Spanned<Statement<'src>>],
+    helper: &Function<'src>,
+    args: &[Spanned<Expr<'src>>],
+    match_prefix: &[Spanned<Statement<'src>>],
+    scrutinee: &Spanned<Expr<'src>>,
+    sigs: &HashMap<&'src str, Signature>,
+    enums: &[EnumDef<'src>],
+    functions: &HashMap<&'src str, &Function<'src>>,
+    hosts: &HashMap<&'src str, &'src str>,
+) -> Option<(ScalarType, Vec<usize>)> {
+    let mut eval = Eval {
+        sigs,
+        enums,
+        functions,
+        hosts,
+        active: vec![],
+        fuel: BUDGET,
+    };
+    let mut env = Env::new();
+    // Prior caller values may have changed across a preceding suspension.
+    // Begin with no facts, including previous owner readiness or scalar values.
+    for &(name, mutable) in initial_visible_names {
+        env.bind(name, Fact::Unknown, mutable, enums)?;
+    }
+    let mut env = straight(&mut eval, root_prefix, env)?;
+    {
+        if args.len() != helper.parameters.len() {
+            return None;
+        }
+        let mut facts = vec![];
+        for arg in args {
+            let f = eval.expr(arg, &mut env, false)?;
+            if f == Fact::Bottom {
+                return None;
+            }
+            facts.push(f);
+        }
+        env = Env::new();
+        for (p, f) in helper.parameters.iter().zip(facts) {
+            if matches!(p.value.ty.value, Type::Reference { .. }) {
+                return None;
+            }
+            env.bind(p.value.name.value, f, false, enums)?;
+        }
+        env.scopes.push(HashMap::new());
+    }
+    let mut env = straight(&mut eval, match_prefix, env)?;
+    let Fact::Nominal(t, vars) = eval.expr(scrutinee, &mut env, false)? else {
+        return None;
+    };
+    let mut tags = vars.into_iter().map(|(i, _)| i).collect::<Vec<_>>();
+    tags.sort_unstable();
+    tags.dedup();
+    (!tags.is_empty()).then_some((t, tags))
+}

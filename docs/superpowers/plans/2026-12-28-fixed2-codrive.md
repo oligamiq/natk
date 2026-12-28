@@ -78,3 +78,17 @@ save Return and token restore byte witnesses across both stages. Eight
 actual stages accepted, ninth rejected. Next arbitrary non-tail named
 sequence with dynamic Ready skips is a real continuation graph/destination
 problem, not license to force extra frame/yield; design separate.
+
+### R13 ordinary non-tail graph (bounded explicit test provider)
+
+- [x] RED raw alternate destinations and two ordinary named source awaits.
+- [x] Exact typed explicit graph edge ABI, forward-only routing, physical
+  guest-return-before-wait, no synthetic Ready suspension, no guest memory.
+- [x] Source caller suffix and ownership across two ordinary named calls;
+  finite normal-return Ready facts, dead arms still checked, empty graph
+  stripped, root final-byte Retained/Verified proof without helper guessing.
+- [x] Raw transfer-cut RED via accepted post-marker owner mutation (result100);
+  reject guest owner/domain access until actual physical producer return.
+- [x] Full regression, exact native fixedpoint, independent review and push.
+- [ ] R14 common Ready join before broader bounded named-call graph; avoid
+  duplicated caller suffixes and graph edges, preserve exact source checking.

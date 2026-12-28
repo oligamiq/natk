@@ -359,3 +359,237 @@ fn raw_one_stage_twenty_import_group_remains_compatible() {
         (1, 1, 1, 2)
     );
 }
+
+fn graph_imports() -> String {
+    let base = IMPORTS
+        .lines()
+        .filter(|s| !s.contains("pair_wait_async"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        r#"{base}
+(import "natk.codrive.test.graph.v1" "edge_0" (func $edge0 (param i64 i64 i32) (result i64)))
+(import "natk.codrive.test.graph.v1" "edge_1" (func $edge1 (param i64 i64 i64) (result i64)))
+"#
+    )
+}
+fn graph_start(first_pending: bool) -> String {
+    START
+        .replace("(result i32 i64 i64 i32)", "(result i32 i64)")
+        .replace(
+            "i32.const 1 local.get $pair call $arm local.get $pool i32.const 1",
+            &format!(
+                r#"i32.const 1
+ i32.const {} if (result i64)
+  local.get $pair local.get $pool i32.const 1 call $edge0
+ else
+  local.get $pair local.get $pool i64.const 50 call $edge1
+ end"#,
+                i32::from(first_pending)
+            ),
+        )
+}
+fn graph_body() -> String {
+    two_stage_body()
+        .replace("(result i32 i64 i64 i64)", "(result i32 i64)")
+        .replace("(result i64)", "(result i32 i64)")
+        .replace(
+            "i32.const 1 local.get $pair call $arm local.get $pool local.get $value",
+            "i32.const 1 local.get $pair local.get $pool local.get $value call $edge1",
+        )
+        .replace(
+            "local.get $value local.get $first i64.add\n)",
+            "i32.const 0 local.get $value local.get $first i64.add\n)",
+        )
+}
+fn graph_early_body() -> String {
+    let body = graph_body();
+    let middle_start = body
+        .find("local.get $pool i32.const 1 i64.const 100")
+        .unwrap();
+    let middle_end = body.find("\n)\n").unwrap();
+    body.replace(
+        &body[middle_start..middle_end],
+        "local.get $pool call $pool_close drop drop i32.const 0 local.get $value",
+    )
+}
+
+#[test]
+fn raw_graph_routes_exact_typed_frames_and_skips_unused_resume() {
+    use natk_core::execute_with_codrive_wakes;
+    let body = graph_body();
+    let imports = graph_imports();
+    for (pending, wakes, expected, resumes, settled) in [
+        (true, vec![TestWake::Left, TestWake::Right], 211, 2, 4),
+        (true, vec![TestWake::Right, TestWake::Left], 122, 2, 4),
+        (false, vec![TestWake::Right], 72, 1, 2),
+    ] {
+        let a = load_bootstrap_artifact(raw(&imports, &graph_start(pending), &body)).unwrap();
+        assert!(execute(&a, 1_000_000).is_err());
+        let (v, r) = execute_with_codrive_wakes(&a, 1_000_000, wakes).unwrap();
+        assert_eq!(v, Value::U64(expected));
+        assert_eq!(
+            (
+                r.guest_start_returns,
+                r.guest_resume_calls,
+                r.registrations,
+                r.workers_started,
+                r.stop_requests,
+                r.resumes,
+                r.settled
+            ),
+            (1, resumes, resumes, settled, resumes, settled, settled)
+        );
+    }
+}
+
+#[test]
+fn raw_graph_ready_branches_do_not_create_fake_waits_or_resume() {
+    use natk_core::execute_with_codrive_wakes;
+    let imports = graph_imports();
+    let early = graph_early_body();
+    let a = load_bootstrap_artifact(raw(&imports, &graph_start(true), &early)).unwrap();
+    let (v, r) =
+        execute_with_codrive_wakes(&a, 1_000_000, [TestWake::Right, TestWake::Left]).unwrap();
+    assert_eq!(v, Value::U64(22));
+    assert_eq!(
+        (
+            r.guest_start_returns,
+            r.guest_resume_calls,
+            r.registrations,
+            r.settled
+        ),
+        (1, 1, 1, 2)
+    );
+    let ready = graph_start(true).replace(
+        "call $pool_open",
+        "i32.const 1 if i32.const 0 i64.const 77 return end call $pool_open",
+    );
+    let a = load_bootstrap_artifact(raw(&imports, &ready, &early)).unwrap();
+    let (v, r) = execute_with_codrive_wakes(&a, 1_000_000, [TestWake::Left]).unwrap();
+    assert_eq!(v, Value::U64(77));
+    assert_eq!(
+        (
+            r.guest_start_returns,
+            r.guest_resume_calls,
+            r.registrations,
+            r.settled
+        ),
+        (1, 0, 0, 0)
+    );
+}
+
+#[test]
+fn raw_graph_timeout_retains_same_pair_and_exact_lanes() {
+    let a =
+        load_bootstrap_artifact(raw(&graph_imports(), &graph_start(false), &graph_body())).unwrap();
+    let (v, r) = execute_with_codrive_report(&a, 1_000_000).unwrap();
+    assert_eq!(v, Value::U64(50));
+    assert_eq!(
+        (
+            r.guest_start_returns,
+            r.guest_resume_calls,
+            r.registrations,
+            r.stop_requests,
+            r.settled
+        ),
+        (1, 1, 1, 2, 2)
+    );
+}
+
+#[test]
+fn raw_graph_runtime_rejects_marker_mismatch_duplicate_stale_and_ready_abandon() {
+    let imports = graph_imports();
+    let start = graph_start(true);
+    let body = graph_body();
+    let edge = "local.get $pair local.get $pool i32.const 1 call $edge0";
+    let cases = [
+        (
+            start.replace(edge, &format!("{edge} local.get $pair i32.const 0 call $pair_stop drop local.get $pair i32.const 0 call $test_pair_terminal drop drop")),
+            "graph frame already transferred",
+        ),
+        (
+            start.replace(edge, &format!("{edge} drop i64.const 999")),
+            "marker/pair/edge mismatch",
+        ),
+        (
+            start.replace(edge, &format!("{edge} drop {edge}")),
+            "invalid or duplicate Co-Drive graph edge",
+        ),
+        (
+            start.replace(
+                edge,
+                "i64.const 999 local.get $pool i32.const 1 call $edge0",
+            ),
+            "expired or invalid codrive owner",
+        ),
+        (
+            start.replace(
+                "i32.const 1\n i32.const 1 if (result i64)",
+                "i32.const 0\n i32.const 1 if (result i64)",
+            ),
+            "Ready abandoned armed edge",
+        ),
+        (
+            start.replace(
+                "call $pool_open",
+                "i32.const 1 if i32.const 1 i64.const 999 return end call $pool_open",
+            ),
+            "pending without marker",
+        ),
+    ];
+    for (bad, expected) in cases {
+        assert_ne!(bad, start);
+        let a = load_bootstrap_artifact(raw(&imports, &bad, &body)).unwrap();
+        let err = execute_with_codrive_wake(&a, 1_000_000, TestWake::Left).unwrap_err();
+        assert!(err.contains(expected), "{err} expected {expected}");
+    }
+}
+
+#[test]
+fn raw_graph_verifier_rejects_malformed_topology_and_mixed_groups() {
+    let imports = graph_imports();
+    let start = graph_start(true);
+    let body = graph_body();
+    let bad = imports.replace("\"edge_1\"", "\"edge_2\"");
+    assert!(load_bootstrap_artifact(raw(&bad, &start, &body)).is_err());
+    let bad = body.replace("__natk_resume_1", "__natk_resume_2");
+    assert!(load_bootstrap_artifact(raw(&imports, &start, &bad)).is_err());
+    let bad = body
+        .replace("(param $first i64)", "(param $first i32)")
+        .replace(
+            "local.get $first i64.add",
+            "local.get $first i64.extend_i32_u i64.add",
+        );
+    assert!(load_bootstrap_artifact(raw(&imports, &start, &bad)).is_err());
+    let bad = body.replace(
+        "i32.const 0 local.get $value local.get $first i64.add",
+        "i32.const 1 local.get $pair local.get $pool i32.const 1 call $edge0",
+    );
+    assert!(load_bootstrap_artifact(raw(&imports, &start, &bad)).is_err());
+    let bad = body.replace(
+        "(func (export \"__natk_resume\")",
+        "(func $r0 (export \"__natk_resume\")",
+    );
+    let call_stage = start.replace("local.get $pair local.get $pool i32.const 1 call $edge0",
+        "local.get $pair local.get $pool i32.const 1 call $r0 drop drop local.get $pair local.get $pool i32.const 1 call $edge0");
+    assert!(load_bootstrap_artifact(raw(&imports, &call_stage, &bad)).is_err());
+    let bad_start = start.replace(
+        "local.get $pair local.get $pool i64.const 50 call $edge1",
+        "local.get $pair local.get $pool i32.const 1 call $edge0",
+    );
+    assert!(load_bootstrap_artifact(raw(&imports, &bad_start, &graph_early_body())).is_err());
+    let mixed = format!(
+        r#"{imports}
+(import "natk.codrive.test.v1" "pair_wait_async" (func $old_arm (param i64) (result i64)))"#
+    );
+    assert!(load_bootstrap_artifact(raw(&mixed, &start, &body)).is_err());
+    let extra =
+        format!(r#"{body} (func (export "extra") (result i32 i64) i32.const 0 i64.const 0)"#);
+    assert!(load_bootstrap_artifact(raw(&imports, &start, &extra)).is_err());
+    let bad_helper = format!(
+        r#"{body} (func $illegal (param i64 i64 i32) (result i64)
+        local.get 0 local.get 1 local.get 2 call $edge0)"#
+    );
+    assert!(load_bootstrap_artifact(raw(&imports, &start, &bad_helper)).is_err());
+}
