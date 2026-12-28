@@ -38,3 +38,13 @@ checking. Known tagged selection in ordinary named helper removes async
 import and entire resume artifact (2931->2722B, same1049). R9 actual
 final-byte source requirement evidence for guest state absence/retained
 marker, with opaque host effects remaining Unknown.
+
+R9: actual final artifact source proof for bounded Co-Drive async profile.
+Known Ready verifies hard guest save/restore/state-transition absence;
+actual retained marker/physical Return/frame reads/resume witness dynamic
+whole root and sole inlined helper. Annotations byte-identical; unknown
+host/no precise source scope stays Unknown, hard fails, expectation advisory.
+Remaining distinct work: arbitrary typed async composition/early-result
+forwarding and general compile-time Ready analysis for opaque operation
+handles, explicit fairness cursor and parent cancellation, native selfhost
+Co-Drive profile and WASI target adapters. Do not label these complete.

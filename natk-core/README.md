@@ -2579,3 +2579,41 @@ actual await arm, with a straight-line caller suffix and finite nominal
 result. General arbitrary async composition, fair cursor, parent stop
 concurrency, native selfhost support for the new Co-Drive ABI and final
 source assertion proof are separate remaining work.
+
+### Final-byte assertions on bounded Co-Drive async source
+
+The ordinary `#[require(...)]` / `#[expect(...)]` annotations now reach
+an independent Co-Drive final-byte verifier for the bounded async source
+profile. Annotations are removed from the source effect lowering and do
+not alter emitted Wasm. The verifier revalidates strict memoryless Wasm,
+exact backing capability signatures, actual defined entry/resume types,
+and every actual operator. It locates the retained marker Call, checks
+that the exact number of captured `LocalGet` lanes immediately precedes
+physical guest Return, and locates the actual read of owned token
+parameter 0 in the separate resume body. A statically stripped Ready
+artifact has no async import, no marker Call, no resume export/function,
+and the independently verified ordinary scalar entry.
+
+`#[require(async_save,async_restore,async_state_transition)]` succeeds
+when those guest operations are absent throughout the final artifact.
+The concrete proven Ready named-helper fixture is 2696 bytes with and
+without annotations, byte-identical; six hard proofs Verified across
+`main` and the inlined `classify` helper, each with final range `[0,2696)`.
+Actual execution has zero guest stage return/resume or registration.
+The dynamic fixture is 2874 bytes, annotated/unannotated byte-identical;
+retained marker Call is at bytes 2844..2846, resume parameter read at
+2856..2858 in physical function 55. Required dynamic `async_save` fails
+with actual retained evidence before publishing any artifact. Advisory
+expectations report without changing execution. Whole-entry and sole
+inlined-helper retention are mapped conservatively; arbitrary local
+retention scopes without provenance remain Unknown. Strict guest-memory,
+global and dynamic-dispatch absence is independently verified.
+
+`no_suspend`/`async_suspend` are Retained when actual async boundary
+survives. On the stripped Ready fixture, opaque synchronous host calls
+are not a proven nonblocking contract, so `no_suspend` or `no_alloc`
+remain Unknown and hard requirements fail; absence of guest continuation
+state is not a promise that all external host effects disappear. Raw
+Wasm reload carries no source assertion claim. This is final emitted-byte
+evidence for the bounded explicit test profile, not engine JIT, generic
+arbitrary futures, native Co-Drive parity or other target proof.

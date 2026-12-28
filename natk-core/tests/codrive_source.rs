@@ -1524,3 +1524,221 @@ async fn main()->u64{let r:R=await try_case();return decode(r)+100;}
         ),
     }
 }
+// Append to natk-core/tests/codrive_source.rs after R7/R8 fixtures.
+fn r9_composed_source(known: bool) -> String {
+    let sample = standard_async_select_match(!known, true);
+    let (prefix, _) = sample.split_once("async fn main()->u64{").unwrap();
+    let source = format!(
+        "{prefix}{}",
+        r#"
+async fn classify(step:SelectStep)->SelectStep{
+    match step{
+        SelectStep::Left(w)=>{return SelectStep::Left(w);},
+        SelectStep::Right(w)=>{return SelectStep::Right(w);},
+        SelectStep::Refused(p)=>{return SelectStep::Refused(p);},
+        SelectStep::NeedWait(p)=>{let resumed:TestPair=await wait_owned_pair(p);return select_after_wait(resumed);},
+    }
+}
+fn select_after_wait(p:TestPair)->SelectStep{
+    let mut p:TestPair=p;let mask:u64=observe_pair(&mut p);
+    if (mask&1)==1{return SelectStep::Left(finish_pair(p,false));}
+    if (mask&2)==2{return SelectStep::Right(finish_pair(p,true));}
+    return SelectStep::NeedWait(p);
+}
+fn settle_selection(selected:SelectStep,pool:TestPool)->u64{
+    match selected{
+        SelectStep::Left(w)=>{return settle_winner(w)+finish(pool);},
+        SelectStep::Right(w)=>{return settle_winner(w)+finish(pool);},
+        SelectStep::NeedWait(p)=>{return pending(p)+finish(pool);},
+        SelectStep::Refused(p)=>{return pending(p)+finish(pool);},
+    }
+}
+async fn main()->u64{
+    let mut pool:TestPool=acquire_pool();
+    let a:TestOp=acquire_op(&mut pool,LEFT_PENDING,42);
+    let b:TestOp=acquire_op(&mut pool,true,99);
+    let mut p:TestPair=pair(a,b);
+    START
+    let selected:SelectStep=await classify(ARG);
+    return settle_selection(selected,pool);
+}
+"#
+    );
+    source
+        .replace("LEFT_PENDING", &(!known).to_string())
+        .replace(
+            "START",
+            if known {
+                "advance_pair(&mut p,false);let w:TestWinner=finish_pair(p,false);"
+            } else {
+                ""
+            },
+        )
+        .replace(
+            "ARG",
+            if known {
+                "SelectStep::Left(w)"
+            } else {
+                "select2_step(p)"
+            },
+        )
+}
+#[test]
+fn final_codrive_known_ready_state_elimination_has_byte_evidence_and_opaque_suspend() {
+    use natk_core::OptimizationStatus as S;
+    let source = r9_composed_source(true);
+    let base = compile(&source).unwrap();
+    let annotated=source.replace("async fn main","#[require(async_save,async_restore,async_state_transition)]#[expect(no_suspend,async_suspend,no_alloc)]async fn main")
+        .replace("async fn classify","#[require(async_save,async_restore,async_state_transition)]async fn classify");
+    let a = compile(&annotated).unwrap();
+    assert_eq!(
+        a.wasm(),
+        base.wasm(),
+        "assertions never change emitted bytes"
+    );
+    let rows = a.optimization_report();
+    assert_eq!(rows.len(), 9);
+    for row in rows {
+        if matches!(
+            row.property.as_str(),
+            "async_save" | "async_restore" | "async_state_transition"
+        ) {
+            assert_eq!(row.status, S::Verified);
+            assert!(row.required && row.module_wide_proof);
+            assert_eq!(
+                row.byte_ranges,
+                std::iter::once(0..a.wasm().len()).collect::<Vec<_>>()
+            );
+        } else {
+            assert_eq!(row.status, S::Unknown);
+            assert!(!row.required && !row.module_wide_proof);
+        }
+    }
+    assert!(
+        compile(&source.replace("async fn main", "#[require(no_suspend)]async fn main")).is_err()
+    );
+    let (v, r) = execute_with_codrive_report(&a, 1_000_000).unwrap();
+    assert_eq!(v, Value::U64(1042));
+    assert_eq!(
+        (r.guest_start_returns, r.guest_resume_calls, r.registrations),
+        (0, 0, 0)
+    );
+}
+#[test]
+fn final_codrive_dynamic_marker_and_resume_remain_actual_evidence() {
+    use natk_core::OptimizationStatus as S;
+    let source = r9_composed_source(false);
+    let base = compile(&source).unwrap();
+    let annotated=source.replace("async fn main","#[expect(async_save,async_restore,async_state_transition,no_suspend,async_suspend,no_alloc)]async fn main")
+        .replace("async fn classify","#[expect(async_restore)]async fn classify")
+        .replace("return settle_selection(selected,pool);","#[expect(async_restore)]return settle_selection(selected,pool);");
+    let a = compile(&annotated).unwrap();
+    assert_eq!(a.wasm(), base.wasm());
+    let mut imports = 0u32;
+    let mut marker = None;
+    let mut resume = None;
+    let mut marker_bytes = None;
+    let mut resume_body = None;
+    let mut functions = 0u32;
+    for payload in Parser::new(0).parse_all(a.wasm()) {
+        match payload.unwrap() {
+            Payload::ImportSection(s) => {
+                for i in s.into_imports() {
+                    let i = i.unwrap();
+                    if i.name == "pair_wait_async" {
+                        marker = Some(imports);
+                    }
+                    imports += 1;
+                }
+            }
+            Payload::ExportSection(s) => {
+                for e in s {
+                    let e = e.unwrap();
+                    if e.name == "__natk_resume" {
+                        resume = Some(e.index);
+                    }
+                }
+            }
+            Payload::CodeSectionEntry(body) => {
+                if resume == Some(imports + functions) {
+                    resume_body = Some(body.range());
+                }
+                functions += 1;
+                let mut reader = body.get_operators_reader().unwrap();
+                while !reader.eof() {
+                    let begin = reader.original_position();
+                    if let wasmparser::Operator::Call { function_index } = reader.read().unwrap()
+                        && marker == Some(function_index)
+                    {
+                        marker_bytes = Some(begin..reader.original_position());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let marker = marker_bytes.unwrap();
+    let resume_index = resume.unwrap();
+    let resume = resume_body.unwrap();
+    let contains = |ranges: &[std::ops::Range<usize>], needle: &std::ops::Range<usize>| {
+        ranges
+            .iter()
+            .any(|r| r.start <= needle.start && r.end >= needle.end)
+    };
+    let rows = a.optimization_report();
+    assert_eq!(rows.len(), 8);
+    let retained = rows
+        .iter()
+        .filter(|r| r.status == S::Retained)
+        .collect::<Vec<_>>();
+    assert_eq!(retained.len(), 6);
+    for row in retained {
+        assert!(!row.module_wide_proof);
+        assert!(
+            contains(&row.byte_ranges, &marker),
+            "marker witness missing"
+        );
+        assert!(row.byte_ranges.iter().all(|r| r.end <= a.wasm().len()));
+        if row.property == "async_restore" {
+            assert_eq!(row.function_index, Some(resume_index));
+            assert!(contains(&row.byte_ranges, &resume));
+        }
+    }
+    assert_eq!(rows.iter().filter(|r| r.status == S::Unknown).count(), 2);
+    assert!(
+        compile(&source.replace("async fn main", "#[require(async_save)]async fn main")).is_err()
+    );
+    let (v, r) =
+        natk_core::execute_with_codrive_wake(&a, 1_000_000, natk_core::codrive::TestWake::Left)
+            .unwrap();
+    assert_eq!(v, Value::U64(1042));
+    assert_eq!(
+        (r.guest_start_returns, r.guest_resume_calls, r.registrations),
+        (1, 1, 1)
+    );
+}
+
+#[test]
+fn final_codrive_async_stage_memoryless_proof_is_actual_and_raw_has_no_source_claim() {
+    use natk_core::OptimizationStatus as S;
+    let source = r9_composed_source(false);
+    let annotated=source.replace("async fn main","#[require(guest_memory,guest_memory_read,guest_memory_write,guest_global_read,guest_global_write,dynamic_dispatch)]async fn main");
+    let base = compile(&source).unwrap();
+    let a = compile(&annotated).unwrap();
+    assert_eq!(a.wasm(), base.wasm());
+    assert_eq!(a.optimization_report().len(), 6);
+    assert!(
+        a.optimization_report()
+            .iter()
+            .all(|r| r.status == S::Verified
+                && r.required
+                && r.module_wide_proof
+                && r.byte_ranges == std::iter::once(0..a.wasm().len()).collect::<Vec<_>>())
+    );
+    let raw = load_bootstrap_artifact(a.wasm().to_vec()).unwrap();
+    assert!(raw.optimization_report().is_empty());
+    assert!(
+        compile(&source.replace("async fn main", "#[require(avoidable_copies)]async fn main"))
+            .is_err()
+    );
+}

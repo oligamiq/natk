@@ -20,6 +20,8 @@ mod continuation_liveness;
 mod host_async;
 #[path = "../../runtime/core-wasm/codrive.rs"]
 mod host_codrive;
+#[path = "host_codrive_proof.rs"]
+mod host_codrive_proof;
 #[path = "host_codrive_stage.rs"]
 mod host_codrive_stage;
 #[path = "host_codrive_strip.rs"]
@@ -2614,6 +2616,7 @@ fn compile_module(
     let (effect_module, opaque) = optimization::effect_source(module).map_err(|e| vec![e])?;
     let input_mode=module.items.iter().any(|i|matches!(&i.value,Item::Host(h) if h.attributes.iter().any(|a|a.value.name.value=="host"&&a.value.arguments.first().is_some_and(|p|host_input::primitive(p.value)||storage_primitive(p.value)||p.value=="block_publish"||p.value=="block_report"||codrive_primitive(p.value)))));
     let codrive_mode=module.items.iter().any(|i|matches!(&i.value,Item::Host(h) if h.attributes.iter().any(|a|a.value.name.value=="host"&&a.value.arguments.first().is_some_and(|p|codrive_primitive(p.value)))));
+    let codrive_await_mode=module.items.iter().any(|i|matches!(&i.value,Item::Host(h) if h.attributes.iter().any(|a|a.value.name.value=="host"&&a.value.arguments.first().is_some_and(|p|p.value=="pair_wait_async"))));
     let mut inline_trace = None;
     let mut artifact = match (!codrive_mode)
         .then(|| host_async::try_lower(&effect_module))
@@ -2642,7 +2645,14 @@ fn compile_module(
             }
         }) {
         Some(x) => x,
-        None => lower(module, (0..source_len).into()),
+        None => lower(
+            if codrive_await_mode {
+                &effect_module
+            } else {
+                module
+            },
+            (0..source_len).into(),
+        ),
     }
     .map_err(|e| vec![e])?;
     verify_artifact(&artifact).map_err(|message| {
@@ -2652,6 +2662,19 @@ fn compile_module(
             message,
         }]
     })?;
+    if codrive_await_mode {
+        // The bounded source lowerer rejects every unused or extra async
+        // helper, and verifies the one named await's lexical resolution.
+        // The optional sole non-root helper is therefore the actual staged
+        // source scope, not an arbitrary declaration guessed from syntax.
+        let helper = module.items.iter().find_map(|i| match &i.value {
+            Item::Function(f) if f.is_async && f.name.value != "main" => Some(f.name.value),
+            _ => None,
+        });
+        artifact.optimization =
+            host_codrive_proof::verify(opaque, artifact.wasm(), helper).map_err(|e| vec![e])?;
+        return Ok(artifact);
+    }
     if matches!(
         artifact.host,
         HostKind::PendingTest
