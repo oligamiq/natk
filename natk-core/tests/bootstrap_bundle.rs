@@ -2540,3 +2540,159 @@ pub fn make(n:u64)->Inner{return Inner::Held(n);}
     assert_eq!(status, Value::U64(0));
     assert_eq!(run(&bytes.unwrap()), 42);
 }
+// R29 Natk-authored stage1 pure-subset explicit nonCopy Try acceptance.
+// Append only after verified R28 nested layout parity. Actual stage1
+// publication/execution; no Co-Drive host resource or task-role claim.
+const R29_TRY: &str = r#"
+#[noncopy]enum Inner{Empty,Held(u64)}
+#[noncopy]enum Wrapped{Empty,Layer(Inner),Code(u64)}
+#[noncopy]#[try(Ok,Err)]enum Attempt{Err(Wrapped),Ok(Inner)}
+fn pass(r:Attempt)->Attempt{let i:Inner=r?;return Attempt::Ok(i);}
+fn number(i:Inner)->u64{match i{Inner::Empty=>{return 7;},Inner::Held(n)=>{return n;},}}
+fn inspect(r:Attempt)->u64{
+    match r{
+        Attempt::Ok(i)=>{return number(i);},
+        Attempt::Err(w)=>{match w{Wrapped::Empty=>{return 11;},Wrapped::Layer(i)=>{return 10000+number(i);},Wrapped::Code(n)=>{return 20000+n;},}},
+    }
+}
+fn sink(a:Inner,b:Inner)->Attempt{let n:u64=number(a);return Attempt::Ok(b);}
+fn borrowed(a:&Inner,b:Inner)->Attempt{return Attempt::Ok(b);}
+fn main()->u64{return inspect(pass(INPUT));}
+"#;
+#[test]
+fn selfhost_noncopy_try_transfers_exact_nested_residual_or_success_payload() {
+    let stage1 = compiler();
+    for (value, want) in [
+        ("Attempt::Ok(Inner::Held(42))", 42),
+        ("Attempt::Ok(Inner::Empty)", 7),
+        ("Attempt::Err(Wrapped::Layer(Inner::Held(42)))", 10042),
+        ("Attempt::Err(Wrapped::Layer(Inner::Empty))", 10007),
+        ("Attempt::Err(Wrapped::Code(99))", 20099),
+        ("Attempt::Err(Wrapped::Empty)", 11),
+    ] {
+        let source = R29_TRY.replace("INPUT", value);
+        let oracle = natk_core::compile(&source).unwrap();
+        assert_eq!(execute(&oracle, 100_000).unwrap(), Value::U64(want));
+        let (status, bytes) = output(&stage1, framed(&source, &[]));
+        assert_eq!(status, Value::U64(0), "{source}");
+        let bytes = bytes.expect("actual stage1 publication");
+        assert_eq!(run(&bytes), want);
+        let raw = natk_core::load_bootstrap_artifact(bytes).unwrap();
+        assert_eq!(execute(&raw, 100_000).unwrap(), Value::U64(want));
+    }
+}
+#[test]
+fn selfhost_noncopy_try_unit_success_and_ordinary_copy_scalar_contract() {
+    let stage1 = compiler();
+    let owner = r#"
+#[noncopy]enum Carry{Empty,Held(u64)}
+#[noncopy]#[try(Done,Err)]enum R{Err(Carry),Done}
+fn pass(r:R)->R{r?;return R::Done;}
+fn inspect(r:R)->u64{match r{R::Done=>{return 7;},R::Err(c)=>{match c{Carry::Empty=>{return 9;},Carry::Held(n)=>{return n+100;},}},}}
+fn main()->u64{return inspect(pass(INPUT));}
+"#;
+    let scalar = r#"
+#[try(Ok,Err)]enum S{Err(u64),Ok(u64)}
+fn pass(r:S)->S{let n:u64=r?;return S::Ok(n+1);}
+fn main()->u64{match pass(INPUT){S::Ok(n)=>{return n;},S::Err(e)=>{return e+100;},}}
+"#;
+    for (base, value, want) in [
+        (owner, "R::Done", 7),
+        (owner, "R::Err(Carry::Held(42))", 142),
+        (owner, "R::Err(Carry::Empty)", 9),
+        (scalar, "S::Ok(41)", 42),
+        (scalar, "S::Err(9)", 109),
+    ] {
+        let source = base.replace("INPUT", value);
+        let oracle = natk_core::compile(&source).unwrap();
+        assert_eq!(execute(&oracle, 100_000).unwrap(), Value::U64(want));
+        let (status, bytes) = output(&stage1, framed(&source, &[]));
+        assert_eq!(status, Value::U64(0), "{source}");
+        assert_eq!(run(&bytes.unwrap()), want);
+    }
+}
+#[test]
+fn selfhost_noncopy_try_exact_maximal_tuple_all_intermediate_tags_nonzero() {
+    let stage1 = compiler();
+    let mut prefix="#[noncopy]enum E0{Empty,Held(u64)}fn take0(x:E0)->u64{match x{E0::Empty=>{return 0;},E0::Held(n)=>{return n;},}}".to_owned();
+    let mut value = "E0::Held(42)".to_owned();
+    for i in 1..=13 {
+        prefix.push_str(&format!("#[noncopy]enum E{i}{{Empty,Layer(E{})}}fn take{i}(x:E{i})->u64{{match x{{E{i}::Empty=>{{return 0;}},E{i}::Layer(v)=>{{return take{}(v);}},}}}}",i-1,i-1));
+        value = format!("E{i}::Layer({value})");
+    }
+    // E13 has fifteen lanes and every actual nested tag is one.
+    // Reversing the outer declared variant order tests residual tag1 too.
+    for (declaration, tag, want) in [
+        ("Err(E13),Ok(E13)", "Ok", 42),
+        ("Err(E13),Ok(E13)", "Err", 142),
+        ("Ok(E13),Err(E13)", "Err", 142),
+        ("Ok(E13),Err(E13)", "Ok", 42),
+    ] {
+        let source = format!(
+            "{prefix}#[noncopy]#[try(Ok,Err)]enum Attempt{{{declaration}}}fn pass(x:Attempt)->Attempt{{let v:E13=x?;return Attempt::Ok(v);}}fn inspect(x:Attempt)->u64{{match x{{Attempt::Ok(v)=>{{return take13(v);}},Attempt::Err(v)=>{{return 100+take13(v);}},}}}}fn main()->u64{{return inspect(pass(Attempt::{tag}({value})));}}"
+        );
+        let oracle = natk_core::compile(&source).unwrap();
+        assert_eq!(execute(&oracle, 1_000_000).unwrap(), Value::U64(want));
+        let (status, bytes) = output(&stage1, framed(&source, &[]));
+        assert_eq!(status, Value::U64(0));
+        let bytes = bytes.unwrap();
+        assert_eq!(run(&bytes), want);
+        let mut width = 0;
+        for payload in wasmparser::Parser::new(0).parse_all(&bytes) {
+            if let wasmparser::Payload::TypeSection(s) = payload.unwrap() {
+                for ty in s.into_iter_err_on_gc_types() {
+                    let ty = ty.unwrap();
+                    width = width.max(ty.params().len()).max(ty.results().len());
+                }
+            }
+        }
+        assert_eq!(width, 16);
+    }
+}
+#[test]
+fn selfhost_noncopy_try_rejects_owner_loss_exact_nominal_mismatch_and_invalid_contract() {
+    let stage1 = compiler();
+    let source = R29_TRY.replace("INPUT", "Attempt::Ok(Inner::Held(42))");
+    for bad in [
+        source.replace("#[try(Ok,Err)]", "#[try(Ok,Ok)]"),
+        source.replace(
+            "#[noncopy]#[try(Ok,Err)]enum Attempt",
+            "#[try(Ok,Err)]enum Attempt",
+        ),
+        source.replace(
+            "enum Attempt{Err(Wrapped),Ok(Inner)}",
+            "enum Attempt{Err(Wrapped),Ok(Inner),Third}",
+        ),
+        source.replace(
+            "let i:Inner=r?;return Attempt::Ok(i);",
+            "let i:Inner=r?;return Attempt::Err(Wrapped::Code(9));",
+        ),
+        source.replace(
+            "let i:Inner=r?;return Attempt::Ok(i);",
+            "r?;return Attempt::Err(Wrapped::Code(9));",
+        ),
+        source.replace(
+            "let i:Inner=r?;return Attempt::Ok(i);",
+            "let n:u64=r.payload;return r;",
+        ),
+        format!(
+            "{source}fn bad(other:Inner,r:Attempt)->Attempt{{let i:Inner=r?;return sink(other,i);}}"
+        ),
+        format!("{source}fn bad(a:Inner,r:Attempt)->Attempt{{return sink(a,r?);}}"),
+        format!(
+            "{source}fn bad(a:Inner,r:Attempt)->Attempt{{if false{{return sink(a,r?);}}else{{let n:u64=number(a);return r;}}}}"
+        ),
+        format!(
+            "{source}fn bad(a:Inner,r:Attempt)->Attempt{{let result:Attempt=borrowed(&a,r?);let n:u64=number(a);return result;}}"
+        ),
+        format!(
+            "{source}#[noncopy]#[try(Ok,Err)]enum Other{{Err(Wrapped),Ok(Inner)}}fn bad(r:Attempt)->Other{{let i:Inner=r?;return Other::Ok(i);}}"
+        ),
+    ] {
+        assert_ne!(bad, source);
+        assert!(natk_core::compile(&bad).is_err(), "stage0 accepted {bad}");
+        let (status, bytes) = output(&stage1, framed(&bad, &[]));
+        assert_ne!(status, Value::U64(0), "stage1 accepted {bad}");
+        assert!(bytes.is_none());
+    }
+}

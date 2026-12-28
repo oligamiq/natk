@@ -154,9 +154,15 @@ pub fn known(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&Block,own
     if n.kind==12{
         let t:CheckResult=known_span(&s,&symbols,&layout,&sigs,&locals,owner,n.left_start,n.left_end);
         if t.code!=0{return t;}
-        if type_kind(&layout,t.value)!=4||type_noncopy(&layout,t.value)||try_success(&layout,t.value)==missing()||signature_field(&sigs,owner,5)!=t.value{return bad(5,n.start,n.end);}
+        // Try transfers the actual complete residual of the exact
+        // enclosing function's nominal result; nonCopy is not a reason
+        // to reinterpret or discard that owner.
+        if type_kind(&layout,t.value)!=4||member_count(&layout,t.value)!=2||signature_field(&sigs,owner,5)!=t.value{return bad(5,n.start,n.end);}
         let tag:u64=try_success(&layout,t.value);
+        let err:u64=try_residual(&layout,t.value);
+        if tag>=2||err>=2||tag==err{return bad(5,n.start,n.end);}
         let m:u64=member_at(&layout,t.value,tag);
+        if m==0{return bad(5,n.start,n.end);}
         return good(member_type(&layout,m));
     }
     if n.kind==8{

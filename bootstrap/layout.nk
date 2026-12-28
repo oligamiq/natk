@@ -226,7 +226,8 @@ fn enum_attributes(s:&Input,b:&mut Block,id:u64,n:SyntaxNode)->LayoutResult{
             pos=token_span(close).end;
         }else{return bad(8,start,p.end);}
     }
-    if noncopy&&success!=missing(){return bad(8,n.start,n.end);}
+    // Explicit two-variant Try is also legal on a nonCopy enum. The
+    // existing exact returned nominal and owner-path checks control it.
     // Payload ownership is checked after every declared enum's own flags
     // and member types are available, including acyclic forward aliases.
     let mut flags:u64=n.aux*2;

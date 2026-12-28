@@ -173,16 +173,27 @@ fn invalid_layouts_rejected() {
 }
 
 #[test]
-fn noncopy_try_layout_has_explicit_stage0_and_bootstrap_boundary() {
+fn noncopy_try_layout_matches_stage0_and_bootstrap() {
     let source = "#[try(A,B)] #[noncopy] enum E {A,B} fn main()->u64{return 0;}";
     assert!(
         compile(source).is_ok(),
         "stage0 supports explicit nonCopy Try"
     );
-    assert_ne!(
-        run(source, ""),
+    let start = source.find("E {").unwrap();
+    let inspect = format!(
+        r#"
+        let t:u64=type_lookup(&input,&table,0,{start},{end});
+        if t==0||!type_noncopy(&table,t)||type_lanes(&table,t)!=2{{return 101;}}
+        if try_success(&table,t)!=0||try_residual(&table,t)!=1{{return 102;}}
+        let a:u64=member_at(&table,t,0);let b:u64=member_at(&table,t,1);
+        if member_type(&table,a)!=3||member_type(&table,b)!=3{{return 103;}}
+    "#,
+        end = start + 1
+    );
+    assert_eq!(
+        run(source, &inspect),
         0,
-        "bootstrap nonCopy Try parity not yet supported"
+        "bootstrap actual nonCopy Try layout"
     );
 }
 

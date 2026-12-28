@@ -305,3 +305,17 @@ problem, not license to force extra frame/yield; design separate.
 - [x] Actual stage1 all four grouped tests GREEN (stage0 oracle, real
   published artifact execute), nonzero exact16 tags and negative paths.
 - [x] Independent actual review/full regression/exact native fixedpoint/push.
+
+### R29 native pure nonCopy Try parity
+
+- [x] Actual native stage1 RED three grouped positives did not publish;
+  invalid group previously passed. Separate R28 pure nested baseline.
+- [x] Explicit nonCopy Try layout + exact two distinct tags/same nominal
+  result/typed success member; previous full tuple error transfer and
+  R25b nested in-flight/owner/loan guarding unchanged.
+- [x] Actual stage1 all4 grouped tests GREEN incl exact16 nonzero tags,
+  actual output/load/execute and all ownership/contract negatives.
+- [x] Bootstrap layout actual positive replaces former parity boundary;
+  corrected inspection fixture nested borrow of same table with separate
+  lookups (no compiler relaxation); actual layout and R25b loss test green.
+- [x] Independent actual review/full regression/exact native fixedpoint/push.

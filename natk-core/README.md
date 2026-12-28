@@ -3355,3 +3355,23 @@ oracle but is not the compiler exercised by those tests. Existing native
 lane-generic codegen needs no new storage or hidden ownership machinery.
 Native nonCopy Try remains a separate next milestone; Co-Drive task roles,
 WASI multi-I/O, and general MustSettle native parity are not claimed.
+
+### Native pure nonCopy Try parity (R29)
+
+The Natk-written bootstrap compiler now accepts explicit two-variant
+nonCopy `#[try(Success,Residual)]` layouts in its supported pure nested
+nominal subset. Exact same nominal return, count two, distinct in-range
+success/error tags and actual typed success member are checked. Existing
+lane-generic expression emitter consumes the actual operand once, returns
+its full typed residual tuple and borrowed-owner roundtrips on the error
+path, loads only the active success payload otherwise; R25b inherited
+in-flight owner and other-scope/loan guards remain active. No cancellation
+or automatic settlement is emitted. Actual stage1 generated source
+artifacts publish and execute nested owned success/error, Unit success and
+old scalar Try, exact16 maximum tuple with nonzero intermediate tags and
+both outer tag orders; loss of owner/in-flight/drop/loan/dead paths and
+nominal/tag mismatches reject. The bootstrap layout test independently
+inspects nonCopy status, exact lanes/member types/tag identities. This is
+native pure nominal parity, not native Co-Drive host roles or async graph
+parity. Those require separate explicit validated host contracts and real
+stage-generated source execution.

@@ -619,10 +619,16 @@ fn emit_expr_raw(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut B
     if n.kind==12{
         let a:CheckResult=known_span(&s,&symbols,&layout,&sigs,&locals,owner,n.left_start,n.left_end);
         if a.code!=0{return false;}
+        // Actual typed operand is consumed once; any other live owner,
+        // prior call operand, or outstanding loan blocks early return.
         if !emit_span_inflight(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n.left_start,n.left_end,a.value,ordinary,inflight)||inflight||no_live_owned(&locals).code!=0{return false;}
         let idx:u64=fresh(&layout,&mut decls,base,start,a.value);
         let err:u64=try_residual(&layout,a.value);
         if idx==missing()||!store(&layout,&mut out,idx,a.value)||!local_get(&mut out,idx)||!i64_const(&mut out,err)||!byte(&mut out,81)||!byte(&mut out,4)||!byte(&mut out,64){return false;}
+        // Error Return moves the entire same-nominal tuple (including
+        // wide owner payload, tag and padding), plus borrowed parameters.
+        // No Drop/stop/settlement is emitted. Success loads only the
+        // selected payload's actual width and resumes ordinary accounting.
         if !load(&layout,&mut out,idx,a.value)||!return_owners(&layout,&sigs,&mut out,owner)||!byte(&mut out,15)||!byte(&mut out,11){return false;}
         return load(&layout,&mut out,idx+1,ty);
     }
