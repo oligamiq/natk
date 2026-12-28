@@ -496,3 +496,44 @@ fn explicit_trace_capacity_refusal_never_publishes() {
         no_publication(&c, source, &[]);
     }
 }
+
+#[test]
+fn selfhost_nominal_dispatch_proves_known_tag_without_erasing_payload_call_or_dead_type_checks() {
+    use wasmparser::{Operator, Parser, Payload};
+    let c = compiler();
+    let direct = "enum E{A(u64),B(u64)} #[require(branch)]fn main()->u64{match E::A(42){E::A(n)=>{return n;},E::B(n)=>{return n/0;},}}";
+    let bound = "enum E{A(u64),B(u64)} fn main()->u64{let v:E=E::A(42);let x:E=v;#[require(branch)]match x{E::A(n)=>{return n;},E::B(n)=>{return n/0;},}}";
+    let wrapper = "#[noncopy]enum E{A(u64),B(u64)} fn wrap(x:u64)->E{return E::A(x);}fn main()->u64{let v:E=wrap(42);#[require(branch)]match v{E::A(n)=>{return n;},E::B(n)=>{return n/0;},}}";
+    for (source, call) in [(direct, false), (bound, false), (wrapper, true)] {
+        let bytes = compile_case(&c, source, &[], 42, 0, &[]);
+        let mut got_call = false;
+        for p in Parser::new(0).parse_all(&bytes) {
+            if let Payload::CodeSectionEntry(body) = p.unwrap() {
+                for op in body.get_operators_reader().unwrap() {
+                    let op = op.unwrap();
+                    assert!(!matches!(
+                        op,
+                        Operator::If { .. } | Operator::BrIf { .. } | Operator::I64DivU
+                    ));
+                    got_call |= matches!(op, Operator::Call { .. });
+                }
+            }
+        }
+        assert_eq!(got_call, call);
+    }
+    let dynamic = bound.replace("let x:E=v;", "let mut x:E=v;");
+    reject(&c, &dynamic, &[], 106);
+    let invalid = bound.replace("return n/0;", "return false;");
+    let b = framed(&invalid, &[]);
+    let (status, a, _) = execute_with_artifact_and_diagnostics(
+        &c,
+        2_000_000_000,
+        Some(b.clone()),
+        b.len() * 32 + 32768,
+    )
+    .unwrap();
+    assert_ne!(status, Value::U64(0));
+    assert!(a.is_none());
+    let looped = "enum E{A,B}fn main()->u64{let mut n:u64=0;while n<3{match E::B{E::A=>{return 99;},E::B=>{n=n|3;continue;},}n=100;}return n;}";
+    compile_case(&c, looped, &[], 3, 0, &[]);
+}

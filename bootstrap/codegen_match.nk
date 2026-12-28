@@ -4,6 +4,12 @@
 // a malformed runtime variant tag traps instead of fabricating success.
 use std::io::input::Input;
 use alloc::words::Block;
+use alloc::words::Word;
+use alloc::words::Status;
+use alloc::words::length;
+use alloc::words::get;
+use alloc::words::set;
+use alloc::words::truncate;
 use bootstrap::lexer::Token;
 use bootstrap::lexer::Span;
 use bootstrap::lexer_input::next;
@@ -31,6 +37,7 @@ use bootstrap::ownership::join_snapshot;
 use bootstrap::ownership::release_snapshot;
 use bootstrap::codegen_body::emit_block;
 use bootstrap::codegen_expr::emit_span;
+use bootstrap::codegen_expr::ordinary_known_nominal_tag;
 use bootstrap::codegen_expr::fresh;
 use bootstrap::codegen_expr::load;
 use bootstrap::codegen_expr::store;
@@ -39,12 +46,34 @@ use bootstrap::wasm_writer::uleb;
 use bootstrap::emitter::local_get;
 use bootstrap::emitter::i64_const;
 use bootstrap::emitter::marked_unreachable;
+use bootstrap::emitter::valid_code_word;
 
 fn missing()->u64{return 18446744073709551615;}
 fn ok(v:u64)->CheckResult{return CheckResult{code:0,start:0,end:0,value:v};}
 fn err(c:u64,a:u64,b:u64)->CheckResult{return CheckResult{code:c,start:a,end:b,value:0};}
 fn owner_error(r:OwnerResult)->CheckResult{return err(r.code+200,r.start,r.end);}
 
+// Preserve both original nesting depths: the outer match exit Block
+// and the selected arm's former If label become unconditional Blocks.
+// The emitted selected arm includes any original br 1 fallthrough exit.
+fn read_code(b:&Block,i:u64)->u64{match get(&b,i){Word::Ok(v)=>{return v;},Word::Err(e)=>{return missing();},}}
+fn set_code(b:&mut Block,i:u64,v:u64)->bool{match set(&mut b,i,v){Status::Ok=>{return true;},Status::Err(e)=>{return false;},}}
+fn compact_match(code:&mut Block,dest:u64,first:u64,last:u64)->bool{
+    let end:u64=length(&code);
+    if dest>end||end-dest<6||first<dest+4||first>last||last>=end{return false;}
+    let size:u64=last-first;
+    if size>end-dest-6{return false;}
+    if !set_code(&mut code,dest,2)||!set_code(&mut code,dest+1,64)||!set_code(&mut code,dest+2,2)||!set_code(&mut code,dest+3,64){return false;}
+    let mut i:u64=0;
+    while i<size{
+        let word:u64=read_code(&code,first+i);
+        if !valid_code_word(word)||!set_code(&mut code,dest+4+i,word){return false;}
+        i=i+1;
+    }
+    let tail:u64=dest+4+size;
+    if !set_code(&mut code,tail,11)||!set_code(&mut code,tail+1,11){return false;}
+    match truncate(&mut code,tail+2){Status::Ok=>{return true;},Status::Err(e)=>{return false;},}
+}
 pub fn emit_match(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,owner:u64,base:u64,decl_start:u64,n:SyntaxNode,scope:u64,depth:u64,loop_depth:u64,ordinary:bool)->CheckResult{
     let typed:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&locals,owner,n.name_start,n.name_end,0);
     if typed.code!=0{return typed;}
@@ -52,6 +81,9 @@ pub fn emit_match(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut 
     if type_kind(&layout,ty)!=4{return err(5,n.name_start,n.name_end);}
     let count:u64=member_count(&layout,ty);
     if count==0||count>64{return err(2,n.start,n.end);}
+    let mut selected:u64=missing();
+    if ordinary{selected=ordinary_known_nominal_tag(&s,&symbols,&layout,&sigs,&locals,owner,n.name_start,n.name_end,ty);}
+    if selected>=count{selected=missing();}
     let target:u64=fresh(&layout,&mut decls,base,decl_start,ty);
     if target==missing(){return err(11,n.start,n.end);}
     if !emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,decl_start,n.name_start,n.name_end,ty,ordinary)||!store(&layout,&mut code,target,ty){return err(100,n.name_start,n.name_end);}
@@ -63,6 +95,8 @@ pub fn emit_match(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut 
     let mut seen:u64=0;
     let mut reachable:u64=missing();
     let mut terminal:u64=missing();
+    let prefix:u64=length(&code);
+    let mut selected_first:u64=missing();let mut selected_last:u64=missing();let mut selected_state:u64=missing();let mut selected_terminal:u64=0;
     if !byte(&mut code,2)||!byte(&mut code,64){return err(100,n.start,n.end);}
     while i<n.count{
         let restored:OwnerResult=restore_snapshot(&mut locals,&states,entry.value);
@@ -95,6 +129,7 @@ pub fn emit_match(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut 
         if bound!=(payload!=3){return err(5,vs.start,vs.end);}
         if symbol(&s,after)!=15933{return err(1,vs.start,token_span(after).end);}
         if !local_get(&mut code,target)||!i64_const(&mut code,tag)||!byte(&mut code,81)||!byte(&mut code,4)||!byte(&mut code,64){return err(100,vs.start,vs.end);}
+        let arm_first:u64=length(&code);
         if bound{
             let index:u64=fresh(&layout,&mut decls,base,decl_start,payload);
             if index==missing(){return err(11,bind_start,bind_end);}
@@ -123,6 +158,10 @@ pub fn emit_match(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut 
                     if saved.code!=0{return owner_error(saved);}
                     terminal=saved.value;
                 }
+                if tag==selected{
+                    selected_first=arm_first;selected_last=length(&code);selected_terminal=result.value;
+                    if result.value==0{selected_state=reachable;}else{selected_state=terminal;}
+                }
                 if !byte(&mut code,11){return err(100,arm.start,arm.end);}
                 let sep:Token=next(&s,arm.end);
                 if symbol(&s,sep)==44{pos=token_span(sep).end;}
@@ -140,6 +179,15 @@ pub fn emit_match(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut 
     if symbol(&s,close)!=125||token_span(close).start!=n.body_end{return err(1,pos,n.end);}
     // Every known tag either terminates or branches out. Unknown tags trap.
     if !marked_unreachable(&mut code,ordinary,3,n.start,n.end)||!byte(&mut code,11){return err(100,n.start,n.end);}
+    if selected_state!=missing(){
+        let restored:OwnerResult=restore_snapshot(&mut locals,&states,selected_state);
+        if restored.code!=0{return owner_error(restored);}
+        let released:OwnerResult=release_snapshot(&mut states,entry.value);
+        if released.code!=0{return owner_error(released);}
+        if !compact_match(&mut code,prefix,selected_first,selected_last){return err(100,n.start,n.end);}
+        if selected_terminal!=0&&!marked_unreachable(&mut code,ordinary,3,n.start,n.end){return err(100,n.start,n.end);}
+        return ok(selected_terminal);
+    }
     if reachable!=missing(){
         let restored:OwnerResult=restore_snapshot(&mut locals,&states,reachable);
         if restored.code!=0{return owner_error(restored);}

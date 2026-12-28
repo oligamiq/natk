@@ -65,6 +65,7 @@ use bootstrap::ownership::local_mode;
 use bootstrap::ownership::local_mutable;
 use bootstrap::ownership::local_known;
 use bootstrap::ownership::local_constant_value;
+use bootstrap::ownership::local_nominal_tag;
 use bootstrap::ownership::use_value;
 use bootstrap::ownership::borrow_local;
 use bootstrap::ownership::restore_local;
@@ -297,6 +298,73 @@ fn closed_return(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&Block
             }
         },
         Parsed::Err(e)=>{return constant_unknown();},
+    }
+}
+// Known discriminants do not grant payload or callee elimination.
+// Actual constructors/wrapper calls and complete source checks survive.
+fn constructor_tag(s:&Input,layout:&Block,sigs:&Block,owner:u64,n:ExprNode,ty:u64)->u64{
+    let sc:u64=scope(&sigs,owner);
+    let mut v:Variant=Variant{code:2,ty:0,member:missing(),payload:0};
+    if n.kind==5{
+        v=variant_at(&s,&layout,sc,n);
+        if v.payload!=3{return missing();}
+    }else if n.kind==9{
+        v=call_variant(&s,&layout,sc,n.left_start,n.left_end);
+        if v.payload==3&&n.arity!=0{return missing();}
+        if v.payload!=3&&n.arity!=1{return missing();}
+    }else{return missing();}
+    if v.code!=0||v.ty!=ty{return missing();}
+    let tag:u64=member_ordinal(&layout,v.member);
+    if tag>=64{return missing();}return tag;
+}
+fn wrapper_nominal_tag(s:&Input,layout:&Block,sigs:&Block,f:u64,ty:u64)->u64{
+    if f==missing()||sig_field(&sigs,f,10)!=0||(sig_field(&sigs,f,6)&2)!=0||sig_field(&sigs,f,5)!=ty{return missing();}
+    let begin:u64=sig_field(&sigs,f,8);let end:u64=sig_field(&sigs,f,9);
+    if begin>=end{return missing();}
+    let open:Token=next(&s,begin);let opening:Span=token_span(open);
+    if symbol(&s,open)!=123||opening.start!=begin||opening.end>=end{return missing();}
+    match statement(&s,opening.end,end,true){
+        Parsed::Ok(body)=>{
+            if body.kind!=45&&(body.kind!=34||body.aux==0){return missing();}
+            let close:Token=next(&s,body.end);
+            if symbol(&s,close)!=125||token_span(close).end!=end{return missing();}
+            match grouped_expression(&s,body.body_start,body.body_end){
+                Parse::Ok(expr)=>{
+                    let tag:u64=constructor_tag(&s,&layout,&sigs,f,expr,ty);
+                    if tag==missing(){return missing();}
+                    // A simple payload cannot early-return another variant
+                    // via Try/await; all ordinary functions are subsequently
+                    // fully typechecked and emitted independently.
+                    if expr.kind==9&&expr.arity==1{
+                        match nth_arg(&s,expr.right_start,expr.right_end,0){
+                            Parse::Ok(arg)=>{if arg.kind!=1&&arg.kind!=2&&arg.kind!=3&&arg.kind!=4&&arg.kind!=5{return missing();}},
+                            Parse::Err(e)=>{return missing();},
+                        }
+                    }
+                    return tag;
+                },
+                Parse::Err(e)=>{return missing();},
+            }
+        },
+        Parsed::Err(e)=>{return missing();},
+    }
+}
+pub fn ordinary_known_nominal_tag(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&Block,owner:u64,a:u64,b:u64,ty:u64)->u64{
+    if type_kind(&layout,ty)!=4{return missing();}
+    match grouped_expression(&s,a,b){
+        Parse::Ok(n)=>{
+            if n.kind==3{
+                let row:u64=find_local(&s,&locals,n.start,n.end);
+                return local_nominal_tag(&locals,row,ty);
+            }
+            let tag:u64=constructor_tag(&s,&layout,&sigs,owner,n,ty);
+            if tag!=missing(){return tag;}
+            if n.kind!=9{return missing();}
+            let f:u64=function_at(&s,&symbols,&sigs,&locals,owner,n.left_start,n.left_end);
+            if f==owner{return missing();}
+            return wrapper_nominal_tag(&s,&layout,&sigs,f,ty);
+        },
+        Parse::Err(e)=>{return missing();},
     }
 }
 fn closed_zero_arg_call(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&Block,owner:u64,n:ExprNode,ty:u64)->ScalarConstant{

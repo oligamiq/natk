@@ -2453,3 +2453,22 @@ for source or `--run-wasm` Co-Drive artifacts; it cannot be used for
 unrelated artifact/backing or WASI targets. Result is stdout; actual
 Co-Drive event counters are printed to stderr. No generic implicit
 host authority is granted.
+
+### Native self-hosted known nominal match parity (pure profile)
+
+The native source compiler now performs the same conservative pure nominal
+match elimination using resolved variant identity, immutable binding facts,
+and simple direct-constructor wrapper bodies. Both Copy and nonCopy enum
+bindings track the tag independently of scalar constants; the actual value
+and payload are evaluated and moved normally. All arms must pass checking
+before selected code and owner state are committed. Compaction retains the
+original nested labels for branch targets and drops dead body markers before
+final byte proof. Mutable tags and unproved call shapes remain dynamic.
+
+The actual R4-generated native compiler emits 124 bytes for the unannotated
+known-match fixture; the R5-generated compiler emits 100 bytes, both return
+42. Two If instructions and the dead I64DivU disappear. The required direct,
+immutable alias and nonCopy wrapper examples all have final branch absence;
+the wrapper call remains. Dynamic tag and erroneous dead arm are negative
+fixtures. This is pure-source parity, not native Co-Drive capability support
+or general multi-operation async lowering.

@@ -59,6 +59,7 @@ use bootstrap::ownership::local_mode;
 use bootstrap::ownership::local_mutable;
 use bootstrap::ownership::local_known;
 use bootstrap::ownership::mark_local_constant;
+use bootstrap::ownership::mark_local_nominal;
 use bootstrap::ownership::local_noncopy;
 use bootstrap::ownership::remap_copy_index;
 use bootstrap::ownership::virtualize_copy_index;
@@ -84,6 +85,7 @@ use bootstrap::codegen_expr::known_scalar;
 use bootstrap::codegen_expr::known_scalar_span;
 use bootstrap::codegen_expr::ordinary_known_scalar;
 use bootstrap::codegen_expr::ordinary_known_scalar_span;
+use bootstrap::codegen_expr::ordinary_known_nominal_tag;
 use bootstrap::codegen_expr::pure_callable_registry;
 use bootstrap::codegen_match::emit_match;
 use bootstrap::emitter::local_set;
@@ -218,7 +220,7 @@ fn emit_proven_root_node(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,local
     match statement(&s,n.body_start,limit,false){
         Parsed::Ok(inner)=>{
             if inner.start!=n.body_start||inner.end!=n.body_end||inner.end!=n.end{return bad(2,n.start,n.end);}
-            if inner.kind!=31&&inner.kind!=32&&inner.kind!=33&&inner.kind!=34&&inner.kind!=37&&inner.kind!=38{return bad(2,inner.start,inner.end);}
+            if inner.kind!=31&&inner.kind!=32&&inner.kind!=33&&inner.kind!=34&&inner.kind!=37&&inner.kind!=38&&inner.kind!=42{return bad(2,inner.start,inner.end);}
             child=inner;
         },
         Parsed::Err(e)=>{return bad(1,e.start,e.end);},
@@ -265,6 +267,8 @@ fn emit_stmt(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block
         let actual:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&locals,owner,n.body_start,n.body_end,expected.value);
         if actual.code!=0{return actual;}
         if actual.value==3{return bad(5,n.body_start,n.body_end);}
+        let mut nominal:u64=missing();
+        if ordinary&&n.aux==0&&type_kind(&layout,actual.value)==4{nominal=ordinary_known_nominal_tag(&s,&symbols,&layout,&sigs,&locals,owner,n.body_start,n.body_end,actual.value);}
         if !emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,decl_start,n.body_start,n.body_end,expected.value,ordinary){return emit_error(n);}
         // Capture the already checked/evaluated initializer in the old
         // lexical scope before a same-name new binding becomes visible.
@@ -279,6 +283,7 @@ fn emit_stmt(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block
         let bound:OwnerResult=bind_local(&s,&mut locals,n.name_start,n.name_end,actual.value,0,n.aux,scope,index,nc);
         if bound.code!=0{return owner_error(bound);}
         if known.ty==actual.value&&!mark_local_constant(&mut locals,bound.value,known.ty,known.value){return bad(11,n.start,n.end);}
+        if nominal!=missing()&&!mark_local_nominal(&mut locals,bound.value,actual.value,nominal){return bad(11,n.start,n.end);}
         return good(0);
     }
     if n.kind==32{
