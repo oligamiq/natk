@@ -7005,3 +7005,358 @@ async fn main()->u64{"#)
     assert_ne!(status, Value::U64(0));
     assert!(bytes.is_none());
 }
+// R42 native direct protected parent wait: actual stage1-produced bytes,
+// strict Rust runtime loader and actual worker/capability accounting.
+const R42_PARENT: &str = include_str!("../../library/std/task/test_parent_async.nk");
+fn r42_modules(parent: &str) -> [(&str, &str); 2] {
+    [
+        ("std::task::test", R30_STD_TEST),
+        ("std::task::test_parent_async", parent),
+    ]
+}
+fn r42_source(preconfirmed: bool, extra: usize) -> String {
+    let live = (0..extra)
+        .map(|i| format!("let mut live{i}:u64={};", i + 1))
+        .collect::<String>();
+    let sum = (0..extra).map(|i| format!("+live{i}")).collect::<String>();
+    r32_direct_source(true)
+        .replace("use std::task::test_async::wait_owned_pair as wait_owned;",
+            "use std::task::test_parent_async::ParentWait;use std::task::test_parent_async::wait_parent_pair as protected_wait;use std::task::test::test_release_pair;")
+        .replace("if mask!=0{return settle_pair(p)+finish_bucket(pool);}","")
+        .replace("async fn main()->u64{",r#"
+#[noncopy]enum Carry{Empty,Held(u64)}
+fn settle_carry(c:Carry)->u64{match c{Carry::Empty=>{return 0;},Carry::Held(n)=>{return n;},}}
+fn settle_parent(result:ParentWait)->u64{
+    match result{
+        ParentWait::Observed(p)=>{return 100000+settle_pair(p);},
+        ParentWait::TimedOut(p)=>{return 200000+pending(p);},
+        ParentWait::ParentStopped(p)=>{
+            // Real protected terminal permits already exist. No stop,
+            // observe, test-terminal or hidden settlement on this arm.
+            let w:TestWinner=finish_pair(p,false);
+            let first:u64=code(winner(&w));
+            let loser:TestOp=residual(w);
+            return 300000+first+code(take(loser));
+        },
+    }
+}
+async fn main()->u64{"#)
+        .replace("let p2:TestPair=await wait_owned(p);",&format!(
+            "{live}let carry:Carry=Carry::Held(11);{}let returned:ParentWait=await protected_wait(p);",
+            if preconfirmed{"test_release_pair(&mut p,false);test_release_pair(&mut p,true);"}else{""}))
+        .replace("return settle_pair(p2)+finish_bucket(pool)+adjust(saved,flag);",
+            &format!("return settle_parent(returned)+finish_bucket(pool)+adjust(saved,flag)+settle_carry(carry){sum};"))
+}
+fn r42_shape(bytes: &[u8], captures: usize) {
+    use wasmparser::{
+        Operator, Parser, Payload, TypeRef,
+        ValType::{I32, I64},
+    };
+    let mut ts = Vec::new();
+    let mut fs = Vec::new();
+    let mut imports = 0usize;
+    let mut edge = None;
+    let mut root = None;
+    let mut resume = None;
+    let mut physical = 0usize;
+    let mut reconstruct = Vec::new();
+    let mut marker_calls = 0;
+    let mut export_count = 0;
+    for p in Parser::new(0).parse_all(bytes) {
+        match p.unwrap() {
+            Payload::TypeSection(s) => ts.extend(s.into_iter_err_on_gc_types().map(Result::unwrap)),
+            Payload::ImportSection(s) => {
+                for i in s.into_imports() {
+                    let i = i.unwrap();
+                    let TypeRef::Func(t) = i.ty else {
+                        panic!("not scalar function")
+                    };
+                    assert_eq!(t as usize, imports);
+                    if i.module == "natk.codrive.test.parent_graph.v1" {
+                        assert_eq!(i.name, "edge_0");
+                        assert!(edge.replace(imports).is_none());
+                    } else {
+                        assert_eq!(i.module, "natk.codrive.test.v1");
+                    }
+                    assert!(!matches!(
+                        i.name,
+                        "pair_wait_async" | "pair_wait_parent_async"
+                    ));
+                    fs.push(t);
+                    imports += 1;
+                }
+            }
+            Payload::FunctionSection(s) => fs.extend(s.into_iter().map(Result::unwrap)),
+            Payload::ExportSection(s) => {
+                for e in s {
+                    let e = e.unwrap();
+                    export_count += 1;
+                    match e.name {
+                        "_start" => root = Some(e.index as usize),
+                        "__natk_resume" => resume = Some(e.index as usize),
+                        _ => panic!("extra export"),
+                    }
+                }
+            }
+            Payload::CodeSectionEntry(b) => {
+                let idx = imports + physical;
+                physical += 1;
+                let ops = b
+                    .get_operators_reader()
+                    .unwrap()
+                    .into_iter()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap();
+                for (j, op) in ops.iter().enumerate() {
+                    if let Operator::Call { function_index } = op
+                        && Some(*function_index as usize) == edge
+                    {
+                        assert_eq!(Some(idx), root);
+                        assert!(matches!(ops[j + 1], Operator::Return));
+                        marker_calls += 1;
+                    }
+                }
+                if Some(idx) == resume {
+                    reconstruct = ops
+                        .iter()
+                        .take(4)
+                        .map(|op| match op {
+                            Operator::LocalGet { local_index } => (32, *local_index),
+                            Operator::LocalSet { local_index } => (33, *local_index),
+                            _ => panic!("not actual reason reconstruction"),
+                        })
+                        .collect();
+                }
+            }
+            Payload::Version { .. } | Payload::CodeSectionStart { .. } | Payload::End(_) => {}
+            _ => panic!("unexpected hidden state/section"),
+        }
+    }
+    assert_eq!(imports, 20);
+    assert_eq!(export_count, 2);
+    assert_eq!(marker_calls, 1);
+    let marker = &ts[fs[edge.unwrap()] as usize];
+    let mut params = vec![I64, I64, I64, I32, I64, I64];
+    // pool, saved, flag, then the extra declared mutable values, then Carry.
+    params.splice(4..4, std::iter::repeat_n(I64, captures - 5));
+    assert_eq!(marker.params(), params);
+    assert_eq!(marker.results(), [I64]);
+    let r = &ts[fs[resume.unwrap()] as usize];
+    assert_eq!(r.params().len(), params.len() + 1);
+    assert_eq!(&r.params()[..params.len()], params);
+    assert_eq!(r.params()[params.len()], I64);
+    assert_eq!(r.results(), [I32, I64]);
+    let root = &ts[fs[root.unwrap()] as usize];
+    assert!(root.params().is_empty());
+    assert_eq!(root.results(), [I32, I64]);
+    let reason = 1 + captures as u32;
+    assert_eq!(
+        reconstruct,
+        [(32, reason), (32, 0), (33, reason + 2), (33, reason + 1)]
+    );
+}
+fn r42_publish(c: &Artifact, source: &str, parent: &str, captures: usize) -> Artifact {
+    let (status, bytes) = output(c, framed(source, &r42_modules(parent)));
+    assert_eq!(status, Value::U64(0), "{source}");
+    let bytes = bytes.unwrap();
+    r42_shape(&bytes, captures);
+    natk_core::load_bootstrap_artifact(bytes).unwrap()
+}
+#[test]
+fn selfhost_codrive_protected_parent_actual_events_and_explicit_owned_reaps() {
+    use natk_core::codrive::{ParentEvent, TestWake};
+    let c = compiler();
+    let source = r42_source(false, 0);
+    let a = r42_publish(&c, &source, R42_PARENT, 5);
+    assert!(execute(&a, 1_000_000).is_err());
+    assert!(natk_core::execute_with_codrive_report(&a, 3_000_000).is_err());
+    assert!(natk_core::execute_with_codrive_wake(&a, 3_000_000, TestWake::Left).is_err());
+    assert!(natk_core::execute_with_codrive_deadline_wakes(&a, 3_000_000, []).is_err());
+    // Pending child actually wakes or parent stop is protected through
+    // both terminal confirmations. Source reaps both owners on every arm.
+    for (event, want, parent, stops) in [
+        (ParentEvent::Left, 101060, 0, 1),
+        (ParentEvent::Right, 101117, 0, 1),
+        (ParentEvent::Stop, 302018, 1, 2),
+    ] {
+        let (v, r) = natk_core::execute_with_codrive_parent_events(&a, 3_000_000, [event]).unwrap();
+        assert_eq!(v, Value::U64(want));
+        assert_eq!(
+            (
+                r.parent_stop_requests,
+                r.parent_terminal_acks,
+                r.stop_requests,
+                r.registrations,
+                r.guest_start_returns,
+                r.guest_resume_calls,
+                r.workers_started,
+                r.settled
+            ),
+            (parent, parent, stops, 1, 1, 1, 2, 2)
+        );
+    }
+    let (v, r) = natk_core::execute_with_codrive_parent_events(&a, 3_000_000, []).unwrap();
+    assert_eq!(v, Value::U64(202018));
+    assert_eq!(
+        (
+            r.parent_stop_requests,
+            r.parent_terminal_acks,
+            r.stop_requests,
+            r.registrations,
+            r.guest_resume_calls,
+            r.settled
+        ),
+        (0, 0, 2, 1, 1, 2)
+    );
+    // Both children preconfirmed before actual marker: completion wins,
+    // physical return/resume still occurs, no registration/parent stop.
+    let pre = r42_publish(&c, &r42_source(true, 0), R42_PARENT, 5);
+    let (v, r) = natk_core::execute_with_codrive_parent_events(&pre, 3_000_000, []).unwrap();
+    assert_eq!(v, Value::U64(100159));
+    assert_eq!(
+        (
+            r.parent_stop_requests,
+            r.parent_terminal_acks,
+            r.stop_requests,
+            r.registrations,
+            r.guest_start_returns,
+            r.guest_resume_calls,
+            r.settled
+        ),
+        (0, 0, 0, 0, 1, 1, 2)
+    );
+}
+#[test]
+fn selfhost_codrive_protected_parent_exact_reason_slot_and_actual_final_proof() {
+    use natk_core::codrive::ParentEvent;
+    let c = compiler();
+    let source = r42_source(false, 11);
+    let a = r42_publish(&c, &source, R42_PARENT, 16);
+    let (v, r) =
+        natk_core::execute_with_codrive_parent_events(&a, 3_000_000, [ParentEvent::Stop]).unwrap();
+    assert_eq!(v, Value::U64(302084));
+    assert_eq!(
+        (r.parent_stop_requests, r.parent_terminal_acks, r.settled),
+        (1, 1, 2)
+    );
+    let attr = "#[expect(async_save,async_restore,async_state_transition,no_suspend,no_alloc)]";
+    let annotated = r35_annotate(&source, attr);
+    let modules = r42_modules(R42_PARENT);
+    let (status, bytes, rows) = r35_diag(&c, &annotated, &modules);
+    assert_eq!(status, Value::U64(0));
+    assert_eq!(bytes.unwrap().as_slice(), a.wasm());
+    assert_eq!(
+        rows.unwrap(),
+        r35_rows(
+            &annotated,
+            &modules,
+            &[(attr, &[(4, 107), (8, 106), (16, 106), (32, 106), (64, 106)])]
+        )
+    );
+    for prop in [
+        "async_save",
+        "async_restore",
+        "async_state_transition",
+        "no_suspend",
+    ] {
+        let hard = r35_annotate(&source, &format!("#[require({prop})]"));
+        r35_reject(&c, &hard, &modules, Some(106));
+    }
+    r35_reject(&c, &r42_source(false, 12), &modules, None);
+}
+#[test]
+fn selfhost_codrive_protected_parent_rejects_wrong_role_scope_or_owner_loss() {
+    let c = compiler();
+    let source = r42_source(false, 0);
+    for p in [
+        R42_PARENT.replace(
+            "Observed(TestPair),TimedOut(TestPair)",
+            "TimedOut(TestPair),Observed(TestPair)",
+        ),
+        R42_PARENT.replace(
+            "ParentStopped(TestPair)",
+            "ParentStopped(TestPair),Extra(TestPair)",
+        ),
+        R42_PARENT.replace("ParentStopped(TestPair)", "Stopped(TestPair)"),
+        R42_PARENT.replace("ParentStopped(TestPair)", "ParentStopped(u64)"),
+        R42_PARENT.replace("p:TestPair", "p:&mut TestPair"),
+        R42_PARENT.replace("extern async fn", "extern fn"),
+        R42_PARENT.replace("#[noncopy]", ""),
+    ] {
+        assert_ne!(p, R42_PARENT);
+        r35_reject(&c, &source, &r42_modules(&p), None);
+    }
+    for s in [
+        source.replace("ParentWait::TimedOut(p)=>{return 200000+pending(p);},",""),
+        source.replace("return 300000+first+code(take(loser));","return 300000+first;"),
+        source.replace("return settle_parent(returned)+finish_bucket(pool)","return settle_parent(returned)"),
+        source.replace("+settle_carry(carry)",""),
+        source.replace("let returned:ParentWait=await protected_wait(p);","let returned:ParentWait=await protected_wait(p);let duplicate:ParentWait=returned;"),
+        source.replace("await protected_wait(p)","await protected_wait(&mut p)"),
+        source.replace("await protected_wait(p)","protected_wait(p)"),
+        source.replace("async fn main()->u64{","async fn relay(p:TestPair)->ParentWait{return await protected_wait(p);}async fn main()->u64{").replace("let returned:ParentWait=await protected_wait(p);","let returned:ParentWait=await relay(p);"),
+    ]{assert_ne!(s,source);r35_reject(&c,&s,&r42_modules(R42_PARENT),None);}
+    let mixed = format!("use std::task::test_async::wait_owned_pair;{source}");
+    let mods = [
+        ("std::task::test", R30_STD_TEST),
+        ("std::task::test_parent_async", R42_PARENT),
+        ("std::task::test_async", R32_ASYNC),
+    ];
+    r35_reject(&c, &mixed, &mods, None);
+}
+
+#[test]
+fn native_codrive_protected_parent_verifier_checks_actual_reason_reconstruction() {
+    use wasmparser::{Operator, Parser, Payload, Validator};
+    let verifier = natk_pending_verifier(
+        &VERIFY_PENDING
+            .replace("::pending_test_wasm;", "::codrive_graph_wasm;")
+            .replace("pending_test_wasm(&b)", "codrive_graph_wasm(&b)"),
+    );
+    let c = compiler();
+    let a = r42_publish(&c, &r42_source(false, 0), R42_PARENT, 5);
+    assert!(r31_prove(&verifier, a.wasm()));
+    let mut imported = 0u32;
+    let mut physical = 0u32;
+    let mut resume = None;
+    let mut bad = None;
+    for p in Parser::new(0).parse_all(a.wasm()) {
+        match p.unwrap() {
+            Payload::ImportSection(s) => {
+                for i in s.into_imports() {
+                    i.unwrap();
+                    imported += 1;
+                }
+            }
+            Payload::ExportSection(s) => {
+                for e in s {
+                    let e = e.unwrap();
+                    if e.name == "__natk_resume" {
+                        resume = Some(e.index);
+                    }
+                }
+            }
+            Payload::CodeSectionEntry(b) => {
+                if Some(imported + physical) == resume {
+                    let mut reader = b.get_operators_reader().unwrap();
+                    let at = reader.original_position();
+                    assert!(matches!(
+                        reader.read().unwrap(),
+                        Operator::LocalGet { local_index: 6 }
+                    ));
+                    assert_eq!(&a.wasm()[at..reader.original_position()], &[32, 6]);
+                    let mut bytes = a.wasm().to_vec();
+                    // Same Core type and actual live owner/token lane, but
+                    // not the actual host reason. Native profile must reject.
+                    bytes[at + 1] = 0;
+                    bad = Some(bytes);
+                }
+                physical += 1;
+            }
+            _ => {}
+        }
+    }
+    let bad = bad.unwrap();
+    Validator::new().validate_all(&bad).unwrap();
+    assert!(!r31_prove(&verifier, &bad));
+}

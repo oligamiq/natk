@@ -946,6 +946,17 @@ fn codrive_name_parts(b:&Block,p:u64,limit:u64,head:str16,tail:str16)->u64{
     while j<tail.byte_len{if byte(&b,d.next+i+j,limit)!=tail[j]{return missing();}j=j+1;}
     return d.next+d.value;
 }
+fn parent_graph_name(b:&Block,p:u64,limit:u64)->u64{
+    let d:Decoded=u32_leb(&b,p,limit);
+    let head:str16="natk.codrive.";
+    let mid:str16="test.parent_";
+    let tail:str16="graph.v1";
+    if d.next==missing()||d.next>limit||d.value!=head.byte_len+mid.byte_len+tail.byte_len||d.value>limit-d.next{return missing();}
+    let mut i:u64=0;while i<head.byte_len{if byte(&b,d.next+i,limit)!=head[i]{return missing();}i=i+1;}
+    let mut j:u64=0;while j<mid.byte_len{if byte(&b,d.next+i+j,limit)!=mid[j]{return missing();}j=j+1;}
+    let mut k:u64=0;while k<tail.byte_len{if byte(&b,d.next+i+j+k,limit)!=tail[k]{return missing();}k=k+1;}
+    return d.next+d.value;
+}
 fn codrive_field(b:&Block,p:u64,limit:u64,id:u64)->u64{
     if id==0{return exact_name(&b,p,limit,"pool_open");}
     if id==1{return exact_name(&b,p,limit,"op_new");}
@@ -1099,7 +1110,11 @@ fn graph_imports(b:&Block,t:Section,sec:Section)->GraphImports{
     let mut p:u64=count.next;let mut i:u64=0;let mut mask:u64=0;
     let mut marker:u64=missing();let mut shape:u64=missing();
     while i<count.value{
-        let graph_end:u64=codrive_name_parts(&b,p,sec.end,"natk.codrive.","test.graph.v1");
+        let mut graph_end:u64=codrive_name_parts(&b,p,sec.end,"natk.codrive.","test.graph.v1");
+        let mut parent:bool=false;
+        if graph_end==missing(){
+            graph_end=parent_graph_name(&b,p,sec.end);parent=graph_end!=missing();
+        }
         if graph_end!=missing(){
             if marker!=missing(){return graph_no_imports();}
             let field_end:u64=exact_name(&b,graph_end,sec.end,"edge_0");
@@ -1107,6 +1122,7 @@ fn graph_imports(b:&Block,t:Section,sec:Section)->GraphImports{
             p=exact_u32(&b,field_end+1,sec.end,i);
             if p==missing(){return graph_no_imports();}
             shape=graph_marker_shape(&b,t,i);if shape==missing(){return graph_no_imports();}marker=i;
+            if parent{shape=shape|(1<<24);}
         }else{
             p=codrive_name_parts(&b,p,sec.end,"natk.codrive.","test.v1");
             if p==missing(){return graph_no_imports();}
@@ -1131,7 +1147,15 @@ fn graph_no_exports()->GraphExports{return GraphExports{root:missing(),resume:mi
 fn graph_stage_type(b:&Block,t:Section,index:u64,resume:bool,packed:u64)->bool{
     let rec:Section=codrive_type(&b,t,index);if rec.start==missing(){return false;}
     let mut p:u64=0;
-    if resume{p=sequence_vector(&b,rec.start,rec.end,1,packed&255,packed>>8);}
+    if resume{
+        let width:u64=packed&255;let mask:u64=(packed>>8)&65535;
+        if (packed&(1<<24))!=0{
+            let first:u64=exact_u32(&b,rec.start,rec.end,2+width);
+            if first==missing()||byte(&b,first,rec.end)!=126{return false;}
+            p=slice_lanes(&b,first+1,rec.end,width,mask);
+            if p==missing()||byte(&b,p,rec.end)!=126{return false;}p=p+1;
+        }else{p=sequence_vector(&b,rec.start,rec.end,1,width,mask);}
+    }
     else{p=i64_vec(&b,rec.start,rec.end,0);}
     if p==missing(){return false;}
     p=exact_u32(&b,p,rec.end,2);
@@ -1160,6 +1184,18 @@ fn graph_code(b:&Block,sec:Section,imp:GraphImports,exp:GraphExports,defined:u64
         let end:u64=size.next+size.value;
         let mut op_at:u64=body_declarations(&b,size.next,end);
         if op_at==missing(){return false;}
+        // Native protected resume reconstructs tag and exact pair in the
+        // first two fresh locals; do not accidentally count reason as capture.
+        if body_index==exp.resume&&(imp.shape&(1<<24))!=0{
+            let reason:u64=1+(imp.shape&255);
+            let local:u64=reason+1;
+            let mut q:u64=op_at;
+            if byte(&b,q,end)!=32{return false;}q=exact_u32(&b,q+1,end,reason);
+            if q==missing()||byte(&b,q,end)!=32{return false;}q=exact_u32(&b,q+1,end,0);
+            if q==missing()||byte(&b,q,end)!=33{return false;}q=exact_u32(&b,q+1,end,local+1);
+            if q==missing()||byte(&b,q,end)!=33{return false;}q=exact_u32(&b,q+1,end,local);
+            if q==missing(){return false;}
+        }
         while op_at<end{
             let op:u64=byte(&b,op_at,end);
             let next:u64=check_op_end(&b,op_at,end,op);

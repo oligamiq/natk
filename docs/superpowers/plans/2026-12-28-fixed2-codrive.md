@@ -515,3 +515,18 @@ problem, not license to force extra frame/yield; design separate.
   live6/full nested nonCopy7/capacity, both wakes/owner negatives.
   Independent actual audit and strict focused Clippy clean.
 - [x] Independent actual review/full regression/exact native fixedpoint/push.
+
+### R42 actual native direct protected parent semantic dependency
+
+- [x] Actual RED three source/runtime/proof/verifier positives rejected,
+  wrong-role/source owner negatives already pass.
+- [x] Exact separate actual source parent authority/nominal role, physical
+  owned Pair+caller capture and injected reason after captures, direct
+  ordinary source settlement helper and independent raw verifier exact
+  reason reconstruction.
+- [x] Actual GREEN4 including real both child wakes, protected parent
+  stop/ack and source reaps, timeout and preconfirmed paths, maximum16
+  complete captures plus reason, proof exact and malformed valid Core
+  reason mutation reject. Strict focused Clippy style-only test scanner
+  let-chain corrected; independent actual audit clean.
+- [x] Independent actual review/full regression/exact native fixedpoint/push.

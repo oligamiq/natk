@@ -144,6 +144,12 @@ pub fn member_at(b:&Block,owner:u64,ordinal:u64)->u64{
     }
     return 0;
 }
+// Exact literal name of a resolved nominal member (host role validation).
+pub fn member_word(s:&Input,b:&Block,id:u64,w:str16)->bool{
+    if cell(&b,id,0)!=5{return false;}
+    let a:u64=cell(&b,id,2);let z:u64=cell(&b,id,3);
+    return word(&s,a,z,w);
+}
 pub fn member_type(b:&Block,id:u64)->u64{
     if cell(&b,id,0)!=5{return 0;}
     return cell(&b,id,5);

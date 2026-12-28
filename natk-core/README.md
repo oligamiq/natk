@@ -3695,3 +3695,22 @@ vs 6-lane retained complete struct/enum, conservative partial case
 wrapper call retained even with dead enum. Nine dead Copy two-lane
 structs recover frame capacity; complete nested nonCopy 3 lanes remain
 in seven-lane frame and lost owner is rejected.
+
+### Native direct protected parent await (R42)
+
+The bounded direct root now accepts the genuine parent async authority
+ID36 with exact nonCopy ParentWait nominal (ordered Child/Timeout/
+ParentStopped payloads of the actual validated Pair). Separate explicit
+parent runtime authority and raw namespace; final marker preserves the
+complete typed caller frame and resume appends the actual host reason
+after captures. The independent native verifier checks the exact
+reason/token reconstruction, including a valid-Core wrong-lane mutation.
+Actual source explicitly reaps returned owners: Left101060, Right101117,
+parent Stop302018 with one actual parent request/ack, two child stops,
+two reaps and one real physical return/resume; timeout202018 explicit
+settlement; preconfirmed100159 with no registration or parent stop,
+but real physical return/resume. Exact maximum16 capture lanes plus
+separate reason accepted, overflow rejected. Final graph properties
+Retained; allocation Unknown. Wrong role/order/scope/authority, named
+variant or selected static guard unsupported, lost owner rejected.
+No generalized MustSettle or native named protected graph claim.
