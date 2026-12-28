@@ -1,7 +1,7 @@
 //! Compile strict memoryless Core Wasm and drive the entry and explicit host interests.
 use natk_core::{
     MAX_INPUT_BYTES, MAX_STORAGE_WORDS, codrive::TestWake, execute_with_artifact_and_diagnostics,
-    execute_with_codrive_report, execute_with_codrive_wake, execute_with_input,
+    execute_with_codrive_report, execute_with_codrive_wakes, execute_with_input,
     execute_with_input_and_storage, execute_with_storage, load_bootstrap_artifact,
 };
 use natk_core::{
@@ -64,10 +64,10 @@ fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
     let Some(first) = args.next() else {
         eprintln!(
-            "Usage: cargo run -p natk-core --example run -- <source.nk> [--target core-memoryless|wasi-p1|wasi-p2|wasi-p3] [--emit-wasm <file.wasm>] [--file-dir <authorized-directory>] [--optimization-report] [--module <path> <file.nk>]... [--input-file <authorized-file>] [--arena-words <budget>] [--fuel <limit>] [--codrive-test [--codrive-wake left|right]] [--output-file <authorized-new-artifact>]"
+            "Usage: cargo run -p natk-core --example run -- <source.nk> [--target core-memoryless|wasi-p1|wasi-p2|wasi-p3] [--emit-wasm <file.wasm>] [--file-dir <authorized-directory>] [--optimization-report] [--module <path> <file.nk>]... [--input-file <authorized-file>] [--arena-words <budget>] [--fuel <limit>] [--codrive-test [--codrive-wake left|right]...] [--output-file <authorized-new-artifact>]"
         );
         eprintln!(
-            "       cargo run -p natk-core --example run -- --run-wasm <artifact.wasm> [--input-file <authorized-file>] [--arena-words <budget>] [--fuel <limit>] [--codrive-test [--codrive-wake left|right]] [--output-file <authorized-new-artifact>]"
+            "       cargo run -p natk-core --example run -- --run-wasm <artifact.wasm> [--input-file <authorized-file>] [--arena-words <budget>] [--fuel <limit>] [--codrive-test [--codrive-wake left|right]...] [--output-file <authorized-new-artifact>]"
         );
         return ExitCode::from(2);
     };
@@ -90,7 +90,7 @@ fn main() -> ExitCode {
     let mut fuel = None;
     let mut optimization_report = false;
     let mut codrive_test = false;
-    let mut codrive_wake = None;
+    let mut codrive_wakes = Vec::new();
     let mut module_files = Vec::new();
     while let Some(flag) = args.next() {
         if flag == "--module" && !run_wasm {
@@ -112,10 +112,10 @@ fn main() -> ExitCode {
             module_files.push((name, source));
         } else if flag == "--codrive-test" && !codrive_test {
             codrive_test = true;
-        } else if flag == "--codrive-wake" && codrive_wake.is_none() {
+        } else if flag == "--codrive-wake" {
             match args.next().and_then(|v| v.into_string().ok()).as_deref() {
-                Some("left") => codrive_wake = Some(TestWake::Left),
-                Some("right") => codrive_wake = Some(TestWake::Right),
+                Some("left") => codrive_wakes.push(TestWake::Left),
+                Some("right") => codrive_wakes.push(TestWake::Right),
                 _ => {
                     eprintln!("--codrive-wake requires left or right");
                     return ExitCode::from(2);
@@ -191,7 +191,7 @@ fn main() -> ExitCode {
     let p3 = target.as_deref().is_some_and(|value| value == "wasi-p3");
     let p1 = target.as_deref().is_some_and(|value| value == "wasi-p1");
     let p2 = target.as_deref().is_some_and(|value| value == "wasi-p2");
-    if codrive_wake.is_some() && !codrive_test
+    if !codrive_wakes.is_empty() && !codrive_test
         || codrive_test
             && (p1
                 || p2
@@ -340,10 +340,10 @@ fn main() -> ExitCode {
     }
     let result = if codrive_test {
         let budget = fuel.unwrap_or(1_000_000);
-        let result = if let Some(wake) = codrive_wake {
-            execute_with_codrive_wake(&compiled, budget, wake)
-        } else {
+        let result = if codrive_wakes.is_empty() {
             execute_with_codrive_report(&compiled, budget)
+        } else {
+            execute_with_codrive_wakes(&compiled, budget, codrive_wakes)
         };
         result.map(|(v, report)| {
             eprintln!("Co-Drive test report: {report:?}");

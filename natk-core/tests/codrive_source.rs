@@ -888,12 +888,26 @@ async fn main()->u64{
         .is_err()
     };
     for bad in [
-        src.replace("finish_wait(returned,pool,k+live,flag)","finish_wait(pair,pool,k+live,flag)"),
-        src.replace("return finish_wait(returned,pool,k+live,flag);","return 0;"),
-        src.replace("return finish_wait(returned,pool,k+live,flag);","let again:Duo=await wait_for_pair(returned);return finish_wait(again,pool,k+live,flag);"),
-        src.replace("async fn main()->u64","#[require(no_suspend)]async fn main()->u64"),
-        src.replace("async fn main()->u64","fn main()->u64"),
-    ] {assert!(compile_bad(&bad,&abi),"{bad}");}
+        src.replace(
+            "finish_wait(returned,pool,k+live,flag)",
+            "finish_wait(pair,pool,k+live,flag)",
+        ),
+        src.replace(
+            "return finish_wait(returned,pool,k+live,flag);",
+            "return 0;",
+        ),
+        src.replace(
+            "return finish_wait(returned,pool,k+live,flag);",
+            "return finish_wait(await wait_for_pair(returned),pool,k+live,flag);",
+        ),
+        src.replace(
+            "async fn main()->u64",
+            "#[require(no_suspend)]async fn main()->u64",
+        ),
+        src.replace("async fn main()->u64", "fn main()->u64"),
+    ] {
+        assert!(compile_bad(&bad, &abi), "{bad}");
+    }
     assert!(compile_bad(
         &src,
         &abi.replace("wait_owned(p:Duo)", "wait_owned(p:&mut Duo)")
@@ -2170,5 +2184,380 @@ fn bounded_tail_chain_accepts_eight_helpers_and_rejects_ninth() {
             .iter()
             .any(|e| e.message.contains("exceeds 8 helpers")),
         "{errors:?}"
+    );
+}
+fn r12_two_await_source() -> String {
+    let sample = standard_async_select_match(true, true);
+    let (prefix, _) = sample.split_once("async fn main()->u64{").unwrap();
+    format!(
+        "{prefix}{}",
+        r#"
+fn observed_value(p:TestPair)->u64{
+    let mut p:TestPair=p;
+    let mask:u64=observe_pair(&mut p);
+    if (mask&1)==1{return settle_winner(finish_pair(p,false));}
+    if (mask&2)==2{return settle_winner(finish_pair(p,true));}
+    return pending(p);
+}
+async fn main()->u64{
+    let mut pool:TestPool=acquire_pool();
+    let a:TestOp=acquire_op(&mut pool,true,42);
+    let b:TestOp=acquire_op(&mut pool,true,99);
+    let mut p:TestPair=pair(a,b);
+    advance_pair(&mut p,false);
+    advance_pair(&mut p,true);
+    let returned:TestPair=await wait_owned_pair(p);
+    let first:u64=observed_value(returned);
+    let c:TestOp=acquire_op(&mut pool,true,66);
+    let d:TestOp=acquire_op(&mut pool,true,77);
+    let mut q:TestPair=pair(c,d);
+    advance_pair(&mut q,false);
+    advance_pair(&mut q,true);
+    let returned2:TestPair=await wait_owned_pair(q);
+    return first+observed_value(returned2)+finish(pool);
+}
+"#
+    )
+}
+#[test]
+fn ordinary_two_actual_owned_pair_awaits_transfer_only_current_live_lanes() {
+    let source = r12_two_await_source();
+    let a = compile(&source).unwrap();
+    let b = load_bootstrap_artifact(a.wasm().to_vec()).unwrap();
+    for artifact in [&a, &b] {
+        let (v, r) = natk_core::execute_with_codrive_wakes(
+            artifact,
+            1_000_000,
+            [
+                natk_core::codrive::TestWake::Left,
+                natk_core::codrive::TestWake::Right,
+            ],
+        )
+        .unwrap();
+        assert_eq!(v, Value::U64(2119));
+        assert_eq!(
+            (
+                r.pending,
+                r.workers_started,
+                r.registrations,
+                r.resumes,
+                r.stop_requests,
+                r.settled,
+                r.guest_start_returns,
+                r.guest_resume_calls
+            ),
+            (4, 4, 2, 4, 2, 4, 1, 2)
+        );
+    }
+    let mut types = Vec::new();
+    let mut imports = 0;
+    let mut funcs = Vec::new();
+    let mut exports = Vec::new();
+    for item in Parser::new(0).parse_all(a.wasm()) {
+        match item.unwrap() {
+            Payload::TypeSection(s) => {
+                types.extend(s.into_iter_err_on_gc_types().map(Result::unwrap))
+            }
+            Payload::ImportSection(s) => imports = s.count(),
+            Payload::FunctionSection(s) => funcs.extend(s.into_iter().map(Result::unwrap)),
+            Payload::ExportSection(s) => exports.extend(s.into_iter().map(Result::unwrap)),
+            _ => {}
+        }
+    }
+    use wasmparser::ValType as V;
+    let signature = |name: &str| {
+        &types[funcs[(exports.iter().find(|e| e.name == name).unwrap().index - imports) as usize]
+            as usize]
+    };
+    assert_eq!(signature("_start").results(), &[V::I32, V::I64, V::I64]);
+    assert_eq!(signature("__natk_resume").params(), &[V::I64, V::I64]);
+    assert_eq!(
+        signature("__natk_resume").results(),
+        &[V::I32, V::I64, V::I64, V::I64]
+    );
+    assert_eq!(
+        signature("__natk_resume_1").params(),
+        &[V::I64, V::I64, V::I64]
+    );
+    assert_eq!(signature("__natk_resume_1").results(), &[V::I64]);
+    assert!(
+        compile(&source.replace(
+            "return first+observed_value(returned2)+finish(pool);",
+            "return 0;"
+        ))
+        .is_err()
+    );
+    assert!(
+        compile(&source.replace(
+            "return first+observed_value(returned2)+finish(pool);",
+            "return first+observed_value(returned)+finish(pool);"
+        ))
+        .is_err()
+    );
+}
+
+#[test]
+fn bounded_source_chain_accepts_eight_actual_awaits_and_rejects_ninth() {
+    let sample = standard_async_select_match(true, true);
+    let (prefix, _) = sample.split_once("async fn main()->u64{").unwrap();
+    let build = |count: usize| {
+        let mut s = format!(
+            "{prefix}{}",
+            r#"
+fn observed_value(p:TestPair)->u64{
+    let mut p:TestPair=p;
+    let mask:u64=observe_pair(&mut p);
+    if (mask&1)==1{return settle_winner(finish_pair(p,false));}
+    if (mask&2)==2{return settle_winner(finish_pair(p,true));}
+    return pending(p);
+}
+async fn main()->u64{
+    let mut pool:TestPool=acquire_pool();
+    let mut sum:u64=0;
+"#
+        );
+        for i in 0..count {
+            s.push_str(&format!("let a{i}:TestOp=acquire_op(&mut pool,true,42);let b{i}:TestOp=acquire_op(&mut pool,true,99);let mut p{i}:TestPair=pair(a{i},b{i});advance_pair(&mut p{i},false);advance_pair(&mut p{i},true);let r{i}:TestPair=await wait_owned_pair(p{i});sum=sum+observed_value(r{i});"));
+        }
+        s.push_str("return sum+finish(pool);}");
+        s
+    };
+    let a = compile(&build(8)).unwrap();
+    let (v, r) = natk_core::execute_with_codrive_wakes(
+        &a,
+        5_000_000,
+        [natk_core::codrive::TestWake::Left; 8],
+    )
+    .unwrap();
+    assert_eq!(v, Value::U64(8 * 1042));
+    assert_eq!(
+        (
+            r.guest_start_returns,
+            r.guest_resume_calls,
+            r.registrations,
+            r.workers_started,
+            r.stop_requests,
+            r.settled
+        ),
+        (1, 8, 8, 16, 8, 16)
+    );
+    let errors = match compile(&build(9)) {
+        Ok(_) => panic!("ninth actual suspension was accepted"),
+        Err(e) => e,
+    };
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.message.contains("exceeds eight actual suspension stages")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn ordinary_named_helper_can_suspend_twice_without_losing_detached_caller_frame() {
+    let source = r12_two_await_source().replace(
+        "async fn main()->u64{\n    let mut pool:TestPool=acquire_pool();",
+        "async fn leaf(pool:TestPool)->u64{\n    let mut pool:TestPool=pool;",
+    );
+    let source = format!(
+        "{source}\n{}",
+        r#"
+async fn bridge(pool:TestPool)->u64{return await leaf(pool);}
+async fn main()->u64{
+    let pool:TestPool=acquire_pool();
+    let mut offset:u64=7;
+    let answer:u64=await bridge(pool);
+    return answer+offset;
+}
+"#
+    );
+    let bare = compile(&source).unwrap();
+    let annotated = source
+        .replace("async fn leaf", "#[expect(async_restore)]async fn leaf")
+        .replace(
+            "async fn bridge",
+            "#[expect(async_state_transition)]async fn bridge",
+        )
+        .replace("async fn main", "#[expect(async_save)]async fn main");
+    let a = compile(&annotated).unwrap();
+    assert_eq!(a.wasm(), bare.wasm());
+    assert_eq!(a.optimization_report().len(), 3);
+    for row in a.optimization_report() {
+        assert_eq!(row.status, natk_core::OptimizationStatus::Retained);
+        assert!(
+            row.function_index.is_none(),
+            "multi-stage evidence must not invent one physical function"
+        );
+    }
+    let (v, r) = natk_core::execute_with_codrive_wakes(
+        &a,
+        1_000_000,
+        [
+            natk_core::codrive::TestWake::Left,
+            natk_core::codrive::TestWake::Right,
+        ],
+    )
+    .unwrap();
+    assert_eq!(v, Value::U64(2126));
+    assert_eq!(
+        (r.guest_resume_calls, r.registrations, r.settled),
+        (2, 2, 4)
+    );
+}
+
+// Append after R12 source-stage fixture r12_two_await_source().
+#[test]
+fn final_byte_proof_reports_each_actual_pair_await_boundary() {
+    use natk_core::OptimizationStatus as S;
+    use std::ops::Range;
+    use wasmparser::Operator;
+    let source = r12_two_await_source();
+    let base = compile(&source).unwrap();
+    let annotated=source.replace("async fn main","#[expect(async_save,async_restore,async_state_transition,no_suspend,async_suspend,no_alloc)]async fn main");
+    let a = compile(&annotated).unwrap();
+    assert_eq!(a.wasm(), base.wasm(), "assertions are observational");
+    let mut marker_index = None;
+    let mut imports = 0u32;
+    let mut exports = std::collections::HashMap::new();
+    let mut code_index = 0u32;
+    let mut markers = vec![];
+    let mut saves = vec![];
+    let mut restores = vec![];
+    // Independently locate actual marker Calls, their physical Return, and
+    // each defined resume stage's actual owned-token LocalGet(0).
+    for payload in Parser::new(0).parse_all(a.wasm()) {
+        match payload.unwrap() {
+            Payload::ImportSection(s) => {
+                for i in s.into_imports() {
+                    let i = i.unwrap();
+                    if i.name == "pair_wait_async" {
+                        marker_index = Some(imports);
+                    }
+                    imports += 1;
+                }
+            }
+            Payload::ExportSection(s) => {
+                for e in s {
+                    let e = e.unwrap();
+                    exports.insert(e.name, e.index);
+                }
+            }
+            Payload::CodeSectionEntry(body) => {
+                let physical = imports + code_index;
+                code_index += 1;
+                let mut reader = body.get_operators_reader().unwrap();
+                let mut saving = None::<usize>;
+                let mut first_read = false;
+                while !reader.eof() {
+                    let begin = reader.original_position();
+                    let op = reader.read().unwrap();
+                    let end = reader.original_position();
+                    match op {
+                        Operator::Call { function_index }
+                            if marker_index == Some(function_index) =>
+                        {
+                            markers.push((physical, begin..end));
+                            saving = Some(end);
+                        }
+                        Operator::Return if saving.is_some() => {
+                            saves.push((physical, saving.take().unwrap()..end));
+                        }
+                        Operator::LocalGet { local_index: 0 }
+                            if !first_read
+                                && [
+                                    exports.get("__natk_resume"),
+                                    exports.get("__natk_resume_1"),
+                                ]
+                                .into_iter()
+                                .flatten()
+                                .any(|i| *i == physical) =>
+                        {
+                            restores.push((physical, begin..end));
+                            first_read = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        markers.iter().map(|x| x.0).collect::<Vec<_>>(),
+        vec![exports["_start"], exports["__natk_resume"]]
+    );
+    assert_eq!(
+        saves.iter().map(|x| x.0).collect::<Vec<_>>(),
+        vec![exports["_start"], exports["__natk_resume"]]
+    );
+    assert_eq!(
+        restores.iter().map(|x| x.0).collect::<Vec<_>>(),
+        vec![exports["__natk_resume"], exports["__natk_resume_1"]]
+    );
+    let contains = |ranges: &[Range<usize>], needle: &Range<usize>| {
+        ranges
+            .iter()
+            .any(|r| r.start <= needle.start && r.end >= needle.end)
+    };
+    let rows = a.optimization_report();
+    assert_eq!(rows.len(), 6);
+    for row in rows {
+        assert!(
+            row.function_index.is_none(),
+            "multi-stage source scope has no unique physical function"
+        );
+        assert!(!row.required && !row.module_wide_proof);
+        if row.property == "no_alloc" {
+            assert_eq!(row.status, S::Unknown);
+            continue;
+        }
+        assert_eq!(row.status, S::Retained);
+        let witness = row.witness.as_deref().unwrap();
+        assert!(witness.contains("_start") && witness.contains("__natk_resume_1"));
+        assert!(row.byte_ranges.iter().all(|r| r.end <= a.wasm().len()));
+        for (_, range) in &markers {
+            assert!(contains(&row.byte_ranges, range));
+        }
+        if row.property == "async_save" {
+            for (_, range) in &saves {
+                assert!(contains(&row.byte_ranges, range));
+            }
+        }
+        if row.property == "async_restore" {
+            for (_, range) in &restores {
+                assert!(contains(&row.byte_ranges, range));
+            }
+        }
+    }
+    for property in [
+        "async_save",
+        "async_restore",
+        "async_state_transition",
+        "no_suspend",
+    ] {
+        let hard = source.replace(
+            "async fn main",
+            &format!("#[require({property})]async fn main"),
+        );
+        assert!(compile(&hard).is_err());
+    }
+    let loaded = load_bootstrap_artifact(a.wasm().to_vec()).unwrap();
+    assert!(
+        loaded.optimization_report().is_empty(),
+        "raw artifact has no source proof"
+    );
+    let (v, r) = natk_core::execute_with_codrive_wakes(
+        &a,
+        1_000_000,
+        [
+            natk_core::codrive::TestWake::Left,
+            natk_core::codrive::TestWake::Right,
+        ],
+    )
+    .unwrap();
+    assert_eq!(v, Value::U64(2119));
+    assert_eq!(
+        (r.registrations, r.guest_start_returns, r.guest_resume_calls),
+        (2, 1, 2)
     );
 }

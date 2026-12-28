@@ -6,11 +6,14 @@ pub(super) struct Stages {
     pub(super) start: wasm_encoder::Function,
     pub(super) resume: Option<wasm_encoder::Function>,
     pub(super) lanes: Vec<ValType>,
+    // Each following entry is (its incoming live lanes, the resume body).
+    pub(super) following: Vec<(Vec<ValType>, wasm_encoder::Function)>,
 }
 struct Split {
     resume: wasm_encoder::Function,
     lanes: Vec<ValType>,
     return_origin: usize,
+    following: Vec<(Vec<ValType>, wasm_encoder::Function)>,
 }
 type AwaitBoundary<'a, 'src> = (usize, &'a Spanned<Expr<'src>>, &'a [Spanned<Expr<'src>>]);
 fn boundary<'a, 'src>(block: &'a Block<'src>, authority: &str) -> Option<AwaitBoundary<'a, 'src>> {
@@ -54,7 +57,14 @@ fn split<'src, 'sig>(
     start: &mut Body<'src, 'sig>,
     block: &Spanned<Block<'src>>,
     authority: &'src str,
+    depth: usize,
 ) -> CResult<Split> {
+    if depth >= host_async::MAX_PENDING_STAGES {
+        return fail(
+            block.span,
+            "bounded Co-Drive chain exceeds eight actual suspension stages",
+        );
+    }
     let enums = start.enums;
     let sigs = start.signatures;
     let ready_functions = start.ready_functions;
@@ -213,31 +223,50 @@ fn split<'src, 'sig>(
             borrowed: None,
         },
     )?;
-    let mut terminates = false;
-    for stmt in suffix {
-        terminates |= resume.stmt(stmt)?;
-    }
-    if let Some(tail) = block.value.tail.as_deref() {
-        resume.expr(tail, Some(result))?;
-    } else if !terminates {
-        return fail(
-            block.span,
-            "bounded Co-Drive continuation requires explicit result",
-        );
-    } else if !matches!(resume.code.last(), Some(I::Return)) {
-        resume.push(I::Unreachable);
-    }
+    let suffix_block = Spanned {
+        value: Block {
+            statements: suffix.to_vec(),
+            tail: block.value.tail.clone(),
+        },
+        span: block.span,
+    };
+    let following = if boundary(&suffix_block.value, authority).is_some() {
+        // Lexical continuation itself can yield again. The current resume
+        // becomes a real intermediate stage, carrying only its own next
+        // live lanes; no previous guest frame survives.
+        let next = split(&mut resume, &suffix_block, authority, depth + 1)?;
+        let mut stages = vec![(next.lanes, next.resume)];
+        stages.extend(next.following);
+        stages
+    } else {
+        let mut terminates = false;
+        for stmt in suffix {
+            terminates |= resume.stmt(stmt)?;
+        }
+        if let Some(tail) = block.value.tail.as_deref() {
+            resume.expr(tail, Some(result))?;
+        } else if !terminates {
+            return fail(
+                block.span,
+                "bounded Co-Drive continuation requires explicit result",
+            );
+        } else if !matches!(resume.code.last(), Some(I::Return)) {
+            resume.push(I::Unreachable);
+        }
+        vec![]
+    };
     resume.no_live_owned(block.span)?;
     if !resume.unresolved_pending.is_empty() || !resume.assertions.is_empty() {
         return fail(
             block.span,
-            "unsupported second suspension or optimization assertion in bounded Co-Drive continuation",
+            "unsupported additional effect or assertion in Co-Drive continuation",
         );
     }
     Ok(Split {
         resume: resume.finish(),
         lanes,
         return_origin,
+        following,
     })
 }
 // Keep a finite proven subset of nominal tags without guessing a winner.
@@ -327,11 +356,12 @@ pub(super) fn lower<'src, 'sig>(
     start.folded_nominals = Some(HashMap::new());
     start.ready_functions = Some(ready_functions);
     if boundary(&f.body.value, authority).is_some() {
-        let split = split(&mut start, &f.body, authority)?;
+        let split = split(&mut start, &f.body, authority, 0)?;
         return Ok(Stages {
             start: start.finish(),
             resume: Some(split.resume),
             lanes: split.lanes,
+            following: split.following,
         });
     }
     let (last, initial) = f
@@ -436,7 +466,7 @@ pub(super) fn lower<'src, 'sig>(
                 );
             }
             start.scopes.push(HashMap::new());
-            continuation = Some(split(&mut start, &arm.body, authority)?);
+            continuation = Some(split(&mut start, &arm.body, authority, 0)?);
             start.finish_scope(arm.body.span)?;
             start.scopes.pop();
             pending_arm = Some(tag);
@@ -518,12 +548,14 @@ pub(super) fn lower<'src, 'sig>(
             start: start.finish(),
             resume: Some(split.resume),
             lanes: split.lanes,
+            following: split.following,
         })
     } else {
         Ok(Stages {
             start: start.finish(),
             resume: None,
             lanes: vec![],
+            following: vec![],
         })
     }
 }
@@ -740,7 +772,14 @@ fn split_composed<'src, 'sig>(
     block: &Spanned<Block<'src>>,
     authority: &'src str,
     caller: &Caller<'_, 'src>,
+    depth: usize,
 ) -> CResult<Split> {
+    if depth >= host_async::MAX_PENDING_STAGES {
+        return fail(
+            block.span,
+            "bounded Co-Drive chain exceeds eight actual suspension stages",
+        );
+    }
     let signatures = start.signatures;
     let wait = &signatures[authority];
     let (at, callee, args) = boundary(&block.value, authority).ok_or_else(|| Diagnostic {
@@ -843,14 +882,46 @@ fn split_composed<'src, 'sig>(
             borrowed: None,
         },
     )?;
-    region_value(
-        &mut resume,
-        suffix,
-        block.value.tail.as_deref(),
-        caller.ty,
-        block.span,
-    )?;
-    finish_caller(&mut resume, caller, caller_scopes, block.span)?;
+    let suffix_block = Spanned {
+        value: Block {
+            statements: suffix.to_vec(),
+            tail: block.value.tail.clone(),
+        },
+        span: block.span,
+    };
+    let following = if boundary(&suffix_block.value, authority).is_some() {
+        // The root caller's detached actual frame is reconstituted from
+        // the current resume's parameters/locals, then recaptured across
+        // the next callee suspension; only the final result reaches it.
+        let next_caller = Caller {
+            scopes: caller_scopes,
+            suffix: caller.suffix,
+            tail: caller.tail,
+            name: caller.name,
+            mutable: caller.mutable,
+            ty: caller.ty,
+        };
+        let next = split_composed(
+            &mut resume,
+            &suffix_block,
+            authority,
+            &next_caller,
+            depth + 1,
+        )?;
+        let mut stages = vec![(next.lanes, next.resume)];
+        stages.extend(next.following);
+        stages
+    } else {
+        region_value(
+            &mut resume,
+            suffix,
+            block.value.tail.as_deref(),
+            caller.ty,
+            block.span,
+        )?;
+        finish_caller(&mut resume, caller, caller_scopes, block.span)?;
+        vec![]
+    };
     // Ownership moved into the actual continuation, only after that
     // continuation has independently checked every callee and caller owner.
     let enums = start.enums;
@@ -868,6 +939,7 @@ fn split_composed<'src, 'sig>(
         resume: resume.finish(),
         lanes,
         return_origin,
+        following,
     })
 }
 // A tail wrapper owns no state after forwarding its actual args. Only
@@ -1130,11 +1202,12 @@ fn lower_composed<'src, 'sig>(
     // of terminal nominal dispatch. Its actual continuation still completes
     // the helper's result then the detached root suffix, exactly once.
     if boundary(&helper.body.value, authority).is_some() {
-        let split = split_composed(&mut start, &helper.body, authority, &caller)?;
+        let split = split_composed(&mut start, &helper.body, authority, &caller, 0)?;
         return Ok(Stages {
             start: start.finish(),
             resume: Some(split.resume),
             lanes: split.lanes,
+            following: split.following,
         });
     }
     let (last, initial) = helper
@@ -1243,7 +1316,9 @@ fn lower_composed<'src, 'sig>(
             if continuation.is_some() {
                 return fail(arm.body.span, "one composed await arm supported");
             }
-            continuation = Some(split_composed(&mut start, &arm.body, authority, &caller)?);
+            continuation = Some(split_composed(
+                &mut start, &arm.body, authority, &caller, 0,
+            )?);
             pending_tag = Some(tag);
         } else {
             region_value(
@@ -1324,12 +1399,14 @@ fn lower_composed<'src, 'sig>(
             start: start.finish(),
             resume: Some(split.resume),
             lanes: split.lanes,
+            following: split.following,
         })
     } else {
         Ok(Stages {
             start: start.finish(),
             resume: None,
             lanes: vec![],
+            following: vec![],
         })
     }
 }

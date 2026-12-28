@@ -2527,18 +2527,39 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
         exports.export(ENTRY, ExportKind::Func, first);
         let has_resume = stages.resume.is_some();
         if let Some(resume) = stages.resume {
+            let mut resumes = vec![(stages.lanes, resume)];
+            resumes.extend(stages.following);
+            if resumes.len() > host_async::MAX_PENDING_STAGES {
+                return fail(main.body.span, "too many Co-Drive continuation stages");
+            }
             let mut results = vec![ValType::I32, ValType::I64];
-            results.extend_from_slice(&stages.lanes);
+            results.extend_from_slice(&resumes[0].0);
             types.ty().function([], results);
-            let mut params = vec![ValType::I64];
-            params.extend_from_slice(&stages.lanes);
-            types.ty().function(params, [ValType::I64]);
             funcs.function(start_ty);
-            funcs.function(start_ty + 1);
             code.function(&stages.start);
-            code.function(&resume);
-            exports.export(host_async::RESUME, ExportKind::Func, first + 1);
+            for (i, (lanes, body)) in resumes.iter().enumerate() {
+                let mut params = vec![ValType::I64];
+                params.extend_from_slice(lanes);
+                let results = if let Some((next, _)) = resumes.get(i + 1) {
+                    let mut out = vec![ValType::I32, ValType::I64];
+                    out.extend_from_slice(next);
+                    out
+                } else {
+                    vec![ValType::I64]
+                };
+                types.ty().function(params, results);
+                funcs.function(start_ty + 1 + i as u32);
+                code.function(body);
+                exports.export(
+                    host_async::RESUME_NAMES[i],
+                    ExportKind::Func,
+                    first + 1 + i as u32,
+                );
+            }
         } else {
+            if !stages.following.is_empty() {
+                return fail(main.body.span, "invalid Co-Drive continuation chain");
+            }
             types.ty().function([], [ValType::I64]);
             funcs.function(start_ty);
             code.function(&stages.start);
@@ -3171,6 +3192,15 @@ pub fn execute_with_codrive_wake(
 ) -> Result<(Value, crate::codrive::DriveReport), String> {
     verify_artifact(artifact)?;
     host_codrive::execute(artifact, fuel, Some(wake))
+}
+/// Explicit sequence of bounded test wake events, consumed only by Co-Drive waits.
+pub fn execute_with_codrive_wakes(
+    artifact: &Artifact,
+    fuel: u64,
+    wakes: impl IntoIterator<Item = crate::codrive::TestWake>,
+) -> Result<(Value, crate::codrive::DriveReport), String> {
+    verify_artifact(artifact)?;
+    host_codrive::execute_with_wakes(artifact, fuel, wakes)
 }
 /// Execute with exactly one caller-provided owned input byte buffer.
 pub fn execute_with_input(artifact: &Artifact, fuel: u64, bytes: Vec<u8>) -> Result<Value, String> {

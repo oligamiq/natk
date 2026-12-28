@@ -197,3 +197,165 @@ fn raw_exact_legacy_18_and_blocking_19_groups_remain_supported() {
         .join("\n");
     assert!(load_bootstrap_artifact(raw(&incomplete, ready, "")).is_err());
 }
+
+fn two_stage_body() -> String {
+    // Settle first winner and actual loser, then begin a distinct pair in
+    // the same live pool. Carry the first value plus pool as frame lanes.
+    let middle = RESUME
+        .replace("(result i64)", "(result i32 i64 i64 i64)")
+        .replace("(local $mask i64)", "(local $a i64) (local $b i64) (local $mask i64)")
+        .replace(
+            "local.get $pool call $pool_close drop drop\n local.get $value",
+            r#"local.get $pool i32.const 1 i64.const 100 call $op_new local.set $pool local.set $a drop
+ local.get $pool i32.const 1 i64.const 200 call $op_new local.set $pool local.set $b drop
+ local.get $a local.get $b call $pair_make local.set $pair
+ local.get $pair i32.const 0 call $pair_advance local.set $pair drop
+ local.get $pair i32.const 1 call $pair_advance local.set $pair drop
+ i32.const 1 local.get $pair call $arm local.get $pool local.get $value"#,
+        );
+    let final_stage = RESUME
+        .replace("__natk_resume", "__natk_resume_1")
+        .replace("(param $frame i32)", "(param $first i64)")
+        .replace("local.get $frame i32.const 1 i32.ne if unreachable end", "")
+        .replace(
+            "local.get $value\n)",
+            "local.get $value local.get $first i64.add\n)",
+        );
+    format!("{middle}\n{final_stage}")
+}
+
+#[test]
+fn raw_two_sequential_pairs_each_wait_and_settle() {
+    use natk_core::execute_with_codrive_wakes;
+    let body = two_stage_body();
+    let a = load_bootstrap_artifact(raw(IMPORTS, START, &body)).unwrap();
+    for (wakes, expected) in [
+        ([TestWake::Left, TestWake::Right], 211),
+        ([TestWake::Right, TestWake::Left], 122),
+    ] {
+        let (v, r) = execute_with_codrive_wakes(&a, 1_000_000, wakes).unwrap();
+        assert_eq!(v, Value::U64(expected));
+        assert_eq!(
+            (
+                r.guest_start_returns,
+                r.guest_resume_calls,
+                r.registrations,
+                r.workers_started,
+                r.stop_requests,
+                r.resumes,
+                r.settled
+            ),
+            (1, 2, 2, 4, 2, 4, 4),
+        );
+    }
+}
+
+#[test]
+fn raw_two_stage_ready_skips_last_resume_and_preserves_lane_rules() {
+    use natk_core::execute_with_codrive_wakes;
+    let body = two_stage_body();
+    let middle_start = body
+        .find("local.get $pool i32.const 1 i64.const 100")
+        .unwrap();
+    let middle_end = body.find("\n)\n").unwrap();
+    let early = body.replace(&body[middle_start..middle_end],
+        "local.get $pool call $pool_close drop drop i32.const 0 local.get $value i64.const 0 i64.const 0");
+    let a = load_bootstrap_artifact(raw(IMPORTS, START, &early)).unwrap();
+    let (v, r) =
+        execute_with_codrive_wakes(&a, 1_000_000, [TestWake::Left, TestWake::Right]).unwrap();
+    assert_eq!(v, Value::U64(11));
+    assert_eq!(
+        (
+            r.guest_start_returns,
+            r.guest_resume_calls,
+            r.registrations,
+            r.settled
+        ),
+        (1, 1, 1, 2)
+    );
+    let nonzero = early.replace(
+        "i32.const 0 local.get $value i64.const 0 i64.const 0",
+        "i32.const 0 local.get $value i64.const 0 i64.const 1",
+    );
+    let a = load_bootstrap_artifact(raw(IMPORTS, START, &nonzero)).unwrap();
+    assert!(execute_with_codrive_wakes(&a, 1_000_000, [TestWake::Left]).is_err());
+}
+
+#[test]
+fn raw_multistage_malformed_chain_is_rejected_before_execution() {
+    let body = two_stage_body();
+    let wrong = body.replace("__natk_resume_1", "__natk_resume_2");
+    assert!(load_bootstrap_artifact(raw(IMPORTS, START, &wrong)).is_err());
+    let wrong = body
+        .replace("(param $first i64)", "(param $first i32)")
+        .replace(
+            "local.get $first i64.add",
+            "local.get $first i64.extend_i32_u i64.add",
+        );
+    assert!(load_bootstrap_artifact(raw(IMPORTS, START, &wrong)).is_err());
+    let extra = format!(r#"{body} (func (export "other") (result i64) i64.const 0)"#);
+    assert!(load_bootstrap_artifact(raw(IMPORTS, START, &extra)).is_err());
+    let alias = r#"
+(func (export "__natk_resume") (export "__natk_resume_1") (param i64 i64 i32)
+ (result i32 i64 i64 i32) i32.const 0 i64.const 0 i64.const 0 i32.const 0)
+(func (export "__natk_resume_2") (param i64 i64 i32) (result i64) i64.const 0)
+"#;
+    assert!(load_bootstrap_artifact(raw(IMPORTS, START, alias)).is_err());
+    let too_many = (0..9)
+        .map(|i| {
+            let name = if i == 0 {
+                "__natk_resume".to_owned()
+            } else {
+                format!("__natk_resume_{i}")
+            };
+            if i == 8 {
+                format!(r#"(func (export "{name}") (param i64 i64 i32) (result i64) i64.const 0)"#)
+            } else {
+                format!(
+                    r#"(func (export "{name}") (param i64 i64 i32)
+            (result i32 i64 i64 i32) i32.const 0 i64.const 0 i64.const 0 i32.const 0)"#
+                )
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(load_bootstrap_artifact(raw(IMPORTS, START, &too_many)).is_err());
+}
+
+#[test]
+fn raw_second_stage_enforces_marker_and_final_stage_cannot_arm() {
+    use natk_core::execute_with_codrive_wakes;
+    let body = two_stage_body();
+    let wrong = body.replace(
+        "i32.const 1 local.get $pair call $arm local.get $pool local.get $value",
+        "i32.const 1 local.get $pair call $arm drop i64.const 999 local.get $pool local.get $value",
+    );
+    let a = load_bootstrap_artifact(raw(IMPORTS, START, &wrong)).unwrap();
+    assert!(execute_with_codrive_wakes(&a, 1_000_000, [TestWake::Left]).is_err());
+    let wrong = body.replace("(local $value i64)\n ;; Frame restored separately, and actual permits observed from the host.\n \n",
+        "(local $value i64)\n local.get $pair call $arm drop\n");
+    assert_ne!(body, wrong);
+    let a = load_bootstrap_artifact(raw(IMPORTS, START, &wrong)).unwrap();
+    let error =
+        execute_with_codrive_wakes(&a, 1_000_000, [TestWake::Left, TestWake::Right]).unwrap_err();
+    assert!(error.contains("outside nonfinal stage"), "{error}");
+}
+
+#[test]
+fn raw_one_stage_twenty_import_group_remains_compatible() {
+    let twenty = format!(
+        r#"{IMPORTS} (import "natk.codrive.test.v1" "pair_wait" (func $pair_wait (param i64) (result i64 i64)))"#
+    );
+    let a = load_bootstrap_artifact(raw(&twenty, START, RESUME)).unwrap();
+    let (v, r) = execute_with_codrive_wake(&a, 1_000_000, TestWake::Right).unwrap();
+    assert_eq!(v, Value::U64(22));
+    assert_eq!(
+        (
+            r.guest_start_returns,
+            r.guest_resume_calls,
+            r.registrations,
+            r.settled
+        ),
+        (1, 1, 1, 2)
+    );
+}

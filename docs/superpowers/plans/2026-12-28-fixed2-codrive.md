@@ -67,3 +67,14 @@ frame, R10 fact chain and R9 whole-helper evidence. Dynamic actual one
 resume; known cold Ready full state strip. R12: bounded multiple actual
 owned pair awaits with each stage physically returning and host-staged
 wait/reentry, exact per-stage live lanes; then broaden non-tail named chain.
+
+R12: up to eight actual sequential owned pair waits (direct root/terminal
+match arm, or final named helper via verified tail chain). Exact per-stage
+entry/resume lane linkage, physical guest return before EVERY real host
+wait, explicit wake queue only consumed on real registration, no guest
+stack/memory. Two-stage CLI source2119/raw2165, 2698B, 4 workers/2 regs/2
+guest resumes/2 stop/4 settled; annotated bytes identical, actual marker,
+save Return and token restore byte witnesses across both stages. Eight
+actual stages accepted, ninth rejected. Next arbitrary non-tail named
+sequence with dynamic Ready skips is a real continuation graph/destination
+problem, not license to force extra frame/yield; design separate.

@@ -1,11 +1,13 @@
 //! Explicit fixed-two test capability. Scalar opaque handles, no guest
 //! linear memory, no ambient I/O. This adapter has no selection policy;
 //! ordinary source code chooses which actual completion to consume.
+use super::host_async::{MAX_PENDING_STAGES, RESUME_NAMES};
 use super::*;
 use crate::codrive::{
-    ColdOp, Completion, DriveReport, Driver, ParkedOp, ResumePermit, Step, TestWake,
+    ColdOp, Completion, DriveError, DriveReport, Driver, ParkedOp, ResumePermit, Step, TestWake,
+    WakeSet,
 };
-use std::time::Duration;
+use std::{collections::VecDeque, time::Duration};
 use wasmi::{Caller, Config, Engine, Error, Linker, Module as WasmiModule, Store};
 
 pub(super) fn verify_imports(bytes: &[u8]) -> Result<(), String> {
@@ -80,33 +82,88 @@ pub(super) fn verify_imports(bytes: &[u8]) -> Result<(), String> {
             .checked_sub(names.len())
             .and_then(|i| functions.get(i))
             .and_then(|i| types.get(*i as usize))
+            .map(|ty| (*entry, ty))
     };
-    let entry = defined_export(ENTRY).ok_or("Co-Drive exact defined entry required")?;
+    let (entry_index, entry) =
+        defined_export(ENTRY).ok_or("Co-Drive exact defined entry required")?;
     if !asynchronous {
         if exports.len() != 1 || !entry.params().is_empty() || entry.results() != [V::I64] {
             return Err("Co-Drive entry must be defined ()->u64".into());
         }
         return Ok(());
     }
-    const RESUME: &str = "__natk_resume";
-    let resume = defined_export(RESUME).ok_or("Co-Drive exact defined resume required")?;
-    let results = entry.results();
-    if exports.len() != 2
-        || !entry.params().is_empty()
-        || !(2..=18).contains(&results.len())
-        || results[..2] != [V::I32, V::I64]
-        || !results[2..].iter().all(|v| matches!(v, V::I32 | V::I64))
-        || resume.params().len() != results.len() - 1
-        || resume.params().first() != Some(&V::I64)
-        || resume.params()[1..] != results[2..]
-        || resume.results() != [V::I64]
-    {
-        return Err("Co-Drive async entry/resume layout mismatch".into());
+    let count = exports
+        .len()
+        .checked_sub(1)
+        .ok_or("missing Co-Drive entry")?;
+    if !(1..=MAX_PENDING_STAGES).contains(&count) || !entry.params().is_empty() {
+        return Err("Co-Drive async invalid stage count or entry parameters".into());
+    }
+    let mut indices = std::collections::HashSet::from([entry_index]);
+    let mut results = entry.results();
+    for (i, name) in RESUME_NAMES[..count].iter().enumerate() {
+        let (index, resume) =
+            defined_export(*name).ok_or("Co-Drive exact defined resume chain required")?;
+        if !indices.insert(index)
+            || !(2..=18).contains(&results.len())
+            || results[..2] != [V::I32, V::I64]
+            || !results[2..].iter().all(|v| matches!(v, V::I32 | V::I64))
+            || resume.params().len() != results.len() - 1
+            || resume.params().first() != Some(&V::I64)
+            || resume.params()[1..] != results[2..]
+            || (i + 1 == count && resume.results() != [V::I64])
+        {
+            return Err("Co-Drive async entry/resume layout mismatch".into());
+        }
+        results = resume.results();
     }
     Ok(())
 }
 const POOL: i64 = 1;
 const WATCHDOG: Duration = Duration::from_secs(5);
+
+// Keep a controller event queued unless registration actually happened.
+// The atomic wait may discover a published completion after the preceding
+// nonblocking observation but before registration. Such a completion must
+// not steal the next test-controlled event.
+fn wait_with_wakes(
+    driver: &Driver,
+    left: &ParkedOp,
+    right: &ParkedOp,
+    wakes: &mut VecDeque<TestWake>,
+) -> Result<Option<WakeSet>, DriveError> {
+    let Some(wake) = wakes.front().copied() else {
+        return driver.wait_any_timeout(left, Some(right), WATCHDOG);
+    };
+    let key = match wake {
+        TestWake::Left => left.interest_key(),
+        TestWake::Right => right.interest_key(),
+    };
+    let events = driver.event_source();
+    let mut registered = false;
+    let result = std::thread::scope(|s| {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let event = s.spawn(move || {
+            if receiver.recv_timeout(WATCHDOG).is_ok() {
+                events.release(&key)?;
+            }
+            Ok::<(), DriveError>(())
+        });
+        let did_register = &mut registered;
+        let result = driver.wait_any_timeout_notify(left, Some(right), WATCHDOG, move || {
+            *did_register = true;
+            let _ = sender.send(());
+        });
+        // If the atomic snapshot was already ready, the uncalled closure
+        // drops its sender; the event controller exits without releasing.
+        event.join().map_err(|_| DriveError::HostFailure)??;
+        result
+    });
+    if registered {
+        let _ = wakes.pop_front();
+    }
+    result
+}
 
 fn invalid(message: &str) -> Error {
     Error::new(message)
@@ -206,8 +263,8 @@ struct State {
     live: bool,
     next: i64,
     entries: [Option<(i64, Owned)>; 2],
-    wake: Option<TestWake>,
-    start_active: bool,
+    wakes: VecDeque<TestWake>,
+    stage_active: bool,
     armed_pair: Option<i64>,
     guest_start_returns: u64,
     guest_resume_calls: u64,
@@ -220,8 +277,8 @@ impl State {
             live: false,
             next: 2,
             entries: Default::default(),
-            wake: None,
-            start_active: false,
+            wakes: VecDeque::new(),
+            stage_active: false,
             armed_pair: None,
             guest_start_returns: 0,
             guest_resume_calls: 0,
@@ -386,8 +443,10 @@ impl State {
     // The guest's last explicit ownership transfer arms a marker only.
     // No worker release, registration, wait, permit issuance or callback.
     fn pair_wait_async(&mut self, t: i64) -> Result<i64, Error> {
-        if !self.start_active || self.armed_pair.is_some() {
-            return Err(invalid("async pair already armed or outside entry stage"));
+        if !self.stage_active || self.armed_pair.is_some() {
+            return Err(invalid(
+                "async pair already armed or outside nonfinal stage",
+            ));
         }
         self.validate_parked_pair(t)?;
         self.armed_pair = Some(t);
@@ -396,7 +455,7 @@ impl State {
     fn pair_wait(&mut self, t: i64) -> Result<(i64, i64), Error> {
         if self.armed_pair.is_some() {
             return Err(invalid(
-                "armed pair cannot block before guest entry returns",
+                "armed pair cannot block before guest stage returns",
             ));
         }
         // A nonblocking snapshot is always attempted first. Known ready
@@ -412,38 +471,8 @@ impl State {
         let (Some(left), Some(right)) = (a.parked(), b.parked()) else {
             return Err(invalid("wait requires two parked interests"));
         };
-        let result = if let Some(wake) = self.wake.take() {
-            let key = match wake {
-                TestWake::Left => left.interest_key(),
-                TestWake::Right => right.interest_key(),
-            };
-            let events = self.driver.event_source();
-            std::thread::scope(|s| {
-                let (sender, receiver) = std::sync::mpsc::channel();
-                let event = s.spawn(move || {
-                    if receiver.recv_timeout(WATCHDOG).is_ok() {
-                        events.release(&key)?;
-                    }
-                    Ok::<(), crate::codrive::DriveError>(())
-                });
-                // If readiness is already confirmed, the sender is dropped
-                // without signalling; the controller exits without release.
-                let result =
-                    self.driver
-                        .wait_any_timeout_notify(left, Some(right), WATCHDOG, move || {
-                            let _ = sender.send(());
-                        });
-                event
-                    .join()
-                    .map_err(|_| crate::codrive::DriveError::HostFailure)??;
-                result
-            })
-            .map_err(host_error)?
-        } else {
-            self.driver
-                .wait_any_timeout(left, Some(right), WATCHDOG)
-                .map_err(host_error)?
-        };
+        let result =
+            wait_with_wakes(&self.driver, left, right, &mut self.wakes).map_err(host_error)?;
         let Some(mut permits) = result else {
             return Ok((0, t));
         };
@@ -552,7 +581,7 @@ impl State {
         Ok((0, 0))
     }
     fn finish(&self) -> Result<DriveReport, String> {
-        if self.live || self.logical_count() != 0 || self.armed_pair.is_some() || self.start_active
+        if self.live || self.logical_count() != 0 || self.armed_pair.is_some() || self.stage_active
         {
             return Err("codrive owner/domain was not settled".into());
         }
@@ -568,6 +597,14 @@ pub(super) fn execute(
     fuel: u64,
     wake: Option<TestWake>,
 ) -> Result<(Value, DriveReport), String> {
+    execute_with_wakes(artifact, fuel, wake)
+}
+
+pub(super) fn execute_with_wakes(
+    artifact: &Artifact,
+    fuel: u64,
+    wakes: impl IntoIterator<Item = TestWake>,
+) -> Result<(Value, DriveReport), String> {
     if artifact.host != HostKind::CoDriveTest {
         return Err("explicit codrive test capability required".into());
     }
@@ -576,7 +613,7 @@ pub(super) fn execute(
     let engine = Engine::new(&config);
     let module = WasmiModule::new(&engine, artifact.wasm()).map_err(|e| e.to_string())?;
     let mut state = State::new();
-    state.wake = wake;
+    state.wakes = wakes.into_iter().collect();
     let mut store = Store::new(&engine, state);
     store.set_fuel(fuel).map_err(|e| e.to_string())?;
     let mut linker = Linker::<State>::new(&engine);
@@ -655,72 +692,87 @@ pub(super) fn execute(
     let instance = linker
         .instantiate_and_start(&mut store, &module)
         .map_err(|e| e.to_string())?;
-    let result = if let Some(resume) = instance.get_func(&store, "__natk_resume") {
-        let start = instance
+    let result = if instance.get_func(&store, RESUME_NAMES[0]).is_some() {
+        let mut stage = instance
             .get_func(&store, ENTRY)
             .ok_or("missing Co-Drive entry")?;
-        let ty = start.ty(&store);
-        let mut returned: Vec<wasmi::Val> = ty
-            .results()
-            .iter()
-            .copied()
-            .map(wasmi::Val::default)
-            .collect();
-        store.data_mut().start_active = true;
-        start
-            .call(&mut store, &[], &mut returned)
-            .map_err(|e| e.to_string())?;
-        // This statement is reached only after Wasmi has returned the actual
-        // guest call; no guest stack is live during the host wait.
-        store.data_mut().start_active = false;
-        store.data_mut().guest_start_returns += 1;
-        let [
-            wasmi::Val::I32(status),
-            wasmi::Val::I64(payload),
-            lanes @ ..,
-        ] = returned.as_slice()
-        else {
-            return Err("invalid Co-Drive async stage result".into());
-        };
-        match *status {
-            0 => {
-                if store.data().armed_pair.is_some()
-                    || !lanes
-                        .iter()
-                        .all(|v| matches!(v, wasmi::Val::I32(0) | wasmi::Val::I64(0)))
-                {
-                    return Err(
-                        "Ready branch abandoned an armed pair or returned nonzero frame".into(),
-                    );
-                }
-                *payload
-            }
-            1 => {
-                let state = store.data_mut();
-                if state.armed_pair != Some(*payload) {
-                    return Err("Co-Drive pending marker/pair mismatch".into());
-                }
-                state
-                    .validate_parked_pair(*payload)
-                    .map_err(|e| e.to_string())?;
-                state.armed_pair = None;
-                // Atomically recheck/register/wait after the guest call
-                // returned. Timeout deliberately leaves the same pair owned.
-                state.pair_wait(*payload).map_err(|e| e.to_string())?;
-                let mut args = Vec::with_capacity(1 + lanes.len());
-                args.push(wasmi::Val::I64(*payload));
-                args.extend_from_slice(lanes);
-                let mut result = [wasmi::Val::I64(0)];
+        let mut args = Vec::new();
+        let mut stage_index = 0;
+        loop {
+            let ty = stage.ty(&store);
+            let final_stage = stage_index != 0 && ty.results().len() == 1;
+            let mut returned: Vec<wasmi::Val> = ty
+                .results()
+                .iter()
+                .copied()
+                .map(wasmi::Val::default)
+                .collect();
+            store.data_mut().stage_active = !final_stage;
+            if stage_index != 0 {
                 store.data_mut().guest_resume_calls += 1;
-                resume
-                    .call(&mut store, &args, &mut result)
-                    .map_err(|e| e.to_string())?;
-                let wasmi::Val::I64(result) = result[0] else {
-                    return Err("invalid Co-Drive resume result".into());
-                };
-                result
             }
-            _ => return Err("invalid Co-Drive async stage status".into()),
+            stage
+                .call(&mut store, &args, &mut returned)
+                .map_err(|e| e.to_string())?;
+            // Re-enter the host only after the physical guest return. No
+            // guest stack is live during wait, including subsequent stages.
+            store.data_mut().stage_active = false;
+            if stage_index == 0 {
+                store.data_mut().guest_start_returns += 1;
+            }
+            if final_stage {
+                let [wasmi::Val::I64(result)] = returned.as_slice() else {
+                    return Err("invalid Co-Drive final resume result".into());
+                };
+                break *result;
+            }
+            let [
+                wasmi::Val::I32(status),
+                wasmi::Val::I64(payload),
+                lanes @ ..,
+            ] = returned.as_slice()
+            else {
+                return Err("invalid Co-Drive async stage result".into());
+            };
+            match *status {
+                0 => {
+                    if store.data().armed_pair.is_some()
+                        || !lanes
+                            .iter()
+                            .all(|v| matches!(v, wasmi::Val::I32(0) | wasmi::Val::I64(0)))
+                    {
+                        return Err(
+                            "Ready branch abandoned an armed pair or returned nonzero frame".into(),
+                        );
+                    }
+                    break *payload;
+                }
+                1 => {
+                    let next_name = RESUME_NAMES
+                        .get(stage_index)
+                        .ok_or("Co-Drive continuation chain exhausted")?;
+                    let next = instance
+                        .get_func(&store, next_name)
+                        .ok_or("missing Co-Drive continuation")?;
+                    let state = store.data_mut();
+                    if state.armed_pair != Some(*payload) {
+                        return Err("Co-Drive pending marker/pair mismatch".into());
+                    }
+                    state
+                        .validate_parked_pair(*payload)
+                        .map_err(|e| e.to_string())?;
+                    state.armed_pair = None;
+                    // Atomic recheck/register/wait. Timeout deliberately
+                    // leaves precisely this pair still owned by the guest.
+                    state.pair_wait(*payload).map_err(|e| e.to_string())?;
+                    args.clear();
+                    args.push(wasmi::Val::I64(*payload));
+                    args.extend_from_slice(lanes);
+                    stage = next;
+                    stage_index += 1;
+                }
+                _ => return Err("invalid Co-Drive async stage status".into()),
+            }
         }
     } else {
         instance
@@ -735,6 +787,69 @@ pub(super) fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn test_wake_queue_consumes_only_actual_registration() {
+        let mut driver = Driver::new();
+        fn parked(driver: &mut Driver, value: u64) -> ParkedOp {
+            let Step::Parked(operation) = driver.advance(ColdOp::pending(value)) else {
+                panic!("expected pending worker");
+            };
+            operation
+        }
+        let left = parked(&mut driver, 11);
+        let right = parked(&mut driver, 22);
+        let mut wakes = VecDeque::from([TestWake::Right]);
+        // Deterministically stage a completion in the race window between
+        // the initial observe and the atomic wait/recheck.
+        assert!(driver.try_ready_any(&left, Some(&right)).unwrap().is_none());
+        let events = driver.event_source();
+        events.release(&left.interest_key()).unwrap();
+        events
+            .wait_terminal(&left.interest_key(), WATCHDOG)
+            .unwrap();
+        let mut ready = wait_with_wakes(&driver, &left, &right, &mut wakes)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ready.mask(), 1);
+        assert_eq!(driver.report().registrations, 0);
+        assert_eq!(wakes, VecDeque::from([TestWake::Right]));
+        assert_eq!(
+            driver.resume(left, ready.take_left().unwrap()).unwrap(),
+            Completion::Value(11)
+        );
+        driver.request_stop(&right).unwrap();
+        events
+            .wait_terminal(&right.interest_key(), WATCHDOG)
+            .unwrap();
+        let mut permit = driver.try_ready_any(&right, None).unwrap().unwrap();
+        assert_eq!(
+            driver.resume(right, permit.take_left().unwrap()).unwrap(),
+            Completion::Cancelled
+        );
+        let left = parked(&mut driver, 33);
+        let right = parked(&mut driver, 44);
+        let mut ready = wait_with_wakes(&driver, &left, &right, &mut wakes)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ready.mask(), 2);
+        assert!(wakes.is_empty());
+        assert_eq!(driver.report().registrations, 1);
+        assert_eq!(
+            driver.resume(right, ready.take_right().unwrap()).unwrap(),
+            Completion::Value(44)
+        );
+        driver.request_stop(&left).unwrap();
+        events
+            .wait_terminal(&left.interest_key(), WATCHDOG)
+            .unwrap();
+        let mut permit = driver.try_ready_any(&left, None).unwrap().unwrap();
+        assert_eq!(
+            driver.resume(left, permit.take_left().unwrap()).unwrap(),
+            Completion::Cancelled
+        );
+        assert_eq!(driver.finish().unwrap().settled, 4);
+    }
+
     #[test]
     fn refused_role_or_unready_selection_does_not_consume_owner() {
         let mut s = State::new();

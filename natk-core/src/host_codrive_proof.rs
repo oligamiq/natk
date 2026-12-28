@@ -8,17 +8,23 @@ use wasmparser::{ExternalKind, Operator, Parser, Payload, TypeRef, ValType as V}
 
 const TARGET: &str = "core-memoryless+explicit-codrive-test-await";
 
+struct Boundary {
+    producer: u32,
+    consumer: u32,
+    producer_name: &'static str,
+    consumer_name: &'static str,
+    marker: Range<usize>,
+    save: Range<usize>,
+    restore: Range<usize>,
+    producer_body: Range<usize>,
+    consumer_body: Range<usize>,
+    frame_lanes: usize,
+}
 struct Facts {
-    marker: Option<Range<usize>>,
+    boundaries: Vec<Boundary>,
     start_index: u32,
-    resume_index: Option<u32>,
-    start: Range<usize>,
-    save: Option<Range<usize>>,
-    restore: Option<Range<usize>>,
-    resume: Option<Range<usize>>,
     type_section: Range<usize>,
     export_section: Range<usize>,
-    frame_lanes: usize,
     branch_present: bool,
     stripped: bool,
 }
@@ -35,7 +41,7 @@ fn inspect(bytes: &[u8]) -> Result<Facts, String> {
     let mut marker_index = None;
     let mut marker_calls = vec![];
     let mut marker_returns = vec![];
-    let mut local_reads = vec![];
+    let mut token_accesses = vec![];
     let mut type_section = None;
     let mut export_section = None;
     let mut branch_present = false;
@@ -105,8 +111,15 @@ fn inspect(bytes: &[u8]) -> Result<Facts, String> {
                             ),
                         }
                     }
-                    if let Operator::LocalGet { local_index } = op {
-                        local_reads.push((index, local_index, begin..end));
+                    match op {
+                        Operator::LocalGet { local_index: 0 } => {
+                            token_accesses.push((index, true, begin..end))
+                        }
+                        Operator::LocalSet { local_index: 0 }
+                        | Operator::LocalTee { local_index: 0 } => {
+                            token_accesses.push((index, false, begin..end))
+                        }
+                        _ => {}
                     }
                     match op {
                         Operator::Call { function_index }
@@ -140,82 +153,109 @@ fn inspect(bytes: &[u8]) -> Result<Facts, String> {
         let ty = *defined.get(n)? as usize;
         Some((types.get(ty)?, bodies.get(n)?.clone()))
     };
-    let (start_ty, start) = function(start_index).ok_or("Co-Drive evidence undefined entry")?;
-    let resume_index = exports.get(host_async::RESUME).copied();
+    let (start_ty, _) = function(start_index).ok_or("Co-Drive evidence undefined entry")?;
     let type_section = type_section.ok_or("Co-Drive evidence missing type bounds")?;
     let export_section = export_section.ok_or("Co-Drive evidence missing export bounds")?;
-    let (marker, resume, save, restore, frame_lanes, stripped) = match (marker_index, resume_index)
-    {
-        (None, None) => {
-            if exports.len() != 1
-                || !marker_calls.is_empty()
-                || !start_ty.params().is_empty()
-                || start_ty.results() != [V::I64]
-            {
-                return Err("Co-Drive Ready evidence layout mismatch".into());
-            }
-            (None, None, None, None, 0, true)
+    let mut boundaries = vec![];
+    let stripped = marker_index.is_none();
+    if stripped {
+        if exports.len() != 1
+            || !marker_calls.is_empty()
+            || !marker_returns.is_empty()
+            || !start_ty.params().is_empty()
+            || start_ty.results() != [V::I64]
+        {
+            return Err("Co-Drive Ready evidence layout mismatch".into());
         }
-        (Some(_), Some(resume_index)) => {
-            let (resume_ty, resume) =
-                function(resume_index).ok_or("Co-Drive evidence undefined resume")?;
-            let results = start_ty.results();
-            if exports.len() != 2
-                || !start_ty.params().is_empty()
-                || !(2..=18).contains(&results.len())
+    } else {
+        let count = exports
+            .len()
+            .checked_sub(1)
+            .ok_or("Co-Drive evidence missing resume chain")?;
+        if !(1..=host_async::MAX_PENDING_STAGES).contains(&count)
+            || !start_ty.params().is_empty()
+            || marker_calls.len() != count
+            || marker_returns.len() != count
+        {
+            return Err(
+                "Co-Drive proof expected exactly one actual marker and Return per nonfinal stage"
+                    .into(),
+            );
+        }
+        let mut indices = std::collections::HashSet::from([start_index]);
+        let mut producer = start_index;
+        let mut producer_name = ENTRY;
+        for (i, &consumer_name) in host_async::RESUME_NAMES[..count].iter().enumerate() {
+            let consumer = *exports
+                .get(consumer_name)
+                .ok_or("Co-Drive evidence missing exact resume stage")?;
+            if !indices.insert(consumer) {
+                return Err("Co-Drive evidence requires distinct physical stages".into());
+            }
+            let (producer_ty, producer_body) =
+                function(producer).ok_or("Co-Drive evidence undefined producer")?;
+            let (consumer_ty, consumer_body) =
+                function(consumer).ok_or("Co-Drive evidence undefined resume")?;
+            let results = producer_ty.results();
+            if !(2..=18).contains(&results.len())
                 || results[..2] != [V::I32, V::I64]
-                || resume_ty.params().len() != results.len() - 1
-                || resume_ty.params().first() != Some(&V::I64)
-                || resume_ty.params()[1..] != results[2..]
-                || resume_ty.results() != [V::I64]
+                || !results[2..].iter().all(|v| matches!(v, V::I32 | V::I64))
+                || consumer_ty.params().len() != results.len() - 1
+                || consumer_ty.params().first() != Some(&V::I64)
+                || consumer_ty.params()[1..] != results[2..]
+                || (i + 1 == count && consumer_ty.results() != [V::I64])
             {
-                return Err("Co-Drive pending evidence layout mismatch".into());
+                return Err("Co-Drive evidence linked stage layout mismatch".into());
             }
-            // This source lowerer emits a single actual marker in _start,
-            // never in another helper or in the continuation. A raw module
-            // with different control flow may satisfy the runtime ABI but
-            // is not evidence for this *source* profile.
-            let [(function_index, range)] = marker_calls.as_slice() else {
-                return Err("Co-Drive evidence requires exactly one actual marker call".into());
-            };
-            if *function_index != start_index {
-                return Err("Co-Drive marker outside entry".into());
+            // Match each marker by the physical *exported* producer, not
+            // merely call order. The exact count above plus these unique
+            // witnesses excludes any marker in helpers or the final stage.
+            let mut call = marker_calls.iter().filter(|(f, _)| *f == producer);
+            let (_, marker) = call
+                .next()
+                .ok_or("Co-Drive proof missing actual marker in producer")?;
+            if call.next().is_some() {
+                return Err("Co-Drive proof duplicate producer marker".into());
             }
-            let [(save_fn, count, save)] = marker_returns.as_slice() else {
-                return Err("Co-Drive proof expected one actual guest Return".into());
-            };
-            if *save_fn != start_index || *count != results.len() - 2 {
+            let mut saved = marker_returns.iter().filter(|(f, _, _)| *f == producer);
+            let (_, lanes, save) = saved
+                .next()
+                .ok_or("Co-Drive proof missing actual producer Return")?;
+            if saved.next().is_some() || *lanes != results.len() - 2 || save.start != marker.end {
                 return Err(
-                    "Co-Drive proof actual saved lane count disagrees with exact ABI".into(),
+                    "Co-Drive proof actual saved lanes disagree with exact linked ABI".into(),
                 );
             }
-            let restore = local_reads
+            // Source profile's owned token lives in parameter zero. The
+            // first access must be an actual read, not a replacement write.
+            let (_, read, restore) = token_accesses
                 .iter()
-                .find(|(f, local, _)| *f == resume_index && *local == 0)
-                .map(|(_, _, r)| r.clone())
+                .find(|(f, _, _)| *f == consumer)
                 .ok_or("Co-Drive proof resume did not actually read owned token")?;
-            (
-                Some(range.clone()),
-                Some(resume),
-                Some(save.clone()),
-                Some(restore),
-                results.len() - 2,
-                false,
-            )
+            if !*read {
+                return Err("Co-Drive proof resume replaced token before reading it".into());
+            }
+            boundaries.push(Boundary {
+                producer,
+                consumer,
+                producer_name,
+                consumer_name,
+                marker: marker.clone(),
+                save: save.clone(),
+                restore: restore.clone(),
+                producer_body,
+                consumer_body,
+                frame_lanes: *lanes,
+            });
+            producer = consumer;
+            producer_name = consumer_name;
         }
-        _ => return Err("Co-Drive marker/resume evidence mismatch".into()),
-    };
+    }
     Ok(Facts {
-        marker,
+        boundaries,
         start_index,
-        resume_index,
-        start,
-        save,
-        restore,
-        resume,
         type_section,
         export_section,
-        frame_lanes,
         branch_present,
         stripped,
     })
@@ -251,6 +291,11 @@ pub(super) fn verify(
         span: (0..0).into(),
         message,
     })?;
+    // The source lowerer still permits only one ultimate callee and its
+    // acyclic tail-forwarding chain. Multiple sequential boundaries all
+    // belong to that verified callee region (or directly to main); the
+    // actual caller suffix executes only after the final typed result.
+
     let mut report = Vec::new();
     for OpaqueRequest {
         function,
@@ -295,51 +340,40 @@ pub(super) fn verify(
                 None,
             )
         } else if entry_scope
-            && let (Some(marker), Some(resume)) = (&facts.marker, &facts.resume)
+            && !facts.boundaries.is_empty()
             && (state_property || matches!(property.as_str(), "no_suspend" | "async_suspend"))
         {
-            let boundary = format!(
-                "actual pair_wait_async call at Wasm bytes {}..{}; _start returns i32 status, i64 token and {} live frame lane(s); defined __natk_resume accepts i64 token plus same lanes",
-                marker.start, marker.end, facts.frame_lanes
-            );
-            let (mut ranges, detail) = match property.as_str() {
-                "async_save" => (
-                    vec![
-                        marker.clone(),
-                        facts.save.clone().ok_or_else(|| Diagnostic {
-                            phase: Phase::Verify,
-                            span,
-                            message: "missing actual saved frame".into(),
-                        })?,
-                        facts.start.clone(),
-                    ],
-                    format!("{boundary}; actual guest return carries ownership/frame"),
-                ),
-                "async_restore" => (
-                    vec![
-                        marker.clone(),
-                        facts.restore.clone().ok_or_else(|| Diagnostic {
-                            phase: Phase::Verify,
-                            span,
-                            message: "missing actual restored ownership".into(),
-                        })?,
-                        resume.clone(),
-                    ],
-                    format!(
-                        "{boundary}; actual resume reads owned token at Wasm bytes {}..{}",
-                        facts.restore.as_ref().unwrap().start,
-                        facts.restore.as_ref().unwrap().end
-                    ),
-                ),
-                _ => (vec![marker.clone()], boundary),
-            };
-            ranges.push(facts.type_section.clone());
-            ranges.push(facts.export_section.clone());
+            let mut ranges = vec![facts.type_section.clone(), facts.export_section.clone()];
+            let mut details = vec![];
+            for boundary in &facts.boundaries {
+                ranges.push(boundary.marker.clone());
+                let detail = format!(
+                    "actual pair_wait_async call at Wasm bytes {}..{} in {} (function {}); returns i32 status, i64 token and {} live frame lane(s); defined {} (function {}) accepts i64 token plus same lanes",
+                    boundary.marker.start,
+                    boundary.marker.end,
+                    boundary.producer_name,
+                    boundary.producer,
+                    boundary.frame_lanes,
+                    boundary.consumer_name,
+                    boundary.consumer
+                );
+                details.push(match property.as_str(){
+                    "async_save"=>{
+                        ranges.extend([boundary.save.clone(),boundary.producer_body.clone()]);
+                        format!("{detail}; actual guest Return at saved-frame bytes {}..{} carries ownership/frame",boundary.save.start,boundary.save.end)
+                    }
+                    "async_restore"=>{
+                        ranges.extend([boundary.restore.clone(),boundary.consumer_body.clone()]);
+                        format!("{detail}; actual resume reads owned token at Wasm bytes {}..{}",boundary.restore.start,boundary.restore.end)
+                    }
+                    _=>detail,
+                });
+            }
             (
                 OptimizationStatus::Retained,
                 false,
                 merge_ranges(ranges),
-                Some(detail),
+                Some(details.join("; ")),
             )
         } else {
             let why = if matches!(
@@ -367,9 +401,12 @@ pub(super) fn verify(
                 ),
             });
         }
-        let function_index = if entry_scope {
+        // A multi-stage source scope has no single physical function index.
+        // Single-boundary compatibility preserves the prior precise restore
+        // index, while stripped Ready still maps to ordinary _start.
+        let function_index = if entry_scope && facts.boundaries.len() <= 1 {
             if status == OptimizationStatus::Retained && property == "async_restore" {
-                facts.resume_index
+                facts.boundaries.first().map(|b| b.consumer)
             } else {
                 Some(facts.start_index)
             }
