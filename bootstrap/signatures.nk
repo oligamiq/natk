@@ -34,6 +34,7 @@ use bootstrap::resolve::record_field as symbol_field;
 use bootstrap::layout::type_lookup;
 use bootstrap::layout::type_kind;
 use bootstrap::layout::type_noncopy;
+use bootstrap::layout::type_lanes;
 use bootstrap::layout::member_count;
 use bootstrap::layout::member_at;
 use bootstrap::layout::member_type;
@@ -133,6 +134,9 @@ fn ty_at(s:&Input,types:&Block,scope:u64,at:u64,limit:u64,reference:bool)->Parse
             }else if n.kind!=20{return ParsedType{code:2,ty:0,mode:0,end:n.end};}
             let ty:u64=type_lookup(&s,&types,scope,ns,ne);
             if ty==0||ty==3||(mode!=0&&!type_noncopy(&types,ty)){return ParsedType{code:2,ty:0,mode:mode,end:n.end};}
+            // Match the current stage0 width-two nominal/resource loan
+            // subset. New nested wide nonCopy values transfer by value.
+            if mode!=0&&type_kind(&types,ty)==4&&type_lanes(&types,ty)!=2{return ParsedType{code:2,ty:0,mode:mode,end:n.end};}
             return ParsedType{code:0,ty:ty,mode:mode,end:n.end};
         },
     }

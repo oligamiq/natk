@@ -227,15 +227,8 @@ fn enum_attributes(s:&Input,b:&mut Block,id:u64,n:SyntaxNode)->LayoutResult{
         }else{return bad(8,start,p.end);}
     }
     if noncopy&&success!=missing(){return bad(8,n.start,n.end);}
-    let mut ordinal:u64=0;
-    while ordinal<n.count{
-        let member:u64=member_at(&b,id,ordinal);
-        let ty:u64=member_type(&b,member);
-        let kind:u64=type_kind(&b,ty);
-        if kind==2&&!noncopy{return bad(9,n.start,n.end);}
-        if kind==3&&noncopy{return bad(9,n.start,n.end);}
-        ordinal=ordinal+1;
-    }
+    // Payload ownership is checked after every declared enum's own flags
+    // and member types are available, including acyclic forward aliases.
     let mut flags:u64=n.aux*2;
     if noncopy{flags=flags|1;}
     if !change(&mut b,id,7,flags)||!change(&mut b,id,8,success)||!change(&mut b,id,9,residual){return bad(11,n.start,n.end);}
@@ -244,14 +237,21 @@ fn enum_attributes(s:&Input,b:&mut Block,id:u64,n:SyntaxNode)->LayoutResult{
 fn aggregate(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode,decl:u64)->LayoutResult{
     if type_lookup(&s,&b,scope,n.name_start,n.name_end)!=0{return bad(3,n.name_start,n.name_end);}
     if n.count==0{return bad(5,n.start,n.end);}
+    // Reserve the exact symbol/header before resolving any enum member.
+    // A zero enum width is an unfinished identity, never a usable layout.
+    // Products remain independent fixed Copy scalar aggregates.
     let mut kind:u64=4;
-    let mut lanes:u64=2;
+    let mut lanes:u64=0;
     if n.kind==65{
         kind=3;lanes=n.count;
         if n.count>16||!product_attribute(&s,n){return bad(5,n.start,n.end);}
-    }
+    }else if n.kind!=64{return bad(1,n.start,n.end);}
     let id:u64=rows(&b)+16;
     if !append(&mut b,kind,scope,n.name_start,n.name_end,decl,lanes,n.count,n.aux*2,n.start,n.end){return bad(11,n.start,n.end);}
+    if kind==4{return ok(id);}
+    return aggregate_members(&s,&mut b,scope,n,id,kind);
+}
+fn aggregate_members(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode,id:u64,kind:u64)->LayoutResult{
     let open:Token=next(&s,n.body_start);
     let mut at:u64=token_span(open).end;
     let mut index:u64=0;
@@ -275,11 +275,10 @@ fn aggregate(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode,decl:u64)->LayoutResul
                     ty=parse_named_type(&s,&b,scope,parsed);
                     if kind==3&&ty!=1{return bad(7,parsed.start,parsed.end);}
                     let tk:u64=type_kind(&b,ty);
-                    if kind==4&&ty!=1&&tk!=2&&tk!=3{return bad(7,parsed.start,parsed.end);}
-                    let size:u64=type_lanes(&b,ty);
+                    // Enum identities are already reserved, but their width
+                    // and flags are finalized after all member rows exist.
+                    if kind==4&&ty!=1&&tk!=2&&tk!=3&&tk!=4{return bad(7,parsed.start,parsed.end);}
                     if kind==4{
-                        if size>15{return bad(7,parsed.start,parsed.end);}
-                        if size+1>lanes{lanes=size+1;}
                         let close:Token=next(&s,parsed.end);
                         at=token_span(close).end;
                     }else{at=parsed.end;}
@@ -292,9 +291,87 @@ fn aggregate(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode,decl:u64)->LayoutResul
         at=token_span(sep).end;
         index=index+1;
     }
-    if !change(&mut b,id,5,lanes){return bad(11,n.start,n.end);}
     if kind==4{return enum_attributes(&s,&mut b,id,n);}
     return ok(id);
+}
+// Validate payload classes and return exact width if every dependency has
+// already completed, or zero when another real enum header is unfinished.
+// No storage allocation, recursive traversal or fake provisional lane count.
+fn enum_width(b:&Block,id:u64)->LayoutResult{
+    let start:u64=cell(&b,id,10);let end:u64=cell(&b,id,11);
+    let outer:bool=type_noncopy(&b,id);
+    let count:u64=member_count(&b,id);
+    if count==0{return bad(5,start,end);}
+    let mut width:u64=2;let mut ready:bool=true;
+    let mut ordinal:u64=0;
+    while ordinal<count{
+        let member:u64=member_at(&b,id,ordinal);
+        let ty:u64=member_type(&b,member);
+        let kind:u64=type_kind(&b,ty);
+        let ms:u64=cell(&b,member,10);let me:u64=cell(&b,member,11);
+        if member==0||ty==0{return bad(7,start,end);}
+        if ty!=1&&ty!=3&&kind!=2&&kind!=3&&kind!=4{return bad(7,ms,me);}
+        if kind==2&&!outer{return bad(9,start,end);}
+        if kind==3&&outer{return bad(9,start,end);}
+        // The admitted nested feature is explicitly nonCopy on both
+        // inner and outer. Ordinary Copy nested sums remain unsupported.
+        if kind==4&&(!outer||!type_noncopy(&b,ty)){return bad(9,start,end);}
+        let size:u64=type_lanes(&b,ty);
+        if kind==4&&size==0{ready=false;}
+        else{
+            if size>15{return bad(7,ms,me);}
+            if size+1>width{width=size+1;}
+        }
+        ordinal=ordinal+1;
+    }
+    if !ready{return ok(0);}
+    return ok(width);
+}
+fn complete_enum_layouts(s:&Input,b:&mut Block)->LayoutResult{
+    // Only headers already reserved at entry; appended member rows cannot
+    // become candidates. Existing completed scopes are not filled twice.
+    let limit:u64=rows(&b)+16;
+    let mut id:u64=16;
+    while id<limit{
+        if type_kind(&b,id)==4&&type_lanes(&b,id)==0{
+            let st:u64=cell(&b,id,10);let en:u64=cell(&b,id,11);
+            let scope:u64=cell(&b,id,1);
+            match item(&s,st,en){
+                Parsed::Ok(n)=>{
+                    if n.kind!=64||n.end!=en||n.count!=member_count(&b,id){return bad(1,st,en);}
+                    let r:LayoutResult=aggregate_members(&s,&mut b,scope,n,id,4);
+                    if r.code!=0{return r;}
+                },
+                Parsed::Err(e)=>{return bad(1,e.start,e.end);},
+            }
+        }
+        id=id+1;
+    }
+    // Every member and every noncopy flag is now available. Each progress
+    // pass finalizes real acyclic dependencies; no-progress means a cycle.
+    // Width only changes 0 -> exact final value once, bounding the loop.
+    while true{
+        let mut pending:bool=false;let mut progress:bool=false;
+        let mut first:u64=0;
+        id=16;
+        while id<limit{
+            if type_kind(&b,id)==4&&type_lanes(&b,id)==0{
+                let r:LayoutResult=enum_width(&b,id);
+                if r.code!=0{return r;}
+                if r.value==0{
+                    pending=true;
+                    if first==0{first=id;}
+                }else{
+                    if !change(&mut b,id,5,r.value){return bad(11,cell(&b,id,10),cell(&b,id,11));}
+                    progress=true;
+                }
+            }
+            id=id+1;
+        }
+        if !pending{return ok(rows(&b));}
+        if !progress{return bad(12,cell(&b,first,10),cell(&b,first,11));}
+    }
+    return bad(12,0,0);
 }
 fn pass(s:&Input,b:&mut Block,scope:u64,start:u64,end:u64,kind:u64)->LayoutResult{
     let mut at:u64=start;
@@ -321,9 +398,9 @@ fn pass(s:&Input,b:&mut Block,scope:u64,start:u64,end:u64,kind:u64)->LayoutResul
     }
     return ok(0);
 }
-// Pass order mirrors stage0: all nominal resource and product symbols exist
-// before enum payloads. No guessing across module scopes. On failure the
-// caller discards the partially initialized table (no rollback allocation).
+// Resources/products and all enum headers exist before resolving enum
+// payloads. Exact symbol identities and acyclic dependency widths only.
+// On failure the caller discards the partial table (no rollback allocation).
 pub fn collect_layouts(s:&Input,b:&mut Block,scope:u64,start:u64,end:u64)->LayoutResult{
     if start>end||end>input_length(&s)||!valid_utf8(&s)||words_length(&b)%12!=0{return bad(1,start,end);}
     let r:LayoutResult=pass(&s,&mut b,scope,start,end,62);
@@ -332,7 +409,7 @@ pub fn collect_layouts(s:&Input,b:&mut Block,scope:u64,start:u64,end:u64)->Layou
     if p.code!=0{return p;}
     let e:LayoutResult=pass(&s,&mut b,scope,start,end,64);
     if e.code!=0{return e;}
-    return ok(rows(&b));
+    return complete_enum_layouts(&s,&mut b);
 }
 
 // Pass using resolved declaration records. Alias records are source-backed and
@@ -392,5 +469,5 @@ pub fn collect_resolved_layouts(s:&Input,symbols:&Block,b:&mut Block)->LayoutRes
     if p.code!=0{return p;}
     let e:LayoutResult=resolved_pass(&s,&symbols,&mut b,64);
     if e.code!=0{return e;}
-    return ok(rows(&b));
+    return complete_enum_layouts(&s,&mut b);
 }

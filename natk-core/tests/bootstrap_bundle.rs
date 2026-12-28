@@ -2412,3 +2412,131 @@ fn main()->u64{match route(){R::Good(n)=>{return n;},R::Bad(n)=>{return n+100;},
         );
     }
 }
+// R28 Natk-authored stage1 pure subset nested nonCopy nominal acceptance.
+// Append to bootstrap_bundle.rs; compiler()/output()/framed()/run() above
+// execute the independently authored stage1 compiler through real host
+// input/artifact output and then run its published actual Wasm.
+const R28_NESTED: &str = r#"
+#[noncopy]enum Inner{Empty,Held(u64)}
+#[noncopy]enum Outer{Empty,Layer(Inner),Error(u64)}
+fn wrap(i:Inner)->Outer{return Outer::Layer(i);}
+fn pass(o:Outer)->Outer{return o;}
+fn take_inner(i:Inner)->u64{match i{Inner::Empty=>{return 7;},Inner::Held(n)=>{return n;},}}
+fn extract(o:Outer)->u64{match o{Outer::Empty=>{return 11;},Outer::Layer(i)=>{return take_inner(i);},Outer::Error(n)=>{return n+100;},}}
+fn main()->u64{let x:Outer=pass(INPUT);return extract(x);}
+"#;
+#[test]
+fn selfhost_nested_noncopy_nominal_layout_and_actual_typed_transfer() {
+    let stage1 = compiler();
+    for (value, want) in [
+        ("wrap(Inner::Held(42))", 42),
+        ("wrap(Inner::Empty)", 7),
+        ("Outer::Empty", 11),
+        ("Outer::Error(9)", 109),
+    ] {
+        let source = R28_NESTED.replace("INPUT", value);
+        let oracle = natk_core::compile(&source).unwrap();
+        assert_eq!(execute(&oracle, 1_000_000).unwrap(), Value::U64(want));
+        let (status, bytes) = output(&stage1, framed(&source, &[]));
+        assert_eq!(status, Value::U64(0), "{source}");
+        let bytes = bytes.expect("actual stage1 publication");
+        assert_eq!(run(&bytes), want);
+        let raw = natk_core::load_bootstrap_artifact(bytes).unwrap();
+        assert_eq!(execute(&raw, 1_000_000).unwrap(), Value::U64(want));
+    }
+}
+fn r28_width_source(depth: usize) -> String {
+    // Every selected tag is 1, not zero: a partial/zero-filled nested
+    // tuple must fail observable matching, even if final payload survives.
+    let mut source="#[noncopy]enum E0{Empty,Held(u64)}fn take0(x:E0)->u64{match x{E0::Empty=>{return 0;},E0::Held(n)=>{return n;},}}".to_owned();
+    let mut value = "E0::Held(42)".to_owned();
+    for i in 1..=depth {
+        source.push_str(&format!("#[noncopy]enum E{i}{{Empty,Layer(E{})}}fn take{i}(x:E{i})->u64{{match x{{E{i}::Empty=>{{return 0;}},E{i}::Layer(v)=>{{return take{}(v);}},}}}}",i-1,i-1));
+        value = format!("E{i}::Layer({value})");
+    }
+    source.push_str(&format!("fn pass(x:E{depth})->E{depth}{{return x;}}fn main()->u64{{return take{depth}(pass({value}));}}"));
+    source
+}
+#[test]
+fn selfhost_nested_noncopy_exact_sixteen_lanes_all_nonzero_tags() {
+    let stage1 = compiler();
+    let source = r28_width_source(14);
+    let oracle = natk_core::compile(&source).unwrap();
+    assert_eq!(execute(&oracle, 1_000_000).unwrap(), Value::U64(42));
+    let (status, bytes) = output(&stage1, framed(&source, &[]));
+    assert_eq!(status, Value::U64(0));
+    let bytes = bytes.expect("actual stage1 publication");
+    assert_eq!(run(&bytes), 42);
+    let mut width = 0;
+    for payload in wasmparser::Parser::new(0).parse_all(&bytes) {
+        if let wasmparser::Payload::TypeSection(s) = payload.unwrap() {
+            for ty in s.into_iter_err_on_gc_types() {
+                let ty = ty.unwrap();
+                width = width.max(ty.params().len()).max(ty.results().len());
+            }
+        }
+    }
+    assert_eq!(width, 16);
+    let raw = natk_core::load_bootstrap_artifact(bytes).unwrap();
+    assert_eq!(execute(&raw, 1_000_000).unwrap(), Value::U64(42));
+    let bad = r28_width_source(15);
+    assert!(natk_core::compile(&bad).is_err());
+    let (status, bytes) = output(&stage1, framed(&bad, &[]));
+    assert_ne!(status, Value::U64(0));
+    assert!(bytes.is_none());
+}
+#[test]
+fn selfhost_nested_noncopy_layout_rejects_copy_drop_missing_arm_cycle_and_projection() {
+    let stage1 = compiler();
+    let source = R28_NESTED.replace("INPUT", "wrap(Inner::Held(42))");
+    for bad in [
+        source.replace("#[noncopy]enum Outer","enum Outer"),
+        source.replace("#[noncopy]enum Inner","enum Inner"),
+        source.replace("return extract(x);","let copied:Outer=x;return extract(x);"),
+        source.replace("return extract(x);","return 0;"),
+        source.replace("Outer::Error(n)=>{return n+100;},",""),
+        "#[noncopy]enum Loop{Again(Loop),Empty}fn main()->u64{return 0;}".into(),
+        "#[noncopy]enum A{Again(B),Empty}#[noncopy]enum B{Again(A),Empty}fn main()->u64{return 0;}".into(),
+        "#[noncopy]enum I{Held(u64)}#[noncopy]enum O{Nested(I)}fn main()->u64{let o:O=O::Nested(I::Held(42));return o.payload;}".into(),
+    ]{
+        assert_ne!(bad,source);assert!(natk_core::compile(&bad).is_err(),"stage0 accepted {bad}");
+        let(status,bytes)=output(&stage1,framed(&bad,&[]));
+        assert_ne!(status,Value::U64(0),"stage1 accepted {bad}");
+        assert!(bytes.is_none(),"stage1 published rejected nested owner");
+    }
+}
+
+#[test]
+fn selfhost_acyclic_nested_nominal_dependencies_forward_and_imported() {
+    let stage1 = compiler();
+    let forward=R28_NESTED.replace(
+        "#[noncopy]enum Inner{Empty,Held(u64)}\n#[noncopy]enum Outer{Empty,Layer(Inner),Error(u64)}",
+        "#[noncopy]enum Outer{Empty,Layer(Inner),Error(u64)}\n#[noncopy]enum Inner{Empty,Held(u64)}")
+        .replace("INPUT","wrap(Inner::Held(42))");
+    assert!(natk_core::compile(&forward).is_ok());
+    let (status, bytes) = output(&stage1, framed(&forward, &[]));
+    assert_eq!(status, Value::U64(0));
+    assert_eq!(run(&bytes.unwrap()), 42);
+
+    let root = r#"
+use values::Inner as I;
+use values::make;
+#[noncopy]enum Outer{Empty,Layer(I)}
+fn wrap(x:I)->Outer{return Outer::Layer(x);}
+fn extract(o:Outer)->u64{match o{Outer::Empty=>{return 0;},Outer::Layer(i)=>{match i{I::Empty=>{return 7;},I::Held(n)=>{return n;},}},}}
+fn main()->u64{return extract(wrap(make(42)));}
+"#;
+    let module = r#"
+#[noncopy]pub enum Inner{Empty,Held(u64)}
+pub fn make(n:u64)->Inner{return Inner::Held(n);}
+"#;
+    let registry = &[SourceModule {
+        path: "values",
+        source: module,
+    }];
+    let oracle = compile_with_modules(root, registry).unwrap();
+    assert_eq!(execute(&oracle, 100_000).unwrap(), Value::U64(42));
+    let (status, bytes) = output(&stage1, framed(root, &[("values", module)]));
+    assert_eq!(status, Value::U64(0));
+    assert_eq!(run(&bytes.unwrap()), 42);
+}

@@ -3331,3 +3331,27 @@ Direct staged async region Try (physical early Return) is still rejected
 by existing graph boundary checks, and native bootstrap nonCopy Try/nested
 layout parity, generic tasks/partial moves and broad providers remain
 separate. This slice does not pretend a returned error settled its owner.
+
+### Native pure nested nominal layout parity (R28)
+
+The Natk-written bootstrap compiler now supports the bounded pure nested
+explicit nonCopy sum subset of stage0. It predeclares real nominal enum
+headers with stable resolved symbol IDs, fills exact member and attribute
+rows once after headers and imported aliases are known, then finalizes
+acyclic widths in bounded dependency order. Zero-width pending headers
+are never published as complete types; no-progress detects cycles. The
+existing nominal row format and explicit provider/Block storage are
+retained, and prior completed scopes are not refilled. Outer and inner
+nested sums must be explicit nonCopy, total width <=16; Copy products and
+existing scalar layout retain their rules. Ordinary wide owner references
+remain rejected (as stage0), by-value nested transfer is supported.
+
+Actual stage1-generated artifacts now publish and execute nested ordinary
+transfer/match, exact16-lane all-nonzero intermediate tag fixture,
+forward and imported alias dependencies; actual invalid Copy, forgotten
+owner, incomplete match, moved owner, cycle, overflow and raw payload
+projection paths reject before publication. Stage0 acts as semantic
+oracle but is not the compiler exercised by those tests. Existing native
+lane-generic codegen needs no new storage or hidden ownership machinery.
+Native nonCopy Try remains a separate next milestone; Co-Drive task roles,
+WASI multi-I/O, and general MustSettle native parity are not claimed.

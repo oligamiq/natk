@@ -294,3 +294,14 @@ problem, not license to force extra frame/yield; design separate.
   replace invalid with still-invalid same tag, add actual explicit stage0
   accept/bootstrap reject boundary. Layout suite 7/7 green, repeat full.
 - [x] Independent actual review/full regression/exact native fixedpoint/push.
+
+### R28 native pure nested nominal layout parity
+
+- [x] Actual stage1 RED nested transfer/deep width16 and forward/imported
+  dependency positives did not publish, existing negative group passed.
+- [x] Real nominal headers stable IDs, exact member/attr rows, bounded
+  acyclic width finalization, imported/forward dependency and cycle
+  rejection. Existing storage and lane-generic codegen, wide refs reject.
+- [x] Actual stage1 all four grouped tests GREEN (stage0 oracle, real
+  published artifact execute), nonzero exact16 tags and negative paths.
+- [x] Independent actual review/full regression/exact native fixedpoint/push.
