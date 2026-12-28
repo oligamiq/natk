@@ -240,12 +240,52 @@ fn split<'src, 'sig>(
         return_origin,
     })
 }
+// Keep a finite proven subset of nominal tags without guessing a winner.
+// Every arm is still source checked; only impossible final code is removed.
+fn exact_subset(
+    proof: Option<(ScalarType, Vec<usize>)>,
+    actual: ScalarType,
+    count: usize,
+) -> Option<Vec<usize>> {
+    let (ty, mut tags) = proof?;
+    if ty != actual {
+        return None;
+    }
+    tags.sort_unstable();
+    tags.dedup();
+    if tags.is_empty() || tags.len() >= count || tags.iter().any(|t| *t >= count) {
+        return None;
+    }
+    Some(tags)
+}
+fn keep_arm_subset(
+    body: &mut Body<'_, '_>,
+    prefix_end: usize,
+    tags: &[usize],
+    arms: &[(usize, std::ops::Range<usize>)],
+) {
+    let code = arms
+        .iter()
+        .filter(|(tag, _)| tags.contains(tag))
+        .flat_map(|(_, r)| body.code[r.clone()].iter().cloned())
+        .collect::<Vec<_>>();
+    let origins = arms
+        .iter()
+        .filter(|(tag, _)| tags.contains(tag))
+        .flat_map(|(_, r)| body.origins[r.clone()].iter().copied())
+        .collect::<Vec<_>>();
+    body.code.truncate(prefix_end);
+    body.origins.truncate(prefix_end);
+    body.code.extend(code);
+    body.origins.extend(origins);
+}
 pub(super) fn lower<'src, 'sig>(
     f: &Function<'src>,
     sigs: &'sig HashMap<&'src str, Signature>,
     enums: &'sig [EnumDef<'src>],
     ready_functions: &'sig HashMap<&'src str, &'sig Function<'src>>,
     authority: &'src str,
+    host_contracts: &HashMap<&'src str, &'src str>,
 ) -> CResult<Stages> {
     if !f.is_async || !f.parameters.is_empty() || !f.attributes.is_empty() {
         return fail(
@@ -272,7 +312,15 @@ pub(super) fn lower<'src, 'sig>(
         );
     }
     if let Some(at) = named {
-        return lower_composed(f, sigs, enums, ready_functions, authority, at);
+        return lower_composed(
+            f,
+            sigs,
+            enums,
+            ready_functions,
+            authority,
+            at,
+            host_contracts,
+        );
     }
     let mut start = Body::new(sigs, enums, Some(result));
     start.folded_scalars = Some(HashMap::new());
@@ -307,11 +355,28 @@ pub(super) fn lower<'src, 'sig>(
     }
     prefix(&mut start, initial)?;
     let nominal = start.nominal_candidate(value);
+    let fact = host_codrive_facts::possible_match_tags(
+        initial,
+        None,
+        &[],
+        value,
+        sigs,
+        enums,
+        ready_functions,
+        host_contracts,
+    );
     let ty = start.expr(value, None)?;
-    let selected = nominal.filter(|(t, _)| *t == ty).map(|(_, tag)| tag);
     let Some(id) = ty.enum_id() else {
         return fail(value.span, "match requires nominal enum");
     };
+    let possible = nominal
+        .filter(|(t, _)| *t == ty)
+        .map(|(_, tag)| vec![tag])
+        .or_else(|| exact_subset(fact, ty, enums[id as usize].variants.len()));
+    let selected = possible
+        .as_ref()
+        .filter(|tags| tags.len() == 1)
+        .map(|tags| tags[0]);
     let entry = start.scopes.clone();
     let local = start.fresh_local(ty);
     start.store(local, ty);
@@ -320,6 +385,7 @@ pub(super) fn lower<'src, 'sig>(
     let mut seen = vec![false; enums[id as usize].variants.len()];
     let mut continuation = None;
     let mut pending_arm = None;
+    let mut arm_ranges = vec![];
     for arm in arms {
         start.scopes = entry.clone();
         let arm = &arm.value;
@@ -333,6 +399,7 @@ pub(super) fn lower<'src, 'sig>(
         if arm.binding.is_some() != (payload != ScalarType::Unit) {
             return fail(arm.variant.span, "pattern payload mismatch");
         }
+        let comparison_start = start.code.len();
         start.push(I::LocalGet(local));
         start.push(I::I64Const(tag as i64));
         start.push(I::I64Eq);
@@ -383,6 +450,7 @@ pub(super) fn lower<'src, 'sig>(
         }
         start.depth -= 1;
         start.push(I::End);
+        arm_ranges.push((tag, comparison_start..start.code.len()));
     }
     if seen.iter().any(|s| !*s) {
         return fail(last.span, "non-exhaustive match");
@@ -403,6 +471,11 @@ pub(super) fn lower<'src, 'sig>(
         start.origins.extend(chosen_origins);
         start.push(I::End);
         if selected != pending_arm {
+            continuation = None;
+        }
+    } else if let Some(tags) = &possible {
+        keep_arm_subset(&mut start, prefix_end, tags, &arm_ranges);
+        if !pending_arm.is_some_and(|p| tags.contains(&p)) {
             continuation = None;
         }
     }
@@ -804,6 +877,7 @@ fn lower_composed<'src, 'sig>(
     functions: &'sig HashMap<&'src str, &'sig Function<'src>>,
     authority: &'src str,
     at: usize,
+    host_contracts: &HashMap<&'src str, &'src str>,
 ) -> CResult<Stages> {
     let statements = &f.body.value.statements;
     let Statement::Let {
@@ -937,6 +1011,8 @@ fn lower_composed<'src, 'sig>(
     };
     prefix(&mut start, initial)?;
     let nominal = start.nominal_candidate(value);
+    let fact =
+        host_codrive_facts::match_tags(f, at, helper, sigs, enums, functions, host_contracts);
     let first = start.code.len();
     let actual = start.expr(value, None)?;
     // A callee-local Try return cannot become a physical root Return:
@@ -951,10 +1027,17 @@ fn lower_composed<'src, 'sig>(
             "unsupported early result or effect in composed match scrutinee",
         );
     }
-    let selected = nominal.filter(|(t, _)| *t == actual).map(|(_, tag)| tag);
     let Some(id) = actual.enum_id() else {
         return fail(value.span, "match requires nominal enum");
     };
+    let possible = nominal
+        .filter(|(t, _)| *t == actual)
+        .map(|(_, tag)| vec![tag])
+        .or_else(|| exact_subset(fact, actual, enums[id as usize].variants.len()));
+    let selected = possible
+        .as_ref()
+        .filter(|tags| tags.len() == 1)
+        .map(|tags| tags[0]);
     let entry = start.scopes.clone();
     let local = start.fresh_local(actual);
     start.store(local, actual);
@@ -963,6 +1046,7 @@ fn lower_composed<'src, 'sig>(
     let mut chosen = None;
     let mut continuation = None;
     let mut pending_tag = None;
+    let mut arm_ranges = vec![];
     for arm in arms {
         start.scopes = entry.clone();
         let arm = &arm.value;
@@ -976,6 +1060,7 @@ fn lower_composed<'src, 'sig>(
         if arm.binding.is_some() != (payload != ScalarType::Unit) {
             return fail(arm.variant.span, "pattern payload mismatch");
         }
+        let comparison_start = start.code.len();
         start.push(I::LocalGet(local));
         start.push(I::I64Const(tag as i64));
         start.push(I::I64Eq);
@@ -1024,6 +1109,7 @@ fn lower_composed<'src, 'sig>(
         }
         start.depth -= 1;
         start.push(I::End);
+        arm_ranges.push((tag, comparison_start..start.code.len()));
     }
     if seen.iter().any(|s| !*s) {
         return fail(last.span, "non-exhaustive match");
@@ -1044,6 +1130,11 @@ fn lower_composed<'src, 'sig>(
         start.origins.extend(ids);
         start.push(I::End);
         if selected != pending_tag {
+            continuation = None;
+        }
+    } else if let Some(tags) = &possible {
+        keep_arm_subset(&mut start, prefix_end, tags, &arm_ranges);
+        if !pending_tag.is_some_and(|p| tags.contains(&p)) {
             continuation = None;
         }
     }

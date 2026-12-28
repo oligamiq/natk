@@ -48,3 +48,14 @@ Remaining distinct work: arbitrary typed async composition/early-result
 forwarding and general compile-time Ready analysis for opaque operation
 handles, explicit fairness cursor and parent cancellation, native selfhost
 Co-Drive profile and WASI target adapters. Do not label these complete.
+
+R10: finite normal-return owner facts through exact explicit host contracts
+and ordinary resolved source helper analysis. Conditional successful op_new
+ColdReady fact, ordered pair_make, actual pair_advance normal {1,3} (host
+failure Refused preserved), ordinary select2_step possible {Left,Refused}.
+All source arms checked, only excluded tags removed; actual standard named
+select2 Ready hard state verified, 2875->2696B same1042 vs mutable unknown;
+unknown mutable/opaque effects retain, actual pending remains. Bound on
+finite abstract paths/fuel, narrow same-context tail-self induction only,
+no generic opaque host inference. Remaining general continuation/ordinary
+interface and native/WASI support remain open.

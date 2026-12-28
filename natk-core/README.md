@@ -2532,8 +2532,8 @@ references; all surviving direct call and export indices are remapped, and
 the final ordinary 18/19-function artifact is independently verified. This
 is actual state/protocol elimination, not just a runtime no-op.
 
-Concrete identical-result fixtures with mutable vs immutable proven
-SelectStep tag: 2658 -> 2441 bytes, both return 1042. The mutable fixture
+At the R7 milestone, identical-result fixtures with mutable vs immutable
+proven SelectStep tag were 2658 -> 2441 bytes, both return 1042. The mutable fixture
 has `_start`, `__natk_resume`, `pair_wait_async`; its Ready execution returns
 without invoking resume. The immutable fixture has only `_start` and no
 async import, no entry/resume count. Standard dynamic Ready left: 2633
@@ -2566,10 +2566,10 @@ Actual standard named `await select2(pair)` source: 3082-byte Wasm for both
 Ready and two-Pending fixture. Ready returns 1084 including caller scalar,
 with 0 workers, 0 registrations and no guest resume. On actual right worker
 wake, pending returns 1141 with 2 workers, 1 registration, 1 guest resume,
-1 explicitly requested loser stop and 2 settlements. In a separate ordinary
-named helper which receives an actual immutable tagged Ready selection, the
-proof propagates that discriminant across parameter binding: same-result
-mutable vs known argument artifacts 2931 -> 2722 bytes, both result1049.
+1 explicitly requested loser stop and 2 settlements. At the R8 milestone, a separate ordinary
+named helper receiving an actual immutable tagged Ready selection propagated
+that discriminant across parameter binding: same-result mutable vs known
+argument artifacts 2931 -> 2722 bytes, both result1049.
 Known removes async import and entire continuation; mutable preserves the
 possible continuation but actually executes Ready with no guest resume.
 The compiler still checks invalid moved-owner/type dead NeedWait arms.
@@ -2617,3 +2617,43 @@ state is not a promise that all external host effects disappear. Raw
 Wasm reload carries no source assertion claim. This is final emitted-byte
 evidence for the bounded explicit test profile, not engine JIT, generic
 arbitrary futures, native Co-Drive parity or other target proof.
+
+### Finite owner-state facts: actual cold-Ready select2 specialization
+
+The bounded ordinary-source fact pass now carries possible normal-return
+values and nominal tag sets through resolved ordinary helpers and the exact
+validated Co-Drive host primitives. `op_new` does not assume acquisition
+success: only the successful variant payload receives ColdReady/ColdPending
+from a proved immutable boolean. `pair_make` transfers the two ordered
+owners. An actual ColdReady `pair_advance` has normal status set `{1,3}`,
+not guaranteed 1: the driver locks before the Ready branch and host failure
+can Refuse. Simple scalar comparison refinement therefore proves that
+ordinary `select2_step` can return only Left or Refused in this case; the
+actual host call, ownership transfer, trap/failure behavior, and Refused
+branch all remain. No library name is recognized by this analysis. The
+abstract pass covers a bounded source subset, including conditional
+acquisition payloads and same-abstract-context direct tail self recursion
+by induction on finite normal returns, with mutable recursive poststate
+forgotten. Mutable scalar facts and unsupported mutable owner effects become
+Unknown; unsupported constructs, excessive state or fuel do not prove a tag.
+
+Both ordinary terminal dispatch and named async composition remove only
+impossible arms from the actual final Wasm after independently checking
+ALL source arms. Remaining tag comparisons and branch depths are preserved.
+If NeedWait is excluded, the complete async entry/marker is stripped by the
+same independent final-byte reencoder. The normal explicit construction,
+selection and settlement still execute, including possible host refusal.
+
+Actual ordinary `await select2(pair)` with left created using immutable
+`false` (ColdReady), right cold Pending, vs mutable boolean unknown fixture:
+2875 -> 2696 bytes, both 1042, known source hard async_save/restore/state
+Verified, annotated bytes identical. Known has only `_start`, no async
+import/continuation, actual Ready count1 and guest return/resume0/0. The
+mutable or unmodelled `observe_pair(&mut pair)` baseline retains actual
+possible continuation but its Ready execution invokes no resume. Both
+Pending source still emits marker+resume and actual right wake returns1099,
+2 workers, 1 registration, 1 guest resume, 1 loser stop and 2 settlements.
+The known artifact retains the actual Refused discriminator comparison;
+invalid ownership in the excluded source NeedWait arm still fails. Opaque
+host `no_suspend` remains Unknown; guest state absence is the proved property.
+\nThe earlier R7/R8 mutable-nonCopy-tag comparisons are historical milestone\nevidence: R10 can preserve such a tag until a genuinely unsupported owner\neffect, so mutability alone is no longer a sufficient unknown-tag baseline.\nCurrent tests use an unmodelled ordinary mutable loan/loop barrier for that\ncomparison, and an independently mutable scalar readiness flag for the\nactual cold-Ready operation proof baseline.\n

@@ -1105,7 +1105,7 @@ fn ordinary_select_terminal_match_registers_only_actual_needwait_branch() {
         for artifact in [&a, &b] {
             let (v, r) = natk_core::execute_with_codrive_wake(artifact, 1_000_000, wake).unwrap();
             assert_eq!(v, Value::U64(expected));
-            assert_eq!(r.guest_start_returns, 1);
+            assert_eq!(r.guest_start_returns, u64::from(left));
             assert_eq!(
                 (
                     r.pending,
@@ -1152,10 +1152,17 @@ fn proven_ready_select_removes_actual_marker_import_and_entire_resume_entry() {
             (0, 0, 0, 0, 0)
         );
     }
-    let baseline = compile(&source.replace(
-        "match known_left(w){",
-        "let mut visible:SelectStep=known_left(w);match visible{",
-    ))
+    let baseline = compile(
+        &source
+            .replace(
+                "match known_left(w){",
+                "let mut visible:SelectStep=known_left(w);opaque_tag(&mut visible);match visible{",
+            )
+            .replace(
+                "async fn main()->u64{",
+                "fn opaque_tag(s:&mut SelectStep){while false{}}async fn main()->u64{",
+            ),
+    )
     .unwrap();
     let (v, r) = execute_with_codrive_report(&baseline, 1_000_000).unwrap();
     assert_eq!(v, Value::U64(1042));
@@ -1269,7 +1276,7 @@ async fn main()->u64{
             ),
             natk_core::codrive::TestWake::Right,
             1084,
-            (1, 0, 0),
+            (0, 0, 0),
         ),
     ] {
         let a = compile(&source).unwrap();
@@ -1371,8 +1378,8 @@ async fn main()->u64{
     }
     let baseline = compile(&source.replace(
         "let selected:SelectStep=await classify(SelectStep::Left(w));",
-        "let mut step:SelectStep=SelectStep::Left(w);let selected:SelectStep=await classify(step);",
-    ))
+        "let mut step:SelectStep=SelectStep::Left(w);opaque_tag(&mut step);let selected:SelectStep=await classify(step);",
+    ).replace("async fn main()->u64{","fn opaque_tag(s:&mut SelectStep){while false{}}async fn main()->u64{"))
     .unwrap();
     assert!(baseline.wasm().len() > a.wasm().len());
     let (v, r) = execute_with_codrive_report(&baseline, 1_000_000).unwrap();
@@ -1741,4 +1748,183 @@ fn final_codrive_async_stage_memoryless_proof_is_actual_and_raw_has_no_source_cl
         compile(&source.replace("async fn main", "#[require(avoidable_copies)]async fn main"))
             .is_err()
     );
+}
+fn r10_standard_known_ready_source() -> String {
+    let sample = standard_async_select_match(false, true);
+    let (prefix, _) = sample.split_once("async fn main()->u64{").unwrap();
+    format!(
+        "{prefix}{}",
+        r#"
+use std::task::select2_async::select2 as select_owned;
+fn settle_selection(selected:SelectStep,pool:TestPool)->u64{
+    match selected{
+        SelectStep::Left(w)=>{return settle_winner(w)+finish(pool);},
+        SelectStep::Right(w)=>{return settle_winner(w)+finish(pool);},
+        SelectStep::NeedWait(p)=>{return pending(p)+finish(pool);},
+        SelectStep::Refused(p)=>{return pending(p)+finish(pool);},
+    }
+}
+async fn main()->u64{
+    let mut pool:TestPool=acquire_pool();
+    let a:TestOp=acquire_op(&mut pool,false,42);
+    let b:TestOp=acquire_op(&mut pool,true,99);
+    let mut p:TestPair=pair(a,b);
+    let selected:SelectStep=await select_owned(p);
+    return settle_selection(selected,pool);
+}
+"#
+    )
+}
+fn async_marker_and_resume(bytes: &[u8]) -> (bool, bool) {
+    let mut marker = false;
+    let mut resume = false;
+    for item in Parser::new(0).parse_all(bytes) {
+        match item.unwrap() {
+            Payload::ImportSection(s) => {
+                marker = s
+                    .into_imports()
+                    .any(|i| i.unwrap().name == "pair_wait_async")
+            }
+            Payload::ExportSection(s) => {
+                resume = s.into_iter().any(|e| e.unwrap().name == "__natk_resume")
+            }
+            _ => {}
+        }
+    }
+    (marker, resume)
+}
+#[test]
+fn actual_select2_cold_ready_owner_facts_remove_only_impossible_wait_not_refused() {
+    let source = r10_standard_known_ready_source();
+    let known = source.replace(
+        "async fn main",
+        "#[require(async_save,async_restore,async_state_transition)]async fn main",
+    );
+    let a = compile(&known).unwrap();
+    assert_eq!(async_marker_and_resume(a.wasm()), (false, false));
+    assert_eq!(a.optimization_report().len(), 3);
+    assert!(
+        a.optimization_report()
+            .iter()
+            .all(|r| r.status == natk_core::OptimizationStatus::Verified)
+    );
+    let baseline = source.replace(
+        "let a:TestOp=acquire_op(&mut pool,false,42);",
+        "let mut flag:bool=false;let a:TestOp=acquire_op(&mut pool,flag,42);",
+    );
+    let b = compile(&baseline).unwrap();
+    assert_eq!(async_marker_and_resume(b.wasm()), (true, true));
+    assert!(a.wasm().len() < b.wasm().len());
+    for (artifact, guest_returns) in [(&a, 0), (&b, 1)] {
+        let raw = load_bootstrap_artifact(artifact.wasm().to_vec()).unwrap();
+        for artifact in [artifact, &raw] {
+            let (v, r) = execute_with_codrive_report(artifact, 1_000_000).unwrap();
+            assert_eq!(v, Value::U64(1042));
+            assert_eq!(
+                (
+                    r.ready,
+                    r.pending,
+                    r.workers_started,
+                    r.registrations,
+                    r.guest_start_returns,
+                    r.guest_resume_calls
+                ),
+                (1, 0, 0, 0, guest_returns, 0)
+            );
+        }
+    }
+    // The normal Ready operation can refuse on host failure; retain an
+    // actual discriminator comparison for Refused (variant 3) in _start.
+    let mut imported = 0;
+    let mut start = None;
+    let mut ordinal = 0;
+    let mut refused = false;
+    for p in Parser::new(0).parse_all(a.wasm()) {
+        match p.unwrap() {
+            Payload::ImportSection(s) => imported = s.count(),
+            Payload::ExportSection(s) => {
+                for e in s {
+                    let e = e.unwrap();
+                    if e.name == "_start" {
+                        start = Some(e.index);
+                    }
+                }
+            }
+            Payload::CodeSectionEntry(body) => {
+                if start == Some(imported + ordinal) {
+                    let ops = body
+                        .get_operators_reader()
+                        .unwrap()
+                        .into_iter()
+                        .map(Result::unwrap)
+                        .collect::<Vec<_>>();
+                    refused = ops.windows(4).any(|w| {
+                        matches!(
+                            (&w[0], &w[1], &w[2], &w[3]),
+                            (
+                                wasmparser::Operator::LocalGet { .. },
+                                wasmparser::Operator::I64Const { value: 3 },
+                                wasmparser::Operator::I64Eq,
+                                wasmparser::Operator::If { .. }
+                            )
+                        )
+                    });
+                }
+                ordinal += 1;
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        refused,
+        "must not infer guaranteed Left from the fallible explicit host contract"
+    );
+    // Unmodelled mutable owner interaction invalidates the fact; no
+    // speculative elimination after an opaque operation.
+    let opaque = source.replace(
+        "let selected:SelectStep=await select_owned(p);",
+        "observe_pair(&mut p);let selected:SelectStep=await select_owned(p);",
+    );
+    let opaque = compile(&opaque).unwrap();
+    assert_eq!(async_marker_and_resume(opaque.wasm()), (true, true));
+    // A changed recursive context may return an operation of another
+    // state after acquisition refusal; never assume the first call succeeds.
+    let changed = source.replace(
+        "return acquire_op(&mut p,pending,n);",
+        "return acquire_op(&mut p,true,n);",
+    );
+    assert_ne!(changed, source);
+    let changed_artifact = compile(&changed).unwrap();
+    assert_eq!(
+        async_marker_and_resume(changed_artifact.wasm()),
+        (true, true)
+    );
+    assert!(
+        compile(&changed.replace(
+            "async fn main",
+            "#[require(async_state_transition)]async fn main"
+        ))
+        .is_err()
+    );
+    // Even the proof-excluded NeedWait arm must be type/owner checked.
+    let broken = include_str!("../../library/std/task/select2_async.nk").replace(
+        "return choose_observed(pair,mask);",
+        "return SelectStep::NeedWait(p);",
+    );
+    assert_ne!(
+        broken,
+        include_str!("../../library/std/task/select2_async.nk")
+    );
+    let registry = natk_core::STANDARD_MODULES
+        .iter()
+        .map(|m| SourceModule {
+            path: m.path,
+            source: if m.path == "std::task::select2_async" {
+                &broken
+            } else {
+                m.source
+            },
+        })
+        .collect::<Vec<_>>();
+    assert!(compile_with_modules(&known, &registry).is_err());
 }

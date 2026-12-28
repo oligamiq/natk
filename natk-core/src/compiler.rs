@@ -20,6 +20,8 @@ mod continuation_liveness;
 mod host_async;
 #[path = "../../runtime/core-wasm/codrive.rs"]
 mod host_codrive;
+#[path = "host_codrive_facts.rs"]
+mod host_codrive_facts;
 #[path = "host_codrive_proof.rs"]
 mod host_codrive_proof;
 #[path = "host_codrive_stage.rs"]
@@ -2199,6 +2201,7 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
     let mut publication_type = None;
     let mut report_type = None;
     let mut completion_type = None;
+    let mut host_contracts = HashMap::new();
     for h in host_decls {
         let primitive = h.attributes[0].value.arguments[0].value;
         let mut parameters = Vec::new();
@@ -2317,6 +2320,7 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
                 "host backing signature or ownership mode mismatch",
             );
         }
+        host_contracts.insert(h.name.value, primitive);
         if matches!(primitive, "op_take" | "winner_completion") {
             if completion_type.is_some_and(|t| t != result) {
                 return fail(
@@ -2509,7 +2513,14 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
                 "Co-Drive await helper assertion requires final-artifact proof",
             );
         }
-        let stages = host_codrive_stage::lower(main, &sigs, &enums, &ready_functions, authority)?;
+        let stages = host_codrive_stage::lower(
+            main,
+            &sigs,
+            &enums,
+            &ready_functions,
+            authority,
+            &host_contracts,
+        )?;
         let first = sigs.len() as u32;
         let start_ty = types.len();
         let mut exports = ExportSection::new();
