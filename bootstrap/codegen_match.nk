@@ -38,6 +38,7 @@ use bootstrap::wasm_writer::byte;
 use bootstrap::wasm_writer::uleb;
 use bootstrap::emitter::local_get;
 use bootstrap::emitter::i64_const;
+use bootstrap::emitter::marked_unreachable;
 
 fn missing()->u64{return 18446744073709551615;}
 fn ok(v:u64)->CheckResult{return CheckResult{code:0,start:0,end:0,value:v};}
@@ -138,7 +139,7 @@ pub fn emit_match(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut 
     let close:Token=next(&s,pos);
     if symbol(&s,close)!=125||token_span(close).start!=n.body_end{return err(1,pos,n.end);}
     // Every known tag either terminates or branches out. Unknown tags trap.
-    if !byte(&mut code,0)||!byte(&mut code,11){return err(100,n.start,n.end);}
+    if !marked_unreachable(&mut code,ordinary,3,n.start,n.end)||!byte(&mut code,11){return err(100,n.start,n.end);}
     if reachable!=missing(){
         let restored:OwnerResult=restore_snapshot(&mut locals,&states,reachable);
         if restored.code!=0{return owner_error(restored);}
@@ -152,6 +153,6 @@ pub fn emit_match(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut 
     let released:OwnerResult=release_snapshot(&mut states,entry.value);
     if released.code!=0{return owner_error(released);}
     // All arms terminate; retain explicit unreachable for Wasm validation.
-    if !byte(&mut code,0){return err(100,n.start,n.end);}
+    if !marked_unreachable(&mut code,ordinary,3,n.start,n.end){return err(100,n.start,n.end);}
     return ok(1);
 }

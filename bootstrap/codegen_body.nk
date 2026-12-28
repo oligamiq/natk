@@ -88,6 +88,12 @@ use bootstrap::codegen_expr::pure_callable_registry;
 use bootstrap::codegen_match::emit_match;
 use bootstrap::emitter::local_set;
 use bootstrap::emitter::local_get;
+use bootstrap::emitter::marked_unreachable;
+use bootstrap::emitter::valid_code_word;
+use bootstrap::emitter::valid_marker;
+use bootstrap::emitter::marker_kind;
+use bootstrap::emitter::marker_start;
+use bootstrap::emitter::marker_end;
 use bootstrap::wasm_writer::byte;
 use bootstrap::wasm_writer::uleb;
 use bootstrap::wasm_writer::u32_patch_slot;
@@ -127,7 +133,7 @@ fn compact_if_arm(code:&mut Block,dest:u64,first:u64,last:u64)->bool{
     let mut i:u64=0;
     while i<size{
         let op:u64=read_word(&code,first+i);
-        if op>255||!sequence_set(&mut code,dest+2+i,op){return false;}
+        if !valid_code_word(op)||!sequence_set(&mut code,dest+2+i,op){return false;}
         i=i+1;
     }
     let final_end:u64=dest+2+size;
@@ -147,10 +153,10 @@ fn emit_block_node(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut
     }
     return emit_stmt(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,decl_start,n,scope,depth,loop_depth,ordinary);
 }
-fn finish_block(locals:&mut Block,code:&mut Block,start:u64,end:u64,scope:u64,root:bool,ret:u64,terminal:u64,tail:bool)->CheckResult{
+fn finish_block(locals:&mut Block,code:&mut Block,start:u64,end:u64,scope:u64,root:bool,ret:u64,terminal:u64,tail:bool,ordinary:bool)->CheckResult{
     if root&&!tail&&ret!=3{
         if terminal==0{return bad(8,start,end);}
-        if !byte(&mut code,0){return bad(101,start,end);}
+        if !marked_unreachable(&mut code,ordinary,3,start,end){return bad(101,start,end);}
     }
     let r:OwnerResult=leave_scope(&mut locals,scope);
     if r.code!=0{return owner_error(r);}
@@ -164,7 +170,7 @@ pub fn emit_block(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut 
     let ret:u64=sig_field(&sigs,owner,5);
     while pos<end{
         let token:Token=next(&s,pos);
-        if symbol(&s,token)==125{return finish_block(&mut locals,&mut code,start,end,scope,root,ret,terminal,tail);}
+        if symbol(&s,token)==125{return finish_block(&mut locals,&mut code,start,end,scope,root,ret,terminal,tail,ordinary);}
         match statement(&s,pos,end,true){
             Parsed::Ok(n)=>{
                 let r:CheckResult=emit_block_node(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,decl_start,n,scope,depth,loop_depth,root,ordinary);
@@ -237,7 +243,7 @@ fn emit_proven_root(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mu
     let ret:u64=sig_field(&sigs,owner,5);
     while pos<end{
         let token:Token=next(&s,pos);
-        if symbol(&s,token)==125{return finish_block(&mut locals,&mut code,start,end,1,true,ret,terminal,tail);}
+        if symbol(&s,token)==125{return finish_block(&mut locals,&mut code,start,end,1,true,ret,terminal,tail,ordinary);}
         match statement(&s,pos,end,true){
             Parsed::Ok(n)=>{
                 let r:CheckResult=emit_proven_root_node(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut proofs,owner,base,decl_start,code_start,n,end,allow_expect,ordinary);
@@ -408,6 +414,25 @@ fn emit_stmt(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block
 }
 
 fn read_word(b:&Block,i:u64)->u64{match get(&b,i){Word::Ok(v)=>{return v;},Word::Err(e)=>{return missing();},}}
+// Capture final ordinary scratch provenance before caller scratch reuse.
+// This public helper accepts compiler-owned scratch, not external evidence;
+// an independent final-artifact verifier must still validate actual opcode
+// boundaries, source scope and completeness before proving an assertion.
+pub fn capture_check_trace(code:&Block,trace:&mut Block,index:u64,begin_code:u64,end_code:u64)->bool{
+    let base:u64=length(&trace);
+    if index>=4294967296||begin_code>end_code||end_code>length(&code)||base%6!=0{return false;}
+    let mut i:u64=begin_code;let mut count:u64=0;
+    while i<end_code{
+        let word:u64=read_word(&code,i);
+        if !valid_code_word(word){return false;}
+        if valid_marker(word){
+            if !capture_word(&mut trace,index|9223372036854775808)||!capture_word(&mut trace,i-begin_code)||!capture_word(&mut trace,marker_start(word))||!capture_word(&mut trace,marker_end(word))||!capture_word(&mut trace,marker_kind(word))||!capture_word(&mut trace,0){return false;}
+            count=count+1;
+        }
+        i=i+1;
+    }
+    return length(&trace)>=base&&length(&trace)-base==count*6;
+}
 // Serialize a previously checked scalar body. Both ordinary functions and a
 // finite terminal effect entry use this exact same local declaration writer.
 fn serialize_body(decls:&Block,code:&Block,out:&mut Block,begin_decl:u64,begin_code:u64)->bool{
@@ -424,7 +449,7 @@ pub fn serialize_body_range(decls:&Block,code:&Block,out:&mut Block,begin_decl:u
         i=i+1;
     }
     i=begin_code;while i<end_code{
-        let op:u64=read_word(&code,i);if !byte(&mut out,op){return false;}
+        let op:u64=read_word(&code,i);if !valid_code_word(op)||!byte(&mut out,op&255){return false;}
         i=i+1;
     }
     return end_section(&mut out,slot);

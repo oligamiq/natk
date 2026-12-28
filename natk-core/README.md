@@ -2267,3 +2267,45 @@ b5e0b0528cfca09429f5d1490e0e6b879ec981097a2e08372efa08600dcf7b04).
 Stage1/2/3 remain the same 270520 B fixed point; 65 positive and
 32 negative fixtures repeat identically. All 458 workspace/native
 tests, fmt/check/strict Clippy and diff verification passed.
+
+### Low-level ordinary check-origin trace
+
+This internal step does not yet expose new hard/advisory check
+properties. Ordinary pure scratch code explicitly tags every
+emitted Unreachable with its source span and compiler origin:
+checked unsigned arithmetic (including unary negation), str16
+bounds checking, or structural return/match fallback. The marker
+is one word in the existing caller-authorized code Block; its
+low byte is zero, with the kind and two 27-bit source offsets in
+the remaining bits. Checked-expression truncation discards tags
+with eliminated code, branch compaction copies the entire tagged
+word, and serialization accepts only a byte or a valid tag and
+emits the real byte zero. Finite and backing code still emits
+untagged ordinary bytes. No annotation, target import, allocation
+or hidden runtime metadata is introduced by this low-level step.
+
+The caller-authorized capture helper emits six-word trace rows
+(high-bit-tagged actual function ordinal, relative instruction
+offset, source start/end, kind, reserved zero) before scratch
+reuse. Independently, the final-byte verifier decodes all actual
+instructions and operands in the validated pure body, consumes
+exactly one trace row for every actual Unreachable, enforces
+actual selected range boundaries, and checks the expected
+explicit guard instruction shape instead of treating arbitrary
+structural traps or native division faults as overflow/bounds.
+A missing, duplicate, wrong-kind, wrong-offset, mid-operand or
+malformed row fails closed. This low-level verifier proves byte
+shape/completeness only, and requires separately established
+compiler-owned source provenance to be used for assertions.
+
+Actual producer/consumer tests inspect scratch after the normal
+source emitter and before reuse, compare all marker source spans
+and final instruction-relative opcode positions against independent
+wasmparser decoding, and exercise checked add/sub/mul/unary negation,
+str16 bounds, structural match+root fallback, and selected/discarded
+branch compaction. Verified stage1/2/3 byte-identical 273082 B SHA-256
+a7d9807985a21d605636d9f61f02f68f7a0144b5d1c0bc0561b5311383c88ce0;
+65 positive and 32 negative fixtures repeat at all three stages.
+All 65 previously emitted successful fixture modules are byte-identical
+to the previous compiler's output. All 461 workspace/native tests,
+fmt/check/strict Clippy and diff verification passed.

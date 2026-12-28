@@ -8,6 +8,7 @@ use alloc::words::Block;
 use alloc::words::Status;
 use alloc::words::length as out_length;
 use alloc::words::set;
+use alloc::words::push;
 use bootstrap::lexer::Token;
 use bootstrap::lexer::Span;
 use bootstrap::lexer_input::next;
@@ -84,6 +85,25 @@ pub fn local_set(out:&mut Block,index:u64)->bool{return emit8(&mut out,33)&&uleb
 pub fn i64_const(out:&mut Block,v:u64)->bool{return emit8(&mut out,66)&&sleb(&mut out,v);}
 pub fn i32_const(out:&mut Block,v:u64)->bool{return emit8(&mut out,65)&&sleb(&mut out,v);}
 pub fn trap_if(out:&mut Block)->bool{return emit8(&mut out,4)&&emit8(&mut out,64)&&emit8(&mut out,0)&&emit8(&mut out,11);}
+// Only the ordinary pure code scratch Block carries these sideband words.
+// Low byte remains the actual Unreachable opcode; kind and source span are
+// compiler-owned provenance. Serialization strips tags, never adds bytes.
+pub fn marker_kind(word:u64)->u64{return (word>>8)&3;}
+pub fn marker_start(word:u64)->u64{return (word>>10)&134217727;}
+pub fn marker_end(word:u64)->u64{return word>>37;}
+pub fn valid_marker(word:u64)->bool{
+    return word>255&&(word&255)==0&&marker_kind(word)!=0&&marker_start(word)<marker_end(word);
+}
+pub fn valid_code_word(word:u64)->bool{return word<=255||valid_marker(word);}
+pub fn marked_unreachable(out:&mut Block,ordinary:bool,kind:u64,start:u64,end:u64)->bool{
+    if !ordinary{return emit8(&mut out,0);}
+    if kind==0||kind>3||start>=end||end>134217727{return false;}
+    let word:u64=(kind<<8)|(start<<10)|(end<<37);
+    match push(&mut out,word){Status::Ok=>{return true;},Status::Err(e)=>{return false;},}
+}
+pub fn emit_check_trap(out:&mut Block,ordinary:bool,kind:u64,start:u64,end:u64)->bool{
+    return emit8(&mut out,4)&&emit8(&mut out,64)&&marked_unreachable(&mut out,ordinary,kind,start,end)&&emit8(&mut out,11);
+}
 pub fn op_code(op:u64,operand:u64)->u64{
     if operand==2{
         if op==15677{return 70;}
@@ -109,22 +129,25 @@ pub fn op_code(op:u64,operand:u64)->u64{
     return 0;
 }
 fn compare(op:u64)->bool{return op==60||op==62||op==15676||op==15678||op==15677||op==15649;}
-pub fn checked_arithmetic(out:&mut Block,op:u64,a:u64,b:u64)->bool{
+pub fn checked_arithmetic_marked(out:&mut Block,op:u64,a:u64,b:u64,ordinary:bool,start:u64,end:u64)->bool{
     if !local_set(&mut out,b)||!local_set(&mut out,a){return false;}
     if op==43{
         // a <= MAX-b; evaluate both input expressions exactly once.
-        if !local_get(&mut out,a)||!i64_const(&mut out,18446744073709551615)||!local_get(&mut out,b)||!emit8(&mut out,125)||!emit8(&mut out,86)||!trap_if(&mut out){return false;}
+        if !local_get(&mut out,a)||!i64_const(&mut out,18446744073709551615)||!local_get(&mut out,b)||!emit8(&mut out,125)||!emit8(&mut out,86)||!emit_check_trap(&mut out,ordinary,1,start,end){return false;}
     }
     if op==45{
-        if !local_get(&mut out,a)||!local_get(&mut out,b)||!emit8(&mut out,84)||!trap_if(&mut out){return false;}
+        if !local_get(&mut out,a)||!local_get(&mut out,b)||!emit8(&mut out,84)||!emit_check_trap(&mut out,ordinary,1,start,end){return false;}
     }
     if op==42{
         // Skip division when the second operand is zero.
         if !local_get(&mut out,b)||!emit8(&mut out,80)||!emit8(&mut out,69)||!emit8(&mut out,4)||!emit8(&mut out,64){return false;}
-        if !local_get(&mut out,a)||!i64_const(&mut out,18446744073709551615)||!local_get(&mut out,b)||!emit8(&mut out,128)||!emit8(&mut out,86)||!trap_if(&mut out)||!emit8(&mut out,11){return false;}
+        if !local_get(&mut out,a)||!i64_const(&mut out,18446744073709551615)||!local_get(&mut out,b)||!emit8(&mut out,128)||!emit8(&mut out,86)||!emit_check_trap(&mut out,ordinary,1,start,end)||!emit8(&mut out,11){return false;}
     }
     let code:u64=op_code(op,1);
     return local_get(&mut out,a)&&local_get(&mut out,b)&&emit8(&mut out,code);
+}
+pub fn checked_arithmetic(out:&mut Block,op:u64,a:u64,b:u64)->bool{
+    return checked_arithmetic_marked(&mut out,op,a,b,false,0,0);
 }
 fn emit_span(s:&Input,table:&Block,out:&mut Block,owner:u64,start:u64,end:u64,expected:u64,a:u64,b:u64)->bool{
     match expression(&s,start,1,end){

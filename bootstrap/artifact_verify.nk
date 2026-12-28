@@ -335,6 +335,85 @@ pub fn function_range_operations(out:&Block,index:u64,relative_start:u64,relativ
     return retained_operations(&out,body.start,body.end,body.start+relative_start,body.start+relative_end);
 }
 
+// Read a full initialized trace word, not a byte from the artifact.
+fn check_word(trace:&Block,at:u64)->u64{
+    match get(&trace,at){Word::Ok(v)=>{return v;},Word::Err(e)=>{return missing();},}
+}
+// Whole-module structure has already been verified; still decode each
+// instruction and all its operands before accepting a range boundary or
+// provenance row. No immediate byte may be mistaken for Unreachable.
+fn check_op_end(b:&Block,at:u64,limit:u64,op:u64)->u64{
+    let p:u64=at+1;
+    if op==2||op==3||op==4{
+        let t:u64=byte(&b,p,limit);
+        if t!=64&&!valtype(t){return missing();}
+        return p+1;
+    }
+    if op==12||op==13||op==16||op==32||op==33{
+        let idx:Decoded=u32_leb(&b,p,limit);return idx.next;
+    }
+    if op==65{return sleb_end(&b,p,limit,32);}
+    if op==66{return sleb_end(&b,p,limit,64);}
+    if op==5||op==11||no_immediate(op){return p;}
+    return missing();
+}
+// Independent actual-byte check evidence for one ordinary pure defined
+// function. Trace rows are six words [tagged ordinal, body-relative
+// opcode offset, source start, source end, kind, reserved zero]. The
+// caller must separately establish their source provenance. Row offsets
+// here are half-open WORD offsets, not row indices. Every actual trap in
+// the entire function must have precisely one row, even when outside the
+// selected range. Bits 8=explicit overflow, 16=explicit bounds check;
+// structural/invalid-tag Unreachable and native div/rem are not those
+// checks. Missing/extra/malformed evidence fails closed.
+pub fn function_check_operations(out:&Block,index:u64,relative_start:u64,relative_end:u64,trace:&Block,firstRowWord:u64,lastRowWord:u64)->u64{
+    if firstRowWord%6!=0||lastRowWord%6!=0||firstRowWord>lastRowWord||lastRowWord>length(&trace){return missing();}
+    let body:Section=function_operator_section(&out,index);
+    if body.start==missing()||body.start>body.end{return missing();}
+    if relative_start>relative_end||relative_end>body.end-body.start{return missing();}
+    let a:u64=body.start+relative_start;let z:u64=body.start+relative_end;
+    let mut p:u64=body.start;let mut row:u64=firstRowWord;let mut mask:u64=0;
+    let mut begin_boundary:bool=false;let mut end_boundary:bool=false;
+    let mut prev:u64=missing();let mut prev2:u64=missing();let mut prev_type:u64=missing();
+    let wanted:u64=index|9223372036854775808;
+    while p<body.end{
+        if p==a{begin_boundary=true;}
+        if p==z{end_boundary=true;}
+        let op:u64=byte(&out,p,body.end);
+        let after:u64=check_op_end(&out,p,body.end,op);
+        if after==missing()||after<=p||after>body.end{return missing();}
+        if op==0{
+            if row>lastRowWord||lastRowWord-row<6{return missing();}
+            if check_word(&trace,row)!=wanted||check_word(&trace,row+1)!=p-body.start||check_word(&trace,row+5)!=0{return missing();}
+            let source_start:u64=check_word(&trace,row+2);let source_end:u64=check_word(&trace,row+3);
+            if source_start>=source_end||source_end>134217727{return missing();}
+            let kind:u64=check_word(&trace,row+4);
+            let guard:bool=prev==4&&prev_type==64&&byte(&out,after,body.end)==11;
+            let selected:bool=p>=a&&p<z;
+            if kind==1{
+                if !guard||(prev2!=86&&prev2!=84&&prev2!=69){return missing();}
+                if selected{mask=mask|8;}
+            }else if kind==2{
+                if !guard||prev2!=90{return missing();}
+                if selected{mask=mask|16;}
+            }else if kind==3{
+                // No structural trap emitted by the supported ordinary
+                // compiler occupies the whole body of this check If.
+                if guard{return missing();}
+            }else{return missing();}
+            row=row+6;
+        }
+        prev2=prev;prev=op;prev_type=missing();
+        if op==2||op==3||op==4{prev_type=byte(&out,p+1,body.end);}
+        p=after;
+    }
+    if p!=body.end||row!=lastRowWord{return missing();}
+    if p==a{begin_boundary=true;}
+    if p==z{end_boundary=true;}
+    if !begin_boundary||!end_boundary{return missing();}
+    return mask;
+}
+
 // This effect-aware verifier proves the exact finite terminal-interest
 // protocol and scalar/memoryless shape. It never treats Pending as Ready or
 // makes a semantic allocation proof. Independent Wasm type/stack validation
