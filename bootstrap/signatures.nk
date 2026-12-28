@@ -105,6 +105,37 @@ pub fn primitive_abi(id:u64)->str16{
     if (id>=5&&id<=12)||id==14{return "natk.storage.v1";}
     if id==13{return "natk.output.v1";}if id==15{return "natk.diag.v1";}return "";
 }
+// Long exact ABI spellings are composed from two bounded source
+// literals, not a wider/allocated guest string or a truncated alias.
+// Old primitive_name/primitive_abi remain unchanged for IDs 1..15.
+pub fn primitive_name_head(id:u64)->str16{
+    if id<=15{return primitive_name(id);}
+    if id==16{return "pool_open";}if id==17{return "op_new";}if id==18{return "pair_make";}
+    if id==19{return "pair_advance";}if id==20{return "pair_observe";}if id==21{return "pair_finish";}
+    if id==22{return "winner_";}if id==23{return "winner_take_";}
+    if id==24{return "op_advance";}if id==25{return "op_observe";}if id==26{return "op_take";}
+    if id==27{return "op_stop";}if id==28{return "pool_close";}
+    if id==29{return "test_pair_";}if id==30{return "test_op_release";}
+    if id==31{return "test_pair_";}if id==32{return "pair_stop";}if id==33{return "test_op_terminal";}
+    if id==34{return "pair_wait";}return "";
+}
+pub fn primitive_name_tail(id:u64)->str16{
+    if id==22{return "completion";}if id==23{return "loser";}
+    if id==29{return "release";}if id==31{return "terminal";}return "";
+}
+pub fn primitive_abi_head(id:u64)->str16{
+    if id>=16&&id<=34{return "natk.codrive.";}
+    return primitive_abi(id);
+}
+pub fn primitive_abi_tail(id:u64)->str16{
+    if id>=16&&id<=34{return "test.v1";}
+    return "";
+}
+fn word_parts(s:&Input,a:u64,b:u64,head:str16,tail:str16)->bool{
+    if b<a||b>input_length(&s)||head.byte_len==0||b-a!=head.byte_len+tail.byte_len{return false;}
+    let mid:u64=a+head.byte_len;
+    return word(&s,a,mid,head)&&word(&s,mid,b,tail);
+}
 fn host_id(s:&Input,n:SyntaxNode)->u64{
     if (n.aux&2)!=0{return 0;}
     let hash:Token=next(&s,n.start);if symbol(&s,hash)!=35{return 0;}
@@ -117,7 +148,7 @@ fn host_id(s:&Input,n:SyntaxNode)->u64{
     let rb:Token=next(&s,token_span(rp).end);if symbol(&s,rb)!=93{return 0;}
     let after:Token=next(&s,token_span(rb).end);if symbol(&s,after)==35{return 0;}
     let mut id:u64=1;
-    while id<=15{if word(&s,p.start,p.end,primitive_name(id)){return id;}id=id+1;}
+    while id<=34{if word_parts(&s,p.start,p.end,primitive_name_head(id),primitive_name_tail(id)){return id;}id=id+1;}
     return 0;
 }
 fn ty_at(s:&Input,types:&Block,scope:u64,at:u64,limit:u64,reference:bool)->ParsedType{
@@ -227,15 +258,47 @@ fn host_valid(types:&Block,t:&Block,id:u64,inp:u64,provider:u64,block:u64)->bool
     if prim==13||prim==15{return count==1&&param(&t,id,0,block,0)&&pair(&types,r,3,block,true);}
     return false;
 }
+// Ordered payloads are the actual shared Copy completion contract; no
+// declaration-name convention or raw scalar coincidence grants ownership.
+fn completion_result(types:&Block,ty:u64)->bool{
+    if type_kind(&types,ty)!=4||member_count(&types,ty)!=3||type_noncopy(&types,ty){return false;}
+    // Roundtrip the readonly layout loan before using it again.
+    let a:u64=member_at(&types,ty,0);
+    let b:u64=member_at(&types,ty,1);
+    let c:u64=member_at(&types,ty,2);
+    return member_type(&types,a)==1&&member_type(&types,b)==3&&member_type(&types,c)==3;
+}
+fn codrive_valid(types:&Block,t:&Block,id:u64,pool:u64,op:u64,pair_role:u64,winner:u64,completion:u64)->bool{
+    let prim:u64=record_field(&t,id,10);
+    let r:u64=record_field(&t,id,5);
+    let count:u64=record_field(&t,id,7);
+    if prim==16{return count==0&&pair(&types,r,pool,1,true);}
+    if prim==17{return count==3&&param(&t,id,0,pool,2)&&param(&t,id,1,2,0)&&param(&t,id,2,1,0)&&pair(&types,r,op,1,true);}
+    if prim==18{return count==2&&param(&t,id,0,op,0)&&param(&t,id,1,op,0)&&r==pair_role;}
+    if prim==19||prim==29||prim==31{return count==2&&param(&t,id,0,pair_role,2)&&param(&t,id,1,2,0)&&r==1;}
+    if prim==20||prim==34{return count==1&&param(&t,id,0,pair_role,2)&&r==1;}
+    if prim==21{return count==2&&param(&t,id,0,pair_role,0)&&param(&t,id,1,2,0)&&r==winner;}
+    if prim==22{return count==1&&param(&t,id,0,winner,1)&&r==completion;}
+    if prim==23{return count==1&&param(&t,id,0,winner,0)&&r==op;}
+    if prim==24||prim==30||prim==33{return count==1&&param(&t,id,0,op,2)&&r==1;}
+    if prim==25{return count==1&&param(&t,id,0,op,2)&&r==2;}
+    if prim==26{return count==1&&param(&t,id,0,op,0)&&r==completion;}
+    if prim==27{return count==1&&param(&t,id,0,op,2)&&r==3;}
+    if prim==28{return count==1&&param(&t,id,0,pool,0)&&pair(&types,r,3,pool,true);}
+    if prim==32{return count==2&&param(&t,id,0,pair_role,2)&&param(&t,id,1,2,0)&&r==3;}
+    return false;
+}
 fn check_hosts(types:&Block,t:&mut Block)->SignatureResult{
     let mut mask:u64=0;let mut inp:u64=0;let mut provider:u64=0;let mut block:u64=0;let mut publication:u64=0;
+    let mut pool:u64=0;let mut op:u64=0;let mut pair_role:u64=0;let mut winner:u64=0;let mut completion:u64=0;
     let mut i:u64=0;let mut count:u64=0;
     while i<record_count(&t){
         if record_field(&t,i,0)==1{
             let prim:u64=record_field(&t,i,10);
             if prim!=0{
-                let bit:u64=1<<(prim-1);
                 let a:u64=record_field(&t,i,3);let b:u64=record_field(&t,i,4);
+                if prim>34{return bad(5,a,b);}
+                let bit:u64=1<<(prim-1);
                 if (mask&bit)!=0{return bad(5,a,b);}
                 mask=mask|bit;
                 if prim==1||prim==5||prim==6{
@@ -244,11 +307,34 @@ fn check_hosts(types:&Block,t:&mut Block)->SignatureResult{
                     if prim==1{inp=role;}if prim==5{provider=role;}if prim==6{block=role;}
                 }
                 if prim==13{publication=record_field(&t,i,5);}
+                if prim==16||prim==17{
+                    let role:u64=resource_role(&types,record_field(&t,i,5));
+                    if role==0{return bad(6,a,b);}
+                    if prim==16{pool=role;}else{op=role;}
+                }
+                if prim==18||prim==21{
+                    let role:u64=record_field(&t,i,5);
+                    if type_kind(&types,role)!=2||!type_noncopy(&types,role){return bad(6,a,b);}
+                    if prim==18{pair_role=role;}else{winner=role;}
+                }
+                if prim==22||prim==26{
+                    let r:u64=record_field(&t,i,5);
+                    if !completion_result(&types,r)||(completion!=0&&completion!=r){return bad(6,a,b);}
+                    completion=r;
+                }
                 if !change(&mut t,i,11,count){return bad(7,a,b);}
                 count=count+1;
             }
         }
         i=i+1;
+    }
+    let codrive:bool=(mask>>15)!=0;
+    if codrive{
+        // IDs 16..33 all required; optional synchronous pair_wait at 34.
+        // Never mix the actual test capability with any previous backing.
+        if (mask&32767)!=0||((mask>>15)&262143)!=262143{return bad(5,0,0);}
+        if pool==0||op==0||pair_role==0||winner==0||completion==0{return bad(6,0,0);}
+        if pool==op||pool==pair_role||pool==winner||op==pair_role||op==winner||pair_role==winner{return bad(6,0,0);}
     }
     let input_mask:u64=mask&15;
     let store_mask:u64=mask&4080;
@@ -263,7 +349,9 @@ fn check_hosts(types:&Block,t:&mut Block)->SignatureResult{
             let prim:u64=record_field(&t,i,10);
             let a:u64=record_field(&t,i,3);let b:u64=record_field(&t,i,4);
             if prim!=0{
-                if !host_valid(&types,&t,i,inp,provider,block)||(prim==15&&record_field(&t,i,5)!=publication){return bad(6,a,b);}
+                if codrive{
+                    if !codrive_valid(&types,&t,i,pool,op,pair_role,winner,completion){return bad(6,a,b);}
+                }else if !host_valid(&types,&t,i,inp,provider,block)||(prim==15&&record_field(&t,i,5)!=publication){return bad(6,a,b);}
             }else{
                 if !change(&mut t,i,11,count){return bad(7,a,b);}
                 count=count+1;

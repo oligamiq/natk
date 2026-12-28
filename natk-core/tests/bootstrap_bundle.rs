@@ -2696,3 +2696,592 @@ fn selfhost_noncopy_try_rejects_owner_loss_exact_nominal_mismatch_and_invalid_co
         assert!(bytes.is_none());
     }
 }
+// R30 ordinary CoDrive test-host stage1 acceptance (no native async claim).
+const R30_STD_TEST: &str = include_str!("../../library/std/task/test.nk");
+const R30_STD_SELECT: &str = include_str!("../../library/std/task/select2.nk");
+const R30_STD_SOURCE: &str = r#"
+use std::task::test::TestPool;
+use std::task::test::TestWinner;
+use std::task::test::TestOp;
+use std::task::test::PoolResult;
+use std::task::test::OpResult;
+use std::task::test::Closing;
+use std::task::test::Completion;
+use std::task::test::open;
+use std::task::test::create;
+use std::task::test::pair;
+use std::task::test::winner;
+use std::task::test::residual;
+use std::task::test::stop;
+use std::task::test::take;
+use std::task::test::close;
+use std::task::select2::select2_step;
+use std::task::select2::SelectStep;
+use std::task::test::TestPair;
+use std::task::test::test_terminal;
+use std::task::test::observe;
+use std::task::test::stop_side;
+use std::task::test::test_terminal_pair;
+use std::task::test::observe_pair;
+use std::task::test::finish_pair;
+
+fn code(c:Completion)->u64{match c{Completion::Value(n)=>{return n;},Completion::Cancelled=>{return 1000;},Completion::HostFailure=>{return 2000;},}}
+fn settle_op(op:TestOp)->u64{let mut op:TestOp=op;stop(&mut op);test_terminal(&mut op);observe(&mut op);return code(take(op));}
+fn settle_winner(w:TestWinner)->u64{let n:u64=code(winner(&w));let tail:u64=settle_op(residual(w));return n+tail;}
+fn pending(p:TestPair)->u64{
+    // Should never be reached by these Ready-left fixtures. Preserve both
+    // owners on all type-checked arms; returning requires real settlement.
+    let mut p:TestPair=p;
+    stop_side(&mut p,false);
+    stop_side(&mut p,true);
+    test_terminal_pair(&mut p,false);
+    test_terminal_pair(&mut p,true);
+    let m:u64=observe_pair(&mut p);
+    if (m&1)==1{return settle_winner(finish_pair(p,false));}
+    return settle_winner(finish_pair(p,true));
+}
+fn choose(p:TestPair)->u64{match select2_step(p){
+    SelectStep::Left(w)=>{return settle_winner(w);},
+    SelectStep::Right(w)=>{return settle_winner(w);},
+    SelectStep::NeedWait(p)=>{return pending(p);},
+    SelectStep::Refused(p)=>{return pending(p);},
+}}
+fn work(p:&mut TestPool)->u64{match create(&mut p,false,42){
+    OpResult::Ok(a)=>{match create(&mut p,true,99){
+        OpResult::Ok(b)=>{return choose(pair(a,b));},
+        OpResult::Err(e)=>{return settle_op(a)+e;},
+    }},
+    OpResult::Err(e)=>{return e;},
+}}
+fn finish(p:TestPool)->u64{match close(p){Closing::Closed=>{return 0;},Closing::Busy(p)=>{return finish(p);},}}
+fn main()->u64{match open(){PoolResult::Ok(owner)=>{let mut p:TestPool=owner;let r:u64=work(&mut p);return r+finish(p);},PoolResult::Err(e)=>{return e;},}}
+"#;
+const R30_RENAMED_ABI: &str = r#"
+pub resource Bucket;
+pub resource Ticket;
+pub resource Duo;
+pub resource ResultAndRest;
+#[noncopy]pub enum BucketResult{Ok(Bucket),Err(u64)}
+#[noncopy]pub enum TicketResult{Ok(Ticket),Err(u64)}
+#[noncopy]pub enum DoneBucket{Closed,Busy(Bucket)}
+pub enum Outcome{Value(u64),Cancelled,HostFailure}
+#[host(pool_open)]extern fn create_bucket()->BucketResult;
+#[host(op_new)]extern fn create_ticket(p:&mut Bucket,pending:bool,value:u64)->TicketResult;
+#[host(pair_make)]extern fn combine(a:Ticket,b:Ticket)->Duo;
+#[host(pair_advance)]extern fn start_side(p:&mut Duo,right:bool)->u64;
+#[host(pair_observe)]extern fn inspect_pair(p:&mut Duo)->u64;
+#[host(pair_finish)]extern fn choose_side(p:Duo,right:bool)->ResultAndRest;
+#[host(winner_completion)]extern fn selected(w:&ResultAndRest)->Outcome;
+#[host(winner_take_loser)]extern fn take_rest(w:ResultAndRest)->Ticket;
+#[host(op_advance)]extern fn start_ticket(o:&mut Ticket)->u64;
+#[host(op_observe)]extern fn inspect_ticket(o:&mut Ticket)->bool;
+#[host(op_take)]extern fn result_ticket(o:Ticket)->Outcome;
+#[host(op_stop)]extern fn cancel_ticket(o:&mut Ticket);
+#[host(pool_close)]extern fn close_bucket(p:Bucket)->DoneBucket;
+#[host(test_pair_release)]extern fn release_side(p:&mut Duo,right:bool)->u64;
+#[host(test_op_release)]extern fn release_ticket(o:&mut Ticket)->u64;
+#[host(test_op_terminal)]extern fn wait_ticket(o:&mut Ticket)->u64;
+#[host(pair_stop)]extern fn stop_side(p:&mut Duo,right:bool);
+#[host(test_pair_terminal)]extern fn wait_side(p:&mut Duo,right:bool)->u64;
+
+pub fn open()->BucketResult{return create_bucket();}
+pub fn new(p:&mut Bucket,pending:bool,v:u64)->TicketResult{return create_ticket(&mut p,pending,v);}
+pub fn pair(a:Ticket,b:Ticket)->Duo{return combine(a,b);}
+pub fn advance(p:&mut Duo,right:bool)->u64{return start_side(&mut p,right);}
+pub fn observe(p:&mut Duo)->u64{return inspect_pair(&mut p);}
+pub fn finish(p:Duo,right:bool)->ResultAndRest{return choose_side(p,right);}
+pub fn chosen(w:&ResultAndRest)->Outcome{return selected(&w);}
+pub fn residual(w:ResultAndRest)->Ticket{return take_rest(w);}
+pub fn op_advance(o:&mut Ticket)->u64{return start_ticket(&mut o);}
+pub fn op_observe(o:&mut Ticket)->bool{return inspect_ticket(&mut o);}
+pub fn op_take(o:Ticket)->Outcome{return result_ticket(o);}
+pub fn op_stop(o:&mut Ticket){cancel_ticket(&mut o);}
+pub fn close(p:Bucket)->DoneBucket{return close_bucket(p);}
+pub fn test_release(p:&mut Duo,right:bool)->u64{return release_side(&mut p,right);}
+pub fn test_op_release(o:&mut Ticket)->u64{return release_ticket(&mut o);}
+pub fn test_terminal(o:&mut Ticket)->u64{return wait_ticket(&mut o);}
+pub fn pair_stop(p:&mut Duo,right:bool){stop_side(&mut p,right);}
+pub fn test_pair_terminal(p:&mut Duo,right:bool)->u64{return wait_side(&mut p,right);}
+"#;
+const R30_RENAMED_SOURCE: &str = r#"
+use demo::Bucket;
+use demo::Ticket;
+use demo::Duo;
+use demo::ResultAndRest;
+use demo::BucketResult;
+use demo::TicketResult;
+use demo::DoneBucket;
+use demo::Outcome;
+use demo::open;
+use demo::new as allocate;
+use demo::pair as combine;
+use demo::advance as start;
+use demo::observe as ready_mask;
+use demo::finish as take_winner;
+use demo::chosen;
+use demo::residual;
+use demo::op_advance;
+use demo::op_observe;
+use demo::op_take;
+use demo::op_stop;
+use demo::close;
+use demo::test_release;
+use demo::test_op_release;
+use demo::test_terminal;
+use demo::pair_stop;
+use demo::test_pair_terminal;
+#[noncopy]enum StepOutcome{Won(ResultAndRest),NeedWait(Duo),Refused(Duo)}
+fn choose(p:Duo)->StepOutcome{
+    let mut p:Duo=p;
+    let left:u64=start(&mut p,false);
+    if left==1{return StepOutcome::Won(take_winner(p,false));}
+    if left==3{return StepOutcome::Refused(p);}
+    let right:u64=start(&mut p,true);
+    if right==1{return StepOutcome::Won(take_winner(p,true));}
+    if right==3{return StepOutcome::Refused(p);}
+    return StepOutcome::NeedWait(p);
+}
+fn resume_step(p:Duo,left:bool,right:bool)->ResultAndRest{
+    let mut p:Duo=p;
+    if left{test_release(&mut p,false);}
+    if right{test_release(&mut p,true);}
+    let mask:u64=ready_mask(&mut p);
+    if (mask&1)==1{return take_winner(p,false);}
+    return take_winner(p,true);
+}
+fn code(out:Outcome)->u64{
+    match out{Outcome::Value(v)=>{return v;},Outcome::Cancelled=>{return 1000;},Outcome::HostFailure=>{return 2000;},}
+}
+fn stop_and_take(o:Ticket)->u64{
+    let mut o:Ticket=o;
+    op_stop(&mut o);test_terminal(&mut o);
+    let ready:bool=op_observe(&mut o);
+    let result:Outcome=op_take(o);
+    if ready{return code(result);}
+    return 3000;
+}
+fn finish_winner(w:ResultAndRest)->u64{
+    let value:Outcome=chosen(&w);
+    let loser:Ticket=residual(w);
+    let tail:u64=stop_and_take(loser);
+    return code(value)*10000+tail;
+}
+fn abort_pair(p:Duo)->u64{
+    let mut p:Duo=p;
+    pair_stop(&mut p,false);pair_stop(&mut p,true);
+    test_pair_terminal(&mut p,false);test_pair_terminal(&mut p,true);
+    let mask:u64=ready_mask(&mut p);
+    if (mask&1)==1{return finish_winner(take_winner(p,false));}
+    return finish_winner(take_winner(p,true));
+}
+fn proceed(s:StepOutcome,release_left:bool,release_right:bool)->u64{
+    match s{
+        StepOutcome::Won(w)=>{return finish_winner(w);},
+        StepOutcome::NeedWait(p)=>{return finish_winner(resume_step(p,release_left,release_right));},
+        StepOutcome::Refused(p)=>{return abort_pair(p);},
+    }
+}
+fn run_pair(p:&mut Bucket,left:bool,right:bool,release_left:bool,release_right:bool)->u64{
+    match allocate(&mut p,left,11){
+        TicketResult::Ok(a)=>{
+            match allocate(&mut p,right,22){
+                TicketResult::Ok(b)=>{
+                    let p:Duo=combine(a,b);
+                    return proceed(choose(p),release_left,release_right);
+                },
+                TicketResult::Err(e)=>{let ignored:u64=stop_and_take(a);return e;},
+            }
+        },
+        TicketResult::Err(e)=>{return e;},
+    }
+}
+fn settle(p:Bucket)->u64{
+    match close(p){DoneBucket::Closed=>{return 0;},DoneBucket::Busy(p)=>{return settle(p);},}
+}
+fn main()->u64{
+    match open(){
+        BucketResult::Ok(owner)=>{
+            let mut p:Bucket=owner;
+            let result:u64=run_pair(&mut p,LEFT_PENDING,RIGHT_PENDING,RELEASE_LEFT,RELEASE_RIGHT);
+            return result+settle(p);
+        },
+        BucketResult::Err(e)=>{return e;},
+    }
+}
+"#;
+
+fn r30_renamed_source(left: bool, right: bool, release_left: bool, release_right: bool) -> String {
+    R30_RENAMED_SOURCE
+        .replace("LEFT_PENDING", &left.to_string())
+        .replace("RIGHT_PENDING", &right.to_string())
+        .replace("RELEASE_LEFT", &release_left.to_string())
+        .replace("RELEASE_RIGHT", &release_right.to_string())
+}
+
+fn r30_load_stage1(
+    stage1: &Artifact,
+    source: &str,
+    modules: &[(&str, &str)],
+    wait: bool,
+) -> Artifact {
+    let (status, bytes) = output(stage1, framed(source, modules));
+    assert_eq!(status, Value::U64(0), "stage1 failed: {source}");
+    let bytes = bytes.expect("actual stage1 CoDrive artifact publication");
+    eprintln!(
+        "actual stage1 CoDrive artifact: {} bytes, optional pair_wait={wait}",
+        bytes.len()
+    );
+    wasmparser::Validator::new().validate_all(&bytes).unwrap();
+    r30_exact_profile(&bytes, wait);
+    let a = natk_core::load_bootstrap_artifact(bytes).unwrap();
+    assert!(
+        execute(&a, 1_000_000).is_err(),
+        "explicit CoDrive capability required"
+    );
+    a
+}
+
+fn r30_exact_profile(bytes: &[u8], wait: bool) {
+    use wasmparser::{
+        ExternalKind, Parser, Payload, TypeRef,
+        ValType::{I32, I64},
+    };
+    let mut types = Vec::new();
+    let mut imports = std::collections::BTreeSet::new();
+    let mut func_types = Vec::new();
+    let mut exports = Vec::new();
+    for p in Parser::new(0).parse_all(bytes) {
+        match p.unwrap() {
+            Payload::TypeSection(s) => {
+                for ty in s.into_iter_err_on_gc_types() {
+                    types.push(ty.unwrap());
+                }
+            }
+            Payload::ImportSection(s) => {
+                for i in s.into_imports() {
+                    let i = i.unwrap();
+                    assert_eq!(i.module, "natk.codrive.test.v1");
+                    let TypeRef::Func(t) = i.ty else {
+                        panic!("non-function import")
+                    };
+                    let (params, results): (&[wasmparser::ValType], &[wasmparser::ValType]) =
+                        match i.name {
+                            "pool_open" => (&[], &[I64, I64]),
+                            "op_new" => (&[I64, I32, I64], &[I64, I64, I64]),
+                            "pair_make" => (&[I64, I64], &[I64]),
+                            "pair_advance" | "test_pair_release" | "test_pair_terminal" => {
+                                (&[I64, I32], &[I64, I64])
+                            }
+                            "pair_observe" | "pair_wait" | "op_advance" | "test_op_release"
+                            | "test_op_terminal" => (&[I64], &[I64, I64]),
+                            "pair_finish" | "pair_stop" => (&[I64, I32], &[I64]),
+                            "winner_completion" => (&[I64], &[I64, I64, I64]),
+                            "winner_take_loser" | "op_stop" => (&[I64], &[I64]),
+                            "op_observe" => (&[I64], &[I32, I64]),
+                            "op_take" | "pool_close" => (&[I64], &[I64, I64]),
+                            other => panic!("unexpected import {other}"),
+                        };
+                    assert!(imports.insert(i.name.to_owned()), "duplicate import");
+                    assert_eq!(types[t as usize].params(), params, "{}", i.name);
+                    assert_eq!(types[t as usize].results(), results, "{}", i.name);
+                    func_types.push(t);
+                }
+            }
+            Payload::FunctionSection(s) => {
+                for t in s {
+                    func_types.push(t.unwrap());
+                }
+            }
+            Payload::ExportSection(s) => {
+                for e in s {
+                    exports.push(e.unwrap());
+                }
+            }
+            Payload::MemorySection(_)
+            | Payload::TableSection(_)
+            | Payload::GlobalSection(_)
+            | Payload::DataSection(_)
+            | Payload::ElementSection(_)
+            | Payload::StartSection { .. } => {
+                panic!("ordinary scalar CoDrive cannot publish hidden state")
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(imports.len(), if wait { 19 } else { 18 });
+    assert_eq!(imports.contains("pair_wait"), wait);
+    assert_eq!(exports.len(), 1);
+    let e = exports[0];
+    assert_eq!(e.name, "_start");
+    assert_eq!(e.kind, ExternalKind::Func);
+    assert!(e.index as usize >= imports.len(), "entry must be defined");
+    let ty = &types[func_types[e.index as usize] as usize];
+    assert!(ty.params().is_empty());
+    assert_eq!(ty.results(), &[I64]);
+}
+
+#[test]
+fn selfhost_codrive_standard_ready_and_actual_two_workers() {
+    use natk_core::execute_with_codrive_report;
+    let stage1 = compiler();
+    let modules = [
+        ("std::task::test", R30_STD_TEST),
+        ("std::task::select2", R30_STD_SELECT),
+    ];
+    let ready = r30_load_stage1(&stage1, R30_STD_SOURCE, &modules, true);
+    let baseline = natk_core::compile(R30_STD_SOURCE).unwrap();
+    let (v, r) = execute_with_codrive_report(&ready, 1_000_000).unwrap();
+    assert_eq!(
+        execute_with_codrive_report(&baseline, 1_000_000).unwrap(),
+        (v, r)
+    );
+    assert_eq!(v, Value::U64(1042));
+    assert_eq!(
+        (
+            r.ready,
+            r.pending,
+            r.workers_started,
+            r.registrations,
+            r.guest_resume_calls
+        ),
+        (1, 0, 0, 0, 0)
+    );
+
+    // Actual pending workers, one explicit release and terminal acknowledgement
+    // before ordinary reentry; no synchronous blocking wait or graph resume.
+    let source = R30_STD_SOURCE
+        .replace(
+            "use std::task::test::take;",
+            "use std::task::test::take;use std::task::test::test_release_pair;",
+        )
+        .replace("create(&mut p,false,42)", "create(&mut p,true,42)")
+        .replace(
+            "SelectStep::NeedWait(p)=>{return pending(p);},",
+            "SelectStep::NeedWait(p)=>{return after_event(p);},",
+        );
+    let source = format!(
+        r#"{source}
+fn after_event(p:TestPair)->u64{{
+    let mut p:TestPair=p;
+    test_release_pair(&mut p,false);
+    test_terminal_pair(&mut p,false);
+    match select2_step(p){{
+        SelectStep::Left(w)=>{{return settle_winner(w);}},
+        SelectStep::Right(w)=>{{return settle_winner(w);}},
+        SelectStep::NeedWait(p)=>{{return pending(p);}},
+        SelectStep::Refused(p)=>{{return pending(p);}},
+    }}
+}}
+"#
+    );
+    let a = r30_load_stage1(&stage1, &source, &modules, true);
+    let baseline = natk_core::compile(&source).unwrap();
+    let (v, r) = execute_with_codrive_report(&a, 1_000_000).unwrap();
+    assert_eq!(
+        execute_with_codrive_report(&baseline, 1_000_000).unwrap(),
+        (v, r)
+    );
+    assert_eq!(v, Value::U64(1042));
+    assert_eq!(
+        (
+            r.pending,
+            r.workers_started,
+            r.registrations,
+            r.stop_requests,
+            r.resumes,
+            r.settled,
+            r.guest_resume_calls
+        ),
+        (2, 2, 0, 1, 2, 2, 0)
+    );
+}
+
+#[test]
+fn selfhost_codrive_standard_optional_blocking_wait_real_events() {
+    use natk_core::{codrive::TestWake, execute_with_codrive_wake};
+    let stage1 = compiler();
+    let source = R30_STD_SOURCE
+        .replace("select2_step", "select2_wait_step")
+        .replace("create(&mut p,false,42)", "create(&mut p,true,42)");
+    let a = r30_load_stage1(
+        &stage1,
+        &source,
+        &[
+            ("std::task::test", R30_STD_TEST),
+            ("std::task::select2", R30_STD_SELECT),
+        ],
+        true,
+    );
+    let baseline = natk_core::compile(&source).unwrap();
+    for (wake, want) in [(TestWake::Left, 1042), (TestWake::Right, 1099)] {
+        let (v, r) = execute_with_codrive_wake(&a, 1_000_000, wake).unwrap();
+        let (bv, br) = execute_with_codrive_wake(&baseline, 1_000_000, wake).unwrap();
+        assert_eq!(v, bv);
+        assert_eq!(v, Value::U64(want));
+        assert_eq!(
+            (
+                r.pending,
+                r.workers_started,
+                r.registrations,
+                r.stop_requests,
+                r.resumes,
+                r.settled,
+                r.guest_resume_calls
+            ),
+            (2, 2, 1, 1, 2, 2, 0)
+        );
+        assert_eq!(
+            (
+                r.ready,
+                r.pending,
+                r.workers_started,
+                r.registrations,
+                r.stop_requests,
+                r.resumes,
+                r.settled
+            ),
+            (
+                br.ready,
+                br.pending,
+                br.workers_started,
+                br.registrations,
+                br.stop_requests,
+                br.resumes,
+                br.settled
+            )
+        );
+        assert!(r.rechecks >= 1);
+    }
+}
+
+#[test]
+fn selfhost_codrive_renamed_roles_aliased_calls_mandatory_eighteen() {
+    use natk_core::execute_with_codrive_report;
+    let stage1 = compiler();
+    let source = r30_renamed_source(true, true, true, false);
+    let a = r30_load_stage1(&stage1, &source, &[("demo", R30_RENAMED_ABI)], false);
+    let baseline = compile_with_modules(
+        &source,
+        &[SourceModule {
+            path: "demo",
+            source: R30_RENAMED_ABI,
+        }],
+    )
+    .unwrap();
+    let (v, r) = execute_with_codrive_report(&a, 1_000_000).unwrap();
+    assert_eq!(
+        execute_with_codrive_report(&baseline, 1_000_000).unwrap(),
+        (v, r)
+    );
+    assert_eq!(v, Value::U64(111000));
+    assert_eq!(
+        (
+            r.pending,
+            r.workers_started,
+            r.registrations,
+            r.stop_requests,
+            r.resumes,
+            r.settled
+        ),
+        (2, 2, 0, 1, 2, 2)
+    );
+    // Long raw field must be the complete single name, not a truncated
+    // prefix accepted by the source compiler or independent Rust loader.
+    let mut forged = a.wasm().to_vec();
+    let pos = forged
+        .windows(b"winner_take_loser".len())
+        .position(|w| w == b"winner_take_loser")
+        .unwrap();
+    forged[pos + b"winner_take_loser".len() - 1] = b'X';
+    wasmparser::Validator::new().validate_all(&forged).unwrap();
+    assert!(natk_core::load_bootstrap_artifact(forged).is_err());
+}
+
+#[test]
+fn selfhost_codrive_rejects_exact_contract_and_owner_loss() {
+    let stage1 = compiler();
+    let source = r30_renamed_source(false, true, false, false);
+    // Small root only acquires/closes pool so omitted *unused* primitive
+    // remains a complete ordinary source program apart from host authority.
+    let minimal = r#"
+use demo::Bucket;
+use demo::BucketResult;
+use demo::DoneBucket;
+use demo::open;
+use demo::close;
+fn settle(p:Bucket)->u64{match close(p){DoneBucket::Closed=>{return 0;},DoneBucket::Busy(p)=>{return settle(p);},}}
+fn main()->u64{match open(){BucketResult::Ok(p)=>{return settle(p);},BucketResult::Err(e)=>{return e;},}}
+"#;
+    let removed = R30_RENAMED_ABI
+        .replace(
+            "#[host(test_op_release)]extern fn release_ticket(o:&mut Ticket)->u64;",
+            "",
+        )
+        .replace(
+            "pub fn test_op_release(o:&mut Ticket)->u64{return release_ticket(&mut o);}",
+            "",
+        );
+    for bad in [
+        removed,
+        R30_RENAMED_ABI.replace("#[host(winner_take_loser)]", "#[host(winner_take_lose)]"),
+        R30_RENAMED_ABI.replace(
+            "#[host(test_pair_terminal)]",
+            "#[host(test_pair_terminal_extra)]",
+        ),
+        format!("{R30_RENAMED_ABI}\n#[host(pool_open)]extern fn duplicate_pool()->BucketResult;"),
+        R30_RENAMED_ABI.replace(
+            "extern fn start_side(p:&mut Duo,right:bool)",
+            "extern fn start_side(p:&Duo,right:bool)",
+        ),
+        R30_RENAMED_ABI.replace(
+            "extern fn start_side(p:&mut Duo,right:bool)",
+            "extern fn start_side(p:&mut Duo,right:u64)",
+        ),
+        R30_RENAMED_ABI
+            .replace("pub resource ResultAndRest;", "")
+            .replace("ResultAndRest", "Ticket"),
+        R30_RENAMED_ABI.replace(
+            "Outcome{Value(u64),Cancelled,HostFailure}",
+            "Outcome{Cancelled,Value(u64),HostFailure}",
+        ),
+        R30_RENAMED_ABI.replace(
+            "#[host(winner_completion)]extern",
+            "#[host(winner_completion)]extern async",
+        ),
+    ] {
+        assert_ne!(bad, R30_RENAMED_ABI);
+        assert!(
+            compile_with_modules(
+                minimal,
+                &[SourceModule {
+                    path: "demo",
+                    source: &bad
+                }]
+            )
+            .is_err(),
+            "{bad}"
+        );
+        let (status, bytes) = output(&stage1, framed(minimal, &[("demo", &bad)]));
+        assert_ne!(status, Value::U64(0), "{bad}");
+        assert!(bytes.is_none(), "stage1 published invalid capability");
+    }
+    let dropped = source.replace(
+        "let loser:Ticket=residual(w);\n    let tail:u64=stop_and_take(loser);",
+        "let tail:u64=0;",
+    );
+    assert_ne!(dropped, source);
+    let (status, bytes) = output(&stage1, framed(&dropped, &[("demo", R30_RENAMED_ABI)]));
+    assert_ne!(status, Value::U64(0));
+    assert!(bytes.is_none(), "stage1 published abandoned winner");
+    let mixed = format!("use std::io::input::Input;\n{minimal}");
+    let input = include_str!("../../library/std/io/input.nk");
+    let (status, bytes) = output(
+        &stage1,
+        framed(
+            &mixed,
+            &[("demo", R30_RENAMED_ABI), ("std::io::input", input)],
+        ),
+    );
+    assert_ne!(status, Value::U64(0));
+    assert!(bytes.is_none(), "stage1 published mixed group");
+}

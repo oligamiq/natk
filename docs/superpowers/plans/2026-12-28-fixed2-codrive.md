@@ -319,3 +319,20 @@ problem, not license to force extra frame/yield; design separate.
   corrected inspection fixture nested borrow of same table with separate
   lookups (no compiler relaxation); actual layout and R25b loss test green.
 - [x] Independent actual review/full regression/exact native fixedpoint/push.
+
+### R30 genuine native ordinary Co-Drive host contract
+
+- [x] Actual stage1 RED: three valid ordinary host source groups did not
+  publish, invalid contract negatives previously pass.
+- [x] Exact mandatory18/optional sync19 typed Co-Drive roles/primitive
+  schemas and exclusive group, full source match/one combined Wasm name
+  for >16 byte ABI/fields, previous host roles maintained.
+- [x] Initial candidate native stage1 reported actual duplicate payload
+  binding in fixtures (pattern body shares native scope); renamed arm
+  payload to distinct owner, no compiler relaxation. Separate native
+  match lexical parity issue recorded for follow-up.
+- [x] Actual all4 grouped stage1 tests GREEN; real standard select2,
+  cold Ready2396B, pending2527B, synchronous wait2396B, renamed18 2233B.
+  Independent strict loader, actual worker events/reaps and exact raw
+  profile verified; no async guest resume, explicit capability required.
+- [x] Independent actual review/full regression/exact native fixedpoint/push.

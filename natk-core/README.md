@@ -3375,3 +3375,37 @@ inspects nonCopy status, exact lanes/member types/tag identities. This is
 native pure nominal parity, not native Co-Drive host roles or async graph
 parity. Those require separate explicit validated host contracts and real
 stage-generated source execution.
+
+### Native ordinary Co-Drive source host contract (R30)
+
+The Natk-written bootstrap compiler now actually emits runnable ordinary
+Co-Drive Core Wasm source artifacts against the existing fixed-two test
+host. Exact source contract permits the complete 18 required synchronous
+primitives and optional blocking `pair_wait` (19 total). It validates
+four distinct nominal nonCopy opaque resource roles from actual acquisition
+and result identities, exact reference modes/argument/result types and the
+same exact ordered Copy completion nominal, independent of role names or
+import aliases. Other existing host groups cannot mix. The host ABI and
+long primitive spellings use bounded literal fragments matched across the
+complete input span and emitted as ONE exact length-prefixed Wasm name;
+no truncation, alternate ABI, hidden memory or broader string allocation.
+All previous ordinary host IDs retain their meaning.
+
+Actual stage1-produced standard `std::task::test` / `select2` source
+artifacts were independently parsed and strict-Rust-loaded, then executed
+with real runtime events; no stage0-to-final shortcut. Cold Ready 2396 B
+result1042 with no worker/registration/guest resume; ordinary two real
+pending workers with explicit release/stop/reaping 2527 B result1042,
+worker2/stop1/reaps2/registration0/guest resume0. Optional synchronous
+blocking wait2396 B actual Left1042/Right1099, worker2/stop1/reaps2/
+registration1/guest resume0. Renamed custom resource roles and aliased
+calls mandatory18 artifact2233 B result111000, real worker2/stop1/reaps2.
+Actual raw exact names/signatures/single defined _start/no memory verified;
+forged long name rejected by independent loader, generic execution needs
+explicit Co-Drive authority. Missing/mixed/duplicate/wrong contracts and
+owner loss reject publication. Ordinary explicit ownership accounting from
+R25b/R28/R29 remains active; this is not yet native structural task-role
+metadata or a native independent final-byte verifier, and synchronous
+blocking host wait is not a physical async graph. Native graph authority,
+actual async select source acceptance, optimizer proofs, parent/deadline,
+production providers and WASI multi-I/O parity remain later milestones.

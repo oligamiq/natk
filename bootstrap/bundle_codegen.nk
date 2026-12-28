@@ -43,8 +43,10 @@ use bootstrap::signatures::record_field;
 use bootstrap::signatures::parameter_at;
 use bootstrap::signatures::callable_count;
 use bootstrap::signatures::host_count;
-use bootstrap::signatures::primitive_name;
-use bootstrap::signatures::primitive_abi;
+use bootstrap::signatures::primitive_name_head;
+use bootstrap::signatures::primitive_name_tail;
+use bootstrap::signatures::primitive_abi_head;
+use bootstrap::signatures::primitive_abi_tail;
 use bootstrap::wasm_writer::byte;
 use bootstrap::wasm_writer::uleb;
 use bootstrap::wasm_writer::begin_section;
@@ -93,6 +95,18 @@ pub fn pack_status(code:u64,start:u64,end:u64)->u64{
 fn emit_name(out:&mut Block,name:str16)->bool{
     if !uleb(&mut out,name.byte_len){return false;}
     let mut i:u64=0;while i<name.byte_len{if !byte(&mut out,name[i]){return false;}i=i+1;}
+    return true;
+}
+// One Wasm name length, followed by the exact literal fragments in
+// order. This does not introduce a wider guest string or an ABI alias.
+fn emit_name_parts(out:&mut Block,head:str16,tail:str16)->bool{
+    if head.byte_len==0{return false;}
+    if tail.byte_len==0{return emit_name(&mut out,head);}
+    if !uleb(&mut out,head.byte_len+tail.byte_len){return false;}
+    let mut i:u64=0;
+    while i<head.byte_len{if !byte(&mut out,head[i]){return false;}i=i+1;}
+    i=0;
+    while i<tail.byte_len{if !byte(&mut out,tail[i]){return false;}i=i+1;}
     return true;
 }
 fn lanes(layout:&Block,out:&mut Block,ty:u64)->bool{
@@ -273,7 +287,7 @@ pub fn emit_header(s:&Input,layout:&Block,sigs:&Block,out:&mut Block)->bool{
             if record_field(&sigs,i,0)==1{
                 let primitive:u64=record_field(&sigs,i,10);
                 if primitive!=0{
-                    if !emit_name(&mut out,primitive_abi(primitive))||!emit_name(&mut out,primitive_name(primitive))||!byte(&mut out,0)||!uleb(&mut out,record_field(&sigs,i,11)){return false;}
+                    if !emit_name_parts(&mut out,primitive_abi_head(primitive),primitive_abi_tail(primitive))||!emit_name_parts(&mut out,primitive_name_head(primitive),primitive_name_tail(primitive))||!byte(&mut out,0)||!uleb(&mut out,record_field(&sigs,i,11)){return false;}
                 }
             }
             i=i+1;
