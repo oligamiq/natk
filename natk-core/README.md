@@ -3550,3 +3550,20 @@ stage0 and selfhost comparison concrete operand context remains unchanged
 Actual contextual comparison parity and checked traps tested. Native
 proof attributes for actual async-state absence, named wrappers and
 broader native graph parity remain separate.
+
+### Native root Co-Drive proof from final physical shape (R35)
+
+Source-validated async Co-Drive roots accept existing hard and advisory
+properties for no_alloc, no_suspend, async_save, async_restore and
+async_state_transition. The independent exact raw profile verifier
+classifies the actual output after code emission. A physically stripped
+ordinary artifact verifies the three state properties; suspend and
+allocation remain Unknown (opaque host behavior, including synchronous
+wait). A retained graph reports Retained for all four async properties
+even when a particular runtime input returns immediately; allocation
+remains Unknown. No source flag or inferred host readiness constitutes
+proof. Root-only hard requirements fail before publishing either artifact
+or diagnostics. Advisories retain exact existing property/status/source
+span rows and unchanged output bytes. Helper/statement attribution and
+ordinary host-only proof remain unsupported, existing pure/synthetic
+profiles unchanged. Actual native focused tests 3/3 pass.

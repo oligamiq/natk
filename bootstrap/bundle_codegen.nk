@@ -77,6 +77,7 @@ use bootstrap::semantic::optimization_attribute;
 use bootstrap::artifact_verify::pure_scalar_wasm;
 use bootstrap::artifact_verify::codrive_scalar_wasm;
 use bootstrap::artifact_verify::codrive_graph_wasm;
+use bootstrap::artifact_verify::codrive_async_shape;
 use bootstrap::codegen_body::GraphBody;
 use bootstrap::codegen_body::prepare_codrive_graph;
 use bootstrap::codegen_body::remap_graph_calls;
@@ -186,13 +187,13 @@ fn supported(s:&Input,symbols:&Block,sigs:&Block)->bool{
                 let st:u64=symbol_field(&symbols,owner,4);
                 let t:Token=next(&s,st);
                 if symbol(&s,t)==35{
-                    if host_count(&sigs)!=0{return false;}
                     let end:u64=symbol_field(&symbols,owner,5);
                     match attributes(&s,st,end){
                         Parsed::Ok(a)=>{
                             if a.count==0{return false;}
                             let group:OptimizationGroup=optimization_group(&s,a);
                             if group.code!=0{return false;}
+                            if host_count(&sigs)!=0&&!codrive_root_group(&s,&sigs,i,group){return false;}
                         },
                         Parsed::Err(e)=>{return false;},
                     }
@@ -511,12 +512,13 @@ fn warning_catalog(s:&Input,symbols:&Block,sigs:&Block)->CheckResult{
             let group:OptimizationGroup=function_optimization(&s,&symbols,&sigs,i);
             if group.code!=0{return CheckResult{code:2,start:group.start,end:group.end,value:0};}
             if group.hard!=0||group.warning_words!=0{
+                if codrive_graph_authority(&sigs)!=missing()&&!codrive_root_group(&s,&sigs,i,group){return CheckResult{code:2,start:group.start,end:group.end,value:0};}
                 if group.start<previous||group.end<=group.start{return CheckResult{code:2,start:group.start,end:group.end,value:0};}
                 if check_property_mask(group.hard|group.expected)!=0&&host_count(&sigs)!=0{return CheckResult{code:2,start:group.start,end:group.end,value:0};}
                 previous=group.end;
             }
             if group.warning_words!=0{
-                if host_count(&sigs)!=0||words>missing()-group.warning_words{return CheckResult{code:2,start:group.start,end:group.end,value:0};}
+                if (host_count(&sigs)!=0&&!codrive_root_group(&s,&sigs,i,group))||words>missing()-group.warning_words{return CheckResult{code:2,start:group.start,end:group.end,value:0};}
                 if words==0{first=group.start;last=group.end;}
                 words=words+group.warning_words;
             }
@@ -972,6 +974,7 @@ pub fn compile_bundle(s:&Input,symbols:&mut Block,layout:&mut Block,sigs:&mut Bl
 #[copy]
 struct Compilation{code:u64,closed_effect:u64}
 fn compiled(code:u64,closed_effect:bool)->Compilation{let mut kind:u64=0;if closed_effect{kind=1;}return Compilation{code:code,closed_effect:kind};}
+fn compiled_codrive(code:u64)->Compilation{return Compilation{code:code,closed_effect:2};}
 pub fn compile_prepared(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block)->u64{
     let warnings:CheckResult=warning_catalog(&s,&symbols,&sigs);
     if warnings.code!=0||warnings.value!=0{return pack_status(107,warnings.start,warnings.end);}
@@ -1130,6 +1133,12 @@ pub fn compile_prepared_with_diagnostics(s:&Input,symbols:&Block,layout:&Block,s
     if evidence.code!=0||evidence.proof_words!=0||evidence.trace_words!=0{return pack_status(107,evidence.start,evidence.end);}
     let result:Compilation=compile_prepared_inner(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out);
     if result.code!=0{return result.code;}
+    if result.closed_effect==2{
+        let root:OptimizationGroup=root_optimization(&s,&symbols,&sigs);
+        let owner:u64=entry_owner(&s,&sigs);
+        if root.warning_words!=warnings.value||!codrive_root_group(&s,&sigs,owner,root){return pack_status(107,warnings.start,warnings.end);}
+        return collect_codrive_expectations(&s,root,&out,&mut diagnostics);
+    }
     if result.closed_effect!=0{
         // A finite fused closure still only admits the executable root's
         // whole-function attribute, enforced before emission.
@@ -1143,7 +1152,13 @@ pub fn compile_prepared_with_diagnostics(s:&Input,symbols:&Block,layout:&Block,s
 fn compile_prepared_inner(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block)->Compilation{
     if length(&symbols)==0||length(&sigs)==0||length(&locals)!=0||length(&states)!=0||length(&decls)!=0||length(&code)!=0||length(&out)!=0{return compiled(100,false);}
     let authority:u64=codrive_graph_authority(&sigs);
-    if authority!=missing(){return compiled(emit_codrive_graph(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,authority),false);}
+    if authority!=missing(){
+        let root:OptimizationGroup=root_optimization(&s,&symbols,&sigs);
+        let owner:u64=entry_owner(&s,&sigs);
+        if !codrive_root_group(&s,&sigs,owner,root){return compiled_codrive(pack_status(107,root.start,root.end));}
+        let emitted:u64=emit_codrive_graph(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,authority);
+        return compiled_codrive(finish_codrive_requirements(&s,root,&out,emitted));
+    }
     let chain:PendingPlan=named_tail_plan(&s,&symbols,&sigs,&locals);
     if chain.code==2{return compiled(pack_status(202,chain.arg_start,chain.arg_end),false);}
     if chain.code==7||chain.code==8{
@@ -1621,4 +1636,71 @@ fn emit_header_omitting_graph(s:&Input,layout:&Block,sigs:&Block,out:&mut Block,
     if !end_section(&mut out,funcs){return false;}
     let exports:u64=begin_section(&mut out,7);
     return exports!=missing()&&uleb(&mut out,1)&&emit_name(&mut out,"_start")&&byte(&mut out,0)&&uleb(&mut out,main-1)&&end_section(&mut out,exports);
+}
+
+// Explicit native test graph proof scope. Source authority must already
+// belong to the fully validated exact ID35 Co-Drive registry. Only the
+// executable main can attribute the whole physical graph; no per-helper
+// or statement proof is inferred.
+fn codrive_root_group(s:&Input,sigs:&Block,owner:u64,group:OptimizationGroup)->bool{
+    if owner==missing()||group.code!=0||codrive_graph_authority(&sigs)==missing(){return false;}
+    if owner!=entry_owner(&s,&sigs){return false;}
+    return ((group.hard|group.expected)&~124)==0;
+}
+fn codrive_property_status(bit:u64,shape:u64)->u64{
+    if shape>1{return 107;}
+    // Source bit4 = semantic allocation, never inferred from scalar bytes.
+    // Opaque host calls remain even in a verified stripped ordinary module.
+    if bit==4{return 107;}
+    if bit==8{if shape==1{return 106;}return 107;}
+    if bit==16||bit==32||bit==64{if shape==1{return 106;}return 0;}
+    return 107;
+}
+fn finish_codrive_requirements(s:&Input,root:OptimizationGroup,out:&Block,emitted:u64)->u64{
+    if emitted!=0{return emitted;}
+    if root.hard==0{return 0;}
+    let shape:u64=codrive_async_shape(&out);
+    let mut pos:u64=root.start;
+    while pos<root.end{
+        let attr:OptimizationAttr=optimization_attribute(&s,pos,root.end);
+        if attr.code!=0||attr.start<pos||attr.end<=attr.start||attr.end>root.end{return pack_status(107,root.start,root.end);}
+        if attr.required!=0{
+            let mut bit:u64=4;
+            while bit<=64{
+                if (attr.mask&bit)!=0{
+                    let status:u64=codrive_property_status(bit,shape);
+                    if status!=0{return pack_status(status,attr.start,attr.end);}
+                }
+                bit=bit<<1;
+            }
+        }
+        pos=attr.end;
+    }
+    if pos!=root.end{return pack_status(107,root.start,root.end);}return 0;
+}
+fn collect_codrive_expectations(s:&Input,root:OptimizationGroup,out:&Block,diagnostics:&mut Block)->u64{
+    let shape:u64=codrive_async_shape(&out);
+    let base:u64=length(&diagnostics);
+    let mut pos:u64=root.start;let mut words:u64=0;
+    while pos<root.end{
+        let attr:OptimizationAttr=optimization_attribute(&s,pos,root.end);
+        if attr.code!=0||attr.start<pos||attr.end<=attr.start||attr.end>root.end{return pack_status(107,root.start,root.end);}
+        if attr.required==0{
+            let mut bit:u64=4;
+            while bit<=64{
+                if (attr.mask&bit)!=0{
+                    words=words+4;
+                    if words>root.warning_words{return pack_status(107,attr.start,attr.end);}
+                    let status:u64=codrive_property_status(bit,shape);
+                    if status!=0{
+                        if !seq_push(&mut diagnostics,bit)||!seq_push(&mut diagnostics,status)||!seq_push(&mut diagnostics,attr.start)||!seq_push(&mut diagnostics,attr.end){return pack_status(108,attr.start,attr.end);}
+                    }
+                }
+                bit=bit<<1;
+            }
+        }
+        pos=attr.end;
+    }
+    let end:u64=length(&diagnostics);
+    if pos!=root.end||words!=root.warning_words||end<base||end-base>words{return pack_status(107,root.start,root.end);}return 0;
 }

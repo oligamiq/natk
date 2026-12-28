@@ -4734,3 +4734,295 @@ fn selfhost_contextual_comparisons_preserve_types_and_checked_traps() {
         );
     }
 }
+// R35 actual native root final-byte async-state evidence. Append after R34.
+fn r35_annotate(source: &str, attrs: &str) -> String {
+    let result = source.replace(
+        "async fn main()->u64{",
+        &format!("{attrs}\nasync fn main()->u64{{"),
+    );
+    assert_ne!(result, source);
+    result
+}
+fn r35_diag(
+    c: &Artifact,
+    source: &str,
+    modules: &[(&str, &str)],
+) -> (
+    Value,
+    Option<Vec<u8>>,
+    Option<Vec<natk_core::DiagnosticRecord>>,
+) {
+    let bundle = framed(source, modules);
+    let cap = bundle.len() * 32 + 32768;
+    let (status, artifact, diagnostics) =
+        natk_core::execute_with_artifact_and_diagnostics(c, 2_000_000_000, Some(bundle), cap)
+            .unwrap();
+    (
+        status,
+        artifact.map(|a| a.into_bytes()),
+        diagnostics.map(|d| d.rows().collect()),
+    )
+}
+fn r35_rows(
+    source: &str,
+    modules: &[(&str, &str)],
+    attrs: &[(&str, &[(u64, u64)])],
+) -> Vec<natk_core::DiagnosticRecord> {
+    let bundle = framed(source, modules);
+    let mut result = Vec::new();
+    let mut last = 0;
+    for (attr, properties) in attrs {
+        let start = last
+            + bundle[last..]
+                .windows(attr.len())
+                .position(|w| w == attr.as_bytes())
+                .unwrap();
+        let end = start + attr.len();
+        last = end;
+        result.extend(
+            properties
+                .iter()
+                .map(|&(property, status)| natk_core::DiagnosticRecord {
+                    property,
+                    status,
+                    start: start as u64,
+                    end: end as u64,
+                }),
+        );
+    }
+    result
+}
+fn r35_reject(c: &Artifact, source: &str, modules: &[(&str, &str)], expected: Option<u64>) {
+    let (status, bytes, diagnostics) = r35_diag(c, source, modules);
+    let Value::U64(code) = status else {
+        panic!("unexpected compiler result")
+    };
+    assert_ne!(code, 0, "{source}");
+    if let Some(low) = expected {
+        assert_eq!(code & 1023, low, "{source}: {code}");
+    }
+    assert!(
+        bytes.is_none() && diagnostics.is_none(),
+        "failed hard/source proof must publish neither artifact nor warnings"
+    );
+}
+
+#[test]
+fn selfhost_codrive_root_hard_state_proofs_use_only_actual_stripped_final_bytes() {
+    let stage1 = compiler();
+    let modules = r32_modules(R32_ASYNC);
+    let static_source = r34_source(false, "true", false);
+    let (status, baseline) = output(&stage1, framed(&static_source, &modules));
+    assert_eq!(status, Value::U64(0));
+    let baseline = baseline.unwrap();
+    let hard = "#[require(async_save,async_restore,async_state_transition)]";
+    let annotated = r35_annotate(&static_source, hard);
+    let (status, bytes, diagnostics) = r35_diag(&stage1, &annotated, &modules);
+    assert_eq!(status, Value::U64(0));
+    assert!(diagnostics.is_none());
+    let bytes = bytes.unwrap();
+    assert_eq!(
+        bytes, baseline,
+        "proof annotation must not change actual bytes"
+    );
+    r30_exact_profile(&bytes, true);
+    assert!(r31_prove(&r31_codrive_verifier(), &bytes));
+    let artifact = natk_core::load_bootstrap_artifact(bytes).unwrap();
+    let (v, r) = natk_core::execute_with_codrive_report(&artifact, 1_000_000).unwrap();
+    assert_eq!(v, Value::U64(1042));
+    assert_eq!(
+        (r.workers_started, r.registrations, r.guest_resume_calls),
+        (0, 0, 0)
+    );
+
+    // The legacy hard-only output path also publishes the exact same
+    // artifact. Verified advisory state properties publish no empty block.
+    let (status, bytes) = output(&stage1, framed(&annotated, &modules));
+    assert_eq!(status, Value::U64(0));
+    assert_eq!(bytes.unwrap(), baseline);
+    let state_expect = r35_annotate(
+        &static_source,
+        "#[expect(async_save,async_restore,async_state_transition)]",
+    );
+    let (status, bytes, rows) = r35_diag(&stage1, &state_expect, &modules);
+    assert_eq!(status, Value::U64(0));
+    assert_eq!(bytes.unwrap(), baseline);
+    assert!(rows.is_none());
+    let (status, bytes) = output(&stage1, framed(&state_expect, &modules));
+    assert_eq!(status, Value::U64(0));
+    assert_eq!(bytes.unwrap(), baseline);
+
+    // Static guest-state removal does not certify opaque host semantics.
+    for property in ["no_suspend", "async_suspend", "no_alloc", "allocation"] {
+        let source = r35_annotate(&static_source, &format!("#[require({property})]"));
+        r35_reject(&stage1, &source, &modules, Some(107));
+    }
+    let dynamic = r32_direct_source(true);
+    for property in [
+        "async_save",
+        "async_restore",
+        "async_state_transition",
+        "no_suspend",
+        "async_suspend",
+    ] {
+        let source = r35_annotate(&dynamic, &format!("#[require({property})]"));
+        r35_reject(&stage1, &source, &modules, Some(106));
+    }
+    r35_reject(
+        &stage1,
+        &r35_annotate(&dynamic, "#[require(no_alloc)]"),
+        &modules,
+        Some(107),
+    );
+    // Even if there is an earlier advisory, no publication or advisory
+    // diagnostic may escape a subsequent failed hard requirement.
+    r35_reject(
+        &stage1,
+        &r35_annotate(&dynamic, "#[expect(no_alloc)]\n#[require(async_save)]"),
+        &modules,
+        Some(106),
+    );
+}
+
+#[test]
+fn selfhost_codrive_root_advisories_exact_retained_unknown_rows_and_unchanged_artifact() {
+    let stage1 = compiler();
+    let modules = r32_modules(R32_ASYNC);
+    // Canonical names async_save/restore/state_transition; existing parser
+    // aliases allocation=4, async_suspend=8. No invented no_async_state.
+    let one = "#[expect(async_state_transition,async_save,allocation,async_save)]";
+    let two = "#[expect(async_restore,async_suspend)]";
+    for (source, is_graph) in [
+        (r34_source(false, "true", false), false),
+        (r32_direct_source(true), true),
+    ] {
+        let (status, baseline) = output(&stage1, framed(&source, &modules));
+        assert_eq!(status, Value::U64(0));
+        let annotated = r35_annotate(&source, &format!("{one}\n{two}"));
+        let (status, bytes, diagnostics) = r35_diag(&stage1, &annotated, &modules);
+        assert_eq!(status, Value::U64(0));
+        let bytes = bytes.unwrap();
+        assert_eq!(
+            bytes,
+            baseline.unwrap(),
+            "advisory scope cannot rewrite artifact"
+        );
+        let want = if is_graph {
+            r35_rows(
+                &annotated,
+                &modules,
+                &[
+                    (one, &[(4, 107), (16, 106), (64, 106)]),
+                    (two, &[(8, 106), (32, 106)]),
+                ],
+            )
+        } else {
+            r35_rows(
+                &annotated,
+                &modules,
+                &[(one, &[(4, 107)]), (two, &[(8, 107)])],
+            )
+        };
+        assert_eq!(
+            diagnostics.expect("nonempty actual advisory publication"),
+            want
+        );
+        let artifact = natk_core::load_bootstrap_artifact(bytes).unwrap();
+        if is_graph {
+            r33_wakes(&artifact, 1049, 1106);
+        } else {
+            r30_exact_profile(artifact.wasm(), true);
+            let (v, r) = natk_core::execute_with_codrive_report(&artifact, 1_000_000).unwrap();
+            assert_eq!(v, Value::U64(1042));
+            assert_eq!((r.registrations, r.guest_resume_calls), (0, 0));
+        }
+        let bundle = framed(&annotated, &modules);
+        let cap = bundle.len() * 32 + 32768;
+        assert!(
+            execute_with_artifact_output(&stage1, 2_000_000_000, Some(bundle), cap)
+                .unwrap_err()
+                .contains("optimization warnings")
+        );
+    }
+    // A dynamic cold-Ready run is still a retained graph artifact proof:
+    // absence of a resume in this execution is not a whole-root guarantee.
+    let cold = r35_annotate(
+        &r32_direct_source(false),
+        "#[expect(async_save,no_suspend)]",
+    );
+    let (status, bytes, rows) = r35_diag(&stage1, &cold, &modules);
+    assert_eq!(status, Value::U64(0));
+    assert_eq!(
+        rows.unwrap(),
+        r35_rows(
+            &cold,
+            &modules,
+            &[("#[expect(async_save,no_suspend)]", &[(8, 106), (16, 106)])]
+        )
+    );
+    let a = natk_core::load_bootstrap_artifact(bytes.unwrap()).unwrap();
+    let (v, r) =
+        natk_core::execute_with_codrive_wake(&a, 1_000_000, natk_core::codrive::TestWake::Right)
+            .unwrap();
+    assert_eq!(v, Value::U64(1042));
+    assert_eq!(r.guest_resume_calls, 0);
+}
+
+#[test]
+fn selfhost_codrive_root_proof_scope_rejects_unrelated_attributes_and_preserves_old_profiles() {
+    let stage1 = compiler();
+    let modules = r32_modules(R32_ASYNC);
+    let static_source = r34_source(false, "true", false);
+    for attr in [
+        "#[require(computation)]",
+        "#[expect(guest_memory)]",
+        "#[expect(no_async_state)]",
+        "#[require(no_async_save)]",
+    ] {
+        r35_reject(&stage1, &r35_annotate(&static_source, attr), &modules, None);
+    }
+    let helper = static_source.replace(
+        "fn finish_bucket(p:TestPool)",
+        "#[expect(async_restore)]fn finish_bucket(p:TestPool)",
+    );
+    assert_ne!(helper, static_source);
+    r35_reject(&stage1, &helper, &modules, None);
+    let statement = static_source.replace(
+        "let mask:u64=observe_pair(&mut p);",
+        "#[expect(async_save)]let mask:u64=observe_pair(&mut p);",
+    );
+    assert_ne!(statement, static_source);
+    r35_reject(&stage1, &statement, &modules, None);
+    let ordinary =
+        R30_STD_SOURCE.replace("fn main()->u64{", "#[expect(async_save)]fn main()->u64{");
+    r35_reject(
+        &stage1,
+        &ordinary,
+        &[
+            ("std::task::test", R30_STD_TEST),
+            ("std::task::select2", R30_STD_SELECT),
+        ],
+        None,
+    );
+
+    // Existing import-free pure and synthetic Pending scopes retain their
+    // separate proof behaviors, not native CoDrive root classification.
+    let pure = "#[require(no_suspend,async_save,async_restore,async_state_transition,no_alloc)]fn main()->u64{return 42;}";
+    let (status, bytes, rows) = r35_diag(&stage1, pure, &[]);
+    assert_eq!(status, Value::U64(0));
+    assert!(rows.is_none());
+    assert_eq!(run(&bytes.unwrap()), 42);
+    let attr = "#[expect(no_suspend)]";
+    let pending = format!("{attr}async fn main()->u64{{return await test::pending_once(42);}}");
+    let (status, bytes, rows) = r35_diag(&stage1, &pending, &[]);
+    assert_eq!(status, Value::U64(0));
+    assert_eq!(
+        rows.unwrap(),
+        r35_rows(&pending, &[], &[(attr, &[(8, 106)])])
+    );
+    let a = natk_core::load_bootstrap_artifact(bytes.unwrap()).unwrap();
+    assert_eq!(
+        natk_core::execute_with_report(&a, 100_000).unwrap().0,
+        Value::U64(42)
+    );
+}

@@ -1192,3 +1192,12 @@ pub fn codrive_graph_wasm(out:&Block)->bool{
     let c:Section=section(&out,e.end,end,10);
     return c.start!=missing()&&c.end==end&&graph_code(&out,c,imp,exp,defined,total);
 }
+
+// Independently identify the actual final native Co-Drive profile.
+// A stripped scalar ABI has no physical async graph state. This result
+// does NOT assert semantic allocation or nonblocking host behavior.
+pub fn codrive_async_shape(out:&Block)->u64{
+    if codrive_graph_wasm(&out){return 1;}
+    if codrive_scalar_wasm(&out){return 0;}
+    return missing();
+}

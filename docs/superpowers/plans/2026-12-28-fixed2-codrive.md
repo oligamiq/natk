@@ -408,3 +408,14 @@ problem, not license to force extra frame/yield; design separate.
   dead source failures and dynamic guard graph retention. Independent
   raw ordinary profile and Rust full validator.
 - [x] Independent actual review/full regression/exact native fixedpoint/push.
+
+### R35 native final artifact Co-Drive proof
+
+- [x] Actual RED hard verified and advisory rows positives fail, scope
+  rejection already passes.
+- [x] Independently checked raw ordinary/graph final shape, source-validated
+  root only, existing five properties, hard rejection before publication,
+  exact advisory rows and legacy compatibility.
+- [x] Actual 3 focused tests GREEN and strict test Clippy; independent actual
+  diff review clean.
+- [x] Independent actual review/full regression/exact native fixedpoint/push.
