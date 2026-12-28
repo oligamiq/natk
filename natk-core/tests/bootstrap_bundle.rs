@@ -5619,3 +5619,332 @@ fn native_detached_caller_owner_snapshot_is_scope_isolated_and_single_restore() 
         .unwrap();
     assert_eq!(value, Value::U64(1));
 }
+// R37b actual standard-library select2_async match wrapper.
+// Append after R37a native shared suffix tests.
+const R37B_SELECT_ASYNC: &str = include_str!("../../library/std/task/select2_async.nk");
+fn r37b_modules<'a>(select: &'a str, asynchronous: &'a str) -> [(&'a str, &'a str); 4] {
+    [
+        ("std::task::select2_async", asynchronous),
+        ("std::task::select2", select),
+        ("std::task::test_async", R32_ASYNC),
+        ("std::task::test", R30_STD_TEST),
+    ]
+}
+fn r37b_source(left: bool, right: bool) -> String {
+    r32_direct_source(left)
+        .replace("use std::task::test_async::wait_owned_pair as wait_owned;",
+            "use std::task::select2::SelectStep;use std::task::select2_async::select2 as choose_selection;")
+        // Root caller pool name deliberately equals actual standard Ready
+        // arm pattern w. Neither lexical scope may observe the other row.
+        .replace("let mut pool:TestPool=","let mut w:TestPool=")
+        .replace("&mut pool","&mut w")
+        .replace("finish_bucket(pool)","finish_bucket(w)")
+        .replace("create_owner(&mut w,true,99)",&format!("create_owner(&mut w,{right},99)"))
+        // No pre-park or source Ready guard: actual std::select2_step
+        // performs all selection, starts exactly the necessary children.
+        .replace("park_pair(&mut p);","")
+        .replace("if mask!=0{return settle_pair(p)+finish_bucket(w);}","")
+        .replace("let p2:TestPair=await wait_owned(p);","let selected:SelectStep=await choose_selection(p);")
+        .replace("return settle_pair(p2)+finish_bucket(w)+adjust(saved,flag);",
+            "return settle_selection(selected)+finish_bucket(w)+adjust(saved,flag);")
+        .replace("async fn main()->u64{",r#"
+fn settle_selection(s:SelectStep)->u64{match s{
+    SelectStep::Left(w)=>{return settle_winner(w);},
+    SelectStep::Right(w)=>{return settle_winner(w);},
+    SelectStep::Refused(p)=>{return pending(p);},
+    SelectStep::NeedWait(p)=>{return pending(p);},
+}}
+async fn main()->u64{"#)
+}
+fn r37b_graph_shared_shape(bytes: &[u8]) {
+    use wasmparser::{
+        Operator, Parser, Payload, TypeRef,
+        ValType::{I32, I64},
+    };
+    // Independently audit exact ordinary frame shape and scalar hidden
+    // storage absence, not only result/counters.
+    r32_graph_bytes(bytes);
+    let mut types = Vec::new();
+    let mut funcs = Vec::new();
+    let mut bodies = Vec::new();
+    let mut imported = 0usize;
+    let mut start = None;
+    let mut resume = None;
+    let mut marker = None;
+    for payload in Parser::new(0).parse_all(bytes) {
+        match payload.unwrap() {
+            Payload::TypeSection(s) => {
+                for t in s.into_iter_err_on_gc_types() {
+                    types.push(t.unwrap());
+                }
+            }
+            Payload::ImportSection(s) => {
+                for i in s.into_imports() {
+                    let i = i.unwrap();
+                    let TypeRef::Func(t) = i.ty else {
+                        panic!("not function import")
+                    };
+                    if i.module == "natk.codrive.test.graph.v1" {
+                        assert_eq!(i.name, "edge_0");
+                        assert!(marker.replace(imported as u32).is_none());
+                    }
+                    imported += 1;
+                    funcs.push(t);
+                }
+            }
+            Payload::FunctionSection(s) => {
+                for f in s {
+                    funcs.push(f.unwrap());
+                }
+            }
+            Payload::ExportSection(s) => {
+                assert_eq!(s.count(), 2);
+                for e in s {
+                    let e = e.unwrap();
+                    match e.name {
+                        "_start" => start = Some(e.index),
+                        "__natk_resume" => resume = Some(e.index),
+                        _ => panic!("unexpected exported suffix"),
+                    }
+                }
+            }
+            Payload::CodeSectionEntry(b) => bodies.push(
+                b.get_operators_reader()
+                    .unwrap()
+                    .into_iter()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap(),
+            ),
+            _ => {}
+        }
+    }
+    let start = start.unwrap();
+    let resume = resume.unwrap();
+    let marker = marker.unwrap();
+    assert_eq!(resume as usize, funcs.len() - 1);
+    let suffix = resume - 1;
+    assert_ne!(suffix, start);
+    assert!(suffix as usize >= imported);
+    let ty = |f: u32| &types[funcs[f as usize] as usize];
+    assert_eq!(
+        ty(marker).params(),
+        &[I64, I64, I64, I32],
+        "pair,pool,saved,flag; old callee Pair moved"
+    );
+    assert_eq!(ty(marker).results(), &[I64]);
+    assert_eq!(ty(resume).params(), ty(marker).params());
+    assert_eq!(ty(resume).results(), &[I32, I64]);
+    assert_eq!(
+        ty(suffix).params(),
+        &[I64, I64, I64, I64, I32],
+        "actual SelectStep tag,payload + caller pool,saved,flag"
+    );
+    assert_eq!(ty(suffix).results(), &[I64]);
+    let ops = |f: u32| &bodies[f as usize - imported];
+    let calls = |body: &[Operator<'_>]| {
+        body.iter()
+            .filter_map(|op| {
+                if let Operator::Call { function_index } = op {
+                    Some(*function_index)
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    let root_calls = calls(ops(start));
+    let resume_calls = calls(ops(resume));
+    assert_eq!(root_calls.iter().filter(|&&f| f == marker).count(), 1);
+    // Three real ordinary callee Return arms converge at the single
+    // unexported caller body in this bounded three-return profile.
+    assert_eq!(
+        root_calls.iter().filter(|&&f| f == suffix).count(),
+        3,
+        "each actual Ready/Refused callee return reaches the same shared caller"
+    );
+    assert_eq!(resume_calls.iter().filter(|&&f| f == suffix).count(), 1);
+    assert!(
+        resume_calls.len() >= 3,
+        "actual resumed observe/choose + caller continuation"
+    );
+    assert!(!resume_calls.contains(&marker));
+    let suffix_calls = calls(ops(suffix));
+    assert!(
+        suffix_calls.len() >= 3,
+        "shared actual source settles selection, pool and scalar"
+    );
+    assert!(
+        suffix_calls
+            .iter()
+            .all(|&f| f != start && f != resume && f != marker && f != suffix)
+    );
+}
+fn r37b_publish(c: &Artifact, source: &str, select: &str, asynchronous: &str) -> Artifact {
+    let (status, bytes) = output(c, framed(source, &r37b_modules(select, asynchronous)));
+    assert_eq!(status, Value::U64(0), "{source}");
+    let bytes = bytes.expect("actual native standard match-wrapper artifact");
+    r37b_graph_shared_shape(&bytes);
+    let a = natk_core::load_bootstrap_artifact(bytes).unwrap();
+    assert!(execute(&a, 1_000_000).is_err());
+    a
+}
+
+#[test]
+fn selfhost_codrive_standard_async_select2_actual_ready_and_pending_shared_nominal_suffix() {
+    use natk_core::{codrive::TestWake, execute_with_codrive_wake};
+    let c = compiler();
+    let source = r37b_source(true, true);
+    let a = r37b_publish(&c, &source, R30_STD_SELECT, R37B_SELECT_ASYNC);
+    r33_wakes(&a, 1049, 1106);
+    // Separate stage0 compilation of precisely same ordinary source,
+    // without substituting stage0 bytes for actual stage1 publication.
+    let oracle = natk_core::compile(&source).unwrap();
+    for (wake, want) in [(TestWake::Left, 1049), (TestWake::Right, 1106)] {
+        assert_eq!(
+            execute_with_codrive_wake(&oracle, 1_000_000, wake)
+                .unwrap()
+                .0,
+            Value::U64(want)
+        );
+    }
+    for (left, right, wake, want, counts) in [
+        (false, true, TestWake::Right, 1049, (1, 0, 0, 0, 0, 0)),
+        (true, false, TestWake::Left, 1106, (1, 1, 1, 1, 1, 1)),
+    ] {
+        let source = r37b_source(left, right);
+        let a = r37b_publish(&c, &source, R30_STD_SELECT, R37B_SELECT_ASYNC);
+        let (v, r) = execute_with_codrive_wake(&a, 1_000_000, wake).unwrap();
+        assert_eq!(v, Value::U64(want));
+        assert_eq!(
+            (
+                r.ready,
+                r.pending,
+                r.workers_started,
+                r.stop_requests,
+                r.resumes,
+                r.settled
+            ),
+            counts
+        );
+        assert_eq!(
+            (r.registrations, r.guest_start_returns, r.guest_resume_calls),
+            (0, 1, 0)
+        );
+        // Native does not yet have exact cold-host fact elimination. The
+        // graph exists in bytes while actual Ready bypasses its marker.
+        assert_eq!(
+            execute_with_codrive_wake(&natk_core::compile(&source).unwrap(), 1_000_000, wake)
+                .unwrap()
+                .0,
+            v
+        );
+    }
+}
+#[test]
+fn selfhost_codrive_standard_async_select2_timeout_and_explicit_refused_residual() {
+    use natk_core::execute_with_codrive_report;
+    let c = compiler();
+    let source = r37b_source(true, true);
+    let a = r37b_publish(&c, &source, R30_STD_SELECT, R37B_SELECT_ASYNC);
+    let (v, r) = execute_with_codrive_report(&a, 1_000_000).unwrap();
+    assert_eq!(v, Value::U64(2007));
+    assert_eq!(
+        (
+            r.pending,
+            r.workers_started,
+            r.registrations,
+            r.stop_requests,
+            r.resumes,
+            r.settled,
+            r.guest_start_returns,
+            r.guest_resume_calls
+        ),
+        (2, 2, 1, 2, 2, 2, 1, 1)
+    );
+
+    // A custom ordinary source scrutinee deliberately returns the actual
+    // owned Refused alternative; this is not a claim of injected provider
+    // failure. Reorder nominal tags to exclude hardcoded tag semantics.
+    let reordered = R30_STD_SELECT.replace(
+        "SelectStep{Left(TestWinner),Right(TestWinner),NeedWait(TestPair),Refused(TestPair)}",
+        "SelectStep{NeedWait(TestPair),Refused(TestPair),Right(TestWinner),Left(TestWinner)}",
+    );
+    assert_ne!(reordered, R30_STD_SELECT);
+    let refused=R37B_SELECT_ASYNC.replace("match select2_step(p){","match force_refused(p){")
+        .replace("pub async fn select2(p:TestPair)->SelectStep{","fn force_refused(p:TestPair)->SelectStep{return SelectStep::Refused(p);}\npub async fn select2(p:TestPair)->SelectStep{");
+    assert_ne!(refused, R37B_SELECT_ASYNC);
+    let a = r37b_publish(&c, &source, &reordered, &refused);
+    let (v, r) = execute_with_codrive_report(&a, 1_000_000).unwrap();
+    assert_eq!(v, Value::U64(2007));
+    assert_eq!(
+        (
+            r.workers_started,
+            r.registrations,
+            r.guest_start_returns,
+            r.guest_resume_calls
+        ),
+        (0, 0, 1, 0)
+    );
+}
+#[test]
+fn selfhost_codrive_standard_async_select2_match_scope_and_owner_errors_reject() {
+    let c = compiler();
+    let source = r37b_source(true, true);
+    for bad in [
+        R37B_SELECT_ASYNC.replace(
+            "pub async fn select2(p:TestPair)",
+            "pub async fn select2(p:&mut TestPair)",
+        ),
+        R37B_SELECT_ASYNC.replace(
+            "pub async fn select2(p:TestPair)->SelectStep",
+            "pub async fn select2(p:TestPair)->TestPair",
+        ),
+        R37B_SELECT_ASYNC.replace(
+            "SelectStep::Refused(p)=>{return SelectStep::Refused(p);},",
+            "",
+        ),
+        R37B_SELECT_ASYNC.replace(
+            "SelectStep::Refused(p)=>{return SelectStep::Refused(p);},",
+            "SelectStep::Left(w)=>{return SelectStep::Left(w);},",
+        ),
+        R37B_SELECT_ASYNC.replace(
+            "SelectStep::Left(w)=>{return SelectStep::Left(w);},",
+            "SelectStep::Left(w)=>{return SelectStep::Refused(p);},",
+        ),
+        R37B_SELECT_ASYNC.replace(
+            "SelectStep::Refused(p)=>{return SelectStep::Refused(p);},",
+            "SelectStep::Refused(p)=>{return SelectStep::Left(p);},",
+        ),
+        R37B_SELECT_ASYNC.replace(
+            "let mut pair:TestPair=await wait_owned_pair(p);",
+            "let n:u64=7;let mut pair:TestPair=await wait_owned_pair(p);",
+        ),
+        R37B_SELECT_ASYNC.replace(
+            "return choose_observed(pair,mask);",
+            "return choose_observed(pair,saved);",
+        ), // detached caller scalar
+        R37B_SELECT_ASYNC.replace(
+            "return choose_observed(pair,mask);",
+            "let other:TestPair=await wait_owned_pair(pair);return choose_observed(other,mask);",
+        ),
+        R37B_SELECT_ASYNC.replace("await wait_owned_pair(p)", "await unknown(p)"),
+    ] {
+        assert_ne!(bad, R37B_SELECT_ASYNC);
+        let (status, bytes) = output(&c, framed(&source, &r37b_modules(R30_STD_SELECT, &bad)));
+        assert_ne!(status, Value::U64(0), "{bad}");
+        assert!(bytes.is_none());
+    }
+    for bad in [
+        source.replace("let selected:SelectStep=await choose_selection(p);","let selected:TestPair=await choose_selection(p);"),
+        source.replace("settle_selection(selected)+finish_bucket(w)+adjust(saved,flag)","settle_selection(selected)+adjust(saved,flag)"),
+        source.replace("settle_selection(selected)+finish_bucket(w)+adjust(saved,flag)","settle_pair(p)+finish_bucket(w)+adjust(saved,flag)"),
+        source.replace("let selected:SelectStep=await choose_selection(p);","let choose_selection:u64=9;let selected:SelectStep=await choose_selection(p);"),
+        // New match profile's compile-time static guard compaction is a
+        // separate future slice; it must fail closed rather than fake it.
+        source.replace("let selected:SelectStep=await choose_selection(p);","if true{return settle_pair(p)+finish_bucket(w);}let selected:SelectStep=await choose_selection(p);"),
+    ]{
+        assert_ne!(bad,source);
+        let(status,bytes)=output(&c,framed(&bad,&r37b_modules(R30_STD_SELECT,R37B_SELECT_ASYNC)));
+        assert_ne!(status,Value::U64(0),"{bad}");assert!(bytes.is_none());
+    }
+}

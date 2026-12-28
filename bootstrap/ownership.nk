@@ -377,3 +377,12 @@ pub fn restore_graph_frame(b:&mut Block,state:&mut Block,offset:u64)->OwnerResul
     if restored.code!=0{return restored;}
     return release_snapshot(&mut state,offset);
 }
+
+// Exact read-only detached snapshot rows. The snapshot arena validates
+// frame boundaries and row extents before exposing a representation.
+pub fn graph_snapshot_count(state:&Block,frame:u64)->u64{return snapshot_count(&state,frame);}
+pub fn graph_snapshot_field(state:&Block,frame:u64,row:u64,field:u64)->u64{
+    let count:u64=snapshot_count(&state,frame);
+    if count==missing()||row>=count||field>=11{return missing();}
+    return read(&state,frame+1+row*11+field);
+}

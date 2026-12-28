@@ -315,9 +315,11 @@ fn emit_header_mode(s:&Input,layout:&Block,sigs:&Block,out:&mut Block,graph:bool
         i=i+1;
     }
     // One unexported ordinary continuation before the physical resume.
-    // The tail Pair result plus full caller frame are actual parameters.
+    // Actual wrapper result may be an owned Pair or a two-lane nominal;
+    // the same exact caller frame follows its full result representation.
     if shared{
-        if !byte(&mut out,96)||!uleb(&mut out,1+width)||!byte(&mut out,126)||!emit_capture_types(&mut out,width,mask)||!uleb(&mut out,1)||!byte(&mut out,126){return false;}
+        let result:u64=record_field(&sigs,wrapper,5);let lanes_count:u64=type_lanes(&layout,result);
+        if lanes_count==0||lanes_count>2||!byte(&mut out,96)||!uleb(&mut out,lanes_count+width)||!lanes(&layout,&mut out,result)||!emit_capture_types(&mut out,width,mask)||!uleb(&mut out,1)||!byte(&mut out,126){return false;}
     }
     if graph&&!graph_stage_emit(&mut out,true,width,mask){return false;}
     if index!=count||!end_section(&mut out,types){return false;}
@@ -1570,7 +1572,8 @@ fn emit_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&
         // ownership checks and detached frame restoration.
         if length(&states)!=2{return 102;}
         suffix_decl=seq_word(&states,0);suffix_code=seq_word(&states,1);
-        if suffix_decl!=graph.first_decl||suffix_decl>last_decl||suffix_code<=graph.first_code||suffix_code>=last_code{return 102;}
+        if suffix_decl<graph.first_decl||suffix_decl>last_decl||suffix_code<=graph.first_code||suffix_code>=last_code{return 102;}
+        if type_lanes(&layout,record_field(&sigs,graph.wrapper,5))==1&&suffix_decl!=graph.first_decl{return 102;}
     }
     let count:u64=callable_count(&sigs);let imports:u64=host_count(&sigs);
     let removed:u64=record_field(&sigs,authority,11);

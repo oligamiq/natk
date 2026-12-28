@@ -3606,3 +3606,24 @@ Physical graph2351/2358 B, four marker lanes; actual wide nested caller
 owner seven lanes with nonzero tags, real both wake results, Ready root
 guard bypass, lost owner and wrong lexical access rejected. Independent
 raw suffix decoder and standalone exact snapshot/loan/LIFO tests pass.
+
+### Actual native ordinary standard select2_async bounded Match (R37b)
+
+Native selfhost now accepts the actual source std::task::select2_async
+implementation, not a name-based intrinsic: resolved owned Pair formal
+and exact nonCopy two-lane nominal result, sole exhaustive Match, three
+ordinary explicit Return arms, one Pending payload Pair with initial
+direct authorized await then ordinary callee suffix. Caller owner table
+stays detached while all callee paths are checked. Ready/Refused returns
+and the real resume after observe/choose forward actual nominal tag and
+payload plus exact caller lanes to the same unexported ordinary caller
+suffix. No extra live callee owners or implicit guest storage accepted.
+Actual standard2961 B four marker parameters; both wakes1049/1106,
+both cold Ready routes zero registration/guest return/resume, timeout
+explicit residual stop/ack/reap2007. Custom reordered nominal Refused
+2981 B explicitly settles residual2007; not a claim about induced provider
+failure. Independent raw profile verifies three root and one resume call to
+same suffix; stage0 actual source oracle agrees. Dynamic graph retained
+because actual host readiness remains opaque. Invalid scopes, match arms,
+roles, captures, and lost/stale owners reject before publication. Static
+named Match guard elimination and generalized graph still separate.

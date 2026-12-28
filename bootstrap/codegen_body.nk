@@ -51,6 +51,9 @@ use bootstrap::layout::type_lanes;
 use bootstrap::layout::lane_type;
 use bootstrap::layout::type_noncopy;
 use bootstrap::layout::member_lookup;
+use bootstrap::layout::member_count;
+use bootstrap::layout::member_type;
+use bootstrap::layout::try_success;
 use bootstrap::layout::member_ordinal;
 use bootstrap::signatures::record_field as sig_field;
 use bootstrap::signatures::parameter_at;
@@ -86,9 +89,12 @@ use bootstrap::ownership::reset_snapshots;
 use bootstrap::ownership::release_snapshot;
 use bootstrap::ownership::detach_graph_frame;
 use bootstrap::ownership::restore_graph_frame;
+use bootstrap::ownership::graph_snapshot_count;
+use bootstrap::ownership::graph_snapshot_field;
 use bootstrap::codegen_expr::fresh;
 use bootstrap::codegen_expr::param_lanes;
 use bootstrap::codegen_expr::store;
+use bootstrap::codegen_expr::load;
 use bootstrap::codegen_expr::discard;
 use bootstrap::codegen_expr::return_owners;
 use bootstrap::codegen_expr::emit_span;
@@ -102,6 +108,7 @@ use bootstrap::codegen_expr::pure_callable_registry;
 use bootstrap::codegen_match::emit_match;
 use bootstrap::emitter::local_set;
 use bootstrap::emitter::local_get;
+use bootstrap::emitter::i64_const;
 use bootstrap::emitter::marked_unreachable;
 use bootstrap::emitter::valid_code_word;
 use bootstrap::emitter::valid_marker;
@@ -1591,6 +1598,276 @@ fn graph_tail_wrapper(s:&Input,symbols:&Block,sigs:&Block,wrapper:u64,authority:
     }
 }
 
+
+// Bounded real named match profile: one by-value Pair parameter, one
+// nonCopy two-lane non-Try nominal result, sole exhaustive match body.
+fn graph_match_wrapper(s:&Input,layout:&Block,sigs:&Block,wrapper:u64,root:u64,pair_ty:u64)->bool{
+    if wrapper==missing()||wrapper==root||sig_field(&sigs,wrapper,0)!=1||sig_field(&sigs,wrapper,10)!=0||(sig_field(&sigs,wrapper,6)&2)==0||sig_field(&sigs,wrapper,7)!=1{return false;}
+    let param:u64=parameter_at(&sigs,wrapper,0);
+    let result:u64=sig_field(&sigs,wrapper,5);
+    if sig_field(&sigs,param,5)!=pair_ty||sig_field(&sigs,param,6)!=0||type_kind(&layout,result)!=4||!type_noncopy(&layout,result)||type_lanes(&layout,result)!=2||try_success(&layout,result)!=missing(){return false;}
+    let start:u64=sig_field(&sigs,wrapper,8);let end:u64=sig_field(&sigs,wrapper,9);
+    let open:Token=next(&s,start);if symbol(&s,open)!=123{return false;}
+    match statement(&s,token_span(open).end,end,true){
+        Parsed::Ok(n)=>{let close:Token=next(&s,n.end);return n.kind==42&&symbol(&s,close)==125&&token_span(close).end==end;},
+        Parsed::Err(e)=>{return false;},
+    }
+}
+// Caller remains physically in the root local slots for Ready arms;
+// classify exactly which old values cross into the shared suffix.
+fn graph_caller_shape(s:&Input,layout:&Block,locals:&mut Block,start:u64,end:u64)->u64{
+    let mut row:u64=0;let mut width:u64=0;let mut mask:u64=0;
+    while row<local_count(&locals){
+        let state:u64=local_state(&locals,row);
+        if state==1{
+            if local_mode(&locals,row)!=0{return missing();}
+            let ty:u64=local_type(&locals,row);
+            if local_known(&locals,row){if !virtualize_copy_index(&mut locals,row){return missing();}}
+            else if (ty==1||ty==2)&&local_noncopy(&locals,row)==0&&!graph_copy_live(&s,&locals,row,start,end){if !evict_graph_dead_scalar(&mut locals,row){return missing();}}
+            else{
+                let n:u64=type_lanes(&layout,ty);
+                if n==0||n>16-width||local_index(&locals,row)==missing(){return missing();}
+                let mut i:u64=0;
+                while i<n{
+                    let lane:u64=lane_type(&layout,ty,i);
+                    if lane==127{mask=mask|(1<<(width+i));}else if lane!=126{return missing();}i=i+1;
+                }
+                width=width+n;
+            }
+        }else if state!=0&&state!=2{return missing();}
+        row=row+1;
+    }
+    return width|(mask<<8);
+}
+fn graph_load_caller(layout:&Block,states:&Block,code:&mut Block,frame:u64,shape:u64)->bool{
+    let count:u64=graph_snapshot_count(&states,frame);
+    if count==missing(){return false;}
+    let mut row:u64=0;let mut width:u64=0;let mut mask:u64=0;
+    while row<count{
+        let state:u64=graph_snapshot_field(&states,frame,row,0);
+        if state==1{
+            let ty:u64=graph_snapshot_field(&states,frame,row,3);
+            let index:u64=graph_snapshot_field(&states,frame,row,7);
+            let owned:u64=graph_snapshot_field(&states,frame,row,8);
+            if graph_snapshot_field(&states,frame,row,4)!=0{return false;}
+            if index==missing(){
+                if owned!=0||(ty!=1&&ty!=2){return false;}
+            }else{
+                let n:u64=type_lanes(&layout,ty);
+                if n==0||n>16-width{return false;}
+                let mut i:u64=0;
+                while i<n{
+                    let lane:u64=lane_type(&layout,ty,i);
+                    if lane==127{mask=mask|(1<<(width+i));}else if lane!=126{return false;}
+                    if !local_get(&mut code,index+i){return false;}i=i+1;
+                }
+                width=width+n;
+            }
+        }else if state!=0&&state!=2{return false;}
+        row=row+1;
+    }
+    return (width|(mask<<8))==shape;
+}
+fn graph_callee_return(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&Block,decls:&mut Block,code:&mut Block,wrapper:u64,n:SyntaxNode,frame:u64,shape:u64,resumed:bool,base:u64,ds:u64)->CheckResult{
+    if n.kind!=34||n.aux==0{return bad(2,n.start,n.end);}
+    let ty:u64=sig_field(&sigs,wrapper,5);
+    if !byte(&mut code,65)||!byte(&mut code,0)||!emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,wrapper,base,ds,n.body_start,n.body_end,ty,false){return emit_error(n);}
+    let remaining:OwnerResult=no_live_owned(&locals);if remaining.code!=0{return owner_error(remaining);}
+    if resumed{
+        let mut i:u64=0;
+        while i<(shape&255){if !local_get(&mut code,1+i){return emit_error(n);}i=i+1;}
+    }else if !graph_load_caller(&layout,&states,&mut code,frame,shape){return emit_error(n);}
+    if !byte(&mut code,16)||!uleb(&mut code,callable_count(&sigs))||!byte(&mut code,15){return emit_error(n);}return good(1);
+}
+// Restore caller rows into the actual ordinary suffix parameter layout.
+// Result nominal occupies its full first two lanes; no caller owner is
+// revived from a moved row and no available owner is partially captured.
+fn graph_remap_caller(layout:&Block,locals:&mut Block,decls:&mut Block,result_width:u64,shape:u64,ds:u64)->bool{
+    let mut row:u64=0;let mut width:u64=0;let mut mask:u64=0;
+    while row<local_count(&locals){
+        if local_state(&locals,row)==1{
+            let ty:u64=local_type(&locals,row);let index:u64=local_index(&locals,row);
+            if index==missing(){
+                if !local_known(&locals,row){
+                    if local_noncopy(&locals,row)!=0||(ty!=1&&ty!=2){return false;}
+                    let fresh_index:u64=fresh(&layout,&mut decls,result_width+(shape&255),ds,ty);
+                    if fresh_index==missing()||!remap_graph_index(&mut locals,row,fresh_index){return false;}
+                }
+            }else{
+                let n:u64=type_lanes(&layout,ty);if n==0||n>16-width{return false;}
+                let mut i:u64=0;
+                while i<n{
+                    let lane:u64=lane_type(&layout,ty,i);
+                    if lane==127{mask=mask|(1<<(width+i));}else if lane!=126{return false;}i=i+1;
+                }
+                if !remap_graph_index(&mut locals,row,result_width+width){return false;}
+                width=width+n;
+            }
+        }
+        row=row+1;
+    }
+    return (width|(mask<<8))==shape;
+}
+fn prepare_codrive_match(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,owner:u64,authority:u64,wrapper:u64,split:SyntaxNode,pair_row:u64)->GraphBody{
+    let pair_ty:u64=sig_field(&sigs,authority,5);let result:u64=sig_field(&sigs,wrapper,5);
+    let root_end:u64=sig_field(&sigs,owner,9);
+    let index:u64=local_index(&locals,pair_row);let moved:OwnerResult=use_value(&mut locals,pair_row);
+    if moved.code!=0{return graph_body_error(owner_error(moved));}
+    let shape:u64=graph_caller_shape(&s,&layout,&mut locals,split.end,root_end);
+    if shape==missing()||index==missing(){return graph_bad(11,split.start,split.end);}
+    let caller:OwnerResult=detach_graph_frame(&mut locals,&mut states);
+    if caller.code!=0{return graph_body_error(owner_error(caller));}
+    let param:u64=parameter_at(&sigs,wrapper,0);
+    let pa:u64=sig_field(&sigs,param,3);let pb:u64=sig_field(&sigs,param,4);
+    let bound:OwnerResult=bind_local(&s,&mut locals,pa,pb,pair_ty,0,0,0,index,1);
+    if bound.code!=0{return graph_body_error(owner_error(bound));}
+    let start:u64=sig_field(&sigs,wrapper,8);let end:u64=sig_field(&sigs,wrapper,9);
+    let open:Token=next(&s,start);let mut match_node:SyntaxNode=empty();
+    match statement(&s,token_span(open).end,end,true){Parsed::Ok(n)=>{match_node=n;},Parsed::Err(e)=>{return graph_bad(1,e.start,e.end);},}
+    if match_node.kind!=42{return graph_bad(2,start,end);}
+    let typed:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&locals,wrapper,match_node.name_start,match_node.name_end,0);
+    if typed.code!=0{return graph_body_error(typed);}
+    let ty:u64=typed.value;let count:u64=member_count(&layout,ty);
+    if type_kind(&layout,ty)!=4||!type_noncopy(&layout,ty)||type_lanes(&layout,ty)!=2||count==0||count>64{return graph_bad(5,match_node.start,match_node.end);}
+    let target:u64=fresh(&layout,&mut decls,0,0,ty);
+    if target==missing()||!emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,wrapper,0,0,match_node.name_start,match_node.name_end,ty,false)||!store(&layout,&mut code,target,ty){return graph_bad(101,match_node.start,match_node.end);}
+    let entry:OwnerResult=snapshot(&locals,&mut states);if entry.code!=0{return graph_body_error(owner_error(entry));}
+    let sc:u64=function_scope(&sigs,wrapper);
+    let mut pos:u64=match_node.body_start;let mut seen:u64=0;let mut i:u64=0;
+    let mut pending:u64=missing();let mut pending_split:SyntaxNode=empty();let mut pending_arm:SyntaxNode=empty();
+    if !byte(&mut code,2)||!byte(&mut code,64){return graph_bad(101,start,end);}
+    while i<match_node.count{
+        let restored:OwnerResult=restore_snapshot(&mut locals,&states,entry.value);if restored.code!=0{return graph_body_error(owner_error(restored));}
+        let ns_token:Token=next(&s,pos);let ns:Span=token_span(ns_token);
+        let path:Token=next(&s,ns.end);let variant:Token=next(&s,token_span(path).end);let vs:Span=token_span(variant);
+        if !identity(ns_token)||symbol(&s,path)!=14906||!identity(variant)||vs.end>match_node.body_end||type_lookup(&s,&layout,sc,ns.start,ns.end)!=ty{return graph_bad(5,ns.start,vs.end);}
+        let member:u64=member_lookup(&s,&layout,ty,vs.start,vs.end);
+        if member==0{return graph_bad(4,vs.start,vs.end);}
+        let tag:u64=member_ordinal(&layout,member);let payload:u64=member_type(&layout,member);
+        if tag>=count||(seen&(1<<tag))!=0{return graph_bad(3,vs.start,vs.end);}seen=seen|(1<<tag);
+        // Bounded two-lane owner variants all bind exactly one payload.
+        let after:Token=next(&s,vs.end);
+        if symbol(&s,after)!=40||payload==3||type_lanes(&layout,payload)!=1||!type_noncopy(&layout,payload){return graph_bad(5,vs.start,vs.end);}
+        let name:Token=next(&s,token_span(after).end);let bp:Span=token_span(name);
+        let close:Token=next(&s,bp.end);let arrow:Token=next(&s,token_span(close).end);
+        if !identity(name)||symbol(&s,close)!=41||symbol(&s,arrow)!=15933{return graph_bad(1,bp.start,token_span(arrow).end);}
+        if !local_get(&mut code,target)||!i64_const(&mut code,tag)||!byte(&mut code,81)||!byte(&mut code,4)||!byte(&mut code,64){return graph_bad(101,vs.start,vs.end);}
+        let slot:u64=fresh(&layout,&mut decls,0,0,payload);
+        if slot==missing()||!load(&layout,&mut code,target+1,payload)||!store(&layout,&mut code,slot,payload){return graph_bad(101,bp.start,bp.end);}
+        let bind:OwnerResult=bind_local(&s,&mut locals,bp.start,bp.end,payload,0,0,2,slot,1);
+        if bind.code!=0{return graph_body_error(owner_error(bind));}
+        let mut arm:SyntaxNode=empty();
+        match block(&s,token_span(arrow).end,match_node.body_end){Parsed::Ok(a)=>{arm=a;},Parsed::Err(e)=>{return graph_bad(1,e.start,e.end);},}
+        let brace:Token=next(&s,arm.start);let mut first:SyntaxNode=empty();
+        match statement(&s,token_span(brace).end,arm.end,true){Parsed::Ok(n)=>{first=n;},Parsed::Err(e)=>{return graph_bad(1,e.start,e.end);},}
+        if first.kind==34{
+            let close_arm:Token=next(&s,first.end);
+            if symbol(&s,close_arm)!=125||token_span(close_arm).end!=arm.end{return graph_bad(2,first.start,arm.end);}
+            let r:CheckResult=graph_callee_return(&s,&symbols,&layout,&sigs,&mut locals,&states,&mut decls,&mut code,wrapper,first,caller.value,shape,false,0,0);
+            if r.code!=0{return graph_body_error(r);}
+        }else{
+            if first.kind!=31||pending!=missing()||payload!=pair_ty{return graph_bad(2,first.start,first.end);}
+            let expect:CheckResult=expected_local_type(&s,&layout,&sigs,wrapper,first);
+            if expect.code!=0{return graph_body_error(expect);}
+            if expect.value!=0&&expect.value!=pair_ty{return graph_bad(5,first.start,first.end);}
+            match grouped_expression(&s,first.body_start,first.body_end){
+                Parse::Ok(a)=>{
+                    if a.kind!=7||a.op!=1001{return graph_bad(2,a.start,a.end);}
+                    match grouped_expression(&s,a.left_start,a.left_end){
+                        Parse::Ok(call)=>{
+                            if call.kind!=9||call.arity!=1||function_at(&s,&symbols,&sigs,&locals,wrapper,call.left_start,call.left_end)!=authority{return graph_bad(2,call.start,call.end);}
+                            match expression(&s,call.right_start,1,call.right_end){
+                                Parse::Ok(arg)=>{if arg.kind!=3||find_local(&s,&locals,arg.start,arg.end)!=bind.value{return graph_bad(2,arg.start,arg.end);}},
+                                Parse::Err(e)=>{return graph_bad(1,e.start,e.end);},
+                            }
+                        },
+                        Parse::Err(e)=>{return graph_bad(1,e.start,e.end);},
+                    }
+                },
+                Parse::Err(e)=>{return graph_bad(1,e.start,e.end);},
+            }
+            let transferred:OwnerResult=use_value(&mut locals,bind.value);
+            if transferred.code!=0{return graph_body_error(owner_error(transferred));}
+            // Initial match profile has no additional callee live values:
+            // actual sole input and selected owned payload are both moved.
+            let mut row:u64=0;
+            while row<local_count(&locals){if local_state(&locals,row)!=0&&local_state(&locals,row)!=2{return graph_bad(2,first.start,first.end);}row=row+1;}
+            let saved:OwnerResult=snapshot(&locals,&mut states);if saved.code!=0{return graph_body_error(owner_error(saved));}
+            pending=saved.value;pending_split=first;pending_arm=arm;
+            if !byte(&mut code,65)||!byte(&mut code,1)||!local_get(&mut code,slot)||!graph_load_caller(&layout,&states,&mut code,caller.value,shape)||!byte(&mut code,16)||!uleb(&mut code,sig_field(&sigs,authority,11))||!byte(&mut code,15){return graph_bad(101,first.start,first.end);}
+        }
+        let body_exit:OwnerResult=leave_scope(&mut locals,3);if body_exit.code!=0{return graph_body_error(owner_error(body_exit));}
+        let payload_exit:OwnerResult=leave_scope(&mut locals,2);if payload_exit.code!=0{return graph_body_error(owner_error(payload_exit));}
+        if !byte(&mut code,11){return graph_bad(101,arm.start,arm.end);}
+        let sep:Token=next(&s,arm.end);
+        if symbol(&s,sep)==44{pos=token_span(sep).end;}
+        else if symbol(&s,sep)==125{pos=token_span(sep).start;}
+        else{return graph_bad(1,arm.end,token_span(sep).end);}
+        i=i+1;
+    }
+    let mut expected:u64=18446744073709551615;if count<64{expected=(1<<count)-1;}
+    let close_match:Token=next(&s,pos);
+    if pending==missing()||seen!=expected||symbol(&s,close_match)!=125||token_span(close_match).start!=match_node.body_end{return graph_bad(5,start,end);}
+    if !byte(&mut code,0)||!byte(&mut code,11)||!byte(&mut code,0)||!byte(&mut code,11){return graph_bad(101,start,end);}
+    let first_decl:u64=length(&decls);let first_code:u64=length(&code);
+    let restored:OwnerResult=restore_snapshot(&mut locals,&states,pending);
+    if restored.code!=0{return graph_body_error(owner_error(restored));}
+    let awaited:OwnerResult=bind_local(&s,&mut locals,pending_split.name_start,pending_split.name_end,pair_ty,0,pending_split.aux,3,0,1);
+    if awaited.code!=0{return graph_body_error(owner_error(awaited));}
+    let base:u64=1+(shape&255);
+    pos=pending_split.end;let mut terminal:bool=false;
+    while pos<pending_arm.end{
+        match statement(&s,pos,pending_arm.end,true){
+            Parsed::Ok(n)=>{
+                if n.kind==34{
+                    let close_arm:Token=next(&s,n.end);
+                    if symbol(&s,close_arm)!=125||token_span(close_arm).end!=pending_arm.end{return graph_bad(2,n.start,n.end);}
+                    let r:CheckResult=graph_callee_return(&s,&symbols,&layout,&sigs,&mut locals,&states,&mut decls,&mut code,wrapper,n,caller.value,shape,true,base,first_decl);
+                    if r.code!=0{return graph_body_error(r);}
+                    terminal=true;break;
+                }
+                if n.kind!=31&&n.kind!=32&&n.kind!=33{return graph_bad(2,n.start,n.end);}
+                let r:CheckResult=emit_stmt(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,wrapper,base,first_decl,n,3,0,missing(),false);
+                if r.code!=0{return graph_body_error(r);}
+                if n.end<=pos{return graph_bad(1,pos,pending_arm.end);}pos=n.end;
+            },
+            Parsed::Err(e)=>{return graph_bad(1,e.start,e.end);},
+        }
+    }
+    if !terminal||!byte(&mut code,11){return graph_bad(8,pending_split.start,pending_arm.end);}
+    let cleared:OwnerResult=reset(&mut locals);if cleared.code!=0{return graph_body_error(owner_error(cleared));}
+    let released:OwnerResult=release_snapshot(&mut states,entry.value);if released.code!=0{return graph_body_error(owner_error(released));}
+    let root_restored:OwnerResult=restore_graph_frame(&mut locals,&mut states,caller.value);if root_restored.code!=0{return graph_body_error(owner_error(root_restored));}
+    let suffix_decl:u64=length(&decls);let suffix_code:u64=length(&code);
+    if !graph_remap_caller(&layout,&mut locals,&mut decls,2,shape,suffix_decl){return graph_bad(11,split.start,split.end);}
+    let root_result:OwnerResult=bind_local(&s,&mut locals,split.name_start,split.name_end,result,0,split.aux,1,0,1);
+    if root_result.code!=0{return graph_body_error(owner_error(root_result));}
+    pos=split.end;
+    while pos<root_end{
+        match statement(&s,pos,root_end,true){
+            Parsed::Ok(n)=>{
+                if n.kind==34{
+                    let close_root:Token=next(&s,n.end);
+                    if n.aux==0||symbol(&s,close_root)!=125||token_span(close_root).end!=root_end{return graph_bad(2,n.start,n.end);}
+                    let r:CheckResult=emit_stmt(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,2+(shape&255),suffix_decl,n,1,0,missing(),false);
+                    if r.code!=0{return graph_body_error(r);}
+                    if !byte(&mut code,11){return graph_bad(101,n.start,n.end);}
+                    let finished:OwnerResult=reset(&mut locals);if finished.code!=0{return graph_body_error(owner_error(finished));}
+                    match truncate(&mut states,0){Status::Ok=>{},Status::Err(e)=>{return graph_bad(11,split.start,split.end);},}
+                    if !capture_word(&mut states,suffix_decl)||!capture_word(&mut states,suffix_code){return graph_bad(11,split.start,split.end);}
+                    return GraphBody{code:0,start:0,end:0,width:shape&255,mask:shape>>8,first_decl:first_decl,first_code:first_code,wrapper:wrapper};
+                }
+                if n.kind!=31&&n.kind!=32&&n.kind!=33{return graph_bad(2,n.start,n.end);}
+                let r:CheckResult=emit_stmt(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,2+(shape&255),suffix_decl,n,1,0,missing(),false);
+                if r.code!=0{return graph_body_error(r);}
+                if n.end<=pos{return graph_bad(1,pos,root_end);}pos=n.end;
+            },
+            Parsed::Err(e)=>{return graph_bad(1,e.start,e.end);},
+        }
+    }
+    return graph_bad(8,split.start,root_end);
+}
+
 pub fn prepare_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,owner:u64,authority:u64)->GraphBody{
     let start:u64=sig_field(&sigs,owner,8);let end:u64=sig_field(&sigs,owner,9);
     if length(&locals)!=0||length(&states)!=0||length(&decls)!=0||length(&code)!=0||sig_field(&sigs,owner,7)!=0||sig_field(&sigs,owner,5)!=1||(sig_field(&sigs,owner,6)&2)==0{return graph_bad(2,start,end);}
@@ -1598,7 +1875,7 @@ pub fn prepare_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,l
     if type_kind(&layout,pair_ty)!=2||type_lanes(&layout,pair_ty)!=1{return graph_bad(2,start,end);}
     let open:Token=next(&s,start);if symbol(&s,open)!=123{return graph_bad(1,start,end);}
     let mut pos:u64=token_span(open).end;let mut split:SyntaxNode=empty();let mut pair_row:u64=missing();
-    let mut seen_guard:bool=false;let mut ready_decl:u64=0;let mut ready_code:u64=0;let mut wrapper:u64=missing();
+    let mut seen_guard:bool=false;let mut ready_decl:u64=0;let mut ready_code:u64=0;let mut wrapper:u64=missing();let mut match_mode:bool=false;
     while pos<end{
         match statement(&s,pos,end,true){
             Parsed::Err(e)=>{return graph_bad(1,e.start,e.end);},
@@ -1612,7 +1889,10 @@ pub fn prepare_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,l
                                         if call.kind!=9||call.arity!=1{return graph_bad(2,n.start,n.end);}
                                         let f:u64=function_at(&s,&symbols,&sigs,&locals,owner,call.left_start,call.left_end);
                                         if f!=authority{
-                                            if !graph_tail_wrapper(&s,&symbols,&sigs,f,authority,owner,pair_ty){return graph_bad(2,n.start,n.end);}
+                                            if !graph_tail_wrapper(&s,&symbols,&sigs,f,authority,owner,pair_ty){
+                                                if !graph_match_wrapper(&s,&layout,&sigs,f,owner,pair_ty)||ready_code!=0{return graph_bad(2,n.start,n.end);}
+                                                match_mode=true;
+                                            }
                                             wrapper=f;
                                         }
                                         match expression(&s,call.right_start,1,call.right_end){
@@ -1655,8 +1935,10 @@ pub fn prepare_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,l
     if pair_row==missing(){return graph_bad(2,start,end);}
     let expected:CheckResult=expected_local_type(&s,&layout,&sigs,owner,split);
     if expected.code!=0{return graph_body_error(expected);}
-    if expected.value!=0&&expected.value!=pair_ty{return graph_bad(5,split.start,split.end);}
+    let mut result_ty:u64=pair_ty;if match_mode{result_ty=sig_field(&sigs,wrapper,5);}
+    if expected.value!=0&&expected.value!=result_ty{return graph_bad(5,split.start,split.end);}
     if find_local(&s,&locals,split.name_start,split.name_end)!=missing(){return graph_bad(2,split.start,split.end);}
+    if match_mode{return prepare_codrive_match(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,authority,wrapper,split,pair_row);}
     let pair_index:u64=local_index(&locals,pair_row);
     let moved:OwnerResult=use_value(&mut locals,pair_row);
     if moved.code!=0{return graph_body_error(owner_error(moved));}

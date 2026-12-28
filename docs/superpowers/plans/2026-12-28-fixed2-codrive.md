@@ -445,3 +445,17 @@ problem, not license to force extra frame/yield; design separate.
   Static profile unchanged; independent actual audit and strict focused
   Clippy clean.
 - [x] Independent actual review/full regression/exact native fixedpoint/push.
+
+### R37b actual ordinary native standard async select2 Match
+
+- [x] Actual RED two standard positives fail, historical synchronous2 and
+  bounded source negatives pass. Rust fixture lifetime made explicit.
+- [x] Actual bounded source exhaustive Match/owned Pair/2-lane return,
+  isolated callee all arms, exactly one Pending arm and ordinary suffix,
+  actual same caller continuation from Ready/Refused and physical resume.
+- [x] Actual GREEN5 (new3 plus prior sync2), 2961B standard and 2981B
+  custom reordered Refused, exact marker4 and actual both wake/Ready,
+  timeout/residual ownership/ACK/reap, same-source stage0 oracle and
+  independent raw exact shared suffix; all invalid scope/owner tests.
+  Independent actual review and strict focused Clippy clean.
+- [x] Independent actual review/full regression/exact native fixedpoint/push.
