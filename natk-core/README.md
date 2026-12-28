@@ -2201,3 +2201,43 @@ Verified stage1/2/3 byte-identical 268996 B SHA-256
 Actual Ready tail/import/Bool artifacts (73/83/93 B) return 42.
 All 449 workspace/native tests, fmt/check/strict Clippy and diff
 verification passed.
+
+### Compose proven call results with checked scalar expressions
+
+In ordinary pure lowering, each resolved zero-argument synchronous
+or explicit Ready-await result proved by the previous narrow
+closed-return pass can now be a leaf of the strict scalar
+expression evaluator. This is not general function interpretation:
+callee bodies containing other calls, stateful operations,
+additional statements, or a reachable trap still fail the
+closed-return candidate. Both operands must meet the closedness
+conditions before any short-circuit pruning. Full original
+expression type checking and ordinary/raw emission precede replacing
+the exact fresh instruction suffix with a constant.
+
+Immutable local initialization records that actual checked
+constant result in its lexical binding, and known Boolean
+conditions use it to choose an arm only after the condition and
+both original arms have been independently checked/emitted.
+Mutable bindings and unknown calls never acquire this evidence.
+Finite Pending and backing lowering use the previous scalar
+evaluator; the explicit ordinary-mode flag is now computed from the
+pure registry witness at ordinary body entry. Consequently this
+additional call-result analysis cannot silently change finite
+continuation liveness, host protocol or allocation authority.
+
+Identical source `async fn main()->u64{(await a())*b()}async fn
+a()->u64{6}fn b()->u64{7}` compiled from the previous stage3 and
+current stage1 shrinks from 121 B to 87 B (34 B, 28.1%). Previously
+the caller retained the checked multiplication and its two
+conditional checks even though the individual Calls had been
+removed. Now it contains just `i64.const 42` and End. Both
+independent callees remain defined, both modules validate, and
+both stock Wasmtime executions return 42. Actual backing and
+real Pending fixtures retain their calls, settlement and results.
+
+Verified stage1/2/3 byte-identical 270520 B SHA-256
+0ef59b2ab2c049288b512f69eb7c5e2dae9ab9dca2684a2f65b74479a83a8029;
+65 successful and 32 rejected fixtures repeat across all three.
+All 454 workspace/native tests, fmt/check/strict Clippy and diff
+checks passed.

@@ -82,6 +82,9 @@ use bootstrap::codegen_expr::emit_span;
 use bootstrap::codegen_expr::binding_constant;
 use bootstrap::codegen_expr::known_scalar;
 use bootstrap::codegen_expr::known_scalar_span;
+use bootstrap::codegen_expr::ordinary_known_scalar;
+use bootstrap::codegen_expr::ordinary_known_scalar_span;
+use bootstrap::codegen_expr::pure_callable_registry;
 use bootstrap::codegen_match::emit_match;
 use bootstrap::emitter::local_set;
 use bootstrap::emitter::local_get;
@@ -260,7 +263,10 @@ fn emit_stmt(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block
         // Capture the already checked/evaluated initializer in the old
         // lexical scope before a same-name new binding becomes visible.
         let mut known:ScalarConstant=constant_unknown();
-        if n.aux==0&&(actual.value==1||actual.value==2){known=known_scalar_span(&s,&locals,n.body_start,n.body_end);}
+        if n.aux==0&&(actual.value==1||actual.value==2){
+            if ordinary{known=ordinary_known_scalar_span(&s,&symbols,&layout,&sigs,&locals,owner,n.body_start,n.body_end);}
+            else{known=known_scalar_span(&s,&locals,n.body_start,n.body_end);}
+        }
         let index:u64=fresh(&layout,&mut decls,base,decl_start,actual.value);
         if index==missing()||!store(&layout,&mut code,index,actual.value){return emit_error(n);}
         let nc:u64=noncopy_flag(&layout,actual.value);
@@ -337,7 +343,9 @@ fn emit_stmt(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block
         let mut selected:u64=2;
         match grouped_expression(&s,n.name_start,n.name_end){
             Parse::Ok(c)=>{
-                let v:ScalarConstant=known_scalar(&s,&locals,c);
+                let mut v:ScalarConstant=constant_unknown();
+                if ordinary{v=ordinary_known_scalar(&s,&symbols,&layout,&sigs,&locals,owner,c);}
+                else{v=known_scalar(&s,&locals,c);}
                 if v.ty==2&&v.value<=1{selected=v.value;}
             },
             Parse::Err(e)=>{return bad(1,e.start,e.end);},
@@ -731,7 +739,8 @@ pub fn emit_function_result(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,lo
     let begun:CheckResult=begin_function(&s,&layout,&sigs,&mut locals,&mut states,owner);
     if begun.code!=0{return begun;}
     let start:u64=sig_field(&sigs,owner,8);let end:u64=sig_field(&sigs,owner,9);
-    let r:CheckResult=emit_block(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,begun.value,begin_decl,start,end,1,0,missing(),true,true);
+    let ordinary:bool=pure_callable_registry(&sigs);
+    let r:CheckResult=emit_block(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,begun.value,begin_decl,start,end,1,0,missing(),true,ordinary);
     if r.code!=0{return r;}
     return finish_function(&layout,&sigs,&mut locals,&decls,&mut code,&mut out,owner,begin_decl,begin_code,start,end);
 }
@@ -743,7 +752,8 @@ fn emit_function_result_proofs(s:&Input,symbols:&Block,layout:&Block,sigs:&Block
     if length(&proofs)%6!=0{return bad(11,start,end);}
     let begun:CheckResult=begin_function(&s,&layout,&sigs,&mut locals,&mut states,owner);
     if begun.code!=0{return begun;}
-    let r:CheckResult=emit_proven_root(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut proofs,owner,begun.value,begin_decl,begin_code,start,end,allow_expect,true);
+    let ordinary:bool=pure_callable_registry(&sigs);
+    let r:CheckResult=emit_proven_root(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut proofs,owner,begun.value,begin_decl,begin_code,start,end,allow_expect,ordinary);
     if r.code!=0{return r;}
     return finish_function(&layout,&sigs,&mut locals,&decls,&mut code,&mut out,owner,begin_decl,begin_code,start,end);
 }

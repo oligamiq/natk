@@ -254,7 +254,7 @@ pub fn known_scalar_span(s:&Input,locals:&Block,a:u64,b:u64)->ScalarConstant{
 // finding a primitive before that witness excludes the backing profile.
 // Stop at that first witness instead of counting every signature on each
 // zero-argument call in the compiler itself.
-fn pure_callable_registry(sigs:&Block)->bool{
+pub fn pure_callable_registry(sigs:&Block)->bool{
     let mut i:u64=0;
     while i<signature_count(&sigs){
         if sig_field(&sigs,i,0)==1{
@@ -324,14 +324,66 @@ fn closed_ready_await(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&
         Parse::Err(e)=>{return constant_unknown();},
     }
 }
+// Ordinary pure bodies may compose the previously proved closed callable
+// leaves with strict scalar trees. Keep the finite/continuation known-tree
+// API unchanged: this traversal is explicitly selected by the ordinary
+// body context. A nonclosed or trapping call is never a closed leaf, even
+// if a surrounding logical expression could avoid its selected execution.
+fn ordinary_known_tree_span(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&Block,owner:u64,a:u64,b:u64)->KnownTree{
+    match expression(&s,a,1,b){
+        Parse::Ok(n)=>{
+            if n.start!=a||n.end!=b{return unknown_tree();}
+            return ordinary_known_tree(&s,&symbols,&layout,&sigs,&locals,owner,n);
+        },
+        Parse::Err(e)=>{return unknown_tree();},
+    }
+}
+fn ordinary_known_tree(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&Block,owner:u64,n:ExprNode)->KnownTree{
+    if n.kind==1||n.kind==3||n.kind==4{return known_tree(&s,&locals,n);}
+    if n.kind==6{return ordinary_known_tree_span(&s,&symbols,&layout,&sigs,&locals,owner,n.left_start,n.left_end);}
+    if n.kind==9||(n.kind==7&&n.op==1001){
+        // Resolve the actual typed scalar leaf first. The closed-return
+        // helper checks exact arity, callable flags, source body, and pure
+        // registry independently; no result is taken from a mere signature.
+        let t:CheckResult=typed(&s,&symbols,&layout,&sigs,&locals,owner,n,0);
+        if t.code!=0||(t.value!=1&&t.value!=2){return unknown_tree();}
+        let mut v:ScalarConstant=constant_unknown();
+        if n.kind==9{v=closed_zero_arg_call(&s,&symbols,&layout,&sigs,&locals,owner,n,t.value);}
+        else{v=closed_ready_await(&s,&symbols,&layout,&sigs,&locals,owner,n,t.value);}
+        if v.ty==0{return unknown_tree();}
+        return closed_tree(v);
+    }
+    if n.kind!=7&&n.kind!=8{return unknown_tree();}
+    if n.kind==7&&n.op!=45&&n.op!=33&&n.op!=126{return unknown_tree();}
+    let a:KnownTree=ordinary_known_tree_span(&s,&symbols,&layout,&sigs,&locals,owner,n.left_start,n.left_end);
+    if a.closed==0{return unknown_tree();}
+    let lhs:ScalarConstant=ScalarConstant{ty:a.ty,value:a.value};
+    if n.kind==7{return closed_tree(constant_unary(n.op,lhs));}
+    let b:KnownTree=ordinary_known_tree_span(&s,&symbols,&layout,&sigs,&locals,owner,n.right_start,n.right_end);
+    if b.closed==0{return unknown_tree();}
+    let rhs:ScalarConstant=ScalarConstant{ty:b.ty,value:b.value};
+    let decisive:ScalarConstant=constant_decisive(n.op,lhs);
+    if decisive.ty!=0{return closed_tree(decisive);}
+    return closed_tree(constant_binary(n.op,lhs,rhs));
+}
+pub fn ordinary_known_scalar(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&Block,owner:u64,n:ExprNode)->ScalarConstant{
+    let v:KnownTree=ordinary_known_tree(&s,&symbols,&layout,&sigs,&locals,owner,n);
+    if v.closed==0{return constant_unknown();}
+    return ScalarConstant{ty:v.ty,value:v.value};
+}
+pub fn ordinary_known_scalar_span(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&Block,owner:u64,a:u64,b:u64)->ScalarConstant{
+    let v:KnownTree=ordinary_known_tree_span(&s,&symbols,&layout,&sigs,&locals,owner,a,b);
+    if v.closed==0{return constant_unknown();}
+    return ScalarConstant{ty:v.ty,value:v.value};
+}
 pub fn emit_expr(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,decls:&mut Block,out:&mut Block,owner:u64,base:u64,start:u64,n:ExprNode,expected:u64,ordinary:bool)->bool{
     let t:CheckResult=typed(&s,&symbols,&layout,&sigs,&locals,owner,n,expected);
     if t.code!=0{return false;}
     let ty:u64=t.value;
     if (ty==1||ty==2)&&(n.kind==7||n.kind==8||n.kind==9){
         let mut candidate:ScalarConstant=constant_unknown();
-        if n.kind==9{candidate=closed_zero_arg_call(&s,&symbols,&layout,&sigs,&locals,owner,n,ty);}
-        else if ordinary&&n.kind==7&&n.op==1001{candidate=closed_ready_await(&s,&symbols,&layout,&sigs,&locals,owner,n,ty);}
+        if ordinary{candidate=ordinary_known_scalar(&s,&symbols,&layout,&sigs,&locals,owner,n);}
+        else if n.kind==9{candidate=closed_zero_arg_call(&s,&symbols,&layout,&sigs,&locals,owner,n,ty);}
         else{candidate=known_scalar(&s,&locals,n);}
         if candidate.ty==ty{
             let before_code:u64=length(&out);let before_decls:u64=length(&decls);
