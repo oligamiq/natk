@@ -3745,3 +3745,297 @@ async fn main()->u64{
     assert_eq!(v, Value::U64(1042));
     assert_eq!(r.guest_resume_calls, 0);
 }
+// Append after existing Co-Drive source tests; modules registered in STANDARD_MODULES.
+fn r18_fair_source_prefix() -> String {
+    let sample = standard_async_select_match(true, true);
+    let (prefix, _) = sample.split_once("async fn main()->u64{").unwrap();
+    format!(
+        "{prefix}{}",
+        r#"
+use std::task::select2_fair::FairCursor;
+use std::task::select2_fair::FairStep;
+use std::task::select2_fair::new_fair_cursor;
+use std::task::select2_fair::finish_fair_cursor;
+use std::task::select2_fair::select_fair_begin as begin;
+use std::task::select2_fair::select_fair_wait as finish_fair;
+use std::task::test::test_release_pair;
+fn r18_tagged(s:SelectStep)->u64{
+    match s{
+        SelectStep::Left(w)=>{return 10000+settle_winner(w);},
+        SelectStep::Right(w)=>{return settle_winner(w);},
+        SelectStep::NeedWait(p)=>{return 20000+pending(p);},
+        SelectStep::Refused(p)=>{return 30000+pending(p);},
+    }
+}
+fn r18_pair(pool:&mut TestPool,pending:bool)->TestPair{
+    let a:TestOp=acquire_op(&mut pool,pending,42);
+    let b:TestOp=acquire_op(&mut pool,pending,99);
+    return pair(a,b);
+}
+fn r18_confirmed(pool:&mut TestPool)->TestPair{
+    let mut p:TestPair=r18_pair(&mut pool,true);
+    advance_pair(&mut p,false);advance_pair(&mut p,true);
+    test_release_pair(&mut p,false);test_release_pair(&mut p,true);
+    return p;
+}
+"#
+    )
+}
+#[test]
+fn fair_cursor_reused_rotates_both_cold_and_preconfirmed_parked_ties() {
+    for (make, expected, workers) in [
+        ("r18_pair(&mut pool,false)", 111519, 0),
+        ("r18_confirmed(&mut pool)", 101551, 4),
+    ] {
+        let source = format!(
+            "{}{}",
+            r18_fair_source_prefix(),
+            r#"
+fn main()->u64{
+    let mut pool:TestPool=acquire_pool();
+    let mut c:FairCursor=new_fair_cursor();
+    let p:TestPair=MAKE;
+    let s:FairStep=begin(p,&mut c);
+    let first:u64=r18_tagged(finish_fair(s));
+    let q:TestPair=MAKE;
+    let t:FairStep=begin(q,&mut c);
+    let second:u64=r18_tagged(finish_fair(t));
+    return first*10+second+finish_fair_cursor(c)+finish(pool);
+}
+"#
+            .replace("MAKE", make)
+        );
+        // Sync source has no reachable async host authority despite the
+        // shared prefix's unused import; remove that explicit import.
+        let source = source.replace("use std::task::test_async::wait_owned_pair;", "");
+        let a = compile(&source).unwrap();
+        let raw = load_bootstrap_artifact(a.wasm().to_vec()).unwrap();
+        for artifact in [&a, &raw] {
+            let (v, r) = execute_with_codrive_report(artifact, 3_000_000).unwrap();
+            assert_eq!(v, Value::U64(expected));
+            assert_eq!(
+                (r.workers_started, r.registrations, r.guest_resume_calls),
+                (workers, 0, 0)
+            );
+        }
+    }
+}
+fn r18_actual_async_source() -> String {
+    format!(
+        "{}{}",
+        r18_fair_source_prefix(),
+        r#"
+use std::task::select2_fair_async::select_fair as drive_fair;
+async fn main()->u64{
+    let mut pool:TestPool=acquire_pool();
+    let mut c:FairCursor=new_fair_cursor();
+    let cold:TestPair=r18_pair(&mut pool,false);
+    let first:FairStep=begin(cold,&mut c);
+    let result1:u64=r18_tagged(finish_fair(first));
+    let both:TestPair=r18_pair(&mut pool,true);
+    let second:FairStep=begin(both,&mut c);
+    let result2:SelectStep=await drive_fair(second);
+    return result1*10+r18_tagged(result2)+finish_fair_cursor(c)+finish(pool);
+}
+"#
+    )
+}
+#[test]
+fn fair_cursor_and_priority_survive_actual_async_wait_no_automatic_loser_cancel() {
+    use natk_core::codrive::TestWake::{Left, Right};
+    let source = r18_actual_async_source();
+    let a = compile(&source).unwrap();
+    let raw = load_bootstrap_artifact(a.wasm().to_vec()).unwrap();
+    for artifact in [&a, &raw] {
+        for (wake, expected) in [(Left, 121462), (Right, 111519)] {
+            let (v, r) =
+                natk_core::execute_with_codrive_wakes(artifact, 3_000_000, vec![wake]).unwrap();
+            assert_eq!(v, Value::U64(expected));
+            assert_eq!(
+                (
+                    r.registrations,
+                    r.guest_resume_calls,
+                    r.workers_started,
+                    r.stop_requests,
+                    r.settled
+                ),
+                (1, 1, 2, 1, 2)
+            );
+        }
+    }
+    // The only cursor is moved at explicit finish; duplication is rejected.
+    let bad = source.replace(
+        "let cold:TestPair=",
+        "let duplicate:FairCursor=c;let cold:TestPair=",
+    );
+    assert_ne!(source, bad);
+    assert!(compile(&bad).is_err());
+    let bad = source.replace(
+        "let result2:SelectStep=await drive_fair(second);",
+        "let duplicate:FairStep=second;let result2:SelectStep=await drive_fair(second);",
+    );
+    assert_ne!(source, bad);
+    assert!(compile(&bad).is_err());
+}
+#[test]
+fn fair_timeout_returns_pair_for_explicit_settlement_and_keeps_rotated_cursor() {
+    // The bounded test host's actual watchdog wait has no scheduled event.
+    // Timeout is not completion; explicitly settle both still-owned children.
+    let source = r18_actual_async_source();
+    let a = compile(&source).unwrap();
+    let (v, r) = execute_with_codrive_report(&a, 3_000_000).unwrap();
+    assert_eq!(v, Value::U64(132420)); // first 11042*10 + NeedWait 20000 + two cancelled 2000
+    assert_eq!(
+        (
+            r.registrations,
+            r.guest_resume_calls,
+            r.workers_started,
+            r.stop_requests,
+            r.settled
+        ),
+        (1, 1, 2, 2, 2)
+    );
+}
+
+#[test]
+fn fair_pending_ticket_rechecks_preconfirmed_tie_without_guest_resume() {
+    let helper = r#"
+fn r18_confirm_ticket(step:FairStep)->FairStep{
+    match step{
+        FairStep::Left(w)=>{return FairStep::Left(w);},
+        FairStep::Right(w)=>{return FairStep::Right(w);},
+        FairStep::Refused(p)=>{return FairStep::Refused(p);},
+        FairStep::NeedWaitLeft(p)=>{
+            let mut pair:TestPair=p;
+            test_release_pair(&mut pair,false);test_release_pair(&mut pair,true);
+            test_terminal_pair(&mut pair,false);test_terminal_pair(&mut pair,true);
+            return FairStep::NeedWaitLeft(pair);
+        },
+        FairStep::NeedWaitRight(p)=>{
+            let mut pair:TestPair=p;
+            test_release_pair(&mut pair,false);test_release_pair(&mut pair,true);
+            test_terminal_pair(&mut pair,false);test_terminal_pair(&mut pair,true);
+            return FairStep::NeedWaitRight(pair);
+        },
+    }
+}
+"#;
+    for right in [false, true] {
+        let mut source = r18_actual_async_source()
+            .replace(
+                "async fn main()->u64{",
+                &format!("{helper}\nasync fn main()->u64{{"),
+            )
+            .replace(
+                "await drive_fair(second)",
+                "await drive_fair(r18_confirm_ticket(second))",
+            );
+        if !right {
+            source=source.replace("let result1:u64=r18_tagged(finish_fair(first));","let result1:u64=r18_tagged(finish_fair(first));let extra:TestPair=r18_pair(&mut pool,false);let extra_step:FairStep=begin(extra,&mut c);let ignored:u64=r18_tagged(finish_fair(extra_step));");
+        }
+        let a = compile(&source).unwrap();
+        let raw = load_bootstrap_artifact(a.wasm().to_vec()).unwrap();
+        for artifact in [&a, &raw] {
+            let (v, r) = execute_with_codrive_report(artifact, 3_000_000).unwrap();
+            // left: cursor is rotated three times, right: twice.
+            assert_eq!(v, Value::U64(if right { 110561 } else { 120562 }));
+            assert_eq!(
+                (
+                    r.registrations,
+                    r.guest_resume_calls,
+                    r.workers_started,
+                    r.stop_requests,
+                    r.settled
+                ),
+                (0, 0, 2, 0, 2)
+            );
+        }
+    }
+}
+
+#[test]
+fn fair_refused_tag_is_accountable_and_preconfirmed_nonpreferred_side_wins() {
+    let source = format!(
+        "{}{}",
+        r18_fair_source_prefix(),
+        r#"
+fn main()->u64{
+    let mut pool:TestPool=acquire_pool();
+    let mut c:FairCursor=new_fair_cursor();
+    let cold:TestPair=r18_pair(&mut pool,false);
+    let first:FairStep=begin(cold,&mut c);
+    let a:u64=r18_tagged(finish_fair(first));
+    // Right is now preferred. Previously confirmed left has to win;
+    // right remains cold and need not start a worker.
+    let mut p:TestPair=r18_pair(&mut pool,true);
+    advance_pair(&mut p,false);test_release_pair(&mut p,false);
+    let second:FairStep=begin(p,&mut c);
+    let b:u64=r18_tagged(finish_fair(second));
+    // Synthetic typed Refused tag, NOT an injected host failure. Observe
+    // that finish_fair merely returns the pair, and explicitly settle it.
+    let q:TestPair=r18_confirmed(&mut pool);
+    let refused:FairStep=FairStep::Refused(q);
+    let z:u64=r18_tagged(finish_fair(refused));
+    return a+b+z+finish_fair_cursor(c)+finish(pool);
+}
+"#
+    )
+    .replace("use std::task::test_async::wait_owned_pair;", "");
+    let a = compile(&source).unwrap();
+    let (v, r) = execute_with_codrive_report(&a, 3_000_000).unwrap();
+    assert_eq!(v, Value::U64(52225));
+    assert_eq!(
+        (
+            r.registrations,
+            r.guest_resume_calls,
+            r.workers_started,
+            r.stop_requests,
+            r.settled
+        ),
+        (0, 0, 3, 0, 3)
+    );
+}
+
+#[test]
+fn fair_known_nominal_ready_removes_both_pending_paths_after_source_check() {
+    // Directly construct the nominal FairStep from a real winner; this
+    // proves the known-discriminant case, NOT mutable cursor begin facts.
+    for right in [false, true] {
+        let side = if right { "Right" } else { "Left" };
+        let source = format!(
+            "{}{}",
+            r18_fair_source_prefix(),
+            r#"
+use std::task::select2_fair_async::select_fair as drive_fair;
+async fn main()->u64{
+    let mut pool:TestPool=acquire_pool();
+    let mut p:TestPair=r18_pair(&mut pool,false);
+    advance_pair(&mut p,RIGHT);
+    let winner:TestWinner=finish_pair(p,RIGHT);
+    let ticket:FairStep=FairStep::SIDE(winner);
+    let result:SelectStep=await drive_fair(ticket);
+    return r18_tagged(result)+finish(pool);
+}
+"#
+            .replace("RIGHT", &right.to_string())
+            .replace("SIDE", side)
+        );
+        let annotated = source.replace(
+            "async fn main",
+            "#[require(async_save,async_restore,async_state_transition)]async fn main",
+        );
+        let a = compile(&annotated).unwrap();
+        assert_eq!(a.wasm(), compile(&source).unwrap().wasm());
+        assert_eq!(r13_graph_shape(a.wasm()), (0, 1));
+        assert!(a.optimization_report().iter().all(|e|e.status==natk_core::OptimizationStatus::Verified && e.module_wide_proof));
+        let raw = load_bootstrap_artifact(a.wasm().to_vec()).unwrap();
+        for artifact in [&a, &raw] {
+            let (v, r) = execute_with_codrive_report(artifact, 3_000_000).unwrap();
+            assert_eq!(v, Value::U64(if right { 1099 } else { 11042 }));
+            assert_eq!(
+                (r.registrations, r.guest_resume_calls, r.workers_started),
+                (0, 0, 0)
+            );
+        }
+    }
+}

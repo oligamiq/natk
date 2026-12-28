@@ -2942,3 +2942,55 @@ flag, exactly one actual resume. Its compile-known cold Ready proof removes
 the entire graph, result1042/zero resume. This targeted dispatch correction
 preserves the canonical finite fact path rather than broadening arbitrary
 unsupported source control.
+
+### Explicit ordinary fair selection cursor
+
+R18 adds a separate ordinary source policy on the existing fixed-two test
+provider, leaving default `std::task::select2{,_async}` left-biased and
+unchanged. `std::task::select2_fair` supplies `FairCursor` (nonCopy owned
+nominal), `new_fair_cursor`, `select_fair_begin(pair,&mut cursor)`,
+`select_fair_wait(step)` and `finish_fair_cursor`. The begin reserves and
+rotates the caller's reusable cursor once per logical selection (initially
+left, then right), regardless of outcome. The owned `FairStep` retains
+winner+live residual or the entire pair with priority-specific Pending
+variant; one confirmed completion wins regardless of preference, both
+confirmed choose the reserved side, preferred cold Ready leaves the other
+cold. No loser is automatically cancelled. Refused returns the actual pair;
+watchdog timeout returns the still-owned pair and ends this logical attempt,
+with cursor already rotated and separately caller-owned.
+
+`std::task::select2_fair_async::select_fair(step)` is an ordinary source
+async function, not a compiler spelling or new host primitive. Its two
+Pending arms carry the reserved priority through actual `wait_owned_pair`,
+re-observes actual readiness before any marker (a delayed ticket may already
+be Ready), otherwise genuinely awaits and uses that same priority on resumed
+tie; no second rotation or borrowed
+async cursor is introduced. The cursor remains a live nonCopy caller owner
+across the physical edge if needed. This is a bounded two-stage test
+provider API, not ratification of a general `select_fair` signature or
+scheduler. Arbitrary cursor payload is normalized by the implementation's
+zero/nonzero rotation; `new_fair_cursor` provides the ordinary initial state.
+
+Actual reused cursor cold pairs3517B, encoded result111519 (left then right),
+zero workers/registrations/resumes; preconfirmed parked ties3513B result
+101551, four workers/settlements, zero waits/stops. Actual dynamic fair
+async4628B: right wake result111519, left (nonpreferred sole confirmed)
+121462, one registration/guest resume, two workers/settlements, loser stop
+only from explicit caller settlement. Delayed ticket preconfirmed both re-observes and selects the original
+reserved Left/Right (results120562/110561), zero registrations **and zero
+guest resumes**, two settlements, zero stops. Before this recheck it
+unnecessarily physically resumed once; actual test reproduced and corrected.
+Actual watchdog no scheduled wake returns owned pair; caller explicitly
+stops/settles both, result132420, one registration/resume and two stop/settle.
+Preconfirmed sole nonpreferred side wins without starting cold other;
+synthetic typed Refused forwarding is tested with real pair ownership but
+is not an injected host refusal. Duplicate cursor or ticket ownership fails.
+
+Explicit known FairStep::Left/Right from a real obtained winner emits3496B
+with no graph/marker/resume, results11042/1099 respectively, no workers,
+all three hard guest-state proof requirements Verified from final bytes,
+annotations identical. Dynamic fair source retains actual graph markers;
+mutable cursor and opaque host state are not falsely assumed Ready. Source
+and loaded raw artifacts agree. Structural MustSettle/TaskHandle/parent
+cancellation, general logical timeout policies and production/native/WASI
+fair selection remain separate implementation dependencies.

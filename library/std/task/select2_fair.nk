@@ -1,0 +1,86 @@
+// Bounded fixed-two policy with caller-owned explicit rotation. Separate
+// from the default left-first selector, no new provider capability.
+use std::task::test::TestPair;
+use std::task::test::TestWinner;
+use std::task::test::advance_pair;
+use std::task::test::observe_pair;
+use std::task::test::finish_pair;
+use std::task::test::wait_pair;
+use std::task::select2::SelectStep;
+
+#[noncopy]pub enum FairCursor{Next(u64)}
+#[noncopy]pub enum FairStep{Left(TestWinner),Right(TestWinner),Refused(TestPair),NeedWaitLeft(TestPair),NeedWaitRight(TestPair)}
+pub fn new_fair_cursor()->FairCursor{return FairCursor::Next(0);}
+fn reserve_fair_turn(c:&mut FairCursor)->bool{
+    if c.payload==0{c.payload=1;return false;}
+    c.payload=0;return true;
+}
+pub fn finish_fair_cursor(c:FairCursor)->u64{
+    match c{FairCursor::Next(n)=>{return n;},}
+}
+
+// Low-level explicit policy: a caller may retain the chosen priority
+// across re-observations or retries without doing another cursor reserve.
+pub fn choose_fair_observed(pair:TestPair,mask:u64,right:bool)->SelectStep{
+    if right{
+        if (mask&2)==2{return SelectStep::Right(finish_pair(pair,true));}
+        if (mask&1)==1{return SelectStep::Left(finish_pair(pair,false));}
+    }else{
+        if (mask&1)==1{return SelectStep::Left(finish_pair(pair,false));}
+        if (mask&2)==2{return SelectStep::Right(finish_pair(pair,true));}
+    }
+    return SelectStep::NeedWait(pair);
+}
+pub fn select2_priority_step(p:TestPair,right:bool)->SelectStep{
+    let mut pair:TestPair=p;
+    let before:u64=observe_pair(&mut pair);
+    if before!=0{return choose_fair_observed(pair,before,right);}
+    let preferred:u64=advance_pair(&mut pair,right);
+    if preferred==1{
+        if right{return SelectStep::Right(finish_pair(pair,true));}
+        return SelectStep::Left(finish_pair(pair,false));
+    }
+    if preferred==3{return SelectStep::Refused(pair);}
+    let between:u64=observe_pair(&mut pair);
+    if between!=0{return choose_fair_observed(pair,between,right);}
+    let other:u64=advance_pair(&mut pair,right==false);
+    let mask:u64=observe_pair(&mut pair);
+    if mask!=0{return choose_fair_observed(pair,mask,right);}
+    if other==3{return SelectStep::Refused(pair);}
+    return SelectStep::NeedWait(pair);
+}
+// Reserve once per logical invocation. The returned noncopy step owns
+// both the outcome/pair and its chosen pending priority.
+pub fn select_fair_begin(p:TestPair,c:&mut FairCursor)->FairStep{
+    let right:bool=reserve_fair_turn(&mut c);
+    match select2_priority_step(p,right){
+        SelectStep::Left(w)=>{return FairStep::Left(w);},
+        SelectStep::Right(w)=>{return FairStep::Right(w);},
+        SelectStep::Refused(p)=>{return FairStep::Refused(p);},
+        SelectStep::NeedWait(p)=>{
+            if right{return FairStep::NeedWaitRight(p);}
+            return FairStep::NeedWaitLeft(p);
+        },
+    }
+}
+pub fn select_fair_wait(step:FairStep)->SelectStep{
+    match step{
+        FairStep::Left(w)=>{return SelectStep::Left(w);},
+        FairStep::Right(w)=>{return SelectStep::Right(w);},
+        FairStep::Refused(p)=>{return SelectStep::Refused(p);},
+        FairStep::NeedWaitLeft(p)=>{
+            let mut pair:TestPair=p;
+            let before:u64=observe_pair(&mut pair);
+            if before!=0{return choose_fair_observed(pair,before,false);}
+            let mask:u64=wait_pair(&mut pair);
+            return choose_fair_observed(pair,mask,false);
+        },
+        FairStep::NeedWaitRight(p)=>{
+            let mut pair:TestPair=p;
+            let before:u64=observe_pair(&mut pair);
+            if before!=0{return choose_fair_observed(pair,before,true);}
+            let mask:u64=wait_pair(&mut pair);
+            return choose_fair_observed(pair,mask,true);
+        },
+    }
+}

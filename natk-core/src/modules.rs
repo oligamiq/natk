@@ -22,6 +22,14 @@ pub const STANDARD_MODULES: &[SourceModule<'static>] = &[
         source: include_str!("../../library/std/task/select2_async.nk"),
     },
     SourceModule {
+        path: "std::task::select2_fair",
+        source: include_str!("../../library/std/task/select2_fair.nk"),
+    },
+    SourceModule {
+        path: "std::task::select2_fair_async",
+        source: include_str!("../../library/std/task/select2_fair_async.nk"),
+    },
+    SourceModule {
         path: "std::task::select2",
         source: include_str!("../../library/std/task/select2.nk"),
     },

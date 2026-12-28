@@ -146,3 +146,18 @@ problem, not license to force extra frame/yield; design separate.
 - [x] Independent audit no accepted miscompile; targeted legacy dispatch
   false-negative canonical Pending→terminal resumed branch RED/GREEN.
   Exact first-edge union and later branch-local lane schemas asserted.
+
+### R18 ordinary explicit fair cursor
+
+- [x] RED missing actual standard fair modules (six tests).
+- [x] Separate ordinary sync cursor/begin/wait and async finish policy;
+  cursor rotated once, priority-specific owned Pending ticket, no new host
+  primitive, default left policy unchanged and no automatic loser stop.
+- [x] Focused six fair tests + prior lib/raw/source and strict clippy; actual
+  final bytes/counters, both actual preconfirmed resumed tie priorities,
+  sole nonpreferred completion, watchdog residual and explicit accounting.
+- [x] Independent review/full regression/exact native fixedpoint/push.
+- [x] Independent audit reproduced delayed Pending fair ticket's avoidable
+  physical resume after both outcomes preconfirmed (RED 1 vs expected0).
+  Ordinary re-observation before marker fixes zero-resume actual Ready,
+  genuine pending fairness unchanged; sync counterpart skips needless wait.

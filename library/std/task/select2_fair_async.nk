@@ -1,0 +1,37 @@
+// Ordinary explicit async finish. No cursor borrow spans an await;
+// the owned pending variant carries exactly the reserved priority. Recheck
+// actual readiness before any marker: a delayed ticket may now be Ready,
+// and must not manufacture a guest suspension.
+use std::task::test::TestPair;
+use std::task::test::observe_pair;
+use std::task::test_async::wait_owned_pair;
+use std::task::select2::SelectStep;
+use std::task::select2_fair::FairStep;
+use std::task::select2_fair::choose_fair_observed;
+pub async fn select_fair(step:FairStep)->SelectStep{
+    match step{
+        FairStep::Left(w)=>{return SelectStep::Left(w);},
+        FairStep::Right(w)=>{return SelectStep::Right(w);},
+        FairStep::Refused(p)=>{return SelectStep::Refused(p);},
+        FairStep::NeedWaitLeft(p)=>{
+            let mut pair:TestPair=p;
+            let before:u64=observe_pair(&mut pair);
+            if before!=0{return choose_fair_observed(pair,before,false);}
+            else{
+                let mut resumed:TestPair=await wait_owned_pair(pair);
+                let mask:u64=observe_pair(&mut resumed);
+                return choose_fair_observed(resumed,mask,false);
+            }
+        },
+        FairStep::NeedWaitRight(p)=>{
+            let mut pair:TestPair=p;
+            let before:u64=observe_pair(&mut pair);
+            if before!=0{return choose_fair_observed(pair,before,true);}
+            else{
+                let mut resumed:TestPair=await wait_owned_pair(pair);
+                let mask:u64=observe_pair(&mut resumed);
+                return choose_fair_observed(resumed,mask,true);
+            }
+        },
+    }
+}
