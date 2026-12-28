@@ -1113,6 +1113,9 @@ fn graph_imports(b:&Block,t:Section,sec:Section)->GraphImports{
     while i<count.value{
         let mut graph_end:u64=codrive_name_parts(&b,p,sec.end,"natk.codrive.","test.graph.v1");
         let mut protected:bool=false;let mut deadline:bool=false;
+        // Exact independent singular namespace. Same scalar frame width
+        // as ordinary graph, but no appended reason and no Pair authority.
+        if graph_end==missing(){graph_end=codrive_name_parts(&b,p,sec.end,"natk.codrive.","test.op_graph.v1");}
         if graph_end==missing(){
             graph_end=protected_graph_name(&b,p,sec.end,"test.parent_");protected=graph_end!=missing();
         }

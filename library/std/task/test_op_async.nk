@@ -1,0 +1,7 @@
+// Explicit single-interest bounded test provider, not a TaskHandle API.
+// Op must be parked at the physical boundary. The same owner is returned;
+// a watchdog observation can leave it live and not yet ready. The caller
+// must explicitly observe/take or arrange cooperative stop and settlement.
+use std::task::test::TestOp;
+#[host(op_wait_async)]
+pub extern async fn wait_owned_op(o:TestOp)->TestOp;

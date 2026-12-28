@@ -296,9 +296,11 @@ fn emit_header_mode(s:&Input,layout:&Block,sigs:&Block,out:&mut Block,graph:bool
     if length(&out)!=0||width>16||(mask>>width)!=0{return false;}
     let mut extra:u64=0;if graph{extra=1;}
     let authority:u64=codrive_graph_authority(&sigs);
-    let protected:bool=graph&&authority!=missing()&&record_field(&sigs,authority,10)>=36;
-    let deadline:bool=graph&&authority!=missing()&&record_field(&sigs,authority,10)==37;
-    if protected&&(wrapper!=missing()||shared){return false;}
+    let mode:u64=record_field(&sigs,authority,10);
+    let protected:bool=graph&&(mode==36||mode==37);
+    let deadline:bool=graph&&mode==37;
+    let singular:bool=graph&&mode==38;
+    if (protected||singular)&&(wrapper!=missing()||shared){return false;}
     if shared{if !graph||wrapper==missing(){return false;}extra=2;}
     let count:u64=callable_count(&sigs);
     let imports:u64=host_count(&sigs);
@@ -358,7 +360,8 @@ fn emit_header_mode(s:&Input,layout:&Block,sigs:&Block,out:&mut Block,graph:bool
                 let primitive:u64=record_field(&sigs,i,10);
                 if primitive!=0{
                     if graph&&primitive>=35{
-                        if primitive==37{if !emit_protected_graph_name(&mut out,"test.deadline_"){return false;}}
+                        if primitive==38{if !emit_name_parts(&mut out,"natk.codrive.","test.op_graph.v1"){return false;}}
+                        else if primitive==37{if !emit_protected_graph_name(&mut out,"test.deadline_"){return false;}}
                         else if primitive==36{if !emit_protected_graph_name(&mut out,"test.parent_"){return false;}}
                         else if !emit_name_parts(&mut out,"natk.codrive.","test.graph.v1"){return false;}
                         if !emit_name(&mut out,"edge_0"){return false;}
@@ -1699,7 +1702,9 @@ fn emit_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&
 // authority omitted. Original source symbol/function ordinals stay stable;
 // physical type/function indexes shift past the omitted import.
 fn emit_header_omitting_graph(s:&Input,layout:&Block,sigs:&Block,out:&mut Block,authority:u64,wrapper:u64,ordinary_suffix:bool,width:u64,mask:u64)->bool{
-    if length(&out)!=0||record_field(&sigs,authority,0)!=1||record_field(&sigs,authority,10)!=35{return false;}
+    let mode:u64=record_field(&sigs,authority,10);
+    if length(&out)!=0||record_field(&sigs,authority,0)!=1||(mode!=35&&mode!=38){return false;}
+    if mode==38&&(wrapper!=missing()||ordinary_suffix){return false;}
     let count:u64=callable_count(&sigs);let imports:u64=host_count(&sigs);
     let removed:u64=record_field(&sigs,authority,11);let main:u64=main_index(&s,&sigs);
     if count<=imports||imports<19||removed>=imports||main<imports||main>=count||!magic(&mut out){return false;}

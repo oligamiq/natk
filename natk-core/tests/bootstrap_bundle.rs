@@ -8846,3 +8846,472 @@ fn native_codrive_actual_standard_fair_two_edge_verifier_checks_physical_module(
     wasmparser::Validator::new().validate_all(&bad).unwrap();
     assert!(!r31_prove(&verifier, &bad));
 }
+// R45b actual stage1 native single-interest source. Explicit source
+// owner settlement; no generic TaskHandle or stage0 source claim.
+const R45B_OP: &str = include_str!("../../library/std/task/test_op_async.nk");
+fn r45b_modules(op: &str) -> [(&str, &str); 2] {
+    [
+        ("std::task::test", R30_STD_TEST),
+        ("std::task::test_op_async", op),
+    ]
+}
+fn r45b_source(pending: bool, preconfirmed: bool, timeout_residual: bool) -> String {
+    let source = r32_direct_source(true);
+    let (prefix, _) = source.split_once("async fn main()->u64{").unwrap();
+    let prefix = prefix.replace(
+        "use std::task::test_async::wait_owned_pair as wait_owned;",
+        "",
+    );
+    format!(
+        r#"{prefix}
+use std::task::test::advance;
+use std::task::test::test_release;
+use std::task::test_op_async::wait_owned_op as wait_op;
+fn finish_waited(o:TestOp)->u64{{
+    let mut o:TestOp=o;
+    if observe(&mut o){{return 10000+code(take(o));}}
+    test_release(&mut o);
+    observe(&mut o);
+    return 20000+code(take(o));
+}}
+async fn main()->u64{{
+    let mut pool:TestPool=open_owner();
+    let mut o:TestOp=create_owner(&mut pool,{pending},42);
+    let status:u64=advance(&mut o);
+    let ready:bool=observe(&mut o);
+    if ready{{return code(take(o))+finish_bucket(pool);}}
+    let saved:u64=status+7;
+    let flag:bool=status==2;
+    {}
+    let returned:TestOp=await wait_op(o);
+    return {}+finish_bucket(pool)+adjust(saved,flag);
+}}"#,
+        if preconfirmed {
+            "test_release(&mut o);"
+        } else {
+            ""
+        },
+        if timeout_residual {
+            "finish_waited(returned)"
+        } else {
+            "code(take(returned))"
+        }
+    )
+}
+fn r45b_shape(bytes: &[u8], frame: &[wasmparser::ValType]) {
+    use wasmparser::{
+        Operator, Parser, Payload, TypeRef,
+        ValType::{I32, I64},
+    };
+    let mut types = Vec::new();
+    let mut functions = Vec::new();
+    let mut imported = 0usize;
+    let (mut edge, mut root, mut resume) = (None, None, None);
+    let mut physical = 0usize;
+    let mut marker_calls = 0;
+    let mut export_count = 0;
+    for p in Parser::new(0).parse_all(bytes) {
+        match p.unwrap() {
+            Payload::TypeSection(s) => {
+                types.extend(s.into_iter_err_on_gc_types().map(Result::unwrap))
+            }
+            Payload::ImportSection(s) => {
+                for i in s.into_imports() {
+                    let i = i.unwrap();
+                    let TypeRef::Func(t) = i.ty else {
+                        panic!("nonfunction import")
+                    };
+                    assert_eq!(t as usize, imported);
+                    if i.module == "natk.codrive.test.op_graph.v1" {
+                        assert_eq!(i.name, "edge_0");
+                        assert!(edge.replace(imported).is_none());
+                    } else {
+                        assert_eq!(i.module, "natk.codrive.test.v1");
+                    }
+                    assert!(!matches!(i.name, "op_wait_async" | "pair_wait_async"));
+                    functions.push(t);
+                    imported += 1;
+                }
+            }
+            Payload::FunctionSection(s) => {
+                for f in s {
+                    let f = f.unwrap();
+                    assert_eq!(f as usize, functions.len());
+                    functions.push(f);
+                }
+            }
+            Payload::ExportSection(s) => {
+                for e in s {
+                    let e = e.unwrap();
+                    export_count += 1;
+                    match e.name {
+                        "_start" => root = Some(e.index as usize),
+                        "__natk_resume" => resume = Some(e.index as usize),
+                        _ => panic!("extra export"),
+                    }
+                }
+            }
+            Payload::CodeSectionEntry(b) => {
+                let idx = imported + physical;
+                physical += 1;
+                let ops = b
+                    .get_operators_reader()
+                    .unwrap()
+                    .into_iter()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap();
+                for (j, op) in ops.iter().enumerate() {
+                    if let Operator::Call { function_index } = op {
+                        let callee = Some(*function_index as usize);
+                        assert!(callee != root && callee != resume);
+                        if callee == edge {
+                            assert_eq!(Some(idx), root);
+                            assert!(matches!(ops[j + 1], Operator::Return));
+                            marker_calls += 1;
+                        }
+                    }
+                }
+            }
+            Payload::Version { .. } | Payload::CodeSectionStart { .. } | Payload::End(_) => {}
+            _ => panic!("hidden state/section"),
+        }
+    }
+    assert_eq!(imported, 20);
+    assert_eq!(export_count, 2);
+    assert_eq!(marker_calls, 1);
+    let sig = |f: usize| &types[functions[f] as usize];
+    let root = sig(root.unwrap());
+    assert!(root.params().is_empty());
+    assert_eq!(root.results(), [I32, I64]);
+    let marker = sig(edge.unwrap());
+    assert_eq!(marker.params(), frame);
+    assert_eq!(marker.results(), [I64]);
+    let resume = sig(resume.unwrap());
+    assert_eq!(resume.params(), frame);
+    assert_eq!(resume.results(), [I32, I64]);
+}
+fn r45b_publish(c: &Artifact, source: &str, op: &str, frame: &[wasmparser::ValType]) -> Artifact {
+    let (status, bytes) = output(c, framed(source, &r45b_modules(op)));
+    assert_eq!(status, Value::U64(0), "{source}");
+    let bytes = bytes.unwrap();
+    r45b_shape(&bytes, frame);
+    natk_core::load_bootstrap_artifact(bytes).unwrap()
+}
+#[test]
+fn selfhost_codrive_single_owned_op_real_wake_preconfirmed_ready_and_timeout_residual() {
+    use natk_core::codrive::{OpWake, TestWake};
+    use wasmparser::ValType::{I32, I64};
+    let c = compiler();
+    let frame = [I64, I64, I64, I32]; // op,pool,saved,flag
+    let a = r45b_publish(&c, &r45b_source(true, false, false), R45B_OP, &frame);
+    let (v, r) =
+        natk_core::execute_with_codrive_op_wakes(&a, 3_000_000, [OpWake::Release]).unwrap();
+    assert_eq!(v, Value::U64(51));
+    assert_eq!(
+        (
+            r.pending,
+            r.workers_started,
+            r.registrations,
+            r.resumes,
+            r.stop_requests,
+            r.settled,
+            r.guest_start_returns,
+            r.guest_resume_calls
+        ),
+        (1, 1, 1, 1, 0, 1, 1, 1)
+    );
+    assert!(execute(&a, 3_000_000).is_err());
+    assert!(natk_core::execute_with_codrive_report(&a, 3_000_000).is_err());
+    assert!(natk_core::execute_with_codrive_wake(&a, 3_000_000, TestWake::Left).is_err());
+    assert!(natk_core::execute_with_codrive_parent_events(&a, 3_000_000, []).is_err());
+    assert!(natk_core::execute_with_codrive_deadline_wakes(&a, 3_000_000, []).is_err());
+    let a = r45b_publish(&c, &r45b_source(true, true, false), R45B_OP, &frame);
+    let (v, r) = natk_core::execute_with_codrive_op_wakes(&a, 3_000_000, []).unwrap();
+    assert_eq!(v, Value::U64(51));
+    assert_eq!(
+        (
+            r.workers_started,
+            r.registrations,
+            r.stop_requests,
+            r.settled,
+            r.guest_start_returns,
+            r.guest_resume_calls
+        ),
+        (1, 0, 0, 1, 1, 1)
+    );
+    let a = r45b_publish(&c, &r45b_source(false, false, false), R45B_OP, &frame);
+    let (v, r) =
+        natk_core::execute_with_codrive_op_wakes(&a, 3_000_000, [OpWake::Release]).unwrap();
+    assert_eq!(v, Value::U64(42));
+    assert_eq!(
+        (
+            r.workers_started,
+            r.registrations,
+            r.stop_requests,
+            r.settled,
+            r.guest_start_returns,
+            r.guest_resume_calls
+        ),
+        (0, 0, 0, 0, 1, 0)
+    );
+    // Actual timeout yields still-live owner. The source helper checks
+    // observe and releases only after resumption; distinct result tag.
+    let a = r45b_publish(&c, &r45b_source(true, false, true), R45B_OP, &frame);
+    let before = std::time::Instant::now();
+    let (v, r) = natk_core::execute_with_codrive_op_wakes(&a, 3_000_000, []).unwrap();
+    assert!(before.elapsed() >= std::time::Duration::from_secs(5));
+    assert_eq!(v, Value::U64(20051));
+    assert_eq!(
+        (
+            r.workers_started,
+            r.registrations,
+            r.stop_requests,
+            r.settled,
+            r.guest_resume_calls
+        ),
+        (1, 1, 0, 1, 1)
+    );
+}
+#[test]
+fn selfhost_codrive_single_op_static_guard_strips_actual_boundary_and_keeps_source_checks() {
+    use natk_core::codrive::OpWake;
+    let c = compiler();
+    let modules = r45b_modules(R45B_OP);
+    for pending in [false, true] {
+        let source = r45b_source(pending, false, false).replace(
+            "if ready{return code(take(o))+finish_bucket(pool);}",
+            "let terminal:bool=true;if terminal{return settle_op(o)+finish_bucket(pool);}",
+        );
+        let a = r34_ordinary(&c, &source, &modules, true);
+        let (v, r) = natk_core::execute_with_codrive_report(&a, 3_000_000).unwrap();
+        assert_eq!(v, Value::U64(if pending { 1000 } else { 42 }));
+        let workers = u64::from(pending);
+        assert_eq!(
+            (
+                r.workers_started,
+                r.registrations,
+                r.stop_requests,
+                r.settled,
+                r.guest_start_returns,
+                r.guest_resume_calls
+            ),
+            (workers, 0, workers, workers, 0, 0)
+        );
+        assert!(
+            natk_core::execute_with_codrive_op_wakes(&a, 3_000_000, [OpWake::Release]).is_err()
+        );
+        let hard = r35_annotate(
+            &source,
+            "#[require(async_save,async_restore,async_state_transition)]",
+        );
+        let (status, bytes, rows) = r35_diag(&c, &hard, &modules);
+        assert_eq!(status, Value::U64(0));
+        assert!(rows.is_none());
+        assert_eq!(bytes.unwrap().as_slice(), a.wasm());
+        r35_reject(
+            &c,
+            &r35_annotate(&source, "#[require(no_suspend)]"),
+            &modules,
+            Some(107),
+        );
+        for bad in [
+            source.replace(
+                "code(take(returned))+finish_bucket(pool)",
+                "code(take(o))+finish_bucket(pool)",
+            ),
+            source.replace(
+                "code(take(returned))+finish_bucket(pool)",
+                "finish_bucket(pool)",
+            ),
+            source.replace(
+                "let returned:TestOp=await wait_op(o);",
+                "let returned:TestPair=await wait_op(o);",
+            ),
+        ] {
+            assert_ne!(bad, source);
+            r35_reject(&c, &bad, &modules, None);
+        }
+    }
+}
+#[test]
+fn selfhost_codrive_single_op_full_owner_frame_and_actual_proof() {
+    use natk_core::codrive::OpWake;
+    use wasmparser::ValType::{I32, I64};
+    let c = compiler();
+    let source=r45b_source(true,false,false).replace("async fn main()->u64{",r#"
+#[noncopy]enum OInner{Empty,Held(u64)}
+#[noncopy]enum OOuter{Empty,Held(OInner)}
+fn eat_inner(o:OInner)->u64{match o{OInner::Empty=>{return 0;},OInner::Held(n)=>{return n;},}}
+fn eat_outer(o:OOuter)->u64{match o{OOuter::Empty=>{return 0;},OOuter::Held(n)=>{return eat_inner(n);},}}
+async fn main()->u64{"#).replace("let returned:TestOp=await wait_op(o);","let carry:OOuter=OOuter::Held(OInner::Held(5));let returned:TestOp=await wait_op(o);").replace("adjust(saved,flag);","adjust(saved,flag)+eat_outer(carry);");
+    let a = r45b_publish(&c, &source, R45B_OP, &[I64, I64, I64, I32, I64, I64, I64]);
+    let (v, r) =
+        natk_core::execute_with_codrive_op_wakes(&a, 3_000_000, [OpWake::Release]).unwrap();
+    assert_eq!(v, Value::U64(56));
+    assert_eq!(
+        (r.workers_started, r.settled, r.guest_resume_calls),
+        (1, 1, 1)
+    );
+    let attr = "#[expect(async_save,async_restore,async_state_transition,no_suspend,no_alloc)]";
+    let annotated = r35_annotate(&source, attr);
+    let modules = r45b_modules(R45B_OP);
+    let (status, bytes, rows) = r35_diag(&c, &annotated, &modules);
+    assert_eq!(status, Value::U64(0));
+    assert_eq!(bytes.unwrap().as_slice(), a.wasm());
+    assert_eq!(
+        rows.unwrap(),
+        r35_rows(
+            &annotated,
+            &modules,
+            &[(attr, &[(4, 107), (8, 106), (16, 106), (32, 106), (64, 106)])]
+        )
+    );
+    r35_reject(
+        &c,
+        &r35_annotate(&source, "#[require(async_restore)]"),
+        &modules,
+        Some(106),
+    );
+    r35_reject(&c, &source.replace("+eat_outer(carry)", ""), &modules, None);
+}
+#[test]
+fn selfhost_codrive_single_op_rejects_wrong_role_scope_owner_and_extra_boundary() {
+    let c = compiler();
+    let source = r45b_source(true, false, false);
+    let modules = r45b_modules(R45B_OP);
+    for op in [
+        R45B_OP.replace("TestOp", "TestPair"),
+        R45B_OP.replace("o:TestOp", "o:&mut TestOp"),
+        R45B_OP.replace("->TestOp;", "->u64;"),
+        R45B_OP.replace("extern async fn", "extern fn"),
+        R45B_OP.replace("op_wait_async", "op_wait_asyn"),
+    ] {
+        assert_ne!(op, R45B_OP);
+        r35_reject(&c, &source, &r45b_modules(&op), None);
+    }
+    for s in [
+        source.replace(
+            "let returned:TestOp=await wait_op(o);",
+            "let copied:TestOp=o;let returned:TestOp=await wait_op(o);",
+        ),
+        source.replace(
+            "code(take(returned))+finish_bucket(pool)",
+            "code(take(o))+finish_bucket(pool)",
+        ),
+        source.replace(
+            "code(take(returned))+finish_bucket(pool)",
+            "finish_bucket(pool)",
+        ),
+        source.replace(
+            "code(take(returned))+finish_bucket(pool)",
+            "code(take(returned))",
+        ),
+        source.replace("await wait_op(o)", "await wait_op(&mut o)"),
+        source.replace("await wait_op(o)", "wait_op(o)"),
+        source.replace(
+            "let returned:TestOp=await wait_op(o);",
+            "let wait_op:u64=9;let returned:TestOp=await wait_op(o);",
+        ),
+        source
+            .replace(
+                "let returned:TestOp=await wait_op(o);",
+                "let returned:TestOp=await wait_op(o);let second:TestOp=await wait_op(returned);",
+            )
+            .replace("take(returned)", "take(second)"),
+        source
+            .replace(
+                "async fn main()->u64{",
+                "async fn relay(o:TestOp)->TestOp{return await wait_op(o);}async fn main()->u64{",
+            )
+            .replace(
+                "let returned:TestOp=await wait_op(o);",
+                "let returned:TestOp=await relay(o);",
+            ),
+    ] {
+        assert_ne!(s, source);
+        r35_reject(&c, &s, &modules, None);
+    }
+    let mixed = format!("use std::task::test_async::wait_owned_pair;{source}");
+    let modules = [
+        ("std::task::test", R30_STD_TEST),
+        ("std::task::test_op_async", R45B_OP),
+        ("std::task::test_async", R32_ASYNC),
+    ];
+    r35_reject(&c, &mixed, &modules, None);
+}
+#[test]
+fn native_codrive_single_op_graph_verifier_uses_exact_namespace_and_actual_return() {
+    use wasmparser::{
+        Operator, Parser, Payload,
+        ValType::{I32, I64},
+        Validator,
+    };
+    let c = compiler();
+    let a = r45b_publish(
+        &c,
+        &r45b_source(true, false, false),
+        R45B_OP,
+        &[I64, I64, I64, I32],
+    );
+    let verifier = natk_pending_verifier(
+        &VERIFY_PENDING
+            .replace("::pending_test_wasm;", "::codrive_graph_wasm;")
+            .replace("pending_test_wasm(&b)", "codrive_graph_wasm(&b)"),
+    );
+    assert!(r31_prove(&verifier, a.wasm()));
+    let mut bad = a.wasm().to_vec();
+    let pos = bad
+        .windows(b"test.op_graph.v1".len())
+        .position(|w| w == b"test.op_graph.v1")
+        .unwrap();
+    bad[pos + 6] = b'x';
+    Validator::new().validate_all(&bad).unwrap();
+    assert!(!r31_prove(&verifier, &bad));
+    let mut imported = 0u32;
+    let mut edge = None;
+    let mut physical = 0u32;
+    let mut root = None;
+    let mut bad = None;
+    for p in Parser::new(0).parse_all(a.wasm()) {
+        match p.unwrap() {
+            Payload::ImportSection(s) => {
+                for i in s.into_imports() {
+                    let i = i.unwrap();
+                    if i.module == "natk.codrive.test.op_graph.v1" {
+                        edge = Some(imported);
+                    }
+                    imported += 1;
+                }
+            }
+            Payload::ExportSection(s) => {
+                for e in s {
+                    let e = e.unwrap();
+                    if e.name == "_start" {
+                        root = Some(e.index);
+                    }
+                }
+            }
+            Payload::CodeSectionEntry(b) => {
+                if Some(imported + physical) == root {
+                    let mut reader = b.get_operators_reader().unwrap();
+                    while !reader.eof() {
+                        if let Operator::Call { function_index } = reader.read().unwrap()
+                            && Some(function_index) == edge
+                        {
+                            let end = reader.original_position();
+                            assert_eq!(a.wasm()[end], 15);
+                            let mut bytes = a.wasm().to_vec();
+                            bytes[end] = 1;
+                            bad = Some(bytes);
+                        }
+                    }
+                }
+                physical += 1;
+            }
+            _ => {}
+        }
+    }
+    let bad = bad.unwrap();
+    Validator::new().validate_all(&bad).unwrap();
+    assert!(!r31_prove(&verifier, &bad));
+}

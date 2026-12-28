@@ -3812,3 +3812,21 @@ one worker/one registration/one resume/one reap, full 16 capture lanes,
 real five-second watchdog and two private state/driver tests pass;
 legacy Pair runtime diagnostics and graphs remain unchanged. This
 milestone is raw runtime only; native source singular authority follows.
+
+### Actual native typed singular Op authority (R45b)
+
+Native selfhost now accepts exact source authority ID38 in
+std::task::test_op_async, with actual by-value validated Op role (not
+any same-width opaque Pair). One direct root owned Op await uses the
+new raw op-only runner, strict distinct physical profile and same
+complete typed capture/reap discipline. Actual source explicit take
+after real single wake returns51, one worker/registration/resume/reap;
+preconfirmed51 has no registration, cold Ready42 zero workers and
+physical resume. Actual 5s watchdog residual explicitly observed/
+released/reaped by source yields20051, no fabricated stop/permit.
+Strict earlier source-known terminal guard fully checks dead authority
+and source then strips actual graph to ordinary2215B, state absence
+Verified, opaque host suspend/allocation Unknown. Complete nested owner
+capture and actual proof, wrong role/capability/mixed/extra/named/lost
+owner and valid-Core wrong marker Return rejected. Stage0 source
+singular authority and generic TaskHandle are not claimed by this slice.

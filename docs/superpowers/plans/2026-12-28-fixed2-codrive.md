@@ -602,3 +602,16 @@ problem, not license to force extra frame/yield; design separate.
   frame capacity and malformed negative; independent actual audit and
   strict workspace Clippy clean.
 - [x] Independent actual review/full regression/exact native fixedpoint/push.
+
+### R45b native typed singular Op semantic dependency
+
+- [x] Actual RED four native source/physical verifier positives, invalid
+  role/scope/owner group passes.
+- [x] Exact validated ID38 typed Op by-value one direct root scope, genuine
+  raw op runner, complete typed frames and explicit source reap.
+- [x] Actual GREEN5 real one wake51/preconfirmed51/cold Ready42/
+  watchdog residual20051 after explicit source reap, static ordinary2215B
+  actual dead source checks, complete nested owner/proof/invalid authority
+  and independent valid-Core graph verifier. Independent actual audit,
+  strict focused Clippy after test-only scanner style.
+- [x] Independent actual review/full regression/exact native fixedpoint/push.

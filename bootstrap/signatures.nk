@@ -120,7 +120,7 @@ pub fn primitive_name_head(id:u64)->str16{
     if id==27{return "op_stop";}if id==28{return "pool_close";}
     if id==29{return "test_pair_";}if id==30{return "test_op_release";}
     if id==31{return "test_pair_";}if id==32{return "pair_stop";}if id==33{return "test_op_terminal";}
-    if id==34{return "pair_wait";}if id==35{return "pair_wait_async";}if id==36{return "pair_wait_parent";}if id==37{return "pair_wait_";}return "";
+    if id==34{return "pair_wait";}if id==35{return "pair_wait_async";}if id==36{return "pair_wait_parent";}if id==37{return "pair_wait_";}if id==38{return "op_wait_async";}return "";
 }
 pub fn primitive_name_tail(id:u64)->str16{
     if id==22{return "completion";}if id==23{return "loser";}
@@ -150,7 +150,7 @@ fn host_id(s:&Input,n:SyntaxNode)->u64{
     let rb:Token=next(&s,token_span(rp).end);if symbol(&s,rb)!=93{return 0;}
     let after:Token=next(&s,token_span(rb).end);if symbol(&s,after)==35{return 0;}
     let mut id:u64=1;
-    while id<=37{if word_parts(&s,p.start,p.end,primitive_name_head(id),primitive_name_tail(id)){if ((n.aux&2)!=0)!=(id>=35){return 0;}return id;}id=id+1;}
+    while id<=38{if word_parts(&s,p.start,p.end,primitive_name_head(id),primitive_name_tail(id)){if ((n.aux&2)!=0)!=(id>=35){return 0;}return id;}id=id+1;}
     return 0;
 }
 fn ty_at(s:&Input,types:&Block,scope:u64,at:u64,limit:u64,reference:bool)->ParsedType{
@@ -297,6 +297,8 @@ fn codrive_valid(s:&Input,types:&Block,t:&Block,id:u64,pool:u64,op:u64,pair_role
     if prim==35{return count==1&&param(&t,id,0,pair_role,0)&&r==pair_role;}
     if prim==36{return count==1&&param(&t,id,0,pair_role,0)&&protected_result(&s,&types,r,pair_role,false);}
     if prim==37{return count==3&&param(&t,id,0,pair_role,0)&&param(&t,id,1,1,0)&&param(&t,id,2,2,0)&&protected_result(&s,&types,r,pair_role,true);}
+    // Single actual operation, not a Pair represented by the same i64.
+    if prim==38{return count==1&&param(&t,id,0,op,0)&&r==op;}
     if prim==32{return count==2&&param(&t,id,0,pair_role,2)&&param(&t,id,1,2,0)&&r==3;}
     return false;
 }
@@ -309,7 +311,7 @@ fn check_hosts(s:&Input,types:&Block,t:&mut Block)->SignatureResult{
             let prim:u64=record_field(&t,i,10);
             if prim!=0{
                 let a:u64=record_field(&t,i,3);let b:u64=record_field(&t,i,4);
-                if prim>37{return bad(5,a,b);}
+                if prim>38{return bad(5,a,b);}
                 let bit:u64=1<<(prim-1);
                 if (mask&bit)!=0{return bad(5,a,b);}
                 mask=mask|bit;
@@ -344,7 +346,8 @@ fn check_hosts(s:&Input,types:&Block,t:&mut Block)->SignatureResult{
     if codrive{
         // IDs 16..33 all required; optional synchronous pair_wait at 34.
         // Never mix the actual test capability with any previous backing.
-        if (mask&32767)!=0||((mask>>15)&262143)!=262143||((mask>>34)&7)==3||((mask>>34)&7)>=5{return bad(5,0,0);}
+        let async_modes:u64=(mask>>34)&15;
+        if (mask&32767)!=0||((mask>>15)&262143)!=262143||(async_modes!=0&&async_modes!=1&&async_modes!=2&&async_modes!=4&&async_modes!=8){return bad(5,0,0);}
         if pool==0||op==0||pair_role==0||winner==0||completion==0{return bad(6,0,0);}
         if pool==op||pool==pair_role||pool==winner||op==pair_role||op==winner||pair_role==winner{return bad(6,0,0);}
     }

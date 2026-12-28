@@ -1951,8 +1951,10 @@ fn prepare_codrive_match(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,local
 pub fn prepare_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,owner:u64,authority:u64)->GraphBody{
     let start:u64=sig_field(&sigs,owner,8);let end:u64=sig_field(&sigs,owner,9);
     if length(&locals)!=0||length(&states)!=0||length(&decls)!=0||length(&code)!=0||sig_field(&sigs,owner,7)!=0||sig_field(&sigs,owner,5)!=1||(sig_field(&sigs,owner,6)&2)==0{return graph_bad(2,start,end);}
-    let protected:bool=sig_field(&sigs,authority,10)>=36;
-    let deadline:bool=sig_field(&sigs,authority,10)==37;
+    let authority_kind:u64=sig_field(&sigs,authority,10);
+    let protected:bool=authority_kind==36||authority_kind==37;
+    let deadline:bool=authority_kind==37;
+    let singular:bool=authority_kind==38;
     let param:u64=parameter_at(&sigs,authority,0);
     let pair_ty:u64=sig_field(&sigs,param,5);
     let authority_result:u64=sig_field(&sigs,authority,5);
@@ -1977,7 +1979,7 @@ pub fn prepare_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,l
                                         if call.kind!=9||call.arity!=arity{return graph_bad(2,n.start,n.end);}
                                         let f:u64=function_at(&s,&symbols,&sigs,&locals,owner,call.left_start,call.left_end);
                                         if f!=authority{
-                                            if protected{return graph_bad(2,n.start,n.end);}
+                                            if protected||singular{return graph_bad(2,n.start,n.end);}
                                             if !graph_tail_wrapper(&s,&symbols,&sigs,f,authority,owner,pair_ty){
                                                 if graph_match_wrapper(&s,&layout,&sigs,f,owner,pair_ty){match_mode=true;}
                                                 else if graph_nominal_wrapper(&s,&layout,&sigs,f,owner){nominal_mode=true;}
