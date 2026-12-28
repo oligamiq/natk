@@ -202,6 +202,9 @@ impl Artifact {
     pub fn wasm(&self) -> &[u8] {
         &self.wasm
     }
+    pub fn requires_codrive_test(&self) -> bool {
+        self.host == HostKind::CoDriveTest
+    }
     pub fn requires_input(&self) -> bool {
         self.host.input()
     }
@@ -474,6 +477,9 @@ struct Body<'src, 'sig> {
     // identities. Specialized Pending emitters keep their explicit
     // continuation-local provenance and do not use this separate pass.
     folded_scalars: Option<HashMap<u32, optimization::Constant>>,
+    // Lexically unique immutable nominal discriminants. Payloads are never
+    // folded, copied, or inferred from opaque host results.
+    folded_nominals: Option<HashMap<u32, (ScalarType, usize)>>,
     unresolved_pending: Vec<(usize, Span)>,
     code: Vec<I<'static>>,
     origins: Vec<usize>,
@@ -505,6 +511,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
             ready_functions: None,
             allow_closed_sync_calls: false,
             folded_scalars: None,
+            folded_nominals: None,
             unresolved_pending: Vec::new(),
             code: Vec::new(),
             origins: Vec::new(),
@@ -849,6 +856,80 @@ impl<'src, 'sig> Body<'src, 'sig> {
         .then_some(value)
     }
 
+    fn nominal_constructor_tag(&self, node: &Spanned<Expr<'src>>) -> Option<(ScalarType, usize)> {
+        let (namespace, name, args) = match &ungroup(node).value {
+            Expr::Path { namespace, name } => (*namespace, name, &[][..]),
+            Expr::Call { callee, arguments } => match &ungroup(callee).value {
+                Expr::Path { namespace, name } => (*namespace, name, arguments.as_slice()),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let (ty, tag, payload) = self.enum_variant(namespace, name.value, node.span).ok()?;
+        if args.len() != usize::from(payload != ScalarType::Unit) {
+            return None;
+        }
+        Some((ty, tag))
+    }
+    fn nominal_candidate(&self, node: &Spanned<Expr<'src>>) -> Option<(ScalarType, usize)> {
+        let known = self.folded_nominals.as_ref()?;
+        if let Expr::Name(name) = ungroup(node).value {
+            let b = self.lookup(name, node.span).ok()?;
+            if b.mutable || b.moved || b.borrowed.is_some() {
+                return None;
+            }
+            return known.get(&b.index).copied().filter(|(ty, _)| *ty == b.ty);
+        }
+        if let Some(tag) = self.nominal_constructor_tag(node) {
+            return Some(tag);
+        }
+        let Expr::Call { callee, .. } = &ungroup(node).value else {
+            return None;
+        };
+        let Expr::Name(callee) = ungroup(callee).value else {
+            return None;
+        };
+        // Ordinary direct constructor wrapper only. The call and every
+        // payload evaluation still execute. No host contract or function
+        // name is recognized; complete source type/owner checking remains.
+        let f = *self.ready_functions?.get(callee)?;
+        if f.is_async {
+            return None;
+        }
+        let body = &f.body.value;
+        let value = match (body.statements.as_slice(), body.tail.as_deref()) {
+            ([stmt], None) => match &stmt.value {
+                Statement::Return(Some(value)) => value,
+                _ => return None,
+            },
+            ([], Some(value)) => value,
+            _ => return None,
+        };
+        // A simple payload expression cannot early-return another enum
+        // via Try/await/hidden control effects. More general callee facts
+        // are deliberately Unknown for this first specialization.
+        if let Expr::Call { arguments, .. } = &ungroup(value).value {
+            if !arguments.iter().all(|arg| {
+                matches!(
+                    ungroup(arg).value,
+                    Expr::Name(_)
+                        | Expr::Number(_)
+                        | Expr::Bool(_)
+                        | Expr::StringLiteral(_)
+                        | Expr::Path { .. }
+                )
+            }) {
+                return None;
+            }
+        } else if !matches!(ungroup(value).value, Expr::Path { .. }) {
+            return None;
+        }
+        let tag = self.nominal_constructor_tag(value)?;
+        if self.signatures.get(callee)?.result != tag.0 {
+            return None;
+        }
+        Some(tag)
+    }
     fn closed_call_candidate(&self, node: &Spanned<Expr<'src>>) -> Option<optimization::Constant> {
         // Only the ordinary import-free profile enables this proof. The
         // existing broader Ready interpreter remains a separate fallback.
@@ -1371,6 +1452,11 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 value,
             } => {
                 let expected = ty.as_ref().map(|t| scalar(t, self.enums)).transpose()?;
+                let nominal = if !*mutable {
+                    self.nominal_candidate(value)
+                } else {
+                    None
+                };
                 let actual = self.expr(value, expected)?;
                 if actual == ScalarType::Unit {
                     return fail(value.span, "unit cannot be stored in this scalar subset");
@@ -1402,6 +1488,12 @@ impl<'src, 'sig> Body<'src, 'sig> {
                     && let Some(known) = &mut self.folded_scalars
                 {
                     known.insert(binding.index, value);
+                }
+                if let Some((ty, tag)) = nominal
+                    && ty == actual
+                    && let Some(known) = &mut self.folded_nominals
+                {
+                    known.insert(binding.index, (ty, tag));
                 }
             }
             Statement::Assign { target, value } => {
@@ -1475,7 +1567,9 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 return Ok(true);
             }
             Statement::Match { value, arms } => {
+                let nominal = self.nominal_candidate(value);
                 let ty = self.expr(value, None)?;
+                let selected = nominal.filter(|(t, _)| *t == ty).map(|(_, tag)| tag);
                 let Some(id) = ty.enum_id() else {
                     return fail(value.span, "match requires a nominal enum");
                 };
@@ -1485,6 +1579,8 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 let count = self.enums[id as usize].variants.len();
                 let local = self.fresh_local(ty);
                 self.store(local, ty);
+                let prefix_end = self.code.len();
+                let mut selected_arm = None;
                 let mut seen = vec![false; count];
                 let mut terminates = true;
                 for arm in arms {
@@ -1507,6 +1603,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
                     self.push(I::I64Const(tag as i64));
                     self.push(I::I64Eq);
                     self.push(I::If(BlockType::Empty));
+                    let arm_start = self.code.len();
                     self.depth += 1;
                     self.scopes.push(HashMap::new());
                     if let Some(name) = &arm.binding {
@@ -1530,6 +1627,10 @@ impl<'src, 'sig> Body<'src, 'sig> {
                     // hidden discard when the arm falls through.
                     self.finish_scope(arm.body.span)?;
                     self.scopes.pop();
+                    if selected == Some(tag) {
+                        selected_arm =
+                            Some((arm_start..self.code.len(), self.scopes.clone(), returned));
+                    }
                     if returned {
                         terminal = Some(self.scopes.clone());
                     } else {
@@ -1546,6 +1647,22 @@ impl<'src, 'sig> Body<'src, 'sig> {
                     return fail(span, "non-exhaustive match");
                 }
                 self.scopes = reachable.or(terminal).unwrap_or(entry);
+                if let Some((range, state, returned)) = selected_arm {
+                    // Preserve scrutinee evaluation and its payload owner
+                    // transfer, and keep one unconditional control block for
+                    // original nested branch depths. All source arms were
+                    // type/owner checked; dead bodies and comparisons vanish.
+                    let chosen_origins: Vec<_> = self.origins.drain(range.clone()).collect();
+                    let chosen_code: Vec<_> = self.code.drain(range).collect();
+                    self.code.truncate(prefix_end);
+                    self.origins.truncate(prefix_end);
+                    self.push(I::Block(BlockType::Empty));
+                    self.code.extend(chosen_code);
+                    self.origins.extend(chosen_origins);
+                    self.push(I::End);
+                    self.scopes = state;
+                    return Ok(returned);
+                }
                 return Ok(terminates);
             }
             Statement::Block(block) => return self.block(block, None),
@@ -1718,10 +1835,12 @@ fn lower_function<'src, 'sig>(
     enums: &'sig [EnumDef<'src>],
     ready_functions: &'sig HashMap<&'src str, &'sig Function<'src>>,
     allow_closed_sync_calls: bool,
+    fold_nominal_matches: bool,
 ) -> CResult<(wasm_encoder::Function, optimization::Trace<'src>)> {
     let sig = &signatures[function.name.value];
     let mut body = Body::new(signatures, enums, Some(sig.result));
     body.folded_scalars = Some(HashMap::new());
+    body.folded_nominals = fold_nominal_matches.then(HashMap::new);
     body.is_async = function.is_async;
     body.ready_functions = Some(ready_functions);
     body.allow_closed_sync_calls = allow_closed_sync_calls;
@@ -2335,8 +2454,14 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
     let mut traces = Vec::new();
     for item in &module.items {
         if let Item::Function(function) = &item.value {
-            let (body, trace) =
-                lower_function(function, &sigs, &enums, &ready_functions, imported == 0)?;
+            let (body, trace) = lower_function(
+                function,
+                &sigs,
+                &enums,
+                &ready_functions,
+                imported == 0,
+                imported == 0 || has_codrive,
+            )?;
             code.function(&body);
             traces.push((function.name.value, trace));
         }

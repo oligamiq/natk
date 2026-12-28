@@ -1,6 +1,7 @@
 //! Compile strict memoryless Core Wasm and drive the entry and explicit host interests.
 use natk_core::{
-    MAX_INPUT_BYTES, MAX_STORAGE_WORDS, execute_with_artifact_and_diagnostics, execute_with_input,
+    MAX_INPUT_BYTES, MAX_STORAGE_WORDS, codrive::TestWake, execute_with_artifact_and_diagnostics,
+    execute_with_codrive_report, execute_with_codrive_wake, execute_with_input,
     execute_with_input_and_storage, execute_with_storage, load_bootstrap_artifact,
 };
 use natk_core::{
@@ -63,10 +64,10 @@ fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
     let Some(first) = args.next() else {
         eprintln!(
-            "Usage: cargo run -p natk-core --example run -- <source.nk> [--target core-memoryless|wasi-p1|wasi-p2|wasi-p3] [--emit-wasm <file.wasm>] [--file-dir <authorized-directory>] [--optimization-report] [--module <path> <file.nk>]... [--input-file <authorized-file>] [--arena-words <budget>] [--fuel <limit>] [--output-file <authorized-new-artifact>]"
+            "Usage: cargo run -p natk-core --example run -- <source.nk> [--target core-memoryless|wasi-p1|wasi-p2|wasi-p3] [--emit-wasm <file.wasm>] [--file-dir <authorized-directory>] [--optimization-report] [--module <path> <file.nk>]... [--input-file <authorized-file>] [--arena-words <budget>] [--fuel <limit>] [--codrive-test [--codrive-wake left|right]] [--output-file <authorized-new-artifact>]"
         );
         eprintln!(
-            "       cargo run -p natk-core --example run -- --run-wasm <artifact.wasm> [--input-file <authorized-file>] [--arena-words <budget>] [--fuel <limit>] [--output-file <authorized-new-artifact>]"
+            "       cargo run -p natk-core --example run -- --run-wasm <artifact.wasm> [--input-file <authorized-file>] [--arena-words <budget>] [--fuel <limit>] [--codrive-test [--codrive-wake left|right]] [--output-file <authorized-new-artifact>]"
         );
         return ExitCode::from(2);
     };
@@ -88,6 +89,8 @@ fn main() -> ExitCode {
     let mut output_file = None;
     let mut fuel = None;
     let mut optimization_report = false;
+    let mut codrive_test = false;
+    let mut codrive_wake = None;
     let mut module_files = Vec::new();
     while let Some(flag) = args.next() {
         if flag == "--module" && !run_wasm {
@@ -107,6 +110,17 @@ fn main() -> ExitCode {
                 }
             };
             module_files.push((name, source));
+        } else if flag == "--codrive-test" && !codrive_test {
+            codrive_test = true;
+        } else if flag == "--codrive-wake" && codrive_wake.is_none() {
+            match args.next().and_then(|v| v.into_string().ok()).as_deref() {
+                Some("left") => codrive_wake = Some(TestWake::Left),
+                Some("right") => codrive_wake = Some(TestWake::Right),
+                _ => {
+                    eprintln!("--codrive-wake requires left or right");
+                    return ExitCode::from(2);
+                }
+            }
         } else if flag == "--optimization-report" && !run_wasm && !optimization_report {
             optimization_report = true;
         } else if flag == "--emit-wasm" && !run_wasm && out.is_none() {
@@ -177,6 +191,21 @@ fn main() -> ExitCode {
     let p3 = target.as_deref().is_some_and(|value| value == "wasi-p3");
     let p1 = target.as_deref().is_some_and(|value| value == "wasi-p1");
     let p2 = target.as_deref().is_some_and(|value| value == "wasi-p2");
+    if codrive_wake.is_some() && !codrive_test
+        || codrive_test
+            && (p1
+                || p2
+                || p3
+                || input_file.is_some()
+                || arena_words.is_some()
+                || output_file.is_some()
+                || file_dir.is_some())
+    {
+        eprintln!(
+            "--codrive-test is an explicit isolated Core test capability, --codrive-wake requires it; do not combine with other backing"
+        );
+        return ExitCode::from(2);
+    }
     if (input_file.is_some() || arena_words.is_some() || output_file.is_some())
         && (p1 || p2 || p3 || file_dir.is_some())
     {
@@ -289,6 +318,10 @@ fn main() -> ExitCode {
         eprintln!("explicit input/storage authorizations must match the artifact");
         return ExitCode::from(2);
     }
+    if compiled.requires_codrive_test() != codrive_test {
+        eprintln!("explicit Co-Drive test authorization must match the artifact");
+        return ExitCode::from(2);
+    }
     let mut authorized_bytes = None;
     if let Some(path) = input_file {
         use std::io::Read as _;
@@ -305,7 +338,18 @@ fn main() -> ExitCode {
         }
         authorized_bytes = Some(bytes);
     }
-    let result = if let Some(path) = output_file {
+    let result = if codrive_test {
+        let budget = fuel.unwrap_or(1_000_000);
+        let result = if let Some(wake) = codrive_wake {
+            execute_with_codrive_wake(&compiled, budget, wake)
+        } else {
+            execute_with_codrive_report(&compiled, budget)
+        };
+        result.map(|(v, report)| {
+            eprintln!("Co-Drive test report: {report:?}");
+            v
+        })
+    } else if let Some(path) = output_file {
         execute_with_artifact_and_diagnostics(
             &compiled,
             fuel.unwrap_or(100_000_000),

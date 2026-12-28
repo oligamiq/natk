@@ -207,6 +207,12 @@ fn ordinary_source_select_step_ready_left_skips_right_start() {
     );
     let (v, r) = execute_with_codrive_report(&a, 100_000).unwrap();
     assert_eq!(v, Value::U64(111000));
+    let loaded = load_bootstrap_artifact(a.wasm().to_vec()).unwrap();
+    assert_eq!(imports(&loaded).len(), 18);
+    assert_eq!(
+        execute_with_codrive_report(&loaded, 100_000).unwrap(),
+        (v, r)
+    );
     assert_eq!(
         (r.ready, r.pending, r.workers_started, r.registrations),
         (1, 0, 0, 0)
@@ -612,5 +618,215 @@ fn source_wait_without_event_returns_owned_pair_for_explicit_settlement() {
             r.settled
         ),
         (2, 1, 2, 2, 2)
+    );
+}
+
+#[test]
+fn known_nominal_match_eliminates_actual_branches_but_checks_dead_arms() {
+    let source = "enum E{A(u64),B(u64)} fn main()->u64{let v:E=E::A(42);#[require(branch)]match v{E::A(n)=>{return n;},E::B(n)=>{return n/0;},}}";
+    let a = compile(source).unwrap();
+    assert_eq!(execute(&a, 100_000).unwrap(), Value::U64(42));
+    let r = &a.optimization_report()[0];
+    assert_eq!(r.status, natk_core::OptimizationStatus::Verified);
+    assert!(
+        r.byte_ranges
+            .iter()
+            .all(|range| range.end <= a.wasm().len())
+    );
+    let dynamic = source
+        .replace("let v:E", "let mut v:E")
+        .replace("#[require(branch)]", "#[expect(branch)]");
+    let a = compile(&dynamic).unwrap();
+    assert_eq!(
+        a.optimization_report()[0].status,
+        natk_core::OptimizationStatus::Retained
+    );
+    assert_eq!(execute(&a, 100_000).unwrap(), Value::U64(42));
+    let invalid = source.replace("return n/0;", "return false;");
+    assert!(
+        compile(&invalid).is_err(),
+        "unselected invalid source must still be checked"
+    );
+    let direct = "enum E{A(u64),B} fn main()->u64{#[require(branch)]match E::A(42){E::A(n)=>{return n;},E::B=>{return 0;},}}";
+    let a = compile(direct).unwrap();
+    assert_eq!(execute(&a, 100_000).unwrap(), Value::U64(42));
+}
+#[test]
+fn known_owned_selection_result_removes_redundant_dispatch_not_payload_settlement() {
+    let helper = r#"
+fn wrap(w:TestWinner)->SelectStep{return SelectStep::Left(w);}
+fn known(w:TestWinner)->u64{
+    let s:SelectStep=wrap(w);
+    #[require(branch)]#[expect(call)]match s{
+        SelectStep::Left(x)=>{return settle_winner(x);},
+        SelectStep::Right(x)=>{return settle_winner(x);},
+        SelectStep::NeedWait(p)=>{return pending(p);},
+        SelectStep::Refused(p)=>{return pending(p);},
+    }
+}
+"#;
+    let source = STANDARD_SELECT_SOURCE.replace(
+        "SelectStep::Left(w)=>{return settle_winner(w);},",
+        "SelectStep::Left(w)=>{return known(w);},",
+    );
+    let source = format!("{source}{helper}");
+    let a = compile(&source).unwrap();
+    let (v, report) = execute_with_codrive_report(&a, 1_000_000).unwrap();
+    assert_eq!(v, Value::U64(1042));
+    assert_eq!(
+        (report.ready, report.pending, report.registrations),
+        (1, 0, 0)
+    );
+    let proof = a.optimization_report();
+    assert!(
+        proof
+            .iter()
+            .any(|p| p.property == "branch" && p.status == natk_core::OptimizationStatus::Verified)
+    );
+    assert!(
+        proof
+            .iter()
+            .any(|p| p.property == "call" && p.status == natk_core::OptimizationStatus::Retained)
+    );
+    let function = proof
+        .iter()
+        .find(|p| p.property == "branch")
+        .unwrap()
+        .function_index
+        .unwrap() as usize;
+    let mut imports = 0;
+    let mut body_index = 0;
+    let mut actual = false;
+    for p in wasmparser::Parser::new(0).parse_all(a.wasm()) {
+        match p.unwrap() {
+            wasmparser::Payload::ImportSection(s) => imports = s.into_imports().count(),
+            wasmparser::Payload::CodeSectionEntry(body) => {
+                if body_index + imports == function {
+                    let ops: Vec<_> = body
+                        .get_operators_reader()
+                        .unwrap()
+                        .into_iter()
+                        .map(Result::unwrap)
+                        .collect();
+                    assert!(!ops.iter().any(|o| matches!(
+                        o,
+                        wasmparser::Operator::If { .. } | wasmparser::Operator::BrIf { .. }
+                    )));
+                    assert!(
+                        ops.iter()
+                            .any(|o| matches!(o, wasmparser::Operator::Call { .. }))
+                    );
+                    actual = true;
+                }
+                body_index += 1;
+            }
+            _ => {}
+        }
+    }
+    assert!(actual, "actual optimized function must be present");
+    let invalid=source.replace("SelectStep::NeedWait(p)=>{return pending(p);},\n        SelectStep::Refused(p)=>{return pending(p);},","SelectStep::NeedWait(p)=>{return 0;},\n        SelectStep::Refused(p)=>{return pending(p);},");
+    assert_ne!(invalid, source);
+    assert!(
+        compile(&invalid).is_err(),
+        "dead arm still must settle payload"
+    );
+    let unknown=source.replace("fn wrap(w:TestWinner)->SelectStep{return SelectStep::Left(w);}","fn wrap(w:TestWinner)->SelectStep{let mut b:bool=true;if b{return SelectStep::Left(w);}else{return SelectStep::Right(w);}}");
+    assert!(
+        compile(&unknown).is_err(),
+        "dynamic wrapper return variant must not be guessed"
+    );
+}
+
+#[test]
+fn proven_selection_variant_erases_the_actual_dead_wait_path_and_state_effects() {
+    let helper = r#"
+use std::task::test::wait_pair;
+fn ready_tag(w:TestWinner)->SelectStep{return SelectStep::Left(w);}
+fn route_known(w:TestWinner)->SelectStep{
+    let s:SelectStep=ready_tag(w);
+    #[require(branch,no_suspend,async_save,async_restore,async_state_transition,call)]match s{
+        SelectStep::Left(x)=>{return SelectStep::Left(x);},
+        SelectStep::Right(x)=>{return SelectStep::Right(x);},
+        SelectStep::NeedWait(p)=>{let mut p:TestPair=p;wait_pair(&mut p);return SelectStep::NeedWait(p);},
+        SelectStep::Refused(p)=>{return SelectStep::Refused(p);},
+    }
+}
+fn finish_routed(s:SelectStep)->u64{
+    match s{
+        SelectStep::Left(x)=>{return settle_winner(x);},
+        SelectStep::Right(x)=>{return settle_winner(x);},
+        SelectStep::NeedWait(p)=>{return pending(p);},
+        SelectStep::Refused(p)=>{return pending(p);},
+    }
+}
+fn known(w:TestWinner)->u64{return finish_routed(route_known(w));}
+"#;
+    let source = STANDARD_SELECT_SOURCE.replace(
+        "SelectStep::Left(w)=>{return settle_winner(w);},",
+        "SelectStep::Left(w)=>{return known(w);},",
+    );
+    let source = format!("{source}{helper}");
+    let a = compile(&source).unwrap();
+    let proof = a.optimization_report();
+    assert_eq!(proof.len(), 6);
+    assert!(
+        proof
+            .iter()
+            .all(|p| p.status == natk_core::OptimizationStatus::Verified)
+    );
+    let (v, r) = execute_with_codrive_report(&a, 1_000_000).unwrap();
+    assert_eq!(v, Value::U64(1042));
+    assert_eq!((r.pending, r.registrations), (0, 0));
+    let function = proof[0].function_index.unwrap() as usize;
+    let mut imports = 0;
+    let mut body_index = 0;
+    let mut actual = false;
+    for p in wasmparser::Parser::new(0).parse_all(a.wasm()) {
+        match p.unwrap() {
+            wasmparser::Payload::ImportSection(s) => imports = s.into_imports().count(),
+            wasmparser::Payload::CodeSectionEntry(body) => {
+                if body_index + imports == function {
+                    let ops: Vec<_> = body
+                        .get_operators_reader()
+                        .unwrap()
+                        .into_iter()
+                        .map(Result::unwrap)
+                        .collect();
+                    assert!(!ops.iter().any(|o| matches!(
+                        o,
+                        wasmparser::Operator::If { .. } | wasmparser::Operator::BrIf { .. }
+                    )));
+                    // Only the ordinary constructor wrapper call remains
+                    // before the selected scope; the dead wait call vanished.
+                    assert_eq!(
+                        ops.iter()
+                            .filter(|o| matches!(o, wasmparser::Operator::Call { .. }))
+                            .count(),
+                        1
+                    );
+                    actual = true;
+                }
+                body_index += 1;
+            }
+            _ => {}
+        }
+    }
+    assert!(actual);
+    let invalid=source.replace("fn ready_tag(w:TestWinner)->SelectStep{return SelectStep::Left(w);}","fn ready_tag(w:TestWinner)->SelectStep{let mut f:bool=true;if f{return SelectStep::Left(w);}else{return SelectStep::Right(w);}}");
+    assert_ne!(source, invalid);
+    assert!(
+        compile(&invalid).is_err(),
+        "unproven variant must not erase wait"
+    );
+}
+
+#[test]
+fn nominal_match_selected_block_preserves_continue_depth_and_termination() {
+    let source = "enum E{A,B}fn main()->u64{let mut n:u64=0;while n<3{#[require(branch)]match E::B{E::A=>{return 99;},E::B=>{n=n|3;continue;},}n=100;}return n;}";
+    let a = compile(source).unwrap();
+    assert_eq!(execute(&a, 100_000).unwrap(), Value::U64(3));
+    assert_eq!(
+        a.optimization_report()[0].status,
+        natk_core::OptimizationStatus::Verified
     );
 }

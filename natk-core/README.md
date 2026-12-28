@@ -2421,3 +2421,35 @@ This is **blocking test-host** waiting, not a generic guest async
 continuation, not a general executor, and not compile-time elimination of
 select branches. The `no_suspend`/`no_alloc` host-effect verdict remains
 Unknown until the concrete semantics and final artifact prove otherwise.
+
+### Known nominal selection dispatch elimination (Rust stage0)
+
+Import-free and explicit Co-Drive ordinary source lowering can prove a
+nominal discriminant from a direct constructor, an immutable lexical
+binding, or a simple ordinary direct constructor wrapper. Every match arm
+is still type/owner checked; the actual scrutinee/payload evaluation and
+selected owner transfer remain. Only the proved selected body and an
+unconditional block survive; the comparisons, conditional branches and
+dead bodies are removed from final Wasm. The proof is type/constructor
+based, never a select library-name match. Mutable/borrowed values and
+opaque host-returned tags are not guessed. Simple wrappers remain actual
+calls; call removal is a distinct property.
+
+On the concrete known SelectStep::Left result, a subsequent source match
+that would wait on NeedWait erases the dead wait call, with verified
+branch/no_suspend/async_save/async_restore/async_state_transition/call
+absence at the selected match's final bytes. The surrounding wrapper call
+remains; no whole-function or general-async claim is implied. A dynamic
+constructor wrapper remains unproved. Ordinary scalar fixture 89 -> 66
+bytes (result 42; two If and dead div removed); owned known-route fixture
+2358 -> 2291 bytes (result 1042; six actual scope proofs). All prior
+runtime ownership checks still apply. Native self-hosted compiler parity
+for this nominal optimization and general multi-operation async lowering
+are separate incomplete work.
+
+The explicit CLI test-host flag is `--codrive-test`, optionally with
+`--codrive-wake left|right` for the controlled test worker. It is required
+for source or `--run-wasm` Co-Drive artifacts; it cannot be used for
+unrelated artifact/backing or WASI targets. Result is stdout; actual
+Co-Drive event counters are printed to stderr. No generic implicit
+host authority is granted.
