@@ -4,14 +4,48 @@
 use super::host_async::{MAX_PENDING_STAGES, RESUME_NAMES};
 use super::*;
 use crate::codrive::{
-    ColdOp, Completion, DriveError, DriveReport, Driver, ParentEvent, ParentWait, ParkedOp,
-    ResumePermit, Step, TestWake, WakeSet,
+    ColdOp, Completion, DeadlinePolicy, DeadlineWait, DriveError, DriveReport, Driver, ParentEvent,
+    ParentWait, ParkedOp, ResumePermit, Step, TestWake, WakeSet,
 };
-use std::{collections::VecDeque, time::Duration};
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
 use wasmi::{Caller, Config, Engine, Error, Linker, Module as WasmiModule, Store};
 
 pub(super) const GRAPH_ABI: &str = "natk.codrive.test.graph.v1";
 pub(super) const PARENT_GRAPH_ABI: &str = "natk.codrive.test.parent_graph.v1";
+pub(super) const DEADLINE_GRAPH_ABI: &str = "natk.codrive.test.deadline_graph.v1";
+const MAX_DEADLINE_MS: u64 = 5000;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GraphMode {
+    Ordinary,
+    Parent,
+    Deadline,
+}
+impl GraphMode {
+    fn from_abi(abi: &str) -> Option<Self> {
+        match abi {
+            GRAPH_ABI => Some(Self::Ordinary),
+            PARENT_GRAPH_ABI => Some(Self::Parent),
+            DEADLINE_GRAPH_ABI => Some(Self::Deadline),
+            _ => None,
+        }
+    }
+    fn abi(self) -> &'static str {
+        match self {
+            Self::Ordinary => GRAPH_ABI,
+            Self::Parent => PARENT_GRAPH_ABI,
+            Self::Deadline => DEADLINE_GRAPH_ABI,
+        }
+    }
+    fn prefix(self) -> usize {
+        if self == Self::Deadline { 3 } else { 1 }
+    }
+    fn reason(self) -> bool {
+        self != Self::Ordinary
+    }
+}
 pub(super) const GRAPH_EDGE_NAMES: [&str; MAX_PENDING_STAGES] = [
     "edge_0", "edge_1", "edge_2", "edge_3", "edge_4", "edge_5", "edge_6", "edge_7",
 ];
@@ -26,7 +60,7 @@ pub(super) fn verify_imports(bytes: &[u8]) -> Result<(), String> {
 // Exact graph edge parameter schema derived from the actual module. Empty
 // means the legacy synchronous or sequential profile, never a graph frame.
 type EdgeSchemas = Vec<Vec<wasmparser::ValType>>;
-fn inspect_imports(bytes: &[u8]) -> Result<(EdgeSchemas, bool), String> {
+fn inspect_imports(bytes: &[u8]) -> Result<(EdgeSchemas, Option<GraphMode>), String> {
     use wasmparser::{ExternalKind, Parser, Payload, TypeRef, ValType as V};
     let mut types = Vec::new();
     let mut names = std::collections::HashSet::new();
@@ -54,19 +88,22 @@ fn inspect_imports(bytes: &[u8]) -> Result<(EdgeSchemas, bool), String> {
                     imported = imported
                         .checked_add(1)
                         .ok_or("Co-Drive import count overflow")?;
-                    if matches!(i.module, GRAPH_ABI | PARENT_GRAPH_ABI) {
-                        if graph_abi.is_some_and(|abi| abi != i.module) {
+                    if let Some(mode) = GraphMode::from_abi(i.module) {
+                        if graph_abi.is_some_and(|abi| abi != mode) {
                             return Err("Co-Drive graph namespaces cannot be mixed".into());
                         }
-                        graph_abi = Some(i.module);
+                        graph_abi = Some(mode);
                         let edge = graph_edge_index(i.name).ok_or("unknown Co-Drive graph edge")?;
                         let ty = types
                             .get(idx as usize)
                             .ok_or("missing Co-Drive graph edge type")?;
                         let params = ty.params();
-                        if !(1..=17).contains(&params.len())
+                        if !(mode.prefix()..=mode.prefix() + 16).contains(&params.len())
                             || params[0] != V::I64
-                            || !params[1..].iter().all(|v| matches!(v, V::I32 | V::I64))
+                            || mode == GraphMode::Deadline && params[1..3] != [V::I64, V::I32]
+                            || !params[mode.prefix()..]
+                                .iter()
+                                .all(|v| matches!(v, V::I32 | V::I64))
                             || ty.results() != [V::I64]
                             || graph_edges[edge]
                                 .replace((index, params.to_vec()))
@@ -122,24 +159,24 @@ fn inspect_imports(bytes: &[u8]) -> Result<(EdgeSchemas, bool), String> {
                         .checked_add(body_count)
                         .ok_or("Co-Drive body index overflow")?;
                     let mut reader = body.get_operators_reader().map_err(|e| e.to_string())?;
-                    let mut parent_marker = false;
+                    let mut strict_marker = false;
                     while !reader.eof() {
                         let op = reader.read().map_err(|e| e.to_string())?;
-                        if parent_marker && !matches!(op, wasmparser::Operator::Return) {
-                            return Err("protected parent marker must immediately Return".into());
+                        if strict_marker && !matches!(op, wasmparser::Operator::Return) {
+                            return Err("protected graph marker must immediately Return".into());
                         }
-                        parent_marker = false;
+                        strict_marker = false;
                         if let wasmparser::Operator::Call { function_index } = op {
                             calls.push((index, function_index));
-                            parent_marker = graph_abi == Some(PARENT_GRAPH_ABI)
+                            strict_marker = graph_abi.is_some_and(GraphMode::reason)
                                 && graph_edges
                                     .iter()
                                     .flatten()
                                     .any(|(idx, _)| *idx == function_index);
                         }
                     }
-                    if parent_marker {
-                        return Err("protected parent marker missing Return".into());
+                    if strict_marker {
+                        return Err("protected graph marker missing Return".into());
                     }
                 }
                 body_count = body_count
@@ -165,9 +202,9 @@ fn inspect_imports(bytes: &[u8]) -> Result<(EdgeSchemas, bool), String> {
     };
     let (entry_index, entry) =
         defined_export(ENTRY).ok_or("Co-Drive exact defined entry required")?;
-    let parent = graph_abi == Some(PARENT_GRAPH_ABI);
     let graph_count = graph_edges.iter().flatten().count();
     if graph_count != 0 {
+        let mode = graph_abi.ok_or("missing graph mode")?;
         if asynchronous
             || exports.len() != graph_count + 1
             || !entry.params().is_empty()
@@ -183,8 +220,9 @@ fn inspect_imports(bytes: &[u8]) -> Result<(EdgeSchemas, bool), String> {
             };
             let (index, resume) =
                 defined_export(*name).ok_or("Co-Drive graph resume export missing")?;
-            let mut expected = params.clone();
-            if parent {
+            let mut expected = vec![V::I64];
+            expected.extend_from_slice(&params[mode.prefix()..]);
+            if mode.reason() {
                 expected.push(V::I64);
             }
             if indices.contains(&index)
@@ -219,13 +257,13 @@ fn inspect_imports(bytes: &[u8]) -> Result<(EdgeSchemas, bool), String> {
         if used.iter().any(|x| !x) {
             return Err("Co-Drive graph edge has no physical marker call".into());
         }
-        return Ok((schemas, parent));
+        return Ok((schemas, Some(mode)));
     }
     if !asynchronous {
         if exports.len() != 1 || !entry.params().is_empty() || entry.results() != [V::I64] {
             return Err("Co-Drive entry must be defined ()->u64".into());
         }
-        return Ok((vec![], false));
+        return Ok((vec![], None));
     }
     let count = exports
         .len()
@@ -252,7 +290,7 @@ fn inspect_imports(bytes: &[u8]) -> Result<(EdgeSchemas, bool), String> {
         }
         results = resume.results();
     }
-    Ok((vec![], false))
+    Ok((vec![], None))
 }
 const POOL: i64 = 1;
 const WATCHDOG: Duration = Duration::from_secs(5);
@@ -370,6 +408,47 @@ fn wait_with_parent_events(
     result
 }
 
+fn wait_with_deadline_wakes(
+    driver: &Driver,
+    left: &ParkedOp,
+    right: &ParkedOp,
+    deadline: Instant,
+    policy: DeadlinePolicy,
+    wakes: &mut VecDeque<TestWake>,
+) -> Result<DeadlineWait, DriveError> {
+    let Some(event) = wakes.front().copied() else {
+        return driver.wait_deadline_until_notify(left, right, deadline, policy, || {});
+    };
+    let key = match event {
+        TestWake::Left => left.interest_key(),
+        TestWake::Right => right.interest_key(),
+    };
+    let controller = driver.event_source();
+    let mut registered = false;
+    let result = std::thread::scope(|s| {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let signal = s.spawn(move || {
+            if receiver.recv().is_ok() {
+                match controller.release(&key) {
+                    Ok(()) | Err(DriveError::AlreadyReleased | DriveError::NotReady) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok::<(), DriveError>(())
+        });
+        let did_register = &mut registered;
+        let result = driver.wait_deadline_until_notify(left, right, deadline, policy, move || {
+            *did_register = true;
+            let _ = sender.send(());
+        });
+        signal.join().map_err(|_| DriveError::HostFailure)??;
+        result
+    });
+    if registered {
+        let _ = wakes.pop_front();
+    }
+    result
+}
 fn invalid(message: &str) -> Error {
     Error::new(message)
 }
@@ -464,10 +543,19 @@ enum Owned {
 
 // Explicit graph ABI frame: only the exact typed arguments passed to one
 // admitted edge marker; no detached guest stack or ambient memory policy.
+enum GraphWait {
+    Ordinary,
+    Parent,
+    Deadline {
+        deadline: Instant,
+        policy: DeadlinePolicy,
+    },
+}
 struct GraphFrame {
     edge: usize,
     pair: i64,
     args: Vec<wasmi::Val>,
+    wait: GraphWait,
 }
 
 struct State {
@@ -478,6 +566,7 @@ struct State {
     entries: [Option<(i64, Owned)>; 2],
     wakes: VecDeque<TestWake>,
     parent_events: VecDeque<ParentEvent>,
+    deadline_wakes: VecDeque<TestWake>,
     stage_active: bool,
     armed_pair: Option<i64>,
     graph_stage: Option<usize>,
@@ -495,6 +584,7 @@ impl State {
             entries: Default::default(),
             wakes: VecDeque::new(),
             parent_events: VecDeque::new(),
+            deadline_wakes: VecDeque::new(),
             stage_active: false,
             armed_pair: None,
             graph_stage: None,
@@ -679,21 +769,60 @@ impl State {
         self.armed_pair = Some(t);
         Ok(t)
     }
-    fn graph_mark(&mut self, edge: usize, args: &[wasmi::Val]) -> Result<i64, Error> {
+    fn graph_mark(
+        &mut self,
+        edge: usize,
+        mode: GraphMode,
+        args: &[wasmi::Val],
+    ) -> Result<i64, Error> {
         let ordinal = self
             .graph_stage
             .ok_or_else(|| invalid("graph marker outside guest stage"))?;
-        if edge < ordinal || self.graph_frame.is_some() || args.len() > 17 {
+        if edge < ordinal
+            || self.graph_frame.is_some()
+            || !(mode.prefix()..=mode.prefix() + 16).contains(&args.len())
+        {
             return Err(invalid("invalid or duplicate Co-Drive graph edge"));
         }
         let Some(wasmi::Val::I64(pair)) = args.first() else {
             return Err(invalid("Co-Drive graph marker missing pair token"));
         };
+        let wait = match mode {
+            GraphMode::Ordinary => GraphWait::Ordinary,
+            GraphMode::Parent => GraphWait::Parent,
+            GraphMode::Deadline => {
+                let [
+                    wasmi::Val::I64(_),
+                    wasmi::Val::I64(ms),
+                    wasmi::Val::I32(policy),
+                    ..,
+                ] = args
+                else {
+                    return Err(invalid("deadline marker command types"));
+                };
+                let ms = *ms as u64;
+                if ms > MAX_DEADLINE_MS {
+                    return Err(invalid("deadline duration must be 0..=5000ms"));
+                }
+                let policy = match policy {
+                    0 => DeadlinePolicy::FastResidual,
+                    1 => DeadlinePolicy::Settled,
+                    _ => return Err(invalid("deadline policy must be 0 or 1")),
+                };
+                let deadline = Instant::now()
+                    .checked_add(Duration::from_millis(ms))
+                    .ok_or_else(|| invalid("deadline clock overflow"))?;
+                GraphWait::Deadline { deadline, policy }
+            }
+        };
+        let mut resume_args = vec![args[0].clone()];
+        resume_args.extend_from_slice(&args[mode.prefix()..]);
         self.pair_wait_async(*pair)?;
         self.graph_frame = Some(GraphFrame {
             edge,
             pair: *pair,
-            args: args.to_vec(),
+            args: resume_args,
+            wait,
         });
         Ok(*pair)
     }
@@ -758,6 +887,53 @@ impl State {
                     return Err(invalid(
                         "parent stop has incomplete terminal acknowledgement",
                     ));
+                }
+                (2, wake)
+            }
+        };
+        let Some((_, Owned::Pair([a, b]))) = &mut self.entries[i] else {
+            unreachable!()
+        };
+        a.permit(permits.take_left());
+        b.permit(permits.take_right());
+        Ok(reason)
+    }
+    fn pair_wait_deadline(
+        &mut self,
+        t: i64,
+        deadline: Instant,
+        policy: DeadlinePolicy,
+    ) -> Result<i64, Error> {
+        if self.armed_pair.is_some() || self.graph_frame.is_some() || self.stage_active {
+            return Err(invalid("deadline wait requires physical guest return"));
+        }
+        let i = self.index(t)?;
+        let Some((_, Owned::Pair([a, b]))) = &self.entries[i] else {
+            return Err(invalid("expected deadline pair owner"));
+        };
+        let (Some(left), Some(right)) = (a.parked(), b.parked()) else {
+            return Err(invalid("deadline wait requires parked interests"));
+        };
+        let outcome = wait_with_deadline_wakes(
+            &self.driver,
+            left,
+            right,
+            deadline,
+            policy,
+            &mut self.deadline_wakes,
+        )
+        .map_err(host_error)?;
+        let (reason, mut permits) = match outcome {
+            DeadlineWait::FastExpired => return Ok(1),
+            DeadlineWait::Observed(wake) => {
+                if wake.mask() == 0 {
+                    return Err(invalid("deadline observation without ready interest"));
+                }
+                (0, wake)
+            }
+            DeadlineWait::SettledExpired(wake) => {
+                if wake.mask() != 3 {
+                    return Err(invalid("deadline incomplete terminal acknowledgement"));
                 }
                 (2, wake)
             }
@@ -895,7 +1071,7 @@ pub(super) fn execute_with_wakes(
     fuel: u64,
     wakes: impl IntoIterator<Item = TestWake>,
 ) -> Result<(Value, DriveReport), String> {
-    execute_impl(artifact, fuel, wakes.into_iter().collect(), None)
+    execute_impl(artifact, fuel, wakes.into_iter().collect(), None, None)
 }
 
 pub(super) fn execute_with_parent_events(
@@ -908,6 +1084,20 @@ pub(super) fn execute_with_parent_events(
         fuel,
         VecDeque::new(),
         Some(events.into_iter().collect()),
+        None,
+    )
+}
+pub(super) fn execute_with_deadline_wakes(
+    artifact: &Artifact,
+    fuel: u64,
+    wakes: impl IntoIterator<Item = TestWake>,
+) -> Result<(Value, DriveReport), String> {
+    execute_impl(
+        artifact,
+        fuel,
+        VecDeque::new(),
+        None,
+        Some(wakes.into_iter().collect()),
     )
 }
 fn execute_impl(
@@ -915,13 +1105,16 @@ fn execute_impl(
     fuel: u64,
     wakes: VecDeque<TestWake>,
     parent_events: Option<VecDeque<ParentEvent>>,
+    deadline_wakes: Option<VecDeque<TestWake>>,
 ) -> Result<(Value, DriveReport), String> {
     if artifact.host != HostKind::CoDriveTest {
         return Err("explicit codrive test capability required".into());
     }
-    let (graph, parent) = inspect_imports(artifact.wasm())?;
-    if parent != parent_events.is_some() {
-        return Err("explicit protected parent graph execution capability mismatch".into());
+    let (graph, mode) = inspect_imports(artifact.wasm())?;
+    if (mode == Some(GraphMode::Parent)) != parent_events.is_some()
+        || (mode == Some(GraphMode::Deadline)) != deadline_wakes.is_some()
+    {
+        return Err("explicit Co-Drive graph execution capability mismatch".into());
     }
     let mut config = Config::default();
     config.consume_fuel(true);
@@ -930,6 +1123,7 @@ fn execute_impl(
     let mut state = State::new();
     state.wakes = wakes;
     state.parent_events = parent_events.unwrap_or_default();
+    state.deadline_wakes = deadline_wakes.unwrap_or_default();
     let mut store = Store::new(&engine, state);
     store.set_fuel(fuel).map_err(|e| e.to_string())?;
     let mut linker = Linker::<State>::new(&engine);
@@ -1012,6 +1206,7 @@ fn execute_impl(
         .data()
         .op_event(t, false));
     for (edge, schema) in graph.iter().enumerate() {
+        let mode = mode.ok_or("missing graph profile")?;
         let params = schema.iter().map(|v| match v {
             wasmparser::ValType::I32 => wasmi::ValType::I32,
             wasmparser::ValType::I64 => wasmi::ValType::I64,
@@ -1019,11 +1214,11 @@ fn execute_impl(
         });
         linker
             .func_new(
-                if parent { PARENT_GRAPH_ABI } else { GRAPH_ABI },
+                mode.abi(),
                 GRAPH_EDGE_NAMES[edge],
                 wasmi::FuncType::new(params, [wasmi::ValType::I64]),
                 move |mut c: Caller<'_, State>, args: &[wasmi::Val], results: &mut [wasmi::Val]| {
-                    let token = c.data_mut().graph_mark(edge, args)?;
+                    let token = c.data_mut().graph_mark(edge, mode, args)?;
                     results[0] = wasmi::Val::I64(token);
                     Ok(())
                 },
@@ -1083,11 +1278,19 @@ fn execute_impl(
                     state.armed_pair = None;
                     // Frame ownership is kept only while no guest stack is
                     // live. A timeout resumes with precisely the same pair.
-                    let reason = if parent {
-                        Some(state.pair_wait_parent(payload).map_err(|e| e.to_string())?)
-                    } else {
-                        state.pair_wait(payload).map_err(|e| e.to_string())?;
-                        None
+                    let reason = match frame.wait {
+                        GraphWait::Ordinary => {
+                            state.pair_wait(payload).map_err(|e| e.to_string())?;
+                            None
+                        }
+                        GraphWait::Parent => {
+                            Some(state.pair_wait_parent(payload).map_err(|e| e.to_string())?)
+                        }
+                        GraphWait::Deadline { deadline, policy } => Some(
+                            state
+                                .pair_wait_deadline(payload, deadline, policy)
+                                .map_err(|e| e.to_string())?,
+                        ),
                     };
                     ordinal = frame.edge + 1;
                     args = frame.args;
@@ -1196,6 +1399,68 @@ fn execute_impl(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn deadline_graph_marker_preserves_absolute_handoff_and_only_guest_capture() {
+        let mut s = State::new();
+        s.open();
+        let (_, a, _) = s.new_op(POOL, 1, 11).unwrap();
+        let (_, b, _) = s.new_op(POOL, 1, 22).unwrap();
+        let p = s.pair_make(a, b).unwrap();
+        assert_eq!(s.pair_advance(p, 0).unwrap(), (2, p));
+        assert_eq!(s.pair_advance(p, 1).unwrap(), (2, p));
+        s.stage_active = true;
+        s.graph_stage = Some(0);
+        let duration = Duration::from_millis(20);
+        let args = [
+            wasmi::Val::I64(p),
+            wasmi::Val::I64(20),
+            wasmi::Val::I32(0),
+            wasmi::Val::I32(123),
+        ];
+        let before = Instant::now();
+        assert_eq!(s.graph_mark(0, GraphMode::Deadline, &args).unwrap(), p);
+        let after = Instant::now();
+        assert_eq!(s.driver.report().registrations, 0);
+        assert_eq!(s.driver.report().deadline_fast_expiries, 0);
+        assert!(
+            s.pair_wait_deadline(p, before, DeadlinePolicy::FastResidual)
+                .is_err()
+        );
+        let frame = s.graph_frame.take().unwrap();
+        assert!(
+            matches!(frame.args.as_slice(),[wasmi::Val::I64(token),wasmi::Val::I32(123)] if *token==p)
+        );
+        let GraphWait::Deadline { deadline, policy } = frame.wait else {
+            panic!("deadline command")
+        };
+        assert!(deadline >= before + duration && deadline <= after + duration);
+        // Deliberate actual elapsed host handoff, no upper timing assertion.
+        // An elapsed absolute deadline must never register or restart.
+        while Instant::now() < deadline {
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        }
+        s.stage_active = false;
+        s.graph_stage = None;
+        s.armed_pair = None;
+        s.deadline_wakes.push_back(TestWake::Left);
+        assert_eq!(s.pair_wait_deadline(p, deadline, policy).unwrap(), 1);
+        assert_eq!(s.driver.report().registrations, 0);
+        assert_eq!(s.driver.report().deadline_fast_expiries, 1);
+        assert_eq!(s.driver.report().stop_requests, 0);
+        assert_eq!(s.deadline_wakes, VecDeque::from([TestWake::Left]));
+        s.pair_stop(p, 0).unwrap();
+        s.pair_stop(p, 1).unwrap();
+        s.pair_event(p, 0, false).unwrap();
+        s.pair_event(p, 1, false).unwrap();
+        assert_eq!(s.pair_observe(p).unwrap(), (3, p));
+        let w = s.pair_finish(p, 0).unwrap();
+        assert_eq!(s.winner_completion(w).unwrap().0, 1);
+        let r = s.winner_take_loser(w).unwrap();
+        assert_eq!(s.op_take(r).unwrap(), (1, 0));
+        assert_eq!(s.close(POOL).unwrap(), (0, 0));
+        assert_eq!(s.finish().unwrap().settled, 2);
+    }
+
     #[test]
     fn test_wake_queue_consumes_only_actual_registration() {
         let mut driver = Driver::new();

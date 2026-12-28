@@ -3024,11 +3024,12 @@ pub fn load_bootstrap_artifact(bytes: Vec<u8>) -> Result<Artifact, String> {
                         (host_storage::DIAG_ABI, "block_report") => diagnostics = true,
                         (host_async::ABI, "begin" | "resume" | "begin_final") => pending = true,
                         (CODRIVE_ABI, name) if CODRIVE_NAMES.contains(&name) => codrive = true,
-                        (host_codrive::GRAPH_ABI | host_codrive::PARENT_GRAPH_ABI, name)
-                            if host_codrive::graph_edge_index(name).is_some() =>
-                        {
-                            codrive = true
-                        }
+                        (
+                            host_codrive::GRAPH_ABI
+                            | host_codrive::PARENT_GRAPH_ABI
+                            | host_codrive::DEADLINE_GRAPH_ABI,
+                            name,
+                        ) if host_codrive::graph_edge_index(name).is_some() => codrive = true,
                         _ => return Err("unrecognized bootstrap backing capability import".into()),
                     }
                     imports.push((imp.module, imp.name));
@@ -3324,6 +3325,15 @@ pub fn execute_with_codrive_parent_events(
 ) -> Result<(Value, crate::codrive::DriveReport), String> {
     verify_artifact(artifact)?;
     host_codrive::execute_with_parent_events(artifact, fuel, events)
+}
+/// Explicit caller-duration deadline graph test capability, with optional real child wake events.
+pub fn execute_with_codrive_deadline_wakes(
+    artifact: &Artifact,
+    fuel: u64,
+    wakes: impl IntoIterator<Item = crate::codrive::TestWake>,
+) -> Result<(Value, crate::codrive::DriveReport), String> {
+    verify_artifact(artifact)?;
+    host_codrive::execute_with_deadline_wakes(artifact, fuel, wakes)
 }
 /// Execute with exactly one caller-provided owned input byte buffer.
 pub fn execute_with_input(artifact: &Artifact, fuel: u64, bytes: Vec<u8>) -> Result<Value, String> {

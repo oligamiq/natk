@@ -3164,3 +3164,33 @@ settled-timeout success contract is not yet exposed: it must reap or
 explicitly transfer all resource obligations, rather than merely rely on
 this driver acknowledgement. No general timer provider, native graph,
 WASI multi-I/O graph or structural MustSettle claim is made.
+
+### Explicit deadline raw graph execution (R23)
+
+The separate bounded test capability `natk.codrive.test.deadline_graph.v1`
+uses exact marker `(pair:i64, duration_ms:i64, policy:i32, captures...) ->
+i64`, where duration is unsigned 0..=5000 milliseconds and policy 0 = fast
+residual, 1 = settled. Invalid commands are rejected before arming. At most
+16 typed guest lanes follow these three command inputs. A resumed stage
+receives `(pair, captures..., reason:i64) -> (status:i32, payload:i64)`;
+command duration/policy are not captured guest lanes. Host reason 0 is
+actual observed completion, 1 fast expiry, 2 settled expiry after both
+actual terminal acknowledgements. Marker arms one absolute monotonic
+Instant and must immediately Return; runtime verifies physical transfer
+before waiting with that same deadline. It does not restart the timer at
+registration or resume. Existing ordinary and parent capabilities remain
+exclusive. Ordinary report/parent runners reject these artifacts.
+
+Run a verified raw artifact explicitly with
+`cargo run -p natk-core --example run -- --run-wasm example.wasm --codrive-deadline-test`
+and optional `--codrive-deadline-wake left|right` for actual registered
+worker events. Test queue consumption is registration-only. Without such
+an event a caller's actual deadline decides; the old fixed watchdog is not
+an implicit timer. Actual raw results: zero fast 10033 (no child stop,
+actual later Value11+22, two explicit reaps); zero and positive20ms settled
+21100 (stop2, one both-terminal ack, two actual explicit reaps); positive
+1000ms with queued Right actual observed 1022, no deadline decision. Each
+uses one physical guest return and resume. Fast residual or settled
+acknowledged owners still require explicit accounting; ordinary typed
+source wrappers are a later milestone. No native graph/WASI multi-I/O or
+generalized MustSettle claim.

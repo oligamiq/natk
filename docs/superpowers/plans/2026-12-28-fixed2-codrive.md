@@ -209,3 +209,16 @@ problem, not license to force extra frame/yield; design separate.
   100×21 actual driver repetitions and strict focused clippy green;
   independent actual audit found no concrete defect.
 - [x] Independent actual review/full regression/exact native fixedpoint/push.
+
+### R23 explicit deadline raw graph
+
+- [x] RED nine raw tests missing dedicated deadline execution API.
+- [x] Distinct exact raw graph namespace with three command inputs and
+  appended true host reason; strict marker Return, exact duration/policy
+  validation and stored absolute monotonic Instant, no watchdog restart.
+- [x] Actual private absolute handoff unit, nine raw acceptance, 100×9
+  repetitions, focused lib/raw/driver/source regressions, strict clippy.
+  CLI raw zero fast10033/settled21100, positive settled21100 and actual
+  observed1022, separate ordinary capability mismatch. Independent
+  actual diff review found no concrete defect.
+- [x] Independent actual review/full regression/fixedpoint/push.
