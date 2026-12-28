@@ -6548,3 +6548,287 @@ fn selfhost_codrive_known_nominal_after_dynamic_guard_keeps_both_actual_scalar_r
     );
     r35_reject(&c, &source, &r37b_modules(R30_STD_SELECT, &wrapper), None);
 }
+// R40 bounded physical root call closure. Append after R39.
+fn r40_hostless_source(recursive: bool, reachable_host: bool) -> String {
+    let pure = if recursive {
+        "fn pure_leaf(n:u64)->u64{if n==0{return 40;}return pure_leaf(n-1)+1;}"
+    } else {
+        "fn pure_leaf(n:u64)->u64{return n+40;}"
+    };
+    let outer = if reachable_host {
+        // An actual nested host acquisition and close. No children or
+        // synthetic host effect; these legitimate calls prevent proof.
+        "fn pure_chain(n:u64)->u64{return reachable_touch(pure_leaf(n));}"
+    } else {
+        "fn pure_chain(n:u64)->u64{return pure_leaf(n);}"
+    };
+    let source = r32_direct_source(true);
+    source.replace(
+        "async fn main()->u64{",
+        &format!(
+            r#"
+{pure}
+fn reachable_touch(n:u64)->u64{{let p:TestPool=open_owner();return finish_bucket(p)+n;}}
+{outer}
+async fn main()->u64{{
+    let gate_value:u64=2+3;
+    let terminal:bool=gate_value==5;
+    if terminal{{return pure_chain(2);}}
+"#
+        ),
+    )
+}
+fn r40_actual_closure(bytes: &[u8]) -> (usize, bool, bool, bool) {
+    use wasmparser::{Operator, Parser, Payload};
+    let mut imports = 0usize;
+    let mut start = None;
+    let mut edges = Vec::new();
+    for p in Parser::new(0).parse_all(bytes) {
+        match p.unwrap() {
+            Payload::ImportSection(s) => {
+                for i in s.into_imports() {
+                    i.unwrap();
+                    imports += 1;
+                }
+            }
+            Payload::ExportSection(s) => {
+                for e in s {
+                    let e = e.unwrap();
+                    if e.name == "_start" {
+                        start = Some(e.index as usize);
+                    }
+                }
+            }
+            Payload::CodeSectionEntry(b) => {
+                edges.push(
+                    b.get_operators_reader()
+                        .unwrap()
+                        .into_iter()
+                        .filter_map(|op| {
+                            if let Operator::Call { function_index } = op.unwrap() {
+                                Some(function_index as usize)
+                            } else {
+                                None
+                            }
+                        })
+                        .collect::<Vec<_>>(),
+                );
+            }
+            _ => {}
+        }
+    }
+    let start = start.unwrap();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut stack = vec![start];
+    let mut reachable_import = false;
+    let mut cycle = false;
+    while let Some(f) = stack.pop() {
+        if f < imports {
+            reachable_import = true;
+            continue;
+        }
+        if !seen.insert(f) {
+            continue;
+        }
+        for &target in &edges[f - imports] {
+            if target == f {
+                cycle = true;
+            }
+            stack.push(target);
+        }
+    }
+    let unreachable_import_call = edges.iter().enumerate().any(|(ordinal, targets)| {
+        !seen.contains(&(imports + ordinal)) && targets.iter().any(|&i| i < imports)
+    });
+    (
+        edges.len(),
+        reachable_import,
+        unreachable_import_call,
+        cycle,
+    )
+}
+
+#[test]
+fn selfhost_codrive_hostless_root_final_reachable_closure_proves_no_suspend_not_no_alloc() {
+    let c = compiler();
+    let modules = r32_modules(R32_ASYNC);
+    for recursive in [false, true] {
+        let source = r40_hostless_source(recursive, false);
+        let a = r34_ordinary(&c, &source, &modules, true);
+        let (n, reachable_import, unused_import, cycle) = r40_actual_closure(a.wasm());
+        assert!(n <= 64);
+        assert!(!reachable_import);
+        assert!(
+            unused_import,
+            "actual unused helpers still call real host authority"
+        );
+        assert_eq!(
+            cycle, recursive,
+            "recursive pure closure is structural, not termination inference"
+        );
+        let (v, r) = natk_core::execute_with_codrive_report(&a, 1_000_000).unwrap();
+        assert_eq!(v, Value::U64(42));
+        assert_eq!(
+            (
+                r.ready,
+                r.pending,
+                r.workers_started,
+                r.registrations,
+                r.guest_start_returns,
+                r.guest_resume_calls
+            ),
+            (0, 0, 0, 0, 0, 0)
+        );
+        let hard =
+            "#[require(no_suspend,async_suspend,async_save,async_restore,async_state_transition)]";
+        let (status, bytes, rows) = r35_diag(&c, &r35_annotate(&source, hard), &modules);
+        assert_eq!(status, Value::U64(0));
+        assert!(rows.is_none());
+        assert_eq!(bytes.unwrap().as_slice(), a.wasm());
+        let expect =
+            "#[expect(no_suspend,allocation,async_save,async_restore,async_state_transition)]";
+        let annotated = r35_annotate(&source, expect);
+        let (status, bytes, rows) = r35_diag(&c, &annotated, &modules);
+        assert_eq!(status, Value::U64(0));
+        assert_eq!(bytes.unwrap().as_slice(), a.wasm());
+        assert_eq!(
+            rows.unwrap(),
+            r35_rows(&annotated, &modules, &[(expect, &[(4, 107)])])
+        );
+        // Existing conservative semantic allocation policy unchanged even
+        // though this bounded reachable closure has no imported call.
+        r35_reject(
+            &c,
+            &r35_annotate(&source, "#[require(no_alloc)]"),
+            &modules,
+            Some(107),
+        );
+    }
+}
+#[test]
+fn selfhost_codrive_hostless_proof_conservative_for_reachable_host_overbound_and_graph() {
+    let c = compiler();
+    let modules = r32_modules(R32_ASYNC);
+    let source = r40_hostless_source(false, true);
+    let a = r34_ordinary(&c, &source, &modules, true);
+    assert!(r40_actual_closure(a.wasm()).1);
+    assert_eq!(
+        natk_core::execute_with_codrive_report(&a, 1_000_000)
+            .unwrap()
+            .0,
+        Value::U64(42)
+    );
+
+    // Keep real unreachable host-importing helpers and deliberately exceed
+    // the exact 64-defined-function physical analysis bound without adding
+    // any runtime host call, task, or hidden work.
+    let helpers: String = (0..65)
+        .map(|i| format!("fn unused{i}()->u64{{return 16;}}"))
+        .collect();
+    let over = r40_hostless_source(false, false).replace(
+        "async fn main()->u64{",
+        &format!("{helpers}async fn main()->u64{{"),
+    );
+    let b = r34_ordinary(&c, &over, &modules, true);
+    let (n, reachable_import, unused_import, _) = r40_actual_closure(b.wasm());
+    assert!(n > 64 && !reachable_import && unused_import);
+    assert_eq!(
+        natk_core::execute_with_codrive_report(&b, 1_000_000)
+            .unwrap()
+            .0,
+        Value::U64(42)
+    );
+
+    for (source, baseline) in [(source, a), (over, b)] {
+        r35_reject(
+            &c,
+            &r35_annotate(&source, "#[require(no_suspend)]"),
+            &modules,
+            Some(107),
+        );
+        let attr = "#[expect(no_suspend,no_alloc,async_save)]";
+        let annotated = r35_annotate(&source, attr);
+        let (status, bytes, rows) = r35_diag(&c, &annotated, &modules);
+        assert_eq!(status, Value::U64(0));
+        assert_eq!(bytes.unwrap().as_slice(), baseline.wasm());
+        assert_eq!(
+            rows.unwrap(),
+            r35_rows(&annotated, &modules, &[(attr, &[(4, 107), (8, 107)])])
+        );
+    }
+    let dynamic = r32_direct_source(true);
+    r35_reject(
+        &c,
+        &r35_annotate(&dynamic, "#[require(no_suspend)]"),
+        &modules,
+        Some(106),
+    );
+    let attr = "#[expect(no_suspend,no_alloc,async_save)]";
+    let annotated = r35_annotate(&dynamic, attr);
+    let (status, bytes, rows) = r35_diag(&c, &annotated, &modules);
+    assert_eq!(status, Value::U64(0));
+    assert_eq!(
+        rows.unwrap(),
+        r35_rows(
+            &annotated,
+            &modules,
+            &[(attr, &[(4, 107), (8, 106), (16, 106)])]
+        )
+    );
+    let a = natk_core::load_bootstrap_artifact(bytes.unwrap()).unwrap();
+    r33_wakes(&a, 1049, 1106);
+}
+#[test]
+fn native_codrive_hostless_decoder_follows_actual_backward_calls_and_not_immediates() {
+    let verifier = natk_pending_verifier(
+        &VERIFY_PENDING
+            .replace("::pending_test_wasm;", "::codrive_reachable_hostless;")
+            .replace("pending_test_wasm(&b)", "codrive_reachable_hostless(&b)"),
+    );
+    // Valid ordinary producer profile. The unused function physically calls
+    // actual import0; root reaches only constant16. 0x10 is an Immediate.
+    let unused = r31_valid_wat(&r31_text(
+        R31_IMPORTS,
+        "(func (result i64) call 0 drop) (func (result i64) i64.const 16) (func (export \"_start\") (result i64) call 19)",
+    ));
+    assert!(r31_prove(&verifier, &unused));
+    assert!(unused.windows(2).any(|w| w == [0x42, 0x10]));
+    let reached = r31_valid_wat(&r31_text(
+        R31_IMPORTS,
+        "(func (result i64) call 0 drop) (func (result i64) call 18) (func (export \"_start\") (result i64) call 19)",
+    ));
+    assert!(
+        !r31_prove(&verifier, &reached),
+        "transitive backward reachable import"
+    );
+    let cycle = r31_valid_wat(&r31_text(
+        R31_IMPORTS,
+        "(func (result i64) call 19) (func (result i64) call 18) (func (export \"_start\") (result i64) call 18)",
+    ));
+    assert!(
+        r31_prove(&verifier, &cycle),
+        "finite closure can prove no host without claiming termination"
+    );
+    // Invalid direct function index in an otherwise exact emitted profile.
+    use wasmparser::{Operator, Parser, Payload};
+    let mut bad = unused.clone();
+    let mut found = None;
+    for payload in Parser::new(0).parse_all(&unused) {
+        if let Payload::CodeSectionEntry(b) = payload.unwrap() {
+            let mut reader = b.get_operators_reader().unwrap();
+            while !reader.eof() {
+                let at = reader.original_position();
+                if matches!(
+                    reader.read().unwrap(),
+                    Operator::Call { function_index: 19 }
+                ) {
+                    found = Some(at);
+                }
+            }
+        }
+    }
+    let at = found.unwrap();
+    assert_eq!(&unused[at..at + 2], &[0x10, 19]);
+    bad[at + 1] = 127;
+    assert!(!r31_prove(&verifier, &bad));
+}

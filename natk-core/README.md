@@ -3660,3 +3660,21 @@ mutable guard remains physically emitted, including checked arithmetic;
 actual true2077 and false2007 return via ordinary2981 B artifact,
 native validator and state-proof byte identity. This proves source
 constructor choice only, not actual provider readiness.
+
+### Native positive no_suspend from actual reachable closure (R40)
+
+For a source-validated native Co-Drive root whose final bytes pass the
+strict ordinary raw profile, a bounded exact decoded function-call
+closure can now verify no_suspend (including async_suspend spelling).
+The actual exported _start and defined/imported indices determine
+reachability; every reachable body is decoded and monotonic transitive
+closure is solved within at most 64 defined functions. Unreachable
+ordinary helpers containing host calls do not invalidate the reachable
+closure. Any reachable imported call, malformed shape, or capacity
+overflow remains Unknown, and actual graph suspension remains Retained.
+Cycles are analyzed finitely without claiming runtime termination.
+Allocation is still Unknown. Actual pure/finite recursive root result42,
+ordinary2152/2154 B, mandatory unused imports still present; hard proof
+and advisory exact rows/unchanged bytes validated. Reachable host helpers,
+overbound3192B and actual graph negative tests, raw backward call,
+literal immediate0x10, recursive closure and invalid index cases pass.

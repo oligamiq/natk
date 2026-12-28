@@ -1201,3 +1201,86 @@ pub fn codrive_async_shape(out:&Block)->u64{
     if codrive_scalar_wasm(&out){return 0;}
     return missing();
 }
+
+// A final ordinary Co-Drive artifact may retain mandatory host imports
+// which its executable root cannot reach. Prove absence of ANY reachable
+// import without assuming a host primitive is semantically nonblocking.
+// This bounded physical call closure is not a termination/alloc proof.
+#[copy]
+struct HostlessPass{ok:u64,bits:u64}
+fn hostless_bad()->HostlessPass{return HostlessPass{ok:0,bits:0};}
+fn hostless_body(b:&Block,at:u64,limit:u64,imports:u64,defined:u64,known:u64)->HostlessPass{
+    let mut p:u64=body_declarations(&b,at,limit);
+    if p==missing(){return hostless_bad();}
+    let mut bits:u64=known;
+    while p<limit{
+        let op:u64=byte(&b,p,limit);
+        let next:u64=check_op_end(&b,p,limit,op);
+        if next==missing()||next<=p||next>limit{return hostless_bad();}
+        if op==16{
+            let idx:Decoded=u32_leb(&b,p+1,limit);
+            if idx.next!=next||idx.value<imports{return hostless_bad();}
+            let ordinal:u64=idx.value-imports;
+            if ordinal>=defined{return hostless_bad();}
+            bits=bits|(1<<ordinal);
+        }
+        p=next;
+    }
+    if p!=limit{return hostless_bad();}
+    return HostlessPass{ok:1,bits:bits};
+}
+fn hostless_pass(b:&Block,sec:Section,imports:u64,defined:u64,known:u64)->HostlessPass{
+    let count:Decoded=u32_leb(&b,sec.start,sec.end);
+    if count.next==missing()||count.value!=defined{return hostless_bad();}
+    let mut p:u64=count.next;let mut i:u64=0;let mut bits:u64=known;
+    while i<defined{
+        let size:Decoded=u32_leb(&b,p,sec.end);
+        if size.next==missing()||size.next>sec.end||size.value>sec.end-size.next{return hostless_bad();}
+        let limit:u64=size.next+size.value;
+        if (bits&(1<<i))!=0{
+            let reached:HostlessPass=hostless_body(&b,size.next,limit,imports,defined,bits);
+            if reached.ok!=1{return hostless_bad();}
+            bits=reached.bits;
+        }
+        p=limit;i=i+1;
+    }
+    if p!=sec.end{return hostless_bad();}
+    return HostlessPass{ok:1,bits:bits};
+}
+pub fn codrive_reachable_hostless(out:&Block)->bool{
+    // Strict whole-module structural profile first: no hidden state,
+    // indirect calls or extra exports; all body/control operands bounded.
+    // Full Wasm type/stack validation still required independently.
+    if !codrive_scalar_wasm(&out){return false;}
+    let end:u64=length(&out);
+    let t:Section=section(&out,8,end,1);
+    let tc:Decoded=u32_leb(&out,t.start,t.end);
+    if tc.next==missing(){return false;}
+    let imp:Section=section(&out,t.end,end,2);
+    let ic:Decoded=u32_leb(&out,imp.start,imp.end);
+    if ic.next==missing(){return false;}
+    let f:Section=section(&out,imp.end,end,3);
+    let fc:Decoded=u32_leb(&out,f.start,f.end);
+    // Use one explicit bounded bitset. Larger actual artifacts stay
+    // Unknown rather than claiming an incomplete closure proves absence.
+    if fc.next==missing()||fc.value==0||fc.value>64||fc.value+ic.value!=tc.value{return false;}
+    let e:Section=section(&out,f.end,end,7);
+    let p:u64=exact_u32(&out,e.start,e.end,1);
+    if p==missing(){return false;}
+    let q:u64=exact_name(&out,p,e.end,"_start");
+    if q==missing()||byte(&out,q,e.end)!=0{return false;}
+    let root:Decoded=u32_leb(&out,q+1,e.end);
+    if root.next!=e.end||root.value<ic.value||root.value>=tc.value{return false;}
+    let c:Section=section(&out,e.end,end,10);
+    if c.start==missing()||c.end!=end{return false;}
+    let mut bits:u64=1<<(root.value-ic.value);let mut round:u64=0;
+    // Monotone closure: at most defined-1 new bits after the root.
+    // Cycles do not imply runtime termination, only finite graph analysis.
+    while round<fc.value{
+        let next:HostlessPass=hostless_pass(&out,c,ic.value,fc.value,bits);
+        if next.ok!=1{return false;}
+        if next.bits==bits{return true;}
+        bits=next.bits;round=round+1;
+    }
+    return false;
+}

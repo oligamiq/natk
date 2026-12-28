@@ -78,6 +78,7 @@ use bootstrap::artifact_verify::pure_scalar_wasm;
 use bootstrap::artifact_verify::codrive_scalar_wasm;
 use bootstrap::artifact_verify::codrive_graph_wasm;
 use bootstrap::artifact_verify::codrive_async_shape;
+use bootstrap::artifact_verify::codrive_reachable_hostless;
 use bootstrap::codegen_body::GraphBody;
 use bootstrap::codegen_body::prepare_codrive_graph;
 use bootstrap::codegen_body::remap_graph_calls;
@@ -1740,12 +1741,18 @@ fn codrive_root_group(s:&Input,sigs:&Block,owner:u64,group:OptimizationGroup)->b
     if owner!=entry_owner(&s,&sigs){return false;}
     return ((group.hard|group.expected)&~124)==0;
 }
-fn codrive_property_status(bit:u64,shape:u64)->u64{
+fn codrive_property_status(bit:u64,shape:u64,hostless:bool)->u64{
     if shape>1{return 107;}
     // Source bit4 = semantic allocation, never inferred from scalar bytes.
     // Opaque host calls remain even in a verified stripped ordinary module.
     if bit==4{return 107;}
-    if bit==8{if shape==1{return 106;}return 107;}
+    if bit==8{
+        if shape==1{return 106;}
+        // A verified actual ordinary root closure with no reachable
+        // import has no opaque host effect, even with unused imports.
+        if hostless{return 0;}
+        return 107;
+    }
     if bit==16||bit==32||bit==64{if shape==1{return 106;}return 0;}
     return 107;
 }
@@ -1753,6 +1760,7 @@ fn finish_codrive_requirements(s:&Input,root:OptimizationGroup,out:&Block,emitte
     if emitted!=0{return emitted;}
     if root.hard==0{return 0;}
     let shape:u64=codrive_async_shape(&out);
+    let hostless:bool=shape==0&&(root.hard&8)!=0&&codrive_reachable_hostless(&out);
     let mut pos:u64=root.start;
     while pos<root.end{
         let attr:OptimizationAttr=optimization_attribute(&s,pos,root.end);
@@ -1761,7 +1769,7 @@ fn finish_codrive_requirements(s:&Input,root:OptimizationGroup,out:&Block,emitte
             let mut bit:u64=4;
             while bit<=64{
                 if (attr.mask&bit)!=0{
-                    let status:u64=codrive_property_status(bit,shape);
+                    let status:u64=codrive_property_status(bit,shape,hostless);
                     if status!=0{return pack_status(status,attr.start,attr.end);}
                 }
                 bit=bit<<1;
@@ -1773,6 +1781,7 @@ fn finish_codrive_requirements(s:&Input,root:OptimizationGroup,out:&Block,emitte
 }
 fn collect_codrive_expectations(s:&Input,root:OptimizationGroup,out:&Block,diagnostics:&mut Block)->u64{
     let shape:u64=codrive_async_shape(&out);
+    let hostless:bool=shape==0&&(root.expected&8)!=0&&codrive_reachable_hostless(&out);
     let base:u64=length(&diagnostics);
     let mut pos:u64=root.start;let mut words:u64=0;
     while pos<root.end{
@@ -1784,7 +1793,7 @@ fn collect_codrive_expectations(s:&Input,root:OptimizationGroup,out:&Block,diagn
                 if (attr.mask&bit)!=0{
                     words=words+4;
                     if words>root.warning_words{return pack_status(107,attr.start,attr.end);}
-                    let status:u64=codrive_property_status(bit,shape);
+                    let status:u64=codrive_property_status(bit,shape,hostless);
                     if status!=0{
                         if !seq_push(&mut diagnostics,bit)||!seq_push(&mut diagnostics,status)||!seq_push(&mut diagnostics,attr.start)||!seq_push(&mut diagnostics,attr.end){return pack_status(108,attr.start,attr.end);}
                     }

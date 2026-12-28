@@ -487,3 +487,17 @@ problem, not license to force extra frame/yield; design separate.
  3096/2961B and known Pending retain graph. Independent actual review
   and strict focused Clippy clean.
 - [x] Independent actual review/full regression/exact native fixedpoint/push.
+
+### R40 native actual reachable hostless no_suspend proof
+
+- [x] Actual RED source hard positive and raw decoder missing, conservative
+  Unknown/Retained negatives already pass.
+- [x] Exact ordinary profile, actual root reachability decoded bounded
+  closure, only no_suspend positive; imports reachable/overbound/malformed
+  Unknown, graph Retained, allocation Unknown. Preaudit corrected Copy
+  product field representation to u64 before integration.
+- [x] Actual GREEN3 incl independent raw decoder and pure root recursion,
+  result42, ordinary2152/2154B, unused importing helpers, real reachable
+  host and overbound3192B, graph both wakes, exact hard/advisory.
+  Independent actual audit and strict focused Clippy clean.
+- [x] Independent actual review/full regression/exact native fixedpoint/push.
