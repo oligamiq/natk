@@ -2050,7 +2050,7 @@ fn selfhost_hard_operation_requirements_reject_retained_or_unsupported_evidence(
     assert!(bytes.is_none());
     for source in [
         "#[require(call)]fn main()->u64{42}",
-        "#[expect(computation)]fn main()->u64{42}",
+        "#[expect(computation)]fn helper()->u64{42}fn main()->u64{helper()}",
         "#[require(unrecognized)]fn main()->u64{42}",
         "fn main()->u64{if true{#[require(computation)]let x:u64=42;}return 42;}",
         "#[require(computation)]async fn main()->u64{return await test::pending_once(42);}",

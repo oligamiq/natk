@@ -1983,3 +1983,46 @@ The source compiler's new exact optional host declaration and the
 existing 13/14-import backing group are independently tested; the
 diagnostic extension is the exact optional additional import, not a
 requirement on earlier artifacts.
+
+### Nonfatal whole-root optimization expectations
+
+The executable root now accepts `#[expect(...)]` and its
+`expect_eliminated` spelling, including a mixture with hard requirements.
+Each expected property uses the same independently validated final-artifact
+evidence as the corresponding hard requirement. Retained or unknown
+evidence becomes a diagnostic warning rather than a compilation failure;
+verified expectations produce no report. Hard/source failures still
+block artifact and warning publication.
+
+Parsing preserves each individual attribute's exact source byte range.
+Repeated names or aliases within that attribute are deduplicated,
+while the same property in different attributes remains a distinct
+source origin. Expected properties are visited in ascending canonical
+bit order within source attribute order. The driver reserves exactly
+four words per potential warning before full/compact output reservation
+from the same explicit provider, never grows that backing, and closes
+an empty diagnostic block instead of publishing it. Evidence-row
+capacity failure and diagnostic transfer failure do not publish an
+artifact. The ordinary compiler artifact remains a standard Wasm byte
+publication independent of any report, and a successful warning-bearing
+result still has compile status zero.
+
+The supported scope here is the whole source root of an ordinary pure
+module or the previously certified finite effect/named-root closure.
+For ordinary pure root function evidence, a retained direct call is
+computation and unknown transitive branch evidence, not a fabricated
+branch-elimination proof. Selected pure Ready, actual real Pending,
+and physical/opaque host distinctions remain exact. Unsupported
+nonroot expectation scopes and the combination of root expectation
+and statement proof backing explicitly reject in this stage; they are
+not silently dropped.
+
+Verified self-host evidence: stage1/2/3 are byte-identical 261760 B,
+SHA-256 df03aab7deface67e401b4ea63ad24162e5121cdae4d7129af6e41234a353cd5.
+All 46 successful and 19 rejected fixtures repeat across the three
+stages. A retained computation warns at bytes 4..26 and emits a
+99 B module returning 42; real Pending warns for unproved allocation
+and retained suspension at bytes 4..34 and emits a 146 B module
+returning 42. A verified expectation emits no warning (59 B).
+The workspace and five native-target checks passed (415 tests total),
+including artifact validation, exact stderr checks, and strict Clippy.

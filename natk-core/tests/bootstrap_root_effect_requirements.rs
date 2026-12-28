@@ -353,7 +353,7 @@ fn unsupported_effect_scopes_or_properties_have_no_published_proof() {
             "return await test::pending_once(42);",
         ),
         (
-            "#[expect(no_suspend)]",
+            "#[expect(unrecognized)]",
             "return await test::pending_once(42);",
         ),
     ] {

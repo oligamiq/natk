@@ -175,58 +175,110 @@ fn effect_property(s:&Input,p:Span)->u64{
     }
     return 0;
 }
-// Mode 0 is the old direct scalar checker; mode 1 is the pure bundle
-// checker (operation bits only); mode 2 retains the full effect mask.
-fn require_attributes_impl(s:&Input,a:SyntaxNode,mode:u64)->CheckResult{
-    let mut pos:u64=a.start;let mut mask:u64=0;
-    while pos<a.end{
-        let mark:Token=next(&s,pos);
-        if symbol(&s,mark)!=35{return bad(2,pos,a.end);}
-        let open:Token=next(&s,token_span(mark).end);
-        if symbol(&s,open)!=91{return bad(2,pos,a.end);}
-        let name:Token=next(&s,token_span(open).end);
-        let name_span:Span=token_span(name);
-        let mut hard:bool=word(&s,name_span.start,name_span.end,"require");
-        if mode!=0&&name_span.end-name_span.start==18&&word(&s,name_span.start,name_span.start+7,"require")&&word(&s,name_span.start+7,name_span.end,"_eliminated"){hard=true;}
-        if !hard{return bad(2,name_span.start,name_span.end);}
-        let paren:Token=next(&s,name_span.end);
-        if symbol(&s,paren)!=40{return bad(2,name_span.start,name_span.end);}
-        pos=token_span(paren).end;
-        let mut count:u64=0;
-        while pos<a.end{
-            let arg:Token=next(&s,pos);
-            let p:Span=token_span(arg);
-            if symbol(&s,arg)==41{pos=p.end;break;}
-            if !identity(arg){return bad(2,p.start,p.end);}
-            if mode!=0&&word(&s,p.start,p.end,"computation"){mask=mask|1;}
-            else if mode!=0&&word(&s,p.start,p.end,"branch"){mask=mask|2;}
-            else{
-                let effect:u64=effect_property(&s,p);
-                if effect==0{return bad(2,p.start,p.end);}
-                if mode==2{mask=mask|effect;}
-            }
-            count=count+1;
-            let sep:Token=next(&s,p.end);
-            let q:Span=token_span(sep);
-            if symbol(&s,sep)==41{pos=q.end;break;}
-            if symbol(&s,sep)!=44{return bad(2,q.start,q.end);}
-            pos=q.end;
-        }
-        if count==0{return bad(2,name_span.start,name_span.end);}
-        let close:Token=next(&s,pos);
-        if symbol(&s,close)!=93{return bad(2,pos,a.end);}
-        pos=token_span(close).end;
+// One source attribute's exact range and distinct property mask. Parsing
+// never proves any property; a final artifact verifier supplies status.
+#[copy]
+pub struct OptimizationAttr{pub code:u64,pub start:u64,pub end:u64,pub required:u64,pub mask:u64}
+fn attr_bad(start:u64,end:u64)->OptimizationAttr{return OptimizationAttr{code:2,start:start,end:end,required:0,mask:0};}
+// Mode 0: legacy hard-only direct parser; mode 1: hard-only bundle parser;
+// mode 2: accepts both hard and advisory attributes.
+fn parse_optimization_attribute(s:&Input,at:u64,limit:u64,mode:u64)->OptimizationAttr{
+    if at>=limit||limit>input_length(&s){return attr_bad(at,limit);}
+    let mark:Token=next(&s,at);let first:Span=token_span(mark);
+    if symbol(&s,mark)!=35||first.end>limit{return attr_bad(first.start,first.end);}
+    let open:Token=next(&s,first.end);
+    if symbol(&s,open)!=91||token_span(open).end>limit{return attr_bad(first.start,limit);}
+    let name:Token=next(&s,token_span(open).end);
+    let n:Span=token_span(name);
+    if n.end>limit{return attr_bad(n.start,n.end);}
+    let mut hard:bool=word(&s,n.start,n.end,"require");
+    if mode!=0&&n.end-n.start==18&&word(&s,n.start,n.start+7,"require")&&word(&s,n.start+7,n.end,"_eliminated"){hard=true;}
+    let mut advisory:bool=false;
+    if mode==2{
+        advisory=word(&s,n.start,n.end,"expect");
+        if n.end-n.start==17&&word(&s,n.start,n.start+6,"expect")&&word(&s,n.start+6,n.end,"_eliminated"){advisory=true;}
     }
+    if !hard&&!advisory{return attr_bad(n.start,n.end);}
+    let paren:Token=next(&s,n.end);
+    if symbol(&s,paren)!=40||token_span(paren).end>limit{return attr_bad(n.start,n.end);}
+    let mut pos:u64=token_span(paren).end;
+    let mut mask:u64=0;let mut closed:bool=false;
+    while pos<limit{
+        let arg:Token=next(&s,pos);let p:Span=token_span(arg);
+        if p.end>limit{return attr_bad(p.start,p.end);}
+        if symbol(&s,arg)==41{pos=p.end;closed=true;break;}
+        if !identity(arg){return attr_bad(p.start,p.end);}
+        let mut effect:u64=effect_property(&s,p);
+        if mode!=0&&word(&s,p.start,p.end,"computation"){effect=1;}
+        if mode!=0&&word(&s,p.start,p.end,"branch"){effect=2;}
+        if effect==0{return attr_bad(p.start,p.end);}
+        mask=mask|effect;
+        let sep:Token=next(&s,p.end);let q:Span=token_span(sep);
+        if q.end>limit{return attr_bad(q.start,q.end);}
+        if symbol(&s,sep)==41{pos=q.end;closed=true;break;}
+        if symbol(&s,sep)!=44{return attr_bad(q.start,q.end);}
+        pos=q.end;
+    }
+    if mask==0||!closed{return attr_bad(n.start,n.end);}
+    let close:Token=next(&s,pos);let end:Span=token_span(close);
+    if symbol(&s,close)!=93||end.end>limit{return attr_bad(pos,limit);}
+    let mut required:u64=0;if hard{required=1;}
+    return OptimizationAttr{code:0,start:first.start,end:end.end,required:required,mask:mask};
+}
+pub fn optimization_attribute(s:&Input,at:u64,limit:u64)->OptimizationAttr{return parse_optimization_attribute(&s,at,limit,2);}
+
+// Preserve the old hard-only APIs and their mask meanings: direct has no
+// operation bits, the closed bundle exposes only computation/branch, and
+// the effect root exposes the full detailed mask. Advisory attributes
+// require an explicit diagnostic-aware caller instead of disappearing here.
+fn require_attributes_impl(s:&Input,a:SyntaxNode,mode:u64)->CheckResult{
+    let mut pos:u64=a.start;let mut mask:u64=0;let mut count:u64=0;
+    let mut parser_mode:u64=0;if mode!=0{parser_mode=1;}
+    while pos<a.end{
+        let attr:OptimizationAttr=parse_optimization_attribute(&s,pos,a.end,parser_mode);
+        if attr.code!=0{return bad(attr.code,attr.start,attr.end);}
+        if attr.end<=pos{return bad(2,pos,a.end);}
+        mask=mask|attr.mask;pos=attr.end;count=count+1;
+    }
+    if count!=a.count||pos!=a.end{return bad(2,a.start,a.end);}
+    if mode==0{return good(0);}
+    if mode==1{return good(mask&3);}
     return good(mask);
 }
-
-// The legacy direct scalar emitter has no local operation proof. Only the
-// bundle path validates these explicit bits against its final code body.
 pub fn require_attributes(s:&Input,a:SyntaxNode)->CheckResult{return require_attributes_impl(&s,a,0);}
 pub fn bundle_require_attributes(s:&Input,a:SyntaxNode)->CheckResult{return require_attributes_impl(&s,a,1);}
-// Parsing never proves an absence: the effect-aware root verifier must
-// independently classify the actual final artifact and reject unknowns.
 pub fn bundle_effect_requirements(s:&Input,a:SyntaxNode)->CheckResult{return require_attributes_impl(&s,a,2);}
+
+#[copy]
+pub struct OptimizationGroup{pub code:u64,pub start:u64,pub end:u64,pub hard:u64,pub expected:u64,pub warning_words:u64}
+fn group_bad(start:u64,end:u64)->OptimizationGroup{return OptimizationGroup{code:2,start:start,end:end,hard:0,expected:0,warning_words:0};}
+// Maximum diagnostic words, independent of future proof outcomes: four
+// words for each distinct property bit in each advisory attribute. Repeated
+// attributes retain distinct exact ranges; duplicates within one do not.
+pub fn optimization_group(s:&Input,a:SyntaxNode)->OptimizationGroup{
+    let mut p:u64=a.start;let mut count:u64=0;
+    let mut hard:u64=0;let mut expected:u64=0;let mut warning_words:u64=0;
+    while p<a.end{
+        let attr:OptimizationAttr=optimization_attribute(&s,p,a.end);
+        if attr.code!=0{return group_bad(attr.start,attr.end);}
+        if attr.end<=p{return group_bad(p,a.end);}
+        if attr.required!=0{hard=hard|attr.mask;}
+        else{
+            expected=expected|attr.mask;
+            let mut remaining:u64=attr.mask;
+            while remaining!=0{
+                if (remaining&1)!=0{
+                    if warning_words>18446744073709551611{return group_bad(attr.start,attr.end);}
+                    warning_words=warning_words+4;
+                }
+                remaining=remaining>>1;
+            }
+        }
+        p=attr.end;count=count+1;
+    }
+    if count!=a.count||p!=a.end{return group_bad(a.start,a.end);}
+    return OptimizationGroup{code:0,start:a.start,end:a.end,hard:hard,expected:expected,warning_words:warning_words};
+}
 
 fn collect(s:&Input,b:&mut Block,n:SyntaxNode)->CheckResult{
     if n.kind!=60||n.aux>1{return bad(2,n.start,n.end);}

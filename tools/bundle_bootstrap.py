@@ -8,7 +8,7 @@ From any cwd:
 
 The first form writes a *new* file (refuses overwrite) containing a root
 executable followed by canonical source module paths in sorted order. All
-bootstrap/*.nk and the three explicit backing standard-library modules are
+bootstrap/*.nk and the four explicit backing standard-library modules are
 included; no unrelated async stdout/file system modules are included.
 The format is path LF decimal byte length LF exact UTF-8 source LF @ LF.
 The root path is empty. CRLF/source bytes are preserved, not normalized.
@@ -34,6 +34,7 @@ def source_modules() -> list[tuple[str, Path]]:
     modules.extend(
         (name, ROOT / file)
         for name, file in (
+            ("alloc::diagnostics", "library/alloc/diagnostics.nk"),
             ("alloc::publish", "library/alloc/publish.nk"),
             ("alloc::words", "library/alloc/words.nk"),
             ("std::io::input", "library/std/io/input.nk"),

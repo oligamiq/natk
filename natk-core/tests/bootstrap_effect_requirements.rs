@@ -139,3 +139,75 @@ fn old_masks_and_precise_hard_syntax_are_preserved() {
         );
     }
 }
+
+fn warning_driver(query: &str) -> Artifact {
+    let mut registry = STANDARD_MODULES.to_vec();
+    registry.extend_from_slice(MODULES);
+    let source = r#"
+use std::io::input::Input;use std::io::input::Open;use std::io::input::acquire;use std::io::input::release;use std::io::input::length;
+use bootstrap::syntax::attributes;use bootstrap::syntax::Parsed;
+use bootstrap::semantic::optimization_attribute;
+use bootstrap::semantic::optimization_group;
+fn inspect(input:&Input)->u64{
+    let limit:u64=length(&input);
+    match attributes(&input,0,limit){
+        Parsed::Ok(a)=>{QUERY},
+        Parsed::Err(e)=>{return (255<<56)|(e.start<<36)|(e.end<<18);},
+    }
+}
+fn main()->u64{match acquire(){Open::Ok(input)=>{let result:u64=inspect(&input);release(input);return result;},Open::Err(e)=>{return 18446744073709551615;},}}
+"#.replace("QUERY", query);
+    compile_with_modules(&source, &registry).unwrap()
+}
+
+#[test]
+fn warning_group_reserves_per_attribute_and_preserves_hard_masks() {
+    let art = warning_driver(
+        "let r=optimization_group(&input,a);if r.code!=0{return (r.code<<56)|(r.start<<36)|(r.end<<18);}return (r.warning_words<<36)|(r.hard<<18)|r.expected;",
+    );
+    let input = "/* leading */ #[require(no_alloc)] #[expect(allocation,no_alloc,branch)] // comment\n #[expect_eliminated(branch,async_restore)] #[require_eliminated(computation,guest_global_read)] fn main()->u64{1}";
+    assert_eq!(
+        read(&art, input),
+        (16 << 36) | ((4 | 1 | 65536) << 18) | (4 | 2 | 32)
+    );
+    assert_eq!(read(&art, "fn main()->u64{1}"), 0);
+    assert_eq!(
+        read(&art, "#[require(no_suspend)] fn main()->u64{1}"),
+        8 << 18
+    );
+    let all = "computation,branch,no_alloc,allocation,no_suspend,async_suspend,async_save,async_restore,async_state_transition,memory,memory_read,memory_write,dynamic_dispatch,guest_memory,guest_memory_growth,guest_alloc,guest_dynamic_alloc,guest_memory_read,guest_memory_write,guest_global_read,guest_global_write";
+    let input = format!("#[expect({all})] #[expect_eliminated({all})] fn main()->u64{{1}}");
+    assert_eq!(read(&art, &input), (144 << 36) | ((1 << 18) - 1));
+    for (src, bad) in [
+        ("#[expect(unknown)]", "unknown"),
+        ("#[expect()]", "expect"),
+        ("#[expectation(branch)]", "expectation"),
+        (
+            "#[expect_eliminated(guest_memory_more)]",
+            "guest_memory_more",
+        ),
+    ] {
+        let start = src.find(bad).unwrap() as u64;
+        let end = start + bad.len() as u64;
+        assert_eq!(
+            read(&art, src),
+            (2 << 56) | (start << 36) | (end << 18),
+            "{src}"
+        );
+    }
+}
+
+#[test]
+fn warning_attribute_has_exact_range_and_does_not_consume_adjacent_attribute() {
+    let art = warning_driver(
+        "let first=optimization_attribute(&input,0,a.end);if first.code!=0{return 99;}let second=optimization_attribute(&input,first.end,a.end);if second.code!=0||first.required!=0||second.required!=1||first.mask!=6||second.mask!=8{return 98;}return (first.start<<48)|(first.end<<32)|(second.start<<16)|second.end;",
+    );
+    let first = "#[expect(allocation,no_alloc,branch)]";
+    let second = "#[require_eliminated(no_suspend)]";
+    let src = format!("/* lead */ {first} // comment\n  {second} fn main()->u64{{1}}");
+    let a = src.find(first).unwrap() as u64;
+    let b = a + first.len() as u64;
+    let c = src.find(second).unwrap() as u64;
+    let d = c + second.len() as u64;
+    assert_eq!(read(&art, &src), (a << 48) | (b << 32) | (c << 16) | d);
+}

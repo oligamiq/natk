@@ -183,7 +183,7 @@ fn rejects_incomplete_unknown_and_wrong_role_host_contracts() {
 #[test]
 fn actual_bootstrap_backing_signatures_and_host_indices() {
     let a = artifact(
-        "if host_count(&sigs)!=14||callable_count(&sigs)<50{return 99;}let mut i:u64=0;let mut imports:u64=0;let mut functions:u64=14;let mut mask:u64=0;while i<record_count(&sigs){if record_field(&sigs,i,0)==1{let prim:u64=record_field(&sigs,i,10);let idx:u64=record_field(&sigs,i,11);if prim!=0{if idx!=imports{return 98;}if prim>14||(mask&(1<<prim))!=0{return 96;}mask=mask|(1<<prim);imports=imports+1;}else{if idx!=functions{return 97;}functions=functions+1;}}i=i+1;}if imports!=14||mask!=32766{return 95;}return 0;",
+        "if host_count(&sigs)!=15||callable_count(&sigs)<50{return 99;}let mut i:u64=0;let mut imports:u64=0;let mut functions:u64=15;let mut mask:u64=0;while i<record_count(&sigs){if record_field(&sigs,i,0)==1{let prim:u64=record_field(&sigs,i,10);let idx:u64=record_field(&sigs,i,11);if prim!=0{if idx!=imports{return 98;}if prim>15||(mask&(1<<prim))!=0{return 96;}mask=mask|(1<<prim);imports=imports+1;}else{if idx!=functions{return 97;}functions=functions+1;}}i=i+1;}if imports!=15||mask!=65534{return 95;}return 0;",
     );
     let mut sources = vec![("", "fn main()->u64{return 0;}")];
     for m in MODULES {
@@ -218,6 +218,10 @@ fn actual_bootstrap_backing_signatures_and_host_indices() {
         (
             "alloc::publish",
             include_str!("../../library/alloc/publish.nk"),
+        ),
+        (
+            "alloc::diagnostics",
+            include_str!("../../library/alloc/diagnostics.nk"),
         ),
     ]);
     assert_eq!(run(&a, &sources), 0);

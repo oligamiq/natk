@@ -95,6 +95,10 @@ write("required_effect_resumed", "#[require(branch,guest_memory,guest_alloc)]asy
 write("invalid_effect_save", "#[require(async_save)]async fn main()->u64{return await test::pending_once(42);}")
 write("invalid_effect_alloc", "#[require(no_alloc)]async fn main()->u64{return await test::pending_once(42);}")
 write("invalid_effect_dynamic_branch", "#[require(branch)]async fn main()->u64{let mut ready:bool=true;if ready{return await test::pending_once(42);}else{return 0;}}")
+write("expect_warning", "#[expect(computation)]fn main()->u64{let mut x:u64=6;x*7}")
+write("expect_pending", "#[expect(no_alloc,no_suspend)]async fn main()->u64{return await test::pending_once(42);}")
+write("expect_verified", "#[expect(no_alloc,no_suspend,branch)]async fn main()->u64{if true{return 42;}else{return await test::pending_once(99);}}")
+write("invalid_expect_hard", "#[expect(branch)]#[require(computation)]fn main()->u64{let mut x:u64=6;x*7}")
 write("fold_ops", "#[require_eliminated(computation,branch)] fn main()->u64{2*3+36}")
 write("fold_scoped", "#[require(computation,branch)] fn folded()->u64{2*3+36} fn sibling(x:u64)->u64{return x+1;} fn main()->u64{return folded();}")
 write("fold_if", "#[require(branch)] fn main()->u64{let mut n:u64=1;if (true&&true)==true{n=42;}else{n=1/0;}return n;}")
@@ -124,9 +128,16 @@ write("input", "use std::io::input::Input;use std::io::input::Open;use std::io::
 PY
 q="$d/samples"
 for n in 1 2 3; do
-    for sample in arith nominal borrow publish input ready_async async_input terminal_pending terminal_pending_tail pending_slice pending_overwrite pending_sequence pending_sequence_tail pending_remat pending_remat_sequence pending_slotless pending_slotless_mixed choice_ready choice_pending choice_both named_tail named_tail_import named_single named_multi named_choice_pending named_choice_ready known_choice_pending known_choice_ready known_named_ready known_resumed_ready known_resumed_pending known_resumed_named required_effect_ready required_effect_pending required_effect_resumed fold_ops fold_scoped fold_if stmt_fold stmt_return immutable_fold immutable_shadow immutable_branch; do
-        "$runner" --run-wasm "$d/stage$n.wasm" --input-file "$q/$sample.nkb" \
-            --arena-words 131072 --fuel 500000000 --output-file "$q/$sample.stage$n.wasm"
+    for sample in arith nominal borrow publish input ready_async async_input terminal_pending terminal_pending_tail pending_slice pending_overwrite pending_sequence pending_sequence_tail pending_remat pending_remat_sequence pending_slotless pending_slotless_mixed choice_ready choice_pending choice_both named_tail named_tail_import named_single named_multi named_choice_pending named_choice_ready known_choice_pending known_choice_ready known_named_ready known_resumed_ready known_resumed_pending known_resumed_named required_effect_ready required_effect_pending required_effect_resumed expect_warning expect_pending expect_verified fold_ops fold_scoped fold_if stmt_fold stmt_return immutable_fold immutable_shadow immutable_branch; do
+        if [[ $sample == expect_* ]]; then
+            "$runner" --run-wasm "$d/stage$n.wasm" --input-file "$q/$sample.nkb" \
+                --arena-words 131072 --fuel 500000000 --output-file "$q/$sample.stage$n.wasm" \
+                2>"$q/$sample.stage$n.warnings"
+            if [[ $n != 1 ]]; then cmp "$q/$sample.stage1.warnings" "$q/$sample.stage$n.warnings"; fi
+        else
+            "$runner" --run-wasm "$d/stage$n.wasm" --input-file "$q/$sample.nkb" \
+                --arena-words 131072 --fuel 500000000 --output-file "$q/$sample.stage$n.wasm"
+        fi
         wasm-tools validate "$q/$sample.stage$n.wasm"
         if [[ $n != 1 ]]; then cmp "$q/$sample.stage1.wasm" "$q/$sample.stage$n.wasm"; fi
         case "$sample" in
@@ -147,6 +158,21 @@ for n in 1 2 3; do
             known_resumed_ready|known_resumed_pending|known_resumed_named|required_effect_resumed) [[ $("$runner" --run-wasm "$q/$sample.stage$n.wasm") == 43 ]] ;;
             named_multi) [[ $("$runner" --run-wasm "$q/$sample.stage$n.wasm") == 43 ]] ;;
             named_choice_ready) [[ $("$runner" --run-wasm "$q/$sample.stage$n.wasm") == 8 ]] ;;
+            expect_warning)
+                [[ $(wasmtime run "$q/$sample.stage$n.wasm") == 42 ]]
+                [[ $(grep -c '^warning: optimization expectation computation retained at source bytes ' "$q/$sample.stage$n.warnings") == 1 ]]
+                [[ $(wc -l < "$q/$sample.stage$n.warnings") == 1 ]]
+                ;;
+            expect_pending)
+                [[ $("$runner" --run-wasm "$q/$sample.stage$n.wasm") == 42 ]]
+                [[ $(grep -c '^warning: optimization expectation allocation unproved at source bytes ' "$q/$sample.stage$n.warnings") == 1 ]]
+                [[ $(grep -c '^warning: optimization expectation async_suspend retained at source bytes ' "$q/$sample.stage$n.warnings") == 1 ]]
+                [[ $(wc -l < "$q/$sample.stage$n.warnings") == 2 ]]
+                ;;
+            expect_verified)
+                [[ $(wasmtime run "$q/$sample.stage$n.wasm") == 42 ]]
+                [[ ! -s "$q/$sample.stage$n.warnings" ]]
+                ;;
             fold_ops|fold_scoped|fold_if|stmt_fold|stmt_return|immutable_fold|immutable_shadow|immutable_branch|known_choice_ready|known_named_ready|required_effect_ready) [[ $(wasmtime run "$q/$sample.stage$n.wasm") == 42 ]] ;;
             publish)
                 [[ $("$runner" --run-wasm "$q/$sample.stage$n.wasm" --arena-words 4 --output-file "$q/publish.stage$n.bin") == 0 ]]
@@ -156,7 +182,7 @@ for n in 1 2 3; do
         esac
         echo "stage$n $sample verified"
     done
-    for invalid in invalid invalid_pending invalid_pending_sync invalid_pending_require invalid_implicit invalid_sync_await invalid_require_call invalid_require_computation invalid_require_branch_call invalid_require_branch_dynamic invalid_stmt_computation invalid_stmt_branch_call invalid_immutable_trap invalid_choice_dead_arm invalid_resumed_choice_dead_arm invalid_effect_save invalid_effect_alloc invalid_effect_dynamic_branch; do
+    for invalid in invalid invalid_pending invalid_pending_sync invalid_pending_require invalid_implicit invalid_sync_await invalid_require_call invalid_require_computation invalid_require_branch_call invalid_require_branch_dynamic invalid_stmt_computation invalid_stmt_branch_call invalid_immutable_trap invalid_choice_dead_arm invalid_resumed_choice_dead_arm invalid_effect_save invalid_effect_alloc invalid_effect_dynamic_branch invalid_expect_hard; do
         if "$runner" --run-wasm "$d/stage$n.wasm" --input-file "$q/$invalid.nkb" \
                 --arena-words 131072 --fuel 500000000 --output-file "$q/$invalid.stage$n.wasm"; then
             echo "$invalid source unexpectedly succeeded" >&2
