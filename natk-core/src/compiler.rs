@@ -2517,12 +2517,7 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
         }
         // An ordinary caller with two named awaits requires an actual
         // continuation graph (Ready does not manufacture a sequential yield).
-        if host_codrive_stage::graph_stage::named_count(
-            &main.body.value,
-            authority,
-            &ready_functions,
-        ) > 1
-        {
+        if host_codrive_stage::graph_stage::graph_needed(main, authority, &ready_functions) {
             let graph = host_codrive_stage::graph_stage::lower(
                 main,
                 &sigs,

@@ -2808,3 +2808,45 @@ fails source checking. This does not claim that a fixed-two provider can
 retain an additional real operation while opening two more. No generalized
 arbitrary nested/cyclic/source-control graph or production allocator is
 claimed; the same explicit test provider and graph ABI remain in force.
+
+### Nested ordinary non-tail async helper continuations
+
+R15 generalizes the explicit test graph to ordinary nested named let-await
+calls, not just multiple awaits in the root. Each detached ancestor has a
+compile-time descriptor containing its own lexical binding map, typed
+await result, exact suffix/tail, and caller result type. Actual arguments
+are evaluated in lexical order and moved before entering a new parameter
+scope. A typed return transfers the actual result to the nearest caller
+only and continues its ordinary suffix; only the root physical stage can
+return terminal status. At every actual pair suspension, all detached
+ancestors' still-live owners and exact demanded copy lanes are captured
+independently, plus the active callee frame. Each map is reconstructed
+with independent physical indices in the next guest invocation; no runtime
+guest call stack is retained. Eight expanded named source sites/active
+frames, eight actual graph edges, and bounded compile-time expansion are
+admitted, with cycles rejected. Direct pair-await and terminal match
+remain supported leaf profiles; general nested arbitrary control and
+mixed direct/named region awaits are not yet admitted.
+
+A finite fact path now preserves actual cold-Ready normal-return owner
+facts through nested by-value arguments and straight-line prefixes before
+any semantic await result is delivered. After each delivered result,
+including Ready, prior fact path is discarded and visible inputs begin
+Unknown; actual subsequent source operations can establish fresh facts.
+This is conservative at unmodelled effects and never assumes host success.
+
+Actual root→outer→inner→ordinary std select2 fixture, each lexical scope
+has distinct mutable `bias` despite equal spelling: 2988B dynamic, exact
+edge `(pair,pool,root bias,outer bias,inner bias)` five i64 params; right
+wake result1114, 1 registration/guest resume/stop, 2 workers/settlements.
+Runtime Ready result1057, zero registrations/resumes/workers. Compile-known
+cold Ready passes through the same three actual helper entries, emits
+2725B ordinary scalar with no graph/resume and all three final-byte hard
+state requirements Verified, result1057. Annotated/unannotated bytes equal.
+A root retaining nonCopy Carry while its single ordinary helper awaits
+standard select2 twice emits3791B/three possible edges; actual left/right
+result2131, 2 registrations/resumes/stop, 4 settled; first runtime Ready
+second Pending result2131 with one actual registration/resume. Invalid
+root owner drop and recursive named calls reject. Common Ready join's
+actual Right nominal discriminant (Other) also survives a later suspension,
+with distinct consumer result12176 instead of invented Left/Finished.

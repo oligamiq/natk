@@ -103,3 +103,15 @@ problem, not license to force extra frame/yield; design separate.
 - [x] Focused lib/raw/source, final artifact sizes/proofs/counters and strict
   clippy evidence (4649→3466B identical both-dynamic two-call fixture).
 - [x] Independent review, full regression and exact native fixedpoint, push.
+
+### R15 bounded nested named non-tail graph
+
+- [x] RED nested non-tail named helpers unavailable in R14; ancestor-local
+  shadow, exact lane and nonCopy ownership regressions.
+- [x] Compile-time detached typed continuation chain; exact frame captures
+  through all lexical ancestors and physical resume; known cold Ready
+  finite fact path before any semantic await delivery, conservative reset.
+- [x] Focused lib/raw/source, actual CLI bytes/counters and strict clippy;
+  nested compile-known Ready 2725B no graph, dynamic2988B actual wait;
+  single helper with two selects and root Carry3791B actual two resumes.
+- [x] Independent audit, full regression, exact native fixedpoint and push.

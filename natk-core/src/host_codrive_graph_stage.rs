@@ -20,7 +20,50 @@ struct Graph<'src, 'sig> {
     // Dead suspension arms are independently source-checked in a scratch
     // graph. Its temporary edges can never reach final publication.
     validate_only: bool,
+    // Shared monotone expansion count includes dead scratch graphs.
+    expansions: usize,
 }
+#[derive(Clone, Copy)]
+struct Region<'a, 'src> {
+    function: &'src str,
+    statements: &'a [Spanned<Statement<'src>>],
+    tail: Option<&'a Spanned<Expr<'src>>>,
+    result: ScalarType,
+    span: Span,
+}
+#[derive(Clone)]
+struct Frame<'a, 'src> {
+    scopes: Scopes<'src>,
+    remaining: Region<'a, 'src>,
+    name: &'a Spanned<&'src str>,
+    mutable: bool,
+    ty: ScalarType,
+}
+// Before entering nested callees, retain the finite actual source prefix
+// path so the generic fact interpreter can propagate normal-return owner
+// facts. On *every* delivered named result, including Ready, start a new
+// path with unknown visible inputs (never carry unproved prior host state).
+struct FactPath<'a, 'src> {
+    visible: Vec<(&'src str, bool)>,
+    root_prefix: &'a [Spanned<Statement<'src>>],
+    hops: Vec<host_codrive_facts::Hop<'a, 'src>>,
+}
+const MAX_NAMED_SITES: usize = 8;
+const MAX_EXPANSIONS: usize = 4096;
+impl Graph<'_, '_> {
+    fn tick(&mut self, span: Span) -> CResult<()> {
+        self.expansions = self.expansions.checked_add(1).ok_or_else(|| Diagnostic {
+            phase: Phase::Type,
+            span,
+            message: "graph source expansion overflow".into(),
+        })?;
+        if self.expansions > MAX_EXPANSIONS {
+            return fail(span, "graph source expansion exceeds bounded budget");
+        }
+        Ok(())
+    }
+}
+
 // Temporary graph call indices are deliberately outside valid Wasm index
 // space. Compiler mutates only temporary bytes, resolves every marker and
 // remaps all normal call/export indices, then verifies the final artifact.
@@ -38,6 +81,81 @@ pub(in crate::compiler) fn named_count<'src>(
         let Expr::Call{callee,..}=&value.value else{return false};
         matches!(callee.value,Expr::Name(n) if n!=authority && functions.get(n).is_some_and(|f|f.is_async))
     }).count()
+}
+/// Route only genuine non-tail composition to graph; single terminal
+/// match/direct pair helper and existing named tail chain remain R11/R12.
+pub(in crate::compiler) fn graph_needed<'src>(
+    root: &Function<'src>,
+    authority: &str,
+    functions: &HashMap<&'src str, &Function<'src>>,
+) -> bool {
+    if named_count(&root.body.value, authority, functions) > 1 {
+        return true;
+    }
+    root.body.value.statements.iter().any(|s| {
+        let Statement::Let { value, .. } = &s.value else {
+            return false;
+        };
+        let Some(v) = awaited_operand(value) else {
+            return false;
+        };
+        let Expr::Call { callee, .. } = &v.value else {
+            return false;
+        };
+        let Expr::Name(name) = callee.value else {
+            return false;
+        };
+        functions
+            .get(name)
+            .is_some_and(|f| f.is_async && named_count(&f.body.value, authority, functions) > 0)
+    })
+}
+// Count expanded named source sites on the finite acyclic source tree.
+// This is independent of physical graph edges and speculative dead-arm checks.
+fn expanded_sites<'src>(
+    f: &Function<'src>,
+    authority: &str,
+    functions: &HashMap<&'src str, &Function<'src>>,
+    active: &mut Vec<&'src str>,
+    total: &mut usize,
+) -> CResult<()> {
+    if active.contains(&f.name.value) || active.len() > MAX_NAMED_SITES {
+        return fail(
+            f.name.span,
+            "graph async call cycle or excessive nested depth",
+        );
+    }
+    active.push(f.name.value);
+    for s in &f.body.value.statements {
+        let Statement::Let { value, .. } = &s.value else {
+            continue;
+        };
+        let Some(v) = awaited_operand(value) else {
+            continue;
+        };
+        let Expr::Call { callee, .. } = &v.value else {
+            continue;
+        };
+        let Expr::Name(name) = callee.value else {
+            continue;
+        };
+        if name == authority {
+            continue;
+        }
+        let Some(child) = functions.get(name).filter(|h| h.is_async) else {
+            continue;
+        };
+        *total += 1;
+        if *total > MAX_NAMED_SITES {
+            return fail(
+                callee.span,
+                "graph exceeds eight expanded named source sites",
+            );
+        }
+        expanded_sites(child, authority, functions, active, total)?;
+    }
+    active.pop();
+    Ok(())
 }
 fn next_named<'a, 'src>(
     statements: &'a [Spanned<Statement<'src>>],
@@ -58,7 +176,7 @@ fn next_named<'a, 'src>(
     })
 }
 pub(in crate::compiler) fn lower<'src, 'sig>(
-    root: &Function<'src>,
+    root: &'sig Function<'src>,
     sigs: &'sig HashMap<&'src str, Signature>,
     enums: &'sig [EnumDef<'src>],
     functions: &'sig HashMap<&'src str, &'sig Function<'src>>,
@@ -78,14 +196,12 @@ pub(in crate::compiler) fn lower<'src, 'sig>(
         .transpose()?
         .unwrap_or(ScalarType::Unit);
     require_type(root.body.span, result, ScalarType::U64)?;
-    // Common Ready joins bound repeated physical producers. Four source
-    // calls are accepted only when the actual retained graph fits eight
-    // edges; unknown dynamic paths may require more and are rejected.
-    // No recursion, mixed direct await or tail chains in this graph path.
-    if !(2..=4).contains(&named_count(&root.body.value, authority, functions)) {
+    let mut total = 0;
+    expanded_sites(root, authority, functions, &mut vec![], &mut total)?;
+    if total < 2 {
         return fail(
             root.body.span,
-            "bounded graph currently supports two to four named awaits",
+            "graph requires actual non-tail named composition",
         );
     }
     let mut graph = Graph {
@@ -95,16 +211,23 @@ pub(in crate::compiler) fn lower<'src, 'sig>(
         used: Default::default(),
         edges: vec![],
         validate_only: false,
+        expansions: 0,
     };
     let mut start = Body::new(sigs, enums, Some(result));
     start.ready_functions = Some(functions);
     start.folded_scalars = Some(HashMap::new());
     start.folded_nominals = Some(HashMap::new());
-    emit_caller(
+    emit_region(
         &mut start,
-        &root.body.value.statements,
-        root.body.value.tail.as_deref(),
-        root.body.span,
+        Region {
+            function: root.name.value,
+            statements: &root.body.value.statements,
+            tail: root.body.value.tail.as_deref(),
+            result,
+            span: root.body.span,
+        },
+        &[],
+        None,
         &mut graph,
     )?;
     let declared = functions
@@ -165,21 +288,18 @@ pub(in crate::compiler) fn lower<'src, 'sig>(
 // Ordinary root/caller continuation: if no next named await, produce real
 // Ready result now. Otherwise evaluate real prefix and arguments and inline
 // the next helper without returning to the host until it actually suspends.
-fn emit_caller<'src, 'sig>(
+fn emit_region<'src, 'sig>(
     body: &mut Body<'src, 'sig>,
-    statements: &[Spanned<Statement<'src>>],
-    tail: Option<&Spanned<Expr<'src>>>,
-    span: Span,
+    region: Region<'sig, 'src>,
+    frames: &[Frame<'sig, 'src>],
+    path: Option<FactPath<'sig, 'src>>,
     graph: &mut Graph<'src, 'sig>,
 ) -> CResult<()> {
+    graph.tick(region.span)?;
+    let statements = region.statements;
     let Some((at, callee, args)) = next_named(statements, graph) else {
-        region_value(body, statements, tail, ScalarType::U64, span)?;
-        let out = body.fresh_local(ScalarType::U64);
-        body.push(I::LocalSet(out));
-        body.push(I::I32Const(0));
-        body.push(I::LocalGet(out));
-        body.push(I::Return);
-        return Ok(());
+        region_value(body, statements, region.tail, region.result, region.span)?;
+        return deliver_value(body, frames, region.result, region.span, graph);
     };
     let Statement::Let {
         name, mutable, ty, ..
@@ -191,8 +311,14 @@ fn emit_caller<'src, 'sig>(
         unreachable!()
     };
     let helper = graph.functions[helper_name];
-    if helper_name == "main" || !helper.is_async || !helper.attributes.is_empty() {
-        return fail(callee.span, "unsupported graph async helper");
+    if helper_name == "main"
+        || helper_name == region.function
+        || frames.iter().any(|f| f.remaining.function == helper_name)
+        || frames.len() >= MAX_NAMED_SITES
+        || !helper.is_async
+        || !helper.attributes.is_empty()
+    {
+        return fail(callee.span, "unsupported recursive/deep graph async helper");
     }
     graph.used.insert(helper_name);
     let result = helper
@@ -218,6 +344,15 @@ fn emit_caller<'src, 'sig>(
             }
         }
     }
+    let mut path = path.unwrap_or_else(|| FactPath {
+        visible,
+        root_prefix: &statements[..at],
+        hops: vec![],
+    });
+    if let Some(last) = path.hops.last_mut() {
+        last.2 = &statements[..at];
+    }
+    path.hops.push((helper, args, &[]));
     prefix(body, &statements[..at])?;
     if body.scopes.iter().any(|s| s.contains_key(helper_name)) {
         return fail(callee.span, "local values are not callable");
@@ -258,13 +393,23 @@ fn emit_caller<'src, 'sig>(
         body.store(index, t);
         params.push((&p.value.name, t, index, nominal, constant));
     }
-    let caller = Caller {
+    let mut child_frames = frames.to_vec();
+    child_frames.push(Frame {
         scopes: std::mem::replace(&mut body.scopes, vec![HashMap::new()]),
-        suffix: &statements[at + 1..],
-        tail,
+        remaining: Region {
+            statements: &statements[at + 1..],
+            ..region
+        },
         name,
         mutable: *mutable,
         ty: result,
+    });
+    let helper_region = Region {
+        function: helper.name.value,
+        statements: &helper.body.value.statements,
+        tail: helper.body.value.tail.as_deref(),
+        result,
+        span: helper.body.span,
     };
     let old_result = body.result;
     body.result = Some(result);
@@ -287,8 +432,12 @@ fn emit_caller<'src, 'sig>(
         )?;
     }
     body.scopes.push(HashMap::new());
-    if boundary(&helper.body.value, graph.authority).is_some() {
-        split_edge(body, &helper.body, &caller, graph)?;
+    if next_named(helper_region.statements, graph).is_some() {
+        // This is a genuine non-tail nested source call. The current
+        // frame remains detached until this entire helper returns.
+        emit_region(body, helper_region, &child_frames, Some(path), graph)?;
+    } else if boundary(&helper.body.value, graph.authority).is_some() {
+        split_edge(body, &helper.body, result, &child_frames, graph)?;
     } else {
         let (last, initial) =
             helper
@@ -309,18 +458,32 @@ fn emit_caller<'src, 'sig>(
         };
         prefix(body, initial)?;
         let nominal = body.nominal_candidate(value);
-        let fact = host_codrive_facts::graph_match_tags(
-            &visible,
-            &statements[..at],
-            helper,
-            args,
-            initial,
-            value,
-            body.signatures,
-            body.enums,
-            graph.functions,
-            graph.hosts,
-        );
+        path.hops.last_mut().unwrap().2 = initial;
+        let fact = if path.hops.len() == 1 {
+            host_codrive_facts::graph_match_tags(
+                &path.visible,
+                path.root_prefix,
+                helper,
+                args,
+                initial,
+                value,
+                body.signatures,
+                body.enums,
+                graph.functions,
+                graph.hosts,
+            )
+        } else {
+            host_codrive_facts::seeded_chain_match_tags(
+                &path.visible,
+                path.root_prefix,
+                &path.hops,
+                value,
+                body.signatures,
+                body.enums,
+                graph.functions,
+                graph.hosts,
+            )
+        };
         let first = body.code.len();
         let ty = body.expr(value, None)?;
         if body.code[first..].iter().any(|i| matches!(i, I::Return))
@@ -402,7 +565,7 @@ fn emit_caller<'src, 'sig>(
                 }
                 pending = true;
                 if reachable {
-                    split_edge(body, &arm.body, &caller, graph)?;
+                    split_edge(body, &arm.body, result, &child_frames, graph)?;
                 } else {
                     // Independent source obligations still run in the dead
                     // await arm and its hypothetical resumed caller. Never
@@ -414,8 +577,10 @@ fn emit_caller<'src, 'sig>(
                         used: Default::default(),
                         edges: vec![],
                         validate_only: true,
+                        expansions: graph.expansions,
                     };
-                    split_edge(body, &arm.body, &caller, &mut scratch)?;
+                    split_edge(body, &arm.body, result, &child_frames, &mut scratch)?;
+                    graph.expansions = scratch.expansions;
                     graph.used.extend(scratch.used);
                 }
             } else {
@@ -464,14 +629,7 @@ fn emit_caller<'src, 'sig>(
         body.depth -= 1;
         if let Some(state) = ready_state {
             body.scopes = state;
-            finish_caller_graph_at(
-                body,
-                &caller,
-                caller.scopes.clone(),
-                joined_result,
-                last.span,
-                graph,
-            )?;
+            deliver_at(body, &child_frames, result, joined_result, last.span, graph)?;
         } else {
             // No retained Ready branch can reach the continuation locally.
             // Wasm structured block validation still needs a typed sentinel.
@@ -483,41 +641,52 @@ fn emit_caller<'src, 'sig>(
     body.result = old_result;
     Ok(())
 }
-fn finish_caller_graph<'src, 'sig>(
+fn deliver_value<'src, 'sig>(
     body: &mut Body<'src, 'sig>,
-    caller: &Caller<'_, 'src>,
-    scopes: Scopes<'src>,
+    frames: &[Frame<'sig, 'src>],
+    ty: ScalarType,
     span: Span,
     graph: &mut Graph<'src, 'sig>,
 ) -> CResult<()> {
-    let local = body.fresh_local(caller.ty);
-    body.store(local, caller.ty);
-    finish_caller_graph_at(body, caller, scopes, local, span, graph)
+    let local = body.fresh_local(ty);
+    body.store(local, ty);
+    deliver_at(body, frames, ty, local, span, graph)
 }
-fn finish_caller_graph_at<'src, 'sig>(
+fn deliver_at<'src, 'sig>(
     body: &mut Body<'src, 'sig>,
-    caller: &Caller<'_, 'src>,
-    scopes: Scopes<'src>,
+    frames: &[Frame<'sig, 'src>],
+    ty: ScalarType,
     local: u32,
     span: Span,
     graph: &mut Graph<'src, 'sig>,
 ) -> CResult<()> {
-    // The local was freshly allocated for the result and every incoming
-    // Ready branch stored the full typed tuple. No per-branch fact survives.
-    let saved = std::mem::replace(&mut body.scopes, scopes);
+    // All active-function owners were checked by region_value; the actual
+    // typed result's full local tuple is now transferred to the nearest
+    // lexical caller. The other ancestor maps stay detached.
+    let Some((frame, ancestors)) = frames.split_last() else {
+        require_type(span, ty, ScalarType::U64)?;
+        body.push(I::I32Const(0));
+        body.push(I::LocalGet(local));
+        body.push(I::Return);
+        return Ok(());
+    };
+    require_type(span, ty, frame.ty)?;
+    let saved = std::mem::replace(&mut body.scopes, frame.scopes.clone());
     let old_result = body.result;
-    body.result = Some(ScalarType::U64);
+    body.result = Some(frame.remaining.result);
     body.bind(
-        caller.name,
+        frame.name,
         Binding {
             index: local,
-            ty: caller.ty,
-            mutable: caller.mutable,
+            ty: frame.ty,
+            mutable: frame.mutable,
             moved: false,
             borrowed: None,
         },
     )?;
-    emit_caller(body, caller.suffix, caller.tail, span, graph)?;
+    emit_region(body, frame.remaining, ancestors, None, graph)?;
+    // The emitted continuation already returned or traps. Restore only
+    // compile-time active callee bookkeeping for other source arm checks.
     body.scopes = saved;
     body.result = old_result;
     Ok(())
@@ -525,9 +694,11 @@ fn finish_caller_graph_at<'src, 'sig>(
 fn split_edge<'src, 'sig>(
     start: &mut Body<'src, 'sig>,
     block: &Spanned<Block<'src>>,
-    caller: &Caller<'_, 'src>,
+    current_result: ScalarType,
+    frames: &[Frame<'sig, 'src>],
     graph: &mut Graph<'src, 'sig>,
 ) -> CResult<()> {
+    graph.tick(block.span)?;
     let signatures = start.signatures;
     let wait = &signatures[graph.authority];
     let (at, callee, args) = boundary(&block.value, graph.authority).ok_or_else(|| Diagnostic {
@@ -568,24 +739,32 @@ fn split_edge<'src, 'sig>(
     let suffix = &block.value.statements[at + 1..];
     let mut callee_live = liveness::suffix_live(suffix, block.value.tail.as_deref())?;
     callee_live.remove(name.value);
-    let mut caller_live = liveness::suffix_live(caller.suffix, caller.tail)?;
-    caller_live.remove(caller.name.value);
-    let caller_bindings = frame_bindings(&caller.scopes);
+    // Frames are separate source lexical environments; never union their
+    // suffix demands by spelling. Each frame's own future result binding
+    // does not yet exist and must not be captured.
+    let mut ancestor_bindings = Vec::with_capacity(frames.len());
+    for frame in frames {
+        let mut live = liveness::suffix_live(frame.remaining.statements, frame.remaining.tail)?;
+        live.remove(frame.name.value);
+        ancestor_bindings.push((frame_bindings(&frame.scopes), live));
+    }
     let callee_bindings = frame_bindings(&start.scopes);
     let mut lanes = vec![];
     let mut captures = HashMap::new();
     let mut remat = HashMap::new();
     // Push exact live lanes AFTER the actual pair, BEFORE marker. No
     // padding, implicit storage, or host interaction on a Ready path.
-    capture_frame(
-        start,
-        &caller_bindings,
-        &caller_live,
-        &mut lanes,
-        &mut captures,
-        &mut remat,
-        arg.span,
-    )?;
+    for (bindings, live) in &ancestor_bindings {
+        capture_frame(
+            start,
+            bindings,
+            live,
+            &mut lanes,
+            &mut captures,
+            &mut remat,
+            arg.span,
+        )?;
+    }
     capture_frame(
         start,
         &callee_bindings,
@@ -607,19 +786,24 @@ fn split_edge<'src, 'sig>(
     });
     start.push(I::Call(edge_sentinel(edge)));
     start.push(I::Return);
-    let mut resume = Body::new(start.signatures, start.enums, Some(caller.ty));
+    let mut resume = Body::new(start.signatures, start.enums, Some(current_result));
     resume.params = 1 + lanes.len() as u32;
     resume.ready_functions = start.ready_functions;
     resume.folded_scalars = Some(HashMap::new());
     resume.folded_nominals = Some(HashMap::new());
-    let caller_scopes = restore_frame(
-        &mut resume,
-        start,
-        caller.scopes.len(),
-        caller_bindings,
-        &captures,
-        &remat,
-    );
+    let mut restored = Vec::with_capacity(frames.len());
+    for (frame, (bindings, _)) in frames.iter().zip(ancestor_bindings) {
+        let mut frame = frame.clone();
+        frame.scopes = restore_frame(
+            &mut resume,
+            start,
+            frame.scopes.len(),
+            bindings,
+            &captures,
+            &remat,
+        );
+        restored.push(frame);
+    }
     resume.scopes = restore_frame(
         &mut resume,
         start,
@@ -642,10 +826,10 @@ fn split_edge<'src, 'sig>(
         &mut resume,
         suffix,
         block.value.tail.as_deref(),
-        caller.ty,
+        current_result,
         block.span,
     )?;
-    finish_caller_graph(&mut resume, caller, caller_scopes, block.span, graph)?;
+    deliver_value(&mut resume, &restored, current_result, block.span, graph)?;
     graph.edges[edge].body = Some(resume.finish());
     let enums = start.enums;
     for scope in &mut start.scopes {

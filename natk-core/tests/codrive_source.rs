@@ -3071,3 +3071,213 @@ async fn main()->u64{
         .is_err()
     );
 }
+// Proposed R15 acceptance tests; append after R14 fixtures.
+#[test]
+fn nested_named_non_tail_ancestors_preserve_distinct_lexical_frames() {
+    use natk_core::codrive::TestWake::Right;
+    let sample = r13_two_named_await_source(true, true, true, true);
+    let (prefix, _) = sample.split_once("async fn main()->u64{").unwrap();
+    let source = format!(
+        "{prefix}{}",
+        r#"
+async fn inner(p:TestPair)->u64{
+    let mut bias:u64=3;
+    let result:SelectStep=await select_owned(p);
+    return settle_selected(result)+bias;
+}
+async fn outer(p:TestPair)->u64{
+    let mut bias:u64=5;
+    let result:u64=await inner(p);
+    return result+bias;
+}
+async fn main()->u64{
+    let mut pool:TestPool=acquire_pool();
+    let mut flag:bool=true;
+    let a:TestOp=acquire_op(&mut pool,flag,42);
+    let b:TestOp=acquire_op(&mut pool,true,99);
+    let p:TestPair=pair(a,b);
+    let mut bias:u64=7;
+    let result:u64=await outer(p);
+    return result+bias+finish(pool);
+}
+"#
+    );
+    let a = compile(&source).unwrap();
+    assert_eq!(r13_graph_shape(a.wasm()), (1, 2));
+    let mut types = vec![];
+    let mut edge_type = None;
+    for payload in Parser::new(0).parse_all(a.wasm()) {
+        match payload.unwrap() {
+            Payload::TypeSection(s) => {
+                types.extend(s.into_iter_err_on_gc_types().map(Result::unwrap))
+            }
+            Payload::ImportSection(s) => {
+                for i in s.into_imports() {
+                    let i = i.unwrap();
+                    if i.module == "natk.codrive.test.graph.v1" && i.name == "edge_0" {
+                        let wasmparser::TypeRef::Func(ty) = i.ty else {
+                            panic!("nonfunction edge")
+                        };
+                        edge_type = Some(ty as usize);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // Actual pair token, root pool, root/outer/inner mutable bias lanes.
+    assert_eq!(
+        types[edge_type.unwrap()].params(),
+        &[wasmparser::ValType::I64; 5]
+    );
+    let raw = load_bootstrap_artifact(a.wasm().to_vec()).unwrap();
+    for a in [&a, &raw] {
+        let (v, r) = natk_core::execute_with_codrive_wakes(a, 3_000_000, [Right]).unwrap();
+        assert_eq!(v, Value::U64(1114));
+        assert_eq!(
+            (
+                r.registrations,
+                r.guest_resume_calls,
+                r.workers_started,
+                r.settled
+            ),
+            (1, 1, 2, 2)
+        );
+    }
+    let ready = source.replace("flag:bool=true", "flag:bool=false");
+    let a = compile(&ready).unwrap();
+    let (v, r) = execute_with_codrive_report(&a, 3_000_000).unwrap();
+    assert_eq!(v, Value::U64(1057));
+    assert_eq!(
+        (r.registrations, r.guest_resume_calls, r.workers_started),
+        (0, 0, 0)
+    );
+    assert!(
+        compile(&source.replace("return result+bias+finish(pool);", "return result+bias;"))
+            .is_err()
+    );
+    // Known cold Ready propagates through all three actual by-value
+    // entries before any semantic await result is delivered.
+    let known = source.replace("let mut flag:bool=true;", "let flag:bool=false;");
+    let annotated = known.replace(
+        "async fn main",
+        "#[require(async_save,async_restore,async_state_transition)]async fn main",
+    );
+    let a = compile(&annotated).unwrap();
+    assert_eq!(a.wasm(), compile(&known).unwrap().wasm());
+    assert_eq!(r13_graph_shape(a.wasm()), (0, 1));
+    let (v, r) = execute_with_codrive_report(&a, 3_000_000).unwrap();
+    assert_eq!(v, Value::U64(1057));
+    assert_eq!(
+        (r.registrations, r.guest_start_returns, r.guest_resume_calls),
+        (0, 0, 0)
+    );
+    // Actual canonical self recursion in a still-active caller frame.
+    assert!(
+        compile(&source.replace(
+            "let result:u64=await inner(p);",
+            "let result:u64=await outer(p);"
+        ))
+        .is_err()
+    );
+}
+
+#[test]
+fn nested_helper_can_await_twice_with_root_noncopy_nominal_value_live() {
+    use natk_core::codrive::TestWake::{Left, Right};
+    let sample = r13_two_named_await_source(true, true, true, true);
+    let (prefix, _) = sample.split_once("async fn main()->u64{").unwrap();
+    let source = format!(
+        "{prefix}{}",
+        r#"
+#[noncopy]enum Carry{Value(u64),Other(u64)}
+fn consume(c:Carry)->u64{match c{Carry::Value(n)=>{return n;},Carry::Other(n)=>{return n;},}}
+async fn two(pool:TestPool,offset:u64)->u64{
+    let mut pool:TestPool=pool;
+    let mut flag:bool=true;
+    let a:TestOp=acquire_op(&mut pool,flag,42);
+    let b:TestOp=acquire_op(&mut pool,true,99);
+    let p:TestPair=pair(a,b);
+    let selected:SelectStep=await select_owned(p);
+    let first:u64=settle_selected(selected);
+    let mut flag2:bool=true;
+    let c:TestOp=acquire_op(&mut pool,flag2,66);
+    let d:TestOp=acquire_op(&mut pool,true,77);
+    let q:TestPair=pair(c,d);
+    let selected2:SelectStep=await select_owned(q);
+    return first+settle_selected(selected2)+finish(pool)+offset;
+}
+async fn main()->u64{
+    let pool:TestPool=acquire_pool();
+    let carry:Carry=Carry::Value(7);
+    let answer:u64=await two(pool,5);
+    return consume(carry)+answer;
+}
+"#
+    );
+    let a = compile(&source).unwrap();
+    assert_eq!(r13_graph_shape(a.wasm()), (3, 4));
+    let (v, r) = natk_core::execute_with_codrive_wakes(&a, 3_000_000, [Left, Right]).unwrap();
+    assert_eq!(v, Value::U64(2131));
+    assert_eq!(
+        (
+            r.registrations,
+            r.guest_resume_calls,
+            r.workers_started,
+            r.settled
+        ),
+        (2, 2, 4, 4)
+    );
+    let ready_first = source.replace("flag:bool=true", "flag:bool=false");
+    let a = compile(&ready_first).unwrap();
+    let (v, r) = natk_core::execute_with_codrive_wakes(&a, 3_000_000, [Right]).unwrap();
+    assert_eq!(v, Value::U64(2131));
+    assert_eq!(
+        (r.registrations, r.guest_resume_calls, r.workers_started),
+        (1, 1, 2)
+    );
+    assert!(compile(&source.replace("return consume(carry)+answer;", "return answer;")).is_err());
+}
+// Optional R14 adversarial Ready-join test; independent of R15 nested work.
+#[test]
+fn common_ready_join_preserves_actual_right_nominal_discriminant_across_next_await() {
+    use natk_core::codrive::TestWake::Right;
+    let source=r13_two_named_await_source(true,true,true,true)
+        .replace("let b:TestOp=acquire_op(&mut pool,true,99);","let b:TestOp=acquire_op(&mut pool,false,99);")
+        .replace("async fn main()->u64{",r#"
+#[noncopy]enum DeferredCode{Finished(u64),Other(u64)}
+fn observe_deferred(p:TestPair)->u64{
+    let mut p:TestPair=p;let mask:u64=observe_pair(&mut p);
+    if (mask&1)==1{return settle_winner(finish_pair(p,false));}
+    if (mask&2)==2{return settle_winner(finish_pair(p,true));}
+    return pending(p);
+}
+async fn defer_value(p:TestPair)->DeferredCode{
+    match select2_step(p){
+        SelectStep::Left(w)=>{return DeferredCode::Finished(settle_winner(w));},
+        SelectStep::Right(w)=>{return DeferredCode::Other(settle_winner(w));},
+        SelectStep::Refused(p)=>{return DeferredCode::Finished(pending(p));},
+        SelectStep::NeedWait(p)=>{let resumed:TestPair=await wait_owned_pair(p);return DeferredCode::Finished(observe_deferred(resumed));},
+    }
+}
+fn consume_deferred(v:DeferredCode)->u64{
+    match v{DeferredCode::Finished(n)=>{return n;},DeferredCode::Other(n)=>{return n+10000;},}
+}
+async fn main()->u64{
+"#)
+        .replace("let selected:SelectStep=await select_owned(p);","let selected:DeferredCode=await defer_value(p);")
+        .replace("let first:u64=settle_selected(selected);","")
+        .replace("return first+settle_selected(selected2)+finish(pool);","return consume_deferred(selected)+settle_selected(selected2)+finish(pool);");
+    let a = compile(&source).unwrap();
+    let (v, r) = natk_core::execute_with_codrive_wakes(&a, 3_000_000, [Right]).unwrap();
+    assert_eq!(v, Value::U64(12176)); // actual first Right=Other(1099), second Right=1077
+    assert_eq!(
+        (
+            r.registrations,
+            r.guest_resume_calls,
+            r.workers_started,
+            r.settled
+        ),
+        (1, 1, 3, 3)
+    );
+}
