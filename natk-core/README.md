@@ -3734,3 +3734,23 @@ return/resume remains actual. Max16 captures separate from command and
 reason; invalid authority, group, command, scope, owner and reason
 mutation rejected. Graph effects Retained, allocation Unknown. Named
 deadline wrappers and generalized MustSettle remain separate.
+
+### Native two actual sequential Pair boundaries (R44a)
+
+The native direct flat root admits exactly two source-resolved ordinary
+Co-Drive owned Pair awaits. Each source boundary has independently typed
+complete live owner/capture lanes; required first-pair source reaps before
+pool reuse remains observable. Physical graph has distinct edge0/edge1
+markers and resume exports, root→edge0→edge1 forward topology. Existing
+preconfirmed pair still makes physical return/resume but no registration;
+no invented Ready bypass. Original imported/defined indices and actual
+second marker are decoded/remapped after inserting edge1, same-width
+ULEB overflow fails closed, no raw byte search or hidden state.
+Independent native verifier checks actual two marker types, exports,
+immediate returns and forward call targets. Actual two wakes2119/2165,
+four workers/four reaps/two registrations/one guest start return/two
+guest resumes. Preconfirmed first1218/second1185/both284 with respectively
+one/one/zero registrations and two physical resumes. Distinct nested
+owner+typed scalar frames7/6 and result2133; graph proof Retained,
+allocation Unknown. Third/nested/named/branch await or lost owner
+rejected in this bounded profile. Branch and fair wrapper next.

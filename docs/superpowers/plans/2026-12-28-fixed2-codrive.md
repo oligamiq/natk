@@ -545,3 +545,18 @@ problem, not license to force extra frame/yield; design separate.
   reason mutation. Independent actual audit, strict focused Clippy after
   style-only test scanner let-chain.
 - [x] Independent actual review/full regression/exact native fixedpoint/push.
+
+### R44a actual native two sequential Pair boundaries
+
+- [x] Actual RED four positive native source/physical verifier/relocation
+  tests fail and source negative group passes.
+- [x] Exact two actual owned Pair source boundaries, independent full
+  typed frames and owner transfer; physical marker insertion and decoded
+  same-width call remap, independent forward two-edge verifier.
+- [x] Actual GREEN5 both actual wake orders2119/2165, four workers/reaps,
+  two registrations/resumes; preconfirmed one/both registration reductions
+  no fake physical bypass; exact7/6 nested full owner frames2133, proof
+  rows and ownership/third/invalid graph/width mutation rejection.
+  Independent actual audit, strict focused Clippy after test-only scanner
+  style fixes.
+- [x] Independent actual review/full regression/exact native fixedpoint/push.

@@ -2299,3 +2299,205 @@ pub fn emit_function_omitting_two(s:&Input,symbols:&Block,layout:&Block,sigs:&Bl
     if !remap_graph_calls_two(&mut code,begin_code,last,first,second,total)||!serialize_body(&decls,&code,&mut out,begin_decl,begin_code){return bad(101,start,end);}
     return good(0);
 }
+
+// Structural dispatch only. Resolved authority, arguments, types and
+// ownership are checked again in the actual two-stage body preparation.
+pub fn direct_graph_sites(s:&Input,sigs:&Block,owner:u64)->u64{
+    let start:u64=sig_field(&sigs,owner,8);let end:u64=sig_field(&sigs,owner,9);
+    let open:Token=next(&s,start);if symbol(&s,open)!=123{return missing();}
+    let mut pos:u64=token_span(open).end;let mut count:u64=0;
+    while pos<end{
+        let tok:Token=next(&s,pos);
+        if symbol(&s,tok)==125{return count;}
+        match statement(&s,pos,end,true){
+            Parsed::Err(e)=>{return missing();},
+            Parsed::Ok(n)=>{
+                if n.kind==31{
+                    match grouped_expression(&s,n.body_start,n.body_end){
+                        Parse::Ok(a)=>{if a.kind==7&&a.op==1001{count=count+1;}},
+                        Parse::Err(e)=>{return missing();},
+                    }
+                }
+                if n.end<=pos{return missing();}pos=n.end;
+            },
+        }
+    }
+    return missing();
+}
+fn two_capture(s:&Input,layout:&Block,locals:&mut Block,code:&mut Block,start:u64,end:u64)->u64{
+    let mut row:u64=0;let mut width:u64=0;let mut mask:u64=0;
+    while row<local_count(&locals){
+        let state:u64=local_state(&locals,row);
+        if state==1{
+            if local_mode(&locals,row)!=0{return missing();}
+            let ty:u64=local_type(&locals,row);let index:u64=local_index(&locals,row);
+            if local_known(&locals,row){
+                if !virtualize_copy_index(&mut locals,row){return missing();}
+            }else if graph_copy_slot(&layout,ty)&&local_noncopy(&locals,row)==0&&!graph_copy_live(&s,&locals,row,start,end){
+                if !evict_graph_dead_copy(&mut locals,row){return missing();}
+            }else{
+                let lanes:u64=type_lanes(&layout,ty);
+                if lanes==0||lanes>16-width||index==missing(){return missing();}
+                let mut i:u64=0;
+                while i<lanes{
+                    let lane:u64=lane_type(&layout,ty,i);
+                    if lane==127{mask=mask|(1<<(width+i));}else if lane!=126{return missing();}
+                    if !local_get(&mut code,index+i){return missing();}i=i+1;
+                }
+                if !remap_graph_index(&mut locals,row,1+width){return missing();}
+                width=width+lanes;
+            }
+        }else if state!=0&&state!=2{return missing();}
+        row=row+1;
+    }
+    return width|(mask<<8);
+}
+fn two_fresh_slots(layout:&Block,locals:&mut Block,decls:&mut Block,base:u64,ds:u64)->bool{
+    let mut row:u64=0;
+    while row<local_count(&locals){
+        if local_state(&locals,row)==1&&local_index(&locals,row)==missing()&&!local_known(&locals,row){
+            let ty:u64=local_type(&locals,row);
+            if !graph_copy_slot(&layout,ty)||local_noncopy(&locals,row)!=0{return false;}
+            let index:u64=fresh(&layout,&mut decls,base,ds,ty);
+            if index==missing()||!remap_graph_index(&mut locals,row,index){return false;}
+        }
+        row=row+1;
+    }
+    return true;
+}
+// Exactly two sequential direct owned pair boundaries in a flat root.
+// Metadata lives in compiler scratch only, after source checking ends.
+pub fn prepare_codrive_two(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,owner:u64,authority:u64)->CheckResult{
+    let start:u64=sig_field(&sigs,owner,8);let end:u64=sig_field(&sigs,owner,9);
+    if length(&locals)!=0||length(&states)!=0||length(&decls)!=0||length(&code)!=0||sig_field(&sigs,owner,7)!=0||sig_field(&sigs,owner,5)!=1||(sig_field(&sigs,owner,6)&2)==0||sig_field(&sigs,authority,10)!=35{return bad(2,start,end);}
+    let pair_ty:u64=sig_field(&sigs,authority,5);
+    if type_kind(&layout,pair_ty)!=2||type_lanes(&layout,pair_ty)!=1{return bad(2,start,end);}
+    let open:Token=next(&s,start);if symbol(&s,open)!=123{return bad(1,start,end);}
+    let mut pos:u64=token_span(open).end;
+    let mut stage:u64=0;let mut base:u64=0;let mut ds:u64=0;
+    let mut shape0:u64=0;let mut shape1:u64=0;
+    let mut d0:u64=0;let mut c0:u64=0;let mut d1:u64=0;let mut c1:u64=0;
+    while pos<end{
+        match statement(&s,pos,end,true){
+            Parsed::Err(e)=>{return bad(1,e.start,e.end);},
+            Parsed::Ok(n)=>{
+                let mut pair_row:u64=missing();
+                if n.kind==31{
+                    match grouped_expression(&s,n.body_start,n.body_end){
+                        Parse::Ok(a)=>{
+                            if a.kind==7&&a.op==1001{
+                                if stage>=2{return bad(2,n.start,n.end);}
+                                match grouped_expression(&s,a.left_start,a.left_end){
+                                    Parse::Ok(call)=>{
+                                        if call.kind!=9||call.arity!=1{return bad(2,n.start,n.end);}
+                                        let f:u64=function_at(&s,&symbols,&sigs,&locals,owner,call.left_start,call.left_end);
+                                        if f!=authority{return bad(2,n.start,n.end);}
+                                        match expression(&s,call.right_start,1,call.right_end){
+                                            Parse::Ok(arg)=>{
+                                                if arg.kind!=3{return bad(2,arg.start,arg.end);}
+                                                pair_row=find_local(&s,&locals,arg.start,arg.end);
+                                                if pair_row==missing()||local_state(&locals,pair_row)!=1||local_mode(&locals,pair_row)!=0||local_type(&locals,pair_row)!=pair_ty||local_noncopy(&locals,pair_row)!=1{return bad(2,arg.start,arg.end);}
+                                            },
+                                            Parse::Err(e)=>{return bad(1,e.start,e.end);},
+                                        }
+                                    },
+                                    Parse::Err(e)=>{return bad(1,e.start,e.end);},
+                                }
+                            }
+                        },
+                        Parse::Err(e)=>{return bad(1,e.start,e.end);},
+                    }
+                }
+                if pair_row!=missing(){
+                    let expected:CheckResult=expected_local_type(&s,&layout,&sigs,owner,n);
+                    if expected.code!=0{return expected;}
+                    if expected.value!=0&&expected.value!=pair_ty{return bad(5,n.start,n.end);}
+                    if find_local(&s,&locals,n.name_start,n.name_end)!=missing(){return bad(2,n.start,n.end);}
+                    let index:u64=local_index(&locals,pair_row);
+                    let moved:OwnerResult=use_value(&mut locals,pair_row);if moved.code!=0{return owner_error(moved);}
+                    if index==missing()||!byte(&mut code,65)||!byte(&mut code,1)||!local_get(&mut code,index){return bad(101,n.start,n.end);}
+                    let shape:u64=two_capture(&s,&layout,&mut locals,&mut code,n.end,end);
+                    if shape==missing(){return bad(11,n.start,n.end);}
+                    let mut marker:u64=sig_field(&sigs,authority,11);
+                    if stage==1{marker=callable_count(&sigs);}
+                    if !byte(&mut code,16)||!uleb(&mut code,marker)||!byte(&mut code,15)||!byte(&mut code,11){return bad(101,n.start,n.end);}
+                    ds=length(&decls);let cs:u64=length(&code);
+                    if stage==0{shape0=shape;d0=ds;c0=cs;}else{shape1=shape;d1=ds;c1=cs;}
+                    stage=stage+1;base=1+(shape&255);
+                    if !two_fresh_slots(&layout,&mut locals,&mut decls,base,ds){return bad(11,n.start,n.end);}
+                    let bound:OwnerResult=bind_local(&s,&mut locals,n.name_start,n.name_end,pair_ty,0,n.aux,1,0,1);
+                    if bound.code!=0{return owner_error(bound);}
+                }else if n.kind==34{
+                    let close:Token=next(&s,n.end);
+                    if stage!=2||symbol(&s,close)!=125||token_span(close).end!=end{return bad(2,n.start,n.end);}
+                    let r:CheckResult=graph_return(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,ds,n);
+                    if r.code!=0{return r;}
+                    if !byte(&mut code,11){return bad(101,n.start,n.end);}
+                    let cleared:OwnerResult=reset(&mut locals);if cleared.code!=0{return owner_error(cleared);}
+                    // The admitted flat source path does not open snapshots.
+                    // Do not corrupt snapshot storage with stage metadata.
+                    if length(&states)!=0{return bad(11,n.start,n.end);}
+                    if !capture_word(&mut states,shape0)||!capture_word(&mut states,shape1)||!capture_word(&mut states,d0)||!capture_word(&mut states,c0)||!capture_word(&mut states,d1)||!capture_word(&mut states,c1){return bad(11,n.start,n.end);}
+                    return good(0);
+                }else{
+                    if n.kind!=31&&n.kind!=32&&n.kind!=33{return bad(2,n.start,n.end);}
+                    let r:CheckResult=emit_stmt(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,ds,n,1,0,missing(),false);
+                    if r.code!=0{return r;}
+                }
+                if n.end<=pos{return bad(1,pos,end);}pos=n.end;
+            },
+        }
+    }
+    return bad(8,start,end);
+}
+// Insertion relocation: generated C sentinel = appended edge_1 import I;
+// original defined call indices shift +1. No source helper may call either
+// marker. Equal-width checked rewriting preserves body-range offsets.
+pub fn insert_graph_calls(code:&mut Block,begin:u64,end:u64,imports:u64,total:u64,authority:u64,generated:bool)->bool{
+    if begin>end||end>length(&code)||imports>=total||authority>=imports||total>=4294967295{return false;}
+    let mut p:u64=begin;
+    while p<end{
+        let word:u64=read_word(&code,p);if !valid_code_word(word){return false;}
+        let op:u64=word&255;p=p+1;
+        if op==2||op==3||op==4{
+            if p>=end{return false;}
+            let t:u64=read_word(&code,p);if t!=64&&t!=126&&t!=127{return false;}p=p+1;
+        }else if op==12||op==13||op==16||op==32||op==33{
+            let arg:GraphLeb=graph_u32(&code,p,end);if arg.end==missing(){return false;}
+            if op==16{
+                if arg.value>total||(!generated&&(arg.value==total||arg.value==authority)){return false;}
+                let mut physical:u64=arg.value;
+                if arg.value==total{physical=imports;}
+                else if arg.value>=imports{physical=physical+1;}
+                if physical!=arg.value{
+                    let mut value:u64=physical;let mut q:u64=p;
+                    while q<arg.end{
+                        let mut x:u64=value&127;value=value>>7;
+                        if q+1<arg.end{x=x|128;}
+                        if !sequence_set(&mut code,q,x){return false;}q=q+1;
+                    }
+                    if value!=0{return false;}
+                }
+            }
+            p=arg.end;
+        }else if op==65||op==66{
+            let mut bits:u64=64;if op==65{bits=32;}
+            p=graph_sleb_end(&code,p,end,bits);if p==missing(){return false;}
+        }else if !graph_plain_op(op){return false;}
+    }
+    return p==end;
+}
+pub fn emit_function_inserting_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,owner:u64,imports:u64,total:u64,authority:u64)->CheckResult{
+    let begin_decl:u64=length(&decls);let begin_code:u64=length(&code);
+    let begun:CheckResult=begin_function(&s,&layout,&sigs,&mut locals,&mut states,owner);
+    if begun.code!=0{return begun;}
+    let start:u64=sig_field(&sigs,owner,8);let end:u64=sig_field(&sigs,owner,9);
+    let r:CheckResult=emit_block(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,begun.value,begin_decl,start,end,1,0,missing(),true,false);
+    if r.code!=0{return r;}
+    let remaining:OwnerResult=no_live_owned(&locals);if remaining.code!=0{return owner_error(remaining);}
+    if !return_owners(&layout,&sigs,&mut code,owner)||!byte(&mut code,11){return bad(101,start,end);}
+    let cleared:OwnerResult=reset(&mut locals);if cleared.code!=0{return owner_error(cleared);}
+    let last:u64=length(&code);
+    if !insert_graph_calls(&mut code,begin_code,last,imports,total,authority,false)||!serialize_body(&decls,&code,&mut out,begin_decl,begin_code){return bad(101,start,end);}
+    return good(0);
+}

@@ -1220,6 +1220,9 @@ fn graph_code(b:&Block,sec:Section,imp:GraphImports,exp:GraphExports,defined:u64
     return p==sec.end&&markers==1;
 }
 pub fn codrive_graph_wasm(out:&Block)->bool{
+    return codrive_single_graph_wasm(&out)||codrive_two_graph_wasm(&out);
+}
+fn codrive_single_graph_wasm(out:&Block)->bool{
     let end:u64=length(&out);
     if end<8||byte(&out,0,end)!=0||byte(&out,1,end)!=97||byte(&out,2,end)!=115||byte(&out,3,end)!=109||byte(&out,4,end)!=1||byte(&out,5,end)!=0||byte(&out,6,end)!=0||byte(&out,7,end)!=0{return false;}
     let t:Section=section(&out,8,end,1);if t.start==missing(){return false;}
@@ -1324,4 +1327,98 @@ pub fn codrive_reachable_hostless(out:&Block)->bool{
         bits=next.bits;round=round+1;
     }
     return false;
+}
+
+// Exact independent two-edge ordinary native profile. Distinct from the
+// single protected/deadline profile; all edges carry actual typed frames.
+#[copy]
+struct TwoImports{count:u64,edge0:u64,shape0:u64,edge1:u64,shape1:u64}
+fn two_no_imports()->TwoImports{return TwoImports{count:missing(),edge0:missing(),shape0:missing(),edge1:missing(),shape1:missing()};}
+fn two_graph_imports(b:&Block,t:Section,sec:Section)->TwoImports{
+    let count:Decoded=u32_leb(&b,sec.start,sec.end);
+    if count.next==missing()||(count.value!=20&&count.value!=21){return two_no_imports();}
+    let mut p:u64=count.next;let mut i:u64=0;let mut mask:u64=0;
+    let mut edge0:u64=missing();let mut edge1:u64=missing();let mut shape0:u64=missing();let mut shape1:u64=missing();
+    while i<count.value{
+        let ge:u64=codrive_name_parts(&b,p,sec.end,"natk.codrive.","test.graph.v1");
+        if ge!=missing(){
+            let mut field_end:u64=exact_name(&b,ge,sec.end,"edge_0");let mut second:bool=false;
+            if field_end==missing(){field_end=exact_name(&b,ge,sec.end,"edge_1");second=true;}
+            if field_end==missing()||byte(&b,field_end,sec.end)!=0{return two_no_imports();}
+            p=exact_u32(&b,field_end+1,sec.end,i);if p==missing(){return two_no_imports();}
+            let shape:u64=graph_marker_shape(&b,t,i,false);if shape==missing(){return two_no_imports();}
+            if second{
+                if edge1!=missing(){return two_no_imports();}edge1=i;shape1=shape;
+            }else{
+                if edge0!=missing(){return two_no_imports();}edge0=i;shape0=shape;
+            }
+        }else{
+            p=codrive_name_parts(&b,p,sec.end,"natk.codrive.","test.v1");if p==missing(){return two_no_imports();}
+            let mut id:u64=0;let mut field_end:u64=missing();
+            while id<19{field_end=codrive_field(&b,p,sec.end,id);if field_end!=missing(){break;}id=id+1;}
+            if id==19||field_end==missing()||(mask&(1<<id))!=0||byte(&b,field_end,sec.end)!=0{return two_no_imports();}
+            p=exact_u32(&b,field_end+1,sec.end,i);
+            if p==missing()||!codrive_signature(&b,t,i,id){return two_no_imports();}
+            mask=mask|(1<<id);
+        }
+        i=i+1;
+    }
+    if p!=sec.end||edge0==missing()||edge1==missing()||(mask&262143)!=262143{return two_no_imports();}
+    return TwoImports{count:count.value,edge0:edge0,shape0:shape0,edge1:edge1,shape1:shape1};
+}
+#[copy]
+struct TwoExports{root:u64,resume0:u64,resume1:u64}
+fn two_no_exports()->TwoExports{return TwoExports{root:missing(),resume0:missing(),resume1:missing()};}
+fn two_graph_exports(b:&Block,t:Section,sec:Section,imp:TwoImports,total:u64)->TwoExports{
+    let p:u64=exact_u32(&b,sec.start,sec.end,3);if p==missing(){return two_no_exports();}
+    let q:u64=exact_name(&b,p,sec.end,"_start");
+    if q==missing()||byte(&b,q,sec.end)!=0{return two_no_exports();}
+    let root:Decoded=u32_leb(&b,q+1,sec.end);
+    if root.next==missing()||root.value<imp.count||root.value>=total-2{return two_no_exports();}
+    let r0:u64=pending_export(&b,root.next,sec.end,"__natk_resume",total-2);
+    if r0==missing()||pending_export(&b,r0,sec.end,"__natk_resume_1",total-1)!=sec.end{return two_no_exports();}
+    if !graph_stage_type(&b,t,root.value,false,0)||!graph_stage_type(&b,t,total-2,true,imp.shape0)||!graph_stage_type(&b,t,total-1,true,imp.shape1){return two_no_exports();}
+    return TwoExports{root:root.value,resume0:total-2,resume1:total-1};
+}
+fn two_graph_code(b:&Block,sec:Section,imp:TwoImports,exp:TwoExports,defined:u64,total:u64)->bool{
+    if !code(&b,sec,defined,total){return false;}
+    let count:Decoded=u32_leb(&b,sec.start,sec.end);let mut p:u64=count.next;
+    let mut body:u64=imp.count;let mut seen0:bool=false;let mut seen1:bool=false;
+    while body<total{
+        let size:Decoded=u32_leb(&b,p,sec.end);
+        if size.next==missing()||size.next>sec.end||size.value>sec.end-size.next{return false;}
+        let end:u64=size.next+size.value;let mut at:u64=body_declarations(&b,size.next,end);
+        if at==missing(){return false;}
+        while at<end{
+            let op:u64=byte(&b,at,end);let next:u64=check_op_end(&b,at,end,op);
+            if next==missing()||next<=at||next>end{return false;}
+            if op==16{
+                let idx:Decoded=u32_leb(&b,at+1,end);
+                if idx.next!=next||idx.value==exp.root||idx.value==exp.resume0||idx.value==exp.resume1{return false;}
+                if idx.value==imp.edge0{
+                    if body!=exp.root||seen0||byte(&b,next,end)!=15{return false;}seen0=true;
+                }
+                if idx.value==imp.edge1{
+                    if (body!=exp.root&&body!=exp.resume0)||seen1||byte(&b,next,end)!=15{return false;}seen1=true;
+                }
+            }
+            at=next;
+        }
+        p=end;body=body+1;
+    }
+    return p==sec.end&&seen0&&seen1;
+}
+pub fn codrive_two_graph_wasm(out:&Block)->bool{
+    let end:u64=length(&out);
+    if end<8||byte(&out,0,end)!=0||byte(&out,1,end)!=97||byte(&out,2,end)!=115||byte(&out,3,end)!=109||byte(&out,4,end)!=1||byte(&out,5,end)!=0||byte(&out,6,end)!=0||byte(&out,7,end)!=0{return false;}
+    let t:Section=section(&out,8,end,1);if t.start==missing(){return false;}
+    let total:u64=types(&out,t);if total==missing(){return false;}
+    let i:Section=section(&out,t.end,end,2);if i.start==missing(){return false;}
+    let imp:TwoImports=two_graph_imports(&out,t,i);if imp.count==missing(){return false;}
+    let f:Section=section(&out,i.end,end,3);if f.start==missing(){return false;}
+    let defined:u64=codrive_functions(&out,f,imp.count,total);if defined==missing()||defined<3{return false;}
+    let e:Section=section(&out,f.end,end,7);if e.start==missing(){return false;}
+    let exp:TwoExports=two_graph_exports(&out,t,e,imp,total);if exp.root==missing(){return false;}
+    let c:Section=section(&out,e.end,end,10);
+    return c.start!=missing()&&c.end==end&&two_graph_code(&out,c,imp,exp,defined,total);
 }
