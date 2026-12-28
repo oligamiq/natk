@@ -15,6 +15,8 @@ use bootstrap::parser::Parse;
 use bootstrap::parser::expression;
 use bootstrap::parser::token_span;
 use bootstrap::parser::symbol;
+use bootstrap::syntax::Parsed;
+use bootstrap::syntax::statement;
 use bootstrap::semantic::CheckResult;
 use bootstrap::semantic::TextValue;
 use bootstrap::semantic::ScalarConstant;
@@ -23,6 +25,7 @@ use bootstrap::semantic::constant_literal;
 use bootstrap::semantic::constant_unary;
 use bootstrap::semantic::constant_binary;
 use bootstrap::semantic::constant_decisive;
+use bootstrap::semantic::closed_scalar;
 use bootstrap::semantic::number_value;
 use bootstrap::semantic::string_value;
 use bootstrap::type_checker::known_span;
@@ -50,6 +53,7 @@ use bootstrap::layout::try_success;
 use bootstrap::layout::try_residual;
 use bootstrap::signatures::record_field as sig_field;
 use bootstrap::signatures::parameter_at;
+use bootstrap::signatures::record_count as signature_count;
 use bootstrap::ownership::OwnerResult;
 use bootstrap::ownership::find_local;
 use bootstrap::ownership::local_type;
@@ -245,17 +249,74 @@ pub fn known_scalar_span(s:&Input,locals:&Block,a:u64,b:u64)->ScalarConstant{
     if v.closed==0{return constant_unknown();}
     return ScalarConstant{ty:v.ty,value:v.value};
 }
+// The validated signature registry assigns all host imports before any
+// defined function. Defined index zero therefore witnesses host_count==0;
+// finding a primitive before that witness excludes the backing profile.
+// Stop at that first witness instead of counting every signature on each
+// zero-argument call in the compiler itself.
+fn pure_callable_registry(sigs:&Block)->bool{
+    let mut i:u64=0;
+    while i<signature_count(&sigs){
+        if sig_field(&sigs,i,0)==1{
+            if sig_field(&sigs,i,10)!=0{return false;}
+            if sig_field(&sigs,i,11)==0{return true;}
+        }
+        i=i+1;
+    }
+    return false;
+}
+// Initial interprocedural fold: a resolved ordinary synchronous zero-arg
+// callable whose complete body consists of one closed scalar return. No
+// names, additional calls, host effects, parameter substitution or DCE.
+// Every callee remains independently typechecked, emitted and verified.
+fn closed_zero_arg_call(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&Block,owner:u64,n:ExprNode,ty:u64)->ScalarConstant{
+    if n.kind!=9||n.arity!=0||(ty!=1&&ty!=2){return constant_unknown();}
+    let sc:u64=scope(&sigs,owner);
+    let variant:Variant=call_variant(&s,&layout,sc,n.left_start,n.left_end);
+    if variant.code==0{return constant_unknown();}
+    let f:u64=function_at(&s,&symbols,&sigs,&locals,owner,n.left_start,n.left_end);
+    if f==missing()||f==owner||sig_field(&sigs,f,10)!=0||(sig_field(&sigs,f,6)&2)!=0||sig_field(&sigs,f,7)!=0||sig_field(&sigs,f,5)!=ty{return constant_unknown();}
+    let begin:u64=sig_field(&sigs,f,8);let end:u64=sig_field(&sigs,f,9);
+    if begin>=end{return constant_unknown();}
+    let open:Token=next(&s,begin);let opening:Span=token_span(open);
+    if symbol(&s,open)!=123||opening.start!=begin||opening.end>=end{return constant_unknown();}
+    match statement(&s,opening.end,end,true){
+        Parsed::Ok(body)=>{
+            if body.kind!=45&&(body.kind!=34||body.aux==0){return constant_unknown();}
+            let close:Token=next(&s,body.end);
+            if symbol(&s,close)!=125||token_span(close).end!=end{return constant_unknown();}
+            match expression(&s,body.body_start,1,body.body_end){
+                Parse::Ok(expr)=>{
+                    if expr.start!=body.body_start||expr.end!=body.body_end{return constant_unknown();}
+                    let v:ScalarConstant=closed_scalar(&s,expr);
+                    if v.ty!=ty||!pure_callable_registry(&sigs){return constant_unknown();}
+                    // Closed scalar evidence permits no name or call lookup,
+                    // so no caller binding can supply a value in this scope.
+                    // Typecheck the entire callee expression (including dead
+                    // operands) with its actual declared return type.
+                    let checked:CheckResult=typed(&s,&symbols,&layout,&sigs,&locals,f,expr,ty);
+                    if checked.code!=0||checked.value!=ty{return constant_unknown();}
+                    return v;
+                },
+                Parse::Err(e)=>{return constant_unknown();},
+            }
+        },
+        Parsed::Err(e)=>{return constant_unknown();},
+    }
+}
 pub fn emit_expr(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,decls:&mut Block,out:&mut Block,owner:u64,base:u64,start:u64,n:ExprNode,expected:u64)->bool{
     let t:CheckResult=typed(&s,&symbols,&layout,&sigs,&locals,owner,n,expected);
     if t.code!=0{return false;}
     let ty:u64=t.value;
-    if (ty==1||ty==2)&&(n.kind==7||n.kind==8){
-        let candidate:ScalarConstant=known_scalar(&s,&locals,n);
+    if (ty==1||ty==2)&&(n.kind==7||n.kind==8||n.kind==9){
+        let mut candidate:ScalarConstant=constant_unknown();
+        if n.kind==9{candidate=closed_zero_arg_call(&s,&symbols,&layout,&sigs,&locals,owner,n,ty);}
+        else{candidate=known_scalar(&s,&locals,n);}
         if candidate.ty==ty{
             let before_code:u64=length(&out);let before_decls:u64=length(&decls);
             // Never use constant evaluation instead of ordinary lowering.
-            // The strict scalar tree cannot change lexical owners, and this
-            // exact newly emitted scratch suffix has no external references.
+            // A strict scalar tree or zero-argument closed return cannot
+            // change lexical owners. The fresh suffix has no external refs.
             if !emit_expr_raw(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n,ty){return false;}
             match truncate(&mut out,before_code){Status::Ok=>{},Status::Err(e)=>{return false;},}
             match truncate(&mut decls,before_decls){Status::Ok=>{},Status::Err(e)=>{return false;},}

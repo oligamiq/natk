@@ -2025,7 +2025,7 @@ fn selfhost_hard_operation_requirements_reject_retained_or_unsupported_evidence(
         "#[require(branch)]fn f(b:bool)->u64{if b{return 42;}else{return 0;}}fn main()->u64{f(true)}",
         "#[require(computation)]fn main()->u64{return 42;}",
         "#[require(computation)]fn main()->u64{18446744073709551615+1}",
-        "#[require(computation)]fn f()->u64{4}#[require(computation)]fn main()->u64{f()}",
+        "#[require(computation)]fn f()->u64{let x:u64=4;x}#[require(computation)]fn main()->u64{f()}",
     ] {
         let bundle = framed(source, &[]);
         let (status, bytes) = output(&compiler, bundle.clone());
@@ -2065,6 +2065,10 @@ fn selfhost_hard_operation_requirements_admit_only_actual_eliminated_body_ops() 
     let compiler = compiler();
     for (source, value) in [
         ("#[require(computation,branch)]fn main()->u64{42}", 42),
+        (
+            "#[require(call,computation)]fn f()->u64{4}#[require(call,computation)]fn main()->u64{f()}",
+            4,
+        ),
         (
             "fn dynamic(x:u64)->u64{x+1}#[require_eliminated(computation,branch)]fn folded()->u64{(6*7)+0}fn main()->u64{folded()}",
             42,

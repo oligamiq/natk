@@ -2105,3 +2105,34 @@ suspension, with unknown host allocation; selected Ready (59 B)
 has no warnings. Each returns 42. All 436 workspace/native tests,
 fmt/check/strict Clippy and git diff checks passed, including
 actual diagnostic transport bounds and final Wasm opcode inspection.
+
+### Initial closed synchronous zero-argument call constantization
+
+In the ordinary pure bundle path, a source-resolved synchronous
+zero-argument function whose complete body is one tail expression or
+one explicit return can be constantized when its declared u64/bool
+result is a strictly closed, checked nontrapping scalar expression.
+The candidate excludes names, nested calls, host operations, async
+awaits, borrows, parameters, recursion and additional statements.
+Its full callee expression is typed in the declared result context;
+the actual caller call is normally lowered, then only the newly
+emitted suffix is replaced with its typed constant. Every defined
+callee remains independently type/ownership checked, emitted and
+verified, including its own hard assertions. Existing ordinary
+finite Pending/backing restrictions are unchanged, no callee DCE
+or generalized source inlining is claimed.
+
+The same unannotated source, `fn main()->u64{answer()}fn
+answer()->u64{6*7}`, compiled by previous stage3 and current stage1,
+produces two independently defined bodies in both 73 B valid artifacts.
+The caller changes from actual `call 1` to `i64.const 42`, and the
+callee remains `i64.const 42`; both stock Wasmtime runs return 42.
+This removes a machine call but does not happen to shrink this
+particular artifact.
+
+Verified stage1/2/3 byte-identical 268236 B SHA-256
+8d10d00c799df91776955365b2963cf0d156a9689536ad3fcc5e5f49c2e6c45e;
+58 positive and 28 negative fixtures repeat identically. Actual tail
+(73 B), imported explicit return (83 B) and Bool (93 B) examples
+return 42. All 440 workspace/native tests, fmt/check/strict Clippy and
+diff verification passed.
