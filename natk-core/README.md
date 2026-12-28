@@ -2657,3 +2657,29 @@ The known artifact retains the actual Refused discriminator comparison;
 invalid ownership in the excluded source NeedWait arm still fails. Opaque
 host `no_suspend` remains Unknown; guest state absence is the proved property.
 \nThe earlier R7/R8 mutable-nonCopy-tag comparisons are historical milestone\nevidence: R10 can preserve such a tag until a genuinely unsupported owner\neffect, so mutability alone is no longer a sufficient unknown-tag baseline.\nCurrent tests use an unmodelled ordinary mutable loan/loop barrier for that\ncomparison, and an independently mutable scalar readiness flag for the\nactual cold-Ready operation proof baseline.\n
+### Ordinary cross-module async tail forwarding
+
+The bounded named composition now accepts an acyclic chain of up to eight
+resolved by-value async helpers, with ordinary `return await helper(args)`
+or tail-await forwarding and a terminal helper containing the actual owned
+pair await (direct let-await or terminal nominal match). Each argument is
+physically evaluated left-to-right before entering a new parameter scope;
+all live wrapper ownership must be transferred/settled before the tail
+frame is discarded. Caller suffix remains detached and checked. Cycles,
+unused helpers, lexical shadow calls, early callee result, abandoned owners,
+and unsupported non-tail forwarding are rejected. Finite non-unit scalar
+and nominal results are supported. No extra guest frames are created for
+tail forwarding. R10 exact source owner facts propagate through each
+forwarded argument/prefix; unknown effects remain conservative.
+
+Actual two separate aliased source modules forwarding to ordinary
+`std::task::select2_async::select2`: dynamic both-pending 2891B, right
+wake result1099, 2 workers, 1 registration and actual single guest resume,
+2 settlements. Known cold Ready 2721B, result1042, no async import or resume,
+zero guest stage/resume and registration. Hard guest-state proofs on root
+and both forwarding helper scopes Verified from final stripped bytes;
+dynamic whole-helper expectations Retained with actual marker and physical
+resume ranges. Annotated/unannotated bytes equal. A separate scalar-result
+chain awaits an actual owned pair, returns the finite scalar to caller,
+and completes caller-owned pool settlement. This is bounded ordinary
+acyclic tail fusion, not arbitrary nested non-tail continuations.

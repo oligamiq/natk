@@ -59,3 +59,11 @@ unknown mutable/opaque effects retain, actual pending remains. Bound on
 finite abstract paths/fuel, narrow same-context tail-self induction only,
 no generic opaque host inference. Remaining general continuation/ordinary
 interface and native/WASI support remain open.
+
+R11: up to eight distinct resolved ordinary async tail-forwarding helpers
+through actual module aliases, final terminal match/direct owned await,
+finite scalar/nominal results, actual args and owner checks, no wrapper
+frame, R10 fact chain and R9 whole-helper evidence. Dynamic actual one
+resume; known cold Ready full state strip. R12: bounded multiple actual
+owned pair awaits with each stage physically returning and host-staged
+wait/reentry, exact per-stage live lanes; then broaden non-tail named chain.

@@ -778,39 +778,60 @@ pub(super) fn possible_match_tags<'src>(
     tags.dedup();
     (!tags.is_empty()).then_some((t, tags))
 }
-pub(super) fn match_tags<'src>(
-    root: &Function<'src>,
-    at: usize,
-    helper: &Function<'src>,
+
+pub(super) type Hop<'a, 'src> = (
+    &'a Function<'src>,
+    &'a [Spanned<Expr<'src>>],
+    &'a [Spanned<Statement<'src>>],
+);
+
+// Evaluate only finite normal-return facts through a verified acyclic tail
+// forwarding chain. Actual evaluation happens independently in lowering.
+pub(super) fn possible_chain_match_tags<'src>(
+    root_prefix: &[Spanned<Statement<'src>>],
+    hops: &[Hop<'_, 'src>],
+    scrutinee: &Spanned<Expr<'src>>,
     sigs: &HashMap<&'src str, Signature>,
     enums: &[EnumDef<'src>],
     functions: &HashMap<&'src str, &Function<'src>>,
     hosts: &HashMap<&'src str, &'src str>,
 ) -> Option<(ScalarType, Vec<usize>)> {
-    let Statement::Let { value, .. } = &root.body.value.statements.get(at)?.value else {
-        return None;
-    };
-    let Expr::Call { callee, arguments } = &awaited_operand(value)?.value else {
-        return None;
-    };
-    if !matches!(callee.value,Expr::Name(n) if n==helper.name.value) {
-        return None;
-    }
-    let (last, prefix) = helper.body.value.statements.split_last()?;
-    let Statement::Match {
-        value: scrutinee, ..
-    } = &last.value
-    else {
-        return None;
-    };
-    possible_match_tags(
-        &root.body.value.statements[..at],
-        Some((helper, arguments)),
-        prefix,
-        scrutinee,
+    let mut eval = Eval {
         sigs,
         enums,
         functions,
         hosts,
-    )
+        active: vec![],
+        fuel: BUDGET,
+    };
+    let mut env = straight(&mut eval, root_prefix, Env::new())?;
+    for (helper, args, prefix) in hops {
+        if args.len() != helper.parameters.len() {
+            return None;
+        }
+        let mut facts = Vec::new();
+        for arg in *args {
+            let f = eval.expr(arg, &mut env, false)?;
+            if f == Fact::Bottom {
+                return None;
+            }
+            facts.push(f);
+        }
+        env = Env::new();
+        for (p, f) in helper.parameters.iter().zip(facts) {
+            if matches!(p.value.ty.value, Type::Reference { .. }) {
+                return None;
+            }
+            env.bind(p.value.name.value, f, false, enums)?;
+        }
+        env.scopes.push(HashMap::new());
+        env = straight(&mut eval, prefix, env)?;
+    }
+    let Fact::Nominal(t, vars) = eval.expr(scrutinee, &mut env, false)? else {
+        return None;
+    };
+    let mut tags = vars.into_iter().map(|(tag, _)| tag).collect::<Vec<_>>();
+    tags.sort_unstable();
+    tags.dedup();
+    (!tags.is_empty()).then_some((t, tags))
 }

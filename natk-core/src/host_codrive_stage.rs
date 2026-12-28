@@ -305,10 +305,10 @@ pub(super) fn lower<'src, 'sig>(
         .values()
         .filter(|h| h.is_async && h.name.value != f.name.value)
         .count();
-    if named.is_some() && helpers != 1 || named.is_none() && helpers != 0 {
+    if named.is_none() && helpers != 0 {
         return fail(
             f.body.span,
-            "bounded Co-Drive composition requires exactly its one used named async helper",
+            "bounded Co-Drive composition rejects unused async helpers",
         );
     }
     if let Some(at) = named {
@@ -870,6 +870,111 @@ fn split_composed<'src, 'sig>(
         return_origin,
     })
 }
+// A tail wrapper owns no state after forwarding its actual args. Only
+// ordinary linked async declarations are followed; names are not intrinsic.
+const MAX_ASYNC_HELPERS: usize = 8;
+struct PlannedHop<'a, 'src> {
+    helper: &'a Function<'src>,
+    callee: &'a Spanned<Expr<'src>>,
+    arguments: &'a [Spanned<Expr<'src>>],
+    prefix: &'a [Spanned<Statement<'src>>],
+}
+type TailForward<'a, 'src> = (
+    &'a [Spanned<Statement<'src>>],
+    &'a Spanned<Expr<'src>>,
+    &'a [Spanned<Expr<'src>>],
+);
+fn tail_forward<'a, 'src>(f: &'a Function<'src>) -> Option<TailForward<'a, 'src>> {
+    let body = &f.body.value;
+    let (prefix, value) = if let Some(tail) = body.tail.as_deref() {
+        (body.statements.as_slice(), tail)
+    } else {
+        let (last, prefix) = body.statements.split_last()?;
+        let Statement::Return(Some(value)) = &last.value else {
+            return None;
+        };
+        (prefix, value)
+    };
+    let Expr::Call { callee, arguments } = &awaited_operand(value)?.value else {
+        return None;
+    };
+    Some((prefix, callee.as_ref(), arguments.as_slice()))
+}
+fn plan_chain<'a, 'src>(
+    root: &'a Function<'src>,
+    at: usize,
+    functions: &HashMap<&'src str, &'a Function<'src>>,
+    authority: &str,
+) -> CResult<Vec<PlannedHop<'a, 'src>>> {
+    let Statement::Let { value, .. } = &root.body.value.statements[at].value else {
+        unreachable!()
+    };
+    let Expr::Call { callee, arguments } = &awaited_operand(value).unwrap().value else {
+        unreachable!()
+    };
+    let mut callee = callee.as_ref();
+    let mut arguments = arguments.as_slice();
+    let mut seen = std::collections::HashSet::new();
+    let mut chain = vec![];
+    loop {
+        let Expr::Name(name) = callee.value else {
+            return fail(
+                callee.span,
+                "async tail forward requires direct named helper",
+            );
+        };
+        if name == authority || name == root.name.value || !seen.insert(name) {
+            return fail(callee.span, "cyclic or unsupported async tail helper");
+        }
+        if chain.len() == MAX_ASYNC_HELPERS {
+            return fail(callee.span, "bounded async tail chain exceeds 8 helpers");
+        }
+        let Some(&helper) = functions.get(name) else {
+            return fail(callee.span, "unknown async tail helper");
+        };
+        if !helper.is_async || !helper.attributes.is_empty() {
+            return fail(callee.span, "unsupported async helper declaration");
+        }
+        if let Some((prefix, next, next_args)) = tail_forward(helper) {
+            chain.push(PlannedHop {
+                helper,
+                callee,
+                arguments,
+                prefix,
+            });
+            callee = next;
+            arguments = next_args;
+        } else {
+            // The terminal helper's prefix is used only by the match fact
+            // interpreter. Direct let-await final helper lowers separately.
+            let prefix = helper
+                .body
+                .value
+                .statements
+                .split_last()
+                .map(|(_, p)| p)
+                .unwrap_or(&[]);
+            chain.push(PlannedHop {
+                helper,
+                callee,
+                arguments,
+                prefix,
+            });
+            break;
+        }
+    }
+    let declared = functions
+        .values()
+        .filter(|h| h.is_async && h.name.value != root.name.value)
+        .count();
+    if declared != chain.len() {
+        return fail(
+            root.body.span,
+            "bounded async tail chain requires every async helper to be used exactly once",
+        );
+    }
+    Ok(chain)
+}
 fn lower_composed<'src, 'sig>(
     f: &Function<'src>,
     sigs: &'sig HashMap<&'src str, Signature>,
@@ -889,110 +994,149 @@ fn lower_composed<'src, 'sig>(
     else {
         unreachable!()
     };
-    let Expr::Call { callee, arguments } = &awaited_operand(value).unwrap().value else {
-        unreachable!()
-    };
-    let Expr::Name(helper_name) = callee.value else {
-        unreachable!()
-    };
-    let helper = functions[helper_name];
-    if helper_name == f.name.value || !helper.is_async || !helper.attributes.is_empty() {
-        return fail(callee.span, "unsupported async helper");
-    }
-    let result = helper
+    let _ = value; // validated let-await shape by named_boundary and plan_chain
+    let chain = plan_chain(f, at, functions, authority)?;
+    let first = chain.first().ok_or_else(|| Diagnostic {
+        phase: Phase::Type,
+        span: f.body.span,
+        message: "missing async helper".into(),
+    })?;
+    let result = first
+        .helper
         .result
         .as_ref()
         .map(|t| scalar(t, enums))
         .transpose()?
         .unwrap_or(ScalarType::Unit);
-    if result.enum_id().is_none() {
+    if result.layout().is_empty() || result.layout().len() > 16 {
         return fail(
-            callee.span,
-            "composed helper requires a finite nominal result",
+            first.callee.span,
+            "composed helper requires a finite non-unit result",
         );
     }
     if let Some(t) = ty {
         require_type(t.span, scalar(t, enums)?, result)?;
-    }
-    if helper.parameters.len() != arguments.len() {
-        return fail(callee.span, "wrong async helper argument count");
     }
     let mut start = Body::new(sigs, enums, Some(ScalarType::U64));
     start.ready_functions = Some(functions);
     start.folded_scalars = Some(HashMap::new());
     start.folded_nominals = Some(HashMap::new());
     prefix(&mut start, &statements[..at])?;
-    if start.scopes.iter().any(|s| s.contains_key(helper_name)) {
-        return fail(callee.span, "local values are not callable");
-    }
     if start.scopes.last().unwrap().contains_key(name.value) {
         return fail(name.span, "duplicate binding in same scope");
     }
-    let mut parameters = Vec::new();
-    for (arg, p) in arguments.iter().zip(&helper.parameters) {
-        if matches!(p.value.ty.value, Type::Reference { .. }) {
-            return fail(p.span, "composed helper only accepts by-value arguments");
-        }
-        let t = scalar(&p.value.ty, enums)?;
-        if t == ScalarType::Unit {
-            return fail(p.span, "composed helper parameter requires a value");
-        }
-        // Resolve the discriminant before moving a noncopy argument. Its
-        // actual payload and all side effects are evaluated below; only a
-        // proven tag is propagated to the immutable callee parameter.
-        let nominal = start.nominal_candidate(arg).filter(|(ty, _)| *ty == t);
-        let constant = start.constant_candidate(arg).filter(|c| {
-            matches!(
-                (t, c),
-                (ScalarType::U64, optimization::Constant::U64(_))
-                    | (ScalarType::Bool, optimization::Constant::Bool(_))
-            )
-        });
-        let first = start.code.len();
-        start.expr(arg, Some(t))?;
-        if start.code[first..].iter().any(|i| matches!(i, I::Return))
-            || start.active_transfers != 0
-            || !start.unresolved_pending.is_empty()
-            || !start.assertions.is_empty()
+    let mut caller = None;
+    for (position, hop) in chain.iter().enumerate() {
+        let helper = hop.helper;
+        let returned = helper
+            .result
+            .as_ref()
+            .map(|t| scalar(t, enums))
+            .transpose()?
+            .unwrap_or(ScalarType::Unit);
+        require_type(hop.callee.span, returned, result)?;
+        if start
+            .scopes
+            .iter()
+            .any(|s| s.contains_key(helper.name.value))
         {
-            return fail(
-                arg.span,
-                "unsupported early result in async helper arguments",
-            );
+            return fail(hop.callee.span, "local values are not callable");
         }
-        let index = start.fresh_local(t);
-        start.store(index, t);
-        parameters.push((&p.value.name, t, index, nominal, constant));
+        if helper.parameters.len() != hop.arguments.len() {
+            return fail(hop.callee.span, "wrong async helper argument count");
+        }
+        // Actual lexical evaluation (including side effects/ownership moves)
+        // precedes the next parameter binding, in source left-to-right order.
+        let mut parameters = vec![];
+        for (arg, p) in hop.arguments.iter().zip(&helper.parameters) {
+            if matches!(p.value.ty.value, Type::Reference { .. }) {
+                return fail(p.span, "composed helper only accepts by-value arguments");
+            }
+            let t = scalar(&p.value.ty, enums)?;
+            if t == ScalarType::Unit {
+                return fail(p.span, "composed helper parameter requires a value");
+            }
+            let nominal = start.nominal_candidate(arg).filter(|(ty, _)| *ty == t);
+            let constant = start.constant_candidate(arg).filter(|c| {
+                matches!(
+                    (t, c),
+                    (ScalarType::U64, optimization::Constant::U64(_))
+                        | (ScalarType::Bool, optimization::Constant::Bool(_))
+                )
+            });
+            let first = start.code.len();
+            start.expr(arg, Some(t))?;
+            if start.code[first..].iter().any(|i| matches!(i, I::Return))
+                || start.active_transfers != 0
+                || !start.unresolved_pending.is_empty()
+                || !start.assertions.is_empty()
+            {
+                return fail(
+                    arg.span,
+                    "unsupported early result in async helper arguments",
+                );
+            }
+            let index = start.fresh_local(t);
+            start.store(index, t);
+            parameters.push((&p.value.name, t, index, nominal, constant));
+        }
+        if position == 0 {
+            caller = Some(Caller {
+                scopes: std::mem::replace(&mut start.scopes, vec![HashMap::new()]),
+                suffix: &statements[at + 1..],
+                tail: f.body.value.tail.as_deref(),
+                name,
+                mutable: *mutable,
+                ty: result,
+            });
+        } else {
+            // Tail forwarding has no wrapper continuation. Every live
+            // wrapper owner must have transferred into the actual args or
+            // have been settled before its lexical scope is discarded.
+            start.no_live_owned(hop.callee.span)?;
+            start.scopes = vec![HashMap::new()];
+        }
+        start.result = Some(result);
+        for (name, ty, index, nominal, constant) in parameters {
+            if let Some(value) = constant {
+                start.folded_scalars.as_mut().unwrap().insert(index, value);
+            }
+            if let Some(proof) = nominal {
+                start.folded_nominals.as_mut().unwrap().insert(index, proof);
+            }
+            start.bind(
+                name,
+                Binding {
+                    index,
+                    ty,
+                    mutable: false,
+                    moved: false,
+                    borrowed: None,
+                },
+            )?;
+        }
+        start.scopes.push(HashMap::new());
+        if position + 1 != chain.len() {
+            prefix(&mut start, hop.prefix)?;
+        }
     }
-    let caller = Caller {
-        scopes: std::mem::replace(&mut start.scopes, vec![HashMap::new()]),
-        suffix: &statements[at + 1..],
-        tail: f.body.value.tail.as_deref(),
-        name,
-        mutable: *mutable,
-        ty: result,
-    };
-    // No caller lexical names are visible while lowering helper.
-    start.result = Some(result);
-    for (name, ty, index, nominal, constant) in parameters {
-        if let Some(value) = constant {
-            start.folded_scalars.as_mut().unwrap().insert(index, value);
-        }
-        if let Some(proof) = nominal {
-            start.folded_nominals.as_mut().unwrap().insert(index, proof);
-        }
-        start.bind(
-            name,
-            Binding {
-                index,
-                ty,
-                mutable: false,
-                moved: false,
-                borrowed: None,
-            },
-        )?;
+    let caller = caller.ok_or_else(|| Diagnostic {
+        phase: Phase::Type,
+        span: f.body.span,
+        message: "missing caller frame".into(),
+    })?;
+    let helper = chain.last().unwrap().helper;
+    // A final ordinary helper may contain a direct pair let-await instead
+    // of terminal nominal dispatch. Its actual continuation still completes
+    // the helper's result then the detached root suffix, exactly once.
+    if boundary(&helper.body.value, authority).is_some() {
+        let split = split_composed(&mut start, &helper.body, authority, &caller)?;
+        return Ok(Stages {
+            start: start.finish(),
+            resume: Some(split.resume),
+            lanes: split.lanes,
+        });
     }
-    start.scopes.push(HashMap::new());
     let (last, initial) = helper
         .body
         .value
@@ -1011,8 +1155,19 @@ fn lower_composed<'src, 'sig>(
     };
     prefix(&mut start, initial)?;
     let nominal = start.nominal_candidate(value);
-    let fact =
-        host_codrive_facts::match_tags(f, at, helper, sigs, enums, functions, host_contracts);
+    let hops = chain
+        .iter()
+        .map(|hop| (hop.helper, hop.arguments, hop.prefix))
+        .collect::<Vec<_>>();
+    let fact = host_codrive_facts::possible_chain_match_tags(
+        &statements[..at],
+        &hops,
+        value,
+        sigs,
+        enums,
+        functions,
+        host_contracts,
+    );
     let first = start.code.len();
     let actual = start.expr(value, None)?;
     // A callee-local Try return cannot become a physical root Return:

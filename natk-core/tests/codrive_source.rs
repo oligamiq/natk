@@ -1928,3 +1928,247 @@ fn actual_select2_cold_ready_owner_facts_remove_only_impossible_wait_not_refused
         .collect::<Vec<_>>();
     assert!(compile_with_modules(&known, &registry).is_err());
 }
+// Append to codrive_source.rs after R10 fixture.
+const R11_OUTER: &str = r#"
+use demo::chain_inner::relay as next_stage;
+use std::task::test::TestPair;
+use std::task::select2::SelectStep;
+pub async fn choose(p:TestPair,n:u64)->SelectStep{
+    let carried:u64=n+1;
+    return await next_stage(p,carried);
+}
+"#;
+const R11_INNER: &str = r#"
+use std::task::select2_async::select2 as select_at_end;
+use std::task::test::TestPair;
+use std::task::select2::SelectStep;
+pub async fn relay(pair:TestPair,n:u64)->SelectStep{
+    let ignored:u64=n+1;
+    await select_at_end(pair)
+}
+"#;
+fn r11_compile_modules(
+    source: &str,
+    outer: &str,
+    inner: &str,
+) -> Result<Artifact, Vec<natk_core::Diagnostic>> {
+    let mut registry = natk_core::STANDARD_MODULES.to_vec();
+    registry.push(SourceModule {
+        path: "demo::chain_outer",
+        source: outer,
+    });
+    registry.push(SourceModule {
+        path: "demo::chain_inner",
+        source: inner,
+    });
+    compile_with_modules(source, &registry)
+}
+#[test]
+fn ordinary_tail_async_chain_across_module_aliases_retains_one_actual_resume_or_elides_all() {
+    use natk_core::OptimizationStatus as S;
+    let known = r10_standard_known_ready_source()
+        .replace(
+            "use std::task::select2_async::select2 as select_owned;",
+            "use demo::chain_outer::choose as select_owned;",
+        )
+        .replace("await select_owned(p)", "await select_owned(p,7)");
+    let dynamic = known.replace(
+        "acquire_op(&mut pool,false,42)",
+        "acquire_op(&mut pool,true,42)",
+    );
+    let outer_dynamic = R11_OUTER.replace(
+        "pub async fn choose",
+        "#[expect(async_restore)]pub async fn choose",
+    );
+    let inner_dynamic = R11_INNER.replace(
+        "pub async fn relay",
+        "#[expect(async_restore)]pub async fn relay",
+    );
+    let a = r11_compile_modules(&dynamic, &outer_dynamic, &inner_dynamic).unwrap();
+    assert_eq!(async_marker_and_resume(a.wasm()), (true, true));
+    assert_eq!(a.optimization_report().len(), 2);
+    assert!(
+        a.optimization_report()
+            .iter()
+            .all(|e| e.status == S::Retained)
+    );
+    let bare = r11_compile_modules(&dynamic, R11_OUTER, R11_INNER).unwrap();
+    assert_eq!(a.wasm(), bare.wasm());
+    let loaded = load_bootstrap_artifact(a.wasm().to_vec()).unwrap();
+    for artifact in [&a, &loaded] {
+        let (v, r) = natk_core::execute_with_codrive_wake(
+            artifact,
+            1_000_000,
+            natk_core::codrive::TestWake::Right,
+        )
+        .unwrap();
+        assert_eq!(v, Value::U64(1099));
+        assert_eq!(
+            (
+                r.workers_started,
+                r.registrations,
+                r.guest_start_returns,
+                r.guest_resume_calls,
+                r.settled
+            ),
+            (2, 1, 1, 1, 2)
+        );
+    }
+    let root_known = known.replace(
+        "async fn main",
+        "#[require(async_save,async_restore,async_state_transition)]async fn main",
+    );
+    let outer_known = R11_OUTER.replace(
+        "pub async fn choose",
+        "#[require(async_state_transition)]pub async fn choose",
+    );
+    let inner_known = R11_INNER.replace(
+        "pub async fn relay",
+        "#[require(async_state_transition)]pub async fn relay",
+    );
+    let a = r11_compile_modules(&root_known, &outer_known, &inner_known).unwrap();
+    assert_eq!(async_marker_and_resume(a.wasm()), (false, false));
+    assert_eq!(a.optimization_report().len(), 5);
+    assert!(
+        a.optimization_report()
+            .iter()
+            .all(|e| e.status == S::Verified && e.module_wide_proof)
+    );
+    let bare = r11_compile_modules(&known, R11_OUTER, R11_INNER).unwrap();
+    assert_eq!(a.wasm(), bare.wasm());
+    let (v, r) = execute_with_codrive_report(&a, 1_000_000).unwrap();
+    assert_eq!(v, Value::U64(1042));
+    assert_eq!(
+        (
+            r.ready,
+            r.workers_started,
+            r.registrations,
+            r.guest_start_returns,
+            r.guest_resume_calls
+        ),
+        (1, 0, 0, 0, 0)
+    );
+}
+#[test]
+fn tail_async_chain_rejects_dropped_wrapper_owner_cycle_and_unused_helper() {
+    let source = r10_standard_known_ready_source()
+        .replace(
+            "use std::task::select2_async::select2 as select_owned;",
+            "use demo::chain_outer::choose as select_owned;",
+        )
+        .replace("await select_owned(p)", "await select_owned(p,7)");
+    // A cycle resolves normally at module level but is not a finite chain.
+    let cyclic = R11_INNER
+        .replace(
+            "use std::task::select2_async::select2 as select_at_end;",
+            "use demo::chain_outer::choose as select_at_end;",
+        )
+        .replace("await select_at_end(pair)", "await select_at_end(pair,n)");
+    assert!(r11_compile_modules(&source, R11_OUTER, &cyclic).is_err());
+    let unused = format!(
+        "{R11_OUTER}\nasync fn unused(p:TestPair,n:u64)->SelectStep{{return await next_stage(p,n);}}"
+    );
+    assert!(r11_compile_modules(&source, &unused, R11_INNER).is_err());
+    // A wrapper cannot silently keep a third live owner in its discarded
+    // lexical frame. Runtime capacity is unrelated: source must reject it.
+    let extra_source=source.replace("let selected:SelectStep=await select_owned(p,7);",
+        "let extra:TestOp=acquire_op(&mut pool,false,17);let selected:SelectStep=await select_owned(p,extra,7);");
+    let extra_outer = R11_OUTER
+        .replace(
+            "use std::task::test::TestPair;",
+            "use std::task::test::TestPair;use std::task::test::TestOp;",
+        )
+        .replace(
+            "choose(p:TestPair,n:u64)",
+            "choose(p:TestPair,extra:TestOp,n:u64)",
+        );
+    assert!(r11_compile_modules(&extra_source, &extra_outer, R11_INNER).is_err());
+    // Non-tail wrappers are explicitly outside this bounded slice.
+    let nontail = R11_OUTER.replace(
+        "return await next_stage(p,carried);",
+        "let result:SelectStep=await next_stage(p,carried);return result;",
+    );
+    assert!(r11_compile_modules(&source, &nontail, R11_INNER).is_err());
+}
+
+#[test]
+fn ordinary_tail_async_chain_admits_finite_scalar_result_after_owned_await() {
+    let sample = standard_async_select_match(true, true);
+    let (prefix, _) = sample.split_once("async fn main()->u64{").unwrap();
+    let source = format!(
+        "{prefix}{}",
+        r#"
+fn observed_value(p:TestPair)->u64{
+    let mut p:TestPair=p;
+    let mask:u64=observe_pair(&mut p);
+    if (mask&1)==1{return settle_winner(finish_pair(p,false));}
+    if (mask&2)==2{return settle_winner(finish_pair(p,true));}
+    return pending(p);
+}
+async fn leaf(p:TestPair)->u64{
+    let returned:TestPair=await wait_owned_pair(p);
+    return observed_value(returned);
+}
+async fn bridge(p:TestPair)->u64{return await leaf(p);}
+async fn main()->u64{
+    let mut pool:TestPool=acquire_pool();
+    let a:TestOp=acquire_op(&mut pool,true,42);
+    let b:TestOp=acquire_op(&mut pool,true,99);
+    let mut pair:TestPair=pair(a,b);
+    advance_pair(&mut pair,false);
+    advance_pair(&mut pair,true);
+    let answer:u64=await bridge(pair);
+    return answer+finish(pool)+7;
+}
+"#
+    );
+    let a = compile(&source).unwrap();
+    let (v, r) =
+        natk_core::execute_with_codrive_wake(&a, 1_000_000, natk_core::codrive::TestWake::Right)
+            .unwrap();
+    assert_eq!(v, Value::U64(1106));
+    assert_eq!(
+        (
+            r.guest_start_returns,
+            r.guest_resume_calls,
+            r.registrations,
+            r.settled
+        ),
+        (1, 1, 1, 2)
+    );
+}
+
+#[test]
+fn bounded_tail_chain_accepts_eight_helpers_and_rejects_ninth() {
+    let source =
+        r10_standard_known_ready_source().replace("await select_owned(p)", "await forward0(p)");
+    let build = |wrappers: usize| {
+        let mut s = source.clone();
+        for i in 0..wrappers {
+            let next = if i + 1 == wrappers {
+                "select_owned".to_owned()
+            } else {
+                format!("forward{}", i + 1)
+            };
+            s.push_str(&format!(
+                "\nasync fn forward{i}(p:TestPair)->SelectStep{{return await {next}(p);}}"
+            ));
+        }
+        s
+    };
+    let a = compile(&build(7)).unwrap();
+    assert_eq!(async_marker_and_resume(a.wasm()), (false, false));
+    let (v, r) = execute_with_codrive_report(&a, 1_000_000).unwrap();
+    assert_eq!(v, Value::U64(1042));
+    assert_eq!((r.guest_start_returns, r.guest_resume_calls), (0, 0));
+    let errors = match compile(&build(8)) {
+        Ok(_) => panic!("ninth helper accepted"),
+        Err(e) => e,
+    };
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.message.contains("exceeds 8 helpers")),
+        "{errors:?}"
+    );
+}

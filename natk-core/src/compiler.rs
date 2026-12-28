@@ -2674,16 +2674,19 @@ fn compile_module(
         }]
     })?;
     if codrive_await_mode {
-        // The bounded source lowerer rejects every unused or extra async
-        // helper, and verifies the one named await's lexical resolution.
-        // The optional sole non-root helper is therefore the actual staged
-        // source scope, not an arbitrary declaration guessed from syntax.
-        let helper = module.items.iter().find_map(|i| match &i.value {
-            Item::Function(f) if f.is_async && f.name.value != "main" => Some(f.name.value),
-            _ => None,
-        });
+        // The bounded source lowerer has checked that every async helper
+        // is used in the exact acyclic tail forwarding chain, and validated
+        // the lexical resolution and owner transfer at each physical fusion.
+        let helpers: Vec<_> = module
+            .items
+            .iter()
+            .filter_map(|i| match &i.value {
+                Item::Function(f) if f.is_async && f.name.value != "main" => Some(f.name.value),
+                _ => None,
+            })
+            .collect();
         artifact.optimization =
-            host_codrive_proof::verify(opaque, artifact.wasm(), helper).map_err(|e| vec![e])?;
+            host_codrive_proof::verify(opaque, artifact.wasm(), &helpers).map_err(|e| vec![e])?;
         return Ok(artifact);
     }
     if matches!(

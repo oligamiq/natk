@@ -1,5 +1,5 @@
 //! Independent final-byte evidence for the bounded Co-Drive await profile.
-//! Only module-wide absence and whole entry / sole inlined-helper retention
+//! Only module-wide absence and whole entry / verified fused helper retention
 //! are claimed; no statement-level source-to-byte provenance is fabricated.
 use super::*;
 use optimization::{OpaqueRequest, OptimizationEvidence, OptimizationStatus};
@@ -235,13 +235,13 @@ fn merge_ranges(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
     }
     merged
 }
-/// The caller must supply only the *proven sole inlined helper* (if any),
-/// resolved by the staged lowerer, not arbitrary source declarations. The
+/// The caller must supply only the *proven fused async chain helpers*,
+/// resolved and checked by the staged lowerer, not arbitrary declarations. The
 /// final artifact independently establishes the actual retained boundary.
 pub(super) fn verify(
     requests: Vec<OpaqueRequest>,
     bytes: &[u8],
-    inlined_helper: Option<&str>,
+    inlined_helpers: &[&str],
 ) -> CResult<Vec<OptimizationEvidence>> {
     if requests.is_empty() {
         return Ok(vec![]);
@@ -262,7 +262,7 @@ pub(super) fn verify(
     } in requests
     {
         let entry_scope =
-            whole_function && (function == "main" || inlined_helper == Some(function.as_str()));
+            whole_function && (function == "main" || inlined_helpers.contains(&function.as_str()));
         let state_property = matches!(
             property.as_str(),
             "async_save" | "async_restore" | "async_state_transition"
