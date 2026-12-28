@@ -58,6 +58,15 @@ pub struct DriveReport {
     /// Accepted parent decisions for which BOTH actual terminal
     /// acknowledgements were observed; reaping remains separate.
     pub parent_terminal_acks: u64,
+    /// Explicit user-duration fast deadlines selected after a same-lock
+    /// readiness check. No child stop or permit is issued on this path.
+    pub deadline_fast_expiries: u64,
+    /// Explicit settled-deadline decisions accepted; child stop requests
+    /// and actual terminal acknowledgement are tracked separately.
+    pub deadline_settled_expiries: u64,
+    /// Accepted settled deadlines where BOTH actual terminal outcomes were
+    /// acknowledged and combined permits issued. Reaping remains explicit.
+    pub deadline_terminal_acks: u64,
     /// Actual returned guest entry / separately invoked guest continuation.
     pub guest_start_returns: u64,
     pub guest_resume_calls: u64,
@@ -113,6 +122,25 @@ pub enum ParentWait {
     TimedOut,
     ParentStopped(WakeSet),
 }
+/// Explicit deadline policy of the fixed-two interest test provider.
+/// Neither policy changes ordinary waits or scoped parent-stop semantics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeadlinePolicy {
+    FastResidual,
+    Settled,
+}
+#[must_use]
+#[derive(Debug)]
+pub enum DeadlineWait {
+    /// At least one actual confirmed completion, before deadline choice.
+    Observed(WakeSet),
+    /// Deadline selected; original pair remains live, no stop/permit.
+    FastExpired,
+    /// Deadline selected; both actual worker acknowledgements confirmed,
+    /// combined permits issued, but owners have NOT yet been reaped.
+    SettledExpired(WakeSet),
+}
+
 fn pair_identity(left: &ParkedOp, right: &ParkedOp) -> [(usize, u64); 2] {
     [
         (left.key.slot, left.key.generation),
@@ -842,6 +870,135 @@ impl Driver {
                 }
                 // Recheck before sleeping with the same lock; callback
                 // only schedules the controller, not a recursive signal.
+                continue;
+            }
+            let (next, _) = self
+                .hub
+                .wake
+                .wait_timeout(state, remaining)
+                .map_err(|_| DriveError::HostFailure)?;
+            state = next;
+        }
+    }
+    /// Real caller-supplied duration, unlike the existing ordinary wait
+    /// watchdog. A settled deadline guarantees acknowledgement only;
+    /// the caller still owns both ParkedOps and must consume the permits.
+    pub fn wait_deadline(
+        &self,
+        left: &ParkedOp,
+        right: &ParkedOp,
+        timeout: Duration,
+        policy: DeadlinePolicy,
+    ) -> Result<DeadlineWait, DriveError> {
+        self.wait_deadline_notify(left, right, timeout, policy, || {})
+    }
+    pub(crate) fn wait_deadline_notify(
+        &self,
+        left: &ParkedOp,
+        right: &ParkedOp,
+        timeout: Duration,
+        policy: DeadlinePolicy,
+        registered: impl FnOnce(),
+    ) -> Result<DeadlineWait, DriveError> {
+        self.validate_pair(left, Some(right))?;
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or(DriveError::Timeout)?;
+        self.wait_deadline_until_notify(left, right, deadline, policy, registered)
+    }
+    /// Absolute monotonic deadline entry for a future explicit host
+    /// marker. The callback may schedule a controller, not re-enter the
+    /// driver/publication lock. It runs only for a real registration.
+    pub(crate) fn wait_deadline_until_notify(
+        &self,
+        left: &ParkedOp,
+        right: &ParkedOp,
+        deadline: Instant,
+        policy: DeadlinePolicy,
+        registered: impl FnOnce(),
+    ) -> Result<DeadlineWait, DriveError> {
+        self.validate_pair(left, Some(right))?;
+        let mut state = self.hub.state.lock().map_err(|_| DriveError::HostFailure)?;
+        state.slot(&left.key)?;
+        state.slot(&right.key)?;
+        // The bounded explicit effects do not compose; in particular a
+        // deadline cannot consume or discard a signalled parent scope.
+        if state.parent_scope.is_some() {
+            return Err(DriveError::ParentScopeActive);
+        }
+        let mut registered = Some(registered);
+        let mut did_register = false;
+        let mut protecting = false;
+        loop {
+            if did_register {
+                state.report.rechecks = state.report.rechecks.saturating_add(1);
+                self.hub.observe.notify_all();
+            }
+            if protecting {
+                // Once settled expiry is accepted, do not issue partial
+                // permits or return ordinary timeout. Actual cooperative
+                // workers must publish BOTH immutable terminal results.
+                if matches!(state.slot(&left.key)?.phase, Phase::Terminal(_))
+                    && matches!(state.slot(&right.key)?.phase, Phase::Terminal(_))
+                {
+                    let wake = Self::ready_snapshot(&mut state, left, Some(right))?
+                        .ok_or(DriveError::NotReady)?;
+                    debug_assert_eq!(wake.mask(), 3);
+                    state.report.deadline_terminal_acks =
+                        state.report.deadline_terminal_acks.saturating_add(1);
+                    return Ok(DeadlineWait::SettledExpired(wake));
+                }
+                state = self
+                    .hub
+                    .wake
+                    .wait(state)
+                    .map_err(|_| DriveError::HostFailure)?;
+                continue;
+            }
+            // Actual confirmed completion FIRST, including zero/expired
+            // duration. Publication and deadline decision share this lock.
+            if let Some(wake) = Self::ready_snapshot(&mut state, left, Some(right))? {
+                return Ok(DeadlineWait::Observed(wake));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                match policy {
+                    DeadlinePolicy::FastResidual => {
+                        state.report.deadline_fast_expiries =
+                            state.report.deadline_fast_expiries.saturating_add(1);
+                        return Ok(DeadlineWait::FastExpired);
+                    }
+                    DeadlinePolicy::Settled => {
+                        // Both owners validated before mutation, and no
+                        // ready_snapshot was issued. Only still-pending
+                        // children actually need cooperative stop.
+                        state.slot(&left.key)?;
+                        state.slot(&right.key)?;
+                        state.report.deadline_settled_expiries =
+                            state.report.deadline_settled_expiries.saturating_add(1);
+                        for child in [&left.key, &right.key] {
+                            let slot = state.slot_mut(child)?;
+                            if slot.phase == Phase::Pending && !slot.stop {
+                                slot.stop = true;
+                                state.report.stop_requests =
+                                    state.report.stop_requests.saturating_add(1);
+                            }
+                        }
+                        protecting = true;
+                        self.hub.wake.notify_all();
+                        continue;
+                    }
+                }
+            }
+            if !did_register {
+                did_register = true;
+                state.report.registrations = state.report.registrations.saturating_add(1);
+                self.hub.observe.notify_all();
+                if let Some(notify) = registered.take() {
+                    notify();
+                }
+                // Same-lock recheck before sleeping; no lost wake when
+                // controller starts immediately after registration.
                 continue;
             }
             let (next, _) = self

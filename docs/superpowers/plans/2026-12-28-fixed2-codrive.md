@@ -195,3 +195,17 @@ problem, not license to force extra frame/yield; design separate.
   strict clippy, actual explicit CLI and raw parity; direct3004B/nested3017B
   parent302118, observed101160/101217, timeout202118, dead2896B no graph.
 - [x] Independent actual review/full regression/fixedpoint/push.
+
+### R22 explicit dual deadline driver
+
+- [x] Seven RED tests for explicit caller duration and policy, actual
+  completion-first zero/positive expiry, fast residual vs protected ack,
+  capacity/stale-owner/active-parent rejection and real registration.
+- [x] Distinct actual DeadlinePolicy/DeadlineWait and counters; real absolute
+  monotonic deadline under worker publication lock, cooperative stop only
+  after an accepted settled expiry, both acknowledgements before combined
+  permits, explicit reaping remains separate.
+- [x] Focused actual driver 21/21 green including ordinary and parent tests.
+  100×21 actual driver repetitions and strict focused clippy green;
+  independent actual audit found no concrete defect.
+- [x] Independent actual review/full regression/exact native fixedpoint/push.

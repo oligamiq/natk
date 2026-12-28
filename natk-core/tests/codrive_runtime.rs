@@ -812,3 +812,462 @@ fn protected_normal_registered_wake_closes_scope_before_late_parent_event() {
         (registered, 0, 0, 0, 2)
     );
 }
+// Proposed R22 driver RED tests; append to codrive_runtime.rs.
+#[test]
+fn fast_zero_deadline_retains_live_pair_and_never_starts_stop_or_reuses_slot() {
+    use natk_core::codrive::{DeadlinePolicy, DeadlineWait};
+    let mut d = Driver::new();
+    let left = parked(&mut d, 11);
+    let right = parked(&mut d, 22);
+    assert!(matches!(
+        d.wait_deadline(&left, &right, Duration::ZERO, DeadlinePolicy::FastResidual)
+            .unwrap(),
+        DeadlineWait::FastExpired
+    ));
+    let r = d.report();
+    assert_eq!(
+        (
+            r.deadline_fast_expiries,
+            r.deadline_settled_expiries,
+            r.deadline_terminal_acks,
+            r.registrations,
+            r.stop_requests,
+            r.resumes,
+            r.settled
+        ),
+        (1, 0, 0, 0, 0, 0, 0)
+    );
+    assert_eq!(d.finish(), Err(DriveError::Unresolved));
+    let Step::Refused {
+        operation: third,
+        error: DriveError::Capacity,
+    } = d.advance(ColdOp::pending(33))
+    else {
+        panic!("both original slots remain owned")
+    };
+    let e = d.event_source();
+    assert!(d.try_ready_any(&left, Some(&right)).unwrap().is_none());
+    e.release(&left.interest_key()).unwrap();
+    e.release(&right.interest_key()).unwrap();
+    e.wait_terminal(&left.interest_key(), WATCHDOG).unwrap();
+    e.wait_terminal(&right.interest_key(), WATCHDOG).unwrap();
+    let mut wake = d.try_ready_any(&left, Some(&right)).unwrap().unwrap();
+    assert_eq!(
+        d.resume(left, wake.take_left().unwrap()).unwrap(),
+        Completion::Value(11)
+    );
+    assert_eq!(
+        d.resume(right, wake.take_right().unwrap()).unwrap(),
+        Completion::Value(22)
+    );
+    let Step::Parked(third) = d.advance(third) else {
+        panic!("returned cold owner can now be driven")
+    };
+    e.release(&third.interest_key()).unwrap();
+    e.wait_terminal(&third.interest_key(), WATCHDOG).unwrap();
+    let mut wake = d.try_ready_any(&third, None).unwrap().unwrap();
+    assert_eq!(
+        d.resume(third, wake.take_left().unwrap()).unwrap(),
+        Completion::Value(33)
+    );
+    assert_eq!(d.finish().unwrap().settled, 3);
+}
+
+#[test]
+fn settled_zero_deadline_waits_actual_both_ack_but_reap_remains_explicit() {
+    use natk_core::codrive::{DeadlinePolicy, DeadlineWait};
+    let mut d = Driver::new();
+    let left = parked(&mut d, 11);
+    let right = parked(&mut d, 22);
+    let e = d.event_source();
+    let DeadlineWait::SettledExpired(mut wake) = d
+        .wait_deadline(&left, &right, Duration::ZERO, DeadlinePolicy::Settled)
+        .unwrap()
+    else {
+        panic!("settled expiry")
+    };
+    assert_eq!(wake.mask(), 3);
+    // Zero-wait observer checks actual terminal publication of BOTH.
+    e.wait_terminal(&left.interest_key(), Duration::ZERO)
+        .unwrap();
+    e.wait_terminal(&right.interest_key(), Duration::ZERO)
+        .unwrap();
+    let r = d.report();
+    assert_eq!(
+        (
+            r.deadline_fast_expiries,
+            r.deadline_settled_expiries,
+            r.deadline_terminal_acks,
+            r.stop_requests,
+            r.registrations,
+            r.workers_started,
+            r.resumes,
+            r.settled
+        ),
+        (0, 1, 1, 2, 0, 2, 0, 0)
+    );
+    assert_eq!(d.finish(), Err(DriveError::Unresolved));
+    let Step::Refused {
+        operation: third,
+        error: DriveError::Capacity,
+    } = d.advance(ColdOp::pending(33))
+    else {
+        panic!("terminal acknowledgement not slot release")
+    };
+    assert_eq!(
+        d.resume(left, wake.take_left().unwrap()).unwrap(),
+        Completion::Cancelled
+    );
+    assert_eq!(d.finish(), Err(DriveError::Unresolved));
+    assert_eq!(
+        d.resume(right, wake.take_right().unwrap()).unwrap(),
+        Completion::Cancelled
+    );
+    // Explicit reaping allows new work, never the deadline decision alone.
+    let Step::Parked(third) = d.advance(third) else {
+        panic!("reaped slots reusable")
+    };
+    d.request_stop(&third).unwrap();
+    e.wait_terminal(&third.interest_key(), WATCHDOG).unwrap();
+    let mut wake = d.try_ready_any(&third, None).unwrap().unwrap();
+    assert_eq!(
+        d.resume(third, wake.take_left().unwrap()).unwrap(),
+        Completion::Cancelled
+    );
+    assert_eq!(d.finish().unwrap().settled, 3);
+}
+
+#[test]
+fn actual_positive_duration_expiry_distinguishes_fast_residual_and_settled_ack() {
+    use natk_core::codrive::{DeadlinePolicy, DeadlineWait};
+    use std::time::Instant;
+    for policy in [DeadlinePolicy::FastResidual, DeadlinePolicy::Settled] {
+        let mut d = Driver::new();
+        let left = parked(&mut d, 11);
+        let right = parked(&mut d, 22);
+        let e = d.event_source();
+        let duration = Duration::from_millis(20);
+        let start = Instant::now();
+        let result = d.wait_deadline(&left, &right, duration, policy).unwrap();
+        assert!(
+            start.elapsed() >= duration,
+            "explicit duration cannot become immediate fake timeout"
+        );
+        let r = d.report();
+        assert!(r.registrations <= 1); // process may be preempted before first registration
+        assert_eq!(
+            (
+                r.resumes,
+                r.settled,
+                r.parent_stop_requests,
+                r.parent_terminal_acks
+            ),
+            (0, 0, 0, 0)
+        );
+        let (mut wake, expected) = match (policy, result) {
+            (DeadlinePolicy::FastResidual, DeadlineWait::FastExpired) => {
+                assert_eq!(
+                    (
+                        r.deadline_fast_expiries,
+                        r.deadline_settled_expiries,
+                        r.deadline_terminal_acks,
+                        r.stop_requests
+                    ),
+                    (1, 0, 0, 0)
+                );
+                e.release(&left.interest_key()).unwrap();
+                e.release(&right.interest_key()).unwrap();
+                e.wait_terminal(&left.interest_key(), WATCHDOG).unwrap();
+                e.wait_terminal(&right.interest_key(), WATCHDOG).unwrap();
+                (
+                    d.try_ready_any(&left, Some(&right)).unwrap().unwrap(),
+                    [Completion::Value(11), Completion::Value(22)],
+                )
+            }
+            (DeadlinePolicy::Settled, DeadlineWait::SettledExpired(wake)) => {
+                assert_eq!(
+                    (
+                        r.deadline_fast_expiries,
+                        r.deadline_settled_expiries,
+                        r.deadline_terminal_acks,
+                        r.stop_requests
+                    ),
+                    (0, 1, 1, 2)
+                );
+                e.wait_terminal(&left.interest_key(), Duration::ZERO)
+                    .unwrap();
+                e.wait_terminal(&right.interest_key(), Duration::ZERO)
+                    .unwrap();
+                (wake, [Completion::Cancelled, Completion::Cancelled])
+            }
+            _ => panic!("actual deadline policy mismatch"),
+        };
+        assert_eq!(wake.mask(), 3);
+        assert_eq!(
+            d.resume(left, wake.take_left().unwrap()).unwrap(),
+            expected[0]
+        );
+        assert_eq!(
+            d.resume(right, wake.take_right().unwrap()).unwrap(),
+            expected[1]
+        );
+        assert_eq!(d.finish().unwrap().settled, 2);
+    }
+}
+
+#[test]
+fn preconfirmed_completion_beats_both_deadline_policies_with_expired_duration() {
+    use natk_core::codrive::{DeadlinePolicy, DeadlineWait};
+    for policy in [DeadlinePolicy::FastResidual, DeadlinePolicy::Settled] {
+        for both in [false, true] {
+            let mut d = Driver::new();
+            let left = parked(&mut d, 11);
+            let right = parked(&mut d, 22);
+            let e = d.event_source();
+            e.release(&left.interest_key()).unwrap();
+            e.wait_terminal(&left.interest_key(), WATCHDOG).unwrap();
+            if both {
+                e.release(&right.interest_key()).unwrap();
+                e.wait_terminal(&right.interest_key(), WATCHDOG).unwrap();
+            }
+            let mut previous = d.try_ready_any(&left, Some(&right)).unwrap().unwrap();
+            let DeadlineWait::Observed(mut wake) = d
+                .wait_deadline(&left, &right, Duration::ZERO, policy)
+                .unwrap()
+            else {
+                panic!("confirmed completion beats deadline")
+            };
+            assert_eq!(wake.mask(), if both { 3 } else { 1 });
+            let prior = d.resume(left, previous.take_left().unwrap()).unwrap_err();
+            assert_eq!(prior.error, DriveError::StalePermit);
+            assert_eq!(
+                d.resume(prior.operation, wake.take_left().unwrap())
+                    .unwrap(),
+                Completion::Value(11)
+            );
+            let permit = if both {
+                wake.take_right().unwrap()
+            } else {
+                e.release(&right.interest_key()).unwrap();
+                e.wait_terminal(&right.interest_key(), WATCHDOG).unwrap();
+                d.try_ready_any(&right, None)
+                    .unwrap()
+                    .unwrap()
+                    .take_left()
+                    .unwrap()
+            };
+            assert_eq!(d.resume(right, permit).unwrap(), Completion::Value(22));
+            let r = d.finish().unwrap();
+            assert_eq!(
+                (
+                    r.deadline_fast_expiries,
+                    r.deadline_settled_expiries,
+                    r.deadline_terminal_acks,
+                    r.stop_requests,
+                    r.registrations,
+                    r.parent_stop_requests,
+                    r.settled
+                ),
+                (0, 0, 0, 0, 0, 0, 2)
+            );
+        }
+    }
+}
+
+#[test]
+fn actual_registered_child_event_beats_positive_deadline_without_automatic_stop() {
+    use natk_core::codrive::{DeadlinePolicy, DeadlineWait};
+    for policy in [DeadlinePolicy::FastResidual, DeadlinePolicy::Settled] {
+        let mut d = Driver::new();
+        let left = parked(&mut d, 11);
+        let right = parked(&mut d, 22);
+        let e = d.event_source();
+        let registered = d.report().registrations + 1;
+        let first_recheck = d.report().rechecks + 1;
+        let result = std::thread::scope(|s| {
+            let controller = e.clone();
+            let key = right.interest_key();
+            let control = s.spawn(move || {
+                controller.wait_registrations(registered, WATCHDOG).unwrap();
+                controller.wait_rechecks(first_recheck, WATCHDOG).unwrap();
+                controller.notify_spurious();
+                controller
+                    .wait_rechecks(first_recheck + 1, WATCHDOG)
+                    .unwrap();
+                controller.release(&key).unwrap();
+            });
+            let result = d.wait_deadline(&left, &right, WATCHDOG, policy);
+            control.join().unwrap();
+            result.unwrap()
+        });
+        let DeadlineWait::Observed(mut wake) = result else {
+            panic!("actual completion before deadline")
+        };
+        assert_eq!(wake.mask(), 2);
+        assert_eq!(
+            d.resume(right, wake.take_right().unwrap()).unwrap(),
+            Completion::Value(22)
+        );
+        // Residual still live, no policy-triggered stop on Observed.
+        e.release(&left.interest_key()).unwrap();
+        e.wait_terminal(&left.interest_key(), WATCHDOG).unwrap();
+        let mut wake = d.try_ready_any(&left, None).unwrap().unwrap();
+        assert_eq!(
+            d.resume(left, wake.take_left().unwrap()).unwrap(),
+            Completion::Value(11)
+        );
+        let r = d.finish().unwrap();
+        assert_eq!(
+            (
+                r.deadline_fast_expiries,
+                r.deadline_settled_expiries,
+                r.deadline_terminal_acks,
+                r.stop_requests,
+                r.registrations,
+                r.settled
+            ),
+            (0, 0, 0, 0, registered, 2)
+        );
+    }
+}
+
+#[test]
+fn deadline_validation_cannot_consume_parent_scope_or_mutate_wrong_owners() {
+    use natk_core::codrive::{DeadlinePolicy, ParentWait};
+    let mut d = Driver::new();
+    let mut foreign = Driver::new();
+    let left = parked(&mut d, 11);
+    let right = parked(&mut d, 22);
+    let other = parked(&mut foreign, 33);
+    assert_eq!(
+        d.wait_deadline(&left, &left, Duration::ZERO, DeadlinePolicy::Settled)
+            .unwrap_err(),
+        DriveError::DuplicateInterest
+    );
+    assert_eq!(
+        d.wait_deadline(&left, &other, Duration::ZERO, DeadlinePolicy::Settled)
+            .unwrap_err(),
+        DriveError::WrongDriver
+    );
+    assert_eq!(
+        d.wait_deadline(&left, &right, Duration::MAX, DeadlinePolicy::Settled)
+            .unwrap_err(),
+        DriveError::Timeout
+    );
+    let scope = d.open_parent_scope(&left, &right).unwrap();
+    let e = d.event_source();
+    e.request_parent_stop(&scope).unwrap();
+    assert_eq!(
+        d.wait_deadline(&left, &right, Duration::ZERO, DeadlinePolicy::FastResidual)
+            .unwrap_err(),
+        DriveError::ParentScopeActive
+    );
+    assert_eq!(
+        d.wait_deadline(&left, &right, Duration::ZERO, DeadlinePolicy::Settled)
+            .unwrap_err(),
+        DriveError::ParentScopeActive
+    );
+    let r = d.report();
+    assert_eq!(
+        (
+            r.deadline_fast_expiries,
+            r.deadline_settled_expiries,
+            r.deadline_terminal_acks,
+            r.stop_requests
+        ),
+        (0, 0, 0, 0)
+    );
+    let ParentWait::ParentStopped(mut wake) = d
+        .wait_parent_timeout(&left, &right, &scope, Duration::ZERO)
+        .unwrap()
+    else {
+        panic!("separate parent decision remains intact")
+    };
+    assert_eq!(
+        d.resume(left, wake.take_left().unwrap()).unwrap(),
+        Completion::Cancelled
+    );
+    assert_eq!(
+        d.resume(right, wake.take_right().unwrap()).unwrap(),
+        Completion::Cancelled
+    );
+    let r = d.finish().unwrap();
+    assert_eq!(
+        (
+            r.deadline_fast_expiries,
+            r.deadline_settled_expiries,
+            r.deadline_terminal_acks,
+            r.parent_stop_requests,
+            r.parent_terminal_acks
+        ),
+        (0, 0, 0, 1, 1)
+    );
+    let e = foreign.event_source();
+    e.release(&other.interest_key()).unwrap();
+    e.wait_terminal(&other.interest_key(), WATCHDOG).unwrap();
+    let mut wake = foreign.try_ready_any(&other, None).unwrap().unwrap();
+    assert_eq!(
+        foreign.resume(other, wake.take_left().unwrap()).unwrap(),
+        Completion::Value(33)
+    );
+    assert_eq!(foreign.finish().unwrap().settled, 1);
+}
+
+#[test]
+fn settled_deadline_never_duplicates_an_existing_explicit_child_stop() {
+    use natk_core::codrive::{DeadlinePolicy, DeadlineWait};
+    let mut d = Driver::new();
+    let left = parked(&mut d, 11);
+    let right = parked(&mut d, 22);
+    let e = d.event_source();
+    d.request_stop(&left).unwrap();
+    // The worker may acknowledge the prior explicit stop before the
+    // deadline decision. Both legitimate lock orders must preserve it.
+    match d
+        .wait_deadline(&left, &right, Duration::ZERO, DeadlinePolicy::Settled)
+        .unwrap()
+    {
+        DeadlineWait::Observed(mut wake) => {
+            assert_eq!(wake.mask(), 1);
+            assert_eq!(
+                d.resume(left, wake.take_left().unwrap()).unwrap(),
+                Completion::Cancelled
+            );
+            d.request_stop(&right).unwrap();
+            e.wait_terminal(&right.interest_key(), WATCHDOG).unwrap();
+            let mut wake = d.try_ready_any(&right, None).unwrap().unwrap();
+            assert_eq!(
+                d.resume(right, wake.take_left().unwrap()).unwrap(),
+                Completion::Cancelled
+            );
+            assert_eq!(
+                (
+                    d.report().deadline_settled_expiries,
+                    d.report().deadline_terminal_acks
+                ),
+                (0, 0)
+            );
+        }
+        DeadlineWait::SettledExpired(mut wake) => {
+            assert_eq!(wake.mask(), 3);
+            assert_eq!(
+                d.resume(left, wake.take_left().unwrap()).unwrap(),
+                Completion::Cancelled
+            );
+            assert_eq!(
+                d.resume(right, wake.take_right().unwrap()).unwrap(),
+                Completion::Cancelled
+            );
+            assert_eq!(
+                (
+                    d.report().deadline_settled_expiries,
+                    d.report().deadline_terminal_acks
+                ),
+                (1, 1)
+            );
+        }
+        DeadlineWait::FastExpired => panic!("settled policy cannot emit fast residual"),
+    }
+    let r = d.finish().unwrap();
+    assert_eq!((r.stop_requests, r.settled), (2, 2));
+}

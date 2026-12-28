@@ -3136,3 +3136,31 @@ parent edge removed needs ordinary flag. No mixing capabilities. This
 bounded already-parked pair slice is not generic TaskHandle, persistent
 parent lifetime, structural MustSettle, settled deadline, production
 provider, or native/WASI parity.
+
+### Explicit monotonic deadlines in the bounded driver (R22)
+
+The fixed-two host test driver now distinguishes caller-supplied real
+`Duration` deadlines from its existing ordinary wait watchdog and from
+protected parent cancellation. `Driver::wait_deadline` takes explicit
+`DeadlinePolicy::FastResidual` or `DeadlinePolicy::Settled`. The actual
+worker publication mutex protects completion-first selection: a confirmed
+terminal outcome wins even against an already-expired or zero deadline.
+A merely released gate is not a confirmed outcome. A real ordinary
+registration performs a second same-lock check before `Condvar` waiting.
+
+* `Observed(WakeSet)` preserves existing winner/owned residual handling.
+* `FastExpired` grants no permits, requests no stop and retains both live
+  parked owners. The caller can retry, observe or explicitly stop them.
+* `SettledExpired(WakeSet)` follows an accepted deadline and cooperative
+  stop requests. Both actual immutable terminal acknowledgements are
+  required before combined fresh permits appear; no ordinary timeout
+  is returned after acceptance. Both parked owners still must be reaped
+  explicitly by `resume`; neither a slot nor a worker is reused early.
+
+The new report counters distinguish fast decisions, settled decisions and
+both-terminal acknowledgement. Ordinary and parent waits are unchanged;
+active parent scopes reject deadline wait before any mutation. The source
+settled-timeout success contract is not yet exposed: it must reap or
+explicitly transfer all resource obligations, rather than merely rely on
+this driver acknowledgement. No general timer provider, native graph,
+WASI multi-I/O graph or structural MustSettle claim is made.
