@@ -3304,3 +3304,30 @@ stops/acks/reaps and one guest resume. This is bounded structural task
 obligation support, not general TaskHandle/Future, nonCopy Try, partial
 moves, production providers, or native Co-Drive/WASI graph parity. Native
 bootstrap still needs a separate nested layout port.
+
+### Explicit nonCopy Try residual transfer (R27)
+
+The stage0 bounded nominal source compiler now accepts an explicitly
+nonCopy two-variant `#[try(Success,Residual)]` sum, including nested owned
+payloads. `?` consumes the actual operand once. On the declared error tag
+it returns the complete *same nominal type* (tag, full typed payload and
+padding) plus ordinary borrowed-parameter roundtrips. On success it loads
+only the declared active success payload and transfers that ownership to
+the enclosing expression. Unit success has no payload. Exact nominal
+identity, declared tag order and compatible result types are enforced.
+No implicit cancellation, acknowledgement or reaping is performed by `?`.
+Existing checks reject loss of any other live owner, in-flight owner
+argument or outstanding loan, including dead source arms. The prior
+ordinary Copy scalar Try path is unchanged.
+
+Tests cover reversed tag order, nested success/error payloads, exact16
+lanes on both outcomes, actual TestOp success/error and no-worker scalar
+error, actual two-child Pair residual and ordinary independently compiled
+helper Try after a real fast deadline. Actual CLI TestOp success/error
+2268 B / 42 and 10042, one worker/reap and zero stop; real zero fast
+source graph2654 B / 20148, fast1/stop0/two actual workers/reaps/one guest
+resume, raw reload same. Explicit caller settlement remains required.
+Direct staged async region Try (physical early Return) is still rejected
+by existing graph boundary checks, and native bootstrap nonCopy Try/nested
+layout parity, generic tasks/partial moves and broad providers remain
+separate. This slice does not pretend a returned error settled its owner.

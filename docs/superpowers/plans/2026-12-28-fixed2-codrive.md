@@ -276,3 +276,21 @@ problem, not license to force extra frame/yield; design separate.
   Independent actual diff and existing focused regressions/strict clippy clean.
   error residual2095B 10042 and capacity-safe parent graph2612B 2078.
 - [x] Independent actual review/full regression/exact native fixedpoint/push.
+
+### R27 bounded nonCopy Try residual ownership transfer
+
+- [x] Actual RED six source groups: blanket nonCopy Try rejection.
+- [x] Exact same nominal full residual tuple physically returned,
+  success active typed payload transferred; ordinary owner/inflight/loan
+  guards untouched, no hidden cancel/reap or direct staged Return.
+- [x] Initial candidate 4/6; two fixtures shared invalid duplicate
+  binding; corrected to distinct mutable ready binding, no compiler
+  relaxation. Actual all6 GREEN plus exact16 success/error width test.
+  All actual intermediate nested tags nonzero; focused regressions/strict
+  clippy and independent actual audit clean.
+- [x] Actual CLI TestOp2268B 42/10042, real fast deadline2654B 20148
+  explicit eventual reaps and zero stop; raw reload parity.
+- [x] Full first run found an obsolete shared stage0/boot layout rejection;
+  replace invalid with still-invalid same tag, add actual explicit stage0
+  accept/bootstrap reject boundary. Layout suite 7/7 green, repeat full.
+- [x] Independent actual review/full regression/exact native fixedpoint/push.

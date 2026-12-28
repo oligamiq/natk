@@ -162,7 +162,7 @@ fn invalid_layouts_rejected() {
         "#[copy] struct P{x:u64} #[noncopy] enum E {A(P)}",
         "#[try(A,A)] enum E {A,B}",
         "#[try(A,C)] enum E {A,B}",
-        "#[try(A,B)] #[noncopy] enum E {A,B}",
+        "#[try(A,A)] #[noncopy] enum E {A,B}",
         "#[copy] struct P {a:u64,b:u64,c:u64,d:u64,e:u64,f:u64,g:u64,h:u64,i:u64,j:u64,k:u64,l:u64,m:u64,n:u64,o:u64,p:u64} enum E {A(P)}",
         "enum E {A(Unknown)}",
     ] {
@@ -170,6 +170,20 @@ fn invalid_layouts_rejected() {
         assert!(compile(&source).is_err(), "stage0 accepted {src}");
         assert_ne!(run(&source, ""), 0, "layout accepted {src}");
     }
+}
+
+#[test]
+fn noncopy_try_layout_has_explicit_stage0_and_bootstrap_boundary() {
+    let source = "#[try(A,B)] #[noncopy] enum E {A,B} fn main()->u64{return 0;}";
+    assert!(
+        compile(source).is_ok(),
+        "stage0 supports explicit nonCopy Try"
+    );
+    assert_ne!(
+        run(source, ""),
+        0,
+        "bootstrap nonCopy Try parity not yet supported"
+    );
 }
 
 #[test]

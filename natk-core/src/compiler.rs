@@ -1305,7 +1305,14 @@ impl<'src, 'sig> Body<'src, 'sig> {
             }
             Expr::Try(operand) => {
                 let (enum_ty, _, error, payload) = self.try_info(operand)?;
+                require_type(node.span, ty, payload)?;
+                // Evaluate and consume the exact typed enum once. Its
+                // owned payload remains here, not in the lexical moved
+                // binding and not implicitly settled by a Try decision.
                 self.expr(operand, Some(enum_ty))?;
+                // The early residual return must account for every other
+                // local owner, pending call operand and outstanding loan.
+                // This includes task-containing nested sums.
                 self.no_live_owned(node.span)?;
                 if self.active_owned_args != 0 {
                     return fail(
@@ -1326,10 +1333,19 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 self.push(I::I64Const(error as i64));
                 self.push(I::I64Eq);
                 self.push(I::If(BlockType::Empty));
+                // Returned residual is the complete nominal tuple, tag,
+                // exact owner payload and any layout padding. The caller
+                // owns it; borrowed parameters roundtrip as on ordinary
+                // return. No cancellation or terminal acknowledgement is
+                // fabricated here. The physical early Return terminates
+                // this path before the success payload is loaded.
                 self.load(local, enum_ty);
                 self.append_owners();
                 self.push(I::Return);
                 self.push(I::End);
+                // On success, transfer precisely the active payload's
+                // typed lanes; any surrounding success expression/let/
+                // call performs its normal nonCopy owner accounting.
                 if payload != ScalarType::Unit {
                     self.load(local + 1, payload);
                 }
@@ -2261,12 +2277,11 @@ fn collect_nominal_layouts<'src>(module: &crate::Module<'src>) -> CResult<Vec<En
                     "nonCopy aggregate payload handling not yet supported",
                 );
             }
-            if noncopy && try_tags.is_some() {
-                return fail(
-                    item.span,
-                    "Try enum ownership protocol not yet supported for nonCopy payload",
-                );
-            }
+            // A two-variant explicit Try sum may be nonCopy. The early
+            // return moves the complete residual enum of the exact same
+            // nominal result type; it is not a Drop or a task settlement.
+            // The ordinary Body::expr Try path checks every other owner,
+            // in-flight operand and outstanding loan before that return.
             enums.push(EnumDef {
                 name: e.name.value,
                 variants,

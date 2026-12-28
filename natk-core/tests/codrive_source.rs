@@ -4932,7 +4932,7 @@ fn nested_noncopy_nominal_values_preserve_actual_inner_tag_and_payload() {
         R26_PURE.replace("Outer::Error(n)=>{return n+100;},", ""),
         R26_PURE.replace(
             "enum Outer{Layer(Inner),Error(u64)}",
-            "#[try(Layer,Error)]enum Outer{Layer(Inner),Error(u64)}",
+            "#[try(Layer,Layer)]enum Outer{Layer(Inner),Error(u64)}",
         ),
     ] {
         assert_ne!(bad, R26_PURE);
@@ -5428,4 +5428,355 @@ fn acyclic_nested_nominal_dependencies_resolve_even_if_declaration_order_is_forw
     assert_ne!(source, R26_PURE);
     let a = compile(&source).unwrap();
     assert_eq!(execute(&a, 100_000).unwrap(), Value::U64(42));
+}
+// R27 explicit nonCopy Try acceptance. Append to codrive_source.rs;
+// ordinary typed synchronous helpers only (including helpers called
+// from a graph after actual resume). No direct staged/inline Try claim.
+const R27_PURE: &str = r#"
+#[noncopy]enum Inner{Value(u64),Empty}
+#[noncopy]enum Wrapped{Layer(Inner),Code(u64)}
+#[noncopy]#[try(Ok,Err)]enum Attempt{Err(Wrapped),Ok(Inner)}
+fn pass(x:Attempt)->Attempt{let inner:Inner=x?;return Attempt::Ok(inner);}
+fn number(i:Inner)->u64{match i{Inner::Value(n)=>{return n;},Inner::Empty=>{return 7;},}}
+fn inspect(r:Attempt)->u64{
+    match r{
+        Attempt::Ok(i)=>{return number(i);},
+        Attempt::Err(w)=>{match w{Wrapped::Layer(i)=>{return 10000+number(i);},Wrapped::Code(n)=>{return 20000+n;},}},
+    }
+}
+fn main()->u64{return inspect(pass(INPUT));}
+"#;
+#[test]
+fn noncopy_try_exact_wide_error_and_owned_success_payload_are_transferred() {
+    for (value, want) in [
+        ("Attempt::Ok(Inner::Value(42))", 42),
+        ("Attempt::Ok(Inner::Empty)", 7),
+        ("Attempt::Err(Wrapped::Layer(Inner::Value(42)))", 10042),
+        ("Attempt::Err(Wrapped::Layer(Inner::Empty))", 10007),
+        ("Attempt::Err(Wrapped::Code(99))", 20099),
+    ] {
+        let source = R27_PURE.replace("INPUT", value);
+        let a = compile(&source).unwrap();
+        assert_eq!(execute(&a, 100_000).unwrap(), Value::U64(want));
+        let raw = load_bootstrap_artifact(a.wasm().to_vec()).unwrap();
+        assert_eq!(execute(&raw, 100_000).unwrap(), Value::U64(want));
+    }
+    // Same tag order/lanes/payload types are not sufficient: the exact
+    // declared nominal result identity must match the enclosing result.
+    let source = R27_PURE.replace("INPUT", "Attempt::Ok(Inner::Value(42))");
+    let wrong=source.replace("fn pass(x:Attempt)->Attempt{let inner:Inner=x?;return Attempt::Ok(inner);}",
+        "#[noncopy]#[try(Ok,Err)]enum Other{Err(Wrapped),Ok(Inner)}fn wrong(x:Attempt)->Other{let inner:Inner=x?;return Other::Ok(inner);}fn pass(x:Attempt)->Attempt{return x;}");
+    assert_ne!(source, wrong);
+    assert!(compile(&wrong).is_err());
+    for bad in [
+        source.replace("#[try(Ok,Err)]", "#[try(Ok,Ok)]"),
+        source.replace(
+            "#[noncopy]#[try(Ok,Err)]enum Attempt",
+            "#[try(Ok,Err)]enum Attempt",
+        ),
+        source.replace(
+            "enum Attempt{Err(Wrapped),Ok(Inner)}",
+            "enum Attempt{Err(Wrapped),Ok(Inner),Third}",
+        ),
+        source.replace(
+            "let inner:Inner=x?;return Attempt::Ok(inner);",
+            "let inner:Inner=x?;return Attempt::Err(Wrapped::Code(9));",
+        ),
+        source.replace(
+            "let inner:Inner=x?;return Attempt::Ok(inner);",
+            "x?;return Attempt::Err(Wrapped::Code(9));",
+        ),
+        source.replace(
+            "let inner:Inner=x?;return Attempt::Ok(inner);",
+            "let n:u64=x.payload;return x;",
+        ),
+    ] {
+        assert_ne!(source, bad);
+        assert!(compile(&bad).is_err());
+    }
+}
+#[test]
+fn noncopy_try_unit_success_and_old_copy_scalar_contract_both_work() {
+    let source = r#"
+#[noncopy]enum Carry{Held(u64),Empty}
+#[noncopy]#[try(Done,Err)]enum R{Err(Carry),Done}
+fn pass(r:R)->R{r?;return R::Done;}
+fn inspect(r:R)->u64{match r{R::Done=>{return 7;},R::Err(c)=>{match c{Carry::Held(n)=>{return n+100;},Carry::Empty=>{return 9;},}},}}
+fn main()->u64{return inspect(pass(INPUT));}
+"#;
+    for (v, want) in [
+        ("R::Done", 7),
+        ("R::Err(Carry::Held(42))", 142),
+        ("R::Err(Carry::Empty)", 9),
+    ] {
+        let a = compile(&source.replace("INPUT", v)).unwrap();
+        assert_eq!(execute(&a, 100_000).unwrap(), Value::U64(want));
+    }
+    let scalar = r#"
+#[try(Ok,Err)]enum Scalar{Err(u64),Ok(u64)}
+fn pass(r:Scalar)->Scalar{let n:u64=r?;return Scalar::Ok(n+1);}
+fn main()->u64{match pass(INPUT){Scalar::Ok(n)=>{return n;},Scalar::Err(e)=>{return e+100;},}}
+"#;
+    for (v, want) in [("Scalar::Ok(41)", 42), ("Scalar::Err(9)", 109)] {
+        let a = compile(&scalar.replace("INPUT", v)).unwrap();
+        assert_eq!(execute(&a, 100_000).unwrap(), Value::U64(want));
+    }
+}
+const R27_OP: &str = r#"
+use std::task::test::advance;
+use std::task::test::observe;
+use std::task::test::test_release;
+use std::task::test::stop;
+use std::task::test::test_terminal;
+#[noncopy]enum TaskInner{Live(TestOp),Empty}
+#[noncopy]enum TaskError{Wrapped(TaskInner),Code(u64)}
+#[noncopy]#[try(Ok,Err)]enum Attempt{Err(TaskError),Ok(TestOp)}
+fn classify(o:TestOp,err:bool)->Attempt{
+    if err{return Attempt::Err(TaskError::Wrapped(TaskInner::Live(o)));}
+    return Attempt::Ok(o);
+}
+fn propagate(r:Attempt)->Attempt{let o:TestOp=r?;return Attempt::Ok(o);}
+fn route(o:TestOp,err:bool)->Attempt{
+    let mut ready:TestOp=classify(o,err)?;
+    // Actual success payload remains owned; release and observe, then
+    // return it rather than inventing completion/reaping.
+    test_release(&mut ready);observe(&mut ready);
+    return Attempt::Ok(ready);
+}
+fn stop_one(o:TestOp)->u64{let mut o:TestOp=o;stop(&mut o);test_terminal(&mut o);observe(&mut o);return result_code(take(o));}
+fn inspect(r:Attempt)->u64{
+    match r{
+        Attempt::Ok(o)=>{return result_code(take(o));},
+        Attempt::Err(e)=>{
+            match e{
+                TaskError::Wrapped(i)=>{match i{
+                    TaskInner::Live(o)=>{let mut o:TestOp=o;test_release(&mut o);observe(&mut o);return 10000+result_code(take(o));},
+                    TaskInner::Empty=>{return 7;},
+                }},
+                TaskError::Code(n)=>{return 20000+n;},
+            }
+        },
+    }
+}
+fn sink(a:TestOp,b:TestOp)->Attempt{let discarded:u64=stop_one(a);return Attempt::Ok(b);}
+fn loan(a:&TestOp,b:TestOp)->Attempt{return Attempt::Ok(b);}
+fn main()->u64{
+    let mut pool:TestPool=acquire_pool();
+    let mut o:TestOp=acquire_op(&mut pool,42);
+    advance(&mut o);
+    let mut err:bool=FLAG;
+    let result:Attempt=route(o,err);
+    return inspect(result)+close_pool(pool);
+}
+"#;
+fn r27_op_source(err: bool) -> String {
+    format!("{R24_COMMON}{R27_OP}").replace("FLAG", &err.to_string())
+}
+#[test]
+fn noncopy_try_real_testop_success_and_nested_error_both_reap_actual_owner() {
+    for (err, want) in [(false, 42), (true, 10042)] {
+        let source = r27_op_source(err);
+        let a = compile(&source).unwrap();
+        let raw = load_bootstrap_artifact(a.wasm().to_vec()).unwrap();
+        for artifact in [&a, &raw] {
+            let (v, r) = execute_with_codrive_report(artifact, 3_000_000).unwrap();
+            assert_eq!(v, Value::U64(want));
+            assert_eq!(
+                (r.workers_started, r.stop_requests, r.resumes, r.settled),
+                (1, 0, 1, 1)
+            );
+        }
+    }
+    // The wide residual's actual inner tag and scalar must survive even
+    // on a path whose may-task type contains no real worker.
+    let source=r27_op_source(true).replace(
+        "let mut o:TestOp=acquire_op(&mut pool,42);\n    advance(&mut o);\n    let mut err:bool=true;\n    let result:Attempt=route(o,err);",
+        "let result:Attempt=propagate(Attempt::Err(TaskError::Code(99)));");
+    let a = compile(&source).unwrap();
+    let (v, r) = execute_with_codrive_report(&a, 3_000_000).unwrap();
+    assert_eq!(v, Value::U64(20099));
+    assert_eq!((r.workers_started, r.stop_requests, r.settled), (0, 0, 0));
+}
+#[test]
+fn noncopy_try_cannot_abandon_other_owner_inflight_arg_loan_or_dead_arm() {
+    let source = r27_op_source(true);
+    for (fragment, witness) in [
+        (
+            "fn bad(other:TestOp,r:Attempt)->Attempt{let o:TestOp=r?;return sink(other,o);}",
+            "MustSettle",
+        ),
+        (
+            "fn bad(a:TestOp,r:Attempt)->Attempt{return sink(a,r?);}",
+            "in-flight by-value owner argument",
+        ),
+        (
+            "fn bad(a:TestOp,r:Attempt)->Attempt{if false{return sink(a,r?);}else{let n:u64=stop_one(a);return r;}}",
+            "in-flight by-value owner argument",
+        ),
+        (
+            "fn bad(a:TestOp,r:Attempt)->Attempt{let result:Attempt=loan(&a,r?);let n:u64=stop_one(a);return result;}",
+            "transferred owner",
+        ),
+        (
+            "fn bad(r:Attempt)->Attempt{let a:TestOp=r?;return Attempt::Err(TaskError::Code(9));}",
+            "MustSettle",
+        ),
+    ] {
+        let bad = format!("{source}\n{fragment}");
+        let errors = compile(&bad).unwrap_err();
+        assert!(
+            errors.iter().any(|e| e.message.contains(witness)),
+            "{fragment}: {errors:?}"
+        );
+    }
+    for fragment in [
+        "fn bad(r:Attempt)->Attempt{let a:TestOp=r?;let copied:TestOp=a;return Attempt::Ok(a);}",
+        "fn bad(r:Attempt)->Attempt{let n:u64=r.payload;return r;}",
+        "#[noncopy]#[try(Ok,Err)]enum Other{Err(TaskError),Ok(TestOp)}fn bad(r:Attempt)->Other{let o:TestOp=r?;return Other::Ok(o);}",
+    ] {
+        assert!(
+            compile(&format!("{source}\n{fragment}")).is_err(),
+            "{fragment}"
+        );
+    }
+}
+
+const R27_PAIR: &str = r#"
+#[noncopy]enum PairInner{Held(TestPair),Empty}
+#[noncopy]enum PairNested{Layer(PairInner),Code(u64)}
+// Both branch payloads are wide nested nonCopy sums. Reverse tag order
+// relative to the declared success/residual contract is intentional.
+#[noncopy]#[try(Ready,Residual)]enum PairAttempt{Residual(PairNested),Ready(PairNested)}
+fn classify_pair(p:TestPair,err:bool)->PairAttempt{
+    if err{return PairAttempt::Residual(PairNested::Layer(PairInner::Held(p)));}
+    return PairAttempt::Ready(PairNested::Layer(PairInner::Held(p)));
+}
+fn propagate_pair(r:PairAttempt)->PairAttempt{
+    let n:PairNested=r?;
+    return PairAttempt::Ready(n);
+}
+fn release_remaining_and_reap(p:TestPair)->u64{
+    let mut p:TestPair=p;
+    let mask:u64=observe_pair(&mut p);
+    if (mask&1)==0{test_release_pair(&mut p,false);}
+    if (mask&2)==0{test_release_pair(&mut p,true);}
+    observe_pair(&mut p);
+    return reap_both(p);
+}
+fn settle_nested(n:PairNested)->u64{match n{
+    PairNested::Layer(i)=>{match i{PairInner::Held(p)=>{return release_remaining_and_reap(p);},PairInner::Empty=>{return 7;},}},
+    PairNested::Code(n)=>{return n;},
+}}
+fn inspect_pair_attempt(r:PairAttempt)->u64{match r{
+    PairAttempt::Ready(n)=>{return 10000+settle_nested(n);},
+    PairAttempt::Residual(n)=>{return 20000+settle_nested(n);},
+}}
+"#;
+#[test]
+fn noncopy_try_wide_nested_pair_error_preserves_exact_two_real_children() {
+    let source = format!(
+        "{R24_COMMON}{R27_PAIR}{}",
+        r#"
+fn main()->u64{
+    let mut pool:TestPool=acquire_pool();
+    let p:TestPair=parked_pair(&mut pool);
+    let mut err:bool=FLAG;
+    let result:PairAttempt=propagate_pair(classify_pair(p,err));
+    return inspect_pair_attempt(result)+close_pool(pool);
+}
+"#
+    );
+    for (err, want) in [(false, 10141), (true, 20141)] {
+        let a = compile(&source.replace("FLAG", &err.to_string())).unwrap();
+        let raw = load_bootstrap_artifact(a.wasm().to_vec()).unwrap();
+        for artifact in [&a, &raw] {
+            let (v, r) = execute_with_codrive_report(artifact, 3_000_000).unwrap();
+            assert_eq!(v, Value::U64(want));
+            assert_eq!(
+                (r.workers_started, r.stop_requests, r.resumes, r.settled),
+                (2, 0, 2, 2)
+            );
+        }
+    }
+}
+#[test]
+fn ordinary_noncopy_try_after_real_fast_deadline_keeps_owned_residual_for_caller() {
+    // Try is in an ordinary independently compiled helper, not directly
+    // inside a staged graph region (its Return cannot bypass a caller).
+    let source = format!(
+        "{R24_COMMON}{R27_PAIR}{}",
+        r#"
+use std::task::deadline::FastDeadline;
+use std::task::deadline_fast_async::wait_fast as drive;
+fn convert(v:FastDeadline)->PairAttempt{
+    match v{
+        FastDeadline::Observed(p)=>{return PairAttempt::Ready(PairNested::Layer(PairInner::Held(p)));},
+        FastDeadline::TimedOut(p)=>{return PairAttempt::Residual(PairNested::Layer(PairInner::Held(p)));},
+        FastDeadline::UnexpectedAcknowledged(p)=>{return PairAttempt::Residual(PairNested::Layer(PairInner::Held(p)));},
+    }
+}
+async fn main()->u64{
+    let mut pool:TestPool=acquire_pool();
+    let mut bias:u64=7;
+    let p:TestPair=parked_pair(&mut pool);
+    let result:FastDeadline=await drive(p,0);
+    let nested:PairAttempt=propagate_pair(convert(result));
+    return inspect_pair_attempt(nested)+bias+close_pool(pool);
+}
+"#
+    );
+    let a = compile(&source).unwrap();
+    let raw = load_bootstrap_artifact(a.wasm().to_vec()).unwrap();
+    for artifact in [&a, &raw] {
+        let (v, r) =
+            natk_core::execute_with_codrive_deadline_wakes(artifact, 3_000_000, []).unwrap();
+        assert_eq!(v, Value::U64(20148));
+        assert_eq!(
+            (
+                r.deadline_fast_expiries,
+                r.deadline_settled_expiries,
+                r.deadline_terminal_acks,
+                r.stop_requests,
+                r.guest_resume_calls,
+                r.workers_started,
+                r.resumes,
+                r.settled
+            ),
+            (1, 0, 0, 0, 1, 2, 2, 2)
+        );
+    }
+    let bad = source.replace(
+        "return inspect_pair_attempt(nested)+bias+close_pool(pool);",
+        "return bias+close_pool(pool);",
+    );
+    assert_ne!(source, bad);
+    assert_r26_task_error(&bad);
+}
+
+#[test]
+fn noncopy_try_preserves_every_lane_at_exact_sixteen_width() {
+    let mut prefix = "#[noncopy]enum E0{Empty,Held(u64)}fn take0(x:E0)->u64{match x{E0::Held(n)=>{return n;},E0::Empty=>{return 0;},}}".to_owned();
+    let mut value = "E0::Held(42)".to_owned();
+    for i in 1..=13 {
+        prefix.push_str(&format!("#[noncopy]enum E{i}{{Empty,Layer(E{})}}fn take{i}(x:E{i})->u64{{match x{{E{i}::Layer(v)=>{{return take{}(v);}},E{i}::Empty=>{{return 0;}},}}}}",i-1,i-1));
+        value = format!("E{i}::Layer({value})");
+    }
+    // E13 has fifteen lanes; Attempt's tag yields precisely sixteen.
+    prefix.push_str("#[noncopy]#[try(Ok,Err)]enum Attempt{Err(E13),Ok(E13)}fn pass(x:Attempt)->Attempt{let v:E13=x?;return Attempt::Ok(v);}fn inspect(x:Attempt)->u64{match x{Attempt::Ok(v)=>{return take13(v);},Attempt::Err(v)=>{return 100+take13(v);},}}");
+    for (tag, want) in [("Ok", 42), ("Err", 142)] {
+        let source =
+            format!("{prefix}fn main()->u64{{return inspect(pass(Attempt::{tag}({value})));}}");
+        let a = compile(&source).unwrap();
+        assert_eq!(execute(&a, 1_000_000).unwrap(), Value::U64(want));
+        let mut width = 0;
+        for payload in Parser::new(0).parse_all(a.wasm()) {
+            if let Payload::TypeSection(s) = payload.unwrap() {
+                for ty in s.into_iter_err_on_gc_types() {
+                    let ty = ty.unwrap();
+                    width = width.max(ty.params().len()).max(ty.results().len());
+                }
+            }
+        }
+        assert_eq!(width, 16);
+    }
 }
