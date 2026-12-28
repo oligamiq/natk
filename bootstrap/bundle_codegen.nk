@@ -264,7 +264,7 @@ fn final_function_requirements(s:&Input,symbols:&Block,sigs:&Block,out:&Block)->
     return 0;
 }
 pub fn emit_header(s:&Input,layout:&Block,sigs:&Block,out:&mut Block)->bool{
-    return emit_header_mode(&s,&layout,&sigs,&mut out,false,0,0,missing());
+    return emit_header_mode(&s,&layout,&sigs,&mut out,false,0,0,missing(),false);
 }
 fn graph_stage_emit(out:&mut Block,resume:bool,width:u64,mask:u64)->bool{
     if !byte(&mut out,96){return false;}
@@ -273,9 +273,10 @@ fn graph_stage_emit(out:&mut Block,resume:bool,width:u64,mask:u64)->bool{
     }else if !uleb(&mut out,0){return false;}
     return uleb(&mut out,2)&&byte(&mut out,127)&&byte(&mut out,126);
 }
-fn emit_header_mode(s:&Input,layout:&Block,sigs:&Block,out:&mut Block,graph:bool,width:u64,mask:u64,wrapper:u64)->bool{
+fn emit_header_mode(s:&Input,layout:&Block,sigs:&Block,out:&mut Block,graph:bool,width:u64,mask:u64,wrapper:u64,shared:bool)->bool{
     if length(&out)!=0||width>16||(mask>>width)!=0{return false;}
     let mut extra:u64=0;if graph{extra=1;}
+    if shared{if !graph||wrapper==missing(){return false;}extra=2;}
     let count:u64=callable_count(&sigs);
     let imports:u64=host_count(&sigs);
     let main:u64=main_index(&s,&sigs);
@@ -313,6 +314,11 @@ fn emit_header_mode(s:&Input,layout:&Block,sigs:&Block,out:&mut Block,graph:bool
         }
         i=i+1;
     }
+    // One unexported ordinary continuation before the physical resume.
+    // The tail Pair result plus full caller frame are actual parameters.
+    if shared{
+        if !byte(&mut out,96)||!uleb(&mut out,1+width)||!byte(&mut out,126)||!emit_capture_types(&mut out,width,mask)||!uleb(&mut out,1)||!byte(&mut out,126){return false;}
+    }
     if graph&&!graph_stage_emit(&mut out,true,width,mask){return false;}
     if index!=count||!end_section(&mut out,types){return false;}
     if imports!=0{
@@ -339,8 +345,9 @@ fn emit_header_mode(s:&Input,layout:&Block,sigs:&Block,out:&mut Block,graph:bool
     while i<count-skip+extra{if !uleb(&mut out,i){return false;}i=i+1;}
     if !end_section(&mut out,functions){return false;}
     let exports:u64=begin_section(&mut out,7);
-    if exports==missing()||!uleb(&mut out,1+extra)||!emit_name(&mut out,"_start")||!byte(&mut out,0)||!uleb(&mut out,physical_main){return false;}
-    if graph&&(!emit_name(&mut out,"__natk_resume")||!byte(&mut out,0)||!uleb(&mut out,count-skip)){return false;}
+    let mut export_count:u64=1;if graph{export_count=2;}
+    if exports==missing()||!uleb(&mut out,export_count)||!emit_name(&mut out,"_start")||!byte(&mut out,0)||!uleb(&mut out,physical_main){return false;}
+    if graph&&(!emit_name(&mut out,"__natk_resume")||!byte(&mut out,0)||!uleb(&mut out,count-skip+extra-1)){return false;}
     return end_section(&mut out,exports);
 }
 // Source-backed explicit effect plan. Code 0 = no admitted effect; 1 =
@@ -1556,6 +1563,15 @@ fn emit_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&
     if graph.code!=0{return pack_status(200+graph.code,graph.start,graph.end);}
     let last_decl:u64=length(&decls);let last_code:u64=length(&code);
     let static_ready:bool=graph.end!=0;
+    let shared:bool=graph.wrapper!=missing()&&!static_ready;
+    let mut suffix_decl:u64=last_decl;let mut suffix_code:u64=last_code;
+    if shared{
+        // Exact compile-time split metadata produced only after source
+        // ownership checks and detached frame restoration.
+        if length(&states)!=2{return 102;}
+        suffix_decl=seq_word(&states,0);suffix_code=seq_word(&states,1);
+        if suffix_decl!=graph.first_decl||suffix_decl>last_decl||suffix_code<=graph.first_code||suffix_code>=last_code{return 102;}
+    }
     let count:u64=callable_count(&sigs);let imports:u64=host_count(&sigs);
     let removed:u64=record_field(&sigs,authority,11);
     let mut wrapper_index:u64=missing();let mut skip:u64=0;
@@ -1565,9 +1581,13 @@ fn emit_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&
         skip=1;
         // Check even dead source scratch for an additional physical call
         // to the eliminated wrapper, without changing any original index.
-        if !check_graph_no_call(&mut code,0,last_code,wrapper_index,count){return 102;}
+        if shared{
+            // Only generated physical root/resume can call the logical
+            // synthetic continuation at original callable_count.
+            if !check_graph_no_call(&mut code,0,suffix_code,wrapper_index,count+1)||!check_graph_no_call(&mut code,suffix_code,last_code,wrapper_index,count){return 102;}
+        }else if !check_graph_no_call(&mut code,0,last_code,wrapper_index,count){return 102;}
     }
-    let mut extra:u64=1;
+    let mut extra:u64=1;if shared{extra=2;}
     if static_ready{
         if graph.end>=graph.first_code||graph.start>graph.first_decl||!emit_header_omitting_graph(&s,&layout,&sigs,&mut out,authority,graph.wrapper){return 102;}
         // The dead graph is fully source-checked but absent from the final
@@ -1575,10 +1595,12 @@ fn emit_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&
         if !remap_graph_calls_two(&mut code,0,graph.end,removed,wrapper_index,count){return 102;}
         extra=0;
     }else{
-        if !emit_header_mode(&s,&layout,&sigs,&mut out,true,graph.width,graph.mask,graph.wrapper){return 102;}
-        // Both prepared physical bodies are contiguous scratch ranges.
-        // The imported marker precedes any omitted defined wrapper.
-        if wrapper_index!=missing()&&!remap_graph_calls(&mut code,0,last_code,wrapper_index,count){return 102;}
+        if !emit_header_mode(&s,&layout,&sigs,&mut out,true,graph.width,graph.mask,graph.wrapper,shared){return 102;}
+        // Root and resume use one generated logical helper index.
+        // The actual source helper's body can call only original indexes.
+        if shared{
+            if !remap_graph_calls(&mut code,0,suffix_code,wrapper_index,count+1)||!remap_graph_calls(&mut code,suffix_code,last_code,wrapper_index,count){return 102;}
+        }else if wrapper_index!=missing()&&!remap_graph_calls(&mut code,0,last_code,wrapper_index,count){return 102;}
     }
     let bodies:u64=begin_section(&mut out,10);
     if bodies==missing()||!uleb(&mut out,count-imports-skip+extra){return 102;}
@@ -1605,7 +1627,12 @@ fn emit_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&
     if static_ready{
         if !end_section(&mut out,bodies)||!codrive_scalar_wasm(&out){return 104;}return 0;
     }
-    if !serialize_body_range(&decls,&code,&mut out,graph.first_decl,last_decl,graph.first_code,last_code)||!end_section(&mut out,bodies){return 102;}
+    if shared{
+        // Scratch body order is root/resume/suffix. Physical function
+        // order is root (in source order), suffix, resume (last export).
+        if !serialize_body_range(&decls,&code,&mut out,suffix_decl,last_decl,suffix_code,last_code)||!serialize_body_range(&decls,&code,&mut out,graph.first_decl,suffix_decl,graph.first_code,suffix_code){return 102;}
+    }else if !serialize_body_range(&decls,&code,&mut out,graph.first_decl,last_decl,graph.first_code,last_code){return 102;}
+    if !end_section(&mut out,bodies){return 102;}
     if !codrive_graph_wasm(&out){return 104;}return 0;
 }
 

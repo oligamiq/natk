@@ -432,3 +432,16 @@ problem, not license to force extra frame/yield; design separate.
   and reap plus state proof; independent actual audit and strict focused
   Clippy clean.
 - [x] Independent actual review/full regression/exact native fixedpoint/push.
+
+### R37a exact detached named caller and shared ordinary suffix
+
+- [x] Actual RED3 (physical graph shape and ownership API missing).
+- [x] Exact compiler-only detached owner snapshot, isolated source formal
+  move, once-only empty-callee/LIFO restore, ordinary shared suffix.
+  Independent preaudit fixed physical exports count before apply.
+- [x] Actual GREEN6 (new3 and historical R36 named3), ordinary unexported
+  suffix exact forwarded parameters, real graph2351/2358B four lanes,
+  wide full nested seven lanes, owner/scope negative and snapshot tests.
+  Static profile unchanged; independent actual audit and strict focused
+  Clippy clean.
+- [x] Independent actual review/full regression/exact native fixedpoint/push.

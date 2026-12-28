@@ -341,3 +341,39 @@ pub fn join_snapshot(b:&Block,state:&Block,offset:u64)->OwnerResult{
     }
     return ok(0);
 }
+
+// Compiler-only detached lexical caller frame. The snapshot explicitly
+// retains each source owner while the active table is isolated for callee
+// resolution. This is NOT semantic Drop/reset: the caller must transfer
+// its full physical lanes to a verified continuation and restore these
+// exact rows before checking that continuation. No outstanding loan may
+// cross this boundary. The initialized local table is never truncated.
+pub fn detach_graph_frame(b:&mut Block,state:&mut Block)->OwnerResult{
+    if length(&b)%11!=0{return bad(1,0,0);}
+    let mut row:u64=0;
+    while row<local_count(&b){
+        let st:u64=local_state(&b,row);
+        if st!=0&&((st!=1&&st!=2)||local_mode(&b,row)!=0){return row_error(&b,row,4);}
+        row=row+1;
+    }
+    let saved:OwnerResult=snapshot(&b,&mut state);if saved.code!=0{return saved;}
+    row=0;
+    while row<local_count(&b){
+        if !retire(&mut b,row){return row_error(&b,row,11);}row=row+1;
+    }
+    return saved;
+}
+// Restore only after the isolated callee's complete lexical lifetime has
+// ended. Require the exact top snapshot; do not restore over live callee
+// owners or newer branch snapshots.
+pub fn restore_graph_frame(b:&mut Block,state:&mut Block,offset:u64)->OwnerResult{
+    let count:u64=snapshot_count(&state,offset);
+    if count==missing()||offset+1+count*11!=top(&state){return bad(9,0,0);}
+    let mut row:u64=0;
+    while row<local_count(&b){
+        if local_state(&b,row)!=0{return row_error(&b,row,6);}row=row+1;
+    }
+    let restored:OwnerResult=restore_snapshot(&mut b,&state,offset);
+    if restored.code!=0{return restored;}
+    return release_snapshot(&mut state,offset);
+}

@@ -5103,8 +5103,8 @@ fn selfhost_codrive_named_tail_wrapper_actual_single_edge_and_lexical_alias() {
     for artifact in [&a, &b] {
         assert_eq!(
             r36_type_counts(artifact.wasm()),
-            counts,
-            "omitted wrapper cannot remain as unused type/function"
+            (counts.0 + 1, counts.1 + 1),
+            "one shared continuation, not an unused wrapper"
         );
         r33_wakes(artifact, 1049, 1106);
     }
@@ -5299,4 +5299,323 @@ fn native_codrive_two_omissions_remap_actual_calls_once() {
     check(1, 1, &[0x0b], None); // duplicate removal
     check(130, 1, &[0x0b], None); // first out of bounds
     check(1, 130, &[0x0b], None); // second out of bounds
+}
+// R37a actual detached caller owner frame and unexported shared suffix.
+// Append after R36 tests; update their dynamic named counts to +1 type/body.
+fn r37a_shared_suffix_shape(bytes: &[u8], expected: &[wasmparser::ValType]) {
+    use wasmparser::{
+        Operator, Parser, Payload, TypeRef,
+        ValType::{I32, I64},
+    };
+    let mut types = Vec::new();
+    let mut funcs = Vec::new();
+    let mut bodies = Vec::new();
+    let mut imported = 0usize;
+    let mut start = None;
+    let mut resume = None;
+    let mut marker = None;
+    wasmparser::Validator::new().validate_all(bytes).unwrap();
+    for payload in Parser::new(0).parse_all(bytes) {
+        match payload.unwrap() {
+            Payload::TypeSection(s) => {
+                for t in s.into_iter_err_on_gc_types() {
+                    types.push(t.unwrap());
+                }
+            }
+            Payload::ImportSection(s) => {
+                for i in s.into_imports() {
+                    let i = i.unwrap();
+                    let TypeRef::Func(ty) = i.ty else {
+                        panic!("not function import")
+                    };
+                    if i.module == "natk.codrive.test.graph.v1" {
+                        assert_eq!(i.name, "edge_0");
+                        assert!(marker.replace(imported as u32).is_none());
+                    }
+                    imported += 1;
+                    funcs.push(ty);
+                }
+            }
+            Payload::FunctionSection(s) => {
+                for f in s {
+                    funcs.push(f.unwrap());
+                }
+            }
+            Payload::ExportSection(s) => {
+                assert_eq!(s.count(), 2);
+                for e in s {
+                    let e = e.unwrap();
+                    match e.name {
+                        "_start" => start = Some(e.index),
+                        "__natk_resume" => resume = Some(e.index),
+                        _ => panic!("unexpected synthetic export"),
+                    }
+                }
+            }
+            Payload::CodeSectionEntry(b) => bodies.push(
+                b.get_operators_reader()
+                    .unwrap()
+                    .into_iter()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap(),
+            ),
+            Payload::MemorySection(_)
+            | Payload::TableSection(_)
+            | Payload::GlobalSection(_)
+            | Payload::DataSection(_)
+            | Payload::ElementSection(_)
+            | Payload::StartSection { .. } => {
+                panic!("caller frame may not live in hidden guest storage")
+            }
+            _ => {}
+        }
+    }
+    let start = start.unwrap();
+    let resume = resume.unwrap();
+    let marker = marker.unwrap();
+    assert_eq!(
+        resume as usize,
+        funcs.len() - 1,
+        "physical resume remains final"
+    );
+    let suffix = resume - 1;
+    assert_ne!(suffix, start);
+    assert!(suffix as usize >= imported);
+    let ty = |f: u32| &types[funcs[f as usize] as usize];
+    assert_eq!(ty(marker).params(), expected);
+    assert_eq!(ty(marker).results(), &[I64]);
+    assert_eq!(ty(resume).params(), expected);
+    assert_eq!(ty(resume).results(), &[I32, I64]);
+    assert_eq!(ty(suffix).params(), expected);
+    assert_eq!(
+        ty(suffix).results(),
+        &[I64],
+        "synthetic caller continuation ordinary result"
+    );
+    let ops = |f: u32| &bodies[f as usize - imported];
+    let call_targets = |body: &[Operator<'_>]| {
+        body.iter()
+            .filter_map(|op| {
+                if let Operator::Call { function_index } = op {
+                    Some(*function_index)
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        call_targets(ops(resume)),
+        vec![suffix],
+        "resume forwards exactly once to same sole internal caller body"
+    );
+    assert!(matches!(
+        ops(resume).first(),
+        Some(Operator::I32Const { value: 0 })
+    ));
+    let reads = ops(resume)
+        .iter()
+        .filter_map(|op| {
+            if let Operator::LocalGet { local_index } = op {
+                Some(*local_index)
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        reads,
+        (0..expected.len() as u32).collect::<Vec<_>>(),
+        "actual complete incoming frame forwarding"
+    );
+    let root_calls = call_targets(ops(start));
+    assert_eq!(root_calls.iter().filter(|&&x| x == marker).count(), 1);
+    // Sole tail wrapper has no callee Ready result branch yet: root's
+    // pre-await terminal guard settles independently. R37b/c will add
+    // shared helper invocations from real returning callee match arms.
+    assert!(!root_calls.contains(&suffix));
+    let suffix_calls = call_targets(ops(suffix));
+    assert!(
+        suffix_calls.len() >= 3,
+        "actual source settle + pool + scalar suffix calls"
+    );
+    assert!(
+        suffix_calls
+            .iter()
+            .all(|&call| call != marker && call != start && call != resume && call != suffix)
+    );
+}
+fn r37a_source(left_pending: bool) -> String {
+    // Wrapper own sole param is named value:TestPair. Root caller has a
+    // distinct live value:TestPool at same spelling. Detach must not
+    // accidentally reuse caller's owner row in callee scope.
+    r36_external(&r32_direct_source(left_pending))
+        .replace("let mut pool:TestPool=", "let mut value:TestPool=")
+        .replace("&mut pool", "&mut value")
+        .replace("finish_bucket(pool)", "finish_bucket(value)")
+}
+fn r37a_wide_source() -> String {
+    r37a_source(true).replace("async fn main()->u64{",r#"
+#[noncopy]enum Arrived{Empty,Held(u64)}
+#[noncopy]enum CallerValue{Empty,Held(Arrived)}
+fn take_arrived(x:Arrived)->u64{match x{Arrived::Empty=>{return 0;},Arrived::Held(n)=>{return n;},}}
+fn take_caller(x:CallerValue)->u64{match x{CallerValue::Empty=>{return 0;},CallerValue::Held(a)=>{return take_arrived(a);},}}
+async fn main()->u64{"#)
+        .replace("let p2:TestPair=await wait_owned(p);","let extra:CallerValue=CallerValue::Held(Arrived::Held(9));let p2:TestPair=await wait_owned(p);")
+        .replace("adjust(saved,flag);","adjust(saved,flag)+take_caller(extra);")
+}
+fn r37a_publish(c: &Artifact, source: &str, expected: &[wasmparser::ValType]) -> Artifact {
+    let (status, bytes) = output(c, framed(source, &r36_modules(R36_TAIL_MODULE)));
+    assert_eq!(status, Value::U64(0), "{source}");
+    let bytes = bytes.expect("actual shared caller suffix artifact");
+    r37a_shared_suffix_shape(&bytes, expected);
+    let a = natk_core::load_bootstrap_artifact(bytes).unwrap();
+    assert!(execute(&a, 1_000_000).is_err());
+    a
+}
+#[test]
+fn selfhost_codrive_named_tail_detaches_actual_caller_and_emits_one_shared_suffix() {
+    use wasmparser::ValType::{I32, I64};
+    let c = compiler();
+    let direct = r32_publish(&c, &r32_direct_source(true));
+    let counts = r36_type_counts(direct.wasm());
+    let a = r37a_publish(&c, &r37a_source(true), &[I64, I64, I64, I32]);
+    assert_eq!(
+        r36_type_counts(a.wasm()),
+        (counts.0 + 1, counts.1 + 1),
+        "one actual unexported suffix body/type, no retained source wrapper"
+    );
+    r33_wakes(&a, 1049, 1106);
+    let ready = r37a_publish(&c, &r37a_source(false), &[I64, I64, I64, I32]);
+    let (v, r) = natk_core::execute_with_codrive_wake(
+        &ready,
+        1_000_000,
+        natk_core::codrive::TestWake::Right,
+    )
+    .unwrap();
+    assert_eq!(v, Value::U64(1042));
+    assert_eq!(
+        (
+            r.workers_started,
+            r.registrations,
+            r.guest_start_returns,
+            r.guest_resume_calls
+        ),
+        (0, 0, 1, 0)
+    );
+}
+#[test]
+fn selfhost_codrive_shared_suffix_preserves_wide_caller_value_and_rejects_loss() {
+    use wasmparser::ValType::{I32, I64};
+    let c = compiler();
+    let source = r37a_wide_source();
+    let a = r37a_publish(&c, &source, &[I64, I64, I64, I32, I64, I64, I64]);
+    r33_wakes(&a, 1058, 1115);
+    for bad in [
+        source.replace("+take_caller(extra)", ""),
+        source.replace("+finish_bucket(value)", ""),
+        source.replace("settle_pair(p2)", "settle_pair(p)"),
+    ] {
+        assert_ne!(bad, source);
+        let (status, bytes) = output(&c, framed(&bad, &r36_modules(R36_TAIL_MODULE)));
+        assert_ne!(status, Value::U64(0), "{bad}");
+        assert!(
+            bytes.is_none(),
+            "detaching caller may not disguise live or moved owner"
+        );
+    }
+    // Actual wrapper cannot read an outer-only caller value even if that
+    // spelling is a correctly typed available root owner.
+    let bad = R36_TAIL_MODULE.replace(
+        "return await host_edge(value);",
+        "return await host_edge(p);",
+    );
+    let (status, bytes) = output(&c, framed(&r37a_source(true), &r36_modules(&bad)));
+    assert_ne!(status, Value::U64(0));
+    assert!(bytes.is_none());
+}
+const R37A_DETACHED_OWNER_DRIVER: &str = r#"
+use std::io::input::Input;
+use std::io::input::Open;
+use std::io::input::acquire;
+use std::io::input::release;
+use alloc::words::Provider;
+use alloc::words::Block;
+use alloc::words::ProviderResult;
+use alloc::words::BlockResult;
+use alloc::words::Closing;
+use alloc::words::open;
+use alloc::words::allocate;
+use alloc::words::close;
+use alloc::words::finish;
+use bootstrap::ownership::OwnerResult;
+use bootstrap::ownership::bind_local;
+use bootstrap::ownership::find_local;
+use bootstrap::ownership::local_state;
+use bootstrap::ownership::local_index;
+use bootstrap::ownership::local_noncopy;
+use bootstrap::ownership::local_depth;
+use bootstrap::ownership::borrow_local;
+use bootstrap::ownership::restore_local;
+use bootstrap::ownership::use_value;
+use bootstrap::ownership::leave_scope;
+use bootstrap::ownership::snapshot;
+use bootstrap::ownership::release_snapshot;
+use bootstrap::ownership::detach_graph_frame;
+use bootstrap::ownership::restore_graph_frame;
+use bootstrap::ownership::reset;
+fn settle(p:Provider)->u64{match finish(p){Closing::Closed=>{return 0;},Closing::Busy(p)=>{return settle(p);},}}
+fn checked(s:&Input,b:&mut Block,q:&mut Block)->u64{
+    let outer:OwnerResult=bind_local(&s,&mut b,0,1,16,0,1,1,7,1);
+    if outer.code!=0{return 11;}
+    let loan:OwnerResult=borrow_local(&mut b,outer.value,2);
+    if loan.code!=0{return 12;}
+    let denied:OwnerResult=detach_graph_frame(&mut b,&mut q);
+    if denied.code==0||local_state(&b,outer.value)!=4{return 13;}
+    let back:OwnerResult=restore_local(&mut b,outer.value,2);
+    if back.code!=0{return 14;}
+    let frame:OwnerResult=detach_graph_frame(&mut b,&mut q);
+    if frame.code!=0||local_state(&b,outer.value)!=0||find_local(&s,&b,0,1)!=18446744073709551615{return 15;}
+    let newer:OwnerResult=snapshot(&b,&mut q);
+    if newer.code!=0{return 16;}
+    let invalid:OwnerResult=restore_graph_frame(&mut b,&mut q,frame.value);
+    if invalid.code==0{return 17;}
+    let released:OwnerResult=release_snapshot(&mut q,newer.value);
+    if released.code!=0{return 18;}
+    // The same actual lexical bytes resolve only the isolated callee
+    // parameter, not the detached caller owner.
+    let callee:OwnerResult=bind_local(&s,&mut b,0,1,16,0,0,0,9,1);
+    if callee.code!=0||local_index(&b,callee.value)!=9||local_depth(&b,callee.value)!=0{return 19;}
+    let live:OwnerResult=restore_graph_frame(&mut b,&mut q,frame.value);
+    if live.code==0||local_state(&b,callee.value)!=1{return 20;}
+    let moved:OwnerResult=use_value(&mut b,callee.value);
+    if moved.code!=0{return 21;}
+    let out:OwnerResult=leave_scope(&mut b,0);
+    if out.code!=0{return 22;}
+    let restored:OwnerResult=restore_graph_frame(&mut b,&mut q,frame.value);
+    if restored.code!=0||local_state(&b,outer.value)!=1||local_index(&b,outer.value)!=7||local_noncopy(&b,outer.value)!=1||local_depth(&b,outer.value)!=1{return 23;}
+    let duplicate:OwnerResult=restore_graph_frame(&mut b,&mut q,frame.value);
+    if duplicate.code==0{return 24;}
+    let used:OwnerResult=use_value(&mut b,outer.value);
+    if used.code!=0{return 25;}
+    let clean:OwnerResult=reset(&mut b);
+    if clean.code!=0{return 26;}return 1;
+}
+fn with_states(s:&Input,p:&Provider,b:&mut Block)->u64{
+    match allocate(&p,64){BlockResult::Ok(q)=>{let mut q:Block=q;let r:u64=checked(&s,&mut b,&mut q);close(q);return r;},BlockResult::Err(e)=>{return 90+e;},}
+}
+fn with_locals(s:&Input,p:&Provider)->u64{
+    match allocate(&p,32){BlockResult::Ok(b)=>{let mut b:Block=b;let r:u64=with_states(&s,&p,&mut b);close(b);return r;},BlockResult::Err(e)=>{return 80+e;},}
+}
+fn run_input(s:&Input)->u64{match open(){ProviderResult::Ok(p)=>{let n:u64=with_locals(&s,&p);return n+settle(p);},ProviderResult::Err(e)=>{return 70+e;},}}
+fn main()->u64{match acquire(){Open::Ok(s)=>{let n:u64=run_input(&s);release(s);return n;},Open::Err(e)=>{return 60+e;},}}
+"#;
+#[test]
+fn native_detached_caller_owner_snapshot_is_scope_isolated_and_single_restore() {
+    let mut registry = STANDARD_MODULES.to_vec();
+    registry.extend_from_slice(MODULES);
+    let driver = compile_with_modules(R37A_DETACHED_OWNER_DRIVER, &registry).unwrap();
+    let value = natk_core::execute_with_input_and_storage(&driver, 100_000_000, b"x".to_vec(), 256)
+        .unwrap();
+    assert_eq!(value, Value::U64(1));
 }

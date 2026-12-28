@@ -55,6 +55,7 @@ use bootstrap::layout::member_ordinal;
 use bootstrap::signatures::record_field as sig_field;
 use bootstrap::signatures::parameter_at;
 use bootstrap::signatures::find_callable;
+use bootstrap::signatures::callable_count;
 use bootstrap::ownership::OwnerResult;
 use bootstrap::ownership::find_local;
 use bootstrap::ownership::local_type;
@@ -83,6 +84,8 @@ use bootstrap::ownership::join_snapshot;
 use bootstrap::ownership::reset;
 use bootstrap::ownership::reset_snapshots;
 use bootstrap::ownership::release_snapshot;
+use bootstrap::ownership::detach_graph_frame;
+use bootstrap::ownership::restore_graph_frame;
 use bootstrap::codegen_expr::fresh;
 use bootstrap::codegen_expr::param_lanes;
 use bootstrap::codegen_expr::store;
@@ -1690,8 +1693,43 @@ pub fn prepare_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,l
         }else if state!=0&&state!=2{return graph_bad(2,split.start,split.end);}
         row=row+1;
     }
+    // A real named tail transfer has an isolated callee lexical
+    // parameter. The caller frame's already emitted lane vector owns
+    // those values; the source rows are saved, not semantically dropped.
+    // The static stripped path remains the prior fully checked R36 form.
+    let shared:bool=wrapper!=missing()&&ready_code==0;
+    let mut detached:u64=missing();
+    if shared{
+        let saved:OwnerResult=detach_graph_frame(&mut locals,&mut states);
+        if saved.code!=0{return graph_body_error(owner_error(saved));}
+        detached=saved.value;
+        let param:u64=parameter_at(&sigs,wrapper,0);
+        let a:u64=sig_field(&sigs,param,3);let b:u64=sig_field(&sigs,param,4);
+        // The only admitted wrapper action is the exact source-resolved
+        // tail await of this by-value parameter. Its actual root local was
+        // loaded for the marker before detaching, never duplicated.
+        let bound:OwnerResult=bind_local(&s,&mut locals,a,b,pair_ty,0,0,0,pair_index,1);
+        if bound.code!=0{return graph_body_error(owner_error(bound));}
+        let moved_param:OwnerResult=use_value(&mut locals,bound.value);
+        if moved_param.code!=0{return graph_body_error(owner_error(moved_param));}
+        let exited:OwnerResult=leave_scope(&mut locals,0);
+        if exited.code!=0{return graph_body_error(owner_error(exited));}
+    }
     if !byte(&mut code,16)||!uleb(&mut code,sig_field(&sigs,authority,11))||!byte(&mut code,15)||!byte(&mut code,11){return graph_bad(101,split.start,split.end);}
     let first_decl:u64=length(&decls);let first_code:u64=length(&code);
+    if shared{
+        // The actual resumed Pair and caller frame are passed once to the
+        // unexported ordinary source continuation. The synthetic logical
+        // index follows original source callables; bundle remaps it after
+        // the validated wrapper definition is omitted.
+        if !byte(&mut code,65)||!byte(&mut code,0){return graph_bad(101,split.start,split.end);}
+        let mut lane:u64=0;
+        while lane<1+width{if !local_get(&mut code,lane){return graph_bad(101,split.start,split.end);}lane=lane+1;}
+        if !byte(&mut code,16)||!uleb(&mut code,callable_count(&sigs))||!byte(&mut code,15)||!byte(&mut code,11){return graph_bad(101,split.start,split.end);}
+        let restored:OwnerResult=restore_graph_frame(&mut locals,&mut states,detached);
+        if restored.code!=0{return graph_body_error(owner_error(restored));}
+    }
+    let suffix_decl:u64=length(&decls);let suffix_code:u64=length(&code);
     // Dead old scalar slots survive as lexical identities. A fresh typed
     // local (not a capture) allows the ordinary suffix to assign them; the
     // old-value liveness proof guarantees no preceding observable read.
@@ -1700,7 +1738,7 @@ pub fn prepare_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,l
         if local_state(&locals,row)==1&&local_index(&locals,row)==missing()&&!local_known(&locals,row){
             let ty:u64=local_type(&locals,row);
             if (ty!=1&&ty!=2)||local_noncopy(&locals,row)!=0{return graph_bad(11,split.start,split.end);}
-            let fresh_index:u64=fresh(&layout,&mut decls,1+width,first_decl,ty);
+            let fresh_index:u64=fresh(&layout,&mut decls,1+width,suffix_decl,ty);
             if fresh_index==missing()||!remap_graph_index(&mut locals,row,fresh_index){return graph_bad(11,split.start,split.end);}
         }
         row=row+1;
@@ -1715,15 +1753,26 @@ pub fn prepare_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,l
                 if n.kind==34{
                     let close:Token=next(&s,n.end);
                     if symbol(&s,close)!=125||token_span(close).end!=end{return graph_bad(2,n.start,n.end);}
-                    let r:CheckResult=graph_return(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,1+width,first_decl,n);
+                    let mut r:CheckResult=good(0);
+                    if shared{
+                        if n.aux==0{return graph_bad(2,n.start,n.end);}
+                        r=emit_stmt(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,1+width,suffix_decl,n,1,0,missing(),false);
+                    }else{r=graph_return(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,1+width,suffix_decl,n);}
                     if r.code!=0{return graph_body_error(r);}
                     if !byte(&mut code,11){return graph_bad(101,n.start,n.end);}
                     let cleared:OwnerResult=reset(&mut locals);
                     if cleared.code!=0{return graph_body_error(owner_error(cleared));}
+                    if shared{
+                        // All lexical checking completed and detached frame
+                        // restored/released. Store only compile-time body
+                        // split evidence, not a runtime continuation value.
+                        match truncate(&mut states,0){Status::Ok=>{},Status::Err(e)=>{return graph_bad(11,split.start,split.end);},}
+                        if !capture_word(&mut states,suffix_decl)||!capture_word(&mut states,suffix_code){return graph_bad(11,split.start,split.end);}
+                    }
                     return GraphBody{code:0,start:ready_decl,end:ready_code,width:width,mask:mask,first_decl:first_decl,first_code:first_code,wrapper:wrapper};
                 }
                 if n.kind!=31&&n.kind!=32&&n.kind!=33{return graph_bad(2,n.start,n.end);}
-                let r:CheckResult=emit_stmt(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,1+width,first_decl,n,1,0,missing(),false);
+                let r:CheckResult=emit_stmt(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,1+width,suffix_decl,n,1,0,missing(),false);
                 if r.code!=0{return graph_body_error(r);}
                 if n.end<=pos{return graph_bad(1,pos,end);}pos=n.end;
             },

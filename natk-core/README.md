@@ -3589,3 +3589,20 @@ parameters and actual Ready/Left/Right; static ordinary 2122 B, actual
 pending explicit stop/reap2000, state proof retained. Both omission
 orders and padded decoded ULEB remap verified; invalid wrapper roles,
 scope, extra retained calls and lost/stale owners rejected.
+
+### Native named dynamic tail uses exact detached shared caller suffix (R37a)
+
+After the exact owned Pair transfer, the native compiler saves the caller
+ownership table into its explicit compile-time snapshot backing. The
+isolated wrapper scope binds and moves its actual Pair formal. Restoration
+requires complete isolated owner retirement and the exact top snapshot,
+once only. No guest memory or hidden runtime storage is introduced.
+The graph physically resumes into one ordinary unexported shared suffix
+with the complete typed Pair+caller frame. The resume simply forwards
+status0 and ordered exact frame lanes into that ordinary function; direct
+and static named paths remain unchanged. This lays the dependency for
+actual named callee Ready arms to call the same suffix, not yet those arms.
+Physical graph2351/2358 B, four marker lanes; actual wide nested caller
+owner seven lanes with nonzero tags, real both wake results, Ready root
+guard bypass, lost owner and wrong lexical access rejected. Independent
+raw suffix decoder and standalone exact snapshot/loan/LIFO tests pass.
