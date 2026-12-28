@@ -2510,3 +2510,35 @@ source execution selects right (1099); reloaded binary selects left
 once, separately invoke the guest continuation once, explicitly stop one
 loser and settle both. A root-local value shadowing the authority name is
 rejected by ordinary lexical callable resolution before any marker is emitted.
+
+### Ordinary terminal select dispatch: runtime Ready and static Ready elimination
+
+The bounded source entry now accepts a terminal exhaustive nominal match
+around an ordinary `select2_step` call, with exactly one arm containing a
+direct owned pair await. Each arm is checked independently and explicitly
+returns. Ready/Refused paths execute the normal source settlement and return
+status 0, without entering the asynchronous pair wait or guest continuation.
+Explicit test settlement may still perform a bounded synchronous terminal
+handshake; the absence of guest suspension is not a general nonblocking
+host guarantee. NeedWait returns the actual pair plus live lanes and yields to the host; an owned
+residual never disappears. Nested lexical shadowing is respected: only live
+Copy lanes cross the boundary, while all live nonCopy obligations cross.
+
+If the ordinary nominal proof selects a non-await arm, all dead arms still
+undergo source type/ownership checks. The final artifact has no resume
+function at all. The unused async import is removed only after independently
+validating the temporary Wasm and scanning every actual function body for
+references; all surviving direct call and export indices are remapped, and
+the final ordinary 18/19-function artifact is independently verified. This
+is actual state/protocol elimination, not just a runtime no-op.
+
+Concrete identical-result fixtures with mutable vs immutable proven
+SelectStep tag: 2658 -> 2441 bytes, both return 1042. The mutable fixture
+has `_start`, `__natk_resume`, `pair_wait_async`; its Ready execution returns
+without invoking resume. The immutable fixture has only `_start` and no
+async import, no entry/resume count. Standard dynamic Ready left: 2633
+bytes, result1042, zero workers/registrations/guest resumes. Same dynamic
+source with two pending operations: 2633 bytes, result1099 for actual right
+wake, 2 workers, 1 registration, 1 guest resume, 1 explicit loser stop,
+2 settlements. Ordinary named async composition and async-stage source
+assertion proof still remain separate bounded work.

@@ -21,3 +21,11 @@ marker and lane shape, and legacy compatibility. Direct async source
 assertions and arbitrary control still fail closed. R7: terminal match/if
 around ordinary source select2_step; actual Ready path and proven-known
 branch erase continuation/state, then broaden named async composition.
+
+R7: ordinary source terminal `match` around `select2_step` now emits real
+Ready-without-resume and NeedWait actual continuation paths. Known nominal
+Ready dispatch erases entire continuation and async import; final-byte
+reencoding validates all surviving indices. Same-result mutable/immutable
+fixture 2658->2441B. R8 composes ordinary named async callee with a finite
+nominal return and caller suffix (separate caller/callee lexical scope and
+live ownership), followed by final-byte optimization assertions.

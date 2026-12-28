@@ -1030,3 +1030,192 @@ async fn main()->u64{
         (1, 1, 1, 1, 2)
     );
 }
+fn standard_async_select_match(left: bool, right: bool) -> String {
+    let (prefix, _) = STANDARD_SELECT_SOURCE
+        .split_once("fn main()->u64{")
+        .unwrap();
+    let source = format!(
+        "{prefix}\n{}",
+        r#"
+use std::task::test::advance_pair;
+use std::task::test_async::wait_owned_pair;
+fn acquire_pool()->TestPool{match open(){PoolResult::Ok(p)=>{return p;},PoolResult::Err(e)=>{return acquire_pool();},}}
+fn acquire_op(p:&mut TestPool,pending:bool,n:u64)->TestOp{match create(&mut p,pending,n){OpResult::Ok(o)=>{return o;},OpResult::Err(e)=>{return acquire_op(&mut p,pending,n);},}}
+fn select_observed(p:TestPair,pool:TestPool)->u64{
+    let mut p:TestPair=p;
+    let mask:u64=observe_pair(&mut p);
+    if (mask&1)==1{return settle_winner(finish_pair(p,false))+finish(pool);}
+    if (mask&2)==2{return settle_winner(finish_pair(p,true))+finish(pool);}
+    return pending(p)+finish(pool);
+}
+fn known_left(w:TestWinner)->SelectStep{return SelectStep::Left(w);}
+async fn main()->u64{
+    let mut pool:TestPool=acquire_pool();
+    let a:TestOp=acquire_op(&mut pool,LEFT_PENDING,42);
+    let b:TestOp=acquire_op(&mut pool,RIGHT_PENDING,99);
+    let mut p:TestPair=pair(a,b);
+    match select2_step(p){
+        SelectStep::Left(w)=>{return settle_winner(w)+finish(pool);},
+        SelectStep::Right(w)=>{return settle_winner(w)+finish(pool);},
+        SelectStep::NeedWait(p)=>{let resumed:TestPair=await wait_owned_pair(p);return select_observed(resumed,pool);},
+        SelectStep::Refused(p)=>{return pending(p)+finish(pool);},
+    }
+}
+"#
+    );
+    source
+        .replace("LEFT_PENDING", &left.to_string())
+        .replace("RIGHT_PENDING", &right.to_string())
+}
+#[test]
+fn ordinary_select_terminal_match_registers_only_actual_needwait_branch() {
+    for (left, right, wake, expected, counts) in [
+        (
+            false,
+            true,
+            natk_core::codrive::TestWake::Right,
+            1042,
+            (0, 0, 0, 0),
+        ),
+        (
+            true,
+            false,
+            natk_core::codrive::TestWake::Left,
+            1099,
+            (1, 1, 1, 0),
+        ),
+        (
+            true,
+            true,
+            natk_core::codrive::TestWake::Left,
+            1042,
+            (2, 2, 1, 1),
+        ),
+        (
+            true,
+            true,
+            natk_core::codrive::TestWake::Right,
+            1099,
+            (2, 2, 1, 1),
+        ),
+    ] {
+        let source = standard_async_select_match(left, right);
+        let a = compile(&source).unwrap();
+        let b = load_bootstrap_artifact(a.wasm().to_vec()).unwrap();
+        for artifact in [&a, &b] {
+            let (v, r) = natk_core::execute_with_codrive_wake(artifact, 1_000_000, wake).unwrap();
+            assert_eq!(v, Value::U64(expected));
+            assert_eq!(r.guest_start_returns, 1);
+            assert_eq!(
+                (
+                    r.pending,
+                    r.workers_started,
+                    r.stop_requests,
+                    r.guest_resume_calls
+                ),
+                counts
+            );
+            assert_eq!(r.registrations, r.guest_resume_calls);
+        }
+    }
+}
+#[test]
+fn proven_ready_select_removes_actual_marker_import_and_entire_resume_entry() {
+    let source = standard_async_select_match(false, true).replace(
+        "    match select2_step(p){",
+        "    advance_pair(&mut p,false);let w:TestWinner=finish_pair(p,false);match known_left(w){",
+    );
+    let a = compile(&source).unwrap();
+    let mut names = Vec::new();
+    let mut entry = Vec::new();
+    for payload in Parser::new(0).parse_all(a.wasm()) {
+        match payload.unwrap() {
+            Payload::ImportSection(s) => names.extend(s.into_imports().map(|i| i.unwrap().name)),
+            Payload::ExportSection(s) => entry.extend(s.into_iter().map(|e| e.unwrap().name)),
+            _ => {}
+        }
+    }
+    assert_eq!(entry, ["_start"]);
+    assert!(!names.contains(&"pair_wait_async"));
+    let b = load_bootstrap_artifact(a.wasm().to_vec()).unwrap();
+    for artifact in [&a, &b] {
+        let (v, r) = execute_with_codrive_report(artifact, 1_000_000).unwrap();
+        assert_eq!(v, Value::U64(1042));
+        assert_eq!(
+            (
+                r.guest_start_returns,
+                r.guest_resume_calls,
+                r.registrations,
+                r.pending,
+                r.workers_started
+            ),
+            (0, 0, 0, 0, 0)
+        );
+    }
+    let baseline = compile(&source.replace(
+        "match known_left(w){",
+        "let mut visible:SelectStep=known_left(w);match visible{",
+    ))
+    .unwrap();
+    let (v, r) = execute_with_codrive_report(&baseline, 1_000_000).unwrap();
+    assert_eq!(v, Value::U64(1042));
+    assert_eq!((r.guest_start_returns, r.guest_resume_calls), (1, 0));
+    assert!(baseline.wasm().len() > a.wasm().len());
+    assert!(
+        Parser::new(0)
+            .parse_all(baseline.wasm())
+            .any(|p| match p.unwrap() {
+                Payload::ExportSection(s) =>
+                    s.into_iter().any(|e| e.unwrap().name == "__natk_resume"),
+                _ => false,
+            })
+    );
+    // Proven-dead arm still type/owner checked.
+    assert!(
+        compile(&source.replace("return select_observed(resumed,pool);", "return 0;")).is_err()
+    );
+    assert!(
+        compile(&source.replace("return select_observed(resumed,pool);", "return false;")).is_err()
+    );
+}
+
+#[test]
+fn terminal_select_capture_respects_nested_shadow_and_owned_pool() {
+    let source=standard_async_select_match(true,true)
+        .replace("    match select2_step(p){","    let mut n:u64=13;match select2_step(p){")
+        .replace("SelectStep::NeedWait(p)=>{let resumed:TestPair=await wait_owned_pair(p);return select_observed(resumed,pool);},",
+                 "SelectStep::NeedWait(p)=>{let mut n:u64=7;let resumed:TestPair=await wait_owned_pair(p);return select_observed(resumed,pool)+n;},");
+    let a = compile(&source).unwrap();
+    let (v, r) =
+        natk_core::execute_with_codrive_wake(&a, 1_000_000, natk_core::codrive::TestWake::Left)
+            .unwrap();
+    assert_eq!(v, Value::U64(1049));
+    assert_eq!(r.guest_resume_calls, 1);
+    let mut types = Vec::new();
+    let mut imports = 0;
+    let mut funcs = Vec::new();
+    let mut resume = None;
+    for item in Parser::new(0).parse_all(a.wasm()) {
+        match item.unwrap() {
+            Payload::TypeSection(s) => {
+                types.extend(s.into_iter_err_on_gc_types().map(Result::unwrap))
+            }
+            Payload::ImportSection(s) => imports = s.count(),
+            Payload::FunctionSection(s) => funcs.extend(s.into_iter().map(Result::unwrap)),
+            Payload::ExportSection(s) => {
+                for e in s {
+                    let e = e.unwrap();
+                    if e.name == "__natk_resume" {
+                        resume = Some(e.index);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    use wasmparser::ValType as V;
+    assert_eq!(
+        types[funcs[(resume.unwrap() - imports) as usize] as usize].params(),
+        &[V::I64, V::I64, V::I64]
+    );
+}

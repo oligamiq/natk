@@ -22,6 +22,8 @@ mod host_async;
 mod host_codrive;
 #[path = "host_codrive_stage.rs"]
 mod host_codrive_stage;
+#[path = "host_codrive_strip.rs"]
+mod host_codrive_strip;
 #[path = "../../runtime/core-wasm/input.rs"]
 mod host_input;
 #[path = "../../runtime/core-wasm/storage.rs"]
@@ -2510,19 +2512,26 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
         let stages = host_codrive_stage::lower(main, &sigs, &enums, &ready_functions, authority)?;
         let first = sigs.len() as u32;
         let start_ty = types.len();
-        let mut results = vec![ValType::I32, ValType::I64];
-        results.extend_from_slice(&stages.lanes);
-        types.ty().function([], results);
-        let mut params = vec![ValType::I64];
-        params.extend_from_slice(&stages.lanes);
-        types.ty().function(params, [ValType::I64]);
-        funcs.function(start_ty);
-        funcs.function(start_ty + 1);
-        code.function(&stages.start);
-        code.function(&stages.resume);
         let mut exports = ExportSection::new();
         exports.export(ENTRY, ExportKind::Func, first);
-        exports.export(host_async::RESUME, ExportKind::Func, first + 1);
+        let has_resume = stages.resume.is_some();
+        if let Some(resume) = stages.resume {
+            let mut results = vec![ValType::I32, ValType::I64];
+            results.extend_from_slice(&stages.lanes);
+            types.ty().function([], results);
+            let mut params = vec![ValType::I64];
+            params.extend_from_slice(&stages.lanes);
+            types.ty().function(params, [ValType::I64]);
+            funcs.function(start_ty);
+            funcs.function(start_ty + 1);
+            code.function(&stages.start);
+            code.function(&resume);
+            exports.export(host_async::RESUME, ExportKind::Func, first + 1);
+        } else {
+            types.ty().function([], [ValType::I64]);
+            funcs.function(start_ty);
+            code.function(&stages.start);
+        }
         let mut module = Module::new();
         module
             .section(&types)
@@ -2530,8 +2539,20 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
             .section(&funcs)
             .section(&exports)
             .section(&code);
+        let bytes = module.finish();
+        let wasm = if has_resume {
+            bytes
+        } else {
+            host_codrive_strip::strip_unused_pair_wait_async(&bytes).map_err(|message| {
+                Diagnostic {
+                    phase: Phase::Verify,
+                    span: main.body.span,
+                    message,
+                }
+            })?
+        };
         return Ok(Artifact {
-            wasm: module.finish(),
+            wasm,
             entry_type: ScalarType::U64,
             host: HostKind::CoDriveTest,
             optimization: vec![],
