@@ -16,10 +16,13 @@ use wasm_encoder::{
 const ENTRY: &str = "_start";
 #[path = "host_async.rs"]
 mod host_async;
+#[path = "../../runtime/core-wasm/codrive.rs"]
+mod host_codrive;
 #[path = "../../runtime/core-wasm/input.rs"]
 mod host_input;
 #[path = "../../runtime/core-wasm/storage.rs"]
 mod host_storage;
+const CODRIVE_ABI: &str = "natk.codrive.test.v1";
 pub use host_storage::{DiagnosticRecord, MAX_STORAGE_WORDS, PublishedBytes, PublishedDiagnostics};
 #[path = "../../runtime/core-wasm/stdout.rs"]
 mod host_stdout;
@@ -42,6 +45,7 @@ pub use wasi_p3::{WasiP3Artifact, compile_wasi_p3, compile_wasi_p3_with_modules,
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HostKind {
     Pure,
+    CoDriveTest,
     PendingTest,
     PendingSlice {
         live: u8,
@@ -108,6 +112,30 @@ impl HostKind {
         self.input() || self.storage()
     }
 }
+const CODRIVE_NAMES: [&str; 18] = [
+    "pool_open",
+    "op_new",
+    "pair_make",
+    "pair_advance",
+    "pair_observe",
+    "pair_finish",
+    "winner_completion",
+    "winner_take_loser",
+    "op_advance",
+    "op_observe",
+    "op_take",
+    "op_stop",
+    "pool_close",
+    "test_pair_release",
+    "test_op_release",
+    "test_op_terminal",
+    "pair_stop",
+    "test_pair_terminal",
+];
+fn codrive_primitive(name: &str) -> bool {
+    CODRIVE_NAMES.contains(&name)
+}
+
 fn storage_primitive(name: &str) -> bool {
     matches!(
         name,
@@ -1921,7 +1949,8 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
             }
         })
         .collect();
-    let mut roles: [Option<ScalarType>; 3] = [None, None, None]; // input, provider, block
+    let mut roles: [Option<ScalarType>; 7] = [None; 7]; // input, provider, block, pool, op, pair, winner
+    let mut has_codrive = false;
     let mut has_input = false;
     let mut has_storage = false;
     let mut has_output = false;
@@ -1939,10 +1968,12 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
             || (!host_input::primitive(kind.value)
                 && !storage_primitive(kind.value)
                 && kind.value != "block_publish"
-                && kind.value != "block_report")
+                && kind.value != "block_report"
+                && !codrive_primitive(kind.value))
         {
             return fail(attr.span, "unsupported host backing primitive");
         }
+        has_codrive |= codrive_primitive(kind.value);
         has_input |= host_input::primitive(kind.value);
         has_storage |= storage_primitive(kind.value);
         has_output |= kind.value == "block_publish";
@@ -1954,6 +1985,10 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
             "input_open" => Some(0),
             "provider_open" => Some(1),
             "block_alloc" => Some(2),
+            "pool_open" => Some(3),
+            "op_new" => Some(4),
+            "pair_make" => Some(5),
+            "pair_finish" => Some(6),
             _ => None,
         };
         if let Some(role) = role {
@@ -1963,6 +1998,16 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
                 .map(|t| scalar(t, &enums))
                 .transpose()?
                 .unwrap_or(ScalarType::Unit);
+            if role >= 5 {
+                if !matches!(result, ScalarType::Resource(_)) {
+                    return fail(
+                        h.name.span,
+                        "Co-Drive pair/winner result must own distinct resource",
+                    );
+                }
+                roles[role] = Some(result);
+                continue;
+            }
             let ScalarType::Enum(id) = result else {
                 return fail(
                     h.name.span,
@@ -1988,6 +2033,13 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
             + usize::from(names.contains("block_truncate"))
             + usize::from(has_output)
             + usize::from(has_diagnostics)
+            + CODRIVE_NAMES.len() * usize::from(has_codrive)
+        || has_codrive
+            && (has_input
+                || has_storage
+                || has_output
+                || has_diagnostics
+                || roles[3..].iter().any(Option::is_none))
         || has_diagnostics && !(has_input && has_storage && has_output)
         || has_output && !has_storage
         || has_input && roles[0].is_none()
@@ -2011,6 +2063,7 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
     }
     let mut publication_type = None;
     let mut report_type = None;
+    let mut completion_type = None;
     for h in host_decls {
         let primitive = h.attributes[0].value.arguments[0].value;
         let mut parameters = Vec::new();
@@ -2034,6 +2087,19 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
         let block = roles[2].unwrap_or(ScalarType::Unit);
         let word = ScalarType::U64;
         let unit = ScalarType::Unit;
+        let boolean = ScalarType::Bool;
+        let pool = roles[3].unwrap_or(unit);
+        let op = roles[4].unwrap_or(unit);
+        let pair = roles[5].unwrap_or(unit);
+        let winner = roles[6].unwrap_or(unit);
+        let completion = || {
+            result.enum_id().is_some_and(|id| {
+                let d = &enums[id as usize];
+                !d.noncopy
+                    && d.variants.len() == 3
+                    && d.variants.iter().map(|x| x.1).eq([word, unit, unit])
+            })
+        };
         let variant_pair = |a, b, noncopy| {
             result.enum_id().is_some_and(|id| {
                 let d = &enums[id as usize];
@@ -2044,7 +2110,34 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
             })
         };
         let valid = match primitive {
-            "input_open" | "provider_open" => parameters.is_empty(),
+            "input_open" | "provider_open" | "pool_open" => parameters.is_empty(),
+            "op_new" => {
+                parameters == [pool, boolean, word]
+                    && refs == [Some(true), None, None]
+                    && variant_pair(op, word, true)
+            }
+            "pair_make" => parameters == [op, op] && refs == [None, None] && result == pair,
+            "pair_advance" | "test_pair_release" | "test_pair_terminal" => {
+                parameters == [pair, boolean] && refs == [Some(true), None] && result == word
+            }
+            "pair_observe" => parameters == [pair] && refs == [Some(true)] && result == word,
+            "pair_finish" => {
+                parameters == [pair, boolean] && refs == [None, None] && result == winner
+            }
+            "winner_completion" => parameters == [winner] && refs == [Some(false)] && completion(),
+            "winner_take_loser" => parameters == [winner] && refs == [None] && result == op,
+            "op_advance" | "test_op_release" | "test_op_terminal" => {
+                parameters == [op] && refs == [Some(true)] && result == word
+            }
+            "op_observe" => parameters == [op] && refs == [Some(true)] && result == boolean,
+            "op_take" => parameters == [op] && refs == [None] && completion(),
+            "op_stop" => parameters == [op] && refs == [Some(true)] && result == unit,
+            "pool_close" => {
+                parameters == [pool] && refs == [None] && variant_pair(unit, pool, true)
+            }
+            "pair_stop" => {
+                parameters == [pair, boolean] && refs == [Some(true), None] && result == unit
+            }
             "input_len" => parameters == [input] && refs == [Some(false)] && result == word,
             "input_byte" => {
                 parameters == [input, word] && refs == [Some(false), None] && result == word
@@ -2086,6 +2179,15 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
                 "host backing signature or ownership mode mismatch",
             );
         }
+        if matches!(primitive, "op_take" | "winner_completion") {
+            if completion_type.is_some_and(|t| t != result) {
+                return fail(
+                    h.name.span,
+                    "Co-Drive completions must have the same nominal type",
+                );
+            }
+            completion_type = Some(result);
+        }
         if primitive == "block_publish" {
             publication_type = Some(result);
         }
@@ -2118,7 +2220,9 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
                 )
                 .collect::<Vec<_>>(),
         );
-        let abi = if host_input::primitive(primitive) {
+        let abi = if codrive_primitive(primitive) {
+            CODRIVE_ABI
+        } else if host_input::primitive(primitive) {
             host_input::ABI
         } else if primitive == "block_publish" {
             host_storage::OUTPUT_ABI
@@ -2256,6 +2360,7 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
         (true, true, false) => HostKind::InputStorage,
         (true, false, false) => HostKind::Input,
         (false, true, false) => HostKind::Storage,
+        (false, false, false) if has_codrive => HostKind::CoDriveTest,
         (false, false, false) => HostKind::Pure,
         _ => return fail(module_span, "artifact publication requires storage"),
     };
@@ -2285,7 +2390,7 @@ fn compile_module(
     // Only the bounded effect lowerers lack scope provenance; their
     // annotations must become explicit Unknown reports, never disappear.
     let (effect_module, opaque) = optimization::effect_source(module).map_err(|e| vec![e])?;
-    let input_mode=module.items.iter().any(|i|matches!(&i.value,Item::Host(h) if h.attributes.iter().any(|a|a.value.name.value=="host"&&a.value.arguments.first().is_some_and(|p|host_input::primitive(p.value)||storage_primitive(p.value)||p.value=="block_publish"||p.value=="block_report"))));
+    let input_mode=module.items.iter().any(|i|matches!(&i.value,Item::Host(h) if h.attributes.iter().any(|a|a.value.name.value=="host"&&a.value.arguments.first().is_some_and(|p|host_input::primitive(p.value)||storage_primitive(p.value)||p.value=="block_publish"||p.value=="block_report"||codrive_primitive(p.value)))));
     let mut inline_trace = None;
     let mut artifact = match host_async::try_lower(&effect_module)
         .or_else(|| {
@@ -2499,6 +2604,7 @@ pub fn load_bootstrap_artifact(bytes: Vec<u8>) -> Result<Artifact, String> {
     let mut imports = Vec::new();
     let mut exports = Vec::new();
     let mut pending = false;
+    let mut codrive = false;
     let (mut input, mut storage, mut output, mut diagnostics) = (false, false, false, false);
     for payload in Parser::new(0).parse_all(&bytes) {
         match payload.map_err(|e| e.to_string())? {
@@ -2519,6 +2625,7 @@ pub fn load_bootstrap_artifact(bytes: Vec<u8>) -> Result<Artifact, String> {
                         (host_storage::OUTPUT_ABI, "block_publish") => output = true,
                         (host_storage::DIAG_ABI, "block_report") => diagnostics = true,
                         (host_async::ABI, "begin" | "resume" | "begin_final") => pending = true,
+                        (CODRIVE_ABI, name) if codrive_primitive(name) => codrive = true,
                         _ => return Err("unrecognized bootstrap backing capability import".into()),
                     }
                     imports.push((imp.module, imp.name));
@@ -2530,7 +2637,13 @@ pub fn load_bootstrap_artifact(bytes: Vec<u8>) -> Result<Artifact, String> {
                     let max_imports = 13
                         + usize::from(imports.contains(&(host_storage::ABI, "block_truncate")))
                         + usize::from(imports.contains(&(host_storage::DIAG_ABI, "block_report")));
-                    if imports.len() > max_imports {
+                    if imports.len()
+                        > if codrive {
+                            CODRIVE_NAMES.len()
+                        } else {
+                            max_imports
+                        }
+                    {
                         return Err("too many bootstrap backing capability imports".into());
                     }
                 }
@@ -2555,6 +2668,9 @@ pub fn load_bootstrap_artifact(bytes: Vec<u8>) -> Result<Artifact, String> {
             _ => {}
         }
     }
+    if codrive && (pending || input || storage || output || diagnostics) {
+        return Err("mixed Co-Drive capability groups".into());
+    }
     if diagnostics && (pending || !input || !storage || !output) {
         return Err(
             "diagnostic publication requires the complete input/storage/artifact protocol".into(),
@@ -2577,6 +2693,7 @@ pub fn load_bootstrap_artifact(bytes: Vec<u8>) -> Result<Artifact, String> {
             return Err("bootstrap artifact has invalid defined _start signature".into());
         }
         match (input, storage, output) {
+            (false, false, false) if codrive => HostKind::CoDriveTest,
             (false, false, false) => HostKind::Pure,
             (true, false, false) => HostKind::Input,
             (false, true, false) => HostKind::Storage,
@@ -2610,6 +2727,10 @@ pub fn verify_memoryless(bytes: &[u8]) -> Result<(), String> {
 pub fn verify_artifact(artifact: &Artifact) -> Result<(), String> {
     match artifact.host {
         HostKind::Pure => verify_memoryless(artifact.wasm()),
+        HostKind::CoDriveTest => {
+            verify_inner(artifact.wasm(), true, 16)?;
+            host_codrive::verify_imports(artifact.wasm())
+        }
         HostKind::Input
         | HostKind::Storage
         | HostKind::InputStorage
@@ -2760,7 +2881,16 @@ pub fn execute_with_report(artifact: &Artifact, fuel: u64) -> Result<(Value, Asy
             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         ),
         HostKind::Pure => execute_pure(artifact, fuel).map(|v| (v, AsyncReport::default())),
+        HostKind::CoDriveTest => Err("explicit authorized Co-Drive test execution required".into()),
     }
+}
+/// Execute only the explicitly chosen fixed-two test driver; no ambient I/O.
+pub fn execute_with_codrive_report(
+    artifact: &Artifact,
+    fuel: u64,
+) -> Result<(Value, crate::codrive::DriveReport), String> {
+    verify_artifact(artifact)?;
+    host_codrive::execute(artifact, fuel)
 }
 /// Execute with exactly one caller-provided owned input byte buffer.
 pub fn execute_with_input(artifact: &Artifact, fuel: u64, bytes: Vec<u8>) -> Result<Value, String> {

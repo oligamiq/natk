@@ -10,6 +10,14 @@ pub struct SourceModule<'src> {
 }
 pub const STANDARD_MODULES: &[SourceModule<'static>] = &[
     SourceModule {
+        path: "std::task::test",
+        source: include_str!("../../library/std/task/test.nk"),
+    },
+    SourceModule {
+        path: "std::task::select2",
+        source: include_str!("../../library/std/task/select2.nk"),
+    },
+    SourceModule {
         path: "core::result",
         source: include_str!("../../library/core/result.nk"),
     },

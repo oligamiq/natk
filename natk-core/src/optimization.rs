@@ -448,7 +448,10 @@ pub(super) fn verify(
         span: (0..0).into(),
         message,
     };
-    if host.backing() {
+    if host == HostKind::CoDriveTest {
+        verify_inner(bytes, true, 16).map_err(internal)?;
+        host_codrive::verify_imports(bytes).map_err(internal)?;
+    } else if host.backing() {
         verify_inner(bytes, true, 16).map_err(internal)?;
         host_input::verify_imports(bytes, host).map_err(internal)?;
     } else {
@@ -469,7 +472,7 @@ pub(super) fn verify(
     type FinalBody = (Range<usize>, Vec<FinalCall>);
     let mut graph: Vec<FinalBody> = Vec::new();
     let mut import_range = None;
-    if host.backing() {
+    if host.backing() || host == HostKind::CoDriveTest {
         let mut import_index = 0u32;
         for section in Parser::new(0).parse_all(bytes) {
             match section.map_err(|e| internal(e.to_string()))? {
@@ -579,7 +582,8 @@ pub(super) fn verify(
                     | "async_restore"
                     | "async_state_transition"
             );
-            let backing_property = host.backing() && (allocation_property || async_property);
+            let backing_property = (host.backing() || host == HostKind::CoDriveTest)
+                && (allocation_property || async_property);
             let mut reachable = Vec::new();
             let mut opaque_scope = false;
             let known = matches!(
@@ -753,6 +757,7 @@ pub(super) fn verify(
                 scope_span: request.scope,
                 target: match host {
                     HostKind::Input => "core-memoryless+explicit-input",
+                    HostKind::CoDriveTest => "core-memoryless+explicit-codrive-test",
                     HostKind::Storage | HostKind::StorageOutput => {
                         "core-memoryless+explicit-storage"
                     }

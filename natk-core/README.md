@@ -2377,3 +2377,26 @@ source ABI must also track cold residual ownership.
 
 The next source-level slices, their constraints and unresolved acceptance
 criteria are recorded in `docs/superpowers/plans/2026-12-28-fixed2-codrive.md`.
+
+### Fixed-two ordinary source selection step (experimental)
+
+`std::task::test` exposes an explicit nominal Pool, Op, Pair and Winner
+ownership domain through the complete scalar `natk.codrive.test.v1`
+18-function capability group. `std::task::select2::select2_step` is ordinary
+Natk source, with exactly the same module and function resolver used by
+user modules. It returns Left/Right with the owned winner and its residual,
+NeedWait with the still-owned pair, or Refused with the pair. A known actual
+Ready-left path neither starts the cold right nor registers interests;
+pre-confirmed parked left is observed before starting a cold right;
+when a right operation wins after a parked left, that left remains alive.
+The library never automatically cancels either owner. The explicit test
+controls release actual host workers, and stop only requests cooperative
+cancellation. An explicit terminal/observe/take sequence must confirm real worker acknowledgement before
+consuming a cancellation result. Invalid role/unready
+queries do not consume an owner. Generic `execute` rejects this capability;
+`execute_with_codrive_report` explicitly opts into the bounded test driver.
+The raw loader checks every import signature and the defined `_start`;
+unknown or mixed capability groups are refused. The current host calls
+remain opaque for suspend/allocation optimization assertions, so hard
+requirements fail closed. This is not the general wait/select executor,
+source-level async continuation ABI or final select optimization.

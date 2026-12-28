@@ -1,0 +1,615 @@
+//! Explicit fixed-two test capability. Scalar opaque handles, no guest
+//! linear memory, no ambient I/O. This adapter has no selection policy;
+//! ordinary source code chooses which actual completion to consume.
+use super::*;
+use crate::codrive::{ColdOp, Completion, DriveReport, Driver, ParkedOp, ResumePermit, Step};
+use std::time::Duration;
+use wasmi::{Caller, Config, Engine, Error, Linker, Module as WasmiModule, Store};
+
+pub(super) fn verify_imports(bytes: &[u8]) -> Result<(), String> {
+    use wasmparser::{ExternalKind, Parser, Payload, TypeRef, ValType as V};
+    let mut types = Vec::new();
+    let mut names = std::collections::HashSet::new();
+    let mut functions = Vec::new();
+    let mut exports = Vec::new();
+    for p in Parser::new(0).parse_all(bytes) {
+        match p.map_err(|e| e.to_string())? {
+            Payload::TypeSection(s) => {
+                for t in s.into_iter_err_on_gc_types() {
+                    types.push(t.map_err(|e| e.to_string())?);
+                }
+            }
+            Payload::ImportSection(s) => {
+                for i in s.into_imports() {
+                    let i = i.map_err(|e| e.to_string())?;
+                    let TypeRef::Func(idx) = i.ty else {
+                        return Err("Co-Drive imports must be functions".into());
+                    };
+                    let (params, results) = match i.name {
+                        "pool_open" => (vec![], vec![V::I64; 2]),
+                        "op_new" => (vec![V::I64, V::I32, V::I64], vec![V::I64; 3]),
+                        "pair_make" => (vec![V::I64; 2], vec![V::I64]),
+                        "pair_advance" | "test_pair_release" | "test_pair_terminal" => {
+                            (vec![V::I64, V::I32], vec![V::I64; 2])
+                        }
+                        "pair_observe" | "op_advance" | "test_op_release" | "test_op_terminal" => {
+                            (vec![V::I64], vec![V::I64; 2])
+                        }
+                        "pair_finish" | "pair_stop" => (vec![V::I64, V::I32], vec![V::I64]),
+                        "winner_completion" => (vec![V::I64], vec![V::I64; 3]),
+                        "winner_take_loser" | "op_stop" => (vec![V::I64], vec![V::I64]),
+                        "op_observe" => (vec![V::I64], vec![V::I32, V::I64]),
+                        "op_take" | "pool_close" => (vec![V::I64], vec![V::I64; 2]),
+                        _ => return Err("unknown Co-Drive import".into()),
+                    };
+                    if i.module != CODRIVE_ABI
+                        || !names.insert(i.name)
+                        || !types
+                            .get(idx as usize)
+                            .is_some_and(|ty| ty.params() == params && ty.results() == results)
+                    {
+                        return Err("Co-Drive ABI signature mismatch".into());
+                    }
+                }
+            }
+            Payload::FunctionSection(s) => {
+                for f in s {
+                    functions.push(f.map_err(|e| e.to_string())?);
+                }
+            }
+            Payload::ExportSection(s) => {
+                for e in s {
+                    let e = e.map_err(|e| e.to_string())?;
+                    exports.push((e.name, e.kind, e.index));
+                }
+            }
+            _ => {}
+        }
+    }
+    if names.len() != CODRIVE_NAMES.len() {
+        return Err("incomplete Co-Drive ABI group".into());
+    }
+    let [(ENTRY, ExternalKind::Func, entry)] = exports.as_slice() else {
+        return Err("Co-Drive exact entry required".into());
+    };
+    let ty = (*entry as usize)
+        .checked_sub(names.len())
+        .and_then(|i| functions.get(i))
+        .and_then(|i| types.get(*i as usize));
+    if !ty.is_some_and(|ty| ty.params().is_empty() && ty.results() == [V::I64]) {
+        return Err("Co-Drive entry must be defined ()->u64".into());
+    }
+    Ok(())
+}
+const POOL: i64 = 1;
+const WATCHDOG: Duration = Duration::from_secs(5);
+
+fn invalid(message: &str) -> Error {
+    Error::new(message)
+}
+fn host_error(error: crate::codrive::DriveError) -> Error {
+    Error::new(format!("codrive {error:?}"))
+}
+fn completion(c: Completion) -> (i64, i64) {
+    match c {
+        Completion::Value(v) => (0, v as i64),
+        Completion::Cancelled => (1, 0),
+        Completion::HostFailure => (2, 0),
+    }
+}
+
+#[derive(Debug)]
+enum Operation {
+    Cold(ColdOp),
+    Parked(ParkedOp, Option<ResumePermit>),
+    Done(Completion),
+}
+impl Operation {
+    fn advance(self, driver: &mut Driver) -> (Self, i64) {
+        match self {
+            Self::Cold(c) => match driver.advance(c) {
+                Step::Done(x) => (Self::Done(x), 1),
+                Step::Parked(p) => (Self::Parked(p, None), 2),
+                Step::Refused { operation, .. } => (Self::Cold(operation), 3),
+            },
+            x @ Self::Done(_) => (x, 1),
+            x @ Self::Parked(_, _) => (x, 2),
+        }
+    }
+    fn ready(&self) -> bool {
+        matches!(self, Self::Done(_) | Self::Parked(_, Some(_)))
+    }
+    fn parked(&self) -> Option<&ParkedOp> {
+        match self {
+            Self::Parked(p, _) => Some(p),
+            _ => None,
+        }
+    }
+    fn permit(&mut self, new: Option<ResumePermit>) {
+        if let Self::Parked(_, p) = self {
+            *p = new;
+        }
+    }
+    fn take(self, driver: &mut Driver) -> Result<Completion, Error> {
+        match self {
+            Self::Done(c) => Ok(c),
+            Self::Parked(p, Some(permit)) => {
+                driver.resume(p, permit).map_err(|x| host_error(x.error))
+            }
+            _ => Err(invalid("operation has no confirmed completion")),
+        }
+    }
+    fn stop(self, driver: &Driver) -> Result<Self, Error> {
+        // An unstarted operation has no work to settle. Its explicit stop
+        // consumes the cold producer; parked work must actually acknowledge.
+        if let Self::Parked(p, _) = &self {
+            driver.request_stop(p).map_err(host_error)?;
+        }
+        Ok(match self {
+            Self::Cold(_) => Self::Done(Completion::Cancelled),
+            active => active,
+        })
+    }
+    fn test_event(&self, driver: &Driver, release: bool) -> Result<i64, Error> {
+        if matches!(self, Self::Done(_)) && !release {
+            return Ok(1);
+        }
+        let p = self
+            .parked()
+            .ok_or_else(|| invalid("test event needs a parked operation"))?;
+        let key = p.interest_key();
+        let events = driver.event_source();
+        if release {
+            events.release(&key).map_err(host_error)?;
+        }
+        // Deterministic test fixture handshake only. This is not a source
+        // suspend or a generic blocking wait-any implementation.
+        events.wait_terminal(&key, WATCHDOG).map_err(host_error)?;
+        Ok(1)
+    }
+}
+
+#[derive(Debug)]
+enum Owned {
+    Op(Operation),
+    Pair([Operation; 2]),
+    Winner(Completion, Operation),
+}
+
+struct State {
+    driver: Driver,
+    opened: bool,
+    live: bool,
+    next: i64,
+    entries: [Option<(i64, Owned)>; 2],
+}
+impl State {
+    fn new() -> Self {
+        Self {
+            driver: Driver::new(),
+            opened: false,
+            live: false,
+            next: 2,
+            entries: Default::default(),
+        }
+    }
+    fn check_pool(&self, p: i64) -> Result<(), Error> {
+        if self.live && p == POOL {
+            Ok(())
+        } else {
+            Err(invalid("expired or invalid codrive pool"))
+        }
+    }
+    fn open(&mut self) -> (i64, i64) {
+        if self.opened {
+            return (1, 1);
+        }
+        self.opened = true;
+        self.live = true;
+        (0, POOL)
+    }
+    fn index(&self, token: i64) -> Result<usize, Error> {
+        if !self.live {
+            return Err(invalid("codrive pool closed"));
+        }
+        self.entries
+            .iter()
+            .position(|x| x.as_ref().is_some_and(|(t, _)| *t == token))
+            .ok_or_else(|| invalid("expired or invalid codrive owner"))
+    }
+    fn insert(&mut self, owned: Owned) -> Result<i64, Error> {
+        let i = self
+            .entries
+            .iter()
+            .position(Option::is_none)
+            .ok_or_else(|| invalid("codrive owner table full"))?;
+        let t = self.next;
+        self.next = t
+            .checked_add(1)
+            .ok_or_else(|| invalid("codrive token space exhausted"))?;
+        self.entries[i] = Some((t, owned));
+        Ok(t)
+    }
+    fn take(&mut self, token: i64) -> Result<(usize, Owned), Error> {
+        let i = self.index(token)?;
+        let (_, o) = self.entries[i].take().expect("validated owner");
+        Ok((i, o))
+    }
+    fn take_if(
+        &mut self,
+        token: i64,
+        valid: impl FnOnce(&Owned) -> bool,
+    ) -> Result<(usize, Owned), Error> {
+        let i = self.index(token)?;
+        let (_, owner) = self.entries[i].as_ref().expect("validated owner");
+        if !valid(owner) {
+            return Err(invalid("invalid owner role or unsettled operation"));
+        }
+        self.take(token)
+    }
+    fn put(&mut self, slot: usize, token: i64, o: Owned) {
+        debug_assert!(self.entries[slot].is_none());
+        self.entries[slot] = Some((token, o));
+    }
+    fn logical_count(&self) -> usize {
+        self.entries
+            .iter()
+            .flatten()
+            .map(|(_, e)| if matches!(e, Owned::Pair(_)) { 2 } else { 1 })
+            .sum()
+    }
+    fn new_op(&mut self, p: i64, pending: i32, value: i64) -> Result<(i64, i64, i64), Error> {
+        self.check_pool(p)?;
+        if self.logical_count() >= 2 {
+            return Ok((1, 1, p));
+        }
+        let op = match pending {
+            0 => ColdOp::ready(value as u64),
+            1 => ColdOp::pending(value as u64),
+            _ => return Err(invalid("invalid codrive boolean")),
+        };
+        Ok((0, self.insert(Owned::Op(Operation::Cold(op)))?, p))
+    }
+    fn pair_make(&mut self, a: i64, b: i64) -> Result<i64, Error> {
+        let ai = self.index(a)?;
+        let bi = self.index(b)?;
+        if ai == bi
+            || !matches!(self.entries[ai], Some((_, Owned::Op(_))))
+            || !matches!(self.entries[bi], Some((_, Owned::Op(_))))
+        {
+            return Err(invalid("pair requires two distinct operation owners"));
+        }
+        let (_, Owned::Op(a)) = self.take(a)? else {
+            unreachable!()
+        };
+        let (_, Owned::Op(b)) = self.take(b)? else {
+            unreachable!()
+        };
+        self.insert(Owned::Pair([a, b]))
+    }
+    fn side(right: i32) -> Result<usize, Error> {
+        match right {
+            0 => Ok(0),
+            1 => Ok(1),
+            _ => Err(invalid("invalid codrive side")),
+        }
+    }
+    fn pair_advance(&mut self, t: i64, right: i32) -> Result<(i64, i64), Error> {
+        let side = Self::side(right)?;
+        let (slot, Owned::Pair([a, b])) = self.take_if(t, |o| matches!(o, Owned::Pair(_)))? else {
+            return Err(invalid("expected pair owner"));
+        };
+        let (pair, status) = if side == 0 {
+            let (a, s) = a.advance(&mut self.driver);
+            ([a, b], s)
+        } else {
+            let (b, s) = b.advance(&mut self.driver);
+            ([a, b], s)
+        };
+        self.put(slot, t, Owned::Pair(pair));
+        Ok((status, t))
+    }
+    fn pair_observe(&mut self, t: i64) -> Result<(i64, i64), Error> {
+        let (slot, Owned::Pair([mut a, mut b])) =
+            self.take_if(t, |o| matches!(o, Owned::Pair(_)))?
+        else {
+            return Err(invalid("expected pair owner"));
+        };
+        match (a.parked(), b.parked()) {
+            (Some(x), Some(y)) => {
+                if let Some(mut permits) =
+                    self.driver.try_ready_any(x, Some(y)).map_err(host_error)?
+                {
+                    a.permit(permits.take_left());
+                    b.permit(permits.take_right());
+                }
+            }
+            (Some(x), None) => {
+                if let Some(mut permits) = self.driver.try_ready_any(x, None).map_err(host_error)? {
+                    a.permit(permits.take_left());
+                }
+            }
+            (None, Some(y)) => {
+                if let Some(mut permits) = self.driver.try_ready_any(y, None).map_err(host_error)? {
+                    b.permit(permits.take_left());
+                }
+            }
+            (None, None) => {}
+        }
+        let mask = i64::from(a.ready()) | i64::from(b.ready()) << 1;
+        self.put(slot, t, Owned::Pair([a, b]));
+        Ok((mask, t))
+    }
+    fn pair_finish(&mut self, t: i64, right: i32) -> Result<i64, Error> {
+        let side = Self::side(right)?;
+        let (_, Owned::Pair([a, b])) =
+            self.take_if(t, |o| matches!(o,Owned::Pair(pair) if pair[side].ready()))?
+        else {
+            return Err(invalid("expected pair owner"));
+        };
+        let (winner, loser) = if side == 0 { (a, b) } else { (b, a) };
+        let c = winner.take(&mut self.driver)?;
+        self.insert(Owned::Winner(c, loser))
+    }
+    fn winner_completion(&self, t: i64) -> Result<(i64, i64, i64), Error> {
+        let Some((_, Owned::Winner(c, _))) = &self.entries[self.index(t)?] else {
+            return Err(invalid("expected winner owner"));
+        };
+        let (tag, value) = completion(*c);
+        Ok((tag, value, t))
+    }
+    fn winner_take_loser(&mut self, t: i64) -> Result<i64, Error> {
+        let (_, Owned::Winner(_, loser)) = self.take_if(t, |o| matches!(o, Owned::Winner(..)))?
+        else {
+            return Err(invalid("expected winner owner"));
+        };
+        self.insert(Owned::Op(loser))
+    }
+    fn op_advance(&mut self, t: i64) -> Result<(i64, i64), Error> {
+        let (slot, Owned::Op(a)) = self.take_if(t, |o| matches!(o, Owned::Op(_)))? else {
+            return Err(invalid("expected op owner"));
+        };
+        let (a, status) = a.advance(&mut self.driver);
+        self.put(slot, t, Owned::Op(a));
+        Ok((status, t))
+    }
+    fn op_observe(&mut self, t: i64) -> Result<(i32, i64), Error> {
+        let (slot, Owned::Op(mut a)) = self.take_if(t, |o| matches!(o, Owned::Op(_)))? else {
+            return Err(invalid("expected op owner"));
+        };
+        if let Some(p) = a.parked()
+            && let Some(mut permits) = self.driver.try_ready_any(p, None).map_err(host_error)?
+        {
+            a.permit(permits.take_left());
+        }
+        let ready = i32::from(a.ready());
+        self.put(slot, t, Owned::Op(a));
+        Ok((ready, t))
+    }
+    fn op_take(&mut self, t: i64) -> Result<(i64, i64), Error> {
+        let (_, Owned::Op(a)) = self.take_if(t, |o| matches!(o,Owned::Op(op) if op.ready()))?
+        else {
+            return Err(invalid("expected op owner"));
+        };
+        Ok(completion(a.take(&mut self.driver)?))
+    }
+    fn op_stop(&mut self, t: i64) -> Result<i64, Error> {
+        let (slot, Owned::Op(a)) = self.take_if(t, |o| matches!(o, Owned::Op(_)))? else {
+            return Err(invalid("expected op owner"));
+        };
+        let a = a.stop(&self.driver)?;
+        self.put(slot, t, Owned::Op(a));
+        Ok(t)
+    }
+    fn pair_stop(&mut self, t: i64, right: i32) -> Result<i64, Error> {
+        let side = Self::side(right)?;
+        let (slot, Owned::Pair([a, b])) = self.take_if(t, |o| matches!(o, Owned::Pair(_)))? else {
+            return Err(invalid("expected pair owner"));
+        };
+        let pair = if side == 0 {
+            [a.stop(&self.driver)?, b]
+        } else {
+            [a, b.stop(&self.driver)?]
+        };
+        self.put(slot, t, Owned::Pair(pair));
+        Ok(t)
+    }
+    fn pair_event(&self, t: i64, right: i32, release: bool) -> Result<(i64, i64), Error> {
+        let side = Self::side(right)?;
+        let Some((_, Owned::Pair(pair))) = &self.entries[self.index(t)?] else {
+            return Err(invalid("expected pair owner"));
+        };
+        Ok((pair[side].test_event(&self.driver, release)?, t))
+    }
+    fn op_event(&self, t: i64, release: bool) -> Result<(i64, i64), Error> {
+        let Some((_, Owned::Op(a))) = &self.entries[self.index(t)?] else {
+            return Err(invalid("expected op owner"));
+        };
+        Ok((a.test_event(&self.driver, release)?, t))
+    }
+    fn close(&mut self, p: i64) -> Result<(i64, i64), Error> {
+        self.check_pool(p)?;
+        if self.logical_count() != 0 {
+            return Ok((1, p));
+        }
+        self.driver.finish().map_err(host_error)?;
+        self.live = false;
+        Ok((0, 0))
+    }
+    fn finish(&self) -> Result<DriveReport, String> {
+        if self.live || self.logical_count() != 0 {
+            return Err("codrive owner/domain was not settled".into());
+        }
+        self.driver.finish().map_err(|e| format!("codrive {e:?}"))
+    }
+}
+
+pub(super) fn execute(artifact: &Artifact, fuel: u64) -> Result<(Value, DriveReport), String> {
+    if artifact.host != HostKind::CoDriveTest {
+        return Err("explicit codrive test capability required".into());
+    }
+    let mut config = Config::default();
+    config.consume_fuel(true);
+    let engine = Engine::new(&config);
+    let module = WasmiModule::new(&engine, artifact.wasm()).map_err(|e| e.to_string())?;
+    let mut store = Store::new(&engine, State::new());
+    store.set_fuel(fuel).map_err(|e| e.to_string())?;
+    let mut linker = Linker::<State>::new(&engine);
+    macro_rules! host {
+        ($name:literal,$f:expr) => {
+            linker
+                .func_wrap(CODRIVE_ABI, $name, $f)
+                .map_err(|e| e.to_string())?;
+        };
+    }
+    host!("pool_open", |mut c: Caller<'_, State>| c.data_mut().open());
+    host!("op_new", |mut c: Caller<'_, State>,
+                     p: i64,
+                     pending: i32,
+                     v: i64| c
+        .data_mut()
+        .new_op(p, pending, v));
+    host!("pair_make", |mut c: Caller<'_, State>, a: i64, b: i64| c
+        .data_mut()
+        .pair_make(a, b));
+    host!("pair_advance", |mut c: Caller<'_, State>,
+                           t: i64,
+                           r: i32| c
+        .data_mut()
+        .pair_advance(t, r));
+    host!("pair_observe", |mut c: Caller<'_, State>, t: i64| c
+        .data_mut()
+        .pair_observe(t));
+    host!("pair_finish", |mut c: Caller<'_, State>, t: i64, r: i32| c
+        .data_mut()
+        .pair_finish(t, r));
+    host!("winner_completion", |c: Caller<'_, State>, t: i64| c
+        .data()
+        .winner_completion(t));
+    host!("winner_take_loser", |mut c: Caller<'_, State>, t: i64| c
+        .data_mut()
+        .winner_take_loser(t));
+    host!("op_advance", |mut c: Caller<'_, State>, t: i64| c
+        .data_mut()
+        .op_advance(t));
+    host!("op_observe", |mut c: Caller<'_, State>, t: i64| c
+        .data_mut()
+        .op_observe(t));
+    host!("op_take", |mut c: Caller<'_, State>, t: i64| c
+        .data_mut()
+        .op_take(t));
+    host!("op_stop", |mut c: Caller<'_, State>, t: i64| c
+        .data_mut()
+        .op_stop(t));
+    host!("pool_close", |mut c: Caller<'_, State>, p: i64| c
+        .data_mut()
+        .close(p));
+    host!(
+        "test_pair_release",
+        |c: Caller<'_, State>, t: i64, r: i32| c.data().pair_event(t, r, true)
+    );
+    host!("pair_stop", |mut c: Caller<'_, State>, t: i64, r: i32| c
+        .data_mut()
+        .pair_stop(t, r));
+    host!(
+        "test_pair_terminal",
+        |c: Caller<'_, State>, t: i64, r: i32| c.data().pair_event(t, r, false)
+    );
+    host!("test_op_release", |c: Caller<'_, State>, t: i64| c
+        .data()
+        .op_event(t, true));
+    host!("test_op_terminal", |c: Caller<'_, State>, t: i64| c
+        .data()
+        .op_event(t, false));
+    let instance = linker
+        .instantiate_and_start(&mut store, &module)
+        .map_err(|e| e.to_string())?;
+    let result = instance
+        .get_typed_func::<(), i64>(&store, ENTRY)
+        .map_err(|e| e.to_string())?
+        .call(&mut store, ())
+        .map_err(|e| e.to_string())?;
+    Ok((Value::U64(result as u64), store.data().finish()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn refused_role_or_unready_selection_does_not_consume_owner() {
+        let mut s = State::new();
+        s.open();
+        let (_, a, _) = s.new_op(POOL, 0, 42).unwrap();
+        let (_, b, _) = s.new_op(POOL, 0, 7).unwrap();
+        assert!(s.pair_advance(a, 0).is_err());
+        assert!(s.winner_take_loser(b).is_err());
+        assert!(s.op_take(a).is_err());
+        let p = s.pair_make(a, b).unwrap();
+        assert!(s.op_advance(p).is_err());
+        assert!(s.pair_finish(p, 0).is_err());
+        assert_eq!(s.pair_advance(p, 0).unwrap().0, 1);
+        let w = s.pair_finish(p, 0).unwrap();
+        assert!(s.op_stop(w).is_err());
+        assert_eq!(s.winner_completion(w).unwrap().1, 42);
+        let r = s.winner_take_loser(w).unwrap();
+        assert_eq!(s.op_advance(r).unwrap().0, 1);
+        assert_eq!(s.op_take(r).unwrap(), (0, 7));
+        assert_eq!(s.close(POOL).unwrap(), (0, 0));
+        s.finish().unwrap();
+    }
+    #[test]
+    fn owner_roles_and_generation_are_checked_and_pool_cannot_hide_cold_residual() {
+        let mut s = State::new();
+        assert_eq!(s.open(), (0, POOL));
+        let (_, a, _) = s.new_op(POOL, 0, 42).unwrap();
+        let (_, b, _) = s.new_op(POOL, 1, 9).unwrap();
+        assert_eq!(s.new_op(POOL, 0, 0).unwrap(), (1, 1, POOL));
+        assert!(s.pair_make(a, a).is_err());
+        assert_eq!(s.close(POOL).unwrap(), (1, POOL));
+        let pair = s.pair_make(a, b).unwrap();
+        assert!(s.index(a).is_err() && s.index(b).is_err());
+        assert_eq!(s.pair_advance(pair, 0).unwrap(), (1, pair));
+        assert_eq!(s.pair_observe(pair).unwrap(), (1, pair));
+        let winner = s.pair_finish(pair, 0).unwrap();
+        assert!(s.index(pair).is_err());
+        assert_eq!(s.winner_completion(winner).unwrap(), (0, 42, winner));
+        assert_eq!(s.close(POOL).unwrap(), (1, POOL));
+        let residual = s.winner_take_loser(winner).unwrap();
+        assert!(s.index(winner).is_err());
+        assert_eq!(s.op_stop(residual).unwrap(), residual);
+        assert_eq!(s.op_take(residual).unwrap(), (1, 0));
+        assert_eq!(s.close(POOL).unwrap(), (0, 0));
+        let report = s.finish().unwrap();
+        assert_eq!(report.ready, 1);
+        assert_eq!(report.workers_started, 0);
+        assert_eq!(report.registrations, 0);
+    }
+    #[test]
+    fn real_parked_pair_observation_preserves_residual_and_requires_ack() {
+        let mut s = State::new();
+        s.open();
+        let (_, a, _) = s.new_op(POOL, 1, 21).unwrap();
+        let (_, b, _) = s.new_op(POOL, 1, 42).unwrap();
+        let pair = s.pair_make(a, b).unwrap();
+        assert_eq!(s.pair_advance(pair, 0).unwrap().0, 2);
+        assert_eq!(s.pair_advance(pair, 1).unwrap().0, 2);
+        assert_eq!(s.pair_observe(pair).unwrap().0, 0);
+        s.pair_event(pair, 1, true).unwrap();
+        assert_eq!(s.pair_observe(pair).unwrap().0, 2);
+        let w = s.pair_finish(pair, 1).unwrap();
+        assert_eq!(s.winner_completion(w).unwrap().1, 42);
+        let residual = s.winner_take_loser(w).unwrap();
+        s.op_stop(residual).unwrap();
+        assert_eq!(s.close(POOL).unwrap(), (1, POOL));
+        s.op_event(residual, false).unwrap();
+        assert_eq!(s.op_observe(residual).unwrap().0, 1);
+        assert_eq!(s.op_take(residual).unwrap(), (1, 0));
+        s.close(POOL).unwrap();
+        let report = s.finish().unwrap();
+        assert_eq!(report.workers_started, 2);
+        assert_eq!(report.stop_requests, 1);
+        assert_eq!(report.resumes, 2);
+        assert_eq!(report.settled, 2);
+        assert_eq!(report.registrations, 0);
+    }
+}

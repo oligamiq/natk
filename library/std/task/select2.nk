@@ -1,0 +1,28 @@
+// Ordinary, explicitly owned, fixed-two test-provider selection step.
+// NeedWait means neither branch has a confirmed completion. The caller owns
+// the pair; no busy poll, wait or cancellation is hidden in this function.
+use std::task::test::TestPair;
+use std::task::test::TestWinner;
+use std::task::test::advance_pair;
+use std::task::test::observe_pair;
+use std::task::test::finish_pair;
+#[noncopy]
+pub enum SelectStep{Left(TestWinner),Right(TestWinner),NeedWait(TestPair),Refused(TestPair)}
+
+pub fn select2_step(p:TestPair)->SelectStep{
+    let mut pair:TestPair=p;
+    let left:u64=advance_pair(&mut pair,false);
+    if left==1{return SelectStep::Left(finish_pair(pair,false));}
+    if left==3{return SelectStep::Refused(pair);}
+    // An already parked left may have a confirmed completion (including
+    // an owner supplied pre-advanced). Observe before starting cold right.
+    let before:u64=observe_pair(&mut pair);
+    if (before&1)==1{return SelectStep::Left(finish_pair(pair,false));}
+    if (before&2)==2{return SelectStep::Right(finish_pair(pair,true));}
+    let right:u64=advance_pair(&mut pair,true);
+    let mask:u64=observe_pair(&mut pair);
+    if (mask&1)==1{return SelectStep::Left(finish_pair(pair,false));}
+    if (mask&2)==2{return SelectStep::Right(finish_pair(pair,true));}
+    if right==3{return SelectStep::Refused(pair);}
+    return SelectStep::NeedWait(pair);
+}

@@ -1,0 +1,50 @@
+// Explicit bounded test-operation host capability, not ambient I/O.
+// No async wait, executor, or universal Future type is provided by this module.
+pub resource TestPool;
+pub resource TestOp;
+pub resource TestPair;
+pub resource TestWinner;
+#[noncopy]pub enum PoolResult{Ok(TestPool),Err(u64)}
+#[noncopy]pub enum OpResult{Ok(TestOp),Err(u64)}
+#[noncopy]pub enum Closing{Closed,Busy(TestPool)}
+pub enum Completion{Value(u64),Cancelled,HostFailure}
+
+#[host(pool_open)]extern fn open_host()->PoolResult;
+#[host(op_new)]extern fn new_host(p:&mut TestPool,pending:bool,value:u64)->OpResult;
+#[host(pair_make)]extern fn pair_host(a:TestOp,b:TestOp)->TestPair;
+#[host(pair_advance)]extern fn advance_pair_host(p:&mut TestPair,right:bool)->u64;
+#[host(pair_observe)]extern fn observe_pair_host(p:&mut TestPair)->u64;
+#[host(pair_finish)]extern fn finish_pair_host(p:TestPair,right:bool)->TestWinner;
+#[host(winner_completion)]extern fn winner_host(w:&TestWinner)->Completion;
+#[host(winner_take_loser)]extern fn loser_host(w:TestWinner)->TestOp;
+#[host(op_advance)]extern fn advance_op_host(o:&mut TestOp)->u64;
+#[host(op_observe)]extern fn observe_op_host(o:&mut TestOp)->bool;
+#[host(op_take)]extern fn take_op_host(o:TestOp)->Completion;
+#[host(op_stop)]extern fn stop_op_host(o:&mut TestOp);
+#[host(pool_close)]extern fn close_host(p:TestPool)->Closing;
+#[host(test_pair_release)]extern fn release_pair_host(p:&mut TestPair,right:bool)->u64;
+#[host(test_op_release)]extern fn release_op_host(o:&mut TestOp)->u64;
+#[host(test_op_terminal)]extern fn terminal_op_host(o:&mut TestOp)->u64;
+#[host(pair_stop)]extern fn stop_pair_host(p:&mut TestPair,right:bool);
+#[host(test_pair_terminal)]extern fn terminal_pair_host(p:&mut TestPair,right:bool)->u64;
+
+pub fn open()->PoolResult{return open_host();}
+pub fn create(p:&mut TestPool,pending:bool,value:u64)->OpResult{return new_host(&mut p,pending,value);}
+pub fn pair(a:TestOp,b:TestOp)->TestPair{return pair_host(a,b);}
+pub fn advance_pair(p:&mut TestPair,right:bool)->u64{return advance_pair_host(&mut p,right);}
+pub fn observe_pair(p:&mut TestPair)->u64{return observe_pair_host(&mut p);}
+pub fn finish_pair(p:TestPair,right:bool)->TestWinner{return finish_pair_host(p,right);}
+pub fn winner(w:&TestWinner)->Completion{return winner_host(&w);}
+pub fn residual(w:TestWinner)->TestOp{return loser_host(w);}
+pub fn advance(o:&mut TestOp)->u64{return advance_op_host(&mut o);}
+pub fn observe(o:&mut TestOp)->bool{return observe_op_host(&mut o);}
+pub fn take(o:TestOp)->Completion{return take_op_host(o);}
+pub fn stop(o:&mut TestOp){stop_op_host(&mut o);}
+pub fn close(p:TestPool)->Closing{return close_host(p);}
+pub fn stop_side(p:&mut TestPair,right:bool){stop_pair_host(&mut p,right);}
+// These deterministic fixture controls release/observe actual host worker
+// terminal acknowledgements; they are not a generic source await primitive.
+pub fn test_release_pair(p:&mut TestPair,right:bool)->u64{return release_pair_host(&mut p,right);}
+pub fn test_release(o:&mut TestOp)->u64{return release_op_host(&mut o);}
+pub fn test_terminal(o:&mut TestOp)->u64{return terminal_op_host(&mut o);}
+pub fn test_terminal_pair(p:&mut TestPair,right:bool)->u64{return terminal_pair_host(&mut p,right);}
