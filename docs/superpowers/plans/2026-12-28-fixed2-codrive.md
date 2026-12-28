@@ -248,4 +248,15 @@ problem, not license to force extra frame/yield; design separate.
 - [x] Actual GREEN five test groups incl pure nested/multiple/temp/dead,
   real worker accounting and raw reload; no generalized MustSettle claim.
 - [x] Independent actual review/full regression/exact native fixedpoint/push.
-- [ ] Separate Natk-written bootstrap actual RED before parity change.
+- [x] Separate Natk-written bootstrap actual RED before parity change (R25b).
+
+### R25b Natk-written bootstrap in-flight ownership parity
+
+- [x] Actual stage1 RED accepted owner before later early `?` (U64(0)
+  successful publication), independent of fixed Rust stage0.
+- [x] Same ownership boundary in recursive Natk expression emitter,
+  carried inherited in-flight flag through all expression paths;
+  existing loan rows unchanged; public statement-boundary wrapper reset.
+- [x] Actual stage1 GREEN rejects six loss shapes/no output and publishes
+  executable legal controls (5 cases); no native Co-Drive parity claim.
+- [x] Independent actual review/full regression/exact native fixedpoint/push.

@@ -2348,3 +2348,67 @@ fn selfhost_statement_proofs_require_actual_retained_range_and_check_sibling_bod
         assert!(bytes.is_none());
     }
 }
+// Append to natk-core/tests/bootstrap_bundle.rs; run actual RED first.
+#[test]
+fn selfhost_inflight_value_owner_cannot_disappear_on_try_exit() {
+    const PREFIX: &str = r#"
+#[try(Good,Bad)]enum R{Good(u64),Bad(u64)}
+#[noncopy]enum Owner{Held(u64)}
+fn fail()->R{return R::Bad(9);}
+fn make(n:u64)->Owner{return Owner::Held(n);}
+fn take_owner(o:Owner)->u64{match o{Owner::Held(v)=>{return v;},}}
+fn sink(o:Owner,n:u64)->R{return R::Good(take_owner(o)+n);}
+fn sink2(a:Owner,b:Owner,n:u64)->R{return R::Good(take_owner(a)+take_owner(b)+n);}
+fn sum(a:u64,b:u64)->u64{return a+b;}
+fn id(n:u64)->u64{return n;}
+fn main()->u64{match route(){R::Good(n)=>{return n;},R::Bad(n)=>{return n+100;},}}
+"#;
+    let a = compiler();
+    for body in [
+        "let o:Owner=make(1);return sink(o,fail()?);",
+        "return sink(make(1),fail()?);",
+        "let o:Owner=make(1);return sink(o,id(fail()?));",
+        "let o:Owner=make(1);return sink(o,sum(take_owner(make(2)),fail()?));",
+        "let a:Owner=make(1);let b:Owner=make(2);return sink2(a,b,fail()?);",
+        "let o:Owner=make(1);if false{return sink(o,fail()?);}else{return sink(o,5);}",
+    ] {
+        let source = format!("{PREFIX}\nfn route()->R{{{body}}}");
+        // Compare directly to stage1's actual compile/publish result;
+        // stage0 is not the implementation under test.
+        let (status, bytes) = output(&a, framed(&source, &[]));
+        assert_ne!(status, Value::U64(0), "stage1 accepted {body}");
+        assert!(
+            bytes.is_none(),
+            "stage1 published invalid owner path: {body}"
+        );
+    }
+    for (body, want) in [
+        (
+            "let o:Owner=make(1);return sink(o,id(sum(take_owner(make(2)),5)));",
+            8,
+        ),
+        (
+            "let a:Owner=make(1);let b:Owner=make(2);return sink2(a,b,id(5));",
+            8,
+        ),
+        (
+            "let o:Owner=make(1);let n:u64=take_owner(o);return R::Good(n+fail()?);",
+            109,
+        ),
+        ("let n:u64=fail()?;return sink(make(1),n);", 109),
+        (
+            "let o:Owner=make(1);match fail(){R::Good(n)=>{return sink(o,n);},R::Bad(n)=>{return R::Bad(take_owner(o)+n);},}",
+            110,
+        ),
+    ] {
+        let source = format!("{PREFIX}\nfn route()->R{{{body}}}");
+        let (status, bytes) = output(&a, framed(&source, &[]));
+        assert_eq!(status, Value::U64(0), "{body}");
+        let artifact = natk_core::load_bootstrap_artifact(bytes.unwrap()).unwrap();
+        assert_eq!(
+            execute(&artifact, 100_000).unwrap(),
+            Value::U64(want),
+            "{body}"
+        );
+    }
+}

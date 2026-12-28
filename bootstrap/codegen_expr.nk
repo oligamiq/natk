@@ -140,8 +140,11 @@ fn emit_zero(out:&mut Block,n:u64)->bool{
     let mut i:u64=0;while i<n{if !i64_const(&mut out,0){return false;}i=i+1;}return true;
 }
 pub fn emit_span(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,decls:&mut Block,out:&mut Block,owner:u64,base:u64,start:u64,a:u64,b:u64,expected:u64,ordinary:bool)->bool{
+    return emit_span_inflight(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,a,b,expected,ordinary,false);
+}
+fn emit_span_inflight(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,decls:&mut Block,out:&mut Block,owner:u64,base:u64,start:u64,a:u64,b:u64,expected:u64,ordinary:bool,inflight:bool)->bool{
     match expression(&s,a,1,b){
-        Parse::Ok(n)=>{if n.start!=a||n.end!=b{return false;}return emit_expr(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n,expected,ordinary);},
+        Parse::Ok(n)=>{if n.start!=a||n.end!=b{return false;}return emit_expr_inflight(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n,expected,ordinary,inflight);},
         Parse::Err(e)=>{return false;},
     }
 }
@@ -156,7 +159,11 @@ fn nth_arg(s:&Input,start:u64,end:u64,index:u64)->Parse{
     }
     return Parse::Err(Span{start:pos,end:pos});
 }
-fn emit_callable(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,decls:&mut Block,out:&mut Block,owner:u64,base:u64,start:u64,n:ExprNode,f:u64,ordinary:bool)->bool{
+fn emit_callable(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,decls:&mut Block,out:&mut Block,owner:u64,base:u64,start:u64,n:ExprNode,f:u64,ordinary:bool,inflight:bool)->bool{
+    // Immutable inherited bit belongs to the caller's operand stack.
+    // Each nested call gets its own lexical pending flag and cannot clear
+    // this call's earlier by-value transfers before the actual Call.
+    let mut pending_owner:bool=inflight;
     let mut i:u64=0;let mut pos:u64=n.right_start;
     while i<n.arity{
         let p:u64=parameter_at(&sigs,f,i);
@@ -164,7 +171,8 @@ fn emit_callable(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut B
         match expression(&s,pos,1,n.right_end){
             Parse::Ok(arg)=>{
                 if mode==0{
-                    if !emit_expr(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,arg,pty,ordinary){return false;}
+                    if !emit_expr_inflight(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,arg,pty,ordinary,pending_owner){return false;}
+                    if type_noncopy(&layout,pty){pending_owner=true;}
                 }else{
                     let row:u64=reference_row(&s,&locals,arg,pty,mode);
                     if row==missing(){return false;}
@@ -445,6 +453,9 @@ pub fn ordinary_known_scalar_span(s:&Input,symbols:&Block,layout:&Block,sigs:&Bl
     return ScalarConstant{ty:v.ty,value:v.value};
 }
 pub fn emit_expr(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,decls:&mut Block,out:&mut Block,owner:u64,base:u64,start:u64,n:ExprNode,expected:u64,ordinary:bool)->bool{
+    return emit_expr_inflight(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n,expected,ordinary,false);
+}
+fn emit_expr_inflight(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,decls:&mut Block,out:&mut Block,owner:u64,base:u64,start:u64,n:ExprNode,expected:u64,ordinary:bool,inflight:bool)->bool{
     let t:CheckResult=typed(&s,&symbols,&layout,&sigs,&locals,owner,n,expected);
     if t.code!=0{return false;}
     let ty:u64=t.value;
@@ -458,16 +469,16 @@ pub fn emit_expr(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut B
             // Never use constant evaluation instead of ordinary lowering.
             // A strict scalar tree or zero-argument closed return cannot
             // change lexical owners. The fresh suffix has no external refs.
-            if !emit_expr_raw(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n,ty,ordinary){return false;}
+            if !emit_expr_raw(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n,ty,ordinary,inflight){return false;}
             match truncate(&mut out,before_code){Status::Ok=>{},Status::Err(e)=>{return false;},}
             match truncate(&mut decls,before_decls){Status::Ok=>{},Status::Err(e)=>{return false;},}
             if ty==1{return i64_const(&mut out,candidate.value);}
             return i32_const(&mut out,candidate.value);
         }
     }
-    return emit_expr_raw(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n,ty,ordinary);
+    return emit_expr_raw(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n,ty,ordinary,inflight);
 }
-fn emit_expr_raw(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,decls:&mut Block,out:&mut Block,owner:u64,base:u64,start:u64,n:ExprNode,ty:u64,ordinary:bool)->bool{
+fn emit_expr_raw(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,decls:&mut Block,out:&mut Block,owner:u64,base:u64,start:u64,n:ExprNode,ty:u64,ordinary:bool,inflight:bool)->bool{
     let sc:u64=scope(&sigs,owner);
     if n.kind==1{return i64_const(&mut out,number_value(&s,n.start,n.end).value);}
     if n.kind==2{
@@ -492,17 +503,17 @@ fn emit_expr_raw(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut B
         let index:u64=local_index(&locals,row);
         return load(&layout,&mut out,index,ty);
     }
-    if n.kind==6{return emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n.left_start,n.left_end,ty,ordinary);}
+    if n.kind==6{return emit_span_inflight(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n.left_start,n.left_end,ty,ordinary,inflight);}
     if n.kind==7{
         if n.op==1001{
             let f:u64=awaited_function(&s,&symbols,&sigs,&locals,owner,n);
             if f==missing(){return false;}
             match grouped_expression(&s,n.left_start,n.left_end){
-                Parse::Ok(call)=>{return emit_callable(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,call,f,ordinary);},
+                Parse::Ok(call)=>{return emit_callable(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,call,f,ordinary,inflight);},
                 Parse::Err(e)=>{return false;},
             }
         }
-        if !emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n.left_start,n.left_end,ty,ordinary){return false;}
+        if !emit_span_inflight(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n.left_start,n.left_end,ty,ordinary,inflight){return false;}
         if n.op==45{return byte(&mut out,80)&&byte(&mut out,69)&&emit_check_trap(&mut out,ordinary,1,n.start,n.end)&&i64_const(&mut out,0);}
         if ty==2&&n.op==33{return byte(&mut out,69);}
         if ty==1&&(n.op==33||n.op==126){return i64_const(&mut out,missing())&&byte(&mut out,133);}
@@ -511,11 +522,11 @@ fn emit_expr_raw(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut B
     if n.kind==8{
         if short(n.op){
             if !conditional_owners_ok(&locals){return false;}
-            if !emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n.left_start,n.left_end,2,ordinary)||!byte(&mut out,4)||!byte(&mut out,127){return false;}
+            if !emit_span_inflight(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n.left_start,n.left_end,2,ordinary,inflight)||!byte(&mut out,4)||!byte(&mut out,127){return false;}
             if n.op==9766{
-                if !emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n.right_start,n.right_end,2,ordinary)||!byte(&mut out,5)||!i32_const(&mut out,0){return false;}
+                if !emit_span_inflight(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n.right_start,n.right_end,2,ordinary,inflight)||!byte(&mut out,5)||!i32_const(&mut out,0){return false;}
             }else{
-                if !i32_const(&mut out,1)||!byte(&mut out,5)||!emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n.right_start,n.right_end,2,ordinary){return false;}
+                if !i32_const(&mut out,1)||!byte(&mut out,5)||!emit_span_inflight(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n.right_start,n.right_end,2,ordinary,inflight){return false;}
             }
             return byte(&mut out,11);
         }
@@ -525,7 +536,7 @@ fn emit_expr_raw(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut B
             let b:CheckResult=known_span(&s,&symbols,&layout,&sigs,&locals,owner,n.right_start,n.right_end);
             if a.code!=0||b.code!=0{return false;}op_ty=a.value;if op_ty==0{op_ty=b.value;}
         }
-        if !emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n.left_start,n.left_end,op_ty,ordinary)||!emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n.right_start,n.right_end,op_ty,ordinary){return false;}
+        if !emit_span_inflight(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n.left_start,n.left_end,op_ty,ordinary,inflight)||!emit_span_inflight(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n.right_start,n.right_end,op_ty,ordinary,inflight){return false;}
         if n.op==43||n.op==45||n.op==42{
             let a:u64=fresh(&layout,&mut decls,base,start,1);let b:u64=fresh(&layout,&mut decls,base,start,1);
             return a!=missing()&&b!=missing()&&checked_arithmetic_marked(&mut out,n.op,a,b,ordinary,n.start,n.end);
@@ -533,7 +544,7 @@ fn emit_expr_raw(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut B
         let op:u64=op_code(n.op,op_ty);return op!=0&&byte(&mut out,op);
     }
     if n.kind==10{
-        if !emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n.left_start,n.left_end,4,ordinary)||!emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n.right_start,n.right_end,1,ordinary){return false;}
+        if !emit_span_inflight(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n.left_start,n.left_end,4,ordinary,inflight)||!emit_span_inflight(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n.right_start,n.right_end,1,ordinary,inflight){return false;}
         let str:u64=fresh(&layout,&mut decls,base,start,4);let idx:u64=fresh(&layout,&mut decls,base,start,1);
         if str==missing()||idx==missing()||!local_set(&mut out,idx)||!store(&layout,&mut out,str,4){return false;}
         if !local_get(&mut out,idx)||!local_get(&mut out,str)||!byte(&mut out,90)||!emit_check_trap(&mut out,ordinary,2,n.start,n.end){return false;}
@@ -552,7 +563,7 @@ fn emit_expr_raw(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut B
                 let index:u64=local_index(&locals,row);
                 return index!=missing()&&local_get(&mut out,index+ordinal);
             }
-            if !emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n.left_start,n.left_end,a.value,ordinary){return false;}
+            if !emit_span_inflight(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n.left_start,n.left_end,a.value,ordinary,inflight){return false;}
             let idx:u64=fresh(&layout,&mut decls,base,start,a.value);
             return idx!=missing()&&store(&layout,&mut out,idx,a.value)&&local_get(&mut out,idx+ordinal);
         }
@@ -561,7 +572,7 @@ fn emit_expr_raw(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut B
             let index:u64=local_index(&locals,row);
             return index!=missing()&&local_get(&mut out,index+1);
         }
-        return emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n.left_start,n.left_end,4,ordinary)&&byte(&mut out,26)&&byte(&mut out,26);
+        return emit_span_inflight(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n.left_start,n.left_end,4,ordinary,inflight)&&byte(&mut out,26)&&byte(&mut out,26);
     }
     if n.kind==13{
         let idx:u64=fresh(&layout,&mut decls,base,start,ty);
@@ -574,7 +585,7 @@ fn emit_expr_raw(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut B
             let colon:Token=next(&s,p.end);
             match expression(&s,token_span(colon).end,1,n.right_end){
                 Parse::Ok(a)=>{
-                    if !emit_expr(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,a,1,ordinary)||!local_set(&mut out,idx+ordinal){return false;}
+                    if !emit_expr_inflight(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,a,1,ordinary,inflight)||!local_set(&mut out,idx+ordinal){return false;}
                     let sep:Token=next(&s,a.end);at=token_span(sep).end;
                 },
                 Parse::Err(e)=>{return false;},
@@ -595,7 +606,7 @@ fn emit_expr_raw(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut B
             if !i64_const(&mut out,tag){return false;}
             if v.payload!=3{
                 match nth_arg(&s,n.right_start,n.right_end,0){
-                    Parse::Ok(arg)=>{if !emit_expr(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,arg,v.payload,ordinary){return false;}},
+                    Parse::Ok(arg)=>{if !emit_expr_inflight(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,arg,v.payload,ordinary,inflight){return false;}},
                     Parse::Err(e)=>{return false;},
                 }
             }
@@ -603,12 +614,12 @@ fn emit_expr_raw(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut B
         }
         let f:u64=function_at(&s,&symbols,&sigs,&locals,owner,n.left_start,n.left_end);
         if f==missing(){return false;}
-        return emit_callable(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n,f,ordinary);
+        return emit_callable(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n,f,ordinary,inflight);
     }
     if n.kind==12{
         let a:CheckResult=known_span(&s,&symbols,&layout,&sigs,&locals,owner,n.left_start,n.left_end);
         if a.code!=0{return false;}
-        if !emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n.left_start,n.left_end,a.value,ordinary)||no_live_owned(&locals).code!=0{return false;}
+        if !emit_span_inflight(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n.left_start,n.left_end,a.value,ordinary,inflight)||inflight||no_live_owned(&locals).code!=0{return false;}
         let idx:u64=fresh(&layout,&mut decls,base,start,a.value);
         let err:u64=try_residual(&layout,a.value);
         if idx==missing()||!store(&layout,&mut out,idx,a.value)||!local_get(&mut out,idx)||!i64_const(&mut out,err)||!byte(&mut out,81)||!byte(&mut out,4)||!byte(&mut out,64){return false;}

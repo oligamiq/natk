@@ -3250,3 +3250,19 @@ paths (stop0, resume1, settle1). This is a foundational ownership-safety
 slice, not a generalized structural MustSettle implementation. The
 Natk-written bootstrap emitter's equivalent path requires independent
 actual parity verification; no native parity claim is implied.
+
+### Natk-written bootstrap expression ownership parity (R25b)
+
+An actual stage1 compiler run on the same pure nominal owner case
+previously accepted `sink(owner, fail()?)` and returned successful
+publication despite the lost owner. The Natk-written emitter now carries
+an inherited in-flight owner flag through every recursive expression
+emission, including checked trial emission before folding; evaluating a
+by-value nonCopy operand sets the local pending flag for later operands.
+Nested calls retain the enclosing flag, and actual Try propagation rejects
+it before emitting Return. External statement-boundary wrappers begin with
+no prior operand. Existing named loan rows and ordinary owner scope
+checks remain separate. Actual stage1 rejects the six loss shapes without
+artifact and publishes/executably evaluates five legal control paths.
+This is parity for the supported pure nominal expression subset only;
+Co-Drive native task graph and structural MustSettle remain separate.
