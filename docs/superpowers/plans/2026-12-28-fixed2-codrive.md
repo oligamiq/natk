@@ -129,3 +129,20 @@ problem, not license to force extra frame/yield; design separate.
 - [x] Independent review identified false-negative dispatch for supported
   terminal match Pending arm followed by ordinary named tail suffix; RED
   then exact graph selection fix, dynamic two waits / known zero graph.
+
+### R17 bounded terminal alternative regions
+
+- [x] RED root/helper terminal async choice and resumed caller branch
+  liveness; actual nominal payload, known dead source checks.
+- [x] Actual terminal conditional/exhaustive nominal alternatives, exact
+  independent scope/frame ownership, scratch-only proven-dead graph and
+  branch-demand liveness. Preserve canonical one-Pending Ready join and
+  exact finite owner facts through R16 mixed Pending suffix.
+- [x] Focused lib/raw/source, strict clippy and actual final byte CLI:
+  root3062B/helper3078B single wait, known2643B zero graph, two waits4062B.
+- [x] Independent review, full regression, exact native fixedpoint, push.
+- [x] Normative v0.1.39 inventory of fairness, parent stop/MustSettle/timeouts,
+  actual native selfhost and WASI gaps (docs/superpowers/plans/2026-12-28-codrive-remaining-spec-inventory.md).
+- [x] Independent audit no accepted miscompile; targeted legacy dispatch
+  false-negative canonical Pending→terminal resumed branch RED/GREEN.
+  Exact first-edge union and later branch-local lane schemas asserted.

@@ -2893,3 +2893,52 @@ helper as a legacy tail chain. The actual two-suspension branch returns2126
 that entire arm's graph after checking its source, returns1049 with zero
 registration/resume and hard state proofs Verified. No arbitrary branch
 shape is admitted by this targeted expansion.
+
+### Terminal branch-specific async graph
+
+R17 supports actual terminal `if { ... } else { ... }` and exhaustive
+nominal `match` alternatives in root or nested bounded graph regions. Each
+alternative is a separately checked typed terminating source region with
+independent lexical scopes, owner obligations and exact detached ancestor
+continuations. Conditions/scrutinees are evaluated once; actual payload
+owners transfer into the selected pattern. Statically known Bool or
+nominal tag may exclude an unreachable branch from the published graph
+only after separately checking that branch in a scratch graph. No source
+owner/type error is excused by reachability. The existing canonical
+one-direct Pending match retains the R14 common Ready join and precise R15
+finite pre-await owner fact path, including R16's direct-then-named/tail
+Pending suffix; general branch paths conservatively restart unknown host
+facts and can duplicate the bounded outer continuation. Scope-specific
+branch liveness unions potential lexical copy demands before earlier
+suspension, removes newly bound/shadowed branch names and captures all
+live owners. A subsequent actual branch suspension captures its own
+selected suffix, without hidden storage or fabricated Ready yield.
+
+Actual dynamic terminal root direct-vs-named branch3062B, nested helper
+3078B; Left wake gives1042 for direct or1049 for named, exactly one actual
+registration/resume/stop, two settled. Both actual nonCopy nominal payload
+tags returned by ordinary dynamic source are exercised. Compile-known
+branch with statically dead named wait emits2643B/no graph or resume,
+result1042/zero workers/registration/resume, all hard state proofs
+Verified and annotations byte-identical. Two actual sequential awaits
+with terminal alternative after first, distinct mutable Copy biases
+live on opposing branches, actual4062B, results2122/2130 with left/right
+wakes, two registrations/resumes/stop and four settled; raw equals source.
+Dead invalid owner and return type are rejected. The R16 prior known
+Ready terminal Pending-tail test remains hard-proven/no graph.
+
+Bounded terminal branch support, not general nonterminal branch joins,
+loops, expression-level suspended control, unbounded recursion, or
+production scheduler. Eight expanded source sites/actual edges and bounded
+compile expansion remain in force.
+
+In the two-branch fixture, the first actual edge takes pair + i32 guard +
+three i64 values (both potential biases and pool). Every later potential
+edge takes exactly four i64 params (pair, selected bias, first result,
+pool), with no unneeded opposite bias. A canonical Pending arm that
+resumes into a terminal conditional without a second await now also routes
+the graph correctly; real right wake gives1102/1110 depending on resumed
+flag, exactly one actual resume. Its compile-known cold Ready proof removes
+the entire graph, result1042/zero resume. This targeted dispatch correction
+preserves the canonical finite fact path rather than broadening arbitrary
+unsupported source control.

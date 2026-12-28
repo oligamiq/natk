@@ -122,37 +122,121 @@ fn tail_site<'a, 'src>(
     };
     Some((at, callee.as_ref(), arguments.as_slice()))
 }
-fn named_targets<'src>(
-    f: &Function<'src>,
+fn block_sites<'src>(
+    block: &Block<'src>,
     authority: &str,
     functions: &HashMap<&'src str, &Function<'src>>,
-) -> Vec<&'src str> {
-    let mut targets = vec![];
-    for s in &f.body.value.statements {
-        let Statement::Let { value, .. } = &s.value else {
-            continue;
-        };
-        let Some(v) = awaited_operand(value) else {
-            continue;
+    targets: &mut Vec<&'src str>,
+) -> usize {
+    fn site<'src>(
+        e: &Spanned<Expr<'src>>,
+        authority: &str,
+        functions: &HashMap<&'src str, &Function<'src>>,
+        targets: &mut Vec<&'src str>,
+    ) -> usize {
+        let Some(v) = awaited_operand(e) else {
+            return 0;
         };
         let Expr::Call { callee, .. } = &v.value else {
-            continue;
+            return 0;
         };
-        if let Expr::Name(n) = callee.value
-            && n != authority
-            && functions.get(n).is_some_and(|h| h.is_async)
-        {
+        let Expr::Name(n) = callee.value else {
+            return 0;
+        };
+        if n == authority {
+            return 1;
+        }
+        if functions.get(n).is_some_and(|h| h.is_async) {
             targets.push(n);
+            return 1;
+        }
+        0
+    }
+    let mut count = 0;
+    for s in &block.statements {
+        count += match &s.value {
+            Statement::Let { value, .. } | Statement::Return(Some(value)) => {
+                site(value, authority, functions, targets)
+            }
+            Statement::If {
+                then_block,
+                otherwise,
+                ..
+            } => {
+                let a = block_sites(&then_block.value, authority, functions, targets);
+                let b = otherwise
+                    .as_ref()
+                    .and_then(|o| {
+                        if let Statement::Block(b) = &o.value {
+                            Some(block_sites(&b.value, authority, functions, targets))
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
+                a + b
+            }
+            Statement::Match { arms, .. } => arms
+                .iter()
+                .map(|a| block_sites(&a.value.body.value, authority, functions, targets))
+                .sum(),
+            Statement::Block(b) => block_sites(&b.value, authority, functions, targets),
+            _ => 0,
+        };
+    }
+    if let Some(tail) = block.tail.as_deref() {
+        count += site(tail, authority, functions, targets);
+    }
+    count
+}
+fn terminal_branch<'a, 'src>(
+    statements: &'a [Spanned<Statement<'src>>],
+    tail: Option<&Spanned<Expr<'src>>>,
+) -> Option<(&'a Spanned<Statement<'src>>, &'a [Spanned<Statement<'src>>])> {
+    if tail.is_some() {
+        return None;
+    }
+    let (last, prefix) = statements.split_last()?;
+    matches!(last.value, Statement::If { .. } | Statement::Match { .. }).then_some((last, prefix))
+}
+// Keep the original one-Pending-arm match implementation for its common
+// Ready join and precise finite host facts. General terminal matches use
+// ordinary region recursion instead.
+fn canonical_match<'src>(
+    s: &Spanned<Statement<'src>>,
+    authority: &str,
+    functions: &HashMap<&'src str, &Function<'src>>,
+) -> bool {
+    let Statement::Match { arms, .. } = &s.value else {
+        return false;
+    };
+    let mut direct = 0;
+    for arm in arms {
+        let b = &arm.value.body.value;
+        let mut targets = vec![];
+        let sites = block_sites(b, authority, functions, &mut targets);
+        if let Some((at, _, _)) = boundary(b, authority) {
+            // A canonical single Pending arm may itself continue through
+            // further mixed/named/tail regions after its first *direct*
+            // edge (R16). Keep finite incoming owner facts at the select
+            // dispatch. Only its pre-edge prefix must be straight-line.
+            if b.statements[..at].iter().any(|s| {
+                !matches!(
+                    s.value,
+                    Statement::Let { .. } | Statement::Assign { .. } | Statement::Expr(_)
+                ) || matches!(&s.value,Statement::Let{value,..} if awaited_operand(value).is_some())
+            }) {
+                return false;
+            }
+            direct += 1;
+        } else if !targets.is_empty()
+            || sites != 0
+            || terminal_branch(&b.statements, b.tail.as_deref()).is_some()
+        {
+            return false;
         }
     }
-    if let Some((_, callee, _)) = tail_site(&f.body.value.statements, f.body.value.tail.as_deref())
-        && let Expr::Name(n) = callee.value
-        && n != authority
-        && functions.get(n).is_some_and(|h| h.is_async)
-    {
-        targets.push(n);
-    }
-    targets
+    direct == 1
 }
 /// Traverse actual reachable tail forwarding to detect mixed/non-tail
 /// graph need. Pure direct and pure tail-only R11/R12 remain separate.
@@ -168,25 +252,29 @@ pub(in crate::compiler) fn graph_needed<'src>(
             continue;
         }
         let named = named_count(&f.body.value, authority, functions);
-        let targets = named_targets(f, authority, functions);
+        let mut targets = vec![];
+        let sites = block_sites(&f.body.value, authority, functions, &mut targets);
         let direct = next_direct(&f.body.value.statements, authority).is_some();
         let tail_named = targets.len() > named;
-        // A supported terminal match may directly await its owned pair
-        // and then continue through another ordinary named region. This
-        // requires the same graph routing as a straight-line mixed body.
-        let mixed_terminal_arm = f.body.value.tail.is_none()
-            && f.body.value.statements.last().is_some_and(|s| {
-                let Statement::Match { arms,.. }=&s.value else { return false; };
-                arms.iter().any(|arm| {
-                    let b=&arm.value.body.value;
-                    next_direct(&b.statements, authority).is_some()
-                    && (named_count(b,authority,functions)>0
-                        || tail_site(&b.statements,b.tail.as_deref()).is_some_and(|(_,callee,_)| {
-                            matches!(callee.value,Expr::Name(n) if n!=authority && functions.get(n).is_some_and(|h|h.is_async))
-                        }))
-                })
+        let branching = terminal_branch(&f.body.value.statements, f.body.value.tail.as_deref())
+            .is_some_and(|(last, _)| {
+                let terminal_after_pair = match &last.value {
+                    Statement::Match { arms, .. } => arms.iter().any(|arm| {
+                        let b = &arm.value.body.value;
+                        next_direct(&b.statements, authority).is_some_and(|(at, _, _)| {
+                            terminal_branch(&b.statements[at + 1..], b.tail.as_deref()).is_some()
+                        })
+                    }),
+                    _ => false,
+                };
+                sites > 0
+                    && (!canonical_match(last, authority, functions)
+                        || direct
+                        || named > 0
+                        || sites > 1
+                        || terminal_after_pair)
             });
-        if mixed_terminal_arm
+        if branching
             || (f.name.value == root.name.value && named > 1)
             || (f.name.value != root.name.value && named > 0)
             || (direct && !targets.is_empty())
@@ -268,6 +356,18 @@ fn expanded_sites<'src>(
                         visit(&arm.value.body.value, authority, functions, active, total)?;
                     }
                 }
+                Statement::If {
+                    then_block,
+                    otherwise,
+                    ..
+                } => {
+                    visit(&then_block.value, authority, functions, active, total)?;
+                    if let Some(otherwise) = otherwise
+                        && let Statement::Block(b) = &otherwise.value
+                    {
+                        visit(&b.value, authority, functions, active, total)?;
+                    }
+                }
                 Statement::Block(b) => visit(&b.value, authority, functions, active, total)?,
                 _ => {}
             }
@@ -322,11 +422,8 @@ pub(in crate::compiler) fn lower<'src, 'sig>(
     require_type(root.body.span, result, ScalarType::U64)?;
     let mut total = 0;
     expanded_sites(root, authority, functions, &mut vec![], &mut total)?;
-    if total < 2 {
-        return fail(
-            root.body.span,
-            "graph requires actual non-tail named composition",
-        );
+    if total == 0 {
+        return fail(root.body.span, "graph requires an actual source await site");
     }
     let mut graph = Graph {
         authority,
@@ -441,6 +538,9 @@ fn emit_region<'src, 'sig>(
         // Only named tail forwarding here; direct pair tail await remains
         // separate from this supported explicit pair let-await profile.
         (at, callee, args, None)
+    } else if let Some((last, initial)) = terminal_branch(statements, region.tail) {
+        prefix(body, initial)?;
+        return emit_terminal_branch(body, region, last, frames, graph);
     } else {
         region_value(body, statements, region.tail, region.result, region.span)?;
         return deliver_value(body, frames, region.result, region.span, graph);
@@ -591,6 +691,8 @@ fn emit_region<'src, 'sig>(
     if next_named(helper_region.statements, graph).is_some()
         || next_direct(helper_region.statements, graph.authority).is_some()
         || tail_site(helper_region.statements, helper_region.tail).is_some()
+        || terminal_branch(helper_region.statements, helper_region.tail)
+            .is_none_or(|(last, _)| !canonical_match(last, graph.authority, graph.functions))
     {
         // Choose the next direct/named site in lexical order, or terminal
         // by-value tail forward, without a fake return or extra caller frame.
@@ -820,6 +922,183 @@ fn emit_region<'src, 'sig>(
     body.result = old_result;
     Ok(())
 }
+// Every branch is terminal in the current source function. The original
+// active scope map is restored only for checking sibling branches; never
+// joined as a live fallthrough. Detached caller frames remain independent.
+fn emit_arm<'src, 'sig>(
+    body: &mut Body<'src, 'sig>,
+    region: Region<'sig, 'src>,
+    frames: &[Frame<'sig, 'src>],
+    graph: &mut Graph<'src, 'sig>,
+    reachable: bool,
+) -> CResult<()> {
+    if reachable {
+        return emit_region(body, region, frames, None, graph);
+    }
+    let first = body.code.len();
+    let mut scratch = Graph {
+        authority: graph.authority,
+        functions: graph.functions,
+        hosts: graph.hosts,
+        used: Default::default(),
+        edges: vec![],
+        validate_only: true,
+        expansions: graph.expansions,
+    };
+    emit_region(body, region, frames, None, &mut scratch)?;
+    graph.expansions = scratch.expansions;
+    graph.used.extend(scratch.used);
+    body.code.truncate(first);
+    body.origins.truncate(first);
+    // Retain actual condition evaluation but make the proven impossible
+    // branch trap rather than publish any hypothetical marker.
+    body.push(I::Unreachable);
+    Ok(())
+}
+fn emit_terminal_branch<'src, 'sig>(
+    body: &mut Body<'src, 'sig>,
+    region: Region<'sig, 'src>,
+    last: &'sig Spanned<Statement<'src>>,
+    frames: &[Frame<'sig, 'src>],
+    graph: &mut Graph<'src, 'sig>,
+) -> CResult<()> {
+    let arm_region = |b: &'sig Spanned<Block<'src>>| Region {
+        statements: &b.value.statements,
+        tail: b.value.tail.as_deref(),
+        span: b.span,
+        ..region
+    };
+    match &last.value {
+        Statement::If {
+            condition,
+            then_block,
+            otherwise,
+        } => {
+            let Some(otherwise) = otherwise else {
+                return fail(last.span, "terminal graph if requires else");
+            };
+            let Statement::Block(else_block) = &otherwise.value else {
+                return fail(otherwise.span, "terminal graph else requires block");
+            };
+            let selected = match body.constant_candidate(condition) {
+                Some(optimization::Constant::Bool(v)) => Some(v),
+                _ => None,
+            };
+            let first = body.code.len();
+            body.expr(condition, Some(ScalarType::Bool))?;
+            if body.code[first..].iter().any(|i| matches!(i, I::Return))
+                || body.active_transfers != 0
+                || !body.unresolved_pending.is_empty()
+                || !body.assertions.is_empty()
+            {
+                return fail(
+                    condition.span,
+                    "unsupported early result in graph condition",
+                );
+            }
+            let entry = body.scopes.clone();
+            body.push(I::If(BlockType::Empty));
+            body.depth += 1;
+            body.scopes.push(HashMap::new());
+            emit_arm(
+                body,
+                arm_region(then_block),
+                frames,
+                graph,
+                selected != Some(false),
+            )?;
+            body.scopes = entry.clone();
+            body.push(I::Else);
+            body.scopes.push(HashMap::new());
+            emit_arm(
+                body,
+                arm_region(else_block),
+                frames,
+                graph,
+                selected != Some(true),
+            )?;
+            body.scopes = entry;
+            body.depth -= 1;
+            body.push(I::End);
+        }
+        Statement::Match { value, arms } => {
+            let nominal = body.nominal_candidate(value);
+            let first = body.code.len();
+            let ty = body.expr(value, None)?;
+            if body.code[first..].iter().any(|i| matches!(i, I::Return))
+                || body.active_transfers != 0
+                || !body.unresolved_pending.is_empty()
+                || !body.assertions.is_empty()
+            {
+                return fail(
+                    value.span,
+                    "unsupported early result in graph match scrutinee",
+                );
+            }
+            let Some(id) = ty.enum_id() else {
+                return fail(value.span, "graph match requires nominal enum");
+            };
+            let known = nominal.filter(|(t, _)| *t == ty).map(|(_, tag)| tag);
+            let local = body.fresh_local(ty);
+            body.store(local, ty);
+            let entry = body.scopes.clone();
+            let mut seen = vec![false; body.enums[id as usize].variants.len()];
+            for arm in arms {
+                let arm = &arm.value;
+                body.scopes = entry.clone();
+                let (arm_ty, tag, payload) =
+                    body.enum_variant(arm.enum_name.value, arm.variant.value, arm.variant.span)?;
+                require_type(arm.variant.span, arm_ty, ty)?;
+                if seen[tag] {
+                    return fail(arm.variant.span, "duplicate graph match arm");
+                }
+                seen[tag] = true;
+                if arm.binding.is_some() != (payload != ScalarType::Unit) {
+                    return fail(arm.variant.span, "graph payload pattern mismatch");
+                }
+                body.push(I::LocalGet(local));
+                body.push(I::I64Const(tag as i64));
+                body.push(I::I64Eq);
+                body.push(I::If(BlockType::Empty));
+                body.depth += 1;
+                body.scopes.push(HashMap::new());
+                if let Some(name) = &arm.binding {
+                    let index = body.fresh_local(payload);
+                    body.load(local + 1, payload);
+                    body.store(index, payload);
+                    body.bind(
+                        name,
+                        Binding {
+                            index,
+                            ty: payload,
+                            mutable: false,
+                            moved: false,
+                            borrowed: None,
+                        },
+                    )?;
+                }
+                body.scopes.push(HashMap::new());
+                emit_arm(
+                    body,
+                    arm_region(&arm.body),
+                    frames,
+                    graph,
+                    known.is_none_or(|k| k == tag),
+                )?;
+                body.depth -= 1;
+                body.push(I::End);
+            }
+            if seen.iter().any(|x| !*x) {
+                return fail(last.span, "graph match requires exhaustive arms");
+            }
+            body.scopes = entry;
+        }
+        _ => unreachable!(),
+    }
+    // Each checked branch physically returned, forwarded, or trapped.
+    body.push(I::Unreachable);
+    Ok(())
+}
 fn deliver_value<'src, 'sig>(
     body: &mut Body<'src, 'sig>,
     frames: &[Frame<'sig, 'src>],
@@ -916,14 +1195,15 @@ fn split_edge<'src, 'sig>(
         return fail(arg.span, "unsupported early result in graph await prefix");
     }
     let suffix = &region.statements[at + 1..];
-    let mut callee_live = liveness::suffix_live(suffix, region.tail)?;
+    let mut callee_live = liveness::graph_suffix_live(suffix, region.tail)?;
     callee_live.remove(name.value);
     // Frames are separate source lexical environments; never union their
     // suffix demands by spelling. Each frame's own future result binding
     // does not yet exist and must not be captured.
     let mut ancestor_bindings = Vec::with_capacity(frames.len());
     for frame in frames {
-        let mut live = liveness::suffix_live(frame.remaining.statements, frame.remaining.tail)?;
+        let mut live =
+            liveness::graph_suffix_live(frame.remaining.statements, frame.remaining.tail)?;
         live.remove(frame.name.value);
         ancestor_bindings.push((frame_bindings(&frame.scopes), live));
     }

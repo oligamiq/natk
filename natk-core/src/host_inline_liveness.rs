@@ -153,11 +153,27 @@ pub(super) fn suffix_live<'src>(
     statements: &[Spanned<Statement<'src>>],
     tail: Option<&Spanned<Expr<'src>>>,
 ) -> CResult<Live<'src>> {
+    suffix_live_impl(statements, tail, false)
+}
+// Only bounded terminal graph regions may contain a final if/match. A
+// branch is independently terminal: union its lexical demands, then add
+// the actual condition/scrutinee. Include dead branches for source checking.
+pub(super) fn graph_suffix_live<'src>(
+    statements: &[Spanned<Statement<'src>>],
+    tail: Option<&Spanned<Expr<'src>>>,
+) -> CResult<Live<'src>> {
+    suffix_live_impl(statements, tail, true)
+}
+fn suffix_live_impl<'src>(
+    statements: &[Spanned<Statement<'src>>],
+    tail: Option<&Spanned<Expr<'src>>>,
+    graph: bool,
+) -> CResult<Live<'src>> {
     let mut live = Live::new();
     if let Some(t) = tail {
         collect_reads(&t.value, &mut live);
     }
-    for statement in statements.iter().rev() {
+    for (at, statement) in statements.iter().enumerate().rev() {
         match &statement.value {
             Statement::Let { name, value, .. } => {
                 live.remove(name.value);
@@ -189,6 +205,49 @@ pub(super) fn suffix_live<'src>(
             Statement::Return(Some(e)) => {
                 live.clear();
                 collect_reads(&e.value, &mut live);
+            }
+            Statement::If {
+                condition,
+                then_block,
+                otherwise,
+            } if graph && tail.is_none() && at + 1 == statements.len() => {
+                let Some(otherwise) = otherwise else {
+                    return fail(statement.span, "terminal graph if requires else");
+                };
+                let Statement::Block(else_block) = &otherwise.value else {
+                    return fail(otherwise.span, "terminal graph else requires block");
+                };
+                live = graph_suffix_live(
+                    &then_block.value.statements,
+                    then_block.value.tail.as_deref(),
+                )?;
+                let other = graph_suffix_live(
+                    &else_block.value.statements,
+                    else_block.value.tail.as_deref(),
+                )?;
+                for (name, demand) in other.0 {
+                    live.read(name, demand);
+                }
+                collect_reads(&condition.value, &mut live);
+            }
+            Statement::Match { value, arms }
+                if graph && tail.is_none() && at + 1 == statements.len() =>
+            {
+                live.clear();
+                for arm in arms {
+                    let arm = &arm.value;
+                    let mut branch = graph_suffix_live(
+                        &arm.body.value.statements,
+                        arm.body.value.tail.as_deref(),
+                    )?;
+                    if let Some(binding) = &arm.binding {
+                        branch.remove(binding.value);
+                    }
+                    for (name, demand) in branch.0 {
+                        live.read(name, demand);
+                    }
+                }
+                collect_reads(&value.value, &mut live);
             }
             _ => {
                 return fail(

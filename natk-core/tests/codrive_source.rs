@@ -3517,3 +3517,231 @@ async fn main()->u64{
     assert_eq!(v, Value::U64(1049));
     assert_eq!((r.registrations, r.guest_resume_calls), (0, 0));
 }
+// Proposed R17 tests; append to codrive_source.rs after R16.
+fn r17_branch_source(choice: bool, dynamic: bool, helper: bool, nominal: bool) -> String {
+    let sample = r13_two_named_await_source(true, true, true, true);
+    let (prefix, _) = sample.split_once("async fn main()->u64{").unwrap();
+    let branch = if nominal {
+        format!(
+            "let branch:Branch=Branch::{};match branch{{Branch::Direct=>{{DIRECT}},Branch::Named=>{{NAMED}},}}",
+            if choice { "Direct" } else { "Named" }
+        )
+    } else {
+        format!(
+            "let {}flag:bool={choice};if flag{{DIRECT}}else{{NAMED}}",
+            if dynamic { "mut " } else { "" }
+        )
+    };
+    let direct = "let mut p:TestPair=p;advance_pair(&mut p,false);advance_pair(&mut p,true);let p2:TestPair=await wait_owned_pair(p);return r16_observe(p2);";
+    let named = "let s:SelectStep=await select_owned(p);return settle_selected(s)+7;";
+    let branch = branch.replace("DIRECT", direct).replace("NAMED", named);
+    let setup = "let mut pool:TestPool=acquire_pool();let a:TestOp=acquire_op(&mut pool,true,42);let b:TestOp=acquire_op(&mut pool,true,99);let p:TestPair=pair(a,b);";
+    let root_branch = branch
+        .replace(
+            "return r16_observe(p2);",
+            "return r16_observe(p2)+finish(pool);",
+        )
+        .replace(
+            "return settle_selected(s)+7;",
+            "return settle_selected(s)+7+finish(pool);",
+        );
+    let body = if helper {
+        format!(
+            "async fn choose_branch_async(p:TestPair)->u64{{{branch}}}async fn main()->u64{{{setup}let result:u64=await choose_branch_async(p);return result+finish(pool);}}"
+        )
+    } else {
+        format!("async fn main()->u64{{{setup}{root_branch}}}")
+    };
+    format!("{prefix}{R16_OBSERVE}enum Branch{{Direct,Named}}{body}")
+}
+#[test]
+fn terminal_graph_branches_select_real_direct_or_named_wait() {
+    use natk_core::codrive::TestWake::Left;
+    for (choice, helper, nominal) in [
+        (true, false, false),
+        (false, false, false),
+        (true, true, false),
+        (false, true, false),
+        (true, true, true),
+        (false, false, true),
+    ] {
+        let source = r17_branch_source(choice, true, helper, nominal);
+        let a = compile(&source).unwrap();
+        let raw = load_bootstrap_artifact(a.wasm().to_vec()).unwrap();
+        for artifact in [&a, &raw] {
+            let (v, r) =
+                natk_core::execute_with_codrive_wakes(artifact, 3_000_000, vec![Left]).unwrap();
+            assert_eq!(v, Value::U64(if choice { 1042 } else { 1049 }));
+            assert_eq!((r.registrations, r.guest_resume_calls), (1, 1));
+        }
+    }
+}
+#[test]
+fn terminal_known_branch_checks_dead_owner_and_type() {
+    let source = r17_branch_source(true, false, false, false);
+    let bad = source.replace("return settle_selected(s)+7+finish(pool);", "return 0;");
+    assert_ne!(source, bad);
+    assert!(compile(&bad).is_err());
+    let bad = source.replace("return settle_selected(s)+7+finish(pool);", "return true;");
+    assert_ne!(source, bad);
+    assert!(compile(&bad).is_err());
+}
+
+#[test]
+fn terminal_known_branch_strips_all_guest_state_after_checking_dead_named_arm() {
+    let source = r17_branch_source(true,false,false,false)
+        .replace("acquire_op(&mut pool,true,42)","acquire_op(&mut pool,false,42)")
+        .replace("let mut p:TestPair=p;advance_pair(&mut p,false);advance_pair(&mut p,true);let p2:TestPair=await wait_owned_pair(p);return r16_observe(p2)+finish(pool);","return settle_selected(select2_step(p))+finish(pool);");
+    let annotated = source.replace(
+        "async fn main",
+        "#[require(async_save,async_restore,async_state_transition)]async fn main",
+    );
+    let a = compile(&annotated).unwrap();
+    assert_eq!(a.wasm(), compile(&source).unwrap().wasm());
+    assert_eq!(r13_graph_shape(a.wasm()), (0, 1));
+    let (v, r) = natk_core::execute_with_codrive_wakes(&a, 3_000_000, vec![]).unwrap();
+    assert_eq!(v, Value::U64(1042));
+    assert_eq!(r.guest_resume_calls, 0);
+}
+
+#[test]
+fn terminal_branch_suffix_captures_detached_guard_and_nominal_payload_owner() {
+    use natk_core::codrive::TestWake::Left;
+    let source=r17_branch_source(true,true,true,false)
+        .replace("let result:u64=await choose_branch_async(p);return result+finish(pool);",
+            "let mut bias:bool=true;let result:u64=await choose_branch_async(p);if bias{return result+finish(pool)+3;}else{return result+finish(pool)+11;}");
+    let a = compile(&source).unwrap();
+    let (v, r) = natk_core::execute_with_codrive_wakes(&a, 3_000_000, vec![Left]).unwrap();
+    assert_eq!(v, Value::U64(1045));
+    assert_eq!(r.guest_resume_calls, 1);
+    for direct in [true, false] {
+        let source=r17_branch_source(direct,true,false,true)
+            .replace("enum Branch{Direct,Named}","#[noncopy]enum Branch{Direct(TestPair),Named(TestPair)}fn branch_of(p:TestPair,b:bool)->Branch{if b{return Branch::Direct(p);}else{return Branch::Named(p);}}")
+            .replace(if direct {"let branch:Branch=Branch::Direct;"} else {"let branch:Branch=Branch::Named;"},
+                &format!("let mut flag:bool={direct};let branch:Branch=branch_of(p,flag);"))
+            .replace("Branch::Direct=>","Branch::Direct(p)=>")
+            .replace("Branch::Named=>","Branch::Named(p)=>");
+        let a = compile(&source).unwrap();
+        let (v, r) = natk_core::execute_with_codrive_wakes(&a, 3_000_000, vec![Left]).unwrap();
+        assert_eq!(v, Value::U64(if direct { 1042 } else { 1049 }));
+        assert_eq!(r.guest_resume_calls, 1);
+    }
+}
+
+#[test]
+fn terminal_graph_alternative_second_wait_captures_both_first_edge_demands() {
+    use natk_core::codrive::TestWake::{Left, Right};
+    for choice in [true, false] {
+        let source=r13_two_named_await_source(true,true,true,true)
+            .replace("async fn main()->u64{",&format!("{R16_OBSERVE}\nasync fn main()->u64{{let mut choose_left:bool={choice};let mut left_bias:u64=3;let mut right_bias:u64=11;"))
+            .replace("let selected2:SelectStep=await select_owned(q);\n    return first+settle_selected(selected2)+finish(pool);",
+                "if choose_left{let mut q:TestPair=q;advance_pair(&mut q,false);advance_pair(&mut q,true);let returned:TestPair=await wait_owned_pair(q);return first+r16_observe(returned)+finish(pool)+left_bias;}else{let selected2:SelectStep=await select_owned(q);return first+settle_selected(selected2)+finish(pool)+right_bias;}");
+        let a = compile(&source).unwrap();
+        assert_eq!(r13_graph_shape(a.wasm()), (5, 6));
+        let mut types = vec![];
+        let mut edges = vec![];
+        for p in Parser::new(0).parse_all(a.wasm()) {
+            match p.unwrap() {
+                Payload::TypeSection(s) => {
+                    types.extend(s.into_iter_err_on_gc_types().map(Result::unwrap))
+                }
+                Payload::ImportSection(s) => {
+                    for i in s.into_imports() {
+                        let i = i.unwrap();
+                        if i.module == "natk.codrive.test.graph.v1" {
+                            let wasmparser::TypeRef::Func(ty) = i.ty else {
+                                panic!("nonfunction")
+                            };
+                            edges.push(ty as usize);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        use wasmparser::ValType as V;
+        // First Pending captures guard, both possible branch biases and
+        // pool. Each subsequent actual edge needs only one selected bias,
+        // first result and pool; no dead opposing branch bias survives.
+        assert_eq!(
+            types[edges[0]].params(),
+            &[V::I64, V::I32, V::I64, V::I64, V::I64]
+        );
+        assert!(edges[1..].iter().all(|&i| types[i].params() == [V::I64; 4]));
+        let raw = load_bootstrap_artifact(a.wasm().to_vec()).unwrap();
+        for artifact in [&a, &raw] {
+            let (v, r) =
+                natk_core::execute_with_codrive_wakes(artifact, 3_000_000, vec![Left, Right])
+                    .unwrap();
+            assert_eq!(v, Value::U64(if choice { 2122 } else { 2130 }));
+            assert_eq!(
+                (
+                    r.registrations,
+                    r.guest_resume_calls,
+                    r.workers_started,
+                    r.settled
+                ),
+                (2, 2, 4, 4)
+            );
+        }
+    }
+}
+
+#[test]
+fn canonical_pending_arm_resumes_into_terminal_choice_without_second_await() {
+    use natk_core::codrive::TestWake::Right;
+    let sample = r13_two_named_await_source(true, true, true, true);
+    let (prefix, _) = sample
+        .split_once("use std::task::select2_async::select2 as select_owned;")
+        .unwrap();
+    let source = format!(
+        "{prefix}{}{}",
+        R16_OBSERVE,
+        r#"
+async fn choose_after(p:TestPair,flag:bool)->u64{
+    match select2_step(p){
+        SelectStep::Left(w)=>{return settle_winner(w);},
+        SelectStep::Right(w)=>{return settle_winner(w);},
+        SelectStep::Refused(p)=>{return pending(p);},
+        SelectStep::NeedWait(p)=>{
+            let returned:TestPair=await wait_owned_pair(p);
+            if flag{return r16_observe(returned)+3;}else{return r16_observe(returned)+11;}
+        },
+    }
+}
+async fn main()->u64{
+    let mut pool:TestPool=acquire_pool();
+    let mut ready:bool=true;
+    let a:TestOp=acquire_op(&mut pool,ready,42);
+    let b:TestOp=acquire_op(&mut pool,true,99);
+    let p:TestPair=pair(a,b);
+    let mut flag:bool=true;
+    let result:u64=await choose_after(p,flag);
+    return result+finish(pool);
+}
+"#
+    );
+    for (source, expected) in [
+        (source.clone(), 1102),
+        (
+            source.replace("let mut flag:bool=true;", "let mut flag:bool=false;"),
+            1110,
+        ),
+    ] {
+        let a = compile(&source).unwrap();
+        assert_eq!(r13_graph_shape(a.wasm()), (1, 2));
+        let (v, r) = natk_core::execute_with_codrive_wakes(&a, 3_000_000, [Right]).unwrap();
+        assert_eq!(v, Value::U64(expected));
+        assert_eq!((r.registrations, r.guest_resume_calls), (1, 1));
+    }
+    let known = source.replace("let mut ready:bool=true;", "let ready:bool=false;");
+    let a = compile(&known.replace(
+        "async fn main",
+        "#[require(async_save,async_restore,async_state_transition)]async fn main",
+    ))
+    .unwrap();
+    assert_eq!(r13_graph_shape(a.wasm()), (0, 1));
+    let (v, r) = execute_with_codrive_report(&a, 3_000_000).unwrap();
+    assert_eq!(v, Value::U64(1042));
+    assert_eq!(r.guest_resume_calls, 0);
+}
