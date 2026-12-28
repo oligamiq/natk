@@ -8201,3 +8201,303 @@ fn native_codrive_graph_insertion_remaps_actual_calls_or_fails_width_closed() {
         check(false, bad, None);
     }
 }
+// R44b bounded terminal root branch: one actual owned Pair await per arm.
+fn r44b_source(choose: bool, left_pending: bool, right_pending: bool) -> String {
+    let source = r32_direct_source(true);
+    let (prefix, _) = source.split_once("async fn main()->u64{").unwrap();
+    format!(
+        r#"{prefix}
+async fn main()->u64{{
+    let mut pool:TestPool=open_owner();
+    let a:TestOp=create_owner(&mut pool,{left_pending},42);
+    let b:TestOp=create_owner(&mut pool,{right_pending},99);
+    let mut p:TestPair=pair(a,b);
+    park_pair(&mut p);
+    let mut choose:bool={choose};
+    let score:u64=7;
+    if choose{{
+        let mut score:u64=17;
+        let mask:u64=observe_pair(&mut p);
+        if mask!=0{{return settle_pair(p)+finish_bucket(pool)+score;}}
+        let returned:TestPair=await wait_owned(p);
+        return settle_pair(returned)+finish_bucket(pool)+score;
+    }}else{{
+        let mut score:u64=23;
+        let mut flag:bool=false;
+        let mask:u64=observe_pair(&mut p);
+        if mask!=0{{return settle_pair(p)+finish_bucket(pool)+adjust(score,flag);}}
+        let returned:TestPair=await wait_owned(p);
+        return settle_pair(returned)+finish_bucket(pool)+adjust(score,flag);
+    }}
+}}"#
+    )
+}
+fn r44b_shape(bytes: &[u8], frame0: &[wasmparser::ValType], frame1: &[wasmparser::ValType]) {
+    use wasmparser::{
+        Operator, Parser, Payload, TypeRef,
+        ValType::{I32, I64},
+    };
+    let mut types = Vec::new();
+    let mut functions = Vec::new();
+    let mut imported = 0usize;
+    let (mut edge0, mut edge1, mut root, mut resume0, mut resume1) = (None, None, None, None, None);
+    let mut physical = 0usize;
+    let mut markers = Vec::new();
+    let mut exports = 0;
+    let mut root_returns = 0;
+    for p in Parser::new(0).parse_all(bytes) {
+        match p.unwrap() {
+            Payload::TypeSection(s) => {
+                types.extend(s.into_iter_err_on_gc_types().map(Result::unwrap))
+            }
+            Payload::ImportSection(s) => {
+                for i in s.into_imports() {
+                    let i = i.unwrap();
+                    let TypeRef::Func(t) = i.ty else {
+                        panic!("nonfunction import")
+                    };
+                    assert_eq!(t as usize, imported);
+                    if i.module == "natk.codrive.test.graph.v1" {
+                        match i.name {
+                            "edge_0" => assert!(edge0.replace(imported).is_none()),
+                            "edge_1" => assert!(edge1.replace(imported).is_none()),
+                            _ => panic!("extra edge"),
+                        }
+                    } else {
+                        assert_eq!(i.module, "natk.codrive.test.v1");
+                    }
+                    functions.push(t);
+                    imported += 1;
+                }
+            }
+            Payload::FunctionSection(s) => {
+                for f in s {
+                    let f = f.unwrap();
+                    assert_eq!(f as usize, functions.len());
+                    functions.push(f);
+                }
+            }
+            Payload::ExportSection(s) => {
+                for e in s {
+                    let e = e.unwrap();
+                    exports += 1;
+                    match e.name {
+                        "_start" => root = Some(e.index as usize),
+                        "__natk_resume" => resume0 = Some(e.index as usize),
+                        "__natk_resume_1" => resume1 = Some(e.index as usize),
+                        _ => panic!("extra export"),
+                    }
+                }
+            }
+            Payload::CodeSectionEntry(b) => {
+                let idx = imported + physical;
+                physical += 1;
+                let ops = b
+                    .get_operators_reader()
+                    .unwrap()
+                    .into_iter()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap();
+                for (j, op) in ops.iter().enumerate() {
+                    if let Operator::Call { function_index } = op {
+                        let callee = *function_index as usize;
+                        assert!(
+                            Some(callee) != root
+                                && Some(callee) != resume0
+                                && Some(callee) != resume1
+                        );
+                        if Some(callee) == edge0 || Some(callee) == edge1 {
+                            assert!(matches!(ops[j + 1], Operator::Return));
+                            markers.push((idx, callee));
+                        }
+                    }
+                    if Some(idx) == root && matches!(op, Operator::Return) {
+                        root_returns += 1;
+                    }
+                }
+            }
+            Payload::Version { .. } | Payload::CodeSectionStart { .. } | Payload::End(_) => {}
+            _ => panic!("hidden state/section"),
+        }
+    }
+    assert_eq!(imported, 21);
+    assert_eq!(exports, 3);
+    let (edge0, edge1, root, resume0, resume1) = (
+        edge0.unwrap(),
+        edge1.unwrap(),
+        root.unwrap(),
+        resume0.unwrap(),
+        resume1.unwrap(),
+    );
+    assert_eq!(
+        markers,
+        [(root, edge0), (root, edge1)],
+        "both alternative markers live only in root, never chained"
+    );
+    assert!(
+        root_returns >= 4,
+        "two actual Ready and two actual Pending returns"
+    );
+    let sig = |f: usize| &types[functions[f] as usize];
+    assert!(sig(root).params().is_empty());
+    assert_eq!(sig(root).results(), [I32, I64]);
+    assert_eq!(resume0, functions.len() - 2);
+    assert_eq!(resume1, functions.len() - 1);
+    for (e, r, frame) in [(edge0, resume0, frame0), (edge1, resume1, frame1)] {
+        assert_eq!(sig(e).params(), frame);
+        assert_eq!(sig(e).results(), [I64]);
+        assert_eq!(sig(r).params(), frame);
+        assert_eq!(sig(r).results(), [I32, I64]);
+    }
+}
+fn r44b_publish(
+    c: &Artifact,
+    source: &str,
+    frame0: &[wasmparser::ValType],
+    frame1: &[wasmparser::ValType],
+) -> Artifact {
+    let (status, bytes) = output(c, framed(source, &r32_modules(R32_ASYNC)));
+    assert_eq!(status, Value::U64(0), "{source}");
+    let bytes = bytes.unwrap();
+    r44b_shape(&bytes, frame0, frame1);
+    natk_core::load_bootstrap_artifact(bytes).unwrap()
+}
+#[test]
+fn selfhost_codrive_terminal_branch_direct_edge1_or_edge0_real_wake_and_ready_bypass() {
+    use natk_core::codrive::TestWake::{Left, Right};
+    use wasmparser::ValType::{I32, I64};
+    let c = compiler();
+    for choose in [true, false] {
+        let a = r44b_publish(
+            &c,
+            &r44b_source(choose, true, true),
+            &[I64, I64, I64],
+            &[I64, I64, I64, I32],
+        );
+        let delta = if choose { 17 } else { 123 };
+        for (wake, want) in [(Left, 1042 + delta), (Right, 1099 + delta)] {
+            let (v, r) = natk_core::execute_with_codrive_wake(&a, 3_000_000, wake).unwrap();
+            assert_eq!(v, Value::U64(want));
+            assert_eq!(
+                (
+                    r.registrations,
+                    r.guest_start_returns,
+                    r.guest_resume_calls,
+                    r.workers_started,
+                    r.stop_requests,
+                    r.settled
+                ),
+                (1, 1, 1, 2, 1, 2)
+            );
+        }
+        for (left, right, want, workers) in [
+            (false, true, 1042 + delta, 0),
+            (true, false, 1099 + delta, 1),
+        ] {
+            let a = r44b_publish(
+                &c,
+                &r44b_source(choose, left, right),
+                &[I64, I64, I64],
+                &[I64, I64, I64, I32],
+            );
+            let (v, r) = natk_core::execute_with_codrive_report(&a, 3_000_000).unwrap();
+            assert_eq!(v, Value::U64(want));
+            assert_eq!(
+                (
+                    r.registrations,
+                    r.guest_start_returns,
+                    r.guest_resume_calls,
+                    r.workers_started,
+                    r.stop_requests,
+                    r.settled
+                ),
+                (0, 1, 0, workers, workers, workers)
+            );
+        }
+    }
+}
+#[test]
+fn selfhost_codrive_terminal_branch_captures_only_selected_lexical_typed_owners() {
+    use natk_core::codrive::TestWake::Left;
+    use wasmparser::ValType::{I32, I64};
+    let c = compiler();
+    // Same-spelled branch-local owner with two different nonCopy layouts.
+    // Introduce after possible Ready guard, avoiding fake owners there.
+    let source=r44b_source(true,true,true).replace("async fn main()->u64{",r#"
+#[noncopy]enum B44Inner{Empty,Held(u64)}
+#[noncopy]enum B44Outer{Empty,Held(B44Inner)}
+fn eat_b44_inner(x:B44Inner)->u64{match x{B44Inner::Empty=>{return 0;},B44Inner::Held(n)=>{return n;},}}
+fn eat_b44_outer(x:B44Outer)->u64{match x{B44Outer::Empty=>{return 0;},B44Outer::Held(n)=>{return eat_b44_inner(n);},}}
+async fn main()->u64{"#)
+        .replace("let returned:TestPair=await wait_owned(p);\n        return settle_pair(returned)+finish_bucket(pool)+score;",
+                 "let kept:B44Outer=B44Outer::Held(B44Inner::Held(9));let returned:TestPair=await wait_owned(p);return settle_pair(returned)+finish_bucket(pool)+score+eat_b44_outer(kept);")
+        .replace("let returned:TestPair=await wait_owned(p);\n        return settle_pair(returned)+finish_bucket(pool)+adjust(score,flag);",
+                 "let kept:B44Inner=B44Inner::Held(11);let returned:TestPair=await wait_owned(p);return settle_pair(returned)+finish_bucket(pool)+adjust(score,flag)+eat_b44_inner(kept);");
+    for (s, want) in [
+        (source.clone(), 1068),
+        (
+            source.replace("let mut choose:bool=true;", "let mut choose:bool=false;"),
+            1176,
+        ),
+    ] {
+        let a = r44b_publish(
+            &c,
+            &s,
+            &[I64, I64, I64, I64, I64, I64],
+            &[I64, I64, I64, I32, I64, I64],
+        );
+        let (v, r) = natk_core::execute_with_codrive_wake(&a, 3_000_000, Left).unwrap();
+        assert_eq!(v, Value::U64(want));
+        assert_eq!(
+            (r.registrations, r.guest_resume_calls, r.settled),
+            (1, 1, 2)
+        );
+        let attr = "#[expect(async_save,async_restore,async_state_transition,no_suspend,no_alloc)]";
+        let annotated = r35_annotate(&s, attr);
+        let modules = r32_modules(R32_ASYNC);
+        let (status, bytes, rows) = r35_diag(&c, &annotated, &modules);
+        assert_eq!(status, Value::U64(0));
+        assert_eq!(bytes.unwrap().as_slice(), a.wasm());
+        assert_eq!(
+            rows.unwrap(),
+            r35_rows(
+                &annotated,
+                &modules,
+                &[(attr, &[(4, 107), (8, 106), (16, 106), (32, 106), (64, 106)])]
+            )
+        );
+        r35_reject(
+            &c,
+            &r35_annotate(&s, "#[require(async_state_transition)]"),
+            &modules,
+            Some(106),
+        );
+        for dropped in [
+            s.replace("+eat_b44_outer(kept)", ""),
+            s.replace("+eat_b44_inner(kept)", ""),
+        ] {
+            assert_ne!(dropped, s);
+            r35_reject(&c, &dropped, &modules, None);
+        }
+    }
+}
+#[test]
+fn selfhost_codrive_terminal_branch_rejects_wrong_scope_owner_third_or_known_condition() {
+    let c = compiler();
+    let source = r44b_source(true, true, true);
+    let modules = r32_modules(R32_ASYNC);
+    for bad in [
+        source.replace("let mut choose:bool=true;","let choose:bool=true;"),
+        source.replace("if choose{","if true{"),
+        source.replace("if mask!=0{return settle_pair(p)+finish_bucket(pool)+score;}","if true{return settle_pair(p)+finish_bucket(pool)+score;}"),
+        source.replace("return settle_pair(returned)+finish_bucket(pool)+adjust(score,flag);","return settle_pair(returned)+adjust(score,flag);"),
+        source.replace("return settle_pair(returned)+finish_bucket(pool)+adjust(score,flag);","return finish_bucket(pool)+adjust(score,flag);"),
+        source.replace("return settle_pair(returned)+finish_bucket(pool)+adjust(score,flag);","return settle_pair(p)+finish_bucket(pool)+adjust(score,flag);"),
+        source.replace("return settle_pair(returned)+finish_bucket(pool)+adjust(score,flag);","let duplicate:TestPair=returned;return settle_pair(returned)+finish_bucket(pool)+adjust(score,flag);"),
+        source.replace("let mut flag:bool=false;","let mut flag:bool=false;let mut score:u64=99;"),
+        source.replace("let mut score:u64=17;","let mut score:u64=17;let left_only:u64=9;").replace("return settle_pair(returned)+finish_bucket(pool)+adjust(score,flag);","return settle_pair(returned)+finish_bucket(pool)+adjust(score,flag)+left_only;"),
+        source.replace("return settle_pair(returned)+finish_bucket(pool)+adjust(score,flag);","let third:TestPair=await wait_owned(returned);return settle_pair(third)+finish_bucket(pool)+adjust(score,flag);"),
+        source.replace("let returned:TestPair=await wait_owned(p);\n        return settle_pair(returned)+finish_bucket(pool)+adjust(score,flag);","return settle_pair(p)+finish_bucket(pool)+adjust(score,flag);"),
+        source.replace("await wait_owned(p)","await wait_owned(&mut p)"),
+    ]{assert_ne!(bad,source);r35_reject(&c,&bad,&modules,None);}
+}

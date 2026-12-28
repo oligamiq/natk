@@ -560,3 +560,16 @@ problem, not license to force extra frame/yield; design separate.
   Independent actual audit, strict focused Clippy after test-only scanner
   style fixes.
 - [x] Independent actual review/full regression/exact native fixedpoint/push.
+
+### R44b actual native branch-specific edges and Ready bypass
+
+- [x] Actual RED branch positives2 fail, invalid scope/owner/third
+  negative group passes.
+- [x] Exact dynamic terminal if/else, independently typed branch owners and
+  actual source snapshots, direct edge1 routing, actual terminal Ready
+  guard with source settlement and no registration/resume.
+- [x] Actual GREEN3 both wake orders each branch, actual cold Ready
+  bypass, exact disjoint typed frames3/4 and nested full owners, proof
+  rows, invalid unselected-arm owner/scope/third/known guard rejection.
+  Independent actual audit, strict focused Clippy scanner-only fix.
+- [x] Independent actual review/full regression/exact native fixedpoint/push.

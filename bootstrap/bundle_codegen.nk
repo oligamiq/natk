@@ -82,6 +82,8 @@ use bootstrap::artifact_verify::codrive_reachable_hostless;
 use bootstrap::codegen_body::GraphBody;
 use bootstrap::codegen_body::prepare_codrive_graph;
 use bootstrap::codegen_body::direct_graph_sites;
+use bootstrap::codegen_body::branch_graph_site;
+use bootstrap::codegen_body::prepare_codrive_branch;
 use bootstrap::codegen_body::prepare_codrive_two;
 use bootstrap::codegen_body::insert_graph_calls;
 use bootstrap::codegen_body::emit_function_inserting_graph;
@@ -1584,7 +1586,11 @@ fn trim_graph_scratch(b:&mut Block,size:u64)->bool{
 }
 fn emit_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,authority:u64)->u64{
     let owner:u64=entry_owner(&s,&sigs);if owner==missing(){return 101;}
-    if record_field(&sigs,authority,10)==35&&direct_graph_sites(&s,&sigs,owner)==2{return emit_codrive_two(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,owner,authority);}
+    if record_field(&sigs,authority,10)==35{
+        let sites:u64=direct_graph_sites(&s,&sigs,owner);
+        if sites==2{return emit_codrive_two(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,owner,authority,false);}
+        if sites==0&&branch_graph_site(&s,&sigs,owner){return emit_codrive_two(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,owner,authority,true);}
+    }
     // Prepare both source-checked physical bodies before header emission;
     // exact frame shape comes from real local layout and transfer.
     let graph:GraphBody=prepare_codrive_graph(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,authority);
@@ -1891,8 +1897,10 @@ fn emit_two_graph_header(s:&Input,layout:&Block,sigs:&Block,out:&mut Block,autho
     if e==missing()||!uleb(&mut out,3)||!emit_name(&mut out,"_start")||!byte(&mut out,0)||!uleb(&mut out,main+1)||!emit_sequence_name(&mut out,0)||!byte(&mut out,0)||!uleb(&mut out,count+1)||!emit_sequence_name(&mut out,1)||!byte(&mut out,0)||!uleb(&mut out,count+2){return false;}
     return end_section(&mut out,e);
 }
-fn emit_codrive_two(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,owner:u64,authority:u64)->u64{
-    let prepared:CheckResult=prepare_codrive_two(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,authority);
+fn emit_codrive_two(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,owner:u64,authority:u64,branched:bool)->u64{
+    let mut prepared:CheckResult=CheckResult{code:0,start:0,end:0,value:0};
+    if branched{prepared=prepare_codrive_branch(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,authority);}
+    else{prepared=prepare_codrive_two(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,authority);}
     if prepared.code!=0{return pack_status(200+prepared.code,prepared.start,prepared.end);}
     if length(&states)!=6{return 102;}
     let shape0:u64=seq_word(&states,0);let shape1:u64=seq_word(&states,1);

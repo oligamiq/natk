@@ -66,6 +66,7 @@ use bootstrap::ownership::local_index;
 use bootstrap::ownership::local_count;
 use bootstrap::ownership::local_state;
 use bootstrap::ownership::local_mode;
+use bootstrap::ownership::local_depth;
 use bootstrap::ownership::local_mutable;
 use bootstrap::ownership::local_known;
 use bootstrap::ownership::mark_local_constant;
@@ -2499,5 +2500,200 @@ pub fn emit_function_inserting_graph(s:&Input,symbols:&Block,layout:&Block,sigs:
     let cleared:OwnerResult=reset(&mut locals);if cleared.code!=0{return owner_error(cleared);}
     let last:u64=length(&code);
     if !insert_graph_calls(&mut code,begin_code,last,imports,total,authority,false)||!serialize_body(&decls,&code,&mut out,begin_decl,begin_code){return bad(101,start,end);}
+    return good(0);
+}
+
+// Dispatch for a terminal root if/else with no preceding top-level await.
+// This is only an admission scan; the actual branch emitter resolves and
+// verifies both owned source paths and the complete continuation suffixes.
+pub fn branch_graph_site(s:&Input,sigs:&Block,owner:u64)->bool{
+    let start:u64=sig_field(&sigs,owner,8);let end:u64=sig_field(&sigs,owner,9);
+    let open:Token=next(&s,start);if symbol(&s,open)!=123{return false;}
+    let mut pos:u64=token_span(open).end;
+    while pos<end{
+        match statement(&s,pos,end,true){
+            Parsed::Err(e)=>{return false;},
+            Parsed::Ok(n)=>{
+                if n.kind==38&&n.aux!=0{
+                    let close:Token=next(&s,n.end);
+                    return symbol(&s,close)==125&&token_span(close).end==end;
+                }
+                if n.kind!=31&&n.kind!=32&&n.kind!=33{return false;}
+                if n.end<=pos{return false;}pos=n.end;
+            },
+        }
+    }
+    return false;
+}
+#[copy]
+struct BranchEdge{code:u64,start:u64,end:u64,shape:u64,frame:u64,split:u64}
+fn branch_edge_error(r:CheckResult)->BranchEdge{return BranchEdge{code:r.code,start:r.start,end:r.end,shape:0,frame:missing(),split:0};}
+fn branch_bad(code:u64,start:u64,end:u64)->BranchEdge{return branch_edge_error(bad(code,start,end));}
+// Emit just the root-side of one actual source branch. Source ownership
+// state past the marker is saved in the compiler's checked snapshot arena;
+// no runtime branch snapshot exists other than the explicit typed marker.
+fn branch_edge(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,owner:u64,authority:u64,start:u64,end:u64,second:bool)->BranchEdge{
+    let pair_ty:u64=sig_field(&sigs,authority,5);
+    let open:Token=next(&s,start);if symbol(&s,open)!=123{return branch_bad(1,start,end);}
+    let mut pos:u64=token_span(open).end;
+    while pos<end{
+        match statement(&s,pos,end,true){
+            Parsed::Err(e)=>{return branch_bad(1,e.start,e.end);},
+            Parsed::Ok(n)=>{
+                let mut pair_row:u64=missing();
+                if n.kind==31{
+                    match grouped_expression(&s,n.body_start,n.body_end){
+                        Parse::Ok(a)=>{
+                            if a.kind==7&&a.op==1001{
+                                match grouped_expression(&s,a.left_start,a.left_end){
+                                    Parse::Ok(call)=>{
+                                        if call.kind!=9||call.arity!=1{return branch_bad(2,n.start,n.end);}
+                                        let f:u64=function_at(&s,&symbols,&sigs,&locals,owner,call.left_start,call.left_end);
+                                        if f!=authority{return branch_bad(2,n.start,n.end);}
+                                        match expression(&s,call.right_start,1,call.right_end){
+                                            Parse::Ok(arg)=>{
+                                                if arg.kind!=3{return branch_bad(2,arg.start,arg.end);}
+                                                pair_row=find_local(&s,&locals,arg.start,arg.end);
+                                                if pair_row==missing()||local_state(&locals,pair_row)!=1||local_mode(&locals,pair_row)!=0||local_type(&locals,pair_row)!=pair_ty||local_noncopy(&locals,pair_row)!=1{return branch_bad(2,arg.start,arg.end);}
+                                            },
+                                            Parse::Err(e)=>{return branch_bad(1,e.start,e.end);},
+                                        }
+                                    },
+                                    Parse::Err(e)=>{return branch_bad(1,e.start,e.end);},
+                                }
+                            }
+                        },
+                        Parse::Err(e)=>{return branch_bad(1,e.start,e.end);},
+                    }
+                }
+                if pair_row!=missing(){
+                    let expected:CheckResult=expected_local_type(&s,&layout,&sigs,owner,n);
+                    if expected.code!=0{return branch_edge_error(expected);}
+                    if expected.value!=0&&expected.value!=pair_ty{return branch_bad(5,n.start,n.end);}
+                    let old:u64=find_local(&s,&locals,n.name_start,n.name_end);
+                    if old!=missing()&&local_depth(&locals,old)==2{return branch_bad(2,n.start,n.end);}
+                    let index:u64=local_index(&locals,pair_row);
+                    let moved:OwnerResult=use_value(&mut locals,pair_row);if moved.code!=0{return branch_edge_error(owner_error(moved));}
+                    if index==missing()||!byte(&mut code,65)||!byte(&mut code,1)||!local_get(&mut code,index){return branch_bad(101,n.start,n.end);}
+                    let shape:u64=two_capture(&s,&layout,&mut locals,&mut code,n.end,end);
+                    if shape==missing(){return branch_bad(11,n.start,n.end);}
+                    let mut marker:u64=sig_field(&sigs,authority,11);
+                    if second{marker=callable_count(&sigs);}
+                    // Root If remains open across the two separately
+                    // generated branches. Only the actual marker returns.
+                    if !byte(&mut code,16)||!uleb(&mut code,marker)||!byte(&mut code,15){return branch_bad(101,n.start,n.end);}
+                    let frame:OwnerResult=snapshot(&locals,&mut states);
+                    if frame.code!=0{return branch_edge_error(owner_error(frame));}
+                    return BranchEdge{code:0,start:0,end:0,shape:shape,frame:frame.value,split:n.start};
+                }
+                if n.kind==38{
+                    // Exact terminal no-else early guard, e.g. an actual
+                    // observation became Ready. No fake marker on its
+                    // return path; known selected guard is not admitted
+                    // until dead-edge physical stripping is implemented.
+                    let known:ScalarConstant=known_scalar_span(&s,&locals,n.name_start,n.name_end);
+                    if known.ty==2&&known.value==1{return branch_bad(2,n.start,n.end);}
+                    let r:CheckResult=graph_ready_guard(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,n,false);
+                    if r.code!=0{return branch_edge_error(r);}
+                }else{
+                    if n.kind!=31&&n.kind!=32&&n.kind!=33{return branch_bad(2,n.start,n.end);}
+                    let r:CheckResult=emit_stmt(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,0,0,n,2,1,missing(),false);
+                    if r.code!=0{return branch_edge_error(r);}
+                }
+                if n.end<=pos{return branch_bad(1,pos,end);}pos=n.end;
+            },
+        }
+    }
+    return branch_bad(2,start,end);
+}
+fn branch_resume(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,owner:u64,authority:u64,edge:BranchEdge,end:u64)->CheckResult{
+    let restored:OwnerResult=restore_snapshot(&mut locals,&states,edge.frame);
+    if restored.code!=0{return owner_error(restored);}
+    // Snapshots are immutable and distinct even when same-spelled branch
+    // locals reuse compiler row slots. Both survive until source checked.
+    let ds:u64=length(&decls);let base:u64=1+(edge.shape&255);
+    if !two_fresh_slots(&layout,&mut locals,&mut decls,base,ds){return bad(11,edge.split,end);}
+    let pair_ty:u64=sig_field(&sigs,authority,5);
+    let mut pos:u64=edge.split;
+    match statement(&s,pos,end,true){
+        Parsed::Err(e)=>{return bad(1,e.start,e.end);},
+        Parsed::Ok(n)=>{
+            if n.kind!=31{return bad(2,n.start,n.end);}
+            let bound:OwnerResult=bind_local(&s,&mut locals,n.name_start,n.name_end,pair_ty,0,n.aux,2,0,1);
+            if bound.code!=0{return owner_error(bound);}
+            pos=n.end;
+        },
+    }
+    while pos<end{
+        match statement(&s,pos,end,true){
+            Parsed::Err(e)=>{return bad(1,e.start,e.end);},
+            Parsed::Ok(n)=>{
+                if n.kind==34{
+                    let close:Token=next(&s,n.end);
+                    if symbol(&s,close)!=125||token_span(close).end!=end{return bad(2,n.start,n.end);}
+                    let r:CheckResult=graph_return(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,ds,n);
+                    if r.code!=0{return r;}
+                    if !byte(&mut code,11){return bad(101,n.start,n.end);}
+                    let cleared:OwnerResult=reset(&mut locals);if cleared.code!=0{return owner_error(cleared);}
+                    return good(0);
+                }
+                if n.kind!=31&&n.kind!=32&&n.kind!=33{return bad(2,n.start,n.end);}
+                let r:CheckResult=emit_stmt(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,ds,n,2,0,missing(),false);
+                if r.code!=0{return r;}
+                if n.end<=pos{return bad(1,pos,end);}pos=n.end;
+            },
+        }
+    }
+    return bad(8,edge.split,end);
+}
+pub fn prepare_codrive_branch(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,owner:u64,authority:u64)->CheckResult{
+    let start:u64=sig_field(&sigs,owner,8);let end:u64=sig_field(&sigs,owner,9);
+    if length(&locals)!=0||length(&states)!=0||length(&decls)!=0||length(&code)!=0||sig_field(&sigs,owner,7)!=0||sig_field(&sigs,owner,5)!=1||(sig_field(&sigs,owner,6)&2)==0||sig_field(&sigs,authority,10)!=35{return bad(2,start,end);}
+    let open:Token=next(&s,start);if symbol(&s,open)!=123{return bad(1,start,end);}
+    let mut pos:u64=token_span(open).end;let mut split:SyntaxNode=empty();
+    while pos<end{
+        match statement(&s,pos,end,true){
+            Parsed::Err(e)=>{return bad(1,e.start,e.end);},
+            Parsed::Ok(n)=>{
+                if n.kind==38&&n.aux!=0{split=n;break;}
+                if n.kind!=31&&n.kind!=32&&n.kind!=33{return bad(2,n.start,n.end);}
+                let r:CheckResult=emit_stmt(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,0,0,n,1,0,missing(),false);
+                if r.code!=0{return r;}
+                if n.end<=pos{return bad(1,pos,end);}pos=n.end;
+            },
+        }
+    }
+    if split.kind!=38{return bad(2,start,end);}
+    let close:Token=next(&s,split.end);
+    if symbol(&s,close)!=125||token_span(close).end!=end{return bad(2,split.start,split.end);}
+    let known:ScalarConstant=known_scalar_span(&s,&locals,split.name_start,split.name_end);
+    if known.ty==2{return bad(2,split.start,split.end);}
+    if !emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,0,0,split.name_start,split.name_end,2,false)||!byte(&mut code,4)||!byte(&mut code,64){return bad(101,split.start,split.end);}
+    let initial:OwnerResult=snapshot(&locals,&mut states);if initial.code!=0{return owner_error(initial);}
+    let mut yes:SyntaxNode=empty();
+    match block(&s,split.body_start,split.body_end){Parsed::Ok(n)=>{yes=n;},Parsed::Err(e)=>{return bad(1,e.start,e.end);},}
+    let a:BranchEdge=branch_edge(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,authority,yes.start,yes.end,false);
+    if a.code!=0{return bad(a.code,a.start,a.end);}
+    let restored:OwnerResult=restore_snapshot(&mut locals,&states,initial.value);if restored.code!=0{return owner_error(restored);}
+    if !byte(&mut code,5){return bad(101,split.start,split.end);}
+    let keyword:Token=next(&s,yes.end);let mut no:SyntaxNode=empty();
+    match statement(&s,token_span(keyword).end,split.end,false){Parsed::Ok(n)=>{no=n;},Parsed::Err(e)=>{return bad(1,e.start,e.end);},}
+    if no.kind!=37||no.end!=split.end{return bad(2,no.start,no.end);}
+    let b:BranchEdge=branch_edge(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,authority,no.body_start,no.body_end,true);
+    if b.code!=0{return bad(b.code,b.start,b.end);}
+    // Both branches have physically returned. End If, explicit unreachable
+    // for the outer function's result type, then End.
+    if !byte(&mut code,11)||!byte(&mut code,0)||!byte(&mut code,11){return bad(101,split.start,split.end);}
+    let d0:u64=length(&decls);let c0:u64=length(&code);
+    let ra:CheckResult=branch_resume(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,authority,a,yes.end);
+    if ra.code!=0{return ra;}
+    let d1:u64=length(&decls);let c1:u64=length(&code);
+    let rb:CheckResult=branch_resume(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,authority,b,no.body_end);
+    if rb.code!=0{return rb;}
+    // Release both branch frames in one exact enclosing checkpoint after
+    // both complete source paths were checked, then reuse compiler scratch.
+    let released:OwnerResult=release_snapshot(&mut states,initial.value);if released.code!=0{return owner_error(released);}
+    match truncate(&mut states,0){Status::Ok=>{},Status::Err(e)=>{return bad(11,split.start,split.end);},}
+    if !capture_word(&mut states,a.shape)||!capture_word(&mut states,b.shape)||!capture_word(&mut states,d0)||!capture_word(&mut states,c0)||!capture_word(&mut states,d1)||!capture_word(&mut states,c1){return bad(11,split.start,split.end);}
     return good(0);
 }

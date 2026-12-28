@@ -3754,3 +3754,21 @@ one/one/zero registrations and two physical resumes. Distinct nested
 owner+typed scalar frames7/6 and result2133; graph proof Retained,
 allocation Unknown. Third/nested/named/branch await or lost owner
 rejected in this bounded profile. Branch and fair wrapper next.
+
+### Native actual mutually exclusive terminal graph branches (R44b)
+
+An actual dynamic terminal root if/else can select either of two direct
+owned Pair awaits. Each branch independently checks source lexical
+ownership and full typed captures, snapshots and validates both actual
+resume paths before publication. Distinct physical markers both reside
+in root; branch can begin at edge1 without a fabricated edge0 wait.
+A genuine dynamic terminal Ready guard inside either branch performs
+ordinary source settlement and returns without registration/resume.
+Actual branch frames3/4 (Pair,pool,score plus right bool), same-spelled
+root/branch locals remain isolated; both true Left/Right wakes each
+edge, actual cold Ready each side. Pending each one real registration,
+two workers/reaps, one physical resume; Ready zero registration/resume.
+Nested nonCopy full branch-specific vectors and actual settlement
+verified, invalid unselected-arm owner/scope/third/known guard rejected.
+The current bounded shape requires a dynamic branch and terminal
+suffixes, not generalized arbitrary graph.
