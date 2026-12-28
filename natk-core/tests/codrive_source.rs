@@ -2837,3 +2837,237 @@ fn opaque_mutable_pair_roundtrip_invalidates_second_graph_ready_fact() {
         compile(&source.replace("async fn main", "#[require(async_save)]async fn main")).is_err()
     );
 }
+// Append after R13 fixtures.
+fn r14_three_named_source(first: bool, second: bool, third: bool, dynamic: bool) -> String {
+    let source = r13_two_named_await_source(first, second, dynamic, dynamic);
+    let third_flag = if dynamic {
+        format!("let mut flag3:bool={third};")
+    } else {
+        String::new()
+    };
+    let third_value = if dynamic {
+        "flag3".to_string()
+    } else {
+        third.to_string()
+    };
+    let ending = format!(
+        r#"
+let second:u64=settle_selected(selected2);
+{third_flag}
+let e:TestOp=acquire_op(&mut pool,{third_value},88);
+let f:TestOp=acquire_op(&mut pool,true,101);
+let r:TestPair=pair(e,f);
+let selected3:SelectStep=await select_owned(r);
+return first+second+settle_selected(selected3)+finish(pool);
+"#
+    );
+    source.replace(
+        "return first+settle_selected(selected2)+finish(pool);",
+        &ending,
+    )
+}
+#[test]
+fn common_ready_join_reduces_two_named_graph_to_three_physical_edges() {
+    let source = r13_two_named_await_source(true, true, true, true);
+    let a = compile(&source).unwrap();
+    assert_eq!(r13_graph_shape(a.wasm()), (3, 4));
+    // R13 baseline for the identical dynamic fixture was 4649 bytes and
+    // five edges; Ready alternative payloads now share one caller suffix.
+    assert!(
+        a.wasm().len() < 4649,
+        "actual final artifact was {} bytes",
+        a.wasm().len()
+    );
+    let (v, r) = natk_core::execute_with_codrive_wakes(
+        &a,
+        2_000_000,
+        [
+            natk_core::codrive::TestWake::Left,
+            natk_core::codrive::TestWake::Right,
+        ],
+    )
+    .unwrap();
+    assert_eq!(v, Value::U64(2119));
+    assert_eq!(
+        (r.registrations, r.guest_resume_calls, r.settled),
+        (2, 2, 4)
+    );
+}
+#[test]
+fn common_ready_join_supports_three_named_actual_suspensions_with_seven_edges() {
+    use natk_core::codrive::TestWake::{Left, Right};
+    let source = r14_three_named_source(true, true, true, true);
+    let a = compile(&source).unwrap();
+    assert_eq!(r13_graph_shape(a.wasm()), (7, 8));
+    let loaded = load_bootstrap_artifact(a.wasm().to_vec()).unwrap();
+    for artifact in [&a, &loaded] {
+        let (v, r) =
+            natk_core::execute_with_codrive_wakes(artifact, 3_000_000, [Left, Right, Left])
+                .unwrap();
+        assert_eq!(v, Value::U64(3207));
+        assert_eq!(
+            (
+                r.workers_started,
+                r.registrations,
+                r.guest_start_returns,
+                r.guest_resume_calls,
+                r.stop_requests,
+                r.settled
+            ),
+            (6, 3, 1, 3, 3, 6)
+        );
+    }
+    let annotated = source.replace(
+        "async fn main",
+        "#[expect(async_save,async_restore,async_state_transition)]async fn main",
+    );
+    let proof = compile(&annotated).unwrap();
+    assert_eq!(proof.wasm(), a.wasm());
+    assert!(
+        proof
+            .optimization_report()
+            .iter()
+            .all(|e| e.status == natk_core::OptimizationStatus::Retained)
+    );
+    let fourth = source.replace(
+        "return first+second+settle_selected(selected3)+finish(pool);",
+        r#"
+let third:u64=settle_selected(selected3);
+let mut flag4:bool=true;
+let g:TestOp=acquire_op(&mut pool,flag4,12);
+let h:TestOp=acquire_op(&mut pool,true,13);
+let s:TestPair=pair(g,h);
+let selected4:SelectStep=await select_owned(s);
+return first+second+third+settle_selected(selected4)+finish(pool);
+"#,
+    );
+    let errors = match compile(&fourth) {
+        Ok(_) => panic!("15-edge graph should exceed eight retained edges"),
+        Err(e) => e,
+    };
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.message.contains("graph exceeds eight actual edges")),
+        "{errors:?}"
+    );
+}
+#[test]
+fn common_ready_join_keeps_fact_elimination_and_actual_ready_no_resume() {
+    let source = r14_three_named_source(false, false, false, false);
+    let annotated = source.replace(
+        "async fn main",
+        "#[require(async_save,async_restore,async_state_transition)]async fn main",
+    );
+    let a = compile(&annotated).unwrap();
+    assert_eq!(r13_graph_shape(a.wasm()), (0, 1));
+    assert_eq!(a.wasm(), compile(&source).unwrap().wasm());
+    let (v, r) = execute_with_codrive_report(&a, 3_000_000).unwrap();
+    assert_eq!(v, Value::U64(3196));
+    assert_eq!(
+        (
+            r.ready,
+            r.workers_started,
+            r.registrations,
+            r.guest_start_returns,
+            r.guest_resume_calls
+        ),
+        (3, 0, 0, 0, 0)
+    );
+    // Static first and third Ready; second actual Pending still resumes
+    // directly, not a fabricated return through either Ready join.
+    let mixed = source.replace(
+        "let c:TestOp=acquire_op(&mut pool,false,66);",
+        "let mut middle_pending:bool=true;let c:TestOp=acquire_op(&mut pool,middle_pending,66);",
+    );
+    let mixed = compile(&mixed).unwrap();
+    assert_eq!(r13_graph_shape(mixed.wasm()), (1, 2));
+    let (v, r) = natk_core::execute_with_codrive_wakes(
+        &mixed,
+        3_000_000,
+        [natk_core::codrive::TestWake::Right],
+    )
+    .unwrap();
+    assert_eq!(v, Value::U64(3207));
+    assert_eq!(
+        (r.registrations, r.guest_resume_calls, r.workers_started),
+        (1, 1, 2)
+    );
+}
+
+#[test]
+fn graph_ready_join_captures_full_noncopy_nominal_result_until_after_next_await() {
+    // The fixed-two driver does not allow retaining a real SelectStep
+    // Winner/Pair while acquiring two more operations. Instead settle the
+    // actual first selection within its helper and retain an explicit
+    // noncopy nominal result (tag + payload) across the next real await.
+    let source=r13_two_named_await_source(false,true,false,true)
+        .replace("async fn main()->u64{",r#"
+#[noncopy]enum DeferredCode{Finished(u64),Other(u64)}
+fn observe_deferred(p:TestPair)->u64{
+    let mut p:TestPair=p;let mask:u64=observe_pair(&mut p);
+    if (mask&1)==1{return settle_winner(finish_pair(p,false));}
+    if (mask&2)==2{return settle_winner(finish_pair(p,true));}
+    return pending(p);
+}
+async fn defer_value(p:TestPair)->DeferredCode{
+    match select2_step(p){
+        SelectStep::Left(w)=>{return DeferredCode::Finished(settle_winner(w));},
+        SelectStep::Right(w)=>{return DeferredCode::Finished(settle_winner(w));},
+        SelectStep::Refused(p)=>{return DeferredCode::Other(pending(p));},
+        SelectStep::NeedWait(p)=>{let resumed:TestPair=await wait_owned_pair(p);return DeferredCode::Finished(observe_deferred(resumed));},
+    }
+}
+fn consume_deferred(v:DeferredCode)->u64{
+    match v{DeferredCode::Finished(n)=>{return n;},DeferredCode::Other(n)=>{return n;},}
+}
+async fn main()->u64{
+"#)
+        .replace("let selected:SelectStep=await select_owned(p);","let selected:DeferredCode=await defer_value(p);")
+        .replace("let first:u64=settle_selected(selected);","")
+        .replace("return first+settle_selected(selected2)+finish(pool);","return consume_deferred(selected)+settle_selected(selected2)+finish(pool);");
+    let a = compile(&source).unwrap();
+    assert_eq!(r13_graph_shape(a.wasm()), (1, 2));
+    let mut types = vec![];
+    let mut edge_type = None;
+    for payload in Parser::new(0).parse_all(a.wasm()) {
+        match payload.unwrap() {
+            Payload::TypeSection(s) => {
+                types.extend(s.into_iter_err_on_gc_types().map(Result::unwrap))
+            }
+            Payload::ImportSection(s) => {
+                for i in s.into_imports() {
+                    let i = i.unwrap();
+                    if i.module == "natk.codrive.test.graph.v1" && i.name == "edge_0" {
+                        let wasmparser::TypeRef::Func(ty) = i.ty else {
+                            panic!("nonfunction edge")
+                        };
+                        edge_type = Some(ty as usize);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    use wasmparser::ValType as V;
+    // pair token, pool owner, DeferredCode tag, DeferredCode payload
+    assert_eq!(types[edge_type.unwrap()].params(), &[V::I64; 4]);
+    let loaded = load_bootstrap_artifact(a.wasm().to_vec()).unwrap();
+    for artifact in [&a, &loaded] {
+        let (v, r) = natk_core::execute_with_codrive_wakes(
+            artifact,
+            3_000_000,
+            [natk_core::codrive::TestWake::Right],
+        )
+        .unwrap();
+        assert_eq!(v, Value::U64(2119));
+        assert_eq!((r.registrations, r.guest_resume_calls), (1, 1));
+    }
+    assert!(
+        compile(&source.replace(
+            "return consume_deferred(selected)+settle_selected(selected2)+finish(pool);",
+            "return settle_selected(selected2)+finish(pool);"
+        ))
+        .is_err()
+    );
+}

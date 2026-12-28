@@ -17,6 +17,9 @@ struct Graph<'src, 'sig> {
     hosts: &'sig HashMap<&'src str, &'src str>,
     used: std::collections::HashSet<&'src str>,
     edges: Vec<Edge>,
+    // Dead suspension arms are independently source-checked in a scratch
+    // graph. Its temporary edges can never reach final publication.
+    validate_only: bool,
 }
 // Temporary graph call indices are deliberately outside valid Wasm index
 // space. Compiler mutates only temporary bytes, resolves every marker and
@@ -75,12 +78,14 @@ pub(in crate::compiler) fn lower<'src, 'sig>(
         .transpose()?
         .unwrap_or(ScalarType::Unit);
     require_type(root.body.span, result, ScalarType::U64)?;
-    // First graph increment: two named awaits in the ordinary root caller.
+    // Common Ready joins bound repeated physical producers. Four source
+    // calls are accepted only when the actual retained graph fits eight
+    // edges; unknown dynamic paths may require more and are rejected.
     // No recursion, mixed direct await or tail chains in this graph path.
-    if named_count(&root.body.value, authority, functions) != 2 {
+    if !(2..=4).contains(&named_count(&root.body.value, authority, functions)) {
         return fail(
             root.body.span,
-            "bounded graph currently requires two named awaits",
+            "bounded graph currently supports two to four named awaits",
         );
     }
     let mut graph = Graph {
@@ -89,6 +94,7 @@ pub(in crate::compiler) fn lower<'src, 'sig>(
         hosts,
         used: Default::default(),
         edges: vec![],
+        validate_only: false,
     };
     let mut start = Body::new(sigs, enums, Some(result));
     start.ready_functions = Some(functions);
@@ -339,10 +345,17 @@ fn emit_caller<'src, 'sig>(
         body.store(local, ty);
         let mut seen = vec![false; body.enums[id as usize].variants.len()];
         let mut pending = false;
-        // Validate all original source arms. Roll back code and any
-        // recursively allocated graph edges of impossible arms only after
-        // complete type/owner checking; the used helper set is intentionally
-        // retained for declaration validation. Surviving edges stay dense.
+        let joined_result = body.fresh_local(result);
+        let mut ready_state = None;
+        // Every retained Ready arm writes the exact typed result lanes to
+        // one local tuple, then branches out of this ordinary join block.
+        // A Pending arm still physically returns through its graph edge.
+        body.push(I::Block(BlockType::Empty));
+        body.depth += 1;
+        let join_depth = body.depth;
+        // Validate every original arm, including impossible suspension arms
+        // (in a separate nonpublishing graph). No duplicate caller suffix
+        // is emitted for Ready alternatives within this physical producer.
         for arm in arms {
             body.scopes = entry.clone();
             let arm = &arm.value;
@@ -357,7 +370,7 @@ fn emit_caller<'src, 'sig>(
                 return fail(arm.variant.span, "graph payload pattern mismatch");
             }
             let code_start = body.code.len();
-            let edge_start = graph.edges.len();
+            let reachable = possible.as_ref().is_none_or(|tags| tags.contains(&tag));
             body.push(I::LocalGet(local));
             body.push(I::I64Const(tag as i64));
             body.push(I::I64Eq);
@@ -388,7 +401,23 @@ fn emit_caller<'src, 'sig>(
                     );
                 }
                 pending = true;
-                split_edge(body, &arm.body, &caller, graph)?;
+                if reachable {
+                    split_edge(body, &arm.body, &caller, graph)?;
+                } else {
+                    // Independent source obligations still run in the dead
+                    // await arm and its hypothetical resumed caller. Never
+                    // reserve an actual edge or consume the live graph budget.
+                    let mut scratch = Graph {
+                        authority: graph.authority,
+                        functions: graph.functions,
+                        hosts: graph.hosts,
+                        used: Default::default(),
+                        edges: vec![],
+                        validate_only: true,
+                    };
+                    split_edge(body, &arm.body, &caller, &mut scratch)?;
+                    graph.used.extend(scratch.used);
+                }
             } else {
                 region_value(
                     body,
@@ -397,18 +426,30 @@ fn emit_caller<'src, 'sig>(
                     result,
                     arm.body.span,
                 )?;
-                finish_caller_graph(body, &caller, caller.scopes.clone(), arm.body.span, graph)?;
+                // The actual result has moved out of the helper's last
+                // lexical frame; region_value checked all remaining owners.
+                // Store all nominal/resource/scalar lanes without guessing
+                // the result discriminant or forwarding branch-local facts.
+                body.store(joined_result, result);
+                body.push(I::Br(body.depth - join_depth));
             }
             body.finish_scope(arm.body.span)?;
             body.scopes.pop();
             body.finish_scope(arm.body.span)?;
             body.scopes.pop();
+            if reachable && boundary(&arm.body.value, graph.authority).is_none() {
+                // All retained Ready branches discharged every helper
+                // owner. Their callee environments are dead at the join;
+                // retain one checked state solely for the scope bookkeeping.
+                if ready_state.is_none() {
+                    ready_state = Some(body.scopes.clone());
+                }
+            }
             body.depth -= 1;
             body.push(I::End);
-            if possible.as_ref().is_some_and(|tags| !tags.contains(&tag)) {
+            if !reachable {
                 body.code.truncate(code_start);
                 body.origins.truncate(code_start);
-                graph.edges.truncate(edge_start);
             }
         }
         if !pending || seen.iter().any(|x| !*x) {
@@ -417,7 +458,25 @@ fn emit_caller<'src, 'sig>(
                 "graph helper requires exhaustive match and await arm",
             );
         }
+        // No unchecked tag may fall through into the join.
         body.push(I::Unreachable);
+        body.push(I::End);
+        body.depth -= 1;
+        if let Some(state) = ready_state {
+            body.scopes = state;
+            finish_caller_graph_at(
+                body,
+                &caller,
+                caller.scopes.clone(),
+                joined_result,
+                last.span,
+                graph,
+            )?;
+        } else {
+            // No retained Ready branch can reach the continuation locally.
+            // Wasm structured block validation still needs a typed sentinel.
+            body.push(I::Unreachable);
+        }
     }
     // Every branch above physically returns or traps; no helper-owned
     // authority has an implicit fallthrough into the previous scope.
@@ -433,6 +492,18 @@ fn finish_caller_graph<'src, 'sig>(
 ) -> CResult<()> {
     let local = body.fresh_local(caller.ty);
     body.store(local, caller.ty);
+    finish_caller_graph_at(body, caller, scopes, local, span, graph)
+}
+fn finish_caller_graph_at<'src, 'sig>(
+    body: &mut Body<'src, 'sig>,
+    caller: &Caller<'_, 'src>,
+    scopes: Scopes<'src>,
+    local: u32,
+    span: Span,
+    graph: &mut Graph<'src, 'sig>,
+) -> CResult<()> {
+    // The local was freshly allocated for the result and every incoming
+    // Ready branch stored the full typed tuple. No per-branch fact survives.
     let saved = std::mem::replace(&mut body.scopes, scopes);
     let old_result = body.result;
     body.result = Some(ScalarType::U64);
@@ -525,7 +596,7 @@ fn split_edge<'src, 'sig>(
         arg.span,
     )?;
     let edge = graph.edges.len();
-    if edge >= host_async::MAX_PENDING_STAGES {
+    if !graph.validate_only && edge >= host_async::MAX_PENDING_STAGES {
         return fail(arg.span, "graph exceeds eight actual edges");
     }
     // Reserve index before recursively lowering this continuation. Every

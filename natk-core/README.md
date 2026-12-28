@@ -2775,3 +2775,36 @@ Ready arms currently grows graph/code; subsequent common-join lowering is
 needed before more named calls are admitted. Native selfhost/WASI graph
 parity, production memory providers, fairness and parent cancellation
 remain separate from this bounded test-provider implementation.
+
+### Common ordinary Ready continuation join
+
+R14 removes duplicate Ready suffixes within each physical graph producer.
+All retained Ready/Refused helper arms first complete independent lexical
+owner checks, store the actual full typed result tuple into one fresh local,
+then branch out of a common ordinary block. The caller receives that tuple
+once per producer, without guessing the result tag or propagating
+arm-specific facts. Pending still calls the explicit exact edge marker and
+physically returns. Dead Pending arms are independently validated in a
+nonpublishing scratch graph, not charged against actual emitted edge count.
+The graph now admits 2–4 named root calls subject to the eight-edge limit.
+
+Actual identical R13 two-dynamic fixture: 4649→3466 bytes (1183 bytes,
+25.4% smaller), 5→3 physical possible graph edges, unchanged actual result
+2119, two registrations/resumes and four settlements. First known Ready
+3542→2953B, second known Ready3585→3052B, both known Ready3003→2745B
+(no graph). Three dynamic named calls produce 4905B/seven potential edges,
+actual result3207 for left/right/left, six workers/settlements, three
+registrations/resumes/stop requests. Three compile-known Ready calls
+produce 2870B/no marker or resume, result3196, zero registrations and
+workers. Annotation bytes identical, actual guest state evidence retained
+or verified according to final bytes. Four dynamic calls would require 15
+edges and are explicitly rejected; known paths can stay under eight.
+
+A nonCopy nominal DeferredCode from the first actual helper (its real
+fixed-two operations already settled) retains the tag+payload across the
+second actual Pending edge, with exact `(pair,pool,tag,payload)` four i64
+parameter lanes; use after second resume succeeds and dropping the owner
+fails source checking. This does not claim that a fixed-two provider can
+retain an additional real operation while opening two more. No generalized
+arbitrary nested/cyclic/source-control graph or production allocator is
+claimed; the same explicit test provider and graph ABI remain in force.

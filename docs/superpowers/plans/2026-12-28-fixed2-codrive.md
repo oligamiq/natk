@@ -90,5 +90,16 @@ problem, not license to force extra frame/yield; design separate.
 - [x] Raw transfer-cut RED via accepted post-marker owner mutation (result100);
   reject guest owner/domain access until actual physical producer return.
 - [x] Full regression, exact native fixedpoint, independent review and push.
-- [ ] R14 common Ready join before broader bounded named-call graph; avoid
+- [x] R14 common Ready join before broader bounded named-call graph; avoid
   duplicated caller suffixes and graph edges, preserve exact source checking.
+
+### R14 shared ordinary Ready join
+
+- [x] RED identical dynamic pair graph five→three edges; third named source
+  previously rejected; exact nominal owner transfer across subsequent await.
+- [x] One ordinary typed result join per physical producer with checked
+  branches and independent dead Pending scratch validation; no fake Ready
+  yield. Actual max8 edges, 2–4 named calls with concrete capacity refusal.
+- [x] Focused lib/raw/source, final artifact sizes/proofs/counters and strict
+  clippy evidence (4649→3466B identical both-dynamic two-call fixture).
+- [x] Independent review, full regression and exact native fixedpoint, push.
