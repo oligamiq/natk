@@ -2994,3 +2994,41 @@ mutable cursor and opaque host state are not falsely assumed Ready. Source
 and loaded raw artifacts agree. Structural MustSettle/TaskHandle/parent
 cancellation, general logical timeout policies and production/native/WASI
 fair selection remain separate implementation dependencies.
+
+### Protected fixed-two parent-stop driver scope
+
+R19 adds a separate explicit driver-level test cancellation scope for two
+already-parked actual operations. `open_parent_scope(left,right)` creates
+a fresh checked nonce bound to the exact ordered pair's driver identity,
+slot generations and active lifetime. An external `EventSource` can signal
+`request_parent_stop` on that scope; signalling alone makes no child stop,
+terminal outcome or permit. `wait_parent_timeout` under the same publication
+mutex accepts the parent decision once, requests cooperative stop only on
+still-pending children, and waits for both actual terminal acknowledgements
+before issuing the combined two fresh permits (`ParentWait::ParentStopped`).
+A child already terminal retains its real completion. Acceptance does not
+return ordinary timeout, and acknowledgement is not reaping: caller still
+owns both operations and must resume/take each to settle before driver
+finish. Scope is closed atomically when a normal outcome is decided; late
+signals are stale, including prior nonce for the same still-parked pair
+after timeout. Wrong orientation/driver/key cannot discard a signalled
+scope. An unused unsignalled scope may be explicitly closed; a signalled
+scope must drive its protected decision. Error/unwind cleanup is abnormal
+and not successful source cancellation.
+
+Driver `ParentWait::Observed` retains ordinary confirmed readiness, which
+wins over elapsed normal deadline when no parent request accepted;
+`TimedOut` preserves both owners without stop. Ordinary existing selection
+is not silently parent-cancelled. Driver report now separates accepted
+`parent_stop_requests`, actual `parent_terminal_acks`, child `stop_requests`,
+and actual `resumes`/`settled`. Tests use actual gated worker publication,
+real registration and external parent signal, pre-request without
+registration, completed Value retained, stale same-pair retry, late
+normal completion race, wrong orientation preserves the request, actual
+zero stop on ordinary timeout and explicit reaping after acknowledgement.
+14 driver tests pass including 7 new protected-parent tests, repeated
+100 times (1400 actual successful driver test invocations). This is a
+driver foundation only; existing ordinary raw/source graph ABI has no
+parent outcome injection yet. General TaskHandle/MustSettle, persistent
+parent scopes, cold child cancellation, deadline settlement policies and
+production/native/WASI integration remain distinct.

@@ -161,3 +161,14 @@ problem, not license to force extra frame/yield; design separate.
   physical resume after both outcomes preconfirmed (RED 1 vs expected0).
   Ordinary re-observation before marker fixes zero-resume actual Ready,
   genuine pending fairness unchanged; sync counterpart skips needless wait.
+
+### R19 protected explicit parent-stop driver
+
+- [x] RED seven parent-scope driver tests; missing scope/event API/counters.
+- [x] Exact parent nonce/pair generations, distinct external event under
+  publication lock, protected stop+both actual terminal ack, separate reaping.
+  Normal scope closure atomic; wrong pair/orientation prevalidated before
+  abnormal cleanup, no ordinary selection auto-cancel.
+- [x] 14 driver tests green; 100×14 repeated actual driver tests green.
+- [x] Independent actual review, full regression, exact native fixedpoint,
+  push. Subsequent separate parent graph ABI and source ParentWait stage.

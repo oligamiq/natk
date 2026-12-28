@@ -29,6 +29,8 @@ pub enum DriveError {
     WrongDriver,
     WrongOwner,
     StaleInterest,
+    StaleParentScope,
+    ParentScopeActive,
     DuplicateInterest,
     Capacity,
     NotReady,
@@ -50,6 +52,12 @@ pub struct DriveReport {
     pub resumes: u64,
     pub stop_requests: u64,
     pub settled: u64,
+    /// External parent-stop decisions accepted by a protected wait, not
+    /// controller notifications or explicit per-worker guest stop calls.
+    pub parent_stop_requests: u64,
+    /// Accepted parent decisions for which BOTH actual terminal
+    /// acknowledgements were observed; reaping remains separate.
+    pub parent_terminal_acks: u64,
     /// Actual returned guest entry / separately invoked guest continuation.
     pub guest_start_returns: u64,
     pub guest_resume_calls: u64,
@@ -87,6 +95,29 @@ pub struct InterestKey {
     hub: Weak<Hub>,
     slot: usize,
     generation: u64,
+}
+
+/// Opaque signal identity for one protected wait on exactly two admitted
+/// parked interests. A fresh nonce distinguishes retries on the SAME pair;
+/// clones authorize only requesting parent stop, never consuming an owner.
+#[derive(Debug, Clone)]
+pub struct ParentStopKey {
+    hub: Weak<Hub>,
+    nonce: u64,
+    pair: [(usize, u64); 2],
+}
+#[must_use]
+#[derive(Debug)]
+pub enum ParentWait {
+    Observed(WakeSet),
+    TimedOut,
+    ParentStopped(WakeSet),
+}
+fn pair_identity(left: &ParkedOp, right: &ParkedOp) -> [(usize, u64); 2] {
+    [
+        (left.key.slot, left.key.generation),
+        (right.key.slot, right.key.generation),
+    ]
 }
 
 /// Explicit test-only event schedule, released by a host controller after
@@ -172,13 +203,34 @@ struct Slot {
     phase: Phase,
 }
 
+#[derive(Debug)]
+struct ParentScope {
+    nonce: u64,
+    pair: [(usize, u64); 2],
+    requested: bool,
+    accepted: bool,
+}
 #[derive(Debug, Default)]
 struct State {
     slots: [Option<Slot>; CAPACITY],
     generations: [u64; CAPACITY],
     report: DriveReport,
+    parent_nonce: u64,
+    parent_scope: Option<ParentScope>,
 }
 impl State {
+    fn parent_scope(&self, key: &ParentStopKey) -> Result<&ParentScope, DriveError> {
+        self.parent_scope
+            .as_ref()
+            .filter(|scope| scope.nonce == key.nonce && scope.pair == key.pair)
+            .ok_or(DriveError::StaleParentScope)
+    }
+    fn parent_scope_mut(&mut self, key: &ParentStopKey) -> Result<&mut ParentScope, DriveError> {
+        self.parent_scope
+            .as_mut()
+            .filter(|scope| scope.nonce == key.nonce && scope.pair == key.pair)
+            .ok_or(DriveError::StaleParentScope)
+    }
     fn slot(&self, key: &InterestKey) -> Result<&Slot, DriveError> {
         self.slots
             .get(key.slot)
@@ -212,6 +264,24 @@ impl Hub {
     }
 }
 
+// Error/unwind cleanup only. Normal decisions close while holding the
+// publication mutex; this guard cannot close another scope on a stale key.
+struct ParentScopeCleanup<'a> {
+    hub: &'a Hub,
+    key: &'a ParentStopKey,
+    active: bool,
+}
+impl Drop for ParentScopeCleanup<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let mut state = self.hub.state.lock().unwrap_or_else(|p| p.into_inner());
+            if state.parent_scope(self.key).is_ok() {
+                state.parent_scope = None;
+            }
+        }
+    }
+}
+
 /// Test host event source. Releasing a gate permits the actual worker to
 /// make progress; release itself does not manufacture terminal readiness.
 #[derive(Debug, Clone)]
@@ -232,6 +302,33 @@ impl EventSource {
         slot.released = true;
         self.hub.wake.notify_all();
         Ok(())
+    }
+    /// Signal only this protected parent scope. No child stop, terminal
+    /// result or resume permit is manufactured by the event controller.
+    /// True means this is a fresh signal; false is the same active signal.
+    pub fn request_parent_stop(&self, key: &ParentStopKey) -> Result<bool, DriveError> {
+        if !key.hub.ptr_eq(&Arc::downgrade(&self.hub)) {
+            return Err(DriveError::WrongDriver);
+        }
+        let mut state = self.hub.state.lock().map_err(|_| DriveError::HostFailure)?;
+        state.parent_scope(key)?;
+        for (slot, generation) in key.pair {
+            if !state
+                .slots
+                .get(slot)
+                .and_then(Option::as_ref)
+                .is_some_and(|s| s.generation == generation)
+            {
+                return Err(DriveError::StaleInterest);
+            }
+        }
+        let scope = state.parent_scope_mut(key)?;
+        if scope.requested {
+            return Ok(false);
+        }
+        scope.requested = true;
+        self.hub.wake.notify_all();
+        Ok(true)
     }
     // Bounded observer-only watchdog, not a language timeout operation.
     fn observe(
@@ -563,6 +660,190 @@ impl Driver {
             state = next;
         }
     }
+    /// Open a unique logical parent scope, independently of interest
+    /// generations. Only one such explicit scope is admitted by this
+    /// fixed-two driver. A caller may signal it before actual registration.
+    pub fn open_parent_scope(
+        &self,
+        left: &ParkedOp,
+        right: &ParkedOp,
+    ) -> Result<ParentStopKey, DriveError> {
+        self.validate_pair(left, Some(right))?;
+        let mut state = self.hub.state.lock().map_err(|_| DriveError::HostFailure)?;
+        state.slot(&left.key)?;
+        state.slot(&right.key)?;
+        if state.parent_scope.is_some() {
+            return Err(DriveError::ParentScopeActive);
+        }
+        let nonce = state
+            .parent_nonce
+            .checked_add(1)
+            .ok_or(DriveError::Exhausted)?;
+        state.parent_nonce = nonce;
+        let pair = pair_identity(left, right);
+        state.parent_scope = Some(ParentScope {
+            nonce,
+            pair,
+            requested: false,
+            accepted: false,
+        });
+        Ok(ParentStopKey {
+            hub: Arc::downgrade(&self.hub),
+            nonce,
+            pair,
+        })
+    }
+    /// Explicitly abandon an unused, unsignalled scope before waiting.
+    /// A signalled scope must run its protected wait rather than discard
+    /// the pending parent decision. Ordinary operations remain owned.
+    pub fn close_parent_scope(&self, key: &ParentStopKey) -> Result<(), DriveError> {
+        if !key.hub.ptr_eq(&Arc::downgrade(&self.hub)) {
+            return Err(DriveError::WrongDriver);
+        }
+        let mut state = self.hub.state.lock().map_err(|_| DriveError::HostFailure)?;
+        if state.parent_scope(key)?.requested {
+            return Err(DriveError::Unresolved);
+        }
+        state.parent_scope = None;
+        Ok(())
+    }
+    pub fn wait_parent_timeout(
+        &self,
+        left: &ParkedOp,
+        right: &ParkedOp,
+        key: &ParentStopKey,
+        timeout: Duration,
+    ) -> Result<ParentWait, DriveError> {
+        self.wait_parent_timeout_notify(left, right, key, timeout, || {})
+    }
+    pub(crate) fn wait_parent_timeout_notify(
+        &self,
+        left: &ParkedOp,
+        right: &ParkedOp,
+        key: &ParentStopKey,
+        timeout: Duration,
+        registered: impl FnOnce(),
+    ) -> Result<ParentWait, DriveError> {
+        if !key.hub.ptr_eq(&Arc::downgrade(&self.hub)) {
+            return Err(DriveError::WrongDriver);
+        }
+        // Validate the full invocation before admitting it. In particular
+        // an erroneous orientation with a real signalled scope cannot
+        // discard that pending parent decision via error cleanup.
+        self.validate_pair(left, Some(right))?;
+        if pair_identity(left, right) != key.pair {
+            return Err(DriveError::WrongOwner);
+        }
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or(DriveError::Timeout)?;
+        {
+            let state = self.hub.state.lock().map_err(|_| DriveError::HostFailure)?;
+            state.parent_scope(key)?;
+            state.slot(&left.key)?;
+            state.slot(&right.key)?;
+        }
+        // Only admitted waits get abnormal error/unwind cleanup; normal
+        // decisions close atomically in their own critical section.
+        let mut cleanup = ParentScopeCleanup {
+            hub: &self.hub,
+            key,
+            active: true,
+        };
+        let result = self.wait_parent_inner(left, right, key, deadline, registered);
+        cleanup.active = result.is_err();
+        result
+    }
+    fn wait_parent_inner(
+        &self,
+        left: &ParkedOp,
+        right: &ParkedOp,
+        key: &ParentStopKey,
+        deadline: Instant,
+        registered: impl FnOnce(),
+    ) -> Result<ParentWait, DriveError> {
+        let mut state = self.hub.state.lock().map_err(|_| DriveError::HostFailure)?;
+        state.parent_scope(key)?;
+        state.slot(&left.key)?;
+        state.slot(&right.key)?;
+        let mut registered = Some(registered);
+        let mut did_register = false;
+        loop {
+            if did_register {
+                state.report.rechecks = state.report.rechecks.saturating_add(1);
+                self.hub.observe.notify_all();
+            }
+            let scope = state.parent_scope(key)?;
+            if scope.requested && !scope.accepted {
+                // This is the single protected parent decision. Validate
+                // both live slots before modifying either. A completed
+                // child keeps its actual immutable terminal outcome.
+                state.slot(&left.key)?;
+                state.slot(&right.key)?;
+                state.parent_scope_mut(key)?.accepted = true;
+                state.report.parent_stop_requests =
+                    state.report.parent_stop_requests.saturating_add(1);
+                for child in [&left.key, &right.key] {
+                    let slot = state.slot_mut(child)?;
+                    if slot.phase == Phase::Pending && !slot.stop {
+                        slot.stop = true;
+                        state.report.stop_requests = state.report.stop_requests.saturating_add(1);
+                    }
+                }
+                self.hub.wake.notify_all();
+            }
+            if state.parent_scope(key)?.accepted {
+                // Do not issue a partial wake snapshot or return an
+                // ordinary deadline after accepting parent cancellation.
+                // The actual test workers publish both terminal outcomes.
+                if matches!(state.slot(&left.key)?.phase, Phase::Terminal(_))
+                    && matches!(state.slot(&right.key)?.phase, Phase::Terminal(_))
+                {
+                    let wake = Self::ready_snapshot(&mut state, left, Some(right))?
+                        .ok_or(DriveError::NotReady)?;
+                    debug_assert_eq!(wake.mask(), 3);
+                    state.report.parent_terminal_acks =
+                        state.report.parent_terminal_acks.saturating_add(1);
+                    state.parent_scope = None;
+                    return Ok(ParentWait::ParentStopped(wake));
+                }
+                state = self
+                    .hub
+                    .wake
+                    .wait(state)
+                    .map_err(|_| DriveError::HostFailure)?;
+                continue;
+            }
+            if let Some(wake) = Self::ready_snapshot(&mut state, left, Some(right))? {
+                // Atomic result AND closure: a late controller request
+                // receives StaleParentScope and cannot be accepted.
+                state.parent_scope = None;
+                return Ok(ParentWait::Observed(wake));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                state.parent_scope = None;
+                return Ok(ParentWait::TimedOut);
+            }
+            if !did_register {
+                did_register = true;
+                state.report.registrations = state.report.registrations.saturating_add(1);
+                self.hub.observe.notify_all();
+                if let Some(notify) = registered.take() {
+                    notify();
+                }
+                // Recheck before sleeping with the same lock; callback
+                // only schedules the controller, not a recursive signal.
+                continue;
+            }
+            let (next, _) = self
+                .hub
+                .wake
+                .wait_timeout(state, remaining)
+                .map_err(|_| DriveError::HostFailure)?;
+            state = next;
+        }
+    }
     pub fn request_stop(&self, operation: &ParkedOp) -> Result<(), DriveError> {
         Hub::check_key(&self.hub, &operation.key)?;
         let mut state = self.hub.state.lock().map_err(|_| DriveError::HostFailure)?;
@@ -600,6 +881,13 @@ impl Driver {
             let Ok(mut state) = self.hub.state.lock() else {
                 return Err(refused(operation, permit, DriveError::HostFailure));
             };
+            if state.parent_scope.as_ref().is_some_and(|scope| {
+                scope
+                    .pair
+                    .contains(&(operation.key.slot, operation.key.generation))
+            }) {
+                return Err(refused(operation, permit, DriveError::ParentScopeActive));
+            }
             let slot = match state.slot_mut(&operation.key) {
                 Ok(slot) => slot,
                 Err(error) => return Err(refused(operation, permit, error)),
@@ -633,7 +921,10 @@ impl Driver {
     }
     pub fn finish(&self) -> Result<DriveReport, DriveError> {
         let state = self.hub.state.lock().map_err(|_| DriveError::HostFailure)?;
-        if state.slots.iter().any(Option::is_some) || self.workers.iter().any(Option::is_some) {
+        if state.parent_scope.is_some()
+            || state.slots.iter().any(Option::is_some)
+            || self.workers.iter().any(Option::is_some)
+        {
             return Err(DriveError::Unresolved);
         }
         Ok(state.report)
@@ -657,6 +948,7 @@ impl Drop for Driver {
         }
         let mut state = self.hub.state.lock().unwrap_or_else(|p| p.into_inner());
         state.slots = Default::default();
+        state.parent_scope = None;
         self.hub.observe.notify_all();
     }
 }

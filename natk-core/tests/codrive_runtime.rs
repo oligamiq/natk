@@ -401,3 +401,414 @@ fn timed_wait_never_registers_already_confirmed_completion_and_timeout_preserves
     );
     assert_eq!(d.finish().unwrap().settled, 2);
 }
+// Proposed bounded driver-level parent event tests; append to codrive_runtime.rs.
+#[test]
+fn protected_parent_pre_request_waits_for_both_real_acknowledgements() {
+    use natk_core::codrive::ParentWait;
+    let mut d = Driver::new();
+    let left = parked(&mut d, 11);
+    let right = parked(&mut d, 22);
+    let scope = d.open_parent_scope(&left, &right).unwrap();
+    let e = d.event_source();
+    assert!(e.request_parent_stop(&scope).unwrap());
+    assert!(!e.request_parent_stop(&scope).unwrap());
+    assert_eq!(d.close_parent_scope(&scope), Err(DriveError::Unresolved));
+    // External signal alone is not an accepted cancellation, child stop,
+    // terminal acknowledgement or resume permission.
+    let before = d.report();
+    assert_eq!(
+        (
+            before.parent_stop_requests,
+            before.parent_terminal_acks,
+            before.stop_requests,
+            before.resumes,
+            before.settled
+        ),
+        (0, 0, 0, 0, 0)
+    );
+    assert_eq!(d.finish(), Err(DriveError::Unresolved));
+    assert!(d.try_ready_any(&left, Some(&right)).unwrap().is_none());
+    let ParentWait::ParentStopped(mut wake) = d
+        .wait_parent_timeout(&left, &right, &scope, Duration::ZERO)
+        .unwrap()
+    else {
+        panic!("accepted parent request cannot return ordinary timeout")
+    };
+    assert_eq!(wake.mask(), 3);
+    let report = d.report();
+    assert_eq!(
+        (
+            report.registrations,
+            report.parent_stop_requests,
+            report.parent_terminal_acks,
+            report.stop_requests,
+            report.workers_started,
+            report.resumes,
+            report.settled
+        ),
+        (0, 1, 1, 2, 2, 0, 0)
+    );
+    assert_eq!(
+        e.request_parent_stop(&scope),
+        Err(DriveError::StaleParentScope)
+    );
+    assert_eq!(d.finish(), Err(DriveError::Unresolved));
+    assert_eq!(
+        d.resume(left, wake.take_left().unwrap()).unwrap(),
+        Completion::Cancelled
+    );
+    assert_eq!(
+        d.resume(right, wake.take_right().unwrap()).unwrap(),
+        Completion::Cancelled
+    );
+    let report = d.finish().unwrap();
+    assert_eq!((report.resumes, report.settled), (2, 2));
+}
+
+#[test]
+fn protected_parent_event_after_real_registration_is_not_worker_release() {
+    use natk_core::codrive::ParentWait;
+    let mut d = Driver::new();
+    let left = parked(&mut d, 11);
+    let right = parked(&mut d, 22);
+    let scope = d.open_parent_scope(&left, &right).unwrap();
+    let e = d.event_source();
+    let registration = d.report().registrations + 1;
+    let recheck = d.report().rechecks + 1;
+    let result = std::thread::scope(|s| {
+        let controller = e.clone();
+        let key = scope.clone();
+        let control = s.spawn(move || {
+            controller
+                .wait_registrations(registration, WATCHDOG)
+                .unwrap();
+            controller.wait_rechecks(recheck, WATCHDOG).unwrap();
+            controller.notify_spurious();
+            controller.wait_rechecks(recheck + 1, WATCHDOG).unwrap();
+            assert!(controller.request_parent_stop(&key).unwrap());
+        });
+        let result = d.wait_parent_timeout(&left, &right, &scope, WATCHDOG);
+        control.join().unwrap();
+        result.unwrap()
+    });
+    let ParentWait::ParentStopped(mut wake) = result else {
+        panic!("real parent signal must select protected outcome")
+    };
+    assert_eq!(wake.mask(), 3);
+    let report = d.report();
+    assert_eq!(
+        (
+            report.registrations,
+            report.parent_stop_requests,
+            report.parent_terminal_acks,
+            report.stop_requests,
+            report.resumes,
+            report.settled
+        ),
+        (registration, 1, 1, 2, 0, 0)
+    );
+    assert!(report.rechecks > recheck);
+    assert_eq!(
+        d.resume(left, wake.take_left().unwrap()).unwrap(),
+        Completion::Cancelled
+    );
+    assert_eq!(
+        d.resume(right, wake.take_right().unwrap()).unwrap(),
+        Completion::Cancelled
+    );
+    assert_eq!(d.finish().unwrap().settled, 2);
+}
+
+#[test]
+fn protected_parent_preserves_preconfirmed_child_values_and_reaps_both() {
+    use natk_core::codrive::ParentWait;
+    for both in [false, true] {
+        let mut d = Driver::new();
+        let left = parked(&mut d, 11);
+        let right = parked(&mut d, 22);
+        let e = d.event_source();
+        e.release(&left.interest_key()).unwrap();
+        e.wait_terminal(&left.interest_key(), WATCHDOG).unwrap();
+        if both {
+            e.release(&right.interest_key()).unwrap();
+            e.wait_terminal(&right.interest_key(), WATCHDOG).unwrap();
+        }
+        let scope = d.open_parent_scope(&left, &right).unwrap();
+        e.request_parent_stop(&scope).unwrap();
+        let ParentWait::ParentStopped(mut wake) = d
+            .wait_parent_timeout(&left, &right, &scope, Duration::ZERO)
+            .unwrap()
+        else {
+            panic!("parent outcome when explicitly signalled")
+        };
+        assert_eq!(wake.mask(), 3);
+        assert_eq!(
+            d.resume(left, wake.take_left().unwrap()).unwrap(),
+            Completion::Value(11)
+        );
+        assert_eq!(
+            d.resume(right, wake.take_right().unwrap()).unwrap(),
+            if both {
+                Completion::Value(22)
+            } else {
+                Completion::Cancelled
+            }
+        );
+        let report = d.finish().unwrap();
+        assert_eq!(
+            (
+                report.registrations,
+                report.stop_requests,
+                report.parent_stop_requests,
+                report.parent_terminal_acks,
+                report.settled
+            ),
+            (0, u64::from(!both), 1, 1, 2)
+        );
+    }
+}
+
+#[test]
+fn parent_scope_nonce_rejects_stale_same_parked_pair_and_wrong_driver() {
+    use natk_core::codrive::ParentWait;
+    let mut d = Driver::new();
+    let left = parked(&mut d, 11);
+    let right = parked(&mut d, 22);
+    let e = d.event_source();
+    let a = d.open_parent_scope(&left, &right).unwrap();
+    assert_eq!(
+        d.open_parent_scope(&left, &right).unwrap_err(),
+        DriveError::ParentScopeActive
+    );
+    assert_eq!(
+        d.open_parent_scope(&left, &left).unwrap_err(),
+        DriveError::DuplicateInterest
+    );
+    let foreign = Driver::new().event_source();
+    assert_eq!(
+        foreign.request_parent_stop(&a),
+        Err(DriveError::WrongDriver)
+    );
+    assert!(matches!(
+        d.wait_parent_timeout(&left, &right, &a, Duration::ZERO)
+            .unwrap(),
+        ParentWait::TimedOut
+    ));
+    let b = d.open_parent_scope(&left, &right).unwrap();
+    assert_eq!(e.request_parent_stop(&a), Err(DriveError::StaleParentScope));
+    assert_eq!(
+        d.wait_parent_timeout(&left, &right, &a, Duration::ZERO)
+            .unwrap_err(),
+        DriveError::StaleParentScope
+    );
+    // Invalid stale waiter did not close or modify live scope B.
+    assert!(matches!(
+        d.wait_parent_timeout(&left, &right, &b, Duration::ZERO)
+            .unwrap(),
+        ParentWait::TimedOut
+    ));
+    let c = d.open_parent_scope(&left, &right).unwrap();
+    assert!(e.request_parent_stop(&c).unwrap());
+    let ParentWait::ParentStopped(mut wake) = d
+        .wait_parent_timeout(&left, &right, &c, Duration::ZERO)
+        .unwrap()
+    else {
+        panic!("fresh scope")
+    };
+    assert_eq!(
+        d.resume(left, wake.take_left().unwrap()).unwrap(),
+        Completion::Cancelled
+    );
+    assert_eq!(
+        d.resume(right, wake.take_right().unwrap()).unwrap(),
+        Completion::Cancelled
+    );
+    let next_left = parked(&mut d, 33);
+    let next_right = parked(&mut d, 44);
+    let next = d.open_parent_scope(&next_left, &next_right).unwrap();
+    assert_eq!(e.request_parent_stop(&c), Err(DriveError::StaleParentScope));
+    d.close_parent_scope(&next).unwrap();
+    e.release(&next_left.interest_key()).unwrap();
+    e.release(&next_right.interest_key()).unwrap();
+    e.wait_terminal(&next_left.interest_key(), WATCHDOG)
+        .unwrap();
+    e.wait_terminal(&next_right.interest_key(), WATCHDOG)
+        .unwrap();
+    let mut wake = d
+        .try_ready_any(&next_left, Some(&next_right))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        d.resume(next_left, wake.take_left().unwrap()).unwrap(),
+        Completion::Value(33)
+    );
+    assert_eq!(
+        d.resume(next_right, wake.take_right().unwrap()).unwrap(),
+        Completion::Value(44)
+    );
+    let report = d.finish().unwrap();
+    assert_eq!(
+        (
+            report.parent_stop_requests,
+            report.parent_terminal_acks,
+            report.stop_requests,
+            report.registrations,
+            report.settled
+        ),
+        (1, 1, 2, 0, 4)
+    );
+}
+
+#[test]
+fn protected_wait_observed_completion_precedes_deadline_and_late_stop_is_stale() {
+    use natk_core::codrive::ParentWait;
+    let mut d = Driver::new();
+    let left = parked(&mut d, 11);
+    let right = parked(&mut d, 22);
+    let scope = d.open_parent_scope(&left, &right).unwrap();
+    let e = d.event_source();
+    e.release(&left.interest_key()).unwrap();
+    e.wait_terminal(&left.interest_key(), WATCHDOG).unwrap();
+    let ParentWait::Observed(mut wake) = d
+        .wait_parent_timeout(&left, &right, &scope, Duration::ZERO)
+        .unwrap()
+    else {
+        panic!("completion before deadline")
+    };
+    assert_eq!(wake.mask(), 1);
+    assert_eq!(
+        e.request_parent_stop(&scope),
+        Err(DriveError::StaleParentScope)
+    );
+    assert_eq!(
+        d.resume(left, wake.take_left().unwrap()).unwrap(),
+        Completion::Value(11)
+    );
+    e.release(&right.interest_key()).unwrap();
+    e.wait_terminal(&right.interest_key(), WATCHDOG).unwrap();
+    let mut wake = d.try_ready_any(&right, None).unwrap().unwrap();
+    assert_eq!(
+        d.resume(right, wake.take_left().unwrap()).unwrap(),
+        Completion::Value(22)
+    );
+    let report = d.finish().unwrap();
+    assert_eq!(
+        (
+            report.parent_stop_requests,
+            report.parent_terminal_acks,
+            report.stop_requests,
+            report.registrations,
+            report.settled
+        ),
+        (0, 0, 0, 0, 2)
+    );
+}
+
+#[test]
+fn live_scope_prevents_reaping_and_wrong_orientation_preserves_pending_parent_request() {
+    use natk_core::codrive::ParentWait;
+    let mut d = Driver::new();
+    let left = parked(&mut d, 11);
+    let right = parked(&mut d, 22);
+    let e = d.event_source();
+    let scope = d.open_parent_scope(&left, &right).unwrap();
+    e.release(&left.interest_key()).unwrap();
+    e.wait_terminal(&left.interest_key(), WATCHDOG).unwrap();
+    let mut wake = d.try_ready_any(&left, Some(&right)).unwrap().unwrap();
+    let failed = d.resume(left, wake.take_left().unwrap()).unwrap_err();
+    assert_eq!(failed.error, DriveError::ParentScopeActive);
+    let left = failed.operation;
+    assert!(e.request_parent_stop(&scope).unwrap());
+    // Wrong orientation is not an admitted wait. It cannot close the
+    // real signalled scope or discard the external parent decision.
+    assert_eq!(
+        d.wait_parent_timeout(&right, &left, &scope, Duration::ZERO)
+            .unwrap_err(),
+        DriveError::WrongOwner
+    );
+    assert_eq!(
+        d.open_parent_scope(&left, &right).unwrap_err(),
+        DriveError::ParentScopeActive
+    );
+    assert_eq!(d.close_parent_scope(&scope), Err(DriveError::Unresolved));
+    assert!(!e.request_parent_stop(&scope).unwrap());
+    let ParentWait::ParentStopped(mut wake) = d
+        .wait_parent_timeout(&left, &right, &scope, Duration::ZERO)
+        .unwrap()
+    else {
+        panic!("original scoped parent decision was preserved")
+    };
+    assert_eq!(wake.mask(), 3);
+    assert_eq!(
+        d.resume(left, wake.take_left().unwrap()).unwrap(),
+        Completion::Value(11)
+    );
+    assert_eq!(
+        d.resume(right, wake.take_right().unwrap()).unwrap(),
+        Completion::Cancelled
+    );
+    let report = d.report();
+    assert_eq!(
+        (
+            report.parent_stop_requests,
+            report.parent_terminal_acks,
+            report.stop_requests
+        ),
+        (1, 1, 1)
+    );
+    assert_eq!(d.finish().unwrap().settled, 2);
+}
+
+#[test]
+fn protected_normal_registered_wake_closes_scope_before_late_parent_event() {
+    use natk_core::codrive::ParentWait;
+    let mut d = Driver::new();
+    let left = parked(&mut d, 11);
+    let right = parked(&mut d, 22);
+    let scope = d.open_parent_scope(&left, &right).unwrap();
+    let e = d.event_source();
+    let registered = d.report().registrations + 1;
+    let (mut wake, late) = std::thread::scope(|s| {
+        let controller = e.clone();
+        let right_key = right.interest_key();
+        let key = scope.clone();
+        let (send, recv) = std::sync::mpsc::channel();
+        let thread = s.spawn(move || {
+            controller.wait_registrations(registered, WATCHDOG).unwrap();
+            controller.release(&right_key).unwrap();
+            recv.recv_timeout(WATCHDOG).unwrap();
+            controller.request_parent_stop(&key)
+        });
+        let result = d.wait_parent_timeout(&left, &right, &scope, WATCHDOG);
+        send.send(()).unwrap();
+        let late = thread.join().unwrap();
+        let ParentWait::Observed(wake) = result.unwrap() else {
+            panic!("actual child event, not parent stop")
+        };
+        (wake, late)
+    });
+    assert_eq!(late, Err(DriveError::StaleParentScope));
+    assert_eq!(wake.mask(), 2);
+    assert_eq!(
+        d.resume(right, wake.take_right().unwrap()).unwrap(),
+        Completion::Value(22)
+    );
+    e.release(&left.interest_key()).unwrap();
+    e.wait_terminal(&left.interest_key(), WATCHDOG).unwrap();
+    let mut wake = d.try_ready_any(&left, None).unwrap().unwrap();
+    assert_eq!(
+        d.resume(left, wake.take_left().unwrap()).unwrap(),
+        Completion::Value(11)
+    );
+    let report = d.finish().unwrap();
+    assert_eq!(
+        (
+            report.registrations,
+            report.parent_stop_requests,
+            report.parent_terminal_acks,
+            report.stop_requests,
+            report.settled
+        ),
+        (registered, 0, 0, 0, 2)
+    );
+}
