@@ -3409,3 +3409,19 @@ metadata or a native independent final-byte verifier, and synchronous
 blocking host wait is not a physical async graph. Native graph authority,
 actual async select source acceptance, optimizer proofs, parent/deadline,
 production providers and WASI multi-I/O parity remain later milestones.
+
+### Native Match payload/body lexical parity (R30b)
+
+The Natk-written compiler now distinguishes the lexical scope binding a
+match arm payload from the scope of its brace body, matching stage0. A
+body may consume the payload into a distinct same-name mutable binding
+without being mistaken for a duplicate declaration in that payload
+scope. The body scope is checked/retired first, then the payload scope
+must also be checked/retired before any falling-through owner snapshot
+or branch join. Same-body duplicate declarations and forgotten shadowed
+owners remain rejected. Wasm control depth and actual ownership transfers
+are unchanged. Actual stage1 tests cover terminal and falling-through
+same-name move, both branch outcomes, duplicate and shadowed-owner loss
+negatives, and real ordinary Co-Drive source owner shadow from the R30
+original fixture (cold Ready1042, no worker/registration/guest resume).
+No native async graph feature is introduced here.

@@ -336,3 +336,14 @@ problem, not license to force extra frame/yield; design separate.
   Independent strict loader, actual worker events/reaps and exact raw
   profile verified; no async guest resume, explicit capability required.
 - [x] Independent actual review/full regression/exact native fixedpoint/push.
+
+### R30b native match payload/body lexical parity
+
+- [x] Actual native stage1 RED terminal/fallthrough valid same-name owner
+  moves and original ordinary CoDrive fixture (code202 duplicate scope).
+- [x] Distinct pattern/payload scope and actual arm body scope, explicit
+  payload leave check before snapshot/join; ordinary same-body duplicate
+  and any shadowed-owner loss still rejected. No Wasm control change.
+- [x] Actual native stage1 all3 grouped tests GREEN incl both real
+  fallthrough paths, negative duplicate/abandon, actual CoDrive 1042.
+- [x] Independent actual review/full regression/exact native fixedpoint/push.

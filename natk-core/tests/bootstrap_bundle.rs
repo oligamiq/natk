@@ -3285,3 +3285,102 @@ fn main()->u64{match open(){BucketResult::Ok(p)=>{return settle(p);},BucketResul
     assert_ne!(status, Value::U64(0));
     assert!(bytes.is_none(), "stage1 published mixed group");
 }
+// Optional separate native lexical parity regression; do not combine with
+// R30 host-contract fixture correction unless intentionally authorized.
+#[test]
+fn selfhost_match_pattern_scope_is_distinct_from_arm_body_scope() {
+    let a = compiler();
+    let good = r#"
+#[noncopy] enum Owner{Held(u64)}
+#[noncopy] enum Wrap{Some(Owner),None}
+fn take(o:Owner)->u64{match o{Owner::Held(v)=>{return v;},}}
+fn main()->u64{
+  match Wrap::Some(Owner::Held(42)){
+    Wrap::Some(o)=>{let mut o:Owner=o;return take(o);},
+    Wrap::None=>{return 0;},
+  }
+}
+"#;
+    assert_eq!(
+        execute(&natk_core::compile(good).unwrap(), 100_000).unwrap(),
+        Value::U64(42)
+    );
+    let (status, bytes) = output(&a, framed(good, &[]));
+    assert_eq!(status, Value::U64(0));
+    let generated = natk_core::load_bootstrap_artifact(bytes.unwrap()).unwrap();
+    assert_eq!(execute(&generated, 100_000).unwrap(), Value::U64(42));
+    for bad in [
+        good.replace(
+            "let mut o:Owner=o;return take(o);",
+            "let mut o:Owner=o;let o:Owner=o;return take(o);",
+        ),
+        good.replace("let mut o:Owner=o;return take(o);", "let o:u64=9;return o;"),
+        good.replace("let mut o:Owner=o;return take(o);", "let o:u64=9;"),
+    ] {
+        assert!(natk_core::compile(&bad).is_err());
+        let (status, bytes) = output(&a, framed(&bad, &[]));
+        assert_ne!(status, Value::U64(0), "{bad}");
+        assert!(bytes.is_none());
+    }
+}
+
+#[test]
+fn selfhost_match_fallthrough_retires_checked_payload_scope_before_join() {
+    let a = compiler();
+    let source = r#"
+#[noncopy] enum Owner{Held(u64)}
+#[noncopy] enum Wrap{Some(Owner),None}
+fn take(o:Owner)->u64{match o{Owner::Held(v)=>{return v;},}}
+fn route(w:Wrap)->u64{
+    let mut result:u64=0;
+    match w{
+        Wrap::Some(o)=>{let mut o:Owner=o;result=take(o);},
+        Wrap::None=>{result=1;},
+    }
+    return result;
+}
+fn main()->u64{return route(Wrap::Some(Owner::Held(41)))+route(Wrap::None);}
+"#;
+    let (status, bytes) = output(&a, framed(source, &[]));
+    assert_eq!(status, Value::U64(0));
+    let generated = natk_core::load_bootstrap_artifact(bytes.unwrap()).unwrap();
+    assert_eq!(execute(&generated, 100_000).unwrap(), Value::U64(42));
+    let bad = source.replace("let mut o:Owner=o;result=take(o);", "let o:u64=9;result=o;");
+    assert!(natk_core::compile(&bad).is_err());
+    let (status, bytes) = output(&a, framed(&bad, &[]));
+    assert_ne!(status, Value::U64(0));
+    assert!(
+        bytes.is_none(),
+        "unconsumed shadowed payload must not reach fallthrough join"
+    );
+}
+
+#[test]
+fn selfhost_match_payload_body_scope_allows_real_codrive_owner_shadow() {
+    let stage1 = compiler();
+    let source = R30_STD_SOURCE.replace(
+        "PoolResult::Ok(owner)=>{let mut p:TestPool=owner;",
+        "PoolResult::Ok(p)=>{let mut p:TestPool=p;",
+    );
+    assert_ne!(source, R30_STD_SOURCE);
+    let modules = [
+        ("std::task::test", R30_STD_TEST),
+        ("std::task::select2", R30_STD_SELECT),
+    ];
+    let a = r30_load_stage1(&stage1, &source, &modules, true);
+    let baseline = natk_core::compile(&source).unwrap();
+    let (value, report) = natk_core::execute_with_codrive_report(&a, 1_000_000).unwrap();
+    assert_eq!(
+        (value, report),
+        natk_core::execute_with_codrive_report(&baseline, 1_000_000).unwrap()
+    );
+    assert_eq!(value, Value::U64(1042));
+    assert_eq!(
+        (
+            report.workers_started,
+            report.registrations,
+            report.guest_resume_calls
+        ),
+        (0, 0, 0)
+    );
+}

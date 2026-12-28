@@ -31,6 +31,7 @@ use bootstrap::layout::member_type;
 use bootstrap::layout::member_ordinal;
 use bootstrap::ownership::OwnerResult;
 use bootstrap::ownership::bind_local;
+use bootstrap::ownership::leave_scope;
 use bootstrap::ownership::snapshot;
 use bootstrap::ownership::restore_snapshot;
 use bootstrap::ownership::join_snapshot;
@@ -141,8 +142,14 @@ pub fn emit_match(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut 
         }
         match block(&s,token_span(after).end,n.body_end){
             Parsed::Ok(arm)=>{
-                let result:CheckResult=emit_block(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,decl_start,arm.start,arm.end,scope+1,depth+2,loop_depth,false,ordinary);
+                // Match payload and its brace-delimited arm body are
+                // distinct lexical scopes (as in the ordinary compiler).
+                // Keep Wasm control depth unchanged; retire the payload
+                // scope only after the body's own scope and owner checks.
+                let result:CheckResult=emit_block(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,decl_start,arm.start,arm.end,scope+2,depth+2,loop_depth,false,ordinary);
                 if result.code!=0{return result;}
+                let payload_exit:OwnerResult=leave_scope(&mut locals,scope+1);
+                if payload_exit.code!=0{return owner_error(payload_exit);}
                 if result.value==0{
                     if reachable==missing(){
                         let saved:OwnerResult=snapshot(&locals,&mut states);
