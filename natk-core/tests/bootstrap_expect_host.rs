@@ -171,9 +171,10 @@ fn denied_extra_allocation() -> &'static str {
      local.get $provider i64.eq if else unreachable end drop
      i64.const 1 i64.eq if else unreachable end"
 }
-fn accepted_rows() -> [u64; 16] {
+fn accepted_rows() -> [u64; 24] {
     [
-        1, 106, 0, 3, 2, 107, 0, 3, 131072, 106, 4, 8, 262144, 106, 4, 8,
+        1, 106, 0, 3, 2, 107, 0, 3, 131072, 106, 4, 8, 262144, 106, 4, 8, 524288, 106, 4, 8,
+        1048576, 107, 4, 8,
     ]
 }
 #[test]
@@ -201,7 +202,7 @@ fn real_report_and_wasm_publication_transfer_independent_budgeted_owners() {
         Value::U64(42)
     );
     let diag = diagnostics.unwrap();
-    assert_eq!(diag.len(), 4);
+    assert_eq!(diag.len(), 6);
     assert!(!diag.is_empty());
     let got = diag.rows().collect::<Vec<_>>();
     let wanted = rows
@@ -216,7 +217,9 @@ fn real_report_and_wasm_publication_transfer_independent_budgeted_owners() {
         })
         .collect::<Vec<_>>();
     assert_eq!(got, wanted);
-    assert_eq!(got.last().unwrap().property_name(), "call");
+    assert_eq!(got[3].property_name(), "call");
+    assert_eq!(got[4].property_name(), "overflow_check");
+    assert_eq!(got[5].property_name(), "bounds_check");
     assert!(execute_with_artifact_output(&a, 100_000, Some(b"abcdefgh".to_vec()), budget).is_err());
     assert!(execute_with_storage(&a, 100_000, budget).is_err());
 }
@@ -226,7 +229,7 @@ fn malformed_rows_preserve_the_same_owner_and_initialized_words() {
         vec![1, 106, 0],                  // incomplete
         vec![0, 106, 0, 1],               // unknown bit
         vec![3, 106, 0, 1],               // multiple bits
-        vec![524288, 106, 0, 1],          // outside property range
+        vec![2097152, 106, 0, 1],         // outside property range
         vec![1, 0, 0, 1],                 // verified must not be reported
         vec![1, 108, 0, 1],               // invalid status
         vec![1, 106, 1, 1],               // empty span

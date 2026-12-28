@@ -22,6 +22,7 @@ use bootstrap::parser::ExprNode;
 use bootstrap::parser::Parse;
 use bootstrap::parser::expression;
 use bootstrap::parser::symbol;
+use bootstrap::parser::keyword;
 use bootstrap::syntax::Parsed;
 use bootstrap::syntax::SyntaxNode;
 use bootstrap::syntax::statement;
@@ -50,6 +51,7 @@ use bootstrap::wasm_writer::begin_section;
 use bootstrap::wasm_writer::end_section;
 use bootstrap::wasm_writer::magic;
 use bootstrap::codegen_body::emit_function_result;
+use bootstrap::codegen_body::capture_check_trace;
 use bootstrap::codegen_body::emit_function_result_with_proofs;
 use bootstrap::codegen_body::emit_function_result_with_diagnostics_and_proofs;
 use bootstrap::codegen_body::emit_terminal_pending;
@@ -65,6 +67,7 @@ use bootstrap::codegen_body::emit_named_terminal_pending;
 use bootstrap::type_checker::grouped_expression;
 use bootstrap::semantic::CheckResult;
 use bootstrap::semantic::operation_mask;
+use bootstrap::semantic::check_property_mask;
 use bootstrap::semantic::OptimizationGroup;
 use bootstrap::semantic::OptimizationAttr;
 use bootstrap::semantic::optimization_group;
@@ -72,6 +75,8 @@ use bootstrap::semantic::optimization_attribute;
 use bootstrap::artifact_verify::pure_scalar_wasm;
 use bootstrap::artifact_verify::function_operations;
 use bootstrap::artifact_verify::function_range_operations;
+use bootstrap::artifact_verify::function_check_operations;
+use bootstrap::artifact_verify::function_check_body_operations;
 use bootstrap::artifact_verify::pending_test_wasm;
 use bootstrap::artifact_verify::pending_slice_wasm;
 use bootstrap::artifact_verify::pending_sequence_wasm;
@@ -213,6 +218,7 @@ fn final_function_requirements(s:&Input,symbols:&Block,sigs:&Block,out:&Block)->
                         if a.count==0{return pack_status(107,a.start,a.end);}
                         let group:OptimizationGroup=optimization_group(&s,a);
                         if group.code!=0{return pack_status(107,a.start,a.end);}
+                        if check_property_mask(group.hard|group.expected)!=0{return pack_status(107,a.start,a.end);}
                         let hard:u64=operation_mask(group.hard);
                         if hard!=0||group.warning_words!=0{
                             let index:u64=record_field(&sigs,i,11);
@@ -463,6 +469,7 @@ fn warning_catalog(s:&Input,symbols:&Block,sigs:&Block)->CheckResult{
             if group.code!=0{return CheckResult{code:2,start:group.start,end:group.end,value:0};}
             if group.hard!=0||group.warning_words!=0{
                 if group.start<previous||group.end<=group.start{return CheckResult{code:2,start:group.start,end:group.end,value:0};}
+                if check_property_mask(group.hard|group.expected)!=0&&host_count(&sigs)!=0{return CheckResult{code:2,start:group.start,end:group.end,value:0};}
                 previous=group.end;
             }
             if group.warning_words!=0{
@@ -485,7 +492,7 @@ fn function_effect_requirements(s:&Input,symbols:&Block,sigs:&Block,owner:u64,al
     match attributes(&s,start,end){
         Parsed::Ok(a)=>{
             let checked:OptimizationGroup=optimization_group(&s,a);
-            if !allow||a.count==0||checked.code!=0{return CheckResult{code:2,start:a.start,end:a.end,value:0};}
+            if !allow||a.count==0||checked.code!=0||check_property_mask(checked.hard|checked.expected)!=0{return CheckResult{code:2,start:a.start,end:a.end,value:0};}
             return CheckResult{code:0,start:a.start,end:a.end,value:checked.hard};
         },
         Parsed::Err(e)=>{return CheckResult{code:1,start:e.start,end:e.end,value:0};},
@@ -623,16 +630,44 @@ fn finite_statement_effect(s:&Input,symbols:&Block,sigs:&Block)->bool{
     return false;
 }
 #[copy]
-struct StatementEvidence{code:u64,start:u64,end:u64,proof_words:u64,diagnostic_words:u64,warning_start:u64,warning_end:u64}
+struct StatementEvidence{code:u64,start:u64,end:u64,proof_words:u64,trace_words:u64,diagnostic_words:u64,warning_start:u64,warning_end:u64}
 fn invalid_statement_evidence(code:u64,start:u64,end:u64)->StatementEvidence{
-    return StatementEvidence{code:code,start:start,end:end,proof_words:0,diagnostic_words:0,warning_start:0,warning_end:0};
+    return StatementEvidence{code:code,start:start,end:end,proof_words:0,trace_words:0,diagnostic_words:0,warning_start:0,warning_end:0};
+}
+// An explicit upper reservation: every arithmetic/index token may
+// generate at most one marker, each match two structural markers, each
+// defined function one root footer. Actual deleted markers consume no rows.
+// Only scan these tokens when a source check property was requested.
+fn check_trace_words(s:&Input,sigs:&Block)->u64{
+    let mut i:u64=0;let mut words:u64=0;
+    while i<record_count(&sigs){
+        if record_field(&sigs,i,0)==1&&record_field(&sigs,i,10)==0{
+            if words>missing()-6{return missing();}words=words+6;
+            let start:u64=record_field(&sigs,i,8);let end:u64=record_field(&sigs,i,9);
+            let mut pos:u64=start;
+            while pos<end{
+                let t:Token=next(&s,pos);let span:Span=token_span(t);
+                if span.start<pos||span.end<=pos||span.end>end{return missing();}
+                let op:u64=symbol(&s,t);let mut add:u64=0;
+                if op==43||op==45||op==42||op==91{add=6;}
+                if keyword(&s,t,"match"){add=12;}
+                if words>missing()-add{return missing();}words=words+add;pos=span.end;
+            }
+        }
+        i=i+1;
+    }
+    return words;
 }
 fn statement_evidence(s:&Input,symbols:&Block,sigs:&Block)->StatementEvidence{
     let mut i:u64=0;let mut words:u64=0;let mut diagnostic:u64=0;
     let mut first:u64=0;let mut last:u64=0;let mut warn_start:u64=0;let mut warn_end:u64=0;
+    let mut check_start:u64=0;let mut check_end:u64=0;
     while i<record_count(&sigs){
         if record_field(&sigs,i,0)==1&&record_field(&sigs,i,10)==0{
             let start:u64=record_field(&sigs,i,8);let end:u64=record_field(&sigs,i,9);
+            let fun:OptimizationGroup=function_optimization(&s,&symbols,&sigs,i);
+            if fun.code!=0{return invalid_statement_evidence(2,fun.start,fun.end);}
+            if check_end==0&&check_property_mask(fun.hard|fun.expected)!=0{check_start=fun.start;check_end=fun.end;}
             let open:Token=next(&s,start);let mut pos:u64=token_span(open).end;
             if symbol(&s,open)!=123{return invalid_statement_evidence(1,start,end);}
             while pos<end{
@@ -645,6 +680,7 @@ fn statement_evidence(s:&Input,symbols:&Block,sigs:&Block)->StatementEvidence{
                                 Parsed::Ok(a)=>{
                                     let group:OptimizationGroup=optimization_group(&s,a);
                                     if a.count==0||a.count!=n.count||a.start!=n.start||a.end>n.body_start||group.code!=0||host_count(&sigs)!=0{return invalid_statement_evidence(2,a.start,a.end);}
+                                    if check_end==0&&check_property_mask(group.hard|group.expected)!=0{check_start=a.start;check_end=a.end;}
                                     if words==0{
                                         if finite_statement_effect(&s,&symbols,&sigs){return invalid_statement_evidence(2,a.start,a.end);}
                                         first=a.start;last=a.end;
@@ -669,7 +705,14 @@ fn statement_evidence(s:&Input,symbols:&Block,sigs:&Block)->StatementEvidence{
         }
         i=i+1;
     }
-    return StatementEvidence{code:0,start:first,end:last,proof_words:words,diagnostic_words:diagnostic,warning_start:warn_start,warning_end:warn_end};
+    let mut trace:u64=0;
+    if check_end!=0{
+        if host_count(&sigs)!=0||finite_statement_effect(&s,&symbols,&sigs){return invalid_statement_evidence(2,check_start,check_end);}
+        trace=check_trace_words(&s,&sigs);
+        if trace==missing()||trace==0||words>missing()-trace{return invalid_statement_evidence(11,check_start,check_end);}
+        if words==0{first=check_start;last=check_end;}
+    }
+    return StatementEvidence{code:0,start:first,end:last,proof_words:words,trace_words:trace,diagnostic_words:diagnostic,warning_start:warn_start,warning_end:warn_end};
 }
 fn combined_warning_catalog(functions:CheckResult,statements:StatementEvidence)->CheckResult{
     if functions.code!=0{return functions;}
@@ -681,28 +724,127 @@ fn combined_warning_catalog(functions:CheckResult,statements:StatementEvidence)-
     }
     return CheckResult{code:0,start:start,end:end,value:functions.value+statements.diagnostic_words};
 }
-// Match exact compiler-owned provenance row to its actual final function
-// instruction boundaries. A missing range is structural failure, never an
-// advisory Unknown optimization result.
-fn statement_row_operations(out:&Block,proofs:&Block,group:OptimizationGroup,index:u64,row:u64,previous:u64)->CheckResult{
-    if group.code!=0||row>length(&proofs)||length(&proofs)-row<6{return CheckResult{code:2,start:group.start,end:group.end,value:0};}
+// Check facts occupy a separate domain from logical source property bits
+// and the ordinary operation scanner (which deliberately ignores trap kind).
+fn check_fact_mask(mask:u64)->u64{
+    let mut result:u64=0;
+    if (mask&524288)!=0{result=result|8;}
+    if (mask&1048576)!=0{result=result|16;}
+    return result;
+}
+// One defined function emits its untagged statement rows first, followed
+// by its tagged check rows. Do not treat another function's evidence as our
+// own. The caller separately verifies the expected exact statement count.
+fn function_trace_slice(proofs:&Block,index:u64,row:u64)->CheckResult{
+    let end:u64=length(&proofs);
+    if row>end||row%6!=0||end%6!=0||index>=4294967296{return CheckResult{code:2,start:0,end:0,value:0};}
+    let mut p:u64=row;
+    while p<end&&seq_word(&proofs,p)==index{p=p+6;}
+    let first:u64=p;let tagged:u64=index|9223372036854775808;
+    while p<end&&seq_word(&proofs,p)==tagged{p=p+6;}
+    return CheckResult{code:0,start:first,end:p,value:0};
+}
+// Source provenance is a compiler-owned claim, not an arbitrary source
+// offset attached to an opcode. Reparse the exact original operation or
+// structural construct, bounded by its actual containing function.
+fn check_source_shape(s:&Input,a:u64,b:u64,kind:u64,begin:u64,end:u64)->bool{
+    if a<begin||a>=b||b>end{return false;}
+    if kind==3{
+        if a==begin&&b==end{return true;}
+        match statement(&s,a,b,false){
+            Parsed::Ok(n)=>{return n.kind==42&&n.start==a&&n.end==b;},
+            Parsed::Err(e)=>{return false;},
+        }
+    }
+    match expression(&s,a,1,b){
+        Parse::Ok(n)=>{
+            if n.start!=a||n.end!=b{return false;}
+            if kind==1{return (n.kind==7&&n.op==45)||(n.kind==8&&(n.op==43||n.op==45||n.op==42));}
+            return kind==2&&n.kind==10;
+        },
+        Parse::Err(e)=>{return false;},
+    }
+}
+fn validate_check_sources(s:&Input,proofs:&Block,first:u64,last:u64,begin:u64,end:u64)->bool{
+    let mut row:u64=first;
+    while row<last{
+        let a:u64=seq_word(&proofs,row+2);let b:u64=seq_word(&proofs,row+3);let kind:u64=seq_word(&proofs,row+4);
+        if !check_source_shape(&s,a,b,kind,begin,end){return false;}
+        row=row+6;
+    }
+    return row==last;
+}
+// A surviving trap attributed to a marked statement must belong both to
+// that statement's original source and to its exact final byte interval.
+fn check_statement_sources(proofs:&Block,trace:CheckResult,source_start:u64,source_end:u64,code_start:u64,code_end:u64)->bool{
+    let mut row:u64=trace.start;
+    while row<trace.end{
+        let a:u64=seq_word(&proofs,row+2);let b:u64=seq_word(&proofs,row+3);let at:u64=seq_word(&proofs,row+1);
+        let source_inside:bool=a>=source_start&&b<=source_end;
+        let code_inside:bool=at>=code_start&&at<code_end;
+        if source_inside!=code_inside{return false;}
+        row=row+6;
+    }
+    return true;
+}
+fn hard_scope_status(group:OptimizationGroup,retained:u64)->u64{
+    if retained==missing(){return pack_status(107,group.start,group.end);}
+    let hard:u64=operation_mask(group.hard)|check_fact_mask(group.hard);
+    if (hard&retained)!=0{return pack_status(106,group.start,group.end);}
+    // Local absence adjacent to a real direct Call is not a closed proof
+    // for a branch or check request until callee provenance is established.
+    if (hard&26)!=0&&(retained&4)!=0{return pack_status(107,group.start,group.end);}
+    return 0;
+}
+// Match exact compiler-owned statement provenance row to actual final
+// instruction boundaries. A missing range is a structural failure, never
+// an advisory Unknown result. Check rows are validated even off-range.
+fn statement_row_operations(out:&Block,proofs:&Block,group:OptimizationGroup,index:u64,row:u64,previous:u64,trace:CheckResult,checks:bool,source_start:u64,source_end:u64)->CheckResult{
+    if group.code!=0||row>trace.start||trace.start-row<6{return CheckResult{code:2,start:group.start,end:group.end,value:0};}
     let mask:u64=operation_mask(group.hard|group.expected);
     if seq_word(&proofs,row)!=index||seq_word(&proofs,row+1)!=group.start||seq_word(&proofs,row+2)!=group.end||seq_word(&proofs,row+5)!=mask{return CheckResult{code:2,start:group.start,end:group.end,value:0};}
     let first:u64=seq_word(&proofs,row+3);let last:u64=seq_word(&proofs,row+4);
     if first<previous||last<first{return CheckResult{code:2,start:group.start,end:group.end,value:0};}
-    let retained:u64=function_range_operations(&out,index,first,last);
+    let mut retained:u64=function_range_operations(&out,index,first,last);
     if retained==missing(){return CheckResult{code:2,start:group.start,end:group.end,value:0};}
+    if checks{
+        if !check_statement_sources(&proofs,trace,source_start,source_end,first,last){return CheckResult{code:2,start:group.start,end:group.end,value:0};}
+        if check_property_mask(group.hard|group.expected)!=0{
+            let fact:u64=function_check_operations(&out,index,first,last,&proofs,trace.start,trace.end);
+            if fact==missing(){return CheckResult{code:2,start:group.start,end:group.end,value:0};}
+            retained=retained|fact;
+        }
+    }else if check_property_mask(group.hard|group.expected)!=0{return CheckResult{code:2,start:group.start,end:group.end,value:0};}
     return CheckResult{code:0,start:first,end:last,value:retained};
 }
-// Rewalk source in defined-function order and match every exact proof row.
-// All byte observations use the final already-validated pure scalar module.
-fn final_statement_requirements(s:&Input,sigs:&Block,out:&Block,proofs:&Block)->u64{
+// Hard and structural verification over every ordinary defined function,
+// before any expectation row can be emitted. Trace reservation is an
+// upper bound; exact actual statement count and trace coverage are checked
+// independently against the final already structurally verified Wasm.
+fn final_proven_requirements(s:&Input,symbols:&Block,sigs:&Block,out:&Block,proofs:&Block,proof_words:u64,checks:bool)->u64{
     if host_count(&sigs)!=0||length(&proofs)%6!=0{return 107;}
-    let mut i:u64=0;let mut row:u64=0;
+    let mut i:u64=0;let mut row:u64=0;let mut statements:u64=0;
     while i<record_count(&sigs){
         if record_field(&sigs,i,0)==1&&record_field(&sigs,i,10)==0{
             let index:u64=record_field(&sigs,i,11);
             let start:u64=record_field(&sigs,i,8);let end:u64=record_field(&sigs,i,9);
+            let trace:CheckResult=function_trace_slice(&proofs,index,row);
+            if trace.code!=0{return pack_status(107,start,end);}
+            let mut fact:u64=0;
+            if checks{
+                if !validate_check_sources(&s,&proofs,trace.start,trace.end,start,end){return pack_status(107,start,end);}
+                fact=function_check_body_operations(&out,index,&proofs,trace.start,trace.end);
+                if fact==missing(){return pack_status(107,start,end);}
+            }else if trace.start!=trace.end{return pack_status(107,start,end);}
+            let fun:OptimizationGroup=function_optimization(&s,&symbols,&sigs,i);
+            if fun.code!=0{return pack_status(107,fun.start,fun.end);}
+            if check_property_mask(fun.hard|fun.expected)!=0&&!checks{return pack_status(107,fun.start,fun.end);}
+            if operation_mask(fun.hard)!=0||check_property_mask(fun.hard)!=0||fun.warning_words!=0{
+                let retained:u64=function_operations(&out,index);
+                if retained==missing(){return pack_status(107,fun.start,fun.end);}
+                let status:u64=hard_scope_status(fun,retained|fact);
+                if status!=0{return status;}
+            }
             let mut pos:u64=token_span(next(&s,start)).end;
             let mut previous:u64=0;
             while pos<end{
@@ -715,12 +857,12 @@ fn final_statement_requirements(s:&Input,sigs:&Block,out:&Block,proofs:&Block)->
                                 Parsed::Ok(a)=>{
                                     let group:OptimizationGroup=optimization_group(&s,a);
                                     if group.code!=0||a.count==0||a.count!=n.count||a.start!=n.start||a.end>n.body_start{return pack_status(107,a.start,a.end);}
-                                    let ops:CheckResult=statement_row_operations(&out,&proofs,group,index,row,previous);
+                                    let ops:CheckResult=statement_row_operations(&out,&proofs,group,index,row,previous,trace,checks,n.body_start,n.end);
                                     if ops.code!=0{return pack_status(107,a.start,a.end);}
-                                    let hard:u64=operation_mask(group.hard);
-                                    if (hard&ops.value)!=0{return pack_status(106,a.start,a.end);}
-                                    if (hard&2)!=0&&(ops.value&4)!=0{return pack_status(107,a.start,a.end);}
+                                    let status:u64=hard_scope_status(group,ops.value);
+                                    if status!=0{return status;}
                                     previous=ops.end;row=row+6;
+                                    if statements>missing()-6{return 107;}statements=statements+6;
                                 },
                                 Parsed::Err(e)=>{return pack_status(107,e.start,e.end);},
                             }
@@ -731,10 +873,11 @@ fn final_statement_requirements(s:&Input,sigs:&Block,out:&Block,proofs:&Block)->
                     Parsed::Err(e)=>{return pack_status(107,e.start,e.end);},
                 }
             }
+            if row!=trace.start{return pack_status(107,start,end);}row=trace.end;
         }
         i=i+1;
     }
-    if row!=length(&proofs){return 107;}
+    if row!=length(&proofs)||statements!=proof_words{return 107;}
     return 0;
 }
 
@@ -768,7 +911,7 @@ pub fn prepare_bundle(s:&Input,symbols:&mut Block,layout:&mut Block,sigs:&mut Bl
     let evidence:StatementEvidence=statement_evidence(&s,&symbols,&sigs);
     let combined:CheckResult=combined_warning_catalog(warnings,evidence);
     if combined.code!=0{return preparation(pack_status(107,combined.start,combined.end),0);}
-    return Prepared{code:0,body_span:max_span,proof_words:evidence.proof_words,diagnostic_words:combined.value};
+    return Prepared{code:0,body_span:max_span,proof_words:evidence.proof_words+evidence.trace_words,diagnostic_words:combined.value};
 }
 fn clear_scratch(b:&mut Block)->bool{
     match truncate(&mut b,0){Status::Ok=>{return true;},Status::Err(e)=>{return false;},}
@@ -790,7 +933,7 @@ pub fn compile_prepared(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals
     let warnings:CheckResult=warning_catalog(&s,&symbols,&sigs);
     if warnings.code!=0||warnings.value!=0{return pack_status(107,warnings.start,warnings.end);}
     let evidence:StatementEvidence=statement_evidence(&s,&symbols,&sigs);
-    if evidence.code!=0||evidence.proof_words!=0{return pack_status(107,evidence.start,evidence.end);}
+    if evidence.code!=0||evidence.proof_words!=0||evidence.trace_words!=0{return pack_status(107,evidence.start,evidence.end);}
     let result:Compilation=compile_prepared_inner(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out);
     return result.code;
 }
@@ -801,6 +944,13 @@ fn expectation_status(bit:u64,retained:u64,closed_effect:bool)->u64{
     // Source property 4 is logical allocation, whereas decoded opcode
     // fact 4 means a direct Call. Keep these independent even for the
     // exact finite root, whose real begin/resume are actual Call opcodes.
+    let check:u64=check_fact_mask(bit);
+    if check!=0{
+        if closed_effect{return 107;}
+        if (check&retained)!=0{return 106;}
+        if (retained&4)!=0{return 107;}
+        return 0;
+    }
     let operation:u64=operation_mask(bit);
     if operation!=0{
         if (operation&retained)!=0{return 106;}
@@ -821,7 +971,7 @@ fn collect_expectations(s:&Input,root:OptimizationGroup,retained:u64,closed_effe
         if attr.code!=0||attr.start<pos||attr.end<=attr.start||attr.end>root.end{return pack_status(107,root.start,root.end);}
         if attr.required==0{
             let mut bit:u64=1;
-            while bit<=262144{
+            while bit<=1048576{
                 if (attr.mask&bit)!=0{
                     words=words+4;
                     if words>root.warning_words{return pack_status(107,attr.start,attr.end);}
@@ -865,18 +1015,26 @@ fn collect_function_expectations(s:&Input,symbols:&Block,sigs:&Block,out:&Block,
     if planned!=warnings.value||length(&diagnostics)>planned{return pack_status(107,warnings.start,warnings.end);}
     return 0;
 }
-fn collect_combined_expectations(s:&Input,symbols:&Block,sigs:&Block,out:&Block,proofs:&Block,diagnostics:&mut Block,warnings:CheckResult)->u64{
+fn collect_combined_expectations(s:&Input,symbols:&Block,sigs:&Block,out:&Block,proofs:&Block,diagnostics:&mut Block,warnings:CheckResult,checks:bool)->u64{
     if host_count(&sigs)!=0||length(&proofs)%6!=0{return pack_status(107,warnings.start,warnings.end);}
     let mut planned:u64=0;let mut previous:u64=0;let mut i:u64=0;let mut row:u64=0;
     while i<record_count(&sigs){
         if record_field(&sigs,i,0)==1&&record_field(&sigs,i,10)==0{
             let index:u64=record_field(&sigs,i,11);
+            let trace:CheckResult=function_trace_slice(&proofs,index,row);
+            if trace.code!=0{return 107;}
             let group:OptimizationGroup=function_optimization(&s,&symbols,&sigs,i);
             if group.code!=0{return pack_status(107,group.start,group.end);}
             if group.warning_words!=0{
                 if group.start<previous||group.end<=group.start||planned>warnings.value||group.warning_words>warnings.value-planned{return pack_status(107,group.start,group.end);}
-                let retained:u64=function_operations(&out,index);
+                let mut retained:u64=function_operations(&out,index);
                 if retained==missing(){return pack_status(107,group.start,group.end);}
+                if check_property_mask(group.expected)!=0{
+                    if !checks{return pack_status(107,group.start,group.end);}
+                    let fact:u64=function_check_body_operations(&out,index,&proofs,trace.start,trace.end);
+                    if fact==missing(){return pack_status(107,group.start,group.end);}
+                    retained=retained|fact;
+                }
                 let status:u64=collect_expectations(&s,group,retained,false,&mut diagnostics);
                 if status!=0{return status;}
                 previous=group.end;planned=planned+group.warning_words;
@@ -893,7 +1051,7 @@ fn collect_combined_expectations(s:&Input,symbols:&Block,sigs:&Block,out:&Block,
                                 Parsed::Ok(a)=>{
                                     let stmt:OptimizationGroup=optimization_group(&s,a);
                                     if stmt.code!=0||a.count==0||a.count!=n.count||a.start!=n.start||a.end>n.body_start{return pack_status(107,a.start,a.end);}
-                                    let ops:CheckResult=statement_row_operations(&out,&proofs,stmt,index,row,prev_code);
+                                    let ops:CheckResult=statement_row_operations(&out,&proofs,stmt,index,row,prev_code,trace,checks,n.body_start,n.end);
                                     if ops.code!=0{return pack_status(107,a.start,a.end);}
                                     prev_code=ops.end;row=row+6;
                                     if stmt.warning_words!=0{
@@ -911,6 +1069,7 @@ fn collect_combined_expectations(s:&Input,symbols:&Block,sigs:&Block,out:&Block,
                     Parsed::Err(e)=>{return pack_status(107,e.start,e.end);},
                 }
             }
+            if row!=trace.start{return pack_status(107,start,end);}row=trace.end;
         }
         i=i+1;
     }
@@ -925,7 +1084,7 @@ pub fn compile_prepared_with_diagnostics(s:&Input,symbols:&Block,layout:&Block,s
     let warnings:CheckResult=warning_catalog(&s,&symbols,&sigs);
     if warnings.code!=0||warnings.value==0{return pack_status(107,warnings.start,warnings.end);}
     let evidence:StatementEvidence=statement_evidence(&s,&symbols,&sigs);
-    if evidence.code!=0||evidence.proof_words!=0{return pack_status(107,evidence.start,evidence.end);}
+    if evidence.code!=0||evidence.proof_words!=0||evidence.trace_words!=0{return pack_status(107,evidence.start,evidence.end);}
     let result:Compilation=compile_prepared_inner(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out);
     if result.code!=0{return result.code;}
     if result.closed_effect!=0{
@@ -1009,8 +1168,8 @@ pub fn compile_prepared_with_proofs(s:&Input,symbols:&Block,layout:&Block,sigs:&
     let evidence:StatementEvidence=statement_evidence(&s,&symbols,&sigs);
     let combined:CheckResult=combined_warning_catalog(warnings,evidence);
     if combined.code!=0||combined.value!=0{return pack_status(107,combined.start,combined.end);}
-    if evidence.proof_words==0{return pack_status(107,evidence.start,evidence.end);}
-    return emit_proven_bundle(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,&mut proofs,evidence.proof_words,false);
+    if evidence.proof_words==0&&evidence.trace_words==0{return pack_status(107,evidence.start,evidence.end);}
+    return emit_proven_bundle(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,&mut proofs,evidence.proof_words,evidence.trace_words,false);
 }
 // Both independently reserved owners are required for a pure ordinary
 // statement proof with any advisory scope. No Pending or backing emission.
@@ -1020,12 +1179,12 @@ pub fn compile_prepared_with_proofs_and_diagnostics(s:&Input,symbols:&Block,layo
     let evidence:StatementEvidence=statement_evidence(&s,&symbols,&sigs);
     let combined:CheckResult=combined_warning_catalog(warnings,evidence);
     if combined.code!=0||combined.value==0{return pack_status(107,combined.start,combined.end);}
-    if evidence.proof_words==0{return pack_status(107,evidence.start,evidence.end);}
-    let emitted:u64=emit_proven_bundle(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,&mut proofs,evidence.proof_words,true);
+    if evidence.proof_words==0&&evidence.trace_words==0{return pack_status(107,evidence.start,evidence.end);}
+    let emitted:u64=emit_proven_bundle(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,&mut proofs,evidence.proof_words,evidence.trace_words,true);
     if emitted!=0{return emitted;}
-    return collect_combined_expectations(&s,&symbols,&sigs,&out,&proofs,&mut diagnostics,combined);
+    return collect_combined_expectations(&s,&symbols,&sigs,&out,&proofs,&mut diagnostics,combined,evidence.trace_words!=0);
 }
-fn emit_proven_bundle(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,proofs:&mut Block,proof_words:u64,advisory:bool)->u64{
+fn emit_proven_bundle(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,proofs:&mut Block,proof_words:u64,trace_words:u64,advisory:bool)->u64{
     if length(&symbols)==0||length(&sigs)==0||length(&locals)!=0||length(&states)!=0||length(&decls)!=0||length(&code)!=0||length(&out)!=0||length(&proofs)!=0||host_count(&sigs)!=0{return 107;}
     if !emit_header(&s,&layout,&sigs,&mut out){return 102;}
     let bodies:u64=begin_section(&mut out,10);let count:u64=callable_count(&sigs);
@@ -1040,16 +1199,19 @@ fn emit_proven_bundle(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&
                 emitted=emit_function_result_with_proofs(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,&mut proofs,i);
             }
             if emitted.code!=0{return pack_status(200+emitted.code,emitted.start,emitted.end);}
+            if trace_words!=0{
+                let index:u64=record_field(&sigs,i,11);let end:u64=length(&code);
+                if !capture_check_trace(&code,&mut proofs,index,0,end){return 107;}
+                if length(&proofs)>proof_words+trace_words{return 107;}
+            }
             if !clear_scratch(&mut locals)||!clear_scratch(&mut states)||!clear_scratch(&mut decls)||!clear_scratch(&mut code){return 105;}
         }
         i=i+1;
     }
-    if length(&proofs)!=proof_words{return 107;}
+    if length(&proofs)<proof_words||length(&proofs)>proof_words+trace_words{return 107;}
     if !end_section(&mut out,bodies){return 102;}
     if !pure_scalar_wasm(&out){return 104;}
-    let global:u64=final_function_requirements(&s,&symbols,&sigs,&out);
-    if global!=0{return global;}
-    return final_statement_requirements(&s,&sigs,&out,&proofs);
+    return final_proven_requirements(&s,&symbols,&sigs,&out,&proofs,proof_words,trace_words!=0);
 }
 
 // Enumerate source-planned direct interests without changing ordinary

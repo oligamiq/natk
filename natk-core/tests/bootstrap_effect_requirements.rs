@@ -233,3 +233,25 @@ fn call_requirement_is_distinct_from_logical_allocation_and_computation() {
         (12 << 40) | (262144 << 20) | (262144 | 4)
     );
 }
+
+#[test]
+fn explicit_check_properties_remain_distinct_from_branch_and_call_facts() {
+    let detailed = driver("bundle_effect_requirements");
+    let bundle = driver("bundle_require_attributes");
+    let direct = driver("require_attributes");
+    let src = "#[require(overflow_check)] fn main()->u64{1}";
+    assert_eq!(read(&detailed, src), 524288);
+    assert_eq!(read(&bundle, src), 0);
+    assert_eq!(read(&direct, src), (2 << 56) | (10 << 36) | (24 << 18));
+    let src = "#[require_eliminated(bounds_check,overflow_check,branch,call)] fn main()->u64{1}";
+    assert_eq!(read(&detailed, src), 1048576 | 524288 | 262144 | 2);
+    assert_eq!(read(&bundle, src), 6);
+    let group = warning_driver(
+        "let r=optimization_group(&input,a);if r.code!=0{return 18446744073709551615;}return (r.warning_words<<44)|(r.hard<<22)|r.expected;",
+    );
+    let src = "#[require(bounds_check)] #[expect(overflow_check,bounds_check,overflow_check)] #[expect_eliminated(bounds_check)] fn main()->u64{1}";
+    assert_eq!(
+        read(&group, src),
+        (12 << 44) | (1048576 << 22) | (524288 | 1048576)
+    );
+}

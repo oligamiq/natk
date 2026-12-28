@@ -414,6 +414,14 @@ pub fn function_check_operations(out:&Block,index:u64,relative_start:u64,relativ
     return mask;
 }
 
+// Whole-body convenience entry with the same independently decoded trap
+// completeness and boundary checks as an exact statement subrange.
+pub fn function_check_body_operations(out:&Block,index:u64,trace:&Block,firstRowWord:u64,lastRowWord:u64)->u64{
+    let body:Section=function_operator_section(&out,index);
+    if body.start==missing()||body.start>body.end{return missing();}
+    return function_check_operations(&out,index,0,body.end-body.start,&trace,firstRowWord,lastRowWord);
+}
+
 // This effect-aware verifier proves the exact finite terminal-interest
 // protocol and scalar/memoryless shape. It never treats Pending as Ready or
 // makes a semantic allocation proof. Independent Wasm type/stack validation

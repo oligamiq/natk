@@ -86,6 +86,9 @@ fn go(s:&Input)->u64{match open(){ProviderResult::Ok(p)=>{let v:u64=first(&s,&p)
 fn main()->u64{match acquire(){Open::Ok(s)=>{let v:u64=go(&s);release(s);return v;},Open::Err(e)=>{return 905;},}}
 "#;
 fn artifact(query: &str) -> Artifact {
+    artifact_with_capacity(query, 16384)
+}
+fn artifact_with_capacity(query: &str, capacity: usize) -> Artifact {
     let source = include_str!("../../bootstrap/signatures.nk");
     let mut registry = STANDARD_MODULES.to_vec();
     registry.extend_from_slice(MODULES);
@@ -93,7 +96,13 @@ fn artifact(query: &str) -> Artifact {
         path: "bootstrap::signatures",
         source,
     });
-    compile_with_modules(&DRIVER.replace("QUERY", query), &registry).unwrap()
+    compile_with_modules(
+        &DRIVER
+            .replace("QUERY", query)
+            .replace("16384", &capacity.to_string()),
+        &registry,
+    )
+    .unwrap()
 }
 fn bundle(modules: &[(&str, &str)]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -105,7 +114,10 @@ fn bundle(modules: &[(&str, &str)]) -> Vec<u8> {
     out
 }
 fn run(a: &Artifact, modules: &[(&str, &str)]) -> u64 {
-    match execute_with_input_and_storage(a, 2_000_000_000, bundle(modules), 49152).unwrap() {
+    run_with_capacity(a, modules, 16384)
+}
+fn run_with_capacity(a: &Artifact, modules: &[(&str, &str)], capacity: usize) -> u64 {
+    match execute_with_input_and_storage(a, 2_000_000_000, bundle(modules), capacity * 3).unwrap() {
         Value::U64(v) => v,
         _ => panic!("expected u64"),
     }
@@ -182,9 +194,7 @@ fn rejects_incomplete_unknown_and_wrong_role_host_contracts() {
 }
 #[test]
 fn actual_bootstrap_backing_signatures_and_host_indices() {
-    let a = artifact(
-        "if host_count(&sigs)!=15||callable_count(&sigs)<50{return 99;}let mut i:u64=0;let mut imports:u64=0;let mut functions:u64=15;let mut mask:u64=0;while i<record_count(&sigs){if record_field(&sigs,i,0)==1{let prim:u64=record_field(&sigs,i,10);let idx:u64=record_field(&sigs,i,11);if prim!=0{if idx!=imports{return 98;}if prim>15||(mask&(1<<prim))!=0{return 96;}mask=mask|(1<<prim);imports=imports+1;}else{if idx!=functions{return 97;}functions=functions+1;}}i=i+1;}if imports!=15||mask!=65534{return 95;}return 0;",
-    );
+    let query = "if host_count(&sigs)!=15||callable_count(&sigs)<50{return 99;}let mut i:u64=0;let mut imports:u64=0;let mut functions:u64=15;let mut mask:u64=0;while i<record_count(&sigs){if record_field(&sigs,i,0)==1{let prim:u64=record_field(&sigs,i,10);let idx:u64=record_field(&sigs,i,11);if prim!=0{if idx!=imports{return 98;}if prim>15||(mask&(1<<prim))!=0{return 96;}mask=mask|(1<<prim);imports=imports+1;}else{if idx!=functions{return 97;}functions=functions+1;}}i=i+1;}if imports!=15||mask!=65534{return 95;}return 0;";
     let mut sources = vec![("", "fn main()->u64{return 0;}")];
     for m in MODULES {
         sources.push((m.path, m.source));
@@ -224,7 +234,13 @@ fn actual_bootstrap_backing_signatures_and_host_indices() {
             include_str!("../../library/alloc/diagnostics.nk"),
         ),
     ]);
-    assert_eq!(run(&a, &sources), 0);
+    // Derive an explicit caller reservation from the actual framed source,
+    // just as the production bootstrap driver does. A fixed 16K-word
+    // signature test table is no longer sufficient for the grown compiler.
+    // This changes only the test caller's supplied Provider budget.
+    let capacity = bundle(&sources).len() + 512;
+    let a = artifact_with_capacity(query, capacity);
+    assert_eq!(run_with_capacity(&a, &sources, capacity), 0);
 }
 
 #[test]

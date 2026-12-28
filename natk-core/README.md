@@ -2309,3 +2309,53 @@ a7d9807985a21d605636d9f61f02f68f7a0144b5d1c0bc0561b5311383c88ce0;
 All 65 previously emitted successful fixture modules are byte-identical
 to the previous compiler's output. All 461 workspace/native tests,
 fmt/check/strict Clippy and diff verification passed.
+
+### Check-specific assertions over actual ordinary final code
+
+The existing provisional Rust property names `overflow_check` and
+`bounds_check` are now recognized by the self-host ordinary pure
+bundle language path (source property bits 524288 and 1048576).
+Neither is inferred from generic computation/branch/call facts.
+When either is requested, preflight explicitly reserves trace
+backing under the same Provider using the lexical upper bound:
+six words per potentially checked arithmetic/index token, two
+structural rows per match, and one structural footer row per
+defined function. The existing exact six-word marked-statement
+reservation remains separate in the total; no-check requests
+retain the old reservation. Actual surviving rows can be fewer
+than their conservative reserved bound. The ordinary emitter
+appends each defined function's exact tagged rows after its
+statement rows, before clearing its actual scratch.
+
+The final proof pass checks all actual Unreachable and marker
+rows, reparses each original arithmetic/index/root-body/match
+source span within the actual function, and verifies both
+original source containment and final instruction-range
+containment for every marked statement. The retained local
+overflow/bounds check is status 106; a real direct call with
+no proven transitive check effect remains Unknown 107 rather
+than borrowing a sibling's proof. Only after every hard and
+structural verification succeeds does the compiler emit
+advisory warnings in source order. Marker corruption, missing
+or undersized proof/diagnostic backing, invalid source scopes
+and stale/malformed final-byte evidence never publish partial
+results. This stage explicitly excludes finite fused effects
+and backing modules from these source assertions; it does
+not claim their check absence. In particular a literal str16
+index still retaining its emitted bounds guard remains retained;
+no bounds optimization is claimed merely from its syntactic
+literal.
+
+Verified stage1/2/3 byte-identical 277060 B SHA-256
+c05fe1d2331a89a7b6a96520a5b126e222e4fed155d09461c1a1bc45f172c7df;
+71 positive and 35 negative fixtures repeat across all three.
+Folded checks (59 B), structural-only match (103 B), retained
+overflow (99 B), retained bounds (134 B), separate statement
+range diagnostics (181 B), and opaque call Unknown (76 B) all
+run to 42. 469 workspace/native tests passed (the enlarged
+bootstrap exhausted the old signature test's fixed 16K-word
+test table; that test now explicitly reserves framed source
+length+512 words per table, exactly as the production driver
+does, with the production budget unchanged). Updated signature
+tests 4/4, native checks and strict fmt/Clippy passed freshly;
+all other tests in the initial full run passed.

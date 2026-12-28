@@ -212,6 +212,8 @@ fn parse_optimization_attribute(s:&Input,at:u64,limit:u64,mode:u64)->Optimizatio
         if mode!=0&&word(&s,p.start,p.end,"computation"){effect=1;}
         if mode!=0&&word(&s,p.start,p.end,"branch"){effect=2;}
         if mode!=0&&word(&s,p.start,p.end,"call"){effect=262144;}
+        if mode!=0&&word(&s,p.start,p.end,"overflow_check"){effect=524288;}
+        if mode!=0&&word(&s,p.start,p.end,"bounds_check"){effect=1048576;}
         if effect==0{return attr_bad(p.start,p.end);}
         mask=mask|effect;
         let sep:Token=next(&s,p.end);let q:Span=token_span(sep);
@@ -254,6 +256,10 @@ pub fn operation_mask(mask:u64)->u64{
     if (mask&262144)!=0{facts=facts|4;}
     return facts;
 }
+// Explicit check properties remain source bits. Their final facts require
+// complete marker provenance and a separate exact artifact verification,
+// not the ordinary operation scanner or its six-word range mask.
+pub fn check_property_mask(mask:u64)->u64{return mask&1572864;}
 pub fn require_attributes(s:&Input,a:SyntaxNode)->CheckResult{return require_attributes_impl(&s,a,0);}
 pub fn bundle_require_attributes(s:&Input,a:SyntaxNode)->CheckResult{return require_attributes_impl(&s,a,1);}
 pub fn bundle_effect_requirements(s:&Input,a:SyntaxNode)->CheckResult{return require_attributes_impl(&s,a,2);}

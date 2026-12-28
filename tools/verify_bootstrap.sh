@@ -130,6 +130,15 @@ write("invalid_closed_call_trap", "fn trap()->u64{1/0}#[require(call)]fn main()-
 write("invalid_closed_call_callee", "fn bad()->u64{true}#[require(call)]fn main()->u64{bad()}")
 write("invalid_require_call_pending", "#[require(call)]async fn main()->u64{return await test::pending_once(42);}")
 write("invalid_require_call_statement", "fn f(x:u64)->u64{x+1}fn main()->u64{#[require(call)]return f(41);}")
+write("check_folded", "#[require(overflow_check,bounds_check)]fn main()->u64{6*7+1-1}")
+write("check_structural", "enum E{A(u64),B}#[require(overflow_check,bounds_check)]fn main()->u64{match E::A(42){E::A(n)=>{return n;},E::B=>{return 0;},}}")
+write("expect_check_overflow", "#[expect(overflow_check,bounds_check)]fn main()->u64{let mut x:u64=6;x*7}")
+write("expect_check_bounds", '#[expect(overflow_check,bounds_check)]fn main()->u64{let s:str16="*";s[0]}')
+write("expect_check_statements", 'fn main()->u64{let mut x:u64=40;#[expect(overflow_check,bounds_check)]let y:u64=x+2;let s:str16="*";#[expect(bounds_check,overflow_check)]let b:u64=s[0];#[expect(overflow_check,bounds_check)]return y;}')
+write("expect_check_opaque", "fn id(x:u64)->u64{x}#[expect(overflow_check,bounds_check)]fn main()->u64{id(42)}")
+write("invalid_check_overflow", "#[require(overflow_check)]fn main()->u64{let mut x:u64=40;x+2}")
+write("invalid_check_bounds", '#[require(bounds_check)]fn main()->u64{let s:str16="*";s[0]}')
+write("invalid_check_finite", "#[require(overflow_check)]async fn main()->u64{return await test::pending_once(42);}")
 write("invalid_expect_hard", "#[expect(branch)]#[require(computation)]fn main()->u64{let mut x:u64=6;x*7}")
 write("fold_ops", "#[require_eliminated(computation,branch)] fn main()->u64{2*3+36}")
 write("fold_scoped", "#[require(computation,branch)] fn folded()->u64{2*3+36} fn sibling(x:u64)->u64{return x+1;} fn main()->u64{return folded();}")
@@ -160,7 +169,7 @@ write("input", "use std::io::input::Input;use std::io::input::Open;use std::io::
 PY
 q="$d/samples"
 for n in 1 2 3; do
-    for sample in arith nominal borrow publish input ready_async async_input terminal_pending terminal_pending_tail pending_slice pending_overwrite pending_sequence pending_sequence_tail pending_remat pending_remat_sequence pending_slotless pending_slotless_mixed choice_ready choice_pending choice_both named_tail named_tail_import named_single named_multi named_choice_pending named_choice_ready known_choice_pending known_choice_ready known_named_ready known_resumed_ready known_resumed_pending known_resumed_named required_effect_ready required_effect_pending required_effect_resumed expect_warning expect_pending expect_verified expect_function_scope expect_function_modules expect_statement_scope expect_statement_modules expect_statement_verified call_required expect_call_pure expect_call_pending expect_call_ready closed_call_tail closed_call_import closed_call_bool closed_ready_tail closed_ready_import closed_ready_bool composed_sync composed_ready composed_known_if expect_composed_mutable fold_ops fold_scoped fold_if stmt_fold stmt_return immutable_fold immutable_shadow immutable_branch; do
+    for sample in arith nominal borrow publish input ready_async async_input terminal_pending terminal_pending_tail pending_slice pending_overwrite pending_sequence pending_sequence_tail pending_remat pending_remat_sequence pending_slotless pending_slotless_mixed choice_ready choice_pending choice_both named_tail named_tail_import named_single named_multi named_choice_pending named_choice_ready known_choice_pending known_choice_ready known_named_ready known_resumed_ready known_resumed_pending known_resumed_named required_effect_ready required_effect_pending required_effect_resumed expect_warning expect_pending expect_verified expect_function_scope expect_function_modules expect_statement_scope expect_statement_modules expect_statement_verified call_required expect_call_pure expect_call_pending expect_call_ready closed_call_tail closed_call_import closed_call_bool closed_ready_tail closed_ready_import closed_ready_bool composed_sync composed_ready composed_known_if expect_composed_mutable check_folded check_structural expect_check_overflow expect_check_bounds expect_check_statements expect_check_opaque fold_ops fold_scoped fold_if stmt_fold stmt_return immutable_fold immutable_shadow immutable_branch; do
         if [[ $sample == expect_* ]]; then
             "$runner" --run-wasm "$d/stage$n.wasm" --input-file "$q/$sample.nkb" \
                 --arena-words 131072 --fuel 500000000 --output-file "$q/$sample.stage$n.wasm" \
@@ -252,6 +261,29 @@ for n in 1 2 3; do
                 [[ $(grep -c '^warning: optimization expectation computation retained at source bytes ' "$q/$sample.stage$n.warnings") == 1 ]]
                 [[ $(wc -l < "$q/$sample.stage$n.warnings") == 1 ]]
                 ;;
+            check_folded|check_structural) [[ $(wasmtime run "$q/$sample.stage$n.wasm") == 42 ]] ;;
+            expect_check_overflow)
+                [[ $(wasmtime run "$q/$sample.stage$n.wasm") == 42 ]]
+                [[ $(grep -c '^warning: optimization expectation overflow_check retained at source bytes ' "$q/$sample.stage$n.warnings") == 1 ]]
+                [[ $(wc -l < "$q/$sample.stage$n.warnings") == 1 ]]
+                ;;
+            expect_check_bounds)
+                [[ $(wasmtime run "$q/$sample.stage$n.wasm") == 42 ]]
+                [[ $(grep -c '^warning: optimization expectation bounds_check retained at source bytes ' "$q/$sample.stage$n.warnings") == 1 ]]
+                [[ $(wc -l < "$q/$sample.stage$n.warnings") == 1 ]]
+                ;;
+            expect_check_statements)
+                [[ $(wasmtime run "$q/$sample.stage$n.wasm") == 42 ]]
+                [[ $(grep -c '^warning: optimization expectation overflow_check retained at source bytes ' "$q/$sample.stage$n.warnings") == 1 ]]
+                [[ $(grep -c '^warning: optimization expectation bounds_check retained at source bytes ' "$q/$sample.stage$n.warnings") == 1 ]]
+                [[ $(wc -l < "$q/$sample.stage$n.warnings") == 2 ]]
+                ;;
+            expect_check_opaque)
+                [[ $(wasmtime run "$q/$sample.stage$n.wasm") == 42 ]]
+                [[ $(grep -c '^warning: optimization expectation overflow_check unproved at source bytes ' "$q/$sample.stage$n.warnings") == 1 ]]
+                [[ $(grep -c '^warning: optimization expectation bounds_check unproved at source bytes ' "$q/$sample.stage$n.warnings") == 1 ]]
+                [[ $(wc -l < "$q/$sample.stage$n.warnings") == 2 ]]
+                ;;
             expect_verified)
                 [[ $(wasmtime run "$q/$sample.stage$n.wasm") == 42 ]]
                 [[ ! -s "$q/$sample.stage$n.warnings" ]]
@@ -265,7 +297,7 @@ for n in 1 2 3; do
         esac
         echo "stage$n $sample verified"
     done
-    for invalid in invalid invalid_pending invalid_pending_sync invalid_pending_require invalid_implicit invalid_sync_await invalid_require_call invalid_require_computation invalid_require_branch_call invalid_require_branch_dynamic invalid_stmt_computation invalid_stmt_branch_call invalid_immutable_trap invalid_choice_dead_arm invalid_resumed_choice_dead_arm invalid_effect_save invalid_effect_alloc invalid_effect_dynamic_branch invalid_expect_hard invalid_expect_function_hard invalid_expect_function_effect invalid_expect_statement_nested invalid_expect_statement_hard invalid_expect_statement_effect invalid_require_call_pending invalid_require_call_statement invalid_closed_call_trap invalid_closed_call_callee invalid_closed_ready_trap invalid_closed_ready_callee invalid_composed_trap invalid_composed_dead; do
+    for invalid in invalid invalid_pending invalid_pending_sync invalid_pending_require invalid_implicit invalid_sync_await invalid_require_call invalid_require_computation invalid_require_branch_call invalid_require_branch_dynamic invalid_stmt_computation invalid_stmt_branch_call invalid_immutable_trap invalid_choice_dead_arm invalid_resumed_choice_dead_arm invalid_effect_save invalid_effect_alloc invalid_effect_dynamic_branch invalid_expect_hard invalid_expect_function_hard invalid_expect_function_effect invalid_expect_statement_nested invalid_expect_statement_hard invalid_expect_statement_effect invalid_require_call_pending invalid_require_call_statement invalid_closed_call_trap invalid_closed_call_callee invalid_closed_ready_trap invalid_closed_ready_callee invalid_composed_trap invalid_composed_dead invalid_check_overflow invalid_check_bounds invalid_check_finite; do
         if "$runner" --run-wasm "$d/stage$n.wasm" --input-file "$q/$invalid.nkb" \
                 --arena-words 131072 --fuel 500000000 --output-file "$q/$invalid.stage$n.wasm"; then
             echo "$invalid source unexpectedly succeeded" >&2
