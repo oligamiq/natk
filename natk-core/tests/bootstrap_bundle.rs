@@ -6162,3 +6162,389 @@ fn selfhost_codrive_static_standard_match_unknown_guards_keep_actual_graph_and_r
         );
     }
 }
+// R39 actual direct nominal-constructor scrutinee in named async Match.
+// Append after R38. Standard select2_step remains an opaque ordinary call.
+fn r39_wrapper(scrutinee: &str) -> String {
+    let source = R37B_SELECT_ASYNC
+        .replace("SelectStep", "Step")
+        .replace(
+            "use std::task::select2::Step;",
+            "use std::task::select2::SelectStep as Step;",
+        )
+        .replace("match select2_step(p){", &format!("match {scrutinee}{{"));
+    // These actual producer helpers execute host operations during the
+    // *payload* expression before any discriminant specialization. All
+    // remain ordinary checked source functions, never a host-name fact.
+    source.replace(
+        "pub async fn select2(p:TestPair)->Step{",
+        r#"
+use std::task::test::TestWinner;
+use std::task::test::advance_pair;
+fn produce_pending(p:TestPair)->TestPair{
+    let mut p:TestPair=p;
+    advance_pair(&mut p,false);
+    advance_pair(&mut p,true);
+    return p;
+}
+fn produce_left(p:TestPair)->TestWinner{
+    let mut p:TestPair=p;advance_pair(&mut p,false);return finish_pair(p,false);
+}
+fn produce_right(p:TestPair)->TestWinner{
+    let mut p:TestPair=p;advance_pair(&mut p,true);return finish_pair(p,true);
+}
+fn opaque_refused(p:TestPair)->Step{return Step::Refused(p);}
+pub async fn select2(p:TestPair)->Step{"#,
+    )
+}
+fn r39_ordinary_shared_shape(bytes: &[u8]) {
+    use wasmparser::{
+        Operator, Parser, Payload, TypeRef,
+        ValType::{I32, I64},
+    };
+    r30_exact_profile(bytes, true);
+    let mut types = Vec::new();
+    let mut funcs = Vec::new();
+    let mut calls = Vec::new();
+    let mut imports = 0usize;
+    let mut start = None;
+    for payload in Parser::new(0).parse_all(bytes) {
+        match payload.unwrap() {
+            Payload::TypeSection(s) => {
+                for t in s.into_iter_err_on_gc_types() {
+                    types.push(t.unwrap());
+                }
+            }
+            Payload::ImportSection(s) => {
+                for i in s.into_imports() {
+                    let i = i.unwrap();
+                    let TypeRef::Func(t) = i.ty else {
+                        panic!("not function import")
+                    };
+                    funcs.push(t);
+                    imports += 1;
+                }
+            }
+            Payload::FunctionSection(s) => {
+                for f in s {
+                    funcs.push(f.unwrap());
+                }
+            }
+            Payload::ExportSection(s) => {
+                assert_eq!(s.count(), 1);
+                let e = s.into_iter().next().unwrap().unwrap();
+                assert_eq!(e.name, "_start");
+                start = Some(e.index);
+            }
+            Payload::CodeSectionEntry(b) => {
+                let v = b
+                    .get_operators_reader()
+                    .unwrap()
+                    .into_iter()
+                    .filter_map(|op| {
+                        if let Operator::Call { function_index } = op.unwrap() {
+                            Some(function_index)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                calls.push(v);
+            }
+            _ => {}
+        }
+    }
+    let start = start.unwrap();
+    let suffix = (funcs.len() - 1) as u32;
+    assert_ne!(suffix, start);
+    assert!(suffix as usize >= imports);
+    let shape = &types[funcs[suffix as usize] as usize];
+    assert_eq!(
+        shape.params(),
+        &[I64, I64, I64, I64, I32],
+        "actual two-lane Step result + caller frame"
+    );
+    assert_eq!(shape.results(), &[I64]);
+    let root = &calls[start as usize - imports];
+    assert_eq!(
+        root.iter().filter(|&&f| f == suffix).count(),
+        1,
+        "single selected source arm reaches shared suffix"
+    );
+    assert_eq!(
+        calls.iter().flatten().filter(|&&f| f == suffix).count(),
+        1,
+        "no duplicated synthetic suffix call"
+    );
+    assert!(
+        calls[suffix as usize - imports].len() >= 3,
+        "actual caller settlement and scalar suffix"
+    );
+}
+fn r39_publish(c: &Artifact, source: &str, select: &str, wrapper: &str) -> Artifact {
+    let a = r34_ordinary(c, source, &r37b_modules(select, wrapper), true);
+    r39_ordinary_shared_shape(a.wasm());
+    a
+}
+
+#[test]
+fn selfhost_codrive_direct_nominal_constructor_elides_graph_but_preserves_actual_payload_and_suffix()
+ {
+    let c = compiler();
+    let selected = R30_STD_SELECT.replace(
+        "SelectStep{Left(TestWinner),Right(TestWinner),NeedWait(TestPair),Refused(TestPair)}",
+        "SelectStep{NeedWait(TestPair),Refused(TestPair),Right(TestWinner),Left(TestWinner)}",
+    );
+    assert_ne!(selected, R30_STD_SELECT);
+    // Reordered actual enum variants and a distinct namespace alias.
+    // Payload starts BOTH actual pending workers before the selected
+    // Refused result returns to the shared ordinary caller.
+    let source = r37b_source(true, true);
+    let wrapper = r39_wrapper("Step::Refused(produce_pending(p))");
+    let a = r39_publish(&c, &source, &selected, &wrapper);
+    let (v, r) = natk_core::execute_with_codrive_report(&a, 1_000_000).unwrap();
+    assert_eq!(v, Value::U64(2007));
+    assert_eq!(
+        (
+            r.pending,
+            r.workers_started,
+            r.registrations,
+            r.stop_requests,
+            r.resumes,
+            r.settled,
+            r.guest_start_returns,
+            r.guest_resume_calls
+        ),
+        (2, 2, 0, 2, 2, 2, 0, 0)
+    );
+    // Same actual producers and nominal layout, but ordinary scrutinee
+    // call result is not proof of a tag. Keep genuine graph and suffix.
+    let opaque = r39_wrapper("opaque_refused(produce_pending(p))");
+    let dynamic = r37b_publish(&c, &source, &selected, &opaque);
+    let (v, r) = natk_core::execute_with_codrive_report(&dynamic, 1_000_000).unwrap();
+    assert_eq!(v, Value::U64(2007));
+    assert_eq!(
+        (
+            r.pending,
+            r.workers_started,
+            r.registrations,
+            r.stop_requests,
+            r.resumes,
+            r.settled,
+            r.guest_start_returns,
+            r.guest_resume_calls
+        ),
+        (2, 2, 0, 2, 2, 2, 1, 0)
+    );
+    let a_counts = r36_type_counts(a.wasm());
+    let dynamic_counts = r36_type_counts(dynamic.wasm());
+    assert_eq!(
+        (a_counts.0 + 2, a_counts.1 + 1),
+        dynamic_counts,
+        "only marker import and actual resume removed, shared suffix retained"
+    );
+    assert!(a.wasm().len() < dynamic.wasm().len());
+
+    // Real winner creation must also survive constructor specialization.
+    for (left, right, expression, want) in [
+        (false, true, "Step::Left(produce_left(p))", 1049),
+        (true, false, "Step::Right(produce_right(p))", 1106),
+    ] {
+        let source = r37b_source(left, right);
+        let wrapper = r39_wrapper(expression);
+        let a = r39_publish(&c, &source, R30_STD_SELECT, &wrapper);
+        let (v, r) = natk_core::execute_with_codrive_report(&a, 1_000_000).unwrap();
+        assert_eq!(v, Value::U64(want));
+        assert_eq!(
+            (
+                r.ready,
+                r.workers_started,
+                r.registrations,
+                r.guest_resume_calls
+            ),
+            (1, 0, 0, 0)
+        );
+    }
+
+    let modules = r37b_modules(&selected, &wrapper);
+    let hard = "#[require(async_save,async_restore,async_state_transition)]";
+    let (status, bytes, rows) = r35_diag(&c, &r35_annotate(&source, hard), &modules);
+    assert_eq!(status, Value::U64(0));
+    assert!(rows.is_none());
+    assert_eq!(bytes.unwrap().as_slice(), a.wasm());
+    r35_reject(
+        &c,
+        &r35_annotate(&source, "#[require(no_suspend)]"),
+        &modules,
+        Some(107),
+    );
+}
+#[test]
+fn selfhost_codrive_direct_nominal_needwait_constructor_retains_actual_graph_and_payload() {
+    let c = compiler();
+    let source = r37b_source(true, true);
+    // The selected NeedWait constructor actually starts both children.
+    // Known nominal Pending is not evidence for Ready or no suspension.
+    let wrapper = r39_wrapper("Step::NeedWait(produce_pending(p))");
+    let a = r37b_publish(&c, &source, R30_STD_SELECT, &wrapper);
+    r33_wakes(&a, 1049, 1106);
+    r35_reject(
+        &c,
+        &r35_annotate(&source, "#[require(async_save)]"),
+        &r37b_modules(R30_STD_SELECT, &wrapper),
+        Some(106),
+    );
+    // Actual untouched standard library call result remains opaque;
+    // R39 only proves the resolved direct constructor scrutinee.
+    let standard = r37b_publish(&c, &source, R30_STD_SELECT, R37B_SELECT_ASYNC);
+    r33_wakes(&standard, 1049, 1106);
+    r35_reject(
+        &c,
+        &r35_annotate(&source, "#[require(async_state_transition)]"),
+        &r37b_modules(R30_STD_SELECT, R37B_SELECT_ASYNC),
+        Some(106),
+    );
+}
+#[test]
+fn selfhost_codrive_direct_nominal_constructor_still_checks_dead_arms_payload_and_caller() {
+    let c = compiler();
+    let source = r37b_source(true, true);
+    let wrapper = r39_wrapper("Step::Refused(produce_pending(p))");
+    for bad in [
+        wrapper.replace(
+            "Step::Left(w)=>{return Step::Left(w);},",
+            "Step::Left(w)=>{return Step::Refused(p);},",
+        ),
+        wrapper.replace("Step::Left(w)=>{return Step::Left(w);},", ""),
+        wrapper.replace(
+            "Step::Right(w)=>{return Step::Right(w);},",
+            "Step::Left(w)=>{return Step::Left(w);},",
+        ),
+        wrapper.replace(
+            "let mut pair:TestPair=await wait_owned_pair(p);",
+            "let mut pair:u64=await wait_owned_pair(p);",
+        ),
+        wrapper.replace(
+            "return choose_observed(pair,mask);",
+            "return choose_observed(pair,saved);",
+        ),
+        wrapper.replace("await wait_owned_pair(p)", "await missing_authority(p)"),
+        wrapper.replace(
+            "Step::Refused(produce_pending(p))",
+            "Step::Refused(produce_left(p))",
+        ),
+        wrapper.replace("Step::Refused(produce_pending(p))", "Step::Refused()"),
+    ] {
+        assert_ne!(bad, wrapper);
+        r35_reject(&c, &source, &r37b_modules(R30_STD_SELECT, &bad), None);
+    }
+    for bad in [
+        source.replace(
+            "settle_selection(selected)+finish_bucket(w)+adjust(saved,flag)",
+            "settle_selection(selected)+adjust(saved,flag)",
+        ),
+        source.replace(
+            "settle_selection(selected)+finish_bucket(w)+adjust(saved,flag)",
+            "settle_pair(p)+finish_bucket(w)+adjust(saved,flag)",
+        ),
+        source.replace(
+            "let selected:SelectStep=await choose_selection(p);",
+            "let selected:TestPair=await choose_selection(p);",
+        ),
+    ] {
+        assert_ne!(bad, source);
+        r35_reject(&c, &bad, &r37b_modules(R30_STD_SELECT, &wrapper), None);
+    }
+}
+// R39 prior dynamic guard stack shape regression.
+// Append after target/r39-native-known-nominal-tests.rs.
+#[test]
+fn selfhost_codrive_known_nominal_after_dynamic_guard_keeps_both_actual_scalar_returns() {
+    use wasmparser::{Operator, Parser, Payload};
+    let c = compiler();
+    let wrapper = r39_wrapper("Step::Refused(produce_pending(p))");
+    for (gate, want, counts) in [
+        (true, 2077, (0, 0, 0, 0, 0)),
+        (false, 2007, (2, 2, 2, 2, 2)),
+    ] {
+        // The mutable binding makes the earlier terminal guard Unknown;
+        // both physical paths remain in the ordinary final root. True
+        // settles the two cold owners directly; false executes the real
+        // constructor payload starting both workers and shared caller.
+        let source=r37b_source(true,true).replace(
+            "let selected:SelectStep=await choose_selection(p);",
+            &format!("let mut gate:bool={gate};if gate{{return settle_pair(p)+finish_bucket(w)+77;}}let selected:SelectStep=await choose_selection(p);"),
+        );
+        let a = r39_publish(&c, &source, R30_STD_SELECT, &wrapper);
+        let (v, r) = natk_core::execute_with_codrive_report(&a, 1_000_000).unwrap();
+        assert_eq!(v, Value::U64(want));
+        assert_eq!(
+            (
+                r.pending,
+                r.workers_started,
+                r.stop_requests,
+                r.resumes,
+                r.settled
+            ),
+            counts
+        );
+        assert_eq!(
+            (r.registrations, r.guest_start_returns, r.guest_resume_calls),
+            (0, 0, 0)
+        );
+        let count_root_if = |bytes: &[u8]| {
+            let mut imports = 0u32;
+            let mut start = None;
+            let mut body = 0u32;
+            let mut root_if = 0;
+            for p in Parser::new(0).parse_all(bytes) {
+                match p.unwrap() {
+                    Payload::ImportSection(s) => {
+                        for i in s.into_imports() {
+                            i.unwrap();
+                            imports += 1;
+                        }
+                    }
+                    Payload::ExportSection(s) => {
+                        for e in s {
+                            let e = e.unwrap();
+                            if e.name == "_start" {
+                                start = Some(e.index);
+                            }
+                        }
+                    }
+                    Payload::CodeSectionEntry(b) => {
+                        if Some(imports + body) == start {
+                            for op in b.get_operators_reader().unwrap() {
+                                if matches!(op.unwrap(), Operator::If { .. }) {
+                                    root_if += 1;
+                                }
+                            }
+                        }
+                        body += 1;
+                    }
+                    _ => {}
+                }
+            }
+            root_if
+        };
+        let baseline = r39_publish(&c, &r37b_source(true, true), R30_STD_SELECT, &wrapper);
+        assert_eq!(
+            count_root_if(a.wasm()),
+            count_root_if(baseline.wasm()) + 3,
+            "one dynamic guard and two checked addition branches retained"
+        );
+        let hard = r35_annotate(
+            &source,
+            "#[require(async_save,async_restore,async_state_transition)]",
+        );
+        let (status, bytes, rows) = r35_diag(&c, &hard, &r37b_modules(R30_STD_SELECT, &wrapper));
+        assert_eq!(status, Value::U64(0));
+        assert!(rows.is_none());
+        assert_eq!(bytes.unwrap().as_slice(), a.wasm());
+    }
+    let source=r37b_source(true,true).replace(
+        "let selected:SelectStep=await choose_selection(p);",
+        "let mut gate:bool=false;if gate{return settle_pair(p)+77;}let selected:SelectStep=await choose_selection(p);",
+    );
+    r35_reject(&c, &source, &r37b_modules(R30_STD_SELECT, &wrapper), None);
+}

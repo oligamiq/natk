@@ -472,3 +472,18 @@ problem, not license to force extra frame/yield; design separate.
   retained with opaque guards; all invalid dead scopes/owners rejected.
   Independent actual review and strict focused Clippy clean.
 - [x] Independent actual review/full regression/exact native fixedpoint/push.
+
+### R39 actual direct resolved nominal constructor elimination
+
+- [x] Actual RED two positives (direct ordinary and prior dynamic guard)
+  expected graph retained, known Pending and dead source negatives pass.
+- [x] Actual direct nominal constructor resolves same typed tag and payload,
+  all arms checked, ordinary selected branch compacted while retaining
+  shared actual caller suffix; physically omit authority/wrapper/resume.
+- [x] Actual GREEN source3 and prior dynamic guard1. Guard test initial
+  raw If assumption corrected using measured baseline+guard+two checked
+  addition branches, compiler unchanged; runtime both paths and identity
+  confirmed. Ordinary2904/2981B actual payload/owner effects; opaque
+ 3096/2961B and known Pending retain graph. Independent actual review
+  and strict focused Clippy clean.
+- [x] Independent actual review/full regression/exact native fixedpoint/push.

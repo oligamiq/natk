@@ -325,6 +325,14 @@ fn constructor_tag(s:&Input,layout:&Block,sigs:&Block,owner:u64,n:ExprNode,ty:u6
     let tag:u64=member_ordinal(&layout,v.member);
     if tag>=64{return missing();}return tag;
 }
+// Direct resolved constructor only. Its actual payload is still typed
+// and evaluated by the caller. No ordinary/opaque call result inference.
+pub fn direct_constructor_tag(s:&Input,layout:&Block,sigs:&Block,owner:u64,a:u64,b:u64,ty:u64)->u64{
+    match grouped_expression(&s,a,b){
+        Parse::Ok(n)=>{return constructor_tag(&s,&layout,&sigs,owner,n,ty);},
+        Parse::Err(e)=>{return missing();},
+    }
+}
 fn wrapper_nominal_tag(s:&Input,layout:&Block,sigs:&Block,f:u64,ty:u64)->u64{
     if f==missing()||sig_field(&sigs,f,10)!=0||(sig_field(&sigs,f,6)&2)!=0||sig_field(&sigs,f,5)!=ty{return missing();}
     let begin:u64=sig_field(&sigs,f,8);let end:u64=sig_field(&sigs,f,9);

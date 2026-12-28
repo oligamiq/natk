@@ -3642,3 +3642,21 @@ no_suspend/no_alloc remain Unknown for opaque host work. Known-false,
 mutable, and opaque guards retain graph3048/3053/3055 B marker4 even
 when a runtime input is cold Ready. Invalid dead match/caller scopes,
 owners and authority still reject before publishing.
+
+### Native direct source-known nominal selection (R39)
+
+An actual typed, resolved direct constructor in the bounded named Match
+can establish the exact nominal discriminator without interpreting opaque
+provider calls. Constructor payload computation and ownership transfer
+remain real; every dead Match arm and caller suffix is checked first.
+When the selected source arm is ordinary Ready/Refused, the compacted
+root retains the actual ordinary shared caller suffix, but omits graph
+authority, source wrapper and resume. Reordered nominal tags and actual
+effectful Refused payload start two workers and explicitly settle2007;
+direct actual Left/Right produce1049/1106. Ordinary2904 B, versus opaque
+equivalent3096 B graph. Direct known NeedWait retains actual graph and
+both wake semantics; opaque standard2961 B remains graph. Earlier
+mutable guard remains physically emitted, including checked arithmetic;
+actual true2077 and false2007 return via ordinary2981 B artifact,
+native validator and state-proof byte identity. This proves source
+constructor choice only, not actual provider readiness.

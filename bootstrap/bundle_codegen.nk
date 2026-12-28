@@ -1574,11 +1574,15 @@ fn emit_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&
         prepared_shared=!static_ready||type_lanes(&layout,result)==2;
     }
     let shared:bool=prepared_shared&&!static_ready;
+    let mut nominal_ready:bool=false;
     let mut suffix_decl:u64=last_decl;let mut suffix_code:u64=last_code;
     if prepared_shared{
         // Exact compile-time split metadata produced only after source
         // ownership checks and detached frame restoration.
-        if length(&states)!=2{return 102;}
+        if length(&states)==3{
+            if !static_ready||seq_word(&states,2)!=1||type_lanes(&layout,record_field(&sigs,graph.wrapper,5))!=2||graph.start!=graph.first_decl||graph.end!=graph.first_code{return 102;}
+            nominal_ready=true;
+        }else if length(&states)!=2{return 102;}
         suffix_decl=seq_word(&states,0);suffix_code=seq_word(&states,1);
         if suffix_decl<graph.first_decl||suffix_decl>last_decl||suffix_code<=graph.first_code||suffix_code>=last_code{return 102;}
         if type_lanes(&layout,record_field(&sigs,graph.wrapper,5))==1&&suffix_decl!=graph.first_decl{return 102;}
@@ -1602,11 +1606,17 @@ fn emit_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&
     }
     let mut extra:u64=1;if shared{extra=2;}
     if static_ready{
-        if graph.end>=graph.first_code||graph.start>graph.first_decl||!emit_header_omitting_graph(&s,&layout,&sigs,&mut out,authority,graph.wrapper){return 102;}
-        // The dead graph is fully source-checked but absent from the final
-        // retained prefix. Remap only that exact prefix's actual calls.
-        if !remap_graph_calls_two(&mut code,0,graph.end,removed,wrapper_index,count){return 102;}
-        extra=0;
+        if (!nominal_ready&&graph.end>=graph.first_code)||graph.start>graph.first_decl||!emit_header_omitting_graph(&s,&layout,&sigs,&mut out,authority,graph.wrapper,nominal_ready,graph.width,graph.mask){return 102;}
+        // A source-known selected match still computes the actual result
+        // and calls the shared source suffix. An earlier terminal root
+        // guard does not need it. Both omit marker/resume/authority.
+        if nominal_ready{
+            if !remap_graph_calls_two(&mut code,0,graph.end,removed,wrapper_index,count+1)||!remap_graph_calls_two(&mut code,suffix_code,last_code,removed,wrapper_index,count){return 102;}
+            extra=1;
+        }else{
+            if !remap_graph_calls_two(&mut code,0,graph.end,removed,wrapper_index,count){return 102;}
+            extra=0;
+        }
     }else{
         if !emit_header_mode(&s,&layout,&sigs,&mut out,true,graph.width,graph.mask,graph.wrapper,shared){return 102;}
         // Root and resume use one generated logical helper index.
@@ -1638,6 +1648,7 @@ fn emit_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&
         i=i+1;
     }
     if static_ready{
+        if nominal_ready&&!serialize_body_range(&decls,&code,&mut out,suffix_decl,last_decl,suffix_code,last_code){return 102;}
         if !end_section(&mut out,bodies)||!codrive_scalar_wasm(&out){return 104;}return 0;
     }
     if shared{
@@ -1652,7 +1663,7 @@ fn emit_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&
 // Emit the actual ordinary capability with exactly one validated source
 // authority omitted. Original source symbol/function ordinals stay stable;
 // physical type/function indexes shift past the omitted import.
-fn emit_header_omitting_graph(s:&Input,layout:&Block,sigs:&Block,out:&mut Block,authority:u64,wrapper:u64)->bool{
+fn emit_header_omitting_graph(s:&Input,layout:&Block,sigs:&Block,out:&mut Block,authority:u64,wrapper:u64,ordinary_suffix:bool,width:u64,mask:u64)->bool{
     if length(&out)!=0||record_field(&sigs,authority,0)!=1||record_field(&sigs,authority,10)!=35{return false;}
     let count:u64=callable_count(&sigs);let imports:u64=host_count(&sigs);
     let removed:u64=record_field(&sigs,authority,11);let main:u64=main_index(&s,&sigs);
@@ -1663,8 +1674,13 @@ fn emit_header_omitting_graph(s:&Input,layout:&Block,sigs:&Block,out:&mut Block,
         if record_field(&sigs,wrapper,0)!=1||record_field(&sigs,wrapper,10)!=0||w<imports||w>=count||w==main{return false;}
         skip=1;if w<main{physical_main=physical_main-1;}
     }
+    let mut extra:u64=0;
+    if ordinary_suffix{
+        if wrapper==missing()||width>16||(mask>>width)!=0||type_lanes(&layout,record_field(&sigs,wrapper,5))!=2{return false;}
+        extra=1;
+    }
     let types:u64=begin_section(&mut out,1);
-    if types==missing()||!uleb(&mut out,count-1-skip){return false;}
+    if types==missing()||!uleb(&mut out,count-1-skip+extra){return false;}
     let mut i:u64=0;let mut index:u64=0;
     while i<record_count(&sigs){
         if record_field(&sigs,i,0)==1&&record_field(&sigs,i,10)!=0{
@@ -1682,6 +1698,10 @@ fn emit_header_omitting_graph(s:&Input,layout:&Block,sigs:&Block,out:&mut Block,
             if i!=wrapper&&!emit_type(&layout,&sigs,&mut out,i){return false;}index=index+1;
         }
         i=i+1;
+    }
+    if ordinary_suffix{
+        let result:u64=record_field(&sigs,wrapper,5);
+        if !byte(&mut out,96)||!uleb(&mut out,2+width)||!lanes(&layout,&mut out,result)||!emit_capture_types(&mut out,width,mask)||!uleb(&mut out,1)||!byte(&mut out,126){return false;}
     }
     if index!=count||!end_section(&mut out,types){return false;}
     let imp:u64=begin_section(&mut out,2);
@@ -1703,9 +1723,9 @@ fn emit_header_omitting_graph(s:&Input,layout:&Block,sigs:&Block,out:&mut Block,
     }
     if index!=imports||!end_section(&mut out,imp){return false;}
     let funcs:u64=begin_section(&mut out,3);
-    if funcs==missing()||!uleb(&mut out,count-imports-skip){return false;}
+    if funcs==missing()||!uleb(&mut out,count-imports-skip+extra){return false;}
     i=imports-1;
-    while i<count-1-skip{if !uleb(&mut out,i){return false;}i=i+1;}
+    while i<count-1-skip+extra{if !uleb(&mut out,i){return false;}i=i+1;}
     if !end_section(&mut out,funcs){return false;}
     let exports:u64=begin_section(&mut out,7);
     return exports!=missing()&&uleb(&mut out,1)&&emit_name(&mut out,"_start")&&byte(&mut out,0)&&uleb(&mut out,physical_main)&&end_section(&mut out,exports);
