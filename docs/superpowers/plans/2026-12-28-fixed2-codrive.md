@@ -588,3 +588,17 @@ problem, not license to force extra frame/yield; design separate.
   invalid source owner+valid-Core duplicate marker negatives. Independent
   actual audit and strict focused Clippy clean, EOF whitespace only fixed.
 - [x] Independent actual review/full regression/exact native fixedpoint/push.
+
+### R45a genuine raw single-operation boundary
+
+- [x] Actual RED integration new explicit runner/API absent.
+- [x] Distinct strict raw op capability, one actual driver interest and
+  exact owned parked marker/permit, no fake Pair or implicit settle.
+  Preserve legacy Pair diagnostic and all old runners.
+- [x] Actual GREEN seven raw integration + two private state/driver and
+  fourteen legacy Pair raw tests. Initial test-only WAT generated name
+  metadata fixture stripped (runtime strict verifier unchanged). Actual
+  one-worker wait/reap, preconfirmed/cold Ready, watchdog residual, exact
+  frame capacity and malformed negative; independent actual audit and
+  strict workspace Clippy clean.
+- [x] Independent actual review/full regression/exact native fixedpoint/push.

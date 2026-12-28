@@ -3795,3 +3795,20 @@ valid-Core duplicate edge mutation verified. Invalid additional await,
 callee owner/capture, scope and caller owner lost rejected. This bounded
 actual fair profile is one named await; general arbitrary async graphs
 and generic TaskHandle are not claimed.
+
+### Actual raw singular operation boundary (R45a)
+
+The explicit Op-only runner and its separate raw graph namespace use a
+genuine single driver interest, not a constructed Pair or dummy sibling.
+Actual marker accepts only an owned parked Op, freezes owner table until
+physical return, waits on exactly that operation and installs its actual
+permit. Explicit source/WAT reap remains necessary. A preconfirmed Op
+uses the actual permit without new registration, a cold Ready bypass
+has no physical resume; watchdog timeout leaves the exact live residual
+without stop or invented permit and can be explicitly released/reaped
+afterwards. Wrong type/stale/abandoned owner, malformed strict topology,
+wrong capability/runner and over-capacity frame rejected. Actual raw
+one worker/one registration/one resume/one reap, full 16 capture lanes,
+real five-second watchdog and two private state/driver tests pass;
+legacy Pair runtime diagnostics and graphs remain unchanged. This
+milestone is raw runtime only; native source singular authority follows.

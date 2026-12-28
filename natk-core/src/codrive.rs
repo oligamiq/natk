@@ -155,6 +155,12 @@ pub enum TestWake {
     Left,
     Right,
 }
+/// Explicit single-interest test controller. This event may release only
+/// the actual registered operation of an op-only guest continuation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpWake {
+    Release,
+}
 /// Explicit protected-wait controller schedule. Unlike ordinary TestWake,
 /// Stop can signal only the freshly opened parent scope of a real wait.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

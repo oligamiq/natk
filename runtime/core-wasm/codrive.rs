@@ -4,8 +4,8 @@
 use super::host_async::{MAX_PENDING_STAGES, RESUME_NAMES};
 use super::*;
 use crate::codrive::{
-    ColdOp, Completion, DeadlinePolicy, DeadlineWait, DriveError, DriveReport, Driver, ParentEvent,
-    ParentWait, ParkedOp, ResumePermit, Step, TestWake, WakeSet,
+    ColdOp, Completion, DeadlinePolicy, DeadlineWait, DriveError, DriveReport, Driver, OpWake,
+    ParentEvent, ParentWait, ParkedOp, ResumePermit, Step, TestWake, WakeSet,
 };
 use std::{
     collections::VecDeque,
@@ -16,10 +16,12 @@ use wasmi::{Caller, Config, Engine, Error, Linker, Module as WasmiModule, Store}
 pub(super) const GRAPH_ABI: &str = "natk.codrive.test.graph.v1";
 pub(super) const PARENT_GRAPH_ABI: &str = "natk.codrive.test.parent_graph.v1";
 pub(super) const DEADLINE_GRAPH_ABI: &str = "natk.codrive.test.deadline_graph.v1";
+pub(super) const OP_GRAPH_ABI: &str = "natk.codrive.test.op_graph.v1";
 const MAX_DEADLINE_MS: u64 = 5000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GraphMode {
     Ordinary,
+    Op,
     Parent,
     Deadline,
 }
@@ -27,6 +29,7 @@ impl GraphMode {
     fn from_abi(abi: &str) -> Option<Self> {
         match abi {
             GRAPH_ABI => Some(Self::Ordinary),
+            OP_GRAPH_ABI => Some(Self::Op),
             PARENT_GRAPH_ABI => Some(Self::Parent),
             DEADLINE_GRAPH_ABI => Some(Self::Deadline),
             _ => None,
@@ -35,6 +38,7 @@ impl GraphMode {
     fn abi(self) -> &'static str {
         match self {
             Self::Ordinary => GRAPH_ABI,
+            Self::Op => OP_GRAPH_ABI,
             Self::Parent => PARENT_GRAPH_ABI,
             Self::Deadline => DEADLINE_GRAPH_ABI,
         }
@@ -43,7 +47,10 @@ impl GraphMode {
         if self == Self::Deadline { 3 } else { 1 }
     }
     fn reason(self) -> bool {
-        self != Self::Ordinary
+        matches!(self, Self::Parent | Self::Deadline)
+    }
+    fn strict_marker(self) -> bool {
+        self.reason() || self == Self::Op
     }
 }
 pub(super) const GRAPH_EDGE_NAMES: [&str; MAX_PENDING_STAGES] = [
@@ -168,7 +175,7 @@ fn inspect_imports(bytes: &[u8]) -> Result<(EdgeSchemas, Option<GraphMode>), Str
                         strict_marker = false;
                         if let wasmparser::Operator::Call { function_index } = op {
                             calls.push((index, function_index));
-                            strict_marker = graph_abi.is_some_and(GraphMode::reason)
+                            strict_marker = graph_abi.is_some_and(GraphMode::strict_marker)
                                 && graph_edges
                                     .iter()
                                     .flatten()
@@ -206,6 +213,7 @@ fn inspect_imports(bytes: &[u8]) -> Result<(EdgeSchemas, Option<GraphMode>), Str
     if graph_count != 0 {
         let mode = graph_abi.ok_or("missing graph mode")?;
         if asynchronous
+            || (mode == GraphMode::Op && graph_count != 1)
             || exports.len() != graph_count + 1
             || !entry.params().is_empty()
             || entry.results() != [V::I32, V::I64]
@@ -250,6 +258,9 @@ fn inspect_imports(bytes: &[u8]) -> Result<(EdgeSchemas, Option<GraphMode>), Str
                 // _start is ordinal zero, edge_k resumes at ordinal k+1.
                 if edge < producer {
                     return Err("Co-Drive graph edge must advance to a later stage".into());
+                }
+                if mode == GraphMode::Op && used[edge] {
+                    return Err("op-only graph requires exactly one marker call".into());
                 }
                 used[edge] = true;
             }
@@ -329,6 +340,45 @@ fn wait_with_wakes(
         });
         // If the atomic snapshot was already ready, the uncalled closure
         // drops its sender; the event controller exits without releasing.
+        event.join().map_err(|_| DriveError::HostFailure)??;
+        result
+    });
+    if registered {
+        let _ = wakes.pop_front();
+    }
+    result
+}
+
+// One actual interest; never acquire a second placeholder worker.
+// Immediate completion does not consume the next queued event.
+fn wait_with_op_wakes(
+    driver: &Driver,
+    op: &ParkedOp,
+    wakes: &mut VecDeque<OpWake>,
+    timeout: Duration,
+) -> Result<Option<WakeSet>, DriveError> {
+    let Some(OpWake::Release) = wakes.front().copied() else {
+        return driver.wait_any_timeout(op, None, timeout);
+    };
+    let key = op.interest_key();
+    let events = driver.event_source();
+    let mut registered = false;
+    let result = std::thread::scope(|s| {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let event = s.spawn(move || {
+            if receiver.recv().is_ok() {
+                match events.release(&key) {
+                    Ok(()) | Err(DriveError::AlreadyReleased | DriveError::NotReady) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok::<(), DriveError>(())
+        });
+        let did_register = &mut registered;
+        let result = driver.wait_any_timeout_notify(op, None, timeout, move || {
+            *did_register = true;
+            let _ = sender.send(());
+        });
         event.join().map_err(|_| DriveError::HostFailure)??;
         result
     });
@@ -545,6 +595,7 @@ enum Owned {
 // admitted edge marker; no detached guest stack or ambient memory policy.
 enum GraphWait {
     Ordinary,
+    Op,
     Parent,
     Deadline {
         deadline: Instant,
@@ -553,7 +604,7 @@ enum GraphWait {
 }
 struct GraphFrame {
     edge: usize,
-    pair: i64,
+    owner: i64,
     args: Vec<wasmi::Val>,
     wait: GraphWait,
 }
@@ -567,8 +618,9 @@ struct State {
     wakes: VecDeque<TestWake>,
     parent_events: VecDeque<ParentEvent>,
     deadline_wakes: VecDeque<TestWake>,
+    op_wakes: VecDeque<OpWake>,
     stage_active: bool,
-    armed_pair: Option<i64>,
+    armed_owner: Option<i64>,
     graph_stage: Option<usize>,
     graph_frame: Option<GraphFrame>,
     guest_start_returns: u64,
@@ -585,8 +637,9 @@ impl State {
             wakes: VecDeque::new(),
             parent_events: VecDeque::new(),
             deadline_wakes: VecDeque::new(),
+            op_wakes: VecDeque::new(),
             stage_active: false,
-            armed_pair: None,
+            armed_owner: None,
             graph_stage: None,
             graph_frame: None,
             guest_start_returns: 0,
@@ -757,16 +810,33 @@ impl State {
         }
         Ok(())
     }
+    fn validate_parked_op(&self, t: i64) -> Result<(), Error> {
+        let Some((_, Owned::Op(op))) = &self.entries[self.index(t)?] else {
+            return Err(invalid("expected single operation owner"));
+        };
+        if op.parked().is_none() {
+            return Err(invalid("op-only wait requires a parked interest"));
+        }
+        Ok(())
+    }
+    fn arm_op(&mut self, t: i64) -> Result<(), Error> {
+        if !self.stage_active || self.armed_owner.is_some() {
+            return Err(invalid("async op already armed or outside guest stage"));
+        }
+        self.validate_parked_op(t)?;
+        self.armed_owner = Some(t);
+        Ok(())
+    }
     // The guest's last explicit ownership transfer arms a marker only.
     // No worker release, registration, wait, permit issuance or callback.
     fn pair_wait_async(&mut self, t: i64) -> Result<i64, Error> {
-        if !self.stage_active || self.armed_pair.is_some() {
+        if !self.stage_active || self.armed_owner.is_some() {
             return Err(invalid(
                 "async pair already armed or outside nonfinal stage",
             ));
         }
         self.validate_parked_pair(t)?;
-        self.armed_pair = Some(t);
+        self.armed_owner = Some(t);
         Ok(t)
     }
     fn graph_mark(
@@ -784,11 +854,12 @@ impl State {
         {
             return Err(invalid("invalid or duplicate Co-Drive graph edge"));
         }
-        let Some(wasmi::Val::I64(pair)) = args.first() else {
-            return Err(invalid("Co-Drive graph marker missing pair token"));
+        let Some(wasmi::Val::I64(owner)) = args.first() else {
+            return Err(invalid("Co-Drive graph marker missing owner token"));
         };
         let wait = match mode {
             GraphMode::Ordinary => GraphWait::Ordinary,
+            GraphMode::Op => GraphWait::Op,
             GraphMode::Parent => GraphWait::Parent,
             GraphMode::Deadline => {
                 let [
@@ -817,17 +888,58 @@ impl State {
         };
         let mut resume_args = vec![args[0].clone()];
         resume_args.extend_from_slice(&args[mode.prefix()..]);
-        self.pair_wait_async(*pair)?;
+        if mode == GraphMode::Op {
+            self.arm_op(*owner)?;
+        } else {
+            self.pair_wait_async(*owner)?;
+        }
         self.graph_frame = Some(GraphFrame {
             edge,
-            pair: *pair,
+            owner: *owner,
             args: resume_args,
             wait,
         });
-        Ok(*pair)
+        Ok(*owner)
+    }
+    // Host-only after successful physical Return. An expired watchdog
+    // leaves the exact owner live and unready; no permit or stop is forged.
+    fn op_wait_after_return(&mut self, t: i64, timeout: Duration) -> Result<(), Error> {
+        if self.armed_owner.is_some()
+            || self.graph_frame.is_some()
+            || self.stage_active
+            || self.graph_stage.is_some()
+        {
+            return Err(invalid("op-only wait requires physical guest return"));
+        }
+        let i = self.index(t)?;
+        let Some((_, Owned::Op(op))) = &self.entries[i] else {
+            return Err(invalid("expected single operation owner"));
+        };
+        let parked = op
+            .parked()
+            .ok_or_else(|| invalid("op-only wait requires parked interest"))?;
+        if op.ready() {
+            return Ok(());
+        }
+        let result = wait_with_op_wakes(&self.driver, parked, &mut self.op_wakes, timeout)
+            .map_err(host_error)?;
+        let Some(mut permits) = result else {
+            return Ok(());
+        };
+        if permits.mask() != 1 {
+            return Err(invalid("op-only wait returned invalid permit set"));
+        }
+        let permit = permits
+            .take_left()
+            .ok_or_else(|| invalid("op-only wait missing actual permit"))?;
+        let Some((_, Owned::Op(op))) = &mut self.entries[i] else {
+            unreachable!()
+        };
+        op.permit(Some(permit));
+        Ok(())
     }
     fn pair_wait(&mut self, t: i64) -> Result<(i64, i64), Error> {
-        if self.armed_pair.is_some() {
+        if self.armed_owner.is_some() {
             return Err(invalid(
                 "armed pair cannot block before guest stage returns",
             ));
@@ -862,7 +974,7 @@ impl State {
     // exact same existing Pair retains both operations and any new actual
     // permits, including the still-live pair on an ordinary deadline.
     fn pair_wait_parent(&mut self, t: i64) -> Result<i64, Error> {
-        if self.armed_pair.is_some() || self.graph_frame.is_some() || self.stage_active {
+        if self.armed_owner.is_some() || self.graph_frame.is_some() || self.stage_active {
             return Err(invalid("protected wait requires physical guest return"));
         }
         let i = self.index(t)?;
@@ -904,7 +1016,7 @@ impl State {
         deadline: Instant,
         policy: DeadlinePolicy,
     ) -> Result<i64, Error> {
-        if self.armed_pair.is_some() || self.graph_frame.is_some() || self.stage_active {
+        if self.armed_owner.is_some() || self.graph_frame.is_some() || self.stage_active {
             return Err(invalid("deadline wait requires physical guest return"));
         }
         let i = self.index(t)?;
@@ -1044,7 +1156,7 @@ impl State {
     fn finish(&self) -> Result<DriveReport, String> {
         if self.live
             || self.logical_count() != 0
-            || self.armed_pair.is_some()
+            || self.armed_owner.is_some()
             || self.stage_active
             || self.graph_stage.is_some()
             || self.graph_frame.is_some()
@@ -1071,7 +1183,14 @@ pub(super) fn execute_with_wakes(
     fuel: u64,
     wakes: impl IntoIterator<Item = TestWake>,
 ) -> Result<(Value, DriveReport), String> {
-    execute_impl(artifact, fuel, wakes.into_iter().collect(), None, None)
+    execute_impl(
+        artifact,
+        fuel,
+        wakes.into_iter().collect(),
+        None,
+        None,
+        None,
+    )
 }
 
 pub(super) fn execute_with_parent_events(
@@ -1084,6 +1203,7 @@ pub(super) fn execute_with_parent_events(
         fuel,
         VecDeque::new(),
         Some(events.into_iter().collect()),
+        None,
         None,
     )
 }
@@ -1098,6 +1218,21 @@ pub(super) fn execute_with_deadline_wakes(
         VecDeque::new(),
         None,
         Some(wakes.into_iter().collect()),
+        None,
+    )
+}
+pub(super) fn execute_with_op_wakes(
+    artifact: &Artifact,
+    fuel: u64,
+    wakes: impl IntoIterator<Item = OpWake>,
+) -> Result<(Value, DriveReport), String> {
+    execute_impl(
+        artifact,
+        fuel,
+        VecDeque::new(),
+        None,
+        None,
+        Some(wakes.into_iter().collect()),
     )
 }
 fn execute_impl(
@@ -1106,6 +1241,7 @@ fn execute_impl(
     wakes: VecDeque<TestWake>,
     parent_events: Option<VecDeque<ParentEvent>>,
     deadline_wakes: Option<VecDeque<TestWake>>,
+    op_wakes: Option<VecDeque<OpWake>>,
 ) -> Result<(Value, DriveReport), String> {
     if artifact.host != HostKind::CoDriveTest {
         return Err("explicit codrive test capability required".into());
@@ -1113,6 +1249,7 @@ fn execute_impl(
     let (graph, mode) = inspect_imports(artifact.wasm())?;
     if (mode == Some(GraphMode::Parent)) != parent_events.is_some()
         || (mode == Some(GraphMode::Deadline)) != deadline_wakes.is_some()
+        || (mode == Some(GraphMode::Op)) != op_wakes.is_some()
     {
         return Err("explicit Co-Drive graph execution capability mismatch".into());
     }
@@ -1124,6 +1261,7 @@ fn execute_impl(
     state.wakes = wakes;
     state.parent_events = parent_events.unwrap_or_default();
     state.deadline_wakes = deadline_wakes.unwrap_or_default();
+    state.op_wakes = op_wakes.unwrap_or_default();
     let mut store = Store::new(&engine, state);
     store.set_fuel(fuel).map_err(|e| e.to_string())?;
     let mut linker = Linker::<State>::new(&engine);
@@ -1254,7 +1392,7 @@ fn execute_impl(
             };
             match status {
                 0 => {
-                    if store.data().armed_pair.is_some() || store.data().graph_frame.is_some() {
+                    if store.data().armed_owner.is_some() || store.data().graph_frame.is_some() {
                         return Err("Co-Drive graph Ready abandoned armed edge".into());
                     }
                     break payload;
@@ -1265,22 +1403,38 @@ fn execute_impl(
                         .graph_frame
                         .take()
                         .ok_or("Co-Drive graph pending without marker")?;
-                    if state.armed_pair != Some(payload)
-                        || frame.pair != payload
+                    if state.armed_owner != Some(payload)
+                        || frame.owner != payload
                         || frame.edge < ordinal
                         || frame.edge >= graph.len()
                     {
-                        return Err("Co-Drive graph pending marker/pair/edge mismatch".into());
+                        return Err(if matches!(&frame.wait, GraphWait::Op) {
+                            "Co-Drive graph pending marker/owner/edge mismatch".into()
+                        } else {
+                            "Co-Drive graph pending marker/pair/edge mismatch".into()
+                        });
                     }
-                    state
-                        .validate_parked_pair(payload)
-                        .map_err(|e| e.to_string())?;
-                    state.armed_pair = None;
+                    if matches!(&frame.wait, GraphWait::Op) {
+                        state
+                            .validate_parked_op(payload)
+                            .map_err(|e| e.to_string())?;
+                    } else {
+                        state
+                            .validate_parked_pair(payload)
+                            .map_err(|e| e.to_string())?;
+                    }
+                    state.armed_owner = None;
                     // Frame ownership is kept only while no guest stack is
                     // live. A timeout resumes with precisely the same pair.
                     let reason = match frame.wait {
                         GraphWait::Ordinary => {
                             state.pair_wait(payload).map_err(|e| e.to_string())?;
+                            None
+                        }
+                        GraphWait::Op => {
+                            state
+                                .op_wait_after_return(payload, WATCHDOG)
+                                .map_err(|e| e.to_string())?;
                             None
                         }
                         GraphWait::Parent => {
@@ -1348,7 +1502,7 @@ fn execute_impl(
             };
             match *status {
                 0 => {
-                    if store.data().armed_pair.is_some()
+                    if store.data().armed_owner.is_some()
                         || !lanes
                             .iter()
                             .all(|v| matches!(v, wasmi::Val::I32(0) | wasmi::Val::I64(0)))
@@ -1367,13 +1521,13 @@ fn execute_impl(
                         .get_func(&store, next_name)
                         .ok_or("missing Co-Drive continuation")?;
                     let state = store.data_mut();
-                    if state.armed_pair != Some(*payload) {
+                    if state.armed_owner != Some(*payload) {
                         return Err("Co-Drive pending marker/pair mismatch".into());
                     }
                     state
                         .validate_parked_pair(*payload)
                         .map_err(|e| e.to_string())?;
-                    state.armed_pair = None;
+                    state.armed_owner = None;
                     // Atomic recheck/register/wait. Timeout deliberately
                     // leaves precisely this pair still owned by the guest.
                     state.pair_wait(*payload).map_err(|e| e.to_string())?;
@@ -1399,6 +1553,97 @@ fn execute_impl(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn op_graph_frame_freezes_owner_and_zero_timeout_preserves_actual_residual() {
+        let mut s = State::new();
+        s.open();
+        let (_, op, _) = s.new_op(POOL, 1, 42).unwrap();
+        s.stage_active = true;
+        s.graph_stage = Some(0);
+        let args = [wasmi::Val::I64(op), wasmi::Val::I32(123)];
+        // Cold owner and wrong role cannot arm a parked-op marker.
+        assert!(s.graph_mark(0, GraphMode::Op, &args).is_err());
+        assert!(
+            s.graph_mark(0, GraphMode::Op, &[wasmi::Val::I64(POOL)])
+                .is_err()
+        );
+        assert!(s.armed_owner.is_none() && s.graph_frame.is_none());
+        assert_eq!(s.op_advance(op).unwrap(), (2, op));
+        assert_eq!(s.graph_mark(0, GraphMode::Op, &args).unwrap(), op);
+        assert_eq!(s.driver.report().registrations, 0);
+        assert!(s.graph_mark(0, GraphMode::Op, &args).is_err());
+        assert!(s.op_observe(op).is_err());
+        assert!(s.op_stop(op).is_err());
+        assert!(s.new_op(POOL, 0, 9).is_err());
+        assert!(s.op_wait_after_return(op, Duration::ZERO).is_err());
+        let frame = s.graph_frame.take().unwrap();
+        assert_eq!(frame.owner, op);
+        assert!(matches!(frame.wait, GraphWait::Op));
+        assert!(
+            matches!(frame.args.as_slice(), [wasmi::Val::I64(token), wasmi::Val::I32(123)] if *token == op)
+        );
+        // Structural unit simulates completed physical handoff; integration
+        // tests separately exercise the actual Wasm Return and host resume.
+        s.stage_active = false;
+        s.graph_stage = None;
+        s.armed_owner = None;
+        s.op_wakes.push_back(OpWake::Release);
+        s.op_wait_after_return(op, Duration::ZERO).unwrap();
+        let report = s.driver.report();
+        assert_eq!(
+            (
+                report.workers_started,
+                report.registrations,
+                report.stop_requests,
+                report.settled
+            ),
+            (1, 0, 0, 0)
+        );
+        assert_eq!(s.op_wakes, VecDeque::from([OpWake::Release]));
+        assert!(s.op_take(op).is_err());
+        assert_eq!(s.logical_count(), 1);
+        // Confirm actual worker publication before the next wait. No event
+        // is consumed by the immediate-ready observation (even at zero).
+        s.op_event(op, true).unwrap();
+        s.op_wait_after_return(op, Duration::ZERO).unwrap();
+        assert_eq!(s.op_wakes, VecDeque::from([OpWake::Release]));
+        assert_eq!(s.op_take(op).unwrap(), (0, 42));
+        assert_eq!(s.close(POOL).unwrap(), (0, 0));
+        let report = s.finish().unwrap();
+        assert_eq!(
+            (
+                report.workers_started,
+                report.registrations,
+                report.stop_requests,
+                report.settled
+            ),
+            (1, 0, 0, 1)
+        );
+    }
+    #[test]
+    fn single_interest_controller_releases_only_actual_registered_op() {
+        let mut s = State::new();
+        s.open();
+        let (_, op, _) = s.new_op(POOL, 1, 17).unwrap();
+        assert_eq!(s.op_advance(op).unwrap(), (2, op));
+        s.op_wakes.push_back(OpWake::Release);
+        s.op_wait_after_return(op, WATCHDOG).unwrap();
+        assert!(s.op_wakes.is_empty());
+        assert_eq!(s.op_take(op).unwrap(), (0, 17));
+        assert_eq!(s.close(POOL).unwrap(), (0, 0));
+        let report = s.finish().unwrap();
+        assert_eq!(
+            (
+                report.workers_started,
+                report.registrations,
+                report.resumes,
+                report.stop_requests,
+                report.settled
+            ),
+            (1, 1, 1, 0, 1)
+        );
+    }
+
     #[test]
     fn deadline_graph_marker_preserves_absolute_handoff_and_only_guest_capture() {
         let mut s = State::new();
@@ -1441,7 +1686,7 @@ mod tests {
         }
         s.stage_active = false;
         s.graph_stage = None;
-        s.armed_pair = None;
+        s.armed_owner = None;
         s.deadline_wakes.push_back(TestWake::Left);
         assert_eq!(s.pair_wait_deadline(p, deadline, policy).unwrap(), 1);
         assert_eq!(s.driver.report().registrations, 0);
