@@ -4323,3 +4323,414 @@ async fn main()->u64{"#)
     let a = r33_publish(&stage1, &expanded, &[I64, I64, I64, I32]);
     r33_wakes(&a, 1049, 1106);
 }
+// R34 native static scalar control elimination; append after R33.
+fn r34_source(left_pending: bool, gate: &str, mutable: bool) -> String {
+    let source = r32_direct_source(left_pending);
+    let binding = if mutable {
+        "let mut terminal:bool"
+    } else {
+        "let terminal:bool"
+    };
+    source.replace(
+        "if mask!=0{return settle_pair(p)+finish_bucket(pool);}",
+        &format!("{binding}={gate};if terminal{{return settle_pair(p)+finish_bucket(pool);}}"),
+    )
+}
+fn r34_ordinary(stage1: &Artifact, source: &str, modules: &[(&str, &str)], wait: bool) -> Artifact {
+    let (status, bytes) = output(stage1, framed(source, modules));
+    assert_eq!(status, Value::U64(0), "{source}");
+    let bytes = bytes.expect("actual ordinary native publication");
+    eprintln!(
+        "actual native static graph elimination: {} bytes optional pair_wait={wait}",
+        bytes.len()
+    );
+    wasmparser::Validator::new().validate_all(&bytes).unwrap();
+    r30_exact_profile(&bytes, wait);
+    let artifact = natk_core::load_bootstrap_artifact(bytes).unwrap();
+    assert!(execute(&artifact, 1_000_000).is_err());
+    artifact
+}
+
+#[test]
+fn selfhost_codrive_static_terminal_guard_elides_actual_graph_not_host_prefix() {
+    use natk_core::execute_with_codrive_report;
+    let stage1 = compiler();
+    let verifier = r31_codrive_verifier();
+    // Both stage0 and the Natk-written compiler require a concrete
+    // operand type for comparison. Use actual immutable derived u64
+    // binding rather than broadening the source language in this slice.
+    let source = r34_source(false, "gate_value==5", false).replace(
+        "let terminal:bool=",
+        "let gate_value:u64=2+3;let terminal:bool=",
+    );
+    let a = r34_ordinary(&stage1, &source, &r32_modules(R32_ASYNC), true);
+    assert!(r31_prove(&verifier, a.wasm()));
+    let (v, r) = execute_with_codrive_report(&a, 1_000_000).unwrap();
+    assert_eq!(v, Value::U64(1042));
+    assert_eq!(
+        (
+            r.ready,
+            r.pending,
+            r.workers_started,
+            r.registrations,
+            r.guest_start_returns,
+            r.guest_resume_calls
+        ),
+        (1, 0, 0, 0, 0, 0)
+    );
+
+    // Constant terminal control is not a static host Ready fact. Both
+    // actual workers start, then the selected source guard explicitly stops,
+    // confirms and reaps them with no graph transfer or host wait.
+    let pending = r34_source(true, "true", false);
+    let a = r34_ordinary(
+        &stage1,
+        &pending,
+        &[
+            ("std::task::test_async", R32_ASYNC),
+            ("std::task::test", R30_STD_TEST),
+        ],
+        true,
+    );
+    let (v, r) = execute_with_codrive_report(&a, 1_000_000).unwrap();
+    assert_eq!(v, Value::U64(2000));
+    assert_eq!(
+        (
+            r.pending,
+            r.workers_started,
+            r.registrations,
+            r.stop_requests,
+            r.resumes,
+            r.settled,
+            r.guest_start_returns,
+            r.guest_resume_calls
+        ),
+        (2, 2, 0, 2, 2, 2, 0, 0)
+    );
+
+    // Removing the source async authority must also preserve the legacy
+    // mandatory-only profile when ordinary pair_wait was absent.
+    let without_wait = R30_STD_TEST
+        .replace(
+            "#[host(pair_wait)]extern fn wait_pair_host(p:&mut TestPair)->u64;",
+            "",
+        )
+        .replace(
+            "pub fn wait_pair(p:&mut TestPair)->u64{return wait_pair_host(&mut p);}",
+            "",
+        );
+    assert_ne!(without_wait, R30_STD_TEST);
+    let a = r34_ordinary(
+        &stage1,
+        &source,
+        &[
+            ("std::task::test_async", R32_ASYNC),
+            ("std::task::test", &without_wait),
+        ],
+        false,
+    );
+    assert_eq!(
+        execute_with_codrive_report(&a, 1_000_000).unwrap().0,
+        Value::U64(1042)
+    );
+}
+
+#[test]
+fn selfhost_codrive_static_terminal_guard_checks_dead_source_and_keeps_unknown_graph() {
+    use wasmparser::ValType::{I32, I64};
+    let stage1 = compiler();
+    let source = r34_source(false, "true", false);
+    for bad in [
+        source.replace(
+            "settle_pair(p2)+finish_bucket(pool)+adjust(saved,flag)",
+            "settle_pair(p2)+adjust(saved,flag)",
+        ),
+        source.replace(
+            "settle_pair(p2)+finish_bucket(pool)+adjust(saved,flag)",
+            "settle_pair(p)+finish_bucket(pool)+adjust(saved,flag)",
+        ),
+        source.replace(
+            "let p2:TestPair=await wait_owned(p)",
+            "let p2:u64=await wait_owned(p)",
+        ),
+        source.replace("await wait_owned(p)", "await wait_owned(pool)"),
+        source.replace("await wait_owned(p)", "await wait_owned()"),
+        source.replace("adjust(saved,flag);", "adjust(unknown_name,flag);"),
+        source.replace("adjust(saved,flag);", "adjust(saved,7);"),
+        source.replace(
+            "if terminal{return settle_pair(p)+finish_bucket(pool);}",
+            "if terminal{return settle_pair(p);}",
+        ),
+        source.replace(
+            "fn pass_pair(p:TestPair)->TestPair{return p;}",
+            "fn pass_pair(p:TestPair)->TestPair{return missing_pair;}",
+        ),
+    ] {
+        assert_ne!(bad, source);
+        let (status, bytes) = output(&stage1, framed(&bad, &r32_modules(R32_ASYNC)));
+        assert_ne!(status, Value::U64(0), "{bad}");
+        assert!(
+            bytes.is_none(),
+            "dead source cannot bypass type/owner validation"
+        );
+    }
+    // Known false still reaches real edge. Mutable true and opaque host
+    // guard still require graph bytes, but dynamically take Ready.
+    let false_guard = r34_source(true, "false", false);
+    let a = r33_publish(&stage1, &false_guard, &[I64, I64, I64, I32]);
+    r33_wakes(&a, 1049, 1106);
+    for dynamic in [r34_source(false, "true", true), r32_direct_source(false)] {
+        let a = r33_publish(&stage1, &dynamic, &[I64, I64, I64, I32]);
+        let (v, r) = natk_core::execute_with_codrive_wake(
+            &a,
+            1_000_000,
+            natk_core::codrive::TestWake::Right,
+        )
+        .unwrap();
+        assert_eq!(v, Value::U64(1042));
+        assert_eq!(
+            (r.registrations, r.guest_start_returns, r.guest_resume_calls),
+            (0, 1, 0)
+        );
+    }
+}
+
+#[test]
+fn selfhost_codrive_static_graph_elision_remaps_real_large_call_index_and_immediate() {
+    use wasmparser::{Operator, Parser, Payload};
+    let stage1 = compiler();
+    let mut helpers = String::new();
+    // Keep actual defined indices above ULEB127 even after authority removal.
+    for i in 0..120 {
+        helpers.push_str(&format!("fn shift{i}()->u64{{return 16;}}"));
+    }
+    let source = r34_source(false, "true", false)
+        .replace(
+            "async fn main()->u64{",
+            &format!("{helpers}async fn main()->u64{{"),
+        )
+        .replace(
+            "if terminal{return settle_pair(p)+finish_bucket(pool);}",
+            "if terminal{return settle_pair(p)+finish_bucket(pool)+shift119();}",
+        );
+    let a = r34_ordinary(
+        &stage1,
+        &source,
+        &[
+            ("std::task::test_async", R32_ASYNC),
+            ("std::task::test", R30_STD_TEST),
+        ],
+        true,
+    );
+    let (v, r) = natk_core::execute_with_codrive_report(&a, 1_000_000).unwrap();
+    assert_eq!(v, Value::U64(1058));
+    assert_eq!((r.registrations, r.guest_resume_calls), (0, 0));
+    let mut imported = 0u32;
+    let mut start = None;
+    let mut body = 0u32;
+    let mut high_calls = Vec::new();
+    let mut constant_bodies = Vec::new();
+    for p in Parser::new(0).parse_all(a.wasm()) {
+        match p.unwrap() {
+            Payload::ImportSection(s) => {
+                for i in s.into_imports() {
+                    i.unwrap();
+                    imported += 1;
+                }
+            }
+            Payload::ExportSection(s) => {
+                for e in s {
+                    let e = e.unwrap();
+                    if e.name == "_start" {
+                        start = Some(e.index);
+                    }
+                }
+            }
+            Payload::CodeSectionEntry(entry) => {
+                let func = imported + body;
+                let mut reader = entry.get_operators_reader().unwrap();
+                while !reader.eof() {
+                    let at = reader.original_position();
+                    match reader.read().unwrap() {
+                        Operator::Call { function_index }
+                            if Some(func) == start && function_index >= 128 =>
+                        {
+                            high_calls.push(function_index)
+                        }
+                        Operator::I64Const { value: 16 } => {
+                            assert_eq!(
+                                &a.wasm()[at..at + 2],
+                                &[0x42, 0x10],
+                                "immediate call-byte must remain actual constant"
+                            );
+                            constant_bodies.push(func);
+                        }
+                        _ => {}
+                    }
+                }
+                body += 1;
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        high_calls.iter().any(|f| constant_bodies.contains(f)),
+        "actual retained high-index call reaches real literal16 helper"
+    );
+}
+
+// Independent bounded scratch instruction remapper exercises the exact
+// 128 -> 127 equal-width ULEB boundary even if the linked source fixture
+// happens not to put a particular helper at that original index.
+const R34_REMAP_DRIVER: &str = r#"
+use std::io::input::Input;
+use std::io::input::Open;
+use std::io::input::acquire;
+use std::io::input::release;
+use std::io::input::byte;
+use std::io::input::length;
+use alloc::words::Provider;
+use alloc::words::Block;
+use alloc::words::ProviderResult;
+use alloc::words::BlockResult;
+use alloc::words::Closing;
+use alloc::words::Status;
+use alloc::words::Word;
+use alloc::words::open;
+use alloc::words::allocate;
+use alloc::words::push;
+use alloc::words::get;
+use alloc::words::close;
+use alloc::words::finish;
+use bootstrap::codegen_body::remap_graph_calls;
+fn settle(p:Provider)->u64{match finish(p){Closing::Closed=>{return 0;},Closing::Busy(p)=>{return settle(p);},}}
+fn fill(s:&Input,b:&mut Block)->bool{
+    let wanted:bool=byte(&s,0)==1;
+    let n:u64=byte(&s,1);
+    let mut i:u64=0;
+    while i<n{
+        let v:u64=byte(&s,i+2);
+        match push(&mut b,v){Status::Ok=>{},Status::Err(e)=>{return false;},}
+        i=i+1;
+    }
+    let ok:bool=remap_graph_calls(&mut b,0,n,1,130);
+    if ok!=wanted{return false;}
+    if !wanted{return true;}
+    i=0;
+    while i<n{
+        let expected:u64=byte(&s,2+n+i);
+        match get(&b,i){Word::Ok(v)=>{if v!=expected{return false;}},Word::Err(e)=>{return false;},}
+        i=i+1;
+    }
+    return true;
+}
+fn verify(s:&Input,p:&Provider)->u64{
+    let len:u64=length(&s);
+    match allocate(&p,len){
+        BlockResult::Ok(b)=>{let mut table:Block=b;let ok:bool=fill(&s,&mut table);close(table);if ok{return 1;}return 0;},
+        BlockResult::Err(e)=>{return 990+e;},
+    }
+}
+fn run_input(s:&Input)->u64{
+    match open(){ProviderResult::Ok(p)=>{let n:u64=verify(&s,&p);return n+settle(p);},ProviderResult::Err(e)=>{return 980+e;},}
+}
+fn main()->u64{match acquire(){Open::Ok(s)=>{let n:u64=run_input(&s);release(s);return n;},Open::Err(e)=>{return 970+e;},}}
+"#;
+#[test]
+fn native_codrive_removed_authority_call_remapper_decodes_real_boundaries() {
+    let mut registry = STANDARD_MODULES.to_vec();
+    registry.extend_from_slice(MODULES);
+    let verifier = compile_with_modules(R34_REMAP_DRIVER, &registry).unwrap();
+    let check = |raw: &[u8], expected: Option<&[u8]>| {
+        let mut input = vec![u8::from(expected.is_some()), raw.len().try_into().unwrap()];
+        input.extend(raw);
+        if let Some(want) = expected {
+            assert_eq!(raw.len(), want.len());
+            input.extend(want);
+        }
+        let budget = input.len() + 1;
+        let value =
+            natk_core::execute_with_input_and_storage(&verifier, 100_000_000, input, budget)
+                .unwrap();
+        assert_eq!(value, Value::U64(1), "{raw:?} -> {expected:?}");
+    };
+    // i64.const16/local.get16 are not Call; call0 unaffected, call2->1,
+    // call128->127 encoded FF00 to preserve two-byte immediate extent.
+    check(
+        &[
+            0x42, 0x10, 0x20, 0x10, 0x10, 0, 0x10, 2, 0x10, 0x80, 1, 0x0b,
+        ],
+        Some(&[
+            0x42, 0x10, 0x20, 0x10, 0x10, 0, 0x10, 1, 0x10, 0xff, 0, 0x0b,
+        ]),
+    );
+    for bad in [
+        vec![0x10, 1, 0x0b],                         // removed authority retained
+        vec![0x10, 0x82, 1, 0x0b],                   // old index130 outside exact total
+        vec![0x10, 0x80],                            // incomplete ULEB
+        vec![0x10, 0x80, 0x80, 0x80, 0x80, 0x80, 1], // beyond u32 extent
+        vec![0xff, 0x0b],                            // unknown opcode
+    ] {
+        check(&bad, None);
+    }
+}
+// Existing stage0/native concrete operand context, not a new defaulting
+// rule. This is a replacement for the untyped-comparison regression if
+// R34 retains the contractual native subset rather than broadening both.
+#[test]
+fn selfhost_contextual_comparisons_preserve_types_and_checked_traps() {
+    let stage1 = compiler();
+    let framed_entry = |source: &str| {
+        format!(
+            "{}fn main()->u64{{if check(){{return 1;}}return 0;}}",
+            source.replace("fn main()->bool", "fn check()->bool")
+        )
+    };
+    for (source, want) in [
+        ("fn main()->bool{let n:u64=2+3;return n==5;}", true),
+        ("fn main()->bool{let n:u64=2;return n<3;}", true),
+        ("fn main()->bool{let n:u64=7;return (n-2)!=5;}", false),
+        ("fn main()->bool{return true==false;}", false),
+    ] {
+        let source = framed_entry(source);
+        let baseline = natk_core::compile(&source).unwrap();
+        assert_eq!(
+            execute(&baseline, 100_000).unwrap(),
+            Value::U64(want as u64)
+        );
+        let (status, bytes) = output(&stage1, framed(&source, &[]));
+        assert_eq!(status, Value::U64(0), "{source}");
+        let actual = natk_core::load_bootstrap_artifact(bytes.unwrap()).unwrap();
+        assert_eq!(execute(&actual, 100_000).unwrap(), Value::U64(want as u64));
+    }
+    for source in [
+        "fn main()->bool{return (2+3)==5;}",
+        "fn main()->bool{return 2<3;}",
+        "fn main()->bool{return true==1;}",
+        "fn main()->bool{let n:u64=1;return true==n;}",
+        "fn main()->bool{return true<false;}",
+        "fn main()->bool{return \"x\"==\"y\";}",
+        "fn main()->bool{let x:str16=\"x\";return x==\"y\";}",
+    ] {
+        let source = framed_entry(source);
+        assert!(natk_core::compile(&source).is_err(), "{source}");
+        let (status, bytes) = output(&stage1, framed(&source, &[]));
+        assert_ne!(status, Value::U64(0), "{source}");
+        assert!(bytes.is_none());
+    }
+    for source in [
+        "fn main()->bool{let n:u64=0;return (n-1)==0;}",
+        "fn main()->bool{let n:u64=1;return (n/0)>0;}",
+    ] {
+        let source = framed_entry(source);
+        let baseline = natk_core::compile(&source).unwrap();
+        assert!(execute(&baseline, 100_000).is_err(), "{source}");
+        let (status, bytes) = output(&stage1, framed(&source, &[]));
+        assert_eq!(status, Value::U64(0), "{source}");
+        let actual = natk_core::load_bootstrap_artifact(bytes.unwrap()).unwrap();
+        assert!(
+            execute(&actual, 100_000).is_err(),
+            "checked trap cannot disappear"
+        );
+    }
+}

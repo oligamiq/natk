@@ -79,6 +79,8 @@ use bootstrap::artifact_verify::codrive_scalar_wasm;
 use bootstrap::artifact_verify::codrive_graph_wasm;
 use bootstrap::codegen_body::GraphBody;
 use bootstrap::codegen_body::prepare_codrive_graph;
+use bootstrap::codegen_body::remap_graph_calls;
+use bootstrap::codegen_body::emit_function_omitting_graph;
 use bootstrap::artifact_verify::function_operations;
 use bootstrap::artifact_verify::function_range_operations;
 use bootstrap::artifact_verify::function_check_operations;
@@ -1527,18 +1529,31 @@ fn emit_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&
     let graph:GraphBody=prepare_codrive_graph(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,authority);
     if graph.code!=0{return pack_status(200+graph.code,graph.start,graph.end);}
     let last_decl:u64=length(&decls);let last_code:u64=length(&code);
-    if !emit_header_mode(&s,&layout,&sigs,&mut out,true,graph.width,graph.mask){return 102;}
-    let bodies:u64=begin_section(&mut out,10);
+    let static_ready:bool=graph.end!=0;
     let count:u64=callable_count(&sigs);let imports:u64=host_count(&sigs);
-    if bodies==missing()||!uleb(&mut out,count-imports+1){return 102;}
+    let removed:u64=record_field(&sigs,authority,11);
+    let mut extra:u64=1;
+    if static_ready{
+        if graph.end>=graph.first_code||graph.start>graph.first_decl||!emit_header_omitting_graph(&s,&layout,&sigs,&mut out,authority){return 102;}
+        // The dead graph is fully source-checked but absent from the final
+        // retained prefix. Remap only that exact prefix's actual calls.
+        if !remap_graph_calls(&mut code,0,graph.end,removed,count){return 102;}
+        extra=0;
+    }else if !emit_header_mode(&s,&layout,&sigs,&mut out,true,graph.width,graph.mask){return 102;}
+    let bodies:u64=begin_section(&mut out,10);
+    if bodies==missing()||!uleb(&mut out,count-imports+extra){return 102;}
     let mut i:u64=0;
     while i<record_count(&sigs){
         if record_field(&sigs,i,0)==1&&record_field(&sigs,i,10)==0{
             if i==owner{
-                if !serialize_body_range(&decls,&code,&mut out,0,graph.first_decl,0,graph.first_code){return 102;}
+                if static_ready{
+                    if !serialize_body_range(&decls,&code,&mut out,0,graph.start,0,graph.end){return 102;}
+                }else if !serialize_body_range(&decls,&code,&mut out,0,graph.first_decl,0,graph.first_code){return 102;}
             }else{
                 if !clear_scratch(&mut locals)||!clear_scratch(&mut states){return 105;}
-                let r:CheckResult=emit_function_result(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,i);
+                let mut r:CheckResult=CheckResult{code:0,start:0,end:0,value:0};
+                if static_ready{r=emit_function_omitting_graph(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,i,removed,count);}
+                else{r=emit_function_result(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,i);}
                 if r.code!=0{return pack_status(200+r.code,r.start,r.end);}
                 // Helper scratch begins after BOTH physical graph bodies.
                 if !trim_graph_scratch(&mut decls,last_decl)||!trim_graph_scratch(&mut code,last_code){return 105;}
@@ -1546,6 +1561,64 @@ fn emit_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&
         }
         i=i+1;
     }
+    if static_ready{
+        if !end_section(&mut out,bodies)||!codrive_scalar_wasm(&out){return 104;}return 0;
+    }
     if !serialize_body_range(&decls,&code,&mut out,graph.first_decl,last_decl,graph.first_code,last_code)||!end_section(&mut out,bodies){return 102;}
     if !codrive_graph_wasm(&out){return 104;}return 0;
+}
+
+// Emit the actual ordinary capability with exactly one validated source
+// authority omitted. Original source symbol/function ordinals stay stable;
+// physical type/function indexes shift past the omitted import.
+fn emit_header_omitting_graph(s:&Input,layout:&Block,sigs:&Block,out:&mut Block,authority:u64)->bool{
+    if length(&out)!=0||record_field(&sigs,authority,0)!=1||record_field(&sigs,authority,10)!=35{return false;}
+    let count:u64=callable_count(&sigs);let imports:u64=host_count(&sigs);
+    let removed:u64=record_field(&sigs,authority,11);let main:u64=main_index(&s,&sigs);
+    if count<=imports||imports<19||removed>=imports||main<imports||main>=count||!magic(&mut out){return false;}
+    let types:u64=begin_section(&mut out,1);
+    if types==missing()||!uleb(&mut out,count-1){return false;}
+    let mut i:u64=0;let mut index:u64=0;
+    while i<record_count(&sigs){
+        if record_field(&sigs,i,0)==1&&record_field(&sigs,i,10)!=0{
+            if record_field(&sigs,i,11)!=index{return false;}
+            if i!=authority&&!emit_type(&layout,&sigs,&mut out,i){return false;}
+            index=index+1;
+        }
+        i=i+1;
+    }
+    if index!=imports{return false;}
+    i=0;
+    while i<record_count(&sigs){
+        if record_field(&sigs,i,0)==1&&record_field(&sigs,i,10)==0{
+            if record_field(&sigs,i,11)!=index||!emit_type(&layout,&sigs,&mut out,i){return false;}index=index+1;
+        }
+        i=i+1;
+    }
+    if index!=count||!end_section(&mut out,types){return false;}
+    let imp:u64=begin_section(&mut out,2);
+    if imp==missing()||!uleb(&mut out,imports-1){return false;}
+    i=0;index=0;
+    while i<record_count(&sigs){
+        if record_field(&sigs,i,0)==1{
+            let primitive:u64=record_field(&sigs,i,10);
+            if primitive!=0{
+                if record_field(&sigs,i,11)!=index{return false;}
+                if i!=authority{
+                    let mut physical:u64=index;if index>removed{physical=index-1;}
+                    if primitive>=35||!emit_name_parts(&mut out,primitive_abi_head(primitive),primitive_abi_tail(primitive))||!emit_name_parts(&mut out,primitive_name_head(primitive),primitive_name_tail(primitive))||!byte(&mut out,0)||!uleb(&mut out,physical){return false;}
+                }
+                index=index+1;
+            }
+        }
+        i=i+1;
+    }
+    if index!=imports||!end_section(&mut out,imp){return false;}
+    let funcs:u64=begin_section(&mut out,3);
+    if funcs==missing()||!uleb(&mut out,count-imports){return false;}
+    i=imports-1;
+    while i<count-1{if !uleb(&mut out,i){return false;}i=i+1;}
+    if !end_section(&mut out,funcs){return false;}
+    let exports:u64=begin_section(&mut out,7);
+    return exports!=missing()&&uleb(&mut out,1)&&emit_name(&mut out,"_start")&&byte(&mut out,0)&&uleb(&mut out,main-1)&&end_section(&mut out,exports);
 }

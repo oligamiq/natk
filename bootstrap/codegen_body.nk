@@ -1392,6 +1392,9 @@ fn tail_sequence_prelude(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,local
 
 // Exact direct owned-pair graph boundary. No native synthetic pending
 // authority, caller-state global, or implicit operation settlement.
+// On failure start/end are source diagnostic spans. On success they
+// carry the retained ordinary declaration/code cut (both zero for graph).
+// Keep result+eight borrowed backing roundtrips within the 16-lane ABI.
 #[copy]
 pub struct GraphBody{pub code:u64,pub start:u64,pub end:u64,pub width:u64,pub mask:u64,pub first_decl:u64,pub first_code:u64}
 fn graph_body_error(r:CheckResult)->GraphBody{return GraphBody{code:r.code,start:r.start,end:r.end,width:0,mask:0,first_decl:0,first_code:0};}
@@ -1403,7 +1406,7 @@ fn graph_return(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Bl
     if !byte(&mut code,65)||!byte(&mut code,0){return emit_error(n);}
     return emit_stmt(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,ds,n,1,0,missing(),false);
 }
-fn graph_ready_guard(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,owner:u64,n:SyntaxNode)->CheckResult{
+fn graph_ready_guard(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,owner:u64,n:SyntaxNode,static_ready:bool)->CheckResult{
     if n.aux!=0{return bad(2,n.start,n.end);}
     // The exact bounded early terminal branch, no Else or nested await.
     let open:Token=next(&s,n.body_start);
@@ -1414,10 +1417,22 @@ fn graph_ready_guard(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&m
     }
     let close:Token=next(&s,ret.end);
     if symbol(&s,close)!=125||token_span(close).end!=n.body_end{return bad(2,n.start,n.end);}
-    // Do not claim known-Ready elimination for this profile. A completely
-    // constant true bypass needs a later independent ordinary compaction.
-    let known:ScalarConstant=known_scalar_span(&s,&locals,n.name_start,n.name_end);
-    if known.ty==2&&known.value==1{return bad(2,n.start,n.end);}
+    if ret.kind!=34||ret.aux==0{return bad(2,ret.start,ret.end);}
+    if static_ready{
+        // Validate and emit the selected ordinary u64 Return with exactly
+        // the ordinary conditional proof; restore hypothetical false-path
+        // ownership solely to validate the later dead source graph.
+        let initial:OwnerResult=snapshot(&locals,&mut states);if initial.code!=0{return owner_error(initial);}
+        let selected:CheckResult=emit_stmt(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,0,0,n,1,0,missing(),false);
+        if selected.code!=0{return selected;}
+        if selected.value!=1{return bad(2,n.start,n.end);}
+        let restore:OwnerResult=restore_snapshot(&mut locals,&states,initial.value);if restore.code!=0{return owner_error(restore);}
+        let release:OwnerResult=release_snapshot(&mut states,initial.value);if release.code!=0{return owner_error(release);}
+        // Like terminal finish_block: the compacted empty block's End
+        // need not imply outer Wasm validation reachability is gone.
+        if !byte(&mut code,0)||!byte(&mut code,11){return emit_error(n);}
+        return good(1);
+    }
     if !emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,0,0,n.name_start,n.name_end,2,false)||!byte(&mut code,4)||!byte(&mut code,64){return emit_error(n);}
     let initial:OwnerResult=snapshot(&locals,&mut states);
     if initial.code!=0{return owner_error(initial);}
@@ -1532,6 +1547,7 @@ pub fn prepare_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,l
     if type_kind(&layout,pair_ty)!=2||type_lanes(&layout,pair_ty)!=1{return graph_bad(2,start,end);}
     let open:Token=next(&s,start);if symbol(&s,open)!=123{return graph_bad(1,start,end);}
     let mut pos:u64=token_span(open).end;let mut split:SyntaxNode=empty();let mut pair_row:u64=missing();
+    let mut seen_guard:bool=false;let mut ready_decl:u64=0;let mut ready_code:u64=0;
     while pos<end{
         match statement(&s,pos,end,true){
             Parsed::Err(e)=>{return graph_bad(1,e.start,e.end);},
@@ -1564,8 +1580,15 @@ pub fn prepare_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,l
                 }
                 if pair_row!=missing(){break;}
                 if n.kind==38{
-                    let r:CheckResult=graph_ready_guard(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,n);
+                    let known:ScalarConstant=known_scalar_span(&s,&locals,n.name_start,n.name_end);
+                    let selected:bool=known.ty==2&&known.value==1;
+                    // Static first guard only; an earlier dynamic Return
+                    // would already have physical graph status shape.
+                    if selected&&seen_guard{return graph_bad(2,n.start,n.end);}
+                    let r:CheckResult=graph_ready_guard(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,n,selected);
                     if r.code!=0{return graph_body_error(r);}
+                    if selected{ready_decl=length(&decls);ready_code=length(&code);}
+                    seen_guard=true;
                 }else{
                     if n.kind!=31&&n.kind!=32&&n.kind!=33{return graph_bad(2,n.start,n.end);}
                     let r:CheckResult=emit_stmt(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,0,0,n,1,0,missing(),false);
@@ -1646,7 +1669,7 @@ pub fn prepare_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,l
                     if !byte(&mut code,11){return graph_bad(101,n.start,n.end);}
                     let cleared:OwnerResult=reset(&mut locals);
                     if cleared.code!=0{return graph_body_error(owner_error(cleared));}
-                    return GraphBody{code:0,start:0,end:0,width:width,mask:mask,first_decl:first_decl,first_code:first_code};
+                    return GraphBody{code:0,start:ready_decl,end:ready_code,width:width,mask:mask,first_decl:first_decl,first_code:first_code};
                 }
                 if n.kind!=31&&n.kind!=32&&n.kind!=33{return graph_bad(2,n.start,n.end);}
                 let r:CheckResult=emit_stmt(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,1+width,first_decl,n,1,0,missing(),false);
@@ -1656,4 +1679,95 @@ pub fn prepare_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,l
         }
     }
     return graph_bad(8,split.start,end);
+}
+
+// Decode actual emitted scratch words at instruction boundaries. The
+// instruction opener may be a marked Unreachable; immediates are raw bytes.
+// Equal-width padded call LEBs preserve all offsets and body-range slots.
+#[copy]
+struct GraphLeb{end:u64,value:u64}
+fn graph_bad_leb()->GraphLeb{return GraphLeb{end:missing(),value:0};}
+fn graph_u32(code:&Block,start:u64,end:u64)->GraphLeb{
+    let mut p:u64=start;let mut i:u64=0;let mut value:u64=0;
+    while i<5&&p<end{
+        let x:u64=read_word(&code,p);
+        if x>255||(i==4&&(x&127)>15){return graph_bad_leb();}
+        value=value|((x&127)<<(7*i));p=p+1;
+        if x<128{return GraphLeb{end:p,value:value};}i=i+1;
+    }
+    return graph_bad_leb();
+}
+fn graph_sleb_end(code:&Block,start:u64,end:u64,bits:u64)->u64{
+    let mut p:u64=start;let mut i:u64=0;let width:u64=(bits+6)/7;
+    while i<width&&p<end{
+        let x:u64=read_word(&code,p);if x>255{return missing();}
+        p=p+1;
+        if x<128{
+            if i+1==width{
+                let used:u64=bits-i*7;let sign:u64=1<<(used-1);let mask:u64=128-(1<<used);
+                if (x&sign)==0{if (x&mask)!=0{return missing();}}
+                else if (x&mask)!=mask{return missing();}
+            }
+            return p;
+        }
+        i=i+1;
+    }
+    return missing();
+}
+fn graph_plain_op(op:u64)->bool{
+    return op==0||op==5||op==11||op==15||op==26||op==69||op==70||op==71
+        ||op==80||op==81||op==82||op==84||op==86||op==88||op==90
+        ||op==124||op==125||op==126||op==128||op==130
+        ||op==131||op==132||op==133||op==134||op==136;
+}
+pub fn remap_graph_calls(code:&mut Block,begin:u64,end:u64,removed:u64,total:u64)->bool{
+    if begin>end||end>length(&code)||total>4294967295||removed>=total{return false;}
+    let mut p:u64=begin;
+    while p<end{
+        let word:u64=read_word(&code,p);if !valid_code_word(word){return false;}
+        let op:u64=word&255;p=p+1;
+        if op==2||op==3||op==4{
+            if p>=end{return false;}
+            let t:u64=read_word(&code,p);
+            if t!=64&&t!=126&&t!=127{return false;}p=p+1;
+        }else if op==12||op==13||op==16||op==32||op==33{
+            let arg:GraphLeb=graph_u32(&code,p,end);
+            if arg.end==missing(){return false;}
+            if op==16{
+                if arg.value>=total||arg.value==removed{return false;}
+                if arg.value>removed{
+                    let mut value:u64=arg.value-1;let mut q:u64=p;
+                    while q<arg.end{
+                        let mut x:u64=value&127;value=value>>7;
+                        if q+1<arg.end{x=x|128;}
+                        if !sequence_set(&mut code,q,x){return false;}q=q+1;
+                    }
+                    if value!=0{return false;}
+                }
+            }
+            p=arg.end;
+        }else if op==65||op==66{
+            let mut bits:u64=64;if op==65{bits=32;}
+            p=graph_sleb_end(&code,p,end,bits);if p==missing(){return false;}
+        }else if !graph_plain_op(op){return false;}
+    }
+    return p==end;
+}
+// Ordinary helper emission still checks the entire actual source function.
+// Only its already encoded direct-call operands are remapped before bytes
+// are serialized. The original signature table and source IDs remain intact.
+pub fn emit_function_omitting_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,owner:u64,removed:u64,total:u64)->CheckResult{
+    let begin_decl:u64=length(&decls);let begin_code:u64=length(&code);
+    let begun:CheckResult=begin_function(&s,&layout,&sigs,&mut locals,&mut states,owner);
+    if begun.code!=0{return begun;}
+    let start:u64=sig_field(&sigs,owner,8);let end:u64=sig_field(&sigs,owner,9);
+    let ordinary:bool=pure_callable_registry(&sigs);
+    let r:CheckResult=emit_block(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,begun.value,begin_decl,start,end,1,0,missing(),true,ordinary);
+    if r.code!=0{return r;}
+    let remaining:OwnerResult=no_live_owned(&locals);if remaining.code!=0{return owner_error(remaining);}
+    if !return_owners(&layout,&sigs,&mut code,owner)||!byte(&mut code,11){return bad(101,start,end);}
+    let cleared:OwnerResult=reset(&mut locals);if cleared.code!=0{return owner_error(cleared);}
+    let last:u64=length(&code);
+    if !remap_graph_calls(&mut code,begin_code,last,removed,total)||!serialize_body(&decls,&code,&mut out,begin_decl,begin_code){return bad(101,start,end);}
+    return good(0);
 }

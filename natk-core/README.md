@@ -3517,3 +3517,36 @@ capture budget; no added workers. Real pending Left1049/Right1106 and
 dynamic Ready1042 remain, exact native graph verification unchanged.
 No static host readiness/unused graph elimination/general wrapper/fair/
 parent/deadline native parity claim in this slice.
+
+### Native static terminal guard physically removes graph (R34)
+
+A first canonical terminal root guard proven true from the strict known
+nontrapping scalar tree now selects ordinary native source execution. The
+actual selected body is checked/emitted with ordinary u64 Return; the
+original hypothetical false-branch owner snapshot is restored solely to
+fully type/ownership-check the otherwise dead direct await and suffix.
+No unvalidated dead source is accepted. A compact successful GraphBody
+result reuses diagnostic positions as the explicit retained cut bounds,
+keeping existing borrowed ABI under 16 result lanes. The final artifact
+omits the source authority's actual import/type and the resume definition,
+export and body. Actual retained instruction decoder remaps function Call
+indices after the omitted index (bounded ULEB, same encoded width, no
+raw byte search or modification of unrelated literal/local immediates);
+all ordinary helpers still source-checked. The independent R31 ordinary
+final-byte profile and Rust validator verify actual output. A known-false,
+mutable or host-derived guard retains genuine graph. An earlier dynamic
+graph guard followed by known true remains explicitly unsupported. No
+implicit inference of host Ready from cold source literals is claimed.
+
+Actual native static ordinary artifacts: 2128 B with immutable typed u64
+arithmetic-derived guard, result1042; 2122 B with two actual pending
+workers then explicit stop/terminal acknowledgement/reap, result2000; both
+no graph/guest return/resume registration. Mandatory18 reordered source
+imports 2063 B. Actual high-index root helper Call and unrelated literal
+byte16 preserved and result1058, independent scratch decoder tests
+128→127 padded ULEB, removed/out-of-range/malformed rejection. Native
+stage0 and selfhost comparison concrete operand context remains unchanged
+(typed immutable arithmetic gate; no new untyped numeric default).
+Actual contextual comparison parity and checked traps tested. Native
+proof attributes for actual async-state absence, named wrappers and
+broader native graph parity remain separate.

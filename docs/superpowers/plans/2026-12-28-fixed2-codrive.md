@@ -389,3 +389,22 @@ problem, not license to force extra frame/yield; design separate.
   5→4; actual suffix read/overwrite and nested owner/capacity tests.
   Both real wake paths and dynamic Ready unchanged; independent audit clean.
 - [x] Independent actual review/full regression/exact native fixedpoint/push.
+
+### R34 native static terminal guard removes actual graph
+
+- [x] Actual RED two static source positives missing ordinary emission;
+  dead/unknown guard negative/dynamic group previously passes.
+- [x] Fully checked source selected Return and dead continuation, retained
+  ordinary root cut, actual omitted authority import/type/resume/export,
+  decoded bounded exact call-index remap; independent ordinary verifier.
+- [x] Initial compiler GraphBody width17 incl borrowed backing exceeded16;
+  compact code0 ready cut metadata into existing diagnostic slots, no ABI
+  limit relaxation. Derived untyped comparison fixture outside both
+  stage0/native concrete type context; preserve semantics with typed
+  immutable arithmetic gate, no default inference change.
+- [x] Actual static source3 + native remap1 + contextual parity1 GREEN.
+  Physical ordinary outputs2128B/2122B/2063B, explicit actual pending
+  worker stop/ack/reap without graph, high-index/literal preservation,
+  dead source failures and dynamic guard graph retention. Independent
+  raw ordinary profile and Rust full validator.
+- [x] Independent actual review/full regression/exact native fixedpoint/push.
