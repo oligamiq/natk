@@ -2359,3 +2359,21 @@ length+512 words per table, exactly as the production driver
 does, with the production budget unchanged). Updated signature
 tests 4/4, native checks and strict fmt/Clippy passed freshly;
 all other tests in the initial full run passed.
+
+### Fixed-two Co-Drive host foundation (experimental)
+
+`codrive` is a bounded test-host driver, not an exported Natk language
+Future type or a completed source `select2` implementation. Cold operations
+do not start. A Ready completion consumes no worker or registered interest.
+Two actual gated host workers can independently publish terminal outcomes;
+registration, predicate recheck and terminal publication use one mutex.
+Nonblocking observation produces no registration. Owner/permit identities
+include driver, slot, generation and issuance epoch; invalid operations
+preserve their owner. Stop requests are distinct from terminal cancellation
+acknowledgements, and a completed result is immutable. Successful resume joins
+the actual worker before reuse; `finish` rejects unsettled parked workers.
+Drop is emergency host teardown, not a legal source-level settlement. The
+source ABI must also track cold residual ownership.
+
+The next source-level slices, their constraints and unresolved acceptance
+criteria are recorded in `docs/superpowers/plans/2026-12-28-fixed2-codrive.md`.

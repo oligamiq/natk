@@ -1,0 +1,602 @@
+//! Experimental fixed-two-interest host runtime foundation.
+//!
+//! This is a bounded test-operation driver, not a source-level Future API,
+//! executor, or select implementation. A cold operation never runs its work.
+//! The independently driven host workers publish completion under the same
+//! synchronization as multi-interest readiness registration and rechecking.
+//! Source-level ownership / MustSettle checking remains a separate compiler
+//! responsibility; no normal implicit cancellation is promised here.
+
+use std::{
+    cell::Cell,
+    marker::PhantomData,
+    sync::{Arc, Condvar, Mutex, Weak},
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+const CAPACITY: usize = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Completion {
+    Value(u64),
+    Cancelled,
+    HostFailure,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DriveError {
+    WrongDriver,
+    WrongOwner,
+    StaleInterest,
+    DuplicateInterest,
+    Capacity,
+    NotReady,
+    StalePermit,
+    AlreadyReleased,
+    Unresolved,
+    Timeout,
+    HostFailure,
+    Exhausted,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DriveReport {
+    pub ready: u64,
+    pub pending: u64,
+    pub workers_started: u64,
+    pub registrations: u64,
+    pub rechecks: u64,
+    pub resumes: u64,
+    pub stop_requests: u64,
+    pub settled: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Work {
+    Ready(u64),
+    Pending(u64),
+    Failing,
+}
+
+/// Unique cold operation. Construction performs no work or allocation of a
+/// worker/interest slot.
+#[must_use]
+#[derive(Debug)]
+pub struct ColdOp(Work);
+impl ColdOp {
+    pub fn ready(value: u64) -> Self {
+        Self(Work::Ready(value))
+    }
+    pub fn pending(value: u64) -> Self {
+        Self(Work::Pending(value))
+    }
+    pub fn failing() -> Self {
+        Self(Work::Failing)
+    }
+}
+
+/// Opaque clonable *host event controller* identity, not the guest owner or
+/// permission to resume. Weak identity distinguishes independently created
+/// drivers even if their slot numbers/generations happen to match.
+#[derive(Debug, Clone)]
+pub struct InterestKey {
+    hub: Weak<Hub>,
+    slot: usize,
+    generation: u64,
+}
+
+#[must_use]
+#[derive(Debug)]
+pub struct ParkedOp {
+    key: InterestKey,
+}
+impl ParkedOp {
+    pub fn interest_key(&self) -> InterestKey {
+        self.key.clone()
+    }
+}
+
+#[must_use]
+#[derive(Debug)]
+pub struct ResumePermit {
+    key: InterestKey,
+    epoch: u64,
+}
+
+#[must_use]
+#[derive(Debug)]
+pub enum Step {
+    Done(Completion),
+    Parked(ParkedOp),
+    Refused {
+        operation: ColdOp,
+        error: DriveError,
+    },
+}
+
+#[must_use]
+#[derive(Debug)]
+pub struct ResumeRefused {
+    pub operation: ParkedOp,
+    pub permit: ResumePermit,
+    pub error: DriveError,
+}
+
+/// One atomic observation of ready interests. The driver does not select a
+/// winner; an ordinary library may choose left on mask 3, or another admitted
+/// tie policy. Dropping an unused permission never consumes the parked owner.
+#[must_use]
+#[derive(Debug)]
+pub struct WakeSet {
+    mask: u8,
+    left: Option<ResumePermit>,
+    right: Option<ResumePermit>,
+}
+impl WakeSet {
+    pub fn mask(&self) -> u8 {
+        self.mask
+    }
+    pub fn take_left(&mut self) -> Option<ResumePermit> {
+        self.left.take()
+    }
+    pub fn take_right(&mut self) -> Option<ResumePermit> {
+        self.right.take()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Pending,
+    Terminal(Completion),
+    Reaping,
+}
+
+#[derive(Debug)]
+struct Slot {
+    generation: u64,
+    epoch: u64,
+    started: bool,
+    released: bool,
+    stop: bool,
+    phase: Phase,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    slots: [Option<Slot>; CAPACITY],
+    generations: [u64; CAPACITY],
+    report: DriveReport,
+}
+impl State {
+    fn slot(&self, key: &InterestKey) -> Result<&Slot, DriveError> {
+        self.slots
+            .get(key.slot)
+            .and_then(Option::as_ref)
+            .filter(|slot| slot.generation == key.generation)
+            .ok_or(DriveError::StaleInterest)
+    }
+    fn slot_mut(&mut self, key: &InterestKey) -> Result<&mut Slot, DriveError> {
+        self.slots
+            .get_mut(key.slot)
+            .and_then(Option::as_mut)
+            .filter(|slot| slot.generation == key.generation)
+            .ok_or(DriveError::StaleInterest)
+    }
+}
+
+#[derive(Debug, Default)]
+struct Hub {
+    state: Mutex<State>,
+    wake: Condvar,
+    // Observer handshake notifications must not stimulate the real wait
+    // predicate or create a mutually waking busy loop among test observers.
+    observe: Condvar,
+}
+impl Hub {
+    fn check_key(hub: &Arc<Self>, key: &InterestKey) -> Result<(), DriveError> {
+        if !key.hub.ptr_eq(&Arc::downgrade(hub)) {
+            return Err(DriveError::WrongDriver);
+        }
+        Ok(())
+    }
+}
+
+/// Test host event source. Releasing a gate permits the actual worker to
+/// make progress; release itself does not manufacture terminal readiness.
+#[derive(Debug, Clone)]
+pub struct EventSource {
+    hub: Arc<Hub>,
+}
+impl EventSource {
+    pub fn release(&self, key: &InterestKey) -> Result<(), DriveError> {
+        Hub::check_key(&self.hub, key)?;
+        let mut state = self.hub.state.lock().map_err(|_| DriveError::HostFailure)?;
+        let slot = state.slot_mut(key)?;
+        if slot.released {
+            return Err(DriveError::AlreadyReleased);
+        }
+        if slot.phase != Phase::Pending || slot.stop {
+            return Err(DriveError::NotReady);
+        }
+        slot.released = true;
+        self.hub.wake.notify_all();
+        Ok(())
+    }
+    // Bounded observer-only watchdog, not a language timeout operation.
+    fn observe(
+        &self,
+        timeout: Duration,
+        predicate: impl Fn(&State) -> Result<bool, DriveError>,
+    ) -> Result<(), DriveError> {
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or(DriveError::Timeout)?;
+        let mut state = self.hub.state.lock().map_err(|_| DriveError::HostFailure)?;
+        loop {
+            if predicate(&state)? {
+                return Ok(());
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(DriveError::Timeout);
+            }
+            let (next, _) = self
+                .hub
+                .observe
+                .wait_timeout(state, remaining)
+                .map_err(|_| DriveError::HostFailure)?;
+            state = next;
+        }
+    }
+    pub fn wait_started(&self, key: &InterestKey, timeout: Duration) -> Result<(), DriveError> {
+        Hub::check_key(&self.hub, key)?;
+        self.observe(timeout, |state| Ok(state.slot(key)?.started))
+    }
+    pub fn wait_terminal(&self, key: &InterestKey, timeout: Duration) -> Result<(), DriveError> {
+        Hub::check_key(&self.hub, key)?;
+        self.observe(timeout, |state| {
+            Ok(matches!(state.slot(key)?.phase, Phase::Terminal(_)))
+        })
+    }
+    pub fn wait_registrations(&self, at_least: u64, timeout: Duration) -> Result<(), DriveError> {
+        self.observe(timeout, |state| Ok(state.report.registrations >= at_least))
+    }
+    pub fn wait_rechecks(&self, at_least: u64, timeout: Duration) -> Result<(), DriveError> {
+        self.observe(timeout, |state| Ok(state.report.rechecks >= at_least))
+    }
+    pub fn notify_spurious(&self) {
+        self.hub.wake.notify_all();
+    }
+}
+
+// The work is gated independently of waiting. The worker publishes a real
+// terminal outcome only after its explicit completion gate or cooperative
+// stop request. This is host test work, not a spawned guest executor task.
+fn worker(hub: &Hub, key: &InterestKey, work: Work) {
+    let mut state = hub.state.lock().expect("codrive worker state");
+    state.slot_mut(key).expect("reserved worker slot").started = true;
+    hub.observe.notify_all();
+    loop {
+        let slot = state.slot_mut(key).expect("live worker slot");
+        if slot.stop || slot.released {
+            let outcome = if slot.stop {
+                Completion::Cancelled
+            } else {
+                match work {
+                    Work::Pending(value) => Completion::Value(value),
+                    Work::Failing | Work::Ready(_) => Completion::HostFailure,
+                }
+            };
+            // The atomic terminal acknowledgement is published only by the
+            // actual worker, after it has completed/stopped its test work.
+            slot.phase = Phase::Terminal(outcome);
+            hub.wake.notify_all();
+            hub.observe.notify_all();
+            return;
+        }
+        state = hub.wake.wait(state).expect("codrive worker wait");
+    }
+}
+
+/// Single responsible driver for a fixed two-slot operation domain.
+///
+/// Only the host event source is independently shareable. The driver
+/// itself has one responsibility owner; it may move, but not be shared
+/// for concurrent permit issuance.
+///
+/// ```compile_fail
+/// use natk_core::codrive::Driver;
+/// fn requires_sync<T: Sync>() {}
+/// requires_sync::<Driver>();
+/// ```
+///
+/// ```
+/// use natk_core::codrive::{Driver, EventSource};
+/// fn requires_send<T: Send>() {}
+/// fn requires_sync<T: Sync>() {}
+/// requires_send::<Driver>();
+/// requires_send::<EventSource>();
+/// requires_sync::<EventSource>();
+/// ```
+#[derive(Debug)]
+pub struct Driver {
+    hub: Arc<Hub>,
+    workers: [Option<JoinHandle<()>>; CAPACITY],
+    // One responsible runner: Send remains possible, Sync is prohibited.
+    runner: PhantomData<Cell<()>>,
+}
+impl Default for Driver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl Driver {
+    pub fn new() -> Self {
+        Self {
+            hub: Arc::new(Hub::default()),
+            workers: Default::default(),
+            runner: PhantomData,
+        }
+    }
+    pub fn event_source(&self) -> EventSource {
+        EventSource {
+            hub: Arc::clone(&self.hub),
+        }
+    }
+    pub fn report(&self) -> DriveReport {
+        self.hub
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .report
+    }
+    pub fn advance(&mut self, operation: ColdOp) -> Step {
+        let refused = |operation, error| Step::Refused { operation, error };
+        let Ok(mut state) = self.hub.state.lock() else {
+            return refused(operation, DriveError::HostFailure);
+        };
+        if let Work::Ready(value) = operation.0 {
+            state.report.ready = state.report.ready.saturating_add(1);
+            return Step::Done(Completion::Value(value));
+        }
+        let Some(index) = state.slots.iter().position(Option::is_none) else {
+            return refused(operation, DriveError::Capacity);
+        };
+        let Some(generation) = state.generations[index].checked_add(1) else {
+            return refused(operation, DriveError::Exhausted);
+        };
+        state.generations[index] = generation;
+        state.slots[index] = Some(Slot {
+            generation,
+            epoch: 0,
+            started: false,
+            released: false,
+            stop: false,
+            phase: Phase::Pending,
+        });
+        let key = InterestKey {
+            hub: Arc::downgrade(&self.hub),
+            slot: index,
+            generation,
+        };
+        let worker_key = key.clone();
+        let hub = Arc::clone(&self.hub);
+        let work = operation.0;
+        match thread::Builder::new()
+            .name("natk-codrive-interest".into())
+            .spawn(move || worker(&hub, &worker_key, work))
+        {
+            Ok(handle) => {
+                // Count a successfully launched worker independently of the
+                // later observed started handshake.
+                self.workers[index] = Some(handle);
+                state.report.pending = state.report.pending.saturating_add(1);
+                state.report.workers_started = state.report.workers_started.saturating_add(1);
+                Step::Parked(ParkedOp { key })
+            }
+            Err(_) => {
+                state.slots[index] = None;
+                refused(operation, DriveError::HostFailure)
+            }
+        }
+    }
+    fn validate_pair(&self, left: &ParkedOp, right: Option<&ParkedOp>) -> Result<(), DriveError> {
+        Hub::check_key(&self.hub, &left.key)?;
+        if let Some(right) = right {
+            Hub::check_key(&self.hub, &right.key)?;
+            if left.key.slot == right.key.slot && left.key.generation == right.key.generation {
+                return Err(DriveError::DuplicateInterest);
+            }
+        }
+        Ok(())
+    }
+    // One atomic inspection and issuance under the publication mutex.
+    // No wait policy, registration or winner choice belongs here.
+    fn ready_snapshot(
+        state: &mut State,
+        left: &ParkedOp,
+        right: Option<&ParkedOp>,
+    ) -> Result<Option<WakeSet>, DriveError> {
+        let ls = state.slot(&left.key)?;
+        let l = if matches!(ls.phase, Phase::Terminal(_)) {
+            Some(ls.epoch.checked_add(1).ok_or(DriveError::Exhausted)?)
+        } else {
+            None
+        };
+        let r = if let Some(right) = right {
+            let rs = state.slot(&right.key)?;
+            if matches!(rs.phase, Phase::Terminal(_)) {
+                Some(rs.epoch.checked_add(1).ok_or(DriveError::Exhausted)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if l.is_none() && r.is_none() {
+            return Ok(None);
+        }
+        // Both epochs were checked before either is mutated.
+        let lp = if let Some(epoch) = l {
+            state.slot_mut(&left.key)?.epoch = epoch;
+            Some(ResumePermit {
+                key: left.key.clone(),
+                epoch,
+            })
+        } else {
+            None
+        };
+        let rp = if let (Some(right), Some(epoch)) = (right, r) {
+            state.slot_mut(&right.key)?.epoch = epoch;
+            Some(ResumePermit {
+                key: right.key.clone(),
+                epoch,
+            })
+        } else {
+            None
+        };
+        Ok(Some(WakeSet {
+            mask: u8::from(lp.is_some()) | (u8::from(rp.is_some()) << 1),
+            left: lp,
+            right: rp,
+        }))
+    }
+    /// Inspect actual readiness without registering or sleeping. A later
+    /// wait_any still atomically rechecks both predicates, so None cannot
+    /// lose a notification that arrives between these two operations.
+    pub fn try_ready_any(
+        &self,
+        left: &ParkedOp,
+        right: Option<&ParkedOp>,
+    ) -> Result<Option<WakeSet>, DriveError> {
+        self.validate_pair(left, right)?;
+        let mut state = self.hub.state.lock().map_err(|_| DriveError::HostFailure)?;
+        Self::ready_snapshot(&mut state, left, right)
+    }
+    pub fn wait_any(
+        &self,
+        left: &ParkedOp,
+        right: Option<&ParkedOp>,
+    ) -> Result<WakeSet, DriveError> {
+        self.validate_pair(left, right)?;
+        let mut state = self.hub.state.lock().map_err(|_| DriveError::HostFailure)?;
+        state.slot(&left.key)?;
+        if let Some(right) = right {
+            state.slot(&right.key)?;
+        }
+        // Registration and both actual readiness predicates are protected by
+        // the same mutex as publication. Condvar::wait atomically releases it,
+        // so an event cannot disappear between recheck and sleeping.
+        state.report.registrations = state.report.registrations.saturating_add(1);
+        self.hub.observe.notify_all();
+        loop {
+            state.report.rechecks = state.report.rechecks.saturating_add(1);
+            self.hub.observe.notify_all();
+            if let Some(snapshot) = Self::ready_snapshot(&mut state, left, right)? {
+                return Ok(snapshot);
+            }
+            state = self
+                .hub
+                .wake
+                .wait(state)
+                .map_err(|_| DriveError::HostFailure)?;
+        }
+    }
+    pub fn request_stop(&self, operation: &ParkedOp) -> Result<(), DriveError> {
+        Hub::check_key(&self.hub, &operation.key)?;
+        let mut state = self.hub.state.lock().map_err(|_| DriveError::HostFailure)?;
+        let slot = state.slot_mut(&operation.key)?;
+        if slot.phase == Phase::Pending && !slot.stop {
+            slot.stop = true;
+            state.report.stop_requests = state.report.stop_requests.saturating_add(1);
+            self.hub.wake.notify_all();
+        }
+        // Terminal result is immutable: an already completed value wins.
+        Ok(())
+    }
+    pub fn resume(
+        &mut self,
+        operation: ParkedOp,
+        permit: ResumePermit,
+    ) -> Result<Completion, ResumeRefused> {
+        let refused = |operation, permit, error| ResumeRefused {
+            operation,
+            permit,
+            error,
+        };
+        if Hub::check_key(&self.hub, &operation.key).is_err()
+            || Hub::check_key(&self.hub, &permit.key).is_err()
+        {
+            return Err(refused(operation, permit, DriveError::WrongDriver));
+        }
+        if operation.key.slot != permit.key.slot
+            || operation.key.generation != permit.key.generation
+        {
+            return Err(refused(operation, permit, DriveError::WrongOwner));
+        }
+        let index = operation.key.slot;
+        let outcome = {
+            let Ok(mut state) = self.hub.state.lock() else {
+                return Err(refused(operation, permit, DriveError::HostFailure));
+            };
+            let slot = match state.slot_mut(&operation.key) {
+                Ok(slot) => slot,
+                Err(error) => return Err(refused(operation, permit, error)),
+            };
+            if permit.epoch != slot.epoch || permit.epoch == 0 {
+                return Err(refused(operation, permit, DriveError::StalePermit));
+            }
+            let Phase::Terminal(outcome) = slot.phase else {
+                return Err(refused(operation, permit, DriveError::NotReady));
+            };
+            if self.workers[index].is_none() {
+                return Err(refused(operation, permit, DriveError::HostFailure));
+            }
+            slot.phase = Phase::Reaping;
+            outcome
+        };
+        // Consume only after the valid permission and actual terminal
+        // acknowledgement; join outside the mutex, before freeing the slot.
+        let worker = self.workers[index].take().expect("validated worker");
+        let joined = worker.join().is_ok();
+        let mut state = self.hub.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.slots[index] = None;
+        state.report.resumes = state.report.resumes.saturating_add(1);
+        state.report.settled = state.report.settled.saturating_add(1);
+        self.hub.observe.notify_all();
+        Ok(if joined {
+            outcome
+        } else {
+            Completion::HostFailure
+        })
+    }
+    pub fn finish(&self) -> Result<DriveReport, DriveError> {
+        let state = self.hub.state.lock().map_err(|_| DriveError::HostFailure)?;
+        if state.slots.iter().any(Option::is_some) || self.workers.iter().any(Option::is_some) {
+            return Err(DriveError::Unresolved);
+        }
+        Ok(state.report)
+    }
+}
+impl Drop for Driver {
+    fn drop(&mut self) {
+        // Emergency host teardown only. Normal callers cannot report success
+        // without finish() and explicit settlement of every live operation.
+        {
+            let mut state = self.hub.state.lock().unwrap_or_else(|p| p.into_inner());
+            for slot in state.slots.iter_mut().flatten() {
+                if slot.phase == Phase::Pending {
+                    slot.stop = true;
+                }
+            }
+            self.hub.wake.notify_all();
+        }
+        for worker in self.workers.iter_mut().filter_map(Option::take) {
+            let _ = worker.join();
+        }
+        let mut state = self.hub.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.slots = Default::default();
+        self.hub.observe.notify_all();
+    }
+}

@@ -1,6 +1,8 @@
 //! Initial natk frontend, bounded typed lowering and Core Wasm execution.
 
 mod ast;
+#[doc(hidden)]
+pub mod codrive;
 mod compiler;
 mod lexer;
 mod modules;
