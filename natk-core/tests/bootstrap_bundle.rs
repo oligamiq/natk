@@ -9315,3 +9315,306 @@ fn native_codrive_single_op_graph_verifier_uses_exact_namespace_and_actual_retur
     Validator::new().validate_all(&bad).unwrap();
     assert!(!r31_prove(&verifier, &bad));
 }
+// R45c actual validated task-role classification and full structural
+// owner transfer. Stage1 source errors distinguish task obligations
+// from ordinary nonCopy ownership without granting implicit Drop.
+const R45C_TASK_BOX: &str = r#"
+#[noncopy]enum TaskInner{Empty,Held(TestOp)}
+#[noncopy]enum TaskOuter{Empty,Held(TaskInner)}
+fn settle_inner(x:TaskInner)->u64{
+    match x{
+        TaskInner::Empty=>{return 7;},
+        TaskInner::Held(o)=>{
+            let mut o:TestOp=o;
+            if observe(&mut o){return 10000+code(take(o));}
+            test_release(&mut o);observe(&mut o);
+            return code(take(o));
+        },
+    }
+}
+fn settle_box(x:TaskOuter)->u64{
+    match x{TaskOuter::Empty=>{return 11;},TaskOuter::Held(i)=>{return settle_inner(i);},}
+}
+"#;
+fn r45c_op_source() -> String {
+    r45b_source(true,false,false)
+        .replace("async fn main()->u64{",&format!("{R45C_TASK_BOX}\nasync fn main()->u64{{"))
+        .replace("let returned:TestOp=await wait_op(o);",
+            "let mut side:TestOp=create_owner(&mut pool,true,99);advance(&mut side);let boxed:TaskOuter=TaskOuter::Held(TaskInner::Held(side));let returned:TestOp=await wait_op(o);")
+        .replace("code(take(returned))+finish_bucket(pool)+adjust(saved,flag);",
+                 "code(take(returned))+settle_box(boxed)+finish_bucket(pool)+adjust(saved,flag);")
+}
+#[test]
+fn selfhost_codrive_task_obligation_nested_live_single_op_capture_and_explicit_reap() {
+    use natk_core::codrive::OpWake;
+    use wasmparser::ValType::{I32, I64};
+    let c = compiler();
+    let source = r45c_op_source();
+    let a = r45b_publish(&c, &source, R45B_OP, &[I64, I64, I64, I32, I64, I64, I64]);
+    let (v, r) =
+        natk_core::execute_with_codrive_op_wakes(&a, 3_000_000, [OpWake::Release]).unwrap();
+    // Actual registered owner 42 and side owner 99. The side helper would
+    // produce +10000 if it were already ready; it had not been released by
+    // the singular controller. Explicit source then releases/reaps it.
+    assert_eq!(v, Value::U64(150));
+    assert_eq!(
+        (
+            r.workers_started,
+            r.registrations,
+            r.guest_resume_calls,
+            r.resumes,
+            r.stop_requests,
+            r.settled
+        ),
+        (2, 1, 1, 2, 0, 2)
+    );
+    let modules = r45b_modules(R45B_OP);
+    let task_loss = source.replace("+settle_box(boxed)", "");
+    r35_reject(&c, &task_loss, &modules, Some(212));
+    let pool_loss = source.replace(
+        "+finish_bucket(pool)+adjust(saved,flag)",
+        "+adjust(saved,flag)",
+    );
+    r35_reject(&c, &pool_loss, &modules, Some(206));
+    let discard = source.replace(
+        "let boxed:TaskOuter=TaskOuter::Held(TaskInner::Held(side));",
+        "TaskOuter::Held(TaskInner::Held(side));",
+    );
+    r35_reject(&c, &discard, &modules, Some(212));
+    // Whole overwrite loses the prior structural task value even if the
+    // replacement happens to be a known Empty variant.
+    let overwritten = source
+        .replace("let boxed:TaskOuter=", "let mut boxed:TaskOuter=")
+        .replace(
+            "let returned:TestOp=await wait_op(o);",
+            "boxed=TaskOuter::Empty;let returned:TestOp=await wait_op(o);",
+        );
+    r35_reject(&c, &overwritten, &modules, Some(212));
+}
+fn r45c_graph_frames(
+    bytes: &[u8],
+    namespace: &str,
+    command_prefix: usize,
+    reason: bool,
+    expected: &[wasmparser::ValType],
+    count: usize,
+) {
+    use wasmparser::{Parser, Payload, TypeRef, ValType::I64};
+    let mut types = Vec::new();
+    let mut functions = Vec::new();
+    let mut imports = 0usize;
+    let mut markers = Vec::new();
+    let mut resumes = Vec::new();
+    for p in Parser::new(0).parse_all(bytes) {
+        match p.unwrap() {
+            Payload::TypeSection(s) => {
+                types.extend(s.into_iter_err_on_gc_types().map(Result::unwrap))
+            }
+            Payload::ImportSection(s) => {
+                for i in s.into_imports() {
+                    let i = i.unwrap();
+                    let TypeRef::Func(t) = i.ty else {
+                        panic!("nonfunction")
+                    };
+                    if i.module == namespace {
+                        markers.push(t as usize);
+                    }
+                    functions.push(t);
+                    imports += 1;
+                }
+            }
+            Payload::FunctionSection(s) => functions.extend(s.into_iter().map(Result::unwrap)),
+            Payload::ExportSection(s) => {
+                for e in s {
+                    let e = e.unwrap();
+                    if e.name.starts_with("__natk_resume") {
+                        resumes.push(e.index as usize);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(markers.len(), count);
+    assert_eq!(resumes.len(), count);
+    for m in markers {
+        let p = types[m].params();
+        assert_eq!(p[0], I64);
+        assert_eq!(&p[command_prefix..], &expected[1..]);
+    }
+    let mut resumed = expected.to_vec();
+    if reason {
+        resumed.push(I64);
+    }
+    for r in resumes {
+        assert!(r >= imports);
+        assert_eq!(types[functions[r] as usize].params(), resumed);
+    }
+}
+#[test]
+fn selfhost_codrive_structural_empty_task_variant_crosses_actual_pair_parent_deadline_and_fair() {
+    use natk_core::codrive::{ParentEvent, TestWake};
+    use wasmparser::ValType::{I32, I64};
+    let c = compiler();
+    // Pair has both fixed-two operations already. A nested Empty actual
+    // variant must carry its full 3-lane type, without fabricating worker3.
+    let empty_box = "let boxed:TaskOuter=TaskOuter::Held(TaskInner::Empty);";
+    let add_box = |source: String, needle: &str| {
+        source
+            .replace(
+                "async fn main()->u64{",
+                &format!(
+                    "use std::task::test::test_release;{R45C_TASK_BOX}\nasync fn main()->u64{{"
+                ),
+            )
+            .replace(needle, &format!("{empty_box}{needle}"))
+            .replace(
+                "+finish_bucket(pool)",
+                "+settle_box(boxed)+finish_bucket(pool)",
+            )
+    };
+    // Ordinary direct Pair path; Ready guard earlier does not see boxed.
+    let source = r32_direct_source(true)
+        .replace(
+            "async fn main()->u64{",
+            &format!("use std::task::test::test_release;{R45C_TASK_BOX}\nasync fn main()->u64{{"),
+        )
+        .replace(
+            "let p2:TestPair=await wait_owned(p);",
+            &format!("{empty_box}let p2:TestPair=await wait_owned(p);"),
+        )
+        .replace(
+            "return settle_pair(p2)+finish_bucket(pool)+adjust(saved,flag);",
+            "return settle_pair(p2)+settle_box(boxed)+finish_bucket(pool)+adjust(saved,flag);",
+        );
+    let a = r33_publish(&c, &source, &[I64, I64, I64, I32, I64, I64, I64]);
+    r33_wakes(&a, 1056, 1113);
+    r35_reject(
+        &c,
+        &source.replace("+settle_box(boxed)", ""),
+        &r32_modules(R32_ASYNC),
+        Some(212),
+    );
+    let parent = add_box(
+        r42_source(false, 0),
+        "let returned:ParentWait=await protected_wait(p);",
+    );
+    let deadline = add_box(
+        r43_source(true, 0, false, 0, false),
+        "let returned:DeadlineWait=await deadline_wait(p,0,true);",
+    );
+    let fair = add_box(
+        r44c_source(true, true, false),
+        "let result2:SelectStep=await drive_fair(second);",
+    );
+    let cases = [
+        (
+            &parent,
+            r42_modules(R42_PARENT).to_vec(),
+            "natk.codrive.test.parent_graph.v1",
+            1,
+            true,
+            1,
+            vec![I64, I64, I64, I32, I64, I64, I64, I64, I64],
+        ),
+        (
+            &deadline,
+            r43_modules(R43_DEADLINE).to_vec(),
+            "natk.codrive.test.deadline_graph.v1",
+            3,
+            true,
+            1,
+            vec![I64, I64, I64, I32, I64, I64, I64, I64, I64],
+        ),
+        (
+            &fair,
+            r44c_modules(R44C_FAIR_ASYNC).to_vec(),
+            "natk.codrive.test.graph.v1",
+            1,
+            false,
+            2,
+            vec![I64, I64, I64, I64, I64, I32, I64, I64, I64],
+        ),
+    ];
+    for (s, modules, namespace, prefix, reason, count, frame) in cases {
+        let (status, bytes) = output(&c, framed(s, &modules));
+        assert_eq!(status, Value::U64(0), "{s}");
+        let bytes = bytes.unwrap();
+        r45c_graph_frames(&bytes, namespace, prefix, reason, &frame, count);
+        let a = natk_core::load_bootstrap_artifact(bytes).unwrap();
+        let (v, r) = match namespace {
+            "natk.codrive.test.parent_graph.v1" => {
+                natk_core::execute_with_codrive_parent_events(&a, 3_000_000, [ParentEvent::Stop])
+                    .unwrap()
+            }
+            "natk.codrive.test.deadline_graph.v1" => {
+                natk_core::execute_with_codrive_deadline_wakes(&a, 3_000_000, []).unwrap()
+            }
+            _ => natk_core::execute_with_codrive_wake(&a, 3_000_000, TestWake::Right).unwrap(),
+        };
+        assert_eq!(v, Value::U64(if count == 2 { 111526 } else { 302025 }));
+        assert_eq!(
+            (
+                r.registrations,
+                r.workers_started,
+                r.guest_resume_calls,
+                r.settled
+            ),
+            (if namespace.contains("deadline") { 0 } else { 1 }, 2, 1, 2)
+        );
+        r35_reject(
+            &c,
+            &s.replace("+settle_box(boxed)", ""),
+            &modules,
+            Some(212),
+        );
+    }
+}
+#[test]
+fn selfhost_codrive_task_class_uses_validated_role_not_spelling_or_ordinary_pool() {
+    let c = compiler();
+    // Pure nonCopy with suggestive names must retain ordinary owner error.
+    for name in ["TestOp", "TestPair", "TestWinner", "TaskHandle"] {
+        let source = format!(
+            "#[noncopy]enum {name}{{Value(u64)}}fn main()->u64{{let x:{name}={name}::Value(9);return 0;}}"
+        );
+        r35_reject(&c, &source, &[], Some(206));
+    }
+    // Actual validated role aliases have no privileged name; nested
+    // structural result loss is diagnosed in ordinary synchronous helper.
+    let source = r45c_op_source().replace("TestOp", "LocalOp");
+    let source = source.replace(
+        "use std::task::test::LocalOp;",
+        "use std::task::test::TestOp as LocalOp;",
+    );
+    let a = r45b_publish(
+        &c,
+        &source,
+        R45B_OP,
+        &[
+            wasmparser::ValType::I64,
+            wasmparser::ValType::I64,
+            wasmparser::ValType::I64,
+            wasmparser::ValType::I32,
+            wasmparser::ValType::I64,
+            wasmparser::ValType::I64,
+            wasmparser::ValType::I64,
+        ],
+    );
+    assert_eq!(
+        natk_core::execute_with_codrive_op_wakes(
+            &a,
+            3_000_000,
+            [natk_core::codrive::OpWake::Release]
+        )
+        .unwrap()
+        .0,
+        Value::U64(150)
+    );
+    let bad = source.replace(
+        "TaskOuter::Held(i)=>{return settle_inner(i);}",
+        "TaskOuter::Held(i)=>{return 0;}",
+    );
+    assert_ne!(bad, source);
+    r35_reject(&c, &bad, &r45b_modules(R45B_OP), Some(212));
+}

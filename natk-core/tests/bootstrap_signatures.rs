@@ -327,3 +327,69 @@ fn optional_diagnostics_capability_requires_full_backing_and_same_publication_ow
         assert_eq!(run(&checker, &invalid), expected, "{wrong}");
     }
 }
+// Append to natk-core/tests/bootstrap_signatures.rs.
+// Independent readback of the classifier from the validated actual host-role
+// registry using the Natk-authored compiler's layout code.
+#[test]
+fn native_task_role_classification_is_structural_not_name_based() {
+    let root = r#"
+use std::task::test::TestOp as OwnedOp;
+use std::task::test::TestPair as OwnedPair;
+use std::task::test::TestWinner as OwnedWinner;
+use std::task::test::TestPool as OwnedPool;
+use inner::Inner as ImportedInner;
+#[noncopy]enum Outer{Held(ImportedInner),Empty}
+#[noncopy]enum TestOp{Held(u64)}
+#[noncopy]enum PoolWrapped{Held(OwnedPool),Empty}
+fn main()->u64{return 0;}
+"#;
+    let inner = r#"
+use std::task::test::TestOp as Actual;
+#[noncopy]pub enum Inner{Held(Actual),Empty}
+"#;
+    let prefix = format!("\n{}\n", root.len()).len();
+    let mut query = String::from(
+        "let task_classes:SignatureResult=classify_task_layout(&mut types,&sigs);if task_classes.code!=0{return 50;}\n",
+    );
+    for (i, (name, flags)) in [
+        ("OwnedOp", 3),
+        ("OwnedPair", 3),
+        ("OwnedWinner", 3),
+        ("OwnedPool", 1),
+        ("ImportedInner", 3),
+        ("Outer", 3),
+        ("PoolWrapped", 1),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let at = prefix + root.find(name).unwrap();
+        query.push_str(&format!("let ty{i}:u64=type_lookup(&s,&types,0,{at},{});if ty{i}==0||type_owner_flags(&types,ty{i})!={flags}{{return {};}}\n",at+name.len(),60+i));
+    }
+    let at = prefix + root.rfind("TestOp").unwrap();
+    query.push_str(&format!("let pure:u64=type_lookup(&s,&types,0,{at},{});if pure==0||type_owner_flags(&types,pure)!=1||type_task_obligation(&types,pure){{return 80;}}return 0;",at+"TestOp".len()));
+    let source=DRIVER.replace("use bootstrap::signatures::collect;",
+        "use bootstrap::signatures::collect;use bootstrap::signatures::classify_task_layout;use bootstrap::layout::type_owner_flags;use bootstrap::layout::type_task_obligation;")
+        .replace("QUERY",&query);
+    let mut registry = STANDARD_MODULES.to_vec();
+    registry.extend_from_slice(MODULES);
+    registry.push(SourceModule {
+        path: "bootstrap::signatures",
+        source: include_str!("../../bootstrap/signatures.nk"),
+    });
+    let artifact = compile_with_modules(&source, &registry).unwrap();
+    assert_eq!(
+        run(
+            &artifact,
+            &[
+                ("", root),
+                ("inner", inner),
+                (
+                    "std::task::test",
+                    include_str!("../../library/std/task/test.nk")
+                )
+            ]
+        ),
+        0
+    );
+}

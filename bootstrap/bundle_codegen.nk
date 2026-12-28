@@ -38,6 +38,7 @@ use bootstrap::layout::type_lanes;
 use bootstrap::layout::lane_type;
 use bootstrap::signatures::SignatureResult;
 use bootstrap::signatures::collect;
+use bootstrap::signatures::classify_task_layout;
 use bootstrap::signatures::record_count;
 use bootstrap::signatures::record_field;
 use bootstrap::signatures::parameter_at;
@@ -992,6 +993,8 @@ pub fn prepare_bundle(s:&Input,symbols:&mut Block,layout:&mut Block,sigs:&mut Bl
     if l.code!=0{return preparation(pack_status(130+l.code,l.start,l.end),0);}
     let sig:SignatureResult=collect(&s,&symbols,&layout,&mut sigs);
     if sig.code!=0{return preparation(pack_status(150+sig.code,sig.start,sig.end),0);}
+    let tasks:SignatureResult=classify_task_layout(&mut layout,&sigs);
+    if tasks.code!=0{return preparation(pack_status(150+tasks.code,tasks.start,tasks.end),0);}
     let warnings:CheckResult=warning_catalog(&s,&symbols,&sigs);
     if warnings.code!=0{return preparation(pack_status(107,warnings.start,warnings.end),0);}
     if !supported(&s,&symbols,&sigs){return preparation(101,0);}

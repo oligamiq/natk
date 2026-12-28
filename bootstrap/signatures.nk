@@ -34,6 +34,8 @@ use bootstrap::resolve::record_field as symbol_field;
 use bootstrap::layout::type_lookup;
 use bootstrap::layout::type_kind;
 use bootstrap::layout::type_noncopy;
+use bootstrap::layout::LayoutResult;
+use bootstrap::layout::derive_task_obligations;
 use bootstrap::layout::type_lanes;
 use bootstrap::layout::member_count;
 use bootstrap::layout::member_at;
@@ -375,6 +377,28 @@ fn check_hosts(s:&Input,types:&Block,t:&mut Block)->SignatureResult{
         i=i+1;
     }
     return ok(count);
+}
+// Run only on the compiler's complete validated registry from collect.
+// Validated actual opaque role identities, never source type spellings.
+pub fn classify_task_layout(types:&mut Block,t:&Block)->SignatureResult{
+    let mut op:u64=0;let mut pair_role:u64=0;let mut winner:u64=0;
+    let mut codrive:bool=false;let mut i:u64=0;
+    while i<record_count(&t){
+        if record_field(&t,i,0)==1{
+            let prim:u64=record_field(&t,i,10);
+            if prim>=16{codrive=true;}
+            if prim==17{
+                if op!=0{return bad(6,0,0);}
+                let result:u64=record_field(&t,i,5);op=resource_role(&types,result);
+            }
+            if prim==18{if pair_role!=0{return bad(6,0,0);}pair_role=record_field(&t,i,5);}
+            if prim==21{if winner!=0{return bad(6,0,0);}winner=record_field(&t,i,5);}
+        }
+        i=i+1;
+    }
+    if !codrive{return ok(0);}
+    let result:LayoutResult=derive_task_obligations(&mut types,op,pair_role,winner);
+    if result.code!=0{return bad(6,result.start,result.end);}return ok(0);
 }
 pub fn collect(s:&Input,symbols:&Block,types:&Block,t:&mut Block)->SignatureResult{
     if table_length(&t)!=0{return bad(7,0,0);}

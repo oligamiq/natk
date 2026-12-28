@@ -370,3 +370,36 @@ fn virtual_index_rejects_unknown_mutable_owned_and_invalid_physical_bindings() {
         0
     );
 }
+// Append to natk-core/tests/bootstrap_ownership.rs.
+#[test]
+fn task_owner_flags_are_distinct_and_snapshot_preserves_obligation() {
+    assert_eq!(
+        run(r#"
+ let invalid:OwnerResult=bind_local(&s,&mut b,0,1,42,0,1,1,7,2);
+ if invalid.code!=1{return 401;}
+ let task:OwnerResult=bind_local(&s,&mut b,0,1,42,0,1,1,7,3);
+ let ordinary:OwnerResult=bind_local(&s,&mut b,4,5,43,0,1,1,8,1);
+ if task.code!=0||ordinary.code!=0{return 402;}
+ let a:u64=task.value;let q:u64=ordinary.value;
+ if local_noncopy(&b,a)!=1||local_field(&b,a,8)!=3||local_noncopy(&b,q)!=1||local_field(&b,q,8)!=1{return 403;}
+ let leak:OwnerResult=no_live_owned(&b);if leak.code!=12{return 404;}
+ let overwrite:OwnerResult=can_assign(&b,a);if overwrite.code!=12{return 405;}
+ let ordinary_overwrite:OwnerResult=can_assign(&b,q);if ordinary_overwrite.code!=7{return 406;}
+ let initial:OwnerResult=snapshot(&b,&mut state);if initial.code!=0{return 407;}
+ let loan:OwnerResult=borrow_local(&mut b,a,2);if loan.code!=0{return 408;}
+ let loan_loss:OwnerResult=no_live_owned(&b);if loan_loss.code!=12{return 409;}
+ let settled_loan:OwnerResult=restore_local(&mut b,a,2);if settled_loan.code!=0||local_field(&b,a,8)!=3{return 410;}
+ let moved:OwnerResult=use_value(&mut b,a);if moved.code!=0{return 411;}
+ let again:OwnerResult=use_value(&mut b,a);if again.code!=12{return 412;}
+ let path:OwnerResult=snapshot(&b,&mut state);if path.code!=0{return 413;}
+ let restarted:OwnerResult=restore_snapshot(&mut b,&state,initial.value);if restarted.code!=0||local_field(&b,a,8)!=3||local_state(&b,a)!=1{return 414;}
+ let mismatch:OwnerResult=join_snapshot(&b,&state,path.value);if mismatch.code!=12{return 415;}
+ let scope_loss:OwnerResult=leave_scope(&mut b,1);if scope_loss.code!=12{return 416;}
+ let transfer:OwnerResult=use_value(&mut b,a);if transfer.code!=0{return 417;}
+ let pool_loss:OwnerResult=no_live_owned(&b);if pool_loss.code!=6{return 418;}
+ let pool_transfer:OwnerResult=use_value(&mut b,q);if pool_transfer.code!=0{return 419;}
+ let closed:OwnerResult=leave_scope(&mut b,1);if closed.code!=0{return 420;}
+ "#),
+        0
+    );
+}

@@ -45,6 +45,7 @@ use bootstrap::layout::type_kind;
 use bootstrap::layout::type_lanes;
 use bootstrap::layout::lane_type;
 use bootstrap::layout::type_noncopy;
+use bootstrap::layout::type_task_obligation;
 use bootstrap::layout::member_lookup;
 use bootstrap::layout::member_ordinal;
 use bootstrap::layout::member_at;
@@ -123,7 +124,7 @@ pub fn store(layout:&Block,out:&mut Block,index:u64,ty:u64)->bool{
     while i>0{i=i-1;if !local_set(&mut out,index+i){return false;}}return true;
 }
 pub fn discard(layout:&Block,out:&mut Block,ty:u64)->bool{
-    if type_noncopy(&layout,ty){return false;}
+    if type_task_obligation(&layout,ty)||type_noncopy(&layout,ty){return false;}
     let mut i:u64=0;while i<type_lanes(&layout,ty){if !byte(&mut out,26){return false;}i=i+1;}return true;
 }
 pub fn return_owners(layout:&Block,sigs:&Block,out:&mut Block,owner:u64)->bool{

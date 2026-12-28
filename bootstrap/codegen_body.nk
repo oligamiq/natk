@@ -50,6 +50,8 @@ use bootstrap::layout::type_kind;
 use bootstrap::layout::type_lanes;
 use bootstrap::layout::lane_type;
 use bootstrap::layout::type_noncopy;
+use bootstrap::layout::type_owner_flags;
+use bootstrap::layout::type_task_obligation;
 use bootstrap::layout::member_lookup;
 use bootstrap::layout::member_count;
 use bootstrap::layout::member_type;
@@ -72,6 +74,7 @@ use bootstrap::ownership::local_known;
 use bootstrap::ownership::mark_local_constant;
 use bootstrap::ownership::mark_local_nominal;
 use bootstrap::ownership::local_noncopy;
+use bootstrap::ownership::local_owner_flags;
 use bootstrap::ownership::remap_copy_index;
 use bootstrap::ownership::remap_graph_index;
 use bootstrap::ownership::evict_graph_dead_copy;
@@ -127,7 +130,7 @@ fn bad(c:u64,a:u64,b:u64)->CheckResult{return CheckResult{code:c,start:a,end:b,v
 fn missing()->u64{return 18446744073709551615;}
 fn owner_error(r:OwnerResult)->CheckResult{return CheckResult{code:r.code,start:r.start,end:r.end,value:r.value};}
 fn emit_error(n:SyntaxNode)->CheckResult{return bad(101,n.start,n.end);}
-fn noncopy_flag(layout:&Block,ty:u64)->u64{if type_noncopy(&layout,ty){return 1;}return 0;}
+fn noncopy_flag(layout:&Block,ty:u64)->u64{return type_owner_flags(&layout,ty);}
 fn expected_local_type(s:&Input,layout:&Block,sigs:&Block,owner:u64,n:SyntaxNode)->CheckResult{
     let tok:Token=next(&s,n.name_end);
     if symbol(&s,tok)!=58{return good(0);}
@@ -343,6 +346,7 @@ fn emit_stmt(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block
     if n.kind==33{
         let t:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&locals,owner,n.body_start,n.body_end,0);
         if t.code!=0{return t;}
+        if type_task_obligation(&layout,t.value){return bad(12,n.body_start,n.body_end);}
         if !emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,decl_start,n.body_start,n.body_end,t.value,ordinary)||!discard(&layout,&mut code,t.value){return emit_error(n);}
         return good(0);
     }
@@ -1652,7 +1656,19 @@ fn graph_copy_slot(layout:&Block,ty:u64)->bool{
     let kind:u64=type_kind(&layout,ty);let width:u64=type_lanes(&layout,ty);
     return (kind==3||kind==4)&&!type_noncopy(&layout,ty)&&width!=0&&width<=16;
 }
+fn graph_owner_classes(layout:&Block,locals:&Block)->bool{
+    let mut row:u64=0;
+    while row<local_count(&locals){
+        if local_state(&locals,row)!=0{
+            let ty:u64=local_type(&locals,row);
+            if local_owner_flags(&locals,row)!=type_owner_flags(&layout,ty){return false;}
+        }
+        row=row+1;
+    }
+    return true;
+}
 fn graph_caller_shape(s:&Input,layout:&Block,locals:&mut Block,start:u64,end:u64)->u64{
+    if !graph_owner_classes(&layout,&locals){return missing();}
     let mut row:u64=0;let mut width:u64=0;let mut mask:u64=0;
     while row<local_count(&locals){
         let state:u64=local_state(&locals,row);
@@ -1686,7 +1702,7 @@ fn graph_load_caller(layout:&Block,states:&Block,code:&mut Block,frame:u64,shape
             let ty:u64=graph_snapshot_field(&states,frame,row,3);
             let index:u64=graph_snapshot_field(&states,frame,row,7);
             let owned:u64=graph_snapshot_field(&states,frame,row,8);
-            if graph_snapshot_field(&states,frame,row,4)!=0{return false;}
+            if owned!=type_owner_flags(&layout,ty)||graph_snapshot_field(&states,frame,row,4)!=0{return false;}
             if index==missing(){
                 if owned!=0||!graph_copy_slot(&layout,ty){return false;}
             }else{
@@ -1721,6 +1737,7 @@ fn graph_callee_return(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:
 // Result nominal occupies its full first two lanes; no caller owner is
 // revived from a moved row and no available owner is partially captured.
 fn graph_remap_caller(layout:&Block,locals:&mut Block,decls:&mut Block,result_width:u64,shape:u64,ds:u64)->bool{
+    if !graph_owner_classes(&layout,&locals){return false;}
     let mut row:u64=0;let mut width:u64=0;let mut mask:u64=0;
     while row<local_count(&locals){
         if local_state(&locals,row)==1{
@@ -1775,7 +1792,7 @@ fn prepare_codrive_match(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,local
     if caller.code!=0{return graph_body_error(owner_error(caller));}
     let param:u64=parameter_at(&sigs,wrapper,0);
     let pa:u64=sig_field(&sigs,param,3);let pb:u64=sig_field(&sigs,param,4);
-    let bound:OwnerResult=bind_local(&s,&mut locals,pa,pb,pair_ty,0,0,0,index,1);
+    let bound:OwnerResult=bind_local(&s,&mut locals,pa,pb,pair_ty,0,0,0,index,type_owner_flags(&layout,pair_ty));
     if bound.code!=0{return graph_body_error(owner_error(bound));}
     let start:u64=sig_field(&sigs,wrapper,8);let end:u64=sig_field(&sigs,wrapper,9);
     let open:Token=next(&s,start);let mut match_node:SyntaxNode=empty();
@@ -1819,7 +1836,7 @@ fn prepare_codrive_match(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,local
         let arm_first:u64=length(&code);
         let slot:u64=fresh(&layout,&mut decls,0,0,payload);
         if slot==missing()||!load(&layout,&mut code,target+1,payload)||!store(&layout,&mut code,slot,payload){return graph_bad(101,bp.start,bp.end);}
-        let bind:OwnerResult=bind_local(&s,&mut locals,bp.start,bp.end,payload,0,0,2,slot,1);
+        let bind:OwnerResult=bind_local(&s,&mut locals,bp.start,bp.end,payload,0,0,2,slot,type_owner_flags(&layout,payload));
         if bind.code!=0{return graph_body_error(owner_error(bind));}
         let mut arm:SyntaxNode=empty();
         match block(&s,token_span(arrow).end,match_node.body_end){Parsed::Ok(a)=>{arm=a;},Parsed::Err(e)=>{return graph_bad(1,e.start,e.end);},}
@@ -1888,7 +1905,7 @@ fn prepare_codrive_match(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,local
     if nominal_ready{retained_decl=first_decl;retained_code=first_code;}
     let restored:OwnerResult=restore_snapshot(&mut locals,&states,pending);
     if restored.code!=0{return graph_body_error(owner_error(restored));}
-    let awaited:OwnerResult=bind_local(&s,&mut locals,pending_split.name_start,pending_split.name_end,pair_ty,0,pending_split.aux,3,0,1);
+    let awaited:OwnerResult=bind_local(&s,&mut locals,pending_split.name_start,pending_split.name_end,pair_ty,0,pending_split.aux,3,0,type_owner_flags(&layout,pair_ty));
     if awaited.code!=0{return graph_body_error(owner_error(awaited));}
     let base:u64=1+(shape&255);
     pos=pending_split.end;let mut terminal:bool=false;
@@ -1916,7 +1933,7 @@ fn prepare_codrive_match(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,local
     let root_restored:OwnerResult=restore_graph_frame(&mut locals,&mut states,caller.value);if root_restored.code!=0{return graph_body_error(owner_error(root_restored));}
     let suffix_decl:u64=length(&decls);let suffix_code:u64=length(&code);
     if !graph_remap_caller(&layout,&mut locals,&mut decls,2,shape,suffix_decl){return graph_bad(11,split.start,split.end);}
-    let root_result:OwnerResult=bind_local(&s,&mut locals,split.name_start,split.name_end,result,0,split.aux,1,0,1);
+    let root_result:OwnerResult=bind_local(&s,&mut locals,split.name_start,split.name_end,result,0,split.aux,1,0,type_owner_flags(&layout,result));
     if root_result.code!=0{return graph_body_error(owner_error(root_result));}
     pos=split.end;
     while pos<root_end{
@@ -2078,6 +2095,7 @@ pub fn prepare_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,l
     // Moved/inactive rows are never resurrected.
     // Remap only after writing each old local index. The first incoming
     // parameter is the real returned pair; the rest are the exact frame.
+    if !graph_owner_classes(&layout,&locals){return graph_bad(12,split.start,split.end);}
     let mut row:u64=0;let mut width:u64=0;let mut mask:u64=0;
     while row<local_count(&locals){
         let state:u64=local_state(&locals,row);
@@ -2119,7 +2137,7 @@ pub fn prepare_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,l
         // The only admitted wrapper action is the exact source-resolved
         // tail await of this by-value parameter. Its actual root local was
         // loaded for the marker before detaching, never duplicated.
-        let bound:OwnerResult=bind_local(&s,&mut locals,a,b,pair_ty,0,0,0,pair_index,1);
+        let bound:OwnerResult=bind_local(&s,&mut locals,a,b,pair_ty,0,0,0,pair_index,type_owner_flags(&layout,pair_ty));
         if bound.code!=0{return graph_body_error(owner_error(bound));}
         let moved_param:OwnerResult=use_value(&mut locals,bound.value);
         if moved_param.code!=0{return graph_body_error(owner_error(moved_param));}
@@ -2164,7 +2182,7 @@ pub fn prepare_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,l
         }
         row=row+1;
     }
-    let bound:OwnerResult=bind_local(&s,&mut locals,split.name_start,split.name_end,result_ty,0,split.aux,1,result_index,1);
+    let bound:OwnerResult=bind_local(&s,&mut locals,split.name_start,split.name_end,result_ty,0,split.aux,1,result_index,type_owner_flags(&layout,result_ty));
     if bound.code!=0{return graph_body_error(owner_error(bound));}
     pos=split.end;
     while pos<end{
@@ -2335,6 +2353,7 @@ pub fn direct_graph_sites(s:&Input,sigs:&Block,owner:u64)->u64{
     return missing();
 }
 fn two_capture(s:&Input,layout:&Block,locals:&mut Block,code:&mut Block,start:u64,end:u64)->u64{
+    if !graph_owner_classes(&layout,&locals){return missing();}
     let mut row:u64=0;let mut width:u64=0;let mut mask:u64=0;
     while row<local_count(&locals){
         let state:u64=local_state(&locals,row);
@@ -2363,6 +2382,7 @@ fn two_capture(s:&Input,layout:&Block,locals:&mut Block,code:&mut Block,start:u6
     return width|(mask<<8);
 }
 fn two_fresh_slots(layout:&Block,locals:&mut Block,decls:&mut Block,base:u64,ds:u64)->bool{
+    if !graph_owner_classes(&layout,&locals){return false;}
     let mut row:u64=0;
     while row<local_count(&locals){
         if local_state(&locals,row)==1&&local_index(&locals,row)==missing()&&!local_known(&locals,row){
@@ -2435,7 +2455,7 @@ pub fn prepare_codrive_two(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,loc
                     if stage==0{shape0=shape;d0=ds;c0=cs;}else{shape1=shape;d1=ds;c1=cs;}
                     stage=stage+1;base=1+(shape&255);
                     if !two_fresh_slots(&layout,&mut locals,&mut decls,base,ds){return bad(11,n.start,n.end);}
-                    let bound:OwnerResult=bind_local(&s,&mut locals,n.name_start,n.name_end,pair_ty,0,n.aux,1,0,1);
+                    let bound:OwnerResult=bind_local(&s,&mut locals,n.name_start,n.name_end,pair_ty,0,n.aux,1,0,type_owner_flags(&layout,pair_ty));
                     if bound.code!=0{return owner_error(bound);}
                 }else if n.kind==34{
                     let close:Token=next(&s,n.end);
@@ -2661,7 +2681,7 @@ fn branch_resume(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut B
         Parsed::Err(e)=>{return bad(1,e.start,e.end);},
         Parsed::Ok(n)=>{
             if n.kind!=31{return bad(2,n.start,n.end);}
-            let bound:OwnerResult=bind_local(&s,&mut locals,n.name_start,n.name_end,pair_ty,0,n.aux,2,0,1);
+            let bound:OwnerResult=bind_local(&s,&mut locals,n.name_start,n.name_end,pair_ty,0,n.aux,2,0,type_owner_flags(&layout,pair_ty));
             if bound.code!=0{return owner_error(bound);}
             pos=n.end;
         },
@@ -2828,6 +2848,7 @@ fn nominal_pending_edge(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals
     }
     let index:u64=local_index(&locals,row);
     let moved:OwnerResult=use_value(&mut locals,row);if moved.code!=0{return nominal_edge_error(owner_error(moved));}
+    if !graph_owner_classes(&layout,&locals){return nominal_bad(12,split.start,split.end);}
     // This initial nominal wrapper admits no other live callee owner or
     // dynamic callee lane needed after wait. Known scalars rematerialize;
     // dead whole Copy locals become fresh after resume. Caller frame is
@@ -2859,7 +2880,7 @@ fn nominal_edge_resume(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:
     match statement(&s,pos,edge.body_end,true){
         Parsed::Ok(n)=>{
             if n.kind!=31{return bad(2,n.start,n.end);}
-            let bound:OwnerResult=bind_local(&s,&mut locals,n.name_start,n.name_end,pair_ty,0,n.aux,4,0,1);
+            let bound:OwnerResult=bind_local(&s,&mut locals,n.name_start,n.name_end,pair_ty,0,n.aux,4,0,type_owner_flags(&layout,pair_ty));
             if bound.code!=0{return owner_error(bound);}pos=n.end;
         },
         Parsed::Err(e)=>{return bad(1,e.start,e.end);},
@@ -2897,7 +2918,7 @@ fn prepare_codrive_nominal_two(s:&Input,symbols:&Block,layout:&Block,sigs:&Block
     if caller.code!=0{return graph_body_error(owner_error(caller));}
     let param:u64=parameter_at(&sigs,wrapper,0);
     let pa:u64=sig_field(&sigs,param,3);let pb:u64=sig_field(&sigs,param,4);let input:u64=sig_field(&sigs,param,5);
-    let bound:OwnerResult=bind_local(&s,&mut locals,pa,pb,input,0,0,0,index,1);
+    let bound:OwnerResult=bind_local(&s,&mut locals,pa,pb,input,0,0,0,index,type_owner_flags(&layout,input));
     if bound.code!=0{return graph_body_error(owner_error(bound));}
     let start:u64=sig_field(&sigs,wrapper,8);let end:u64=sig_field(&sigs,wrapper,9);
     let open:Token=next(&s,start);let mut match_node:SyntaxNode=empty();
@@ -2934,7 +2955,7 @@ fn prepare_codrive_nominal_two(s:&Input,symbols:&Block,layout:&Block,sigs:&Block
         if !local_get(&mut code,target)||!i64_const(&mut code,tag)||!byte(&mut code,81)||!byte(&mut code,4)||!byte(&mut code,64){return graph_bad(101,vs.start,vs.end);}
         let slot:u64=fresh(&layout,&mut decls,0,0,payload);
         if slot==missing()||!load(&layout,&mut code,target+1,payload)||!store(&layout,&mut code,slot,payload){return graph_bad(101,bp.start,bp.end);}
-        let bind:OwnerResult=bind_local(&s,&mut locals,bp.start,bp.end,payload,0,0,2,slot,1);
+        let bind:OwnerResult=bind_local(&s,&mut locals,bp.start,bp.end,payload,0,0,2,slot,type_owner_flags(&layout,payload));
         if bind.code!=0{return graph_body_error(owner_error(bind));}
         let mut arm:SyntaxNode=empty();
         match block(&s,token_span(arrow).end,match_node.body_end){Parsed::Ok(a)=>{arm=a;},Parsed::Err(e)=>{return graph_bad(1,e.start,e.end);},}
@@ -2975,7 +2996,7 @@ fn prepare_codrive_nominal_two(s:&Input,symbols:&Block,layout:&Block,sigs:&Block
     let root_restored:OwnerResult=restore_graph_frame(&mut locals,&mut states,caller.value);if root_restored.code!=0{return graph_body_error(owner_error(root_restored));}
     let suffix_decl:u64=length(&decls);let suffix_code:u64=length(&code);
     if !graph_remap_caller(&layout,&mut locals,&mut decls,2,shape,suffix_decl){return graph_bad(11,split.start,split.end);}
-    let root_result:OwnerResult=bind_local(&s,&mut locals,split.name_start,split.name_end,result,0,split.aux,1,0,1);
+    let root_result:OwnerResult=bind_local(&s,&mut locals,split.name_start,split.name_end,result,0,split.aux,1,0,type_owner_flags(&layout,result));
     if root_result.code!=0{return graph_body_error(owner_error(root_result));}
     pos=split.end;
     while pos<root_end{

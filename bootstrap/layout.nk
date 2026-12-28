@@ -2,7 +2,7 @@
 // never move and nominal/member IDs remain stable as scopes are collected.
 // Type IDs 1..4 are built-ins; 0 means absent; IDs >=16 index twelve-word rows.
 // Row: kind, scope, name_start, name_end, owner, type_or_lanes,
-// ordinal_or_count, flags (noncopy=1/public=2), try_success, try_residual,
+// ordinal_or_count, flags (noncopy=1/public=2/task=4), try_success, try_residual,
 // declaration_start, declaration_end. Member IDs are in a separate API domain.
 // Public layout is the actual stage0 scalar Wasm ABI, not a guest pointer model.
 use std::io::input::Input;
@@ -119,6 +119,16 @@ pub fn lane_type(b:&Block,id:u64,lane:u64)->u64{
 pub fn type_noncopy(b:&Block,id:u64)->bool{
     return type_kind(&b,id)>=2&&(cell(&b,id,7)&1)!=0;
 }
+// Task-settlement is separate from linear nonCopy. Only the compiler's
+// validated host-role derivation may mark this bit; source names do not.
+pub fn type_task_obligation(b:&Block,id:u64)->bool{
+    return type_kind(&b,id)>=2&&(cell(&b,id,7)&4)!=0;
+}
+pub fn type_owner_flags(b:&Block,id:u64)->u64{
+    if type_task_obligation(&b,id){return 3;}
+    if type_noncopy(&b,id){return 1;}
+    return 0;
+}
 pub fn type_public(b:&Block,id:u64)->bool{
     return type_kind(&b,id)>=2&&(cell(&b,id,7)&2)!=0;
 }
@@ -166,6 +176,44 @@ pub fn try_success(b:&Block,id:u64)->u64{
 pub fn try_residual(b:&Block,id:u64)->u64{
     if type_kind(&b,id)!=4{return missing();}
     return cell(&b,id,9);
+}
+fn mark_task_root(b:&mut Block,id:u64)->bool{
+    if type_kind(&b,id)!=2||!type_noncopy(&b,id){return false;}
+    let flags:u64=cell(&b,id,7);
+    return change(&mut b,id,7,flags|4);
+}
+// Compiler-owned prepared role metadata only. Acyclic nominal member
+// resolution already checked actual lane layout; fixed-point propagation
+// handles independently ordered forward/imported declarations as well.
+pub fn derive_task_obligations(b:&mut Block,op:u64,pair:u64,winner:u64)->LayoutResult{
+    if op==0||pair==0||winner==0||op==pair||op==winner||pair==winner{return bad(12,0,0);}
+    if !mark_task_root(&mut b,op)||!mark_task_root(&mut b,pair)||!mark_task_root(&mut b,winner){return bad(12,0,0);}
+    let n:u64=rows(&b)+16;let mut pass:u64=0;let mut changed:bool=true;
+    while changed&&pass<n{
+        changed=false;let mut id:u64=16;
+        while id<n{
+            let kind:u64=type_kind(&b,id);
+            if (kind==3||kind==4)&&!type_task_obligation(&b,id){
+                let count:u64=member_count(&b,id);let mut i:u64=0;let mut task:bool=false;
+                while i<count{
+                    let member:u64=member_at(&b,id,i);
+                    if member==0{return bad(12,0,0);}
+                    let payload:u64=member_type(&b,member);
+                    if type_task_obligation(&b,payload){task=true;break;}i=i+1;
+                }
+                if task{
+                    let start:u64=cell(&b,id,2);let end:u64=cell(&b,id,3);
+                    if !type_noncopy(&b,id){return bad(12,start,end);}
+                    let flags:u64=cell(&b,id,7);
+                    if !change(&mut b,id,7,flags|4){return bad(11,start,end);}
+                    changed=true;
+                }
+            }
+            id=id+1;
+        }
+        pass=pass+1;
+    }
+    if changed{return bad(12,0,0);}return ok(0);
 }
 fn eof(t:Token)->bool{
     match t{Token::End(p)=>{return true;},Token::Identifier(p)=>{return false;},Token::Keyword(p)=>{return false;},Token::Number(p)=>{return false;},Token::String(p)=>{return false;},Token::Symbol(p)=>{return false;},Token::Error(p)=>{return false;},}

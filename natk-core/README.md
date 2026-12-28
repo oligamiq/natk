@@ -3830,3 +3830,25 @@ Verified, opaque host suspend/allocation Unknown. Complete nested owner
 capture and actual proof, wrong role/capability/mixed/extra/named/lost
 owner and valid-Core wrong marker Return rejected. Stage0 source
 singular authority and generic TaskHandle are not claimed by this slice.
+
+### Native structural task settlement obligation (R45c)
+
+After exact complete validated host registry, actual resource Role(Op),
+Pair and Winner nominal roots receive task-obligation classification;
+the classifier propagates through actual bounded acyclic complete
+nominal members, forward/imported references included. Arbitrary
+same-spelled ordinary nonCopy and Pool remain distinct (Pool still
+requires explicit close; no implicit generalized Drop). Owner-table
+flags retain existing nonCopy bit and separate task bit, exact valid
+flags only; all body/match/graph binding, snapshot/capture/restore
+paths carry full obligation class, no rematerialization or class loss.
+Actual task overwrite/discard/return/scope/join violations report
+task-specific diagnostic212; ordinary generic ownership206 unchanged.
+Real nested parked independent Op99 crossed singular Op42 wait as full
+owned vector and was explicitly released/reaped by source afterwards,
+no synthetic paired interest or automatic release. Structural may-task
+Empty nominal retains full three lanes through actual Pair, parent,
+deadline and fair graph, owner omission rejected. Actual classifier/
+snapshot/loan and role alias versus pure-name tests pass. This is
+validated test-role structural MustSettle, not generic TaskHandle<T>,
+general Drop, or automatic parent all-child drain.

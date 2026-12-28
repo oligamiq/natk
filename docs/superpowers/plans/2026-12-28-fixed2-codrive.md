@@ -615,3 +615,19 @@ problem, not license to force extra frame/yield; design separate.
   and independent valid-Core graph verifier. Independent actual audit,
   strict focused Clippy after test-only scanner style.
 - [x] Independent actual review/full regression/exact native fixedpoint/push.
+
+### R45c native structural task obligation versus ordinary nonCopy
+
+- [x] Actual RED5 all independent ownership/layout/source tests fail
+  expected missing structural classification/task diagnostic.
+- [x] Exact validated host role roots, bounded complete acyclic nominal
+  propagation, independent owner flags and actual capture/restore class
+  equality. Task-specific fail-closed diagnostics, existing generic
+  nonCopy/Pool explicit close unchanged; no inferred completion.
+- [x] Actual GREEN5: own snapshot/classification/loan, real nested
+  independently parked Op across actual singular await and explicit reap,
+  full structural may-task Empty through Pair/parent/deadline/fair graph,
+  exact validated alias vs pure-name task212/generic206 and owner
+  loss/overwrite/discard. Independent actual audit and focused strict
+  Clippy clean.
+- [x] Independent actual review/full regression/exact native fixedpoint/push.

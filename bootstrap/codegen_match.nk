@@ -24,7 +24,7 @@ use bootstrap::type_checker::typed_span;
 use bootstrap::type_checker::scope as function_scope;
 use bootstrap::layout::type_lookup;
 use bootstrap::layout::type_kind;
-use bootstrap::layout::type_noncopy;
+use bootstrap::layout::type_owner_flags;
 use bootstrap::layout::member_count;
 use bootstrap::layout::member_lookup;
 use bootstrap::layout::member_type;
@@ -135,8 +135,7 @@ pub fn emit_match(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut 
             let index:u64=fresh(&layout,&mut decls,base,decl_start,payload);
             if index==missing(){return err(11,bind_start,bind_end);}
             if !load(&layout,&mut code,target+1,payload)||!store(&layout,&mut code,index,payload){return err(100,bind_start,bind_end);}
-            let mut owned:u64=0;
-            if type_noncopy(&layout,payload){owned=1;}
+            let owned:u64=type_owner_flags(&layout,payload);
             let binding:OwnerResult=bind_local(&s,&mut locals,bind_start,bind_end,payload,0,0,scope+1,index,owned);
             if binding.code!=0{return owner_error(binding);}
         }
