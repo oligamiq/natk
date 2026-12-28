@@ -205,9 +205,9 @@ fn body(b:&Block,at:u64,limit:u64,func_count:u64)->bool{
     let result:Flow=instructions(&b,p,limit,func_count,1,false,0);
     return result.next==limit&&result.term==1;
 }
-fn code(b:&Block,sec:Section,func_count:u64)->bool{
+fn code(b:&Block,sec:Section,defined_count:u64,func_count:u64)->bool{
     let count:Decoded=u32_leb(&b,sec.start,sec.end);
-    if count.next==missing()||count.value!=func_count{return false;}
+    if count.next==missing()||count.value!=defined_count{return false;}
     let mut p:u64=count.next;let mut i:u64=0;
     while i<count.value{
         let size:Decoded=u32_leb(&b,p,sec.end);
@@ -236,7 +236,7 @@ pub fn pure_scalar_wasm(out:&Block)->bool{
     if e.start==missing()||!exports(&out,e,func_count){return false;}
     let c:Section=section(&out,e.end,end,10);
     if c.start==missing()||c.end!=end{return false;}
-    return code(&out,c,func_count);
+    return code(&out,c,func_count,func_count);
 }
 
 
@@ -931,4 +931,147 @@ pub fn closed_effect_operations(out:&Block,states:&Block)->u64{
     // exact final bytes, even if the scalar capture width is zero.
     // This says nothing about the host's semantic allocation behavior.
     return retained|8;
+}
+
+// Independent final-byte structural profile for the ordinary native
+// Co-Drive test capability. These spellings and raw ABI widths are
+// intentionally independent of source signature IDs/nominal metadata.
+// This is not Wasm stack validation or a no_alloc/no_suspend proof.
+fn codrive_name_parts(b:&Block,p:u64,limit:u64,head:str16,tail:str16)->u64{
+    let d:Decoded=u32_leb(&b,p,limit);
+    if d.next==missing()||d.next>limit||d.value!=head.byte_len+tail.byte_len||d.value>limit-d.next{return missing();}
+    let mut i:u64=0;
+    while i<head.byte_len{if byte(&b,d.next+i,limit)!=head[i]{return missing();}i=i+1;}
+    let mut j:u64=0;
+    while j<tail.byte_len{if byte(&b,d.next+i+j,limit)!=tail[j]{return missing();}j=j+1;}
+    return d.next+d.value;
+}
+fn codrive_field(b:&Block,p:u64,limit:u64,id:u64)->u64{
+    if id==0{return exact_name(&b,p,limit,"pool_open");}
+    if id==1{return exact_name(&b,p,limit,"op_new");}
+    if id==2{return exact_name(&b,p,limit,"pair_make");}
+    if id==3{return exact_name(&b,p,limit,"pair_advance");}
+    if id==4{return exact_name(&b,p,limit,"pair_observe");}
+    if id==5{return exact_name(&b,p,limit,"pair_finish");}
+    if id==6{return codrive_name_parts(&b,p,limit,"winner_","completion");}
+    if id==7{return codrive_name_parts(&b,p,limit,"winner_take_","loser");}
+    if id==8{return exact_name(&b,p,limit,"op_advance");}
+    if id==9{return exact_name(&b,p,limit,"op_observe");}
+    if id==10{return exact_name(&b,p,limit,"op_take");}
+    if id==11{return exact_name(&b,p,limit,"op_stop");}
+    if id==12{return exact_name(&b,p,limit,"pool_close");}
+    if id==13{return codrive_name_parts(&b,p,limit,"test_pair_","release");}
+    if id==14{return exact_name(&b,p,limit,"test_op_release");}
+    if id==15{return codrive_name_parts(&b,p,limit,"test_pair_","terminal");}
+    if id==16{return exact_name(&b,p,limit,"pair_stop");}
+    if id==17{return exact_name(&b,p,limit,"test_op_terminal");}
+    if id==18{return exact_name(&b,p,limit,"pair_wait");}
+    return missing();
+}
+// Locate actual type record by index, never assuming a source type identity.
+fn codrive_type(b:&Block,sec:Section,index:u64)->Section{
+    let count:Decoded=u32_leb(&b,sec.start,sec.end);
+    if count.next==missing()||index>=count.value{return no_section();}
+    let mut p:u64=count.next;let mut i:u64=0;
+    while i<=index{
+        if byte(&b,p,sec.end)!=96{return no_section();}
+        let q:u64=typevec(&b,p+1,sec.end);if q==missing(){return no_section();}
+        let z:u64=typevec(&b,q,sec.end);if z==missing(){return no_section();}
+        if i==index{return Section{start:p+1,end:z};}
+        p=z;i=i+1;
+    }
+    return no_section();
+}
+fn codrive_vec(b:&Block,p:u64,limit:u64,count:u64,mask:u64)->u64{
+    let start:u64=exact_u32(&b,p,limit,count);
+    if start==missing(){return missing();}
+    return slice_lanes(&b,start,limit,count,mask);
+}
+fn codrive_signature(b:&Block,t:Section,index:u64,field:u64)->bool{
+    let shape:Section=codrive_type(&b,t,index);
+    if shape.start==missing(){return false;}
+    let mut inputs:u64=1;let mut in_mask:u64=0;
+    let mut outputs:u64=2;let mut out_mask:u64=0;
+    if field==0{inputs=0;}
+    if field==1{inputs=3;in_mask=2;outputs=3;}
+    if field==2{inputs=2;outputs=1;}
+    if field==3||field==5||field==13||field==15||field==16{inputs=2;in_mask=2;}
+    if field==5||field==7||field==11||field==16{outputs=1;}
+    if field==6{outputs=3;}
+    if field==9{out_mask=1;}
+    let p:u64=codrive_vec(&b,shape.start,shape.end,inputs,in_mask);
+    if p==missing(){return false;}
+    return codrive_vec(&b,p,shape.end,outputs,out_mask)==shape.end;
+}
+fn codrive_imports(b:&Block,t:Section,sec:Section)->u64{
+    let count:Decoded=u32_leb(&b,sec.start,sec.end);
+    if count.next==missing()||(count.value!=18&&count.value!=19){return missing();}
+    let mut p:u64=count.next;let mut i:u64=0;let mut mask:u64=0;
+    while i<count.value{
+        p=codrive_name_parts(&b,p,sec.end,"natk.codrive.","test.v1");
+        if p==missing(){return missing();}
+        let mut id:u64=0;let mut end:u64=missing();
+        while id<19{
+            end=codrive_field(&b,p,sec.end,id);
+            if end!=missing(){break;}
+            id=id+1;
+        }
+        if id==19||end==missing()||(mask&(1<<id))!=0{return missing();}
+        if byte(&b,end,sec.end)!=0{return missing();}
+        // One unique type per function in actual emitted function-index
+        // order. This is a strict native profile, not general Wasm syntax.
+        p=exact_u32(&b,end+1,sec.end,i);
+        if p==missing()||!codrive_signature(&b,t,i,id){return missing();}
+        mask=mask|(1<<id);i=i+1;
+    }
+    if p!=sec.end||(mask&262143)!=262143{return missing();}
+    return count.value;
+}
+fn codrive_functions(b:&Block,sec:Section,imports:u64,type_count:u64)->u64{
+    let count:Decoded=u32_leb(&b,sec.start,sec.end);
+    if count.next==missing()||count.value==0||count.value+imports!=type_count{return missing();}
+    let mut p:u64=count.next;let mut i:u64=0;
+    while i<count.value{
+        p=exact_u32(&b,p,sec.end,imports+i);
+        if p==missing(){return missing();}
+        i=i+1;
+    }
+    if p!=sec.end{return missing();}
+    return count.value;
+}
+fn codrive_entry(b:&Block,t:Section,sec:Section,imports:u64,total:u64)->bool{
+    let p:u64=exact_u32(&b,sec.start,sec.end,1);
+    if p==missing(){return false;}
+    let q:u64=exact_name(&b,p,sec.end,"_start");
+    if q==missing()||byte(&b,q,sec.end)!=0{return false;}
+    let idx:Decoded=u32_leb(&b,q+1,sec.end);
+    if idx.next!=sec.end||idx.value<imports||idx.value>=total{return false;}
+    let shape:Section=codrive_type(&b,t,idx.value);
+    if shape.start==missing(){return false;}
+    let z:u64=i64_vec(&b,shape.start,shape.end,0);
+    if z==missing(){return false;}
+    return i64_vec(&b,z,shape.end,1)==shape.end;
+}
+pub fn codrive_scalar_wasm(out:&Block)->bool{
+    let end:u64=length(&out);
+    if end<8{return false;}
+    if byte(&out,0,end)!=0||byte(&out,1,end)!=97||byte(&out,2,end)!=115||byte(&out,3,end)!=109
+        ||byte(&out,4,end)!=1||byte(&out,5,end)!=0||byte(&out,6,end)!=0||byte(&out,7,end)!=0{return false;}
+    let t:Section=section(&out,8,end,1);
+    if t.start==missing(){return false;}
+    let type_count:u64=types(&out,t);
+    if type_count==missing(){return false;}
+    let imp:Section=section(&out,t.end,end,2);
+    if imp.start==missing(){return false;}
+    let imports:u64=codrive_imports(&out,t,imp);
+    if imports==missing(){return false;}
+    let f:Section=section(&out,imp.end,end,3);
+    if f.start==missing(){return false;}
+    let defined:u64=codrive_functions(&out,f,imports,type_count);
+    if defined==missing(){return false;}
+    let e:Section=section(&out,f.end,end,7);
+    if e.start==missing()||!codrive_entry(&out,t,e,imports,type_count){return false;}
+    let c:Section=section(&out,e.end,end,10);
+    if c.start==missing()||c.end!=end{return false;}
+    return code(&out,c,defined,type_count);
 }

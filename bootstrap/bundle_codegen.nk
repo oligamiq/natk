@@ -75,6 +75,7 @@ use bootstrap::semantic::OptimizationAttr;
 use bootstrap::semantic::optimization_group;
 use bootstrap::semantic::optimization_attribute;
 use bootstrap::artifact_verify::pure_scalar_wasm;
+use bootstrap::artifact_verify::codrive_scalar_wasm;
 use bootstrap::artifact_verify::function_operations;
 use bootstrap::artifact_verify::function_range_operations;
 use bootstrap::artifact_verify::function_check_operations;
@@ -1170,6 +1171,12 @@ fn compile_prepared_inner(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,loca
     if imports==0{
         if !pure_scalar_wasm(&out){return compiled(104,false);}
         return compiled(final_function_requirements(&s,&symbols,&sigs,&out),false);
+    }
+    // Existing bootstrap backing ABI stays on its established path.
+    // For the distinct Co-Drive capability, verify actual final bytes
+    // before publication, independent of the source signature table.
+    if imports==18||imports==19{
+        if !codrive_scalar_wasm(&out){return compiled(104,false);}
     }
     return compiled(0,false);
 }

@@ -347,3 +347,14 @@ problem, not license to force extra frame/yield; design separate.
 - [x] Actual native stage1 all3 grouped tests GREEN incl both real
   fallthrough paths, negative duplicate/abandon, actual CoDrive 1042.
 - [x] Independent actual review/full regression/exact native fixedpoint/push.
+
+### R31 native independent ordinary Co-Drive final-byte profile
+
+- [x] RED three actual native verifier execution groups (missing verifier).
+- [x] Independent actual raw typed signature/namespace/field oracle,
+  exact mandatory18/optional19 mask, section/type/index/entry counts,
+  structural body opcode and actual total callable index bound.
+- [x] Actual native verifier all3 grouped tests GREEN incl both actual
+  stage1-produced profiles, independent raw positive/negative mutations;
+  publication requires profile. Rust full validator remains separate.
+- [x] Independent actual review/full regression/exact native fixedpoint/push.

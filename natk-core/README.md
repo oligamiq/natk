@@ -3425,3 +3425,29 @@ same-name move, both branch outcomes, duplicate and shadowed-owner loss
 negatives, and real ordinary Co-Drive source owner shadow from the R30
 original fixture (cold Ready1042, no worker/registration/guest resume).
 No native async graph feature is introduced here.
+
+### Native independent ordinary Co-Drive final-byte profile (R31)
+
+The Natk-written compiler now independently inspects the actual emitted
+ordinary Co-Drive artifact before successful publication. Its bounded
+native profile checks exact Wasm magic, ordered type/import/function/
+export/code sections only; one physical function type per callable index;
+actual raw import field and namespace bytes, exact scalar signatures,
+unique full mandatory18 and optional sync pair_wait; actual defined
+function counts/type indices and exactly one defined `() -> i64` _start;
+actual structurally supported scalar body operators and direct-call indices
+against imports plus definitions, with code bodies counted only for
+definitions. Hidden memory/global/table/data/element/start/custom sections
+and unsupported opcodes or malformed lengths are rejected. The import
+signature oracle is independent of source role validation and source name
+writer. Previous pure profile passes the same count as its total callable
+bound, remaining unchanged.
+
+Actual native verifier execution accepts actual native-produced standard19
+and renamed18 source artifacts and independently assembled raw exact
+profile; rejects malformed/missing/duplicate/near-prefix names, wrong
+signature/entry/export, hidden sections, bad call indices/unsupported
+operators and truncation. Rust loader/full Wasm validator remains a
+separate stronger validation boundary (this native scan does not prove
+all stack/local typing). This is structural final-byte validation only,
+not no_alloc/no_suspend/host-effect absence or native async graph proof.

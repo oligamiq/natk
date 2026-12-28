@@ -3384,3 +3384,242 @@ fn selfhost_match_payload_body_scope_allows_real_codrive_owner_shadow() {
         (0, 0, 0)
     );
 }
+// R31 independent Natk-authored final-byte CoDrive profile checks.
+// Append after R30 tests in bootstrap_bundle.rs.
+fn r31_codrive_verifier() -> Artifact {
+    natk_pending_verifier(
+        &VERIFY_PENDING
+            .replace("::pending_test_wasm;", "::codrive_scalar_wasm;")
+            .replace("pending_test_wasm(&b)", "codrive_scalar_wasm(&b)"),
+    )
+}
+
+fn r31_prove(verifier: &Artifact, bytes: &[u8]) -> bool {
+    // The actual Natk-authored verifier receives only final artifact bytes
+    // through explicit input/storage; no source metadata, Rust import
+    // classification, or stage0 compiler proof is consulted by this driver.
+    let value = natk_core::execute_with_input_and_storage(
+        verifier,
+        100_000_000,
+        bytes.to_vec(),
+        bytes.len() + 1,
+    )
+    .unwrap();
+    match value {
+        Value::U64(0) => false,
+        Value::U64(1) => true,
+        _ => panic!("native verifier driver failed: {value:?}"),
+    }
+}
+
+#[test]
+fn selfhost_codrive_final_byte_verifier_accepts_actual_stage1_eighteen_and_nineteen() {
+    let verifier = r31_codrive_verifier();
+    let stage1 = compiler();
+    let standard = r30_load_stage1(
+        &stage1,
+        R30_STD_SOURCE,
+        &[
+            ("std::task::test", R30_STD_TEST),
+            ("std::task::select2", R30_STD_SELECT),
+        ],
+        true,
+    );
+    let renamed = r30_load_stage1(
+        &stage1,
+        &r30_renamed_source(true, true, true, false),
+        &[("demo", R30_RENAMED_ABI)],
+        false,
+    );
+    for a in [standard, renamed] {
+        assert!(r31_prove(&verifier, a.wasm()));
+        // Real final emitted artifact, complete long field mutation still
+        // structurally valid Wasm, independently rejected by both verifiers.
+        let mut bad = a.wasm().to_vec();
+        let field = b"winner_take_loser";
+        let at = bad.windows(field.len()).position(|w| w == field).unwrap();
+        bad[at + field.len() - 1] = b'x';
+        wasmparser::Validator::new().validate_all(&bad).unwrap();
+        assert!(!r31_prove(&verifier, &bad));
+        assert!(natk_core::load_bootstrap_artifact(bad).is_err());
+    }
+}
+
+const R31_IMPORTS: &[(&str, &str)] = &[
+    ("pool_open", "(result i64 i64)"),
+    ("op_new", "(param i64 i32 i64) (result i64 i64 i64)"),
+    ("pair_make", "(param i64 i64) (result i64)"),
+    ("pair_advance", "(param i64 i32) (result i64 i64)"),
+    ("pair_observe", "(param i64) (result i64 i64)"),
+    ("pair_finish", "(param i64 i32) (result i64)"),
+    ("winner_completion", "(param i64) (result i64 i64 i64)"),
+    ("winner_take_loser", "(param i64) (result i64)"),
+    ("op_advance", "(param i64) (result i64 i64)"),
+    ("op_observe", "(param i64) (result i32 i64)"),
+    ("op_take", "(param i64) (result i64 i64)"),
+    ("op_stop", "(param i64) (result i64)"),
+    ("pool_close", "(param i64) (result i64 i64)"),
+    ("test_pair_release", "(param i64 i32) (result i64 i64)"),
+    ("test_op_release", "(param i64) (result i64 i64)"),
+    ("test_pair_terminal", "(param i64 i32) (result i64 i64)"),
+    ("pair_stop", "(param i64 i32) (result i64)"),
+    ("test_op_terminal", "(param i64) (result i64 i64)"),
+];
+
+fn r31_text(imports: &[(&str, &str)], suffix: &str) -> String {
+    // Mirror the admitted physical producer profile: one explicitly
+    // declared type per function, ordinal type indices, even if two types
+    // have identical shapes. WAT's implicit type interning would otherwise
+    // reject positive fixtures before checking import names or bodies.
+    let mut types = String::new();
+    let mut decls = String::new();
+    for (index, (name, ty)) in imports.iter().enumerate() {
+        types.push_str(&format!("(type (func {ty}))\n"));
+        decls.push_str(&format!(
+            "(import \"natk.codrive.test.v1\" \"{name}\" (func (type {index})))\n"
+        ));
+    }
+    let mut next_type = imports.len();
+    let mut remaining = suffix;
+    while let Some(at) = remaining.find("(func (") {
+        let (prefix, tail) = remaining.split_at(at + "(func ".len());
+        decls.push_str(prefix);
+        let mut tail = tail;
+        if tail.starts_with("(export ") {
+            let end = tail.find(')').unwrap() + 1;
+            decls.push_str(&tail[..end]);
+            decls.push(' ');
+            tail = tail[end..].trim_start();
+        }
+        let mut sig_end = 0;
+        while tail[sig_end..].starts_with("(param ") || tail[sig_end..].starts_with("(result ") {
+            sig_end += tail[sig_end..].find(')').unwrap() + 1;
+            while tail.as_bytes().get(sig_end) == Some(&b' ') {
+                sig_end += 1;
+            }
+        }
+        let sig = &tail[..sig_end];
+        types.push_str(&format!("(type (func {sig}))\n"));
+        decls.push_str(&format!("(type {next_type}) "));
+        next_type += 1;
+        remaining = tail;
+        // Existing inline signature remains present and matches explicit type.
+    }
+    decls.push_str(remaining);
+    format!("(module\n{types}{decls}\n)")
+}
+
+fn r31_valid_wat(text: &str) -> Vec<u8> {
+    let bytes = wat::parse_str(text).unwrap();
+    wasmparser::Validator::new().validate_all(&bytes).unwrap();
+    bytes
+}
+
+#[test]
+fn selfhost_codrive_final_byte_verifier_exact_import_types_names_and_group() {
+    let verifier = r31_codrive_verifier();
+    let entry = "(func (export \"_start\") (result i64) i64.const 40)";
+    let valid = r31_text(R31_IMPORTS, entry);
+    assert!(r31_prove(&verifier, &r31_valid_wat(&valid)));
+    // Restated raw contract is not derived from source compiler metadata;
+    // permuting imports must not affect exact nominal field matching.
+    let mut reordered = R31_IMPORTS.to_vec();
+    reordered.reverse();
+    reordered.insert(2, ("pair_wait", "(param i64) (result i64 i64)"));
+    assert!(r31_prove(
+        &verifier,
+        &r31_valid_wat(&r31_text(&reordered, entry))
+    ));
+
+    let mut duplicate = R31_IMPORTS.to_vec();
+    // op_advance and test_op_release share a signature: same-shape
+    // replacement must still fail mandatory bit/duplicate check.
+    duplicate[14].0 = "op_advance";
+    let mut missing = R31_IMPORTS.to_vec();
+    missing.remove(14);
+    let mut wrong_type = R31_IMPORTS.to_vec();
+    wrong_type[1].1 = "(param i64 i64 i32) (result i64 i64 i64)";
+    let mut wrong_result_order = R31_IMPORTS.to_vec();
+    wrong_result_order[9].1 = "(param i64) (result i64 i32)";
+    let mut wrong_optional = R31_IMPORTS.to_vec();
+    wrong_optional.push(("pair_wait", "(param i64) (result i64)"));
+    let mut async_extra = R31_IMPORTS.to_vec();
+    async_extra.push(("pair_wait_async", "(param i64) (result i64)"));
+    let mut wrong_tail = R31_IMPORTS.to_vec();
+    wrong_tail[6].0 = "winner_completio";
+    let mut wrong_long_suffix = R31_IMPORTS.to_vec();
+    wrong_long_suffix[7].0 = "winner_take_loser_extra";
+    for text in [
+        r31_text(&duplicate, entry),
+        r31_text(&missing, entry),
+        r31_text(&wrong_type, entry),
+        r31_text(&wrong_result_order, entry),
+        r31_text(&wrong_optional, entry),
+        r31_text(&async_extra, entry),
+        r31_text(&wrong_tail, entry),
+        r31_text(&wrong_long_suffix, entry),
+        valid.replacen("natk.codrive.test.v1", "natk.codrive.test.v2", 1),
+        valid.replacen("natk.codrive.test.v1", "natk.input.v1", 1),
+    ] {
+        assert!(!r31_prove(&verifier, &r31_valid_wat(&text)), "{text}");
+    }
+}
+
+#[test]
+fn selfhost_codrive_final_byte_verifier_exact_entry_scalar_sections_and_bodies() {
+    use wasmparser::{Operator, Parser, Payload};
+    let verifier = r31_codrive_verifier();
+    // Direct call index 18 is the first defined function (18 imports)
+    // and must be permitted; separate code body count is only 2.
+    let entry = "(func (result i64) i64.const 40) (func (export \"_start\") (result i64) call 18)";
+    let valid = r31_valid_wat(&r31_text(R31_IMPORTS, entry));
+    assert!(r31_prove(&verifier, &valid));
+    for entry in [
+        "(func (export \"main\") (result i64) i64.const 0)",
+        "(func (export \"_start\") (result i32) i32.const 0)",
+        "(func (export \"_start\") (param i64) (result i64) local.get 0)",
+        "(func (result i64) i64.const 0) (export \"_start\" (func 0))",
+        "(func (export \"_start\") (result i64) i64.const 0) (export \"extra\" (func 18))",
+        "(memory 1) (func (export \"_start\") (result i64) i64.const 0)",
+        "(table 1 funcref) (func (export \"_start\") (result i64) i64.const 0)",
+        "(global i64 (i64.const 0)) (func (export \"_start\") (result i64) i64.const 0)",
+        "(memory 1) (data (i32.const 0) \"X\") (func (export \"_start\") (result i64) i64.const 0)",
+        "(func (export \"_start\") (result f32) f32.const 0)",
+        // Valid Wasm but outside this verifier's emitter opcode subset.
+        "(func (export \"_start\") (result i64) i64.const 1 i64.clz)",
+    ] {
+        let bytes = r31_valid_wat(&r31_text(R31_IMPORTS, entry));
+        assert!(!r31_prove(&verifier, &bytes), "{entry}");
+    }
+    let mut bad = valid.clone();
+    let mut call = None;
+    for payload in Parser::new(0).parse_all(&valid) {
+        if let Payload::CodeSectionEntry(body) = payload.unwrap() {
+            let mut reader = body.get_operators_reader().unwrap();
+            while !reader.eof() {
+                let offset = reader.original_position();
+                if matches!(
+                    reader.read().unwrap(),
+                    Operator::Call { function_index: 18 }
+                ) {
+                    call = Some(offset);
+                }
+            }
+        }
+    }
+    let at = call.expect("actual direct call");
+    assert_eq!(&valid[at..at + 2], &[0x10, 18]);
+    bad[at + 1] = 20; // imports+defined => one past final index.
+    assert!(!r31_prove(&verifier, &bad));
+    let mut bad = valid.clone();
+    bad[at] = 0xff;
+    assert!(!r31_prove(&verifier, &bad));
+    for removed in [1, 3, 7, valid.len() - 1] {
+        assert!(!r31_prove(&verifier, &valid[..valid.len() - removed]));
+    }
+    let mut bad = valid.clone();
+    // Valid custom section, rejected by exact emitted section profile.
+    bad.extend([0, 1, 0]);
+    wasmparser::Validator::new().validate_all(&bad).unwrap();
+    assert!(!r31_prove(&verifier, &bad));
+}
