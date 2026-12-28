@@ -1,0 +1,41 @@
+// Ordinary explicit deadline policy. Each call has its own caller-supplied
+// duration; no global default timer, no implicit reset on observation.
+// Both operations are already parked at this bounded source boundary.
+use std::task::test::TestPair;
+use std::task::test::TestWinner;
+use std::task::test::Completion;
+use std::task::test::finish_pair;
+use std::task::test::winner;
+use std::task::test::residual;
+use std::task::test::take;
+use std::task::test_deadline_async::DeadlineWait;
+use std::task::test_deadline_async::wait_deadline_pair;
+use std::task::deadline::SettledDeadline;
+
+pub async fn wait_settled(p:TestPair,duration_ms:u64)->SettledDeadline{
+    let result:DeadlineWait=await wait_deadline_pair(p,duration_ms,true);
+    match result{
+        DeadlineWait::Observed(p)=>{return SettledDeadline::Observed(p);},
+        DeadlineWait::FastExpired(p)=>{return SettledDeadline::UnexpectedResidual(p);},
+        DeadlineWait::SettledExpired(p)=>{return reap_acknowledged(p);},
+    }
+}
+fn failed(c:Completion)->bool{
+    match c{
+        Completion::Value(n)=>{return false;},
+        Completion::Cancelled=>{return false;},
+        Completion::HostFailure=>{return true;},
+    }
+}
+// Private: only the actual SettledExpired arm supplies an acknowledged
+// pair. Do not expose a public arbitrary pair-to-settled coercion. The
+// host only supplied permits; these source operations really reap BOTH
+// owners. Copy scalar work values are intentionally discarded by this
+// timeout API, but terminal host failures remain distinguishable.
+fn reap_acknowledged(p:TestPair)->SettledDeadline{
+    let w:TestWinner=finish_pair(p,false);
+    let left:Completion=winner(&w);
+    let right:Completion=take(residual(w));
+    if failed(left)||failed(right){return SettledDeadline::TimedOutWithHostFailure;}
+    return SettledDeadline::TimedOut;
+}

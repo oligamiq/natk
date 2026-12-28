@@ -3194,3 +3194,40 @@ uses one physical guest return and resume. Fast residual or settled
 acknowledged owners still require explicit accounting; ordinary typed
 source wrappers are a later milestone. No native graph/WASI multi-I/O or
 generalized MustSettle claim.
+
+### Ordinary typed explicit deadline results (R24)
+
+`std::task::test_deadline_async::wait_deadline_pair` is an exact source-only
+host declaration taking owned `TestPair`, `u64` duration in milliseconds,
+and `bool` settled policy, returning nonCopy nominal `DeadlineWait` with
+`Observed(TestPair)`, `FastExpired(TestPair)`, `SettledExpired(TestPair)`.
+The bounded authority requires already parked operations. It is exclusive
+of ordinary and parent await authorities. It relocates into the R23 raw
+namespace, evaluating actual source operands once in order and capturing
+only separately live typed guest lanes. Duration/policy are not saved
+continuation lanes. Actual returned reason/token reconstruct that nominal
+result on resume. A true known-dead protected branch is checked then
+removed; no deadline feature or fake result remains.
+
+Ordinary wrappers are separate modules due to bounded all-used async
+helper linking: `std::task::deadline_fast_async::wait_fast` returns a
+nonCopy `FastDeadline::TimedOut(TestPair)` retaining live owners without
+stop; `std::task::deadline_settled_async::wait_settled` returns
+`SettledDeadline::TimedOut` only after actual `finish_pair`, `winner`,
+`residual` and `take` reap both acknowledged children. Actual terminal
+HostFailure yields a distinct `TimedOutWithHostFailure` after both reaps.
+Defensive unexpected-policy variants transfer the real pair rather than
+fabricate settled success. `Observed` in both wrappers retains the pair
+for ordinary explicit selection/accounting (no automatic loser stop).
+
+Actual CLI source plus raw reload with `--codrive-deadline-test`: fast
+2800 B / 10148 (fast1, stop0, reaps2 after explicit later release); settled
+3043 B / 20007 (settled1, actual ack1, stop2, source reaps2 before unit
+success). Real positive duration and left/right registered work, exact
+capture bound (16 guest lanes, marker19/resume18), ordered mutable owner
+roundtrip, source ownership/type/mixed authority/skip-reap negatives and
+actual final proof are tested. Direct preconfirmed source authority wins
+completion with no registration but still legally transfers through one
+physical marker/resume; not yet eliminated for that direct call. No
+native Co-Drive graph parity, WASI multi-I/O, production memory/timer
+provider, or general structural MustSettle claim.

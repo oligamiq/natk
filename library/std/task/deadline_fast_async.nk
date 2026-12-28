@@ -1,0 +1,15 @@
+// Separate ordinary fast deadline wrapper; only one async declaration
+// in this module, matching bounded explicit source module linking.
+use std::task::test::TestPair;
+use std::task::test_deadline_async::DeadlineWait;
+use std::task::test_deadline_async::wait_deadline_pair;
+use std::task::deadline::FastDeadline;
+
+pub async fn wait_fast(p:TestPair,duration_ms:u64)->FastDeadline{
+    let result:DeadlineWait=await wait_deadline_pair(p,duration_ms,false);
+    match result{
+        DeadlineWait::Observed(p)=>{return FastDeadline::Observed(p);},
+        DeadlineWait::FastExpired(p)=>{return FastDeadline::TimedOut(p);},
+        DeadlineWait::SettledExpired(p)=>{return FastDeadline::UnexpectedAcknowledged(p);},
+    }
+}

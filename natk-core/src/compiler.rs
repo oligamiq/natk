@@ -146,8 +146,59 @@ const CODRIVE_NAMES: [&str; 20] = [
     "pair_wait",
     "pair_wait_async",
 ];
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HostGraphMode {
+    Ordinary,
+    Parent,
+    Deadline,
+}
+impl HostGraphMode {
+    fn from_source(marker: &str) -> Option<Self> {
+        match marker {
+            "pair_wait_async" => Some(Self::Ordinary),
+            "pair_wait_parent_async" => Some(Self::Parent),
+            "pair_wait_deadline_async" => Some(Self::Deadline),
+            _ => None,
+        }
+    }
+    fn from_abi(abi: &str) -> Option<Self> {
+        match abi {
+            host_codrive::GRAPH_ABI => Some(Self::Ordinary),
+            host_codrive::PARENT_GRAPH_ABI => Some(Self::Parent),
+            host_codrive::DEADLINE_GRAPH_ABI => Some(Self::Deadline),
+            _ => None,
+        }
+    }
+    fn source_marker(self) -> &'static str {
+        match self {
+            Self::Ordinary => "pair_wait_async",
+            Self::Parent => "pair_wait_parent_async",
+            Self::Deadline => "pair_wait_deadline_async",
+        }
+    }
+    fn abi(self) -> &'static str {
+        match self {
+            Self::Ordinary => host_codrive::GRAPH_ABI,
+            Self::Parent => host_codrive::PARENT_GRAPH_ABI,
+            Self::Deadline => host_codrive::DEADLINE_GRAPH_ABI,
+        }
+    }
+    fn reason(self) -> bool {
+        self != Self::Ordinary
+    }
+    fn prefix(self) -> usize {
+        if self == Self::Deadline { 3 } else { 1 }
+    }
+    fn marker_prefix(self) -> Vec<ValType> {
+        if self == Self::Deadline {
+            vec![ValType::I64, ValType::I64, ValType::I32]
+        } else {
+            vec![ValType::I64]
+        }
+    }
+}
 fn codrive_primitive(name: &str) -> bool {
-    CODRIVE_NAMES.contains(&name) || name == "pair_wait_parent_async"
+    CODRIVE_NAMES.contains(&name) || HostGraphMode::from_source(name).is_some()
 }
 
 fn storage_primitive(name: &str) -> bool {
@@ -2085,7 +2136,7 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
     let mut roles: [Option<ScalarType>; 7] = [None; 7]; // input, provider, block, pool, op, pair, winner
     let mut has_codrive = false;
     let mut async_codrive_authority = None;
-    let mut parent_codrive = false;
+    let mut graph_mode = HostGraphMode::Ordinary;
     let mut has_input = false;
     let mut has_storage = false;
     let mut has_output = false;
@@ -2099,7 +2150,7 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
             return fail(attr.span, "one host backing primitive required");
         };
         if attr.value.name.value != "host"
-            || h.is_async != matches!(kind.value, "pair_wait_async" | "pair_wait_parent_async")
+            || h.is_async != HostGraphMode::from_source(kind.value).is_some()
             || (!host_input::primitive(kind.value)
                 && !storage_primitive(kind.value)
                 && kind.value != "block_publish"
@@ -2109,14 +2160,14 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
             return fail(attr.span, "unsupported host backing primitive");
         }
         has_codrive |= codrive_primitive(kind.value);
-        if matches!(kind.value, "pair_wait_async" | "pair_wait_parent_async") {
+        if let Some(mode) = HostGraphMode::from_source(kind.value) {
             if async_codrive_authority.replace(h.name.value).is_some() {
                 return fail(
                     h.name.span,
                     "Co-Drive requires one mutually exclusive async authority",
                 );
             }
-            parent_codrive = kind.value == "pair_wait_parent_async";
+            graph_mode = mode;
         }
         has_input |= host_input::primitive(kind.value);
         has_storage |= storage_primitive(kind.value);
@@ -2181,6 +2232,7 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
             + usize::from(names.contains("pair_wait"))
             + usize::from(names.contains("pair_wait_async"))
             + usize::from(names.contains("pair_wait_parent_async"))
+            + usize::from(names.contains("pair_wait_deadline_async"))
         || has_codrive
             && (has_input
                 || has_storage
@@ -2276,6 +2328,15 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
                         let d=&enums[id as usize];
                         d.noncopy && d.try_tags.is_none() &&
                         d.variants.iter().copied().eq([("Observed",pair),("TimedOut",pair),("ParentStopped",pair)])
+                    })
+            }
+            "pair_wait_deadline_async" => {
+                parameters == [pair, word, boolean]
+                    && refs == [None, None, None]
+                    && matches!(result, ScalarType::Enum(id) if {
+                        let d=&enums[id as usize];
+                        d.noncopy && d.try_tags.is_none() &&
+                        d.variants.iter().copied().eq([("Observed",pair),("FastExpired",pair),("SettledExpired",pair)])
                     })
             }
             "pair_observe" | "pair_wait" => {
@@ -2535,7 +2596,7 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
         // Reachable mixed/non-tail named awaits need actual graph edges
         // (Ready does not manufacture a sequential yield); retain legacy
         // direct-only and ordinary tail-only sequential profiles.
-        if parent_codrive
+        if graph_mode.reason()
             || host_codrive_stage::graph_stage::graph_needed(main, authority, &ready_functions)
         {
             let graph = host_codrive_stage::graph_stage::lower(
@@ -2556,15 +2617,11 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
             // along with all ordinary calls/exports before publication.
             for (i, (lanes, _)) in graph.edges.iter().enumerate() {
                 let ty = types.len();
-                let mut params = vec![ValType::I64];
+                let mut params = graph_mode.marker_prefix();
                 params.extend_from_slice(lanes);
                 types.ty().function(params, [ValType::I64]);
                 imports.import(
-                    if parent_codrive {
-                        host_codrive::PARENT_GRAPH_ABI
-                    } else {
-                        host_codrive::GRAPH_ABI
-                    },
+                    graph_mode.abi(),
                     host_codrive::GRAPH_EDGE_NAMES[i],
                     wasm_encoder::EntityType::Function(ty),
                 );
@@ -2583,7 +2640,7 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
                 params.extend(lanes);
                 // Parent decision is injected by the host after waiting;
                 // it is never an input to a guest edge marker/capture.
-                if parent_codrive {
+                if graph_mode.reason() {
                     params.push(ValType::I64);
                 }
                 types.ty().function(params, [ValType::I32, ValType::I64]);
@@ -2607,7 +2664,7 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
                 imported,
                 sigs[authority].index,
                 edge_count,
-                parent_codrive,
+                graph_mode,
             )
             .map_err(|message| Diagnostic {
                 phase: Phase::Verify,
@@ -2646,7 +2703,7 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
             funcs.function(start_ty);
             code.function(&stages.start);
             for (i, (lanes, body)) in resumes.iter().enumerate() {
-                let mut params = vec![ValType::I64];
+                let mut params = graph_mode.marker_prefix();
                 params.extend_from_slice(lanes);
                 let results = if let Some((next, _)) = resumes.get(i + 1) {
                     let mut out = vec![ValType::I32, ValType::I64];
@@ -2756,7 +2813,7 @@ fn compile_module(
     let (effect_module, opaque) = optimization::effect_source(module).map_err(|e| vec![e])?;
     let input_mode=module.items.iter().any(|i|matches!(&i.value,Item::Host(h) if h.attributes.iter().any(|a|a.value.name.value=="host"&&a.value.arguments.first().is_some_and(|p|host_input::primitive(p.value)||storage_primitive(p.value)||p.value=="block_publish"||p.value=="block_report"||codrive_primitive(p.value)))));
     let codrive_mode=module.items.iter().any(|i|matches!(&i.value,Item::Host(h) if h.attributes.iter().any(|a|a.value.name.value=="host"&&a.value.arguments.first().is_some_and(|p|codrive_primitive(p.value)))));
-    let codrive_await_mode=module.items.iter().any(|i|matches!(&i.value,Item::Host(h) if h.attributes.iter().any(|a|a.value.name.value=="host"&&a.value.arguments.first().is_some_and(|p|matches!(p.value,"pair_wait_async"|"pair_wait_parent_async")))));
+    let codrive_await_mode=module.items.iter().any(|i|matches!(&i.value,Item::Host(h) if h.attributes.iter().any(|a|a.value.name.value=="host"&&a.value.arguments.first().is_some_and(|p|HostGraphMode::from_source(p.value).is_some()))));
     let mut inline_trace = None;
     let mut artifact = match (!codrive_mode)
         .then(|| host_async::try_lower(&effect_module))

@@ -4349,3 +4349,555 @@ fn source_parent_known_dead_boundary_strips_capability_not_fakes_parent_event() 
     assert_ne!(source, invalid);
     assert!(compile(&invalid).is_err());
 }
+// R24 acceptance drafts; append to codrive_source.rs after R23.
+const R24_COMMON: &str = r#"
+use std::task::test::TestPool;
+use std::task::test::TestOp;
+use std::task::test::TestPair;
+use std::task::test::TestWinner;
+use std::task::test::PoolResult;
+use std::task::test::OpResult;
+use std::task::test::Completion;
+use std::task::test::Closing;
+use std::task::test::open;
+use std::task::test::create;
+use std::task::test::pair;
+use std::task::test::advance_pair;
+use std::task::test::observe_pair;
+use std::task::test::finish_pair;
+use std::task::test::winner;
+use std::task::test::residual;
+use std::task::test::take;
+use std::task::test::close;
+use std::task::test::stop_side;
+use std::task::test::test_terminal_pair;
+use std::task::test::test_release_pair;
+
+fn acquire_pool()->TestPool{
+    match open(){PoolResult::Ok(p)=>{return p;},PoolResult::Err(e)=>{return acquire_pool();},}
+}
+fn acquire_op(p:&mut TestPool,n:u64)->TestOp{
+    match create(&mut p,true,n){OpResult::Ok(o)=>{return o;},OpResult::Err(e)=>{return acquire_op(&mut p,n);},}
+}
+fn parked_pair(pool:&mut TestPool)->TestPair{
+    let a:TestOp=acquire_op(&mut pool,42);
+    let b:TestOp=acquire_op(&mut pool,99);
+    let mut p:TestPair=pair(a,b);
+    advance_pair(&mut p,false);
+    advance_pair(&mut p,true);
+    return p;
+}
+fn result_code(c:Completion)->u64{
+    match c{
+        Completion::Value(n)=>{return n;},
+        Completion::Cancelled=>{return 1000;},
+        Completion::HostFailure=>{return 2000;},
+    }
+}
+fn reap_both(p:TestPair)->u64{
+    let w:TestWinner=finish_pair(p,false);
+    let left:u64=result_code(winner(&w));
+    return left+result_code(take(residual(w)));
+}
+fn release_and_reap(p:TestPair)->u64{
+    let mut p:TestPair=p;
+    test_release_pair(&mut p,false);
+    test_release_pair(&mut p,true);
+    observe_pair(&mut p);
+    return reap_both(p);
+}
+fn stop_and_reap(p:TestPair)->u64{
+    let mut p:TestPair=p;
+    stop_side(&mut p,false);
+    stop_side(&mut p,true);
+    test_terminal_pair(&mut p,false);
+    test_terminal_pair(&mut p,true);
+    observe_pair(&mut p);
+    return reap_both(p);
+}
+fn close_pool(p:TestPool)->u64{
+    match close(p){
+        Closing::Closed=>{return 0;},
+        Closing::Busy(p)=>{return 1000000+close_pool(p);},
+    }
+}
+"#;
+const R24_FAST_MAIN: &str = r#"
+use std::task::deadline::FastDeadline;
+use std::task::deadline_fast_async::wait_fast as select_fast;
+async fn main()->u64{
+    let mut pool:TestPool=acquire_pool();
+    let mut bias:u64=7;
+    let p:TestPair=parked_pair(&mut pool);
+    let result:FastDeadline=await select_fast(p,0);
+    match result{
+        FastDeadline::Observed(p)=>{return 30000+stop_and_reap(p)+bias+close_pool(pool);},
+        FastDeadline::TimedOut(p)=>{
+            // Fast expiry does not stop or acknowledge either worker.
+            // Real test releases after return prove both residual values.
+            return 10000+release_and_reap(p)+bias+close_pool(pool);
+        },
+        FastDeadline::UnexpectedAcknowledged(p)=>{return 90000+stop_and_reap(p)+bias+close_pool(pool);},
+    }
+}
+"#;
+const R24_SETTLED_MAIN: &str = r#"
+use std::task::deadline::SettledDeadline;
+use std::task::deadline_settled_async::wait_settled as select_settled;
+async fn main()->u64{
+    let mut pool:TestPool=acquire_pool();
+    let mut bias:u64=7;
+    let p:TestPair=parked_pair(&mut pool);
+    let result:SettledDeadline=await select_settled(p,0);
+    match result{
+        SettledDeadline::Observed(p)=>{return 30000+stop_and_reap(p)+bias+close_pool(pool);},
+        SettledDeadline::TimedOut=>{
+            // No pair remains; wrapper has actually finished/taken both.
+            // A Busy close is an error witness, never treated as success.
+            return 20000+bias+close_pool(pool);
+        },
+        SettledDeadline::TimedOutWithHostFailure=>{return 40000+bias+close_pool(pool);},
+        SettledDeadline::UnexpectedResidual(p)=>{return 90000+stop_and_reap(p)+bias+close_pool(pool);},
+    }
+}
+"#;
+fn r24_source(settled: bool, duration: u64, preconfirmed: bool) -> String {
+    let main = if settled {
+        R24_SETTLED_MAIN
+    } else {
+        R24_FAST_MAIN
+    };
+    let mut source = format!("{R24_COMMON}{main}")
+        .replace("wait_fast(p,0)", &format!("wait_fast(p,{duration})"))
+        .replace("wait_settled(p,0)", &format!("wait_settled(p,{duration})"))
+        .replace("select_fast(p,0)", &format!("select_fast(p,{duration})"))
+        .replace(
+            "select_settled(p,0)",
+            &format!("select_settled(p,{duration})"),
+        );
+    if preconfirmed {
+        source=source.replace("let p:TestPair=parked_pair(&mut pool);","let mut p:TestPair=parked_pair(&mut pool);test_release_pair(&mut p,false);test_release_pair(&mut p,true);");
+    }
+    source
+}
+#[test]
+fn source_deadline_fast_retains_real_live_residual_and_settled_reaps_before_success() {
+    for (settled, expected, fast, ack, stops) in [(false, 10148, 1, 0, 0), (true, 20007, 0, 1, 2)] {
+        let source = r24_source(settled, 0, false);
+        let a = compile(&source).unwrap();
+        let raw = load_bootstrap_artifact(a.wasm().to_vec()).unwrap();
+        for artifact in [&a, &raw] {
+            assert!(execute_with_codrive_report(artifact, 3_000_000).is_err());
+            assert!(
+                natk_core::execute_with_codrive_parent_events(artifact, 3_000_000, []).is_err()
+            );
+            let (v, r) =
+                natk_core::execute_with_codrive_deadline_wakes(artifact, 3_000_000, []).unwrap();
+            assert_eq!(v, Value::U64(expected));
+            assert_eq!(
+                (
+                    r.deadline_fast_expiries,
+                    r.deadline_settled_expiries,
+                    r.deadline_terminal_acks,
+                    r.stop_requests,
+                    r.registrations,
+                    r.parent_stop_requests,
+                    r.parent_terminal_acks
+                ),
+                (fast, ack, ack, stops, 0, 0, 0)
+            );
+            assert_eq!(
+                (
+                    r.guest_start_returns,
+                    r.guest_resume_calls,
+                    r.workers_started,
+                    r.resumes,
+                    r.settled
+                ),
+                (1, 1, 2, 2, 2)
+            );
+        }
+    }
+}
+#[test]
+fn source_deadline_positive_duration_and_real_wake_preserve_observed_residual() {
+    use natk_core::codrive::TestWake::{Left, Right};
+    use std::time::{Duration, Instant};
+    for settled in [false, true] {
+        let a = compile(&r24_source(settled, 20, false)).unwrap();
+        let before = Instant::now();
+        let (v, r) = natk_core::execute_with_codrive_deadline_wakes(&a, 3_000_000, []).unwrap();
+        assert!(before.elapsed() >= Duration::from_millis(20));
+        assert_eq!(v, Value::U64(if settled { 20007 } else { 10148 }));
+        assert_eq!(
+            (
+                r.deadline_fast_expiries,
+                r.deadline_settled_expiries,
+                r.deadline_terminal_acks,
+                r.stop_requests,
+                r.settled
+            ),
+            (
+                u64::from(!settled),
+                u64::from(settled),
+                u64::from(settled),
+                2 * u64::from(settled),
+                2
+            )
+        );
+        assert!(r.registrations <= 1);
+        let a = compile(&r24_source(settled, 5000, false)).unwrap();
+        let raw = load_bootstrap_artifact(a.wasm().to_vec()).unwrap();
+        for artifact in [&a, &raw] {
+            for (wake, expected) in [(Left, 31049), (Right, 31106)] {
+                let (v, r) =
+                    natk_core::execute_with_codrive_deadline_wakes(artifact, 3_000_000, [wake])
+                        .unwrap();
+                assert_eq!(v, Value::U64(expected));
+                // The only stop is explicit source settlement of the live
+                // loser in the Observed branch, not the deadline policy.
+                assert_eq!(
+                    (
+                        r.deadline_fast_expiries,
+                        r.deadline_settled_expiries,
+                        r.deadline_terminal_acks,
+                        r.registrations,
+                        r.stop_requests,
+                        r.guest_resume_calls,
+                        r.settled
+                    ),
+                    (0, 0, 0, 1, 1, 1, 2)
+                );
+            }
+        }
+    }
+}
+#[test]
+fn source_deadline_preconfirmed_pair_has_one_physical_transfer_not_an_elided_marker() {
+    for settled in [false, true] {
+        let source = r24_source(settled, 0, true);
+        let a = compile(&source).unwrap();
+        let raw = load_bootstrap_artifact(a.wasm().to_vec()).unwrap();
+        for artifact in [&a, &raw] {
+            let (v, r) =
+                natk_core::execute_with_codrive_deadline_wakes(artifact, 3_000_000, []).unwrap();
+            assert_eq!(v, Value::U64(30148));
+            assert_eq!(
+                (
+                    r.deadline_fast_expiries,
+                    r.deadline_settled_expiries,
+                    r.deadline_terminal_acks,
+                    r.registrations,
+                    r.stop_requests,
+                    r.guest_start_returns,
+                    r.guest_resume_calls,
+                    r.settled
+                ),
+                (0, 0, 0, 0, 0, 1, 1, 2)
+            );
+        }
+        // Completion-first runtime decision, not proof of absent guest
+        // state: an actual parent-independent deadline marker remains.
+        assert!(
+            compile(&source.replace(
+                "async fn main",
+                "#[require(async_state_transition)]async fn main"
+            ))
+            .is_err()
+        );
+    }
+}
+#[test]
+fn source_deadline_actual_final_state_proof_and_known_dead_boundary_are_distinct() {
+    use natk_core::OptimizationStatus as S;
+    let source = r24_source(true, 0, false);
+    let a = compile(&source).unwrap();
+    let annotation = source.replace(
+        "async fn main",
+        "#[expect(async_save,async_restore,async_state_transition,no_alloc)]async fn main",
+    );
+    let proof = compile(&annotation).unwrap();
+    assert_eq!(a.wasm(), proof.wasm());
+    assert_eq!(
+        proof
+            .optimization_report()
+            .iter()
+            .filter(|e| e.status == S::Retained)
+            .count(),
+        3
+    );
+    assert_eq!(
+        proof
+            .optimization_report()
+            .iter()
+            .filter(|e| e.status == S::Unknown)
+            .count(),
+        1
+    );
+    assert!(
+        compile(&source.replace("async fn main", "#[require(async_restore)]async fn main"))
+            .is_err()
+    );
+    let prefix = R24_SETTLED_MAIN
+        .split("    let result:SettledDeadline")
+        .next()
+        .unwrap();
+    let suffix = R24_SETTLED_MAIN
+        .split_once("    let result:SettledDeadline")
+        .unwrap()
+        .1;
+    // Move the whole original await+terminal match into a statically
+    // impossible branch. The live branch explicitly settles the pair.
+    let dead = format!(
+        "{R24_COMMON}{prefix}if true{{return 50000+stop_and_reap(p)+bias+close_pool(pool);}}else{{let result:SettledDeadline{suffix}"
+    );
+    // Original suffix includes the function's closing brace; it now
+    // closes the else block, add the outer function closing brace.
+    let dead = format!("{dead}}}");
+    let annotation = dead.replace(
+        "async fn main",
+        "#[require(async_save,async_restore,async_state_transition)]async fn main",
+    );
+    let a = compile(&annotation).unwrap();
+    assert_eq!(a.wasm(), compile(&dead).unwrap().wasm());
+    assert!(
+        a.optimization_report()
+            .iter()
+            .all(|e| e.status == S::Verified && e.module_wide_proof)
+    );
+    let raw = load_bootstrap_artifact(a.wasm().to_vec()).unwrap();
+    for artifact in [&a, &raw] {
+        assert!(natk_core::execute_with_codrive_deadline_wakes(artifact, 3_000_000, []).is_err());
+        let (v, r) = execute_with_codrive_report(artifact, 3_000_000).unwrap();
+        assert_eq!(v, Value::U64(52007));
+        assert_eq!(
+            (
+                r.deadline_fast_expiries,
+                r.deadline_settled_expiries,
+                r.deadline_terminal_acks,
+                r.guest_resume_calls,
+                r.stop_requests,
+                r.settled
+            ),
+            (0, 0, 0, 0, 2, 2)
+        );
+    }
+    let bad = dead.replace("return 20000+bias+close_pool(pool);", "return 0;");
+    assert_ne!(bad, dead);
+    assert!(compile(&bad).is_err());
+}
+
+const R24_LOW_LEVEL: &str = r#"
+use std::task::test_deadline_async::DeadlineWait;
+use std::task::test_deadline_async::wait_deadline_pair as deadline;
+#[noncopy]enum DeadlineCarry{Value(u64),Other(u64)}
+fn carry_value(c:DeadlineCarry)->u64{match c{DeadlineCarry::Value(n)=>{return n;},DeadlineCarry::Other(n)=>{return n+1000;},}}
+fn policy_value(b:bool)->u64{if b{return 100;}return 0;}
+fn finish_deadline(result:DeadlineWait)->u64{
+    match result{
+        DeadlineWait::Observed(p)=>{return 10000+stop_and_reap(p);},
+        DeadlineWait::FastExpired(p)=>{return 20000+release_and_reap(p);},
+        DeadlineWait::SettledExpired(p)=>{return 30000+reap_both(p);},
+    }
+}
+async fn main()->u64{
+    let mut pool:TestPool=acquire_pool();
+    let mut bias:u64=7;
+    let mut duration:u64=0;
+    let mut policy:bool=true;
+    let carry:DeadlineCarry=DeadlineCarry::Value(11);
+    let p:TestPair=parked_pair(&mut pool);
+    let result:DeadlineWait=await deadline(p,duration,policy);
+    return finish_deadline(result)+close_pool(pool)+bias+duration+policy_value(policy)+carry_value(carry);
+}
+"#;
+fn r24_low_source() -> String {
+    format!("{R24_COMMON}{R24_LOW_LEVEL}")
+}
+#[test]
+fn source_deadline_commands_are_not_saved_capture_slots_and_reason_is_extra_host_lane() {
+    use wasmparser::{Operator, Parser, Payload, TypeRef, ValType as V};
+    fn with_extra(n: usize) -> String {
+        let declarations = (0..n)
+            .map(|i| format!("let mut live{i}:u64={};", i + 1))
+            .collect::<String>();
+        let reads = (0..n).map(|i| format!("+live{i}")).collect::<String>();
+        r24_low_source()
+            .replace(
+                "let mut bias:u64=7;",
+                &format!("{declarations}let mut bias:u64=7;"),
+            )
+            .replace(
+                "+carry_value(carry);",
+                &format!("+carry_value(carry){reads};"),
+            )
+    }
+    // Pool1+bias1+duration1+policy1+nonCopy Carry2+10 extras=16
+    // actual guest lanes. Command duration/policy are additionally
+    // evaluated before marker, but are not independently saved slots.
+    let a = compile(&with_extra(10)).unwrap();
+    let mut types = vec![];
+    let mut funcs = vec![];
+    let mut imported = 0usize;
+    let mut marker = None;
+    let mut resume = None;
+    let mut bodies = vec![];
+    for payload in Parser::new(0).parse_all(a.wasm()) {
+        match payload.unwrap() {
+            Payload::TypeSection(s) => {
+                types.extend(s.into_iter_err_on_gc_types().map(Result::unwrap))
+            }
+            Payload::ImportSection(s) => {
+                for i in s.into_imports() {
+                    let i = i.unwrap();
+                    let TypeRef::Func(ty) = i.ty else {
+                        panic!("function import required")
+                    };
+                    if i.module == "natk.codrive.test.deadline_graph.v1" {
+                        assert_eq!(i.name, "edge_0");
+                        assert!(marker.replace(ty as usize).is_none());
+                    }
+                    assert!(!matches!(
+                        i.name,
+                        "pair_wait_async" | "pair_wait_parent_async" | "pair_wait_deadline_async"
+                    ));
+                    imported += 1;
+                }
+            }
+            Payload::FunctionSection(s) => funcs.extend(s.into_iter().map(Result::unwrap)),
+            Payload::ExportSection(s) => {
+                for e in s {
+                    let e = e.unwrap();
+                    if e.name == "__natk_resume" {
+                        resume = Some(e.index as usize);
+                    }
+                }
+            }
+            Payload::CodeSectionEntry(body) => bodies.push(body),
+            _ => {}
+        }
+    }
+    let marker = &types[marker.unwrap()];
+    let resume_index = resume.unwrap() - imported;
+    let resume = &types[funcs[resume_index] as usize];
+    assert_eq!(marker.params().len(), 19);
+    assert_eq!(&marker.params()[..3], [V::I64, V::I64, V::I32]);
+    assert_eq!(marker.results(), [V::I64]);
+    assert_eq!(resume.params().len(), 18);
+    assert_eq!(resume.params()[0], V::I64);
+    assert_eq!(&resume.params()[1..17], &marker.params()[3..]);
+    assert_eq!(resume.params()[17], V::I64);
+    assert_eq!(resume.results(), [V::I32, V::I64]);
+    let mut ops = bodies[resume_index].get_operators_reader().unwrap();
+    assert!(matches!(
+        ops.read().unwrap(),
+        Operator::LocalGet { local_index: 17 }
+    ));
+    assert!(matches!(
+        ops.read().unwrap(),
+        Operator::LocalGet { local_index: 0 }
+    ));
+    let Operator::LocalSet {
+        local_index: payload,
+    } = ops.read().unwrap()
+    else {
+        panic!("actual payload restore")
+    };
+    let Operator::LocalSet { local_index: tag } = ops.read().unwrap() else {
+        panic!("actual tag restore")
+    };
+    assert!(tag >= 18);
+    assert_eq!(payload, tag + 1);
+    let (v, r) = natk_core::execute_with_codrive_deadline_wakes(&a, 3_000_000, []).unwrap();
+    assert_eq!(v, Value::U64(32173));
+    assert_eq!(
+        (
+            r.deadline_settled_expiries,
+            r.deadline_terminal_acks,
+            r.guest_resume_calls,
+            r.settled
+        ),
+        (1, 1, 1, 2)
+    );
+    assert!(compile(&with_extra(11)).is_err());
+}
+#[test]
+fn source_deadline_arguments_evaluated_once_in_order_with_actual_owner_roundtrip() {
+    let source=r24_low_source()
+        .replace("async fn main()->u64{",r#"
+#[noncopy]enum CommandState{Next(u64)}
+fn command_duration(c:&mut CommandState)->u64{c.payload=c.payload+1;return 0;}
+fn command_policy(c:&mut CommandState)->bool{let yes:bool=c.payload==1;c.payload=c.payload+1;return yes;}
+fn command_value(c:CommandState)->u64{match c{CommandState::Next(n)=>{return n;},}}
+async fn main()->u64{
+    let mut command:CommandState=CommandState::Next(0);
+"#)
+        .replace("deadline(p,duration,policy)","deadline(p,command_duration(&mut command),command_policy(&mut command))")
+        .replace("+carry_value(carry);","+carry_value(carry)+command_value(command);");
+    let a = compile(&source).unwrap();
+    let raw = load_bootstrap_artifact(a.wasm().to_vec()).unwrap();
+    for artifact in [&a, &raw] {
+        let (v, r) =
+            natk_core::execute_with_codrive_deadline_wakes(artifact, 3_000_000, []).unwrap();
+        // Both mutable scalar operations occur once before marker; policy
+        // is true ONLY if duration expression already incremented state.
+        assert_eq!(v, Value::U64(32120));
+        assert_eq!(
+            (
+                r.deadline_fast_expiries,
+                r.deadline_settled_expiries,
+                r.deadline_terminal_acks,
+                r.settled
+            ),
+            (0, 1, 1, 2)
+        );
+    }
+}
+#[test]
+fn source_deadline_rejects_invalid_owner_paths_or_exact_host_signature() {
+    let source = r24_source(false, 0, false);
+    for bad in [
+        source.replace("return 10000+release_and_reap(p)+bias+close_pool(pool);","return 10000+bias+close_pool(pool);"),
+        source.replace("FastDeadline::UnexpectedAcknowledged(p)=>{return 90000+stop_and_reap(p)+bias+close_pool(pool);},",""),
+        source.replace("let result:FastDeadline=await select_fast(p,0);","let result:FastDeadline=await select_fast(p,0);let duplicate:FastDeadline=result;"),
+        source.replace("use std::task::deadline::FastDeadline;","use std::task::deadline::FastDeadline;use std::task::test_parent_async::wait_parent_pair;"),
+        source.replace("use std::task::deadline::FastDeadline;","use std::task::deadline::FastDeadline;use std::task::test_async::wait_owned_pair;"),
+    ]{assert_ne!(bad,source);assert!(compile(&bad).is_err());}
+    let library = include_str!("../../library/std/task/deadline_settled_async.nk");
+    let bad_library = library.replace(
+        "let right:Completion=take(residual(w));",
+        "let right:Completion=Completion::Cancelled;",
+    );
+    assert_ne!(bad_library, library);
+    let registry: Vec<_> = natk_core::STANDARD_MODULES
+        .iter()
+        .map(|m| {
+            if m.path == "std::task::deadline_settled_async" {
+                SourceModule {
+                    path: m.path,
+                    source: &bad_library,
+                }
+            } else {
+                *m
+            }
+        })
+        .collect();
+    assert!(compile_with_modules(&r24_source(true, 0, false), &registry).is_err());
+    let direct=r24_low_source()
+        .replace("use std::task::test_deadline_async::DeadlineWait;","#[noncopy]enum DeadlineWait{Observed(TestPair),FastExpired(TestPair),SettledExpired(TestPair)}")
+        .replace("use std::task::test_deadline_async::wait_deadline_pair as deadline;","#[host(pair_wait_deadline_async)]extern async fn deadline(p:TestPair,duration_ms:u64,settled:bool)->DeadlineWait;");
+    assert!(compile(&direct).is_ok());
+    for bad in [
+        direct.replace(
+            "Observed(TestPair),FastExpired(TestPair)",
+            "FastExpired(TestPair),Observed(TestPair)",
+        ),
+        direct.replace("SettledExpired(TestPair)", "SettledExpired(TestOp)"),
+        direct.replace("duration_ms:u64", "duration_ms:bool"),
+        direct.replace("settled:bool", "settled:u64"),
+        direct.replace("deadline(p:TestPair", "deadline(p:&mut TestPair"),
+    ] {
+        assert_ne!(bad, direct);
+        assert!(compile(&bad).is_err());
+    }
+}

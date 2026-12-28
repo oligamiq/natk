@@ -1,0 +1,8 @@
+// Public result types for the bounded test-provider deadline wrappers.
+// Observed never implicitly cancels a residual. Fast timeout retains it.
+use std::task::test::TestPair;
+#[noncopy]pub enum FastDeadline{Observed(TestPair),TimedOut(TestPair),UnexpectedAcknowledged(TestPair)}
+// TimedOut and TimedOutWithHostFailure carry no pair: both acknowledged
+// operations have actually been reaped. UnexpectedResidual retains an
+// owner rather than pretending the wrong policy outcome was a success.
+#[noncopy]pub enum SettledDeadline{Observed(TestPair),TimedOut,TimedOutWithHostFailure,UnexpectedResidual(TestPair)}

@@ -12,18 +12,10 @@ pub(super) fn relocate(
     old_imports: u32,
     removed: u32,
     edges: usize,
-    parent: bool,
+    mode: HostGraphMode,
 ) -> Result<Vec<u8>, String> {
-    let source_marker = if parent {
-        "pair_wait_parent_async"
-    } else {
-        "pair_wait_async"
-    };
-    let graph_abi = if parent {
-        host_codrive::PARENT_GRAPH_ABI
-    } else {
-        host_codrive::GRAPH_ABI
-    };
+    let source_marker = mode.source_marker();
+    let graph_abi = mode.abi();
     if removed >= old_imports || edges > host_async::MAX_PENDING_STAGES {
         return Err("invalid Co-Drive graph relocation counts".into());
     }

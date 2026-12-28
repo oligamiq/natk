@@ -21,6 +21,7 @@ struct Boundary {
     frame_lanes: usize,
     graph: bool,
     parent_graph: bool,
+    deadline_graph: bool,
 }
 struct EntryLocal {
     read: bool,
@@ -48,7 +49,7 @@ fn inspect(bytes: &[u8]) -> Result<Facts, String> {
     let mut imported = 0u32;
     let mut marker_index = None;
     let mut graph_markers = HashMap::new();
-    let mut graph_parent_mode = None;
+    let mut graph_mode = None;
     let mut entry_locals = HashMap::<u32, Vec<EntryLocal>>::new();
     let mut graph_calls = Vec::new();
     let mut graph_returns = Vec::new();
@@ -82,15 +83,11 @@ fn inspect(bytes: &[u8]) -> Result<Facts, String> {
                         }
                         marker_index = Some(imported);
                     }
-                    if matches!(
-                        imp.module,
-                        host_codrive::GRAPH_ABI | host_codrive::PARENT_GRAPH_ABI
-                    ) {
-                        let parent = imp.module == host_codrive::PARENT_GRAPH_ABI;
-                        if graph_parent_mode.is_some_and(|old| old != parent) {
+                    if let Some(mode) = HostGraphMode::from_abi(imp.module) {
+                        if graph_mode.is_some_and(|old| old != mode) {
                             return Err("Co-Drive proof mixed graph namespaces".into());
                         }
-                        graph_parent_mode = Some(parent);
+                        graph_mode = Some(mode);
                         let edge = host_codrive::graph_edge_index(imp.name)
                             .ok_or("Co-Drive proof invalid graph edge name")?;
                         if graph_markers.insert(imported, (edge, ty)).is_some() {
@@ -216,7 +213,10 @@ fn inspect(bytes: &[u8]) -> Result<Facts, String> {
     let export_section = export_section.ok_or("Co-Drive evidence missing export bounds")?;
     let mut boundaries = vec![];
     let graph = !graph_markers.is_empty();
-    let parent_graph = graph_parent_mode == Some(true);
+    let parent_graph = graph_mode == Some(HostGraphMode::Parent);
+    let deadline_graph = graph_mode == Some(HostGraphMode::Deadline);
+    let reason_graph = parent_graph || deadline_graph;
+    let command_prefix = if deadline_graph { 3 } else { 1 };
     let stripped = marker_index.is_none() && !graph;
     if stripped {
         if exports.len() != 1
@@ -248,8 +248,17 @@ fn inspect(bytes: &[u8]) -> Result<Facts, String> {
                 .find(|(id, _)| *id == edge)
                 .ok_or("Co-Drive graph proof missing exact edge marker")?;
             let sig = &types[*marker_ty as usize];
-            let mut expected = sig.params().to_vec();
-            if parent_graph {
+            if !(command_prefix..=command_prefix + 16).contains(&sig.params().len())
+                || deadline_graph && sig.params()[1..3] != [V::I64, V::I32]
+                || !sig.params()[command_prefix..]
+                    .iter()
+                    .all(|v| matches!(v, V::I32 | V::I64))
+            {
+                return Err("Co-Drive graph proof invalid exact command/capture schema".into());
+            }
+            let mut expected = vec![V::I64];
+            expected.extend_from_slice(&sig.params()[command_prefix..]);
+            if reason_graph {
                 expected.push(V::I64);
             }
             if ty.params() != expected
@@ -294,17 +303,18 @@ fn inspect(bytes: &[u8]) -> Result<Facts, String> {
                 .find(|(id, _)| *id == *edge)
                 .map(|(_, ty)| &types[*ty as usize])
                 .ok_or("Co-Drive proof missing graph marker type")?;
-            let restored_range = if parent_graph {
+            let restored_range = if reason_graph {
                 let ops = entry_locals
                     .get(&consumer)
-                    .ok_or("parent graph proof missing reason/token reconstruction")?;
+                    .ok_or("protected graph proof missing reason/token reconstruction")?;
                 let [reason, token, payload, tag] = ops.as_slice() else {
                     return Err(
-                        "parent graph proof requires four actual entry reconstruction ops".into(),
+                        "protected graph proof requires four actual entry reconstruction ops"
+                            .into(),
                     );
                 };
                 if !reason.read
-                    || reason.index as usize != marker_ty.params().len()
+                    || reason.index as usize != 1 + marker_ty.params().len() - command_prefix
                     || !token.read
                     || token.index != 0
                     || payload.read
@@ -313,7 +323,7 @@ fn inspect(bytes: &[u8]) -> Result<Facts, String> {
                     || tag.index.checked_add(1) != Some(payload.index)
                 {
                     return Err(
-                        "parent graph proof invalid reason/token nominal tuple reconstruction"
+                        "protected graph proof invalid reason/token nominal tuple reconstruction"
                             .into(),
                     );
                 }
@@ -331,9 +341,10 @@ fn inspect(bytes: &[u8]) -> Result<Facts, String> {
                 restore: restored_range,
                 producer_body,
                 consumer_body,
-                frame_lanes: marker_ty.params().len() - 1,
+                frame_lanes: marker_ty.params().len() - command_prefix,
                 graph: true,
                 parent_graph,
+                deadline_graph,
             });
         }
     } else {
@@ -417,6 +428,7 @@ fn inspect(bytes: &[u8]) -> Result<Facts, String> {
                 frame_lanes: *lanes,
                 graph: false,
                 parent_graph: false,
+                deadline_graph: false,
             });
             producer = consumer;
             producer_name = consumer_name;
@@ -520,7 +532,18 @@ pub(super) fn verify(
             let mut details = vec![];
             for boundary in &facts.boundaries {
                 ranges.push(boundary.marker.clone());
-                let detail = if boundary.parent_graph {
+                let detail = if boundary.deadline_graph {
+                    format!(
+                        "actual explicit deadline graph edge marker call at Wasm bytes {}..{} in {} (function {}); pair plus duration/policy command operands; exact typed host frame with {} saved lane(s); defined {} (function {}) accepts original token plus same guest lanes plus host-provided reason; actual nominal reason/token reconstruction",
+                        boundary.marker.start,
+                        boundary.marker.end,
+                        boundary.producer_name,
+                        boundary.producer,
+                        boundary.frame_lanes,
+                        boundary.consumer_name,
+                        boundary.consumer
+                    )
+                } else if boundary.parent_graph {
                     format!(
                         "actual protected parent graph edge marker call at Wasm bytes {}..{} in {} (function {}); exact typed host frame with {} saved lane(s); defined {} (function {}) accepts original token plus same lanes plus host-provided reason; actual nominal reason/token reconstruction",
                         boundary.marker.start,

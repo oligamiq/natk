@@ -13,7 +13,7 @@ struct Edge {
 }
 struct Graph<'src, 'sig> {
     authority: &'src str,
-    parent: bool,
+    mode: HostGraphMode,
     functions: &'sig HashMap<&'src str, &'sig Function<'src>>,
     hosts: &'sig HashMap<&'src str, &'src str>,
     used: std::collections::HashSet<&'src str>,
@@ -428,7 +428,14 @@ pub(in crate::compiler) fn lower<'src, 'sig>(
     }
     let mut graph = Graph {
         authority,
-        parent: hosts.get(authority).copied() == Some("pair_wait_parent_async"),
+        mode: hosts
+            .get(authority)
+            .and_then(|marker| HostGraphMode::from_source(marker))
+            .ok_or_else(|| Diagnostic {
+                phase: Phase::Type,
+                span: root.body.span,
+                message: "missing exact graph authority contract".into(),
+            })?,
         functions,
         hosts,
         used: Default::default(),
@@ -844,7 +851,7 @@ fn emit_region<'src, 'sig>(
                     // reserve an actual edge or consume the live graph budget.
                     let mut scratch = Graph {
                         authority: graph.authority,
-                        parent: graph.parent,
+                        mode: graph.mode,
                         functions: graph.functions,
                         hosts: graph.hosts,
                         used: Default::default(),
@@ -941,7 +948,7 @@ fn emit_arm<'src, 'sig>(
     let first = body.code.len();
     let mut scratch = Graph {
         authority: graph.authority,
-        parent: graph.parent,
+        mode: graph.mode,
         functions: graph.functions,
         hosts: graph.hosts,
         used: Default::default(),
@@ -1168,9 +1175,10 @@ fn split_edge<'src, 'sig>(
             span: region.span,
             message: "graph requires direct owned pair await".into(),
         })?;
-    let [arg] = args else {
-        return fail(region.span, "pair await requires one owner");
-    };
+    if args.len() != wait.parameters.len() || args.len() != graph.mode.prefix() {
+        return fail(region.span, "graph await authority argument count mismatch");
+    }
+    let arg = &args[0];
     let Statement::Let {
         mutable, name, ty, ..
     } = &region.statements[at].value
@@ -1179,7 +1187,7 @@ fn split_edge<'src, 'sig>(
     };
     let pair = wait.parameters[0];
     let awaited = wait.result;
-    if !graph.parent {
+    if !graph.mode.reason() {
         require_type(callee.span, awaited, pair)?;
     }
     if let Some(t) = ty {
@@ -1194,7 +1202,12 @@ fn split_edge<'src, 'sig>(
     }
     let first = start.code.len();
     start.push(I::I32Const(1));
-    start.expr(arg, Some(pair))?;
+    // Source call order: move the actual pair, evaluate explicit deadline
+    // duration and policy once, then capture only independently live lanes.
+    // No command operand is an implicit continuation capture.
+    for (operand, &expected) in args.iter().zip(&wait.parameters) {
+        start.expr(operand, Some(expected))?;
+    }
     if start.code[first..].iter().any(|i| matches!(i, I::Return))
         || start.active_transfers != 0
         || !start.unresolved_pending.is_empty()
@@ -1257,11 +1270,11 @@ fn split_edge<'src, 'sig>(
     let reason_index = 1 + lanes.len() as u32;
     // Set complete parameter width BEFORE any fresh local or restoration.
     // Parent graph's final i64 is injected after real host wait, not saved.
-    resume.params = reason_index + u32::from(graph.parent);
+    resume.params = reason_index + u32::from(graph.mode.reason());
     resume.ready_functions = start.ready_functions;
     resume.folded_scalars = Some(HashMap::new());
     resume.folded_nominals = Some(HashMap::new());
-    let awaited_index = if graph.parent {
+    let awaited_index = if graph.mode.reason() {
         let local = resume.fresh_local(awaited);
         // Exact nominal tag/pair layout, actual host reason and actual
         // original owned pair. No synthetic result or old hidden state.

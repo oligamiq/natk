@@ -1,0 +1,8 @@
+// Explicit fixed-two test-provider deadline authority. Both operations
+// must already be parked. The bounded duration is 0..=5000 real ms.
+// SettledExpired confirms terminal acknowledgements, NOT actual reaping.
+// Every variant owns the original pair.
+use std::task::test::TestPair;
+#[noncopy]pub enum DeadlineWait{Observed(TestPair),FastExpired(TestPair),SettledExpired(TestPair)}
+#[host(pair_wait_deadline_async)]
+pub extern async fn wait_deadline_pair(p:TestPair,duration_ms:u64,settled:bool)->DeadlineWait;

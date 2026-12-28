@@ -222,3 +222,17 @@ problem, not license to force extra frame/yield; design separate.
   observed1022, separate ordinary capability mismatch. Independent
   actual diff review found no concrete defect.
 - [x] Independent actual review/full regression/fixedpoint/push.
+
+### R24 ordinary typed deadline source
+
+- [x] RED seven exact source tests, missing explicit authority after
+  standard modules inserted; no silent fallback to legacy watchdog.
+- [x] Exact typed source authority and exclusive graph namespace, actual
+  operand order, marker command prefix vs independent guest captures,
+  actual nominal reason reconstruction and final proof/known dead strip.
+- [x] Ordinary distinct fast wrapper live owner residual and settled
+  wrapper both actual reaps before success, distinct failure and explicit
+  defensive residual transfer, all-used module separation.
+- [x] Seven focused source tests and actual CLI/raw reload fast2800B 10148,
+  settled3043B 20007. Independent actual diff review clean.
+- [x] Independent actual review/full regression/fixedpoint/push.
