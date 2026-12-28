@@ -129,13 +129,13 @@ fn closed_sync_tree(expr: &Spanned<Expr<'_>>, fuel: &mut usize, depth: usize) ->
     }
 }
 
-/// A zero-argument synchronous function's sole scalar expression. The
-/// caller has already checked and emitted the actual named call; ordinary
-/// lowering still checks and emits every independently defined callee,
-/// including its type, checked operations and optimization assertions.
-/// This is deliberately not the broader Ready interpreter.
-pub(super) fn closed_sync_function(function: &Function<'_>) -> Option<Constant> {
-    if function.is_async || !function.parameters.is_empty() {
+/// A zero-argument callable's sole scalar expression, synchronous or
+/// explicitly awaited. The caller has already checked and emitted the actual
+/// named call; ordinary lowering still checks and emits every independently
+/// defined callee, including its checked operations and optimization
+/// assertions. This is deliberately not the broader Ready interpreter.
+pub(super) fn closed_scalar_return(function: &Function<'_>, awaited: bool) -> Option<Constant> {
+    if function.is_async != awaited || !function.parameters.is_empty() {
         return None;
     }
     let result = function.result.as_ref()?;
@@ -154,6 +154,67 @@ pub(super) fn closed_sync_function(function: &Function<'_>) -> Option<Constant> 
     }
     let value = constant(expr)?;
     scalar_matches(&result.value, value).then_some(value)
+}
+
+// Outer None means closure was not established. Inner None means the
+// expression is a closed scalar tree but checked evaluation cannot produce
+// a value (e.g. division by zero). This distinction permits an unreachable
+// checked literal RHS of a short circuit without treating opaque or trapping
+// calls as closed leaves.
+fn composed_tree<'src>(
+    expr: &Spanned<Expr<'src>>,
+    lookup: &impl Fn(&'src str) -> Option<Constant>,
+    leaf: &impl Fn(&Spanned<Expr<'src>>) -> Option<Constant>,
+    fuel: &mut usize,
+    depth: usize,
+) -> Option<Option<Constant>> {
+    if *fuel == 0 || depth >= 32 {
+        return None;
+    }
+    *fuel -= 1;
+    use Constant::*;
+    match &expr.value {
+        Expr::Number(_) | Expr::Bool(_) => Some(constant(expr)),
+        Expr::Name(name) => lookup(name).map(Some),
+        Expr::Group(inner) => composed_tree(inner, lookup, leaf, fuel, depth + 1),
+        Expr::Call { .. }
+        | Expr::Unary {
+            op: UnaryOp::Await, ..
+        } => leaf(expr).map(Some),
+        Expr::Unary {
+            op: op @ (UnaryOp::Neg | UnaryOp::Not | UnaryOp::BitNot),
+            operand,
+        } => {
+            let value = composed_tree(operand, lookup, leaf, fuel, depth + 1)?;
+            Some(match (op, value) {
+                (UnaryOp::Not, Some(Bool(v))) => Some(Bool(!v)),
+                (UnaryOp::Not | UnaryOp::BitNot, Some(U64(v))) => Some(U64(!v)),
+                (UnaryOp::Neg, Some(U64(0))) => Some(U64(0)),
+                _ => None,
+            })
+        }
+        Expr::Binary { op, lhs, rhs } => {
+            let a = composed_tree(lhs, lookup, leaf, fuel, depth + 1)?;
+            // Both source operands must be closed before any newly
+            // composed short-circuit candidate is accepted.
+            let b = composed_tree(rhs, lookup, leaf, fuel, depth + 1)?;
+            Some(match (*op, a, b) {
+                (BinaryOp::And, Some(Bool(false)), _) => Some(Bool(false)),
+                (BinaryOp::Or, Some(Bool(true)), _) => Some(Bool(true)),
+                (_, Some(a), Some(b)) => checked_binary(*op, a, b),
+                _ => None,
+            })
+        }
+        _ => None,
+    }
+}
+pub(super) fn composed_constant_with<'src>(
+    expr: &Spanned<Expr<'src>>,
+    lookup: &impl Fn(&'src str) -> Option<Constant>,
+    leaf: &impl Fn(&Spanned<Expr<'src>>) -> Option<Constant>,
+) -> Option<Constant> {
+    let mut fuel = 256;
+    composed_tree(expr, lookup, leaf, &mut fuel, 0).flatten()
 }
 
 // A bounded concrete ready specialization. The user-selected async operation

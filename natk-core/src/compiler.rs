@@ -820,11 +820,20 @@ impl<'src, 'sig> Body<'src, 'sig> {
         .then_some(value)
     }
 
-    fn closed_sync_candidate(&self, node: &Spanned<Expr<'src>>) -> Option<optimization::Constant> {
+    fn closed_call_candidate(&self, node: &Spanned<Expr<'src>>) -> Option<optimization::Constant> {
+        // Only the ordinary import-free profile enables this proof. The
+        // existing broader Ready interpreter remains a separate fallback.
         if !self.allow_closed_sync_calls {
             return None;
         }
-        let Expr::Call { callee, arguments } = &ungroup(node).value else {
+        let (node, awaited) = match &ungroup(node).value {
+            Expr::Unary {
+                op: UnaryOp::Await,
+                operand,
+            } => (ungroup(operand), true),
+            _ => (ungroup(node), false),
+        };
+        let Expr::Call { callee, arguments } = &node.value else {
             return None;
         };
         if !arguments.is_empty() {
@@ -834,21 +843,30 @@ impl<'src, 'sig> Body<'src, 'sig> {
             return None;
         };
         let sig = self.signature(callee).ok()?;
-        if sig.is_async
+        if sig.is_async != awaited
             || !sig.parameters.is_empty()
             || !matches!(sig.result, ScalarType::U64 | ScalarType::Bool)
         {
             return None;
         }
         let function = self.ready_functions?.get(name)?;
-        optimization::closed_sync_function(function)
+        optimization::closed_scalar_return(function, awaited)
     }
 
     fn constant_candidate(&self, node: &Spanned<Expr<'src>>) -> Option<optimization::Constant> {
         optimization::constant_with(node, &|name| {
             self.immutable_value(self.lookup(name, node.span).ok()?)
         })
-        .or_else(|| self.closed_sync_candidate(node))
+        .or_else(|| {
+            if !self.allow_closed_sync_calls {
+                return None;
+            }
+            optimization::composed_constant_with(
+                node,
+                &|name| self.immutable_value(self.lookup(name, node.span).ok()?),
+                &|leaf| self.closed_call_candidate(leaf),
+            )
+        })
         .or_else(|| {
             if !matches!(
                 &node.value,

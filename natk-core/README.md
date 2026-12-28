@@ -2241,3 +2241,29 @@ Verified stage1/2/3 byte-identical 270520 B SHA-256
 65 successful and 32 rejected fixtures repeat across all three.
 All 454 workspace/native tests, fmt/check/strict Clippy and diff
 checks passed.
+
+Rust stage0 ordinary no-import lowering now composes the same
+strict narrow synchronous and explicitly awaited closed scalar
+leaves using a bounded evaluation (fuel 256/depth 32), preserving
+the distinction between proven closure and checked traps. Existing
+literal/immutable evaluation remains first; the existing broader
+root Ready specialization remains a separate unchanged fallback.
+The actual caller's typed/checked emission precedes the existing
+origin-trace replacement, and independently lowered callees remain
+in the module. The specialized backing/Pending paths' ordinary
+mode is false, as before. Grouped direct await syntax unsupported
+by the prior stage0 parser is not newly introduced by this pass.
+
+Actual identical Rust release CLI inputs `async fn main()->u64{
+(await a())*b()}async fn a()->u64{6}fn b()->u64{7}` give 91 B before,
+59 B after (32 B, 35.2%). The original multiplication and two
+checked branches are absent from the actual final caller, replaced
+by `i64.const 42`; both independent defined callees are preserved,
+both artifacts validate and both stock Wasmtime runs return 42.
+
+The host-backed stage0-built compiler remains bit-identical to its
+previous build (SHA-256
+b5e0b0528cfca09429f5d1490e0e6b879ec981097a2e08372efa08600dcf7b04).
+Stage1/2/3 remain the same 270520 B fixed point; 65 positive and
+32 negative fixtures repeat identically. All 458 workspace/native
+tests, fmt/check/strict Clippy and diff verification passed.
