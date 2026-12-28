@@ -2515,8 +2515,9 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
                 "Co-Drive await helper assertion requires final-artifact proof",
             );
         }
-        // An ordinary caller with two named awaits requires an actual
-        // continuation graph (Ready does not manufacture a sequential yield).
+        // Reachable mixed/non-tail named awaits need actual graph edges
+        // (Ready does not manufacture a sequential yield); retain legacy
+        // direct-only and ordinary tail-only sequential profiles.
         if host_codrive_stage::graph_stage::graph_needed(main, authority, &ready_functions) {
             let graph = host_codrive_stage::graph_stage::lower(
                 main,

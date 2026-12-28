@@ -82,36 +82,129 @@ pub(in crate::compiler) fn named_count<'src>(
         matches!(callee.value,Expr::Name(n) if n!=authority && functions.get(n).is_some_and(|f|f.is_async))
     }).count()
 }
-/// Route only genuine non-tail composition to graph; single terminal
-/// match/direct pair helper and existing named tail chain remain R11/R12.
+// Direct pair owned let-await is an actual edge, distinct from a
+// named helper that may return Ready without a physical suspension.
+fn next_direct<'a, 'src>(
+    statements: &'a [Spanned<Statement<'src>>],
+    authority: &str,
+) -> Option<AwaitBoundary<'a, 'src>> {
+    statements.iter().enumerate().find_map(|(i, s)| {
+        let Statement::Let { value, .. } = &s.value else {
+            return None;
+        };
+        let Expr::Call { callee, arguments } = &awaited_operand(value)?.value else {
+            return None;
+        };
+        matches!(callee.value,Expr::Name(n) if n==authority).then_some((
+            i,
+            callee.as_ref(),
+            arguments.as_slice(),
+        ))
+    })
+}
+// Terminal source tail-await, not a non-tail let-binding. The prefix
+// excludes a terminal explicit Return, includes all statements for a tail.
+fn tail_site<'a, 'src>(
+    statements: &'a [Spanned<Statement<'src>>],
+    tail: Option<&'a Spanned<Expr<'src>>>,
+) -> Option<AwaitBoundary<'a, 'src>> {
+    let (at, value) = if let Some(tail) = tail {
+        (statements.len(), tail)
+    } else {
+        let (last, prefix) = statements.split_last()?;
+        let Statement::Return(Some(value)) = &last.value else {
+            return None;
+        };
+        (prefix.len(), value)
+    };
+    let Expr::Call { callee, arguments } = &awaited_operand(value)?.value else {
+        return None;
+    };
+    Some((at, callee.as_ref(), arguments.as_slice()))
+}
+fn named_targets<'src>(
+    f: &Function<'src>,
+    authority: &str,
+    functions: &HashMap<&'src str, &Function<'src>>,
+) -> Vec<&'src str> {
+    let mut targets = vec![];
+    for s in &f.body.value.statements {
+        let Statement::Let { value, .. } = &s.value else {
+            continue;
+        };
+        let Some(v) = awaited_operand(value) else {
+            continue;
+        };
+        let Expr::Call { callee, .. } = &v.value else {
+            continue;
+        };
+        if let Expr::Name(n) = callee.value
+            && n != authority
+            && functions.get(n).is_some_and(|h| h.is_async)
+        {
+            targets.push(n);
+        }
+    }
+    if let Some((_, callee, _)) = tail_site(&f.body.value.statements, f.body.value.tail.as_deref())
+        && let Expr::Name(n) = callee.value
+        && n != authority
+        && functions.get(n).is_some_and(|h| h.is_async)
+    {
+        targets.push(n);
+    }
+    targets
+}
+/// Traverse actual reachable tail forwarding to detect mixed/non-tail
+/// graph need. Pure direct and pure tail-only R11/R12 remain separate.
 pub(in crate::compiler) fn graph_needed<'src>(
     root: &Function<'src>,
     authority: &str,
     functions: &HashMap<&'src str, &Function<'src>>,
 ) -> bool {
-    if named_count(&root.body.value, authority, functions) > 1 {
-        return true;
+    let mut todo = vec![root];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(f) = todo.pop() {
+        if !seen.insert(f.name.value) {
+            continue;
+        }
+        let named = named_count(&f.body.value, authority, functions);
+        let targets = named_targets(f, authority, functions);
+        let direct = next_direct(&f.body.value.statements, authority).is_some();
+        let tail_named = targets.len() > named;
+        // A supported terminal match may directly await its owned pair
+        // and then continue through another ordinary named region. This
+        // requires the same graph routing as a straight-line mixed body.
+        let mixed_terminal_arm = f.body.value.tail.is_none()
+            && f.body.value.statements.last().is_some_and(|s| {
+                let Statement::Match { arms,.. }=&s.value else { return false; };
+                arms.iter().any(|arm| {
+                    let b=&arm.value.body.value;
+                    next_direct(&b.statements, authority).is_some()
+                    && (named_count(b,authority,functions)>0
+                        || tail_site(&b.statements,b.tail.as_deref()).is_some_and(|(_,callee,_)| {
+                            matches!(callee.value,Expr::Name(n) if n!=authority && functions.get(n).is_some_and(|h|h.is_async))
+                        }))
+                })
+            });
+        if mixed_terminal_arm
+            || (f.name.value == root.name.value && named > 1)
+            || (f.name.value != root.name.value && named > 0)
+            || (direct && !targets.is_empty())
+            || (named > 0 && tail_named)
+        {
+            return true;
+        }
+        todo.extend(
+            targets
+                .into_iter()
+                .filter_map(|n| functions.get(n).copied()),
+        );
     }
-    root.body.value.statements.iter().any(|s| {
-        let Statement::Let { value, .. } = &s.value else {
-            return false;
-        };
-        let Some(v) = awaited_operand(value) else {
-            return false;
-        };
-        let Expr::Call { callee, .. } = &v.value else {
-            return false;
-        };
-        let Expr::Name(name) = callee.value else {
-            return false;
-        };
-        functions
-            .get(name)
-            .is_some_and(|f| f.is_async && named_count(&f.body.value, authority, functions) > 0)
-    })
+    false
 }
-// Count expanded named source sites on the finite acyclic source tree.
-// This is independent of physical graph edges and speculative dead-arm checks.
+// Source expansion budget includes direct pair, named let and terminal tail
+// calls; count terminal-match direct awaits too. Source recursion is
+// rejected independently of discarded tail frames and physical edge IDs.
 fn expanded_sites<'src>(
     f: &Function<'src>,
     authority: &str,
@@ -126,34 +219,65 @@ fn expanded_sites<'src>(
         );
     }
     active.push(f.name.value);
-    for s in &f.body.value.statements {
-        let Statement::Let { value, .. } = &s.value else {
-            continue;
-        };
-        let Some(v) = awaited_operand(value) else {
-            continue;
-        };
-        let Expr::Call { callee, .. } = &v.value else {
-            continue;
-        };
-        let Expr::Name(name) = callee.value else {
-            continue;
-        };
-        if name == authority {
-            continue;
+    fn visit<'src>(
+        block: &Block<'src>,
+        authority: &str,
+        functions: &HashMap<&'src str, &Function<'src>>,
+        active: &mut Vec<&'src str>,
+        total: &mut usize,
+    ) -> CResult<()> {
+        fn site<'src>(
+            expression: &Spanned<Expr<'src>>,
+            authority: &str,
+            functions: &HashMap<&'src str, &Function<'src>>,
+            active: &mut Vec<&'src str>,
+            total: &mut usize,
+        ) -> CResult<()> {
+            let Some(v) = awaited_operand(expression) else {
+                return Ok(());
+            };
+            let Expr::Call { callee, .. } = &v.value else {
+                return Ok(());
+            };
+            let Expr::Name(n) = callee.value else {
+                return Ok(());
+            };
+            let child = functions.get(n).filter(|h| h.is_async);
+            if n != authority && child.is_none() {
+                return Ok(());
+            }
+            *total += 1;
+            if *total > MAX_NAMED_SITES {
+                return fail(
+                    callee.span,
+                    "graph exceeds eight expanded source await sites",
+                );
+            }
+            if let Some(child) = child {
+                expanded_sites(child, authority, functions, active, total)?;
+            }
+            Ok(())
         }
-        let Some(child) = functions.get(name).filter(|h| h.is_async) else {
-            continue;
-        };
-        *total += 1;
-        if *total > MAX_NAMED_SITES {
-            return fail(
-                callee.span,
-                "graph exceeds eight expanded named source sites",
-            );
+        for s in &block.statements {
+            match &s.value {
+                Statement::Let { value, .. } | Statement::Return(Some(value)) => {
+                    site(value, authority, functions, active, total)?
+                }
+                Statement::Match { arms, .. } => {
+                    for arm in arms {
+                        visit(&arm.value.body.value, authority, functions, active, total)?;
+                    }
+                }
+                Statement::Block(b) => visit(&b.value, authority, functions, active, total)?,
+                _ => {}
+            }
         }
-        expanded_sites(child, authority, functions, active, total)?;
+        if let Some(tail) = block.tail.as_deref() {
+            site(tail, authority, functions, active, total)?;
+        }
+        Ok(())
     }
+    visit(&f.body.value, authority, functions, active, total)?;
     active.pop();
     Ok(())
 }
@@ -297,20 +421,39 @@ fn emit_region<'src, 'sig>(
 ) -> CResult<()> {
     graph.tick(region.span)?;
     let statements = region.statements;
-    let Some((at, callee, args)) = next_named(statements, graph) else {
+    let named = next_named(statements, graph);
+    if let Some((direct, _, _)) = next_direct(statements, graph.authority)
+        && named.as_ref().is_none_or(|(at, _, _)| direct < *at)
+    {
+        // Resume the same typed Region after actual pair await; no named
+        // helper frame is created, and FactPath resets at the real edge.
+        return split_edge(body, region, frames, graph);
+    }
+    let (at, callee, args, bind) = if let Some((at, callee, args)) = named {
+        let Statement::Let {
+            name, mutable, ty, ..
+        } = &statements[at].value
+        else {
+            unreachable!()
+        };
+        (at, callee, args, Some((name, *mutable, ty.as_ref())))
+    } else if let Some((at, callee, args)) = tail_site(statements, region.tail) {
+        // Only named tail forwarding here; direct pair tail await remains
+        // separate from this supported explicit pair let-await profile.
+        (at, callee, args, None)
+    } else {
         region_value(body, statements, region.tail, region.result, region.span)?;
         return deliver_value(body, frames, region.result, region.span, graph);
     };
-    let Statement::Let {
-        name, mutable, ty, ..
-    } = &statements[at].value
-    else {
-        unreachable!()
-    };
     let Expr::Name(helper_name) = callee.value else {
-        unreachable!()
+        return fail(callee.span, "graph tail requires direct named helper");
     };
-    let helper = graph.functions[helper_name];
+    let Some(&helper) = graph.functions.get(helper_name) else {
+        return fail(
+            callee.span,
+            "graph tail requires ordinary named async helper",
+        );
+    };
     if helper_name == "main"
         || helper_name == region.function
         || frames.iter().any(|f| f.remaining.function == helper_name)
@@ -330,8 +473,11 @@ fn emit_region<'src, 'sig>(
     if result.layout().is_empty() || result.layout().len() > 16 {
         return fail(callee.span, "graph helper requires finite result");
     }
-    if let Some(t) = ty {
+    if let Some((_, _, Some(t))) = bind {
         require_type(t.span, scalar(t, body.enums)?, result)?;
+    }
+    if bind.is_none() {
+        require_type(callee.span, result, region.result)?;
     }
     // Abstract seed only for bindings already visible before this caller
     // prefix. Unknown is deliberate across prior actual awaits/host effects.
@@ -357,7 +503,9 @@ fn emit_region<'src, 'sig>(
     if body.scopes.iter().any(|s| s.contains_key(helper_name)) {
         return fail(callee.span, "local values are not callable");
     }
-    if body.scopes.last().unwrap().contains_key(name.value) {
+    if let Some((name, _, _)) = bind
+        && body.scopes.last().unwrap().contains_key(name.value)
+    {
         return fail(name.span, "duplicate binding in same scope");
     }
     if helper.parameters.len() != args.len() {
@@ -394,16 +542,24 @@ fn emit_region<'src, 'sig>(
         params.push((&p.value.name, t, index, nominal, constant));
     }
     let mut child_frames = frames.to_vec();
-    child_frames.push(Frame {
-        scopes: std::mem::replace(&mut body.scopes, vec![HashMap::new()]),
-        remaining: Region {
-            statements: &statements[at + 1..],
-            ..region
-        },
-        name,
-        mutable: *mutable,
-        ty: result,
-    });
+    if let Some((name, mutable, _)) = bind {
+        child_frames.push(Frame {
+            scopes: std::mem::replace(&mut body.scopes, vec![HashMap::new()]),
+            remaining: Region {
+                statements: &statements[at + 1..],
+                ..region
+            },
+            name,
+            mutable,
+            ty: result,
+        });
+    } else {
+        // Tail forwarding already evaluated every argument; the current
+        // lexical frame must retain no unconsumed owner. Existing outer
+        // frames are not part of its lookup and survive unchanged.
+        body.no_live_owned(callee.span)?;
+        body.scopes = vec![HashMap::new()];
+    }
     let helper_region = Region {
         function: helper.name.value,
         statements: &helper.body.value.statements,
@@ -432,12 +588,13 @@ fn emit_region<'src, 'sig>(
         )?;
     }
     body.scopes.push(HashMap::new());
-    if next_named(helper_region.statements, graph).is_some() {
-        // This is a genuine non-tail nested source call. The current
-        // frame remains detached until this entire helper returns.
+    if next_named(helper_region.statements, graph).is_some()
+        || next_direct(helper_region.statements, graph.authority).is_some()
+        || tail_site(helper_region.statements, helper_region.tail).is_some()
+    {
+        // Choose the next direct/named site in lexical order, or terminal
+        // by-value tail forward, without a fake return or extra caller frame.
         emit_region(body, helper_region, &child_frames, Some(path), graph)?;
-    } else if boundary(&helper.body.value, graph.authority).is_some() {
-        split_edge(body, &helper.body, result, &child_frames, graph)?;
     } else {
         let (last, initial) =
             helper
@@ -565,7 +722,18 @@ fn emit_region<'src, 'sig>(
                 }
                 pending = true;
                 if reachable {
-                    split_edge(body, &arm.body, result, &child_frames, graph)?;
+                    split_edge(
+                        body,
+                        Region {
+                            function: helper.name.value,
+                            statements: &arm.body.value.statements,
+                            tail: arm.body.value.tail.as_deref(),
+                            result,
+                            span: arm.body.span,
+                        },
+                        &child_frames,
+                        graph,
+                    )?;
                 } else {
                     // Independent source obligations still run in the dead
                     // await arm and its hypothetical resumed caller. Never
@@ -579,7 +747,18 @@ fn emit_region<'src, 'sig>(
                         validate_only: true,
                         expansions: graph.expansions,
                     };
-                    split_edge(body, &arm.body, result, &child_frames, &mut scratch)?;
+                    split_edge(
+                        body,
+                        Region {
+                            function: helper.name.value,
+                            statements: &arm.body.value.statements,
+                            tail: arm.body.value.tail.as_deref(),
+                            result,
+                            span: arm.body.span,
+                        },
+                        &child_frames,
+                        &mut scratch,
+                    )?;
                     graph.expansions = scratch.expansions;
                     graph.used.extend(scratch.used);
                 }
@@ -693,25 +872,25 @@ fn deliver_at<'src, 'sig>(
 }
 fn split_edge<'src, 'sig>(
     start: &mut Body<'src, 'sig>,
-    block: &Spanned<Block<'src>>,
-    current_result: ScalarType,
+    region: Region<'sig, 'src>,
     frames: &[Frame<'sig, 'src>],
     graph: &mut Graph<'src, 'sig>,
 ) -> CResult<()> {
-    graph.tick(block.span)?;
+    graph.tick(region.span)?;
     let signatures = start.signatures;
     let wait = &signatures[graph.authority];
-    let (at, callee, args) = boundary(&block.value, graph.authority).ok_or_else(|| Diagnostic {
-        phase: Phase::Type,
-        span: block.span,
-        message: "graph helper requires owned pair await".into(),
-    })?;
+    let (at, callee, args) =
+        next_direct(region.statements, graph.authority).ok_or_else(|| Diagnostic {
+            phase: Phase::Type,
+            span: region.span,
+            message: "graph requires direct owned pair await".into(),
+        })?;
     let [arg] = args else {
-        return fail(block.span, "pair await requires one owner");
+        return fail(region.span, "pair await requires one owner");
     };
     let Statement::Let {
         mutable, name, ty, ..
-    } = &block.value.statements[at].value
+    } = &region.statements[at].value
     else {
         unreachable!()
     };
@@ -719,7 +898,7 @@ fn split_edge<'src, 'sig>(
     if let Some(t) = ty {
         require_type(t.span, scalar(t, start.enums)?, pair)?;
     }
-    prefix(start, &block.value.statements[..at])?;
+    prefix(start, &region.statements[..at])?;
     if start.signature(callee)?.index != wait.index {
         return fail(callee.span, "graph pair authority resolution mismatch");
     }
@@ -736,8 +915,8 @@ fn split_edge<'src, 'sig>(
     {
         return fail(arg.span, "unsupported early result in graph await prefix");
     }
-    let suffix = &block.value.statements[at + 1..];
-    let mut callee_live = liveness::suffix_live(suffix, block.value.tail.as_deref())?;
+    let suffix = &region.statements[at + 1..];
+    let mut callee_live = liveness::suffix_live(suffix, region.tail)?;
     callee_live.remove(name.value);
     // Frames are separate source lexical environments; never union their
     // suffix demands by spelling. Each frame's own future result binding
@@ -786,7 +965,7 @@ fn split_edge<'src, 'sig>(
     });
     start.push(I::Call(edge_sentinel(edge)));
     start.push(I::Return);
-    let mut resume = Body::new(start.signatures, start.enums, Some(current_result));
+    let mut resume = Body::new(start.signatures, start.enums, Some(region.result));
     resume.params = 1 + lanes.len() as u32;
     resume.ready_functions = start.ready_functions;
     resume.folded_scalars = Some(HashMap::new());
@@ -822,14 +1001,19 @@ fn split_edge<'src, 'sig>(
             borrowed: None,
         },
     )?;
-    region_value(
+    // Actual source pair await completed. Resume the *same* typed lexical
+    // region, allowing a following named/direct await or terminal tail
+    // forward. No old pre-await abstract FactPath survives this boundary.
+    emit_region(
         &mut resume,
-        suffix,
-        block.value.tail.as_deref(),
-        current_result,
-        block.span,
+        Region {
+            statements: suffix,
+            ..region
+        },
+        &restored,
+        None,
+        graph,
     )?;
-    deliver_value(&mut resume, &restored, current_result, block.span, graph)?;
     graph.edges[edge].body = Some(resume.finish());
     let enums = start.enums;
     for scope in &mut start.scopes {

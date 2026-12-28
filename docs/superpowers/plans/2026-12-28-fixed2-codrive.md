@@ -115,3 +115,17 @@ problem, not license to force extra frame/yield; design separate.
   nested compile-known Ready 2725B no graph, dynamic2988B actual wait;
   single helper with two selects and root Carry3791B actual two resumes.
 - [x] Independent audit, full regression, exact native fixedpoint and push.
+
+### R16 mixed direct/named region and tail forwarding
+
+- [x] RED direct+nested named and reachable tail-forward mixed source.
+- [x] Earliest actual lexical direct/named boundary restores same typed
+  region, exact ancestor captures; ordinary tail-forward exact result and
+  owner discharge, no artificial frame/yield; bounded dispatch preserving
+  legacy direct/tail-only profiles and actual finite pre-await facts.
+- [x] Focused lib/raw/source and strict clippy; old intentional R11 non-tail
+  refusal replaced with equivalent positive linked-module graph regression.
+- [x] Independent review, full regression, exact native fixedpoint and push.
+- [x] Independent review identified false-negative dispatch for supported
+  terminal match Pending arm followed by ordinary named tail suffix; RED
+  then exact graph selection fix, dynamic two waits / known zero graph.

@@ -2850,3 +2850,46 @@ second Pending result2131 with one actual registration/resume. Invalid
 root owner drop and recursive named calls reject. Common Ready join's
 actual Right nominal discriminant (Other) also survives a later suspension,
 with distinct consumer result12176 instead of invented Left/Finished.
+
+### Mixed direct and named awaits, ordinary tail forwarding
+
+R16 extends the same bounded explicit graph to mixed direct owned-pair
+let-await and named ordinary let-await in lexical order, including inside
+nested helpers. An explicit direct pair await really suspends through the
+exact graph marker; its continuation restores the same typed source region
+and all detached lexical ancestors, then may execute another direct or
+named await. Reset finite facts at every actual delivered await; named
+Ready still does not manufacture a stage. Terminal ordinary `return await
+helper(args)` and tail await can forward into a non-tail/mixed graph: evaluate
+real by-value args in order, require exact current result type and discharge
+all current owned values by moves/settlement, discard only that tail scope,
+keep every real non-tail ancestor, and emit no extra caller frame or yield.
+Finite pre-await argument facts propagate through uninterrupted tail calls.
+Reachable tail chains are traversed to select graph lowering only when
+necessary, preserving legacy R11 pure tail and R12 pure direct profiles.
+Expanded source-site bound includes actual direct, named and tail sites
+(up to eight) with cycle/depth/expansion and eight emitted-edge constraints.
+
+Actual direct→named graph3059B; second runtime Ready result2108, one
+registration/resume/stop and two settled; second Pending result2119 with
+two registrations/resumes/stop and four settled. Named→direct graph3219B
+when first runtime Ready, result2119 one actual registration/resume;
+first Pending3211B actual two resumes, same result. Root→tail bridge→mixed
+direct await→tail helper→ordinary standard select2 graph3149B, root mutable
+bias survives; second Ready result2115/one actual resume, both Pending
+result2126/two actual resumes. Source/raw agree; annotation bytes identical,
+final graph guest-state proof Retained from exact live boundaries. The old
+R11 non-tail wrapper refusal is now replaced by real positive cross-module
+known Ready result1042/no graph and dynamic result1099/one actual resume;
+cycle/unused/dropped-owner checks remain. General asynchronous arbitrary
+branch/loop control and production/native/WASI graph capability still
+require explicit implementation rather than inferred support.
+
+The supported terminal selection helper's Pending arm may also directly
+await its pair then forward into an ordinary named suffix. Reachable mixed
+arm dispatch selects graph lowering rather than incorrectly rejecting the
+helper as a legacy tail chain. The actual two-suspension branch returns2126
+(two registrations/resumes, four settled); compile-known cold Ready removes
+that entire arm's graph after checking its source, returns1049 with zero
+registration/resume and hard state proofs Verified. No arbitrary branch
+shape is admitted by this targeted expansion.
