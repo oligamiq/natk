@@ -5935,16 +5935,230 @@ fn selfhost_codrive_standard_async_select2_match_scope_and_owner_errors_reject()
         assert!(bytes.is_none());
     }
     for bad in [
-        source.replace("let selected:SelectStep=await choose_selection(p);","let selected:TestPair=await choose_selection(p);"),
-        source.replace("settle_selection(selected)+finish_bucket(w)+adjust(saved,flag)","settle_selection(selected)+adjust(saved,flag)"),
-        source.replace("settle_selection(selected)+finish_bucket(w)+adjust(saved,flag)","settle_pair(p)+finish_bucket(w)+adjust(saved,flag)"),
-        source.replace("let selected:SelectStep=await choose_selection(p);","let choose_selection:u64=9;let selected:SelectStep=await choose_selection(p);"),
-        // New match profile's compile-time static guard compaction is a
-        // separate future slice; it must fail closed rather than fake it.
-        source.replace("let selected:SelectStep=await choose_selection(p);","if true{return settle_pair(p)+finish_bucket(w);}let selected:SelectStep=await choose_selection(p);"),
-    ]{
-        assert_ne!(bad,source);
-        let(status,bytes)=output(&c,framed(&bad,&r37b_modules(R30_STD_SELECT,R37B_SELECT_ASYNC)));
-        assert_ne!(status,Value::U64(0),"{bad}");assert!(bytes.is_none());
+        source.replace(
+            "let selected:SelectStep=await choose_selection(p);",
+            "let selected:TestPair=await choose_selection(p);",
+        ),
+        source.replace(
+            "settle_selection(selected)+finish_bucket(w)+adjust(saved,flag)",
+            "settle_selection(selected)+adjust(saved,flag)",
+        ),
+        source.replace(
+            "settle_selection(selected)+finish_bucket(w)+adjust(saved,flag)",
+            "settle_pair(p)+finish_bucket(w)+adjust(saved,flag)",
+        ),
+        source.replace(
+            "let selected:SelectStep=await choose_selection(p);",
+            "let choose_selection:u64=9;let selected:SelectStep=await choose_selection(p);",
+        ),
+    ] {
+        assert_ne!(bad, source);
+        let (status, bytes) = output(
+            &c,
+            framed(&bad, &r37b_modules(R30_STD_SELECT, R37B_SELECT_ASYNC)),
+        );
+        assert_ne!(status, Value::U64(0), "{bad}");
+        assert!(bytes.is_none());
+    }
+}
+// R38 static-known terminal root guard before actual standard Match wrapper.
+// Append after R37b. Remove only R37b's formerly unsupported static-known
+// guard negative (see target/r38-remove-old-static-negative.patch).
+fn r38_match_source(left: bool, right: bool, gate: &str, mutable: bool) -> String {
+    let source = r37b_source(left, right)
+        // Explicit real prefix preparation belongs to this source guard,
+        // not a compiler inference and not the dead standard wrapper.
+        .replace(
+            "let mask:u64=observe_pair(&mut p);",
+            "park_pair(&mut p);let mask:u64=observe_pair(&mut p);",
+        );
+    let number = if mutable {
+        "let mut gate_value:u64"
+    } else {
+        "let gate_value:u64"
+    };
+    source.replace("let selected:SelectStep=await choose_selection(p);",
+        &format!("{number}=2+3;let terminal:bool={gate};if terminal{{return settle_pair(p)+finish_bucket(w)+gate_value;}}let selected:SelectStep=await choose_selection(p);"))
+}
+#[test]
+fn selfhost_codrive_static_standard_match_strips_actual_graph_and_shared_body() {
+    let c = compiler();
+    let modules = r37b_modules(R30_STD_SELECT, R37B_SELECT_ASYNC);
+    let source = r38_match_source(false, true, "gate_value==5", false);
+    let a = r34_ordinary(&c, &source, &modules, true);
+    let baseline = a.wasm().to_vec();
+    let (v, r) = natk_core::execute_with_codrive_report(&a, 1_000_000).unwrap();
+    assert_eq!(v, Value::U64(1047));
+    assert_eq!(
+        (
+            r.ready,
+            r.pending,
+            r.workers_started,
+            r.registrations,
+            r.guest_start_returns,
+            r.guest_resume_calls
+        ),
+        (1, 0, 0, 0, 0, 0)
+    );
+
+    // Same actual source/module inventory, known-false guard retains a
+    // physical marker and shared suffix plus resume. Static omission is
+    // precisely one import/type + two synthetic defined bodies/types.
+    let dynamic = r38_match_source(true, true, "gate_value==6", false);
+    let live = r37b_publish(&c, &dynamic, R30_STD_SELECT, R37B_SELECT_ASYNC);
+    let static_counts = r36_type_counts(&baseline);
+    let dynamic_counts = r36_type_counts(live.wasm());
+    assert_eq!((static_counts.0 + 3, static_counts.1 + 2), dynamic_counts);
+    r33_wakes(&live, 1049, 1106);
+
+    // Real source authority does not imply actual host Ready: with both
+    // pending children, terminal guard starts and explicitly stops/reaps
+    // both without a host wait or physical continuation.
+    let pending = r38_match_source(true, true, "gate_value==5", false);
+    let a = r34_ordinary(&c, &pending, &modules, true);
+    let (v, r) = natk_core::execute_with_codrive_report(&a, 1_000_000).unwrap();
+    assert_eq!(v, Value::U64(2005));
+    assert_eq!(
+        (
+            r.pending,
+            r.workers_started,
+            r.registrations,
+            r.stop_requests,
+            r.resumes,
+            r.settled,
+            r.guest_start_returns,
+            r.guest_resume_calls
+        ),
+        (2, 2, 0, 2, 2, 2, 0, 0)
+    );
+
+    let hard = "#[require(async_save,async_restore,async_state_transition)]";
+    let annotated = r35_annotate(&source, hard);
+    let (status, bytes, rows) = r35_diag(&c, &annotated, &modules);
+    assert_eq!(status, Value::U64(0));
+    assert!(rows.is_none());
+    assert_eq!(bytes.unwrap(), baseline);
+    let expect = "#[expect(no_alloc,no_suspend,async_save,async_restore,async_state_transition)]";
+    let annotated = r35_annotate(&source, expect);
+    let (status, bytes, rows) = r35_diag(&c, &annotated, &modules);
+    assert_eq!(status, Value::U64(0));
+    assert_eq!(bytes.unwrap(), baseline);
+    assert_eq!(
+        rows.unwrap(),
+        r35_rows(&annotated, &modules, &[(expect, &[(4, 107), (8, 107)])])
+    );
+    r35_reject(
+        &c,
+        &r35_annotate(&source, "#[require(no_suspend)]"),
+        &modules,
+        Some(107),
+    );
+}
+#[test]
+fn selfhost_codrive_static_standard_match_checks_entire_dead_wrapper_and_caller() {
+    let c = compiler();
+    let source = r38_match_source(false, true, "gate_value==5", false);
+    for bad in [
+        R37B_SELECT_ASYNC.replace(
+            "SelectStep::Refused(p)=>{return SelectStep::Refused(p);},",
+            "",
+        ),
+        R37B_SELECT_ASYNC.replace(
+            "SelectStep::Refused(p)=>{return SelectStep::Refused(p);},",
+            "SelectStep::Left(w)=>{return SelectStep::Left(w);},",
+        ),
+        R37B_SELECT_ASYNC.replace(
+            "SelectStep::Left(w)=>{return SelectStep::Left(w);},",
+            "SelectStep::Left(w)=>{return SelectStep::Refused(p);},",
+        ),
+        R37B_SELECT_ASYNC.replace(
+            "SelectStep::Refused(p)=>{return SelectStep::Refused(p);},",
+            "SelectStep::Refused(p)=>{return SelectStep::Left(p);},",
+        ),
+        R37B_SELECT_ASYNC.replace(
+            "let mut pair:TestPair=await wait_owned_pair(p);",
+            "let n:u64=7;let mut pair:TestPair=await wait_owned_pair(p);",
+        ),
+        R37B_SELECT_ASYNC.replace("await wait_owned_pair(p)", "await unknown(p)"),
+        R37B_SELECT_ASYNC.replace(
+            "return choose_observed(pair,mask);",
+            "return choose_observed(pair,saved);",
+        ),
+        R37B_SELECT_ASYNC.replace(
+            "return choose_observed(pair,mask);",
+            "let other:TestPair=await wait_owned_pair(pair);return choose_observed(other,mask);",
+        ),
+    ] {
+        assert_ne!(bad, R37B_SELECT_ASYNC);
+        r35_reject(&c, &source, &r37b_modules(R30_STD_SELECT, &bad), None);
+    }
+    let modules = r37b_modules(R30_STD_SELECT, R37B_SELECT_ASYNC);
+    for bad in [
+        source.replace(
+            "let selected:SelectStep=await choose_selection(p);",
+            "let selected:TestPair=await choose_selection(p);",
+        ),
+        source.replace(
+            "return settle_selection(selected)+finish_bucket(w)+adjust(saved,flag);",
+            "return settle_selection(selected)+adjust(saved,flag);",
+        ),
+        source.replace(
+            "return settle_selection(selected)+finish_bucket(w)+adjust(saved,flag);",
+            "return settle_pair(p)+finish_bucket(w)+adjust(saved,flag);",
+        ),
+        source.replace("adjust(saved,flag);", "adjust(saved,7);"),
+        source.replace(
+            "return settle_pair(p)+finish_bucket(w)+gate_value;",
+            "return settle_pair(p)+gate_value;",
+        ),
+        source.replace(
+            "let selected:SelectStep=await choose_selection(p);",
+            "let choose_selection:u64=9;let selected:SelectStep=await choose_selection(p);",
+        ),
+    ] {
+        assert_ne!(bad, source);
+        r35_reject(&c, &bad, &modules, None);
+    }
+}
+
+#[test]
+fn selfhost_codrive_static_standard_match_unknown_guards_keep_actual_graph_and_retained_proof() {
+    let c = compiler();
+    let modules = r37b_modules(R30_STD_SELECT, R37B_SELECT_ASYNC);
+    let attr = "#[expect(async_save,async_restore,async_state_transition,no_suspend,no_alloc)]";
+    for source in [
+        r38_match_source(false, true, "gate_value==5", true), // mutable => Unknown
+        r38_match_source(false, true, "mask!=0", false),      // actual opaque host observation
+    ] {
+        let a = r37b_publish(&c, &source, R30_STD_SELECT, R37B_SELECT_ASYNC);
+        let (v, r) = natk_core::execute_with_codrive_wake(
+            &a,
+            1_000_000,
+            natk_core::codrive::TestWake::Right,
+        )
+        .unwrap();
+        assert_eq!(v, Value::U64(1047));
+        assert_eq!(
+            (r.registrations, r.guest_start_returns, r.guest_resume_calls),
+            (0, 1, 0)
+        );
+        let annotated = r35_annotate(&source, attr);
+        let (status, bytes, rows) = r35_diag(&c, &annotated, &modules);
+        assert_eq!(status, Value::U64(0));
+        assert_eq!(bytes.unwrap().as_slice(), a.wasm());
+        assert_eq!(
+            rows.unwrap(),
+            r35_rows(
+                &annotated,
+                &modules,
+                &[(attr, &[(4, 107), (8, 106), (16, 106), (32, 106), (64, 106)])]
+            )
+        );
+        r35_reject(
+            &c,
+            &r35_annotate(&source, "#[require(async_state_transition)]"),
+            &modules,
+            Some(106),
+        );
     }
 }

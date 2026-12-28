@@ -3627,3 +3627,18 @@ same suffix; stage0 actual source oracle agrees. Dynamic graph retained
 because actual host readiness remains opaque. Invalid scopes, match arms,
 roles, captures, and lost/stale owners reject before publication. Static
 named Match guard elimination and generalized graph still separate.
+
+### Static terminal guard removes actual standard Match graph (R38)
+
+The uncompacted actual standard async wrapper Match and shared caller
+suffix are fully checked before an earlier strictly proven terminal
+root guard selects the retained ordinary body. Compiler scratch ranges
+and all source/actual generated call indices remain validated; the
+physical final artifact omits the authority import/type, source wrapper,
+synthetic shared suffix, and resume/export. Actual independently verified
+ordinary2723 B, cold explicit settlement1047 and both pending explicit
+stop/ack/reap2005. Guest state proof Verified from final bytes;
+no_suspend/no_alloc remain Unknown for opaque host work. Known-false,
+mutable, and opaque guards retain graph3048/3053/3055 B marker4 even
+when a runtime input is cold Ready. Invalid dead match/caller scopes,
+owners and authority still reject before publishing.

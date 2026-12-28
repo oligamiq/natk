@@ -1565,9 +1565,17 @@ fn emit_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&
     if graph.code!=0{return pack_status(200+graph.code,graph.start,graph.end);}
     let last_decl:u64=length(&decls);let last_code:u64=length(&code);
     let static_ready:bool=graph.end!=0;
-    let shared:bool=graph.wrapper!=missing()&&!static_ready;
+    // The nominal match preparation always source-checks its complete
+    // shared caller suffix, even when a strict earlier root terminal guard
+    // removes that suffix and every graph stage from the physical artifact.
+    let mut prepared_shared:bool=false;
+    if graph.wrapper!=missing(){
+        let result:u64=record_field(&sigs,graph.wrapper,5);
+        prepared_shared=!static_ready||type_lanes(&layout,result)==2;
+    }
+    let shared:bool=prepared_shared&&!static_ready;
     let mut suffix_decl:u64=last_decl;let mut suffix_code:u64=last_code;
-    if shared{
+    if prepared_shared{
         // Exact compile-time split metadata produced only after source
         // ownership checks and detached frame restoration.
         if length(&states)!=2{return 102;}
@@ -1584,9 +1592,11 @@ fn emit_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&
         skip=1;
         // Check even dead source scratch for an additional physical call
         // to the eliminated wrapper, without changing any original index.
-        if shared{
-            // Only generated physical root/resume can call the logical
-            // synthetic continuation at original callable_count.
+        if prepared_shared{
+            // Only generated root/resume scratch can call the logical
+            // synthetic continuation at original callable_count. Check
+            // the complete dead scratch too; retain only the earlier
+            // ordinary cut when static_ready.
             if !check_graph_no_call(&mut code,0,suffix_code,wrapper_index,count+1)||!check_graph_no_call(&mut code,suffix_code,last_code,wrapper_index,count){return 102;}
         }else if !check_graph_no_call(&mut code,0,last_code,wrapper_index,count){return 102;}
     }

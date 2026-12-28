@@ -459,3 +459,16 @@ problem, not license to force extra frame/yield; design separate.
   independent raw exact shared suffix; all invalid scope/owner tests.
   Independent actual review and strict focused Clippy clean.
 - [x] Independent actual review/full regression/exact native fixedpoint/push.
+
+### R38 static actual standard Match graph elimination
+
+- [x] Actual RED one static positive rejected, dead source and dynamic
+  proof negative groups already pass.
+- [x] Fully check source matches and shared caller suffix before actual
+  earlier terminal guard strips authority/wrapper/shared/resume; validate
+  all scratch generated and source call ranges independently.
+- [x] Actual GREEN6 incl R37b three regressions; ordinary2723B cold1047,
+  real pending stop/ack/reap2005, state proof, dynamic graph3048/3053/3055B
+  retained with opaque guards; all invalid dead scopes/owners rejected.
+  Independent actual review and strict focused Clippy clean.
+- [x] Independent actual review/full regression/exact native fixedpoint/push.
