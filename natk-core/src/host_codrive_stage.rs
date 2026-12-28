@@ -145,7 +145,8 @@ fn split<'src, 'sig>(
         if wanted.is_empty() {
             continue;
         }
-        if !b.mutable
+        if !start.noncopy(b.ty)
+            && !b.mutable
             && let Some(value) = start
                 .folded_scalars
                 .as_ref()
@@ -182,6 +183,14 @@ fn split<'src, 'sig>(
         }) {
             b.index = first;
         } else {
+            // An owned tuple may never be synthesized from partial lanes or
+            // zero/default locals. This also enforces derived task sums.
+            if start.live_owned(&b) {
+                return fail(
+                    arg.span,
+                    "Co-Drive live owner lacks full exact continuation capture",
+                );
+            }
             b.index = resume.fresh_local(b.ty);
             if let Some(value) = rematerialize.get(&old) {
                 match *value {
@@ -695,7 +704,8 @@ fn capture_frame<'src>(
         if wanted.is_empty() {
             continue;
         }
-        if !b.mutable
+        if !start.noncopy(b.ty)
+            && !b.mutable
             && let Some(value) = start
                 .folded_scalars
                 .as_ref()
@@ -727,7 +737,8 @@ fn restore_frame<'src>(
     bindings: Vec<FrameBinding<'src>>,
     captures: &HashMap<u32, u32>,
     remat: &HashMap<u32, optimization::Constant>,
-) -> Scopes<'src> {
+    span: Span,
+) -> CResult<Scopes<'src>> {
     let mut scopes = vec![HashMap::new(); depth];
     for (level, n, mut b, _) in bindings {
         let old = b.index;
@@ -737,6 +748,14 @@ fn restore_frame<'src>(
         }) {
             b.index = first;
         } else {
+            // An owned tuple may never be synthesized from partial lanes or
+            // zero/default locals. This also enforces derived task sums.
+            if start.live_owned(&b) {
+                return fail(
+                    span,
+                    "Co-Drive live owner lacks full exact continuation capture",
+                );
+            }
             b.index = resume.fresh_local(b.ty);
             if let Some(value) = remat.get(&old) {
                 match *value {
@@ -767,7 +786,7 @@ fn restore_frame<'src>(
         }
         scopes[level].insert(n, b);
     }
-    scopes
+    Ok(scopes)
 }
 fn split_composed<'src, 'sig>(
     start: &mut Body<'src, 'sig>,
@@ -864,7 +883,8 @@ fn split_composed<'src, 'sig>(
         caller_bindings,
         &captures,
         &remat,
-    );
+        arg.span,
+    )?;
     let callee_scopes = restore_frame(
         &mut resume,
         start,
@@ -872,7 +892,8 @@ fn split_composed<'src, 'sig>(
         callee_bindings,
         &captures,
         &remat,
-    );
+        arg.span,
+    )?;
     resume.scopes = callee_scopes;
     resume.bind(
         name,

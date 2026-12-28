@@ -1295,7 +1295,8 @@ fn split_edge<'src, 'sig>(
             bindings,
             &captures,
             &remat,
-        );
+            arg.span,
+        )?;
         restored.push(frame);
     }
     resume.scopes = restore_frame(
@@ -1305,7 +1306,8 @@ fn split_edge<'src, 'sig>(
         callee_bindings,
         &captures,
         &remat,
-    );
+        arg.span,
+    )?;
     resume.bind(
         name,
         Binding {
@@ -1334,7 +1336,8 @@ fn split_edge<'src, 'sig>(
     for scope in &mut start.scopes {
         for b in scope.values_mut() {
             if b.borrowed.is_none()
-                && (matches!(b.ty, ScalarType::Resource(_))
+                && (task_obligation(b.ty, enums)
+                    || matches!(b.ty, ScalarType::Resource(_))
                     || b.ty.enum_id().is_some_and(|id| enums[id as usize].noncopy))
             {
                 b.moved = true;

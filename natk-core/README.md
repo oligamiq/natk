@@ -3266,3 +3266,41 @@ checks remain separate. Actual stage1 rejects the six loss shapes without
 artifact and publishes/executably evaluates five legal control paths.
 This is parity for the supported pure nominal expression subset only;
 Co-Drive native task graph and structural MustSettle remain separate.
+
+### Bounded nested nominal task obligations (R26)
+
+The stage0 memoryless source compiler now admits acyclic nested explicitly
+nonCopy sum payloads, including root wrappers around imported standard
+`FastDeadline` / `SettledDeadline` types. Nominal dependencies are resolved
+in stable acyclic order before layout; forward/imported dependencies are
+supported, cycles rejected, exact maximum 16 lanes (one tag plus <=15
+payload). Nested wide owners presently transfer by value only; ordinary
+wide borrowed roundtrips, nonCopy products and nonCopy Try remain outside
+this slice. Existing Copy product and scalar rules are unchanged.
+
+A separate internal conservative `MayTaskSettle` property is derived only
+from the exact validated Co-Drive task roles (operation, pair, winner),
+not names or all nonCopy values. It propagates recursively across actual
+nominal payload types. Mixed unit/Copy/owned variants remain explicit:
+matching a unit variant fabricates no task, matching an owner transfers
+the actual full owner. Normal scope/return/moved/discard/overwrite/join
+and in-flight early-return checks retain task obligation diagnostics.
+Stop request or terminal acknowledgement alone does not consume residual;
+ordinary transfer, explicit matching and actual permit/reaping remain
+required. Different valid custom role names work; unrelated pure nonCopy
+values keep ordinary diagnostics.
+
+Owner frames never rematerialize from scalar constants or restore a live
+owner from partial/missing lanes. Actual nested pure and task-bearing
+nominal layouts, task residual error transfer, Pair/Winner loser transfer,
+imported fast/settled deadline nested result, exact frame and negative
+ownership paths tested. A capacity-safe graph carries all three lanes of
+a nested may-task wrapper whose actual variant is Empty: the actual pair
+is unwrapped before protected wait and rewrapped after actual resume.
+No third worker is fabricated (fixed-two capacity). Actual CLI nested
+worker error residual 2095 B / 10042, one worker/reap/zero stop; parent
+return with exact16 guest captures 2612 B / 2078, actual two worker
+stops/acks/reaps and one guest resume. This is bounded structural task
+obligation support, not general TaskHandle/Future, nonCopy Try, partial
+moves, production providers, or native Co-Drive/WASI graph parity. Native
+bootstrap still needs a separate nested layout port.

@@ -4901,3 +4901,531 @@ fn source_deadline_rejects_invalid_owner_paths_or_exact_host_signature() {
         assert!(compile(&bad).is_err());
     }
 }
+// R26 nested nonCopy nominal/actual task-obligation acceptance drafts.
+// Append to codrive_source.rs; reuse verified ABI and R24_COMMON fixtures.
+const R26_PURE: &str = r#"
+#[noncopy]enum Inner{Held(u64),Empty}
+#[noncopy]enum Outer{Layer(Inner),Error(u64)}
+fn wrap(i:Inner)->Outer{return Outer::Layer(i);}
+fn take_inner(i:Inner)->u64{match i{Inner::Held(n)=>{return n;},Inner::Empty=>{return 7;},}}
+fn extract(o:Outer)->u64{match o{Outer::Layer(i)=>{return take_inner(i);},Outer::Error(n)=>{return n+100;},}}
+fn main()->u64{let x:Outer=wrap(Inner::Held(42));return extract(x);}
+"#;
+#[test]
+fn nested_noncopy_nominal_values_preserve_actual_inner_tag_and_payload() {
+    for (value, want) in [
+        ("wrap(Inner::Held(42))", 42),
+        ("wrap(Inner::Empty)", 7),
+        ("Outer::Error(9)", 109),
+    ] {
+        let source = R26_PURE.replace("wrap(Inner::Held(42))", value);
+        let a = compile(&source).unwrap();
+        assert_eq!(execute(&a, 100_000).unwrap(), Value::U64(want));
+        let raw = load_bootstrap_artifact(a.wasm().to_vec()).unwrap();
+        assert_eq!(execute(&raw, 100_000).unwrap(), Value::U64(want));
+    }
+    for bad in [
+        R26_PURE.replace("#[noncopy]enum Outer", "enum Outer"),
+        R26_PURE.replace("#[noncopy]enum Inner", "enum Inner"),
+        R26_PURE.replace("return extract(x);", "let y:Outer=x;return extract(x);"),
+        R26_PURE.replace("return extract(x);", "return 0;"),
+        R26_PURE.replace("Outer::Error(n)=>{return n+100;},", ""),
+        R26_PURE.replace(
+            "enum Outer{Layer(Inner),Error(u64)}",
+            "#[try(Layer,Error)]enum Outer{Layer(Inner),Error(u64)}",
+        ),
+    ] {
+        assert_ne!(bad, R26_PURE);
+        assert!(compile(&bad).is_err());
+    }
+    assert!(
+        compile("#[noncopy]enum SelfOwned{Next(SelfOwned),Empty}fn main()->u64{return 0;}")
+            .is_err()
+    );
+    assert!(compile("#[noncopy]enum A{Next(B),Empty}#[noncopy]enum B{Next(A),Empty}fn main()->u64{return 0;}").is_err());
+    assert!(compile("#[noncopy]enum I{Held(u64)}#[noncopy]enum O{Nested(I)}fn main()->u64{let o:O=O::Nested(I::Held(42));return o.payload;}").is_err());
+}
+#[test]
+fn nested_nominal_width_boundary_exact_sixteen_lanes_and_overflow_rejected() {
+    fn source(depth: usize) -> String {
+        let mut source="#[noncopy]enum E0{Held(u64),Empty}fn take0(x:E0)->u64{match x{E0::Held(n)=>{return n;},E0::Empty=>{return 0;},}}".to_owned();
+        let mut value = "E0::Held(42)".to_owned();
+        for i in 1..=depth {
+            source.push_str(&format!("#[noncopy]enum E{i}{{Layer(E{}),Empty}}fn take{i}(x:E{i})->u64{{match x{{E{i}::Layer(v)=>{{return take{}(v);}},E{i}::Empty=>{{return 0;}},}}}}",i-1,i-1));
+            value = format!("E{i}::Layer({value})");
+        }
+        source.push_str(&format!(
+            "fn main()->u64{{let nested:E{depth}={value};return take{depth}(nested);}}"
+        ));
+        source
+    }
+    // E0 is two lanes; fourteen additional tags yield exactly sixteen.
+    let a = compile(&source(14)).unwrap();
+    assert_eq!(execute(&a, 1_000_000).unwrap(), Value::U64(42));
+    let mut max_params = 0usize;
+    for payload in Parser::new(0).parse_all(a.wasm()) {
+        if let Payload::TypeSection(s) = payload.unwrap() {
+            for ty in s.into_iter_err_on_gc_types() {
+                max_params = max_params.max(ty.unwrap().params().len());
+            }
+        }
+    }
+    assert_eq!(max_params, 16);
+    assert!(compile(&source(15)).is_err());
+}
+const R26_OP: &str = r#"
+use std::task::test::advance;
+use std::task::test::observe;
+use std::task::test::test_release;
+use std::task::test::stop;
+use std::task::test::test_terminal;
+#[try(Good,Bad)]enum ScalarError{Good(u64),Bad(u64)}
+#[noncopy]enum TaskInner{Pending(TestOp),Empty}
+#[noncopy]enum TaskOuter{Done(u64),Residual(TaskInner)}
+fn fail_scalar()->ScalarError{return ScalarError::Bad(9);}
+fn stop_op(o:TestOp)->u64{let mut o:TestOp=o;stop(&mut o);test_terminal(&mut o);observe(&mut o);return result_code(take(o));}
+fn route(o:TestOp,flag:bool)->TaskOuter{
+    if flag{return TaskOuter::Residual(TaskInner::Pending(o));}
+    return TaskOuter::Done(stop_op(o));
+}
+fn pass_nested(o:TaskOuter)->TaskOuter{return o;}
+fn extract_task(n:TaskOuter)->u64{
+    match n{
+        TaskOuter::Done(n)=>{return n;},
+        TaskOuter::Residual(i)=>{
+            match i{
+                TaskInner::Pending(o)=>{let mut o:TestOp=o;test_release(&mut o);observe(&mut o);return 10000+result_code(take(o));},
+                TaskInner::Empty=>{return 7;},
+            }
+        },
+    }
+}
+fn sink(n:TaskOuter,k:u64)->ScalarError{return ScalarError::Good(extract_task(n)+k);}
+fn abandon_candidate(n:TaskOuter)->ScalarError{return sink(n,5);}
+fn main()->u64{
+    let mut pool:TestPool=acquire_pool();
+    let mut o:TestOp=acquire_op(&mut pool,42);
+    advance(&mut o);
+    let mut error:bool=true;
+    let nested:TaskOuter=pass_nested(route(o,error));
+    return extract_task(nested)+close_pool(pool);
+}
+"#;
+fn r26_op_source() -> String {
+    format!("{R24_COMMON}{R26_OP}")
+}
+#[test]
+fn nested_error_residual_transfers_real_testop_through_ordinary_helpers() {
+    let source = r26_op_source();
+    let a = compile(&source).unwrap();
+    let raw = load_bootstrap_artifact(a.wasm().to_vec()).unwrap();
+    for artifact in [&a, &raw] {
+        let (v, r) = execute_with_codrive_report(artifact, 3_000_000).unwrap();
+        assert_eq!(v, Value::U64(10042));
+        assert_eq!(
+            (r.workers_started, r.stop_requests, r.resumes, r.settled),
+            (1, 0, 1, 1)
+        );
+    }
+    let empty=source.replace("let mut o:TestOp=acquire_op(&mut pool,42);\n    advance(&mut o);\n    let mut error:bool=true;\n    let nested:TaskOuter=pass_nested(route(o,error));","let nested:TaskOuter=TaskOuter::Residual(TaskInner::Empty);");
+    assert_ne!(empty, source);
+    let a = compile(&empty).unwrap();
+    let (v, r) = execute_with_codrive_report(&a, 3_000_000).unwrap();
+    assert_eq!(v, Value::U64(7));
+    assert_eq!((r.workers_started, r.stop_requests, r.settled), (0, 0, 0));
+}
+fn assert_r26_task_error(source: &str) {
+    let errors = compile(source).unwrap_err();
+    assert!(
+        errors.iter().any(|e| {
+            let m = e.message.to_lowercase();
+            m.contains("task") || m.contains("mustsettle")
+        }),
+        "expected task-obligation diagnostic: {errors:?}"
+    );
+}
+#[test]
+fn nested_task_owner_cannot_be_dropped_overwritten_copied_or_abandoned_inflight() {
+    let source = r26_op_source();
+    for bad in [
+        source.replace(
+            "return extract_task(nested)+close_pool(pool);",
+            "return close_pool(pool);",
+        ),
+        source.replace(
+            "return extract_task(nested)+close_pool(pool);",
+            "let moved:TaskOuter=nested;return extract_task(nested)+close_pool(pool);",
+        ),
+        source.replace(
+            "let nested:TaskOuter=pass_nested(route(o,error));",
+            "let mut nested:TaskOuter=pass_nested(route(o,error));nested=TaskOuter::Done(1);",
+        ),
+        source.replace("return sink(n,5);", "return sink(n,fail_scalar()?);"),
+        source.replace(
+            "return sink(n,5);",
+            "if false{return sink(n,fail_scalar()?);}else{return sink(n,5);}",
+        ),
+        source.replace("return 10000+result_code(take(o));", "return 10000;"),
+        source.replace(
+            "let nested:TaskOuter=pass_nested(route(o,error));",
+            "let nested:TaskOuter=pass_nested(route(o,error));nested;",
+        ),
+    ] {
+        assert_ne!(bad, source);
+        assert_r26_task_error(&bad);
+    }
+    let missing = source.replace("TaskInner::Empty=>{return 7;},", "");
+    assert_ne!(missing, source);
+    assert!(compile(&missing).is_err());
+    // An unrelated source name does not confer task-specific metadata.
+    let pure = R26_PURE
+        .replace("Inner", "TestOp")
+        .replace("return extract(x);", "return 0;");
+    let errors = compile(&pure).unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .all(|e| !e.message.to_lowercase().contains("mustsettle")
+                && !e.message.to_lowercase().contains("task residual"))
+    );
+}
+
+#[test]
+fn nested_task_obligation_tracks_validated_custom_role_not_library_spelling() {
+    let source = r#"
+use demo::Bucket as Pool;
+use demo::Ticket as Work;
+use demo::BucketResult;
+use demo::TicketResult;
+use demo::DoneBucket;
+use demo::Outcome;
+use demo::open;
+use demo::new as acquire;
+use demo::op_advance;
+use demo::op_observe;
+use demo::op_take;
+use demo::test_op_release;
+use demo::close;
+#[noncopy]enum Wrapped{Held(Work),Empty}
+#[noncopy]enum FailedWork{Residual(Wrapped),Code(u64)}
+fn transfer(w:Work)->FailedWork{return FailedWork::Residual(Wrapped::Held(w));}
+fn collect(w:FailedWork)->u64{
+    match w{
+        FailedWork::Residual(i)=>{match i{Wrapped::Held(w)=>{let mut w:Work=w;test_op_release(&mut w);op_observe(&mut w);match op_take(w){Outcome::Value(n)=>{return n;},Outcome::Cancelled=>{return 1000;},Outcome::HostFailure=>{return 2000;},}},Wrapped::Empty=>{return 7;},}},
+        FailedWork::Code(n)=>{return n;},
+    }
+}
+fn open_pool()->Pool{match open(){BucketResult::Ok(p)=>{return p;},BucketResult::Err(e)=>{return open_pool();},}}
+fn acquire_work(p:&mut Pool)->Work{match acquire(&mut p,true,42){TicketResult::Ok(o)=>{return o;},TicketResult::Err(e)=>{return acquire_work(&mut p);},}}
+fn finish(p:Pool)->u64{match close(p){DoneBucket::Closed=>{return 0;},DoneBucket::Busy(p)=>{return finish(p);},}}
+fn main()->u64{let mut p:Pool=open_pool();let mut w:Work=acquire_work(&mut p);op_advance(&mut w);let error:FailedWork=transfer(w);return collect(error)+finish(p);}
+"#;
+    let registry = &[SourceModule {
+        path: "demo",
+        source: ABI,
+    }];
+    let a = compile_with_modules(source, registry).unwrap();
+    let (v, r) = execute_with_codrive_report(&a, 3_000_000).unwrap();
+    assert_eq!(v, Value::U64(42));
+    assert_eq!(
+        (r.workers_started, r.stop_requests, r.resumes, r.settled),
+        (1, 0, 1, 1)
+    );
+    let bad = source.replace("return collect(error)+finish(p);", "return finish(p);");
+    let errors = compile_with_modules(&bad, registry).unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.message.to_lowercase().contains("mustsettle")
+                || e.message.to_lowercase().contains("task"))
+    );
+}
+const R26_PAIR_WINNER: &str = r#"
+use std::task::test::stop;
+use std::task::test::test_terminal;
+use std::task::test::observe;
+#[noncopy]enum PairInner{Held(TestPair),Empty}
+#[noncopy]enum PairError{Residual(PairInner),Code(u64)}
+#[noncopy]enum WinnerInner{Held(TestWinner),Empty}
+#[noncopy]enum WinnerError{Residual(WinnerInner),Code(u64)}
+fn pass_pair(p:TestPair)->PairError{return PairError::Residual(PairInner::Held(p));}
+fn drive(p:PairError)->WinnerError{
+    match p{
+        PairError::Residual(i)=>{
+            match i{
+                PairInner::Held(p)=>{
+                    let mut p:TestPair=p;
+                    test_release_pair(&mut p,false);
+                    observe_pair(&mut p);
+                    return WinnerError::Residual(WinnerInner::Held(finish_pair(p,false)));
+                },
+                PairInner::Empty=>{return WinnerError::Code(7);},
+            }
+        },
+        PairError::Code(n)=>{return WinnerError::Code(n);},
+    }
+}
+fn finish_winner_error(w:WinnerError)->u64{
+    match w{
+        WinnerError::Residual(i)=>{
+            match i{
+                WinnerInner::Held(w)=>{
+                    let first:u64=result_code(winner(&w));
+                    let mut tail:TestOp=residual(w);
+                    stop(&mut tail);test_terminal(&mut tail);observe(&mut tail);
+                    return 10000+first+result_code(take(tail));
+                },
+                WinnerInner::Empty=>{return 7;},
+            }
+        },
+        WinnerError::Code(n)=>{return n;},
+    }
+}
+fn main()->u64{let mut pool:TestPool=acquire_pool();let p:TestPair=parked_pair(&mut pool);let error:PairError=pass_pair(p);let winner:WinnerError=drive(error);return finish_winner_error(winner)+close_pool(pool);}
+"#;
+#[test]
+fn nested_pair_and_winner_roles_keep_actual_loser_obligation_until_explicit_take() {
+    let source = format!("{R24_COMMON}{R26_PAIR_WINNER}");
+    let a = compile(&source).unwrap();
+    let raw = load_bootstrap_artifact(a.wasm().to_vec()).unwrap();
+    for artifact in [&a, &raw] {
+        let (v, r) = execute_with_codrive_report(artifact, 3_000_000).unwrap();
+        assert_eq!(v, Value::U64(11042));
+        assert_eq!(
+            (r.workers_started, r.stop_requests, r.resumes, r.settled),
+            (2, 1, 2, 2)
+        );
+    }
+    // winner(&w) merely observes Copy completion; cannot dispose the
+    // actual still-owned winner residual by leaving its scope.
+    let bad=source.replace("let mut tail:TestOp=residual(w);\n                    stop(&mut tail);test_terminal(&mut tail);observe(&mut tail);\n                    return 10000+first+result_code(take(tail));","return first;");
+    assert_ne!(bad, source);
+    assert_r26_task_error(&bad);
+}
+#[test]
+fn nested_imported_deadline_outcomes_preserve_actual_fast_residual_and_settled_unit() {
+    let fast = format!(
+        "{R24_COMMON}{}",
+        r#"
+use std::task::deadline::FastDeadline;
+use std::task::deadline_fast_async::wait_fast as drive;
+#[noncopy]enum Reply{Nested(FastDeadline),Empty}
+fn wrap(r:FastDeadline)->Reply{return Reply::Nested(r);}
+fn finish_reply(r:Reply)->u64{
+    match r{
+        Reply::Nested(v)=>{match v{
+            FastDeadline::Observed(p)=>{return 30000+stop_and_reap(p);},
+            FastDeadline::TimedOut(p)=>{return 10000+release_and_reap(p);},
+            FastDeadline::UnexpectedAcknowledged(p)=>{return 90000+stop_and_reap(p);},
+        }},
+        Reply::Empty=>{return 7;},
+    }
+}
+async fn main()->u64{let mut pool:TestPool=acquire_pool();let mut bias:u64=7;let p:TestPair=parked_pair(&mut pool);let result:FastDeadline=await drive(p,0);let boxed:Reply=wrap(result);return finish_reply(boxed)+bias+close_pool(pool);}
+"#
+    );
+    let settled = format!(
+        "{R24_COMMON}{}",
+        r#"
+use std::task::deadline::SettledDeadline;
+use std::task::deadline_settled_async::wait_settled as drive;
+#[noncopy]enum Reply{Nested(SettledDeadline),Empty}
+fn wrap(r:SettledDeadline)->Reply{return Reply::Nested(r);}
+fn finish_reply(r:Reply)->u64{
+    match r{
+        Reply::Nested(v)=>{match v{
+            SettledDeadline::Observed(p)=>{return 30000+stop_and_reap(p);},
+            SettledDeadline::TimedOut=>{return 20000;},
+            SettledDeadline::TimedOutWithHostFailure=>{return 40000;},
+            SettledDeadline::UnexpectedResidual(p)=>{return 90000+stop_and_reap(p);},
+        }},
+        Reply::Empty=>{return 7;},
+    }
+}
+async fn main()->u64{let mut pool:TestPool=acquire_pool();let mut bias:u64=7;let p:TestPair=parked_pair(&mut pool);let result:SettledDeadline=await drive(p,0);let boxed:Reply=wrap(result);return finish_reply(boxed)+bias+close_pool(pool);}
+"#
+    );
+    for (source, want, fast, ack, stops) in [(fast, 10148, 1, 0, 0), (settled, 20007, 0, 1, 2)] {
+        let a = compile(&source).unwrap();
+        let raw = load_bootstrap_artifact(a.wasm().to_vec()).unwrap();
+        for artifact in [&a, &raw] {
+            let (v, r) =
+                natk_core::execute_with_codrive_deadline_wakes(artifact, 3_000_000, []).unwrap();
+            assert_eq!(v, Value::U64(want));
+            assert_eq!(
+                (
+                    r.deadline_fast_expiries,
+                    r.deadline_settled_expiries,
+                    r.deadline_terminal_acks,
+                    r.stop_requests,
+                    r.guest_resume_calls,
+                    r.settled
+                ),
+                (fast, ack, ack, stops, 1, 2)
+            );
+        }
+        let bad = source.replace(
+            "return finish_reply(boxed)+bias+close_pool(pool);",
+            "return bias+close_pool(pool);",
+        );
+        assert_ne!(bad, source);
+        assert_r26_task_error(&bad);
+    }
+}
+
+const R26_CAPTURE: &str = r#"
+use std::task::test_parent_async::ParentWait;
+use std::task::test_parent_async::wait_parent_pair as protected_wait;
+use std::task::test::stop;
+use std::task::test::test_terminal;
+use std::task::test::observe;
+#[noncopy]enum MaybeTask{Held(TestOp),Empty}
+#[noncopy]enum OuterMaybe{Layer(MaybeTask),Empty}
+#[noncopy]enum ActualPairInner{Held(TestPair)}
+#[noncopy]enum ActualPairOuter{Layer(ActualPairInner)}
+fn box_pair(p:TestPair)->ActualPairOuter{return ActualPairOuter::Layer(ActualPairInner::Held(p));}
+fn unbox_pair(p:ActualPairOuter)->TestPair{match p{ActualPairOuter::Layer(i)=>{match i{ActualPairInner::Held(p)=>{return p;},}},}}
+fn empty_side(flag:bool)->OuterMaybe{
+    if flag{return OuterMaybe::Layer(MaybeTask::Empty);}
+    return OuterMaybe::Empty;
+}
+fn settle_side(side:OuterMaybe)->u64{
+    match side{
+        OuterMaybe::Layer(i)=>{
+            match i{
+                MaybeTask::Held(o)=>{let mut o:TestOp=o;stop(&mut o);test_terminal(&mut o);observe(&mut o);return result_code(take(o));},
+                MaybeTask::Empty=>{return 7;},
+            }
+        },
+        OuterMaybe::Empty=>{return 11;},
+    }
+}
+fn settle_protected(r:ParentWait)->u64{
+    match r{
+        ParentWait::Observed(p)=>{return stop_and_reap(unbox_pair(box_pair(p)));},
+        ParentWait::TimedOut(p)=>{return stop_and_reap(unbox_pair(box_pair(p)));},
+        ParentWait::ParentStopped(p)=>{return reap_both(unbox_pair(box_pair(p)));},
+    }
+}
+async fn main()->u64{
+    let mut pool:TestPool=acquire_pool();
+    let mut flag:bool=true;
+    let mut bias:u64=5;
+    // This actual variant has NO side worker, but its full nested may-task
+    // representation still has three exact lanes. Fixed-two capacity
+    // cannot admit a third TestOp while the pair is live.
+    let side:OuterMaybe=empty_side(flag);
+    let boxed:ActualPairOuter=box_pair(parked_pair(&mut pool));
+    // Actual pair owner only: unwrap before transferring authority to
+    // marker, then rewrap the returned actual pair before its settlement.
+    let p:TestPair=unbox_pair(boxed);
+    let result:ParentWait=await protected_wait(p);
+    return settle_protected(result)+settle_side(side)+bias+close_pool(pool);
+}
+"#;
+fn r26_capture_source(choice: bool, extra: usize) -> String {
+    let decls = (0..extra)
+        .map(|i| format!("let mut live{i}:u64={};", i + 1))
+        .collect::<String>();
+    let reads = (0..extra).map(|i| format!("+live{i}")).collect::<String>();
+    format!("{R24_COMMON}{R26_CAPTURE}")
+        .replace(
+            "let mut flag:bool=true;",
+            &format!("let mut flag:bool={choice};"),
+        )
+        .replace(
+            "let mut bias:u64=5;",
+            &format!("{decls}let mut bias:u64=5;"),
+        )
+        .replace(
+            "+bias+close_pool(pool);",
+            &format!("+bias{reads}+close_pool(pool);"),
+        )
+}
+#[test]
+fn actual_graph_carries_full_nested_may_task_empty_tuple_without_third_worker() {
+    use natk_core::codrive::ParentEvent;
+    use wasmparser::{TypeRef, ValType as V};
+    for choice in [false, true] {
+        let source = r26_capture_source(choice, 11);
+        // Pool1 + mutable bias1 + nested may-task side3 + 11 scalars
+        // = exact 16 saved lanes. Parent reason is separate 18th param.
+        let a = compile(&source).unwrap();
+        let mut types = vec![];
+        let mut marker = None;
+        let mut imported = 0usize;
+        let mut funcs = vec![];
+        let mut resume = None;
+        for payload in Parser::new(0).parse_all(a.wasm()) {
+            match payload.unwrap() {
+                Payload::TypeSection(s) => {
+                    types.extend(s.into_iter_err_on_gc_types().map(Result::unwrap))
+                }
+                Payload::ImportSection(s) => {
+                    for i in s.into_imports() {
+                        let i = i.unwrap();
+                        let TypeRef::Func(ty) = i.ty else {
+                            panic!("function import")
+                        };
+                        if i.module == "natk.codrive.test.parent_graph.v1" {
+                            assert_eq!(i.name, "edge_0");
+                            assert!(marker.replace(ty as usize).is_none());
+                        }
+                        imported += 1;
+                    }
+                }
+                Payload::FunctionSection(s) => funcs.extend(s.into_iter().map(Result::unwrap)),
+                Payload::ExportSection(s) => {
+                    for e in s {
+                        let e = e.unwrap();
+                        if e.name == "__natk_resume" {
+                            resume = Some(e.index as usize);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(types[marker.unwrap()].params(), [V::I64; 17]);
+        let resume = &types[funcs[resume.unwrap() - imported] as usize];
+        assert_eq!(resume.params(), [V::I64; 18]);
+        assert_eq!(resume.results(), [V::I32, V::I64]);
+        let raw = load_bootstrap_artifact(a.wasm().to_vec()).unwrap();
+        for artifact in [&a, &raw] {
+            let (v, r) = natk_core::execute_with_codrive_parent_events(
+                artifact,
+                3_000_000,
+                [ParentEvent::Left],
+            )
+            .unwrap();
+            assert_eq!(v, Value::U64(if choice { 1120 } else { 1124 }));
+            assert_eq!(
+                (
+                    r.workers_started,
+                    r.guest_resume_calls,
+                    r.registrations,
+                    r.parent_stop_requests,
+                    r.stop_requests,
+                    r.settled
+                ),
+                (2, 1, 1, 0, 1, 2)
+            );
+        }
+        let bad = source.replace("+settle_side(side)", "");
+        assert_ne!(bad, source);
+        assert_r26_task_error(&bad);
+    }
+    assert!(compile(&r26_capture_source(true, 12)).is_err());
+}
+#[test]
+fn acyclic_nested_nominal_dependencies_resolve_even_if_declaration_order_is_forward() {
+    // Root-first module linking requires acyclic type dependency ordering
+    // for the normal imported FastDeadline wrapper too; no name guessing.
+    let source = R26_PURE.replace(
+        "#[noncopy]enum Inner{Held(u64),Empty}\n#[noncopy]enum Outer{Layer(Inner),Error(u64)}",
+        "#[noncopy]enum Outer{Layer(Inner),Error(u64)}\n#[noncopy]enum Inner{Held(u64),Empty}",
+    );
+    assert_ne!(source, R26_PURE);
+    let a = compile(&source).unwrap();
+    assert_eq!(execute(&a, 100_000).unwrap(), Value::U64(42));
+}

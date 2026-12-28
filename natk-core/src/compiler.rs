@@ -327,14 +327,66 @@ fn fail<T>(span: Span, message: impl Into<String>) -> CResult<T> {
         message: message.into(),
     })
 }
+// Conservative task-settlement property, distinct from the existing
+// linear nonCopy rule. A sum may contain a task even when its currently
+// selected unit/Copy alternative does not; matching transfers the actual
+// payload and its own independently derived class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ObligationClass {
+    None,
+    MayTaskSettle,
+}
+
 #[derive(Debug)]
 struct EnumDef<'src> {
     name: &'src str,
     variants: Vec<(&'src str, ScalarType)>,
     try_tags: Option<(usize, usize)>,
     noncopy: bool,
+    obligation: ObligationClass,
     fields: Option<Vec<&'src str>>,
     resource: bool,
+}
+fn task_obligation(ty: ScalarType, enums: &[EnumDef<'_>]) -> bool {
+    let id = match ty {
+        ScalarType::Resource(id) => Some(id),
+        _ => ty.enum_id(),
+    };
+    id.is_some_and(|id| enums[id as usize].obligation == ObligationClass::MayTaskSettle)
+}
+/// Mark only roots from the completely validated host group, then inherit
+/// from earlier nominal declarations. This is not a source-name privilege.
+fn derive_task_obligations(
+    enums: &mut [EnumDef<'_>],
+    roles: &[Option<ScalarType>; 7],
+    span: Span,
+) -> CResult<()> {
+    for root in &roles[4..7] {
+        let Some(ScalarType::Resource(id)) = *root else {
+            return fail(span, "invalid task obligation host role");
+        };
+        let def = &mut enums[id as usize];
+        if !def.resource || !def.noncopy {
+            return fail(
+                span,
+                "task obligation root must be an opaque nonCopy resource",
+            );
+        }
+        def.obligation = ObligationClass::MayTaskSettle;
+    }
+    for id in 0..enums.len() {
+        if enums[id]
+            .variants
+            .iter()
+            .any(|(_, p)| task_obligation(*p, enums))
+        {
+            if !enums[id].noncopy {
+                return fail(span, "MustSettle payload requires an explicit nonCopy sum");
+            }
+            enums[id].obligation = ObligationClass::MayTaskSettle;
+        }
+    }
+    Ok(())
 }
 fn enum_type(id: u32, def: &EnumDef<'_>) -> ScalarType {
     let n = def
@@ -533,6 +585,7 @@ struct Body<'src, 'sig> {
     // to a callee. Lexical moved=true is insufficient before actual Call.
     // Keep this separate from borrowed owner roundtrip transfers.
     active_owned_args: usize,
+    active_task_args: usize,
     active_transfers: usize,
     is_async: bool,
     awaiting_call: bool,
@@ -574,6 +627,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
             params: 0,
             returned_owners: Vec::new(),
             active_owned_args: 0,
+            active_task_args: 0,
             active_transfers: 0,
             is_async: false,
             awaiting_call: false,
@@ -673,8 +727,12 @@ impl<'src, 'sig> Body<'src, 'sig> {
             pair
         }
     }
+    fn must_settle(&self, ty: ScalarType) -> bool {
+        task_obligation(ty, self.enums)
+    }
     fn noncopy(&self, ty: ScalarType) -> bool {
-        matches!(ty, ScalarType::Resource(_))
+        self.must_settle(ty)
+            || matches!(ty, ScalarType::Resource(_))
             || ty
                 .enum_id()
                 .is_some_and(|id| self.enums[id as usize].noncopy)
@@ -683,12 +741,19 @@ impl<'src, 'sig> Body<'src, 'sig> {
         self.noncopy(b.ty) && !b.moved && b.borrowed.is_none()
     }
     fn no_live_owned(&self, span: Span) -> CResult<()> {
-        if self
-            .scopes
-            .iter()
-            .flat_map(|s| s.values())
-            .any(|b| self.live_owned(b))
-        {
+        let mut live = false;
+        for b in self.scopes.iter().flat_map(|s| s.values()) {
+            if self.live_owned(b) {
+                if self.must_settle(b.ty) {
+                    return fail(
+                        span,
+                        "live nonCopy owner with MustSettle task obligation: settle or transfer explicitly",
+                    );
+                }
+                live = true;
+            }
+        }
+        if live {
             return fail(
                 span,
                 "live nonCopy owner: consume or return explicitly; branch-sensitive ownership not yet supported",
@@ -707,7 +772,15 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 if self.noncopy(old.ty) && b.get(name).is_none_or(|new| new.moved != old.moved) {
                     return fail(
                         span,
-                        format!("owner {name} has inconsistent consumption at control-flow join"),
+                        if self.must_settle(old.ty) {
+                            format!(
+                                "owner {name} has inconsistent consumption at control-flow join (MustSettle task obligation)"
+                            )
+                        } else {
+                            format!(
+                                "owner {name} has inconsistent consumption at control-flow join"
+                            )
+                        },
                     );
                 }
             }
@@ -715,13 +788,19 @@ impl<'src, 'sig> Body<'src, 'sig> {
         Ok(())
     }
     fn finish_scope(&self, span: Span) -> CResult<()> {
-        if self
-            .scopes
-            .last()
-            .unwrap()
-            .values()
-            .any(|b| self.live_owned(b))
-        {
+        let mut live = false;
+        for b in self.scopes.last().unwrap().values() {
+            if self.live_owned(b) {
+                if self.must_settle(b.ty) {
+                    return fail(
+                        span,
+                        "unconsumed nonCopy owner at scope exit (MustSettle task obligation)",
+                    );
+                }
+                live = true;
+            }
+        }
+        if live {
             return fail(span, "unconsumed nonCopy owner at scope exit");
         }
         Ok(())
@@ -751,7 +830,14 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 message: format!("unknown binding {name}"),
             })?;
         if binding.moved {
-            return fail(span, "use of moved or currently transferred owner");
+            return fail(
+                span,
+                if self.must_settle(binding.ty) {
+                    "use of moved or currently transferred owner (MustSettle task obligation)"
+                } else {
+                    "use of moved or currently transferred owner"
+                },
+            );
         }
         Ok(binding)
     }
@@ -1224,7 +1310,11 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 if self.active_owned_args != 0 {
                     return fail(
                         node.span,
-                        "? cannot abandon an in-flight by-value owner argument",
+                        if self.active_task_args != 0 {
+                            "? cannot abandon an in-flight by-value owner argument (MustSettle task obligation)"
+                        } else {
+                            "? cannot abandon an in-flight by-value owner argument"
+                        },
                     );
                 }
                 if self.active_transfers != 0 {
@@ -1276,6 +1366,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 // may neither erase nor claim the enclosing call's pending
                 // ownership. Only this actual call transfers this batch.
                 let outer_owned_args = self.active_owned_args;
+                let outer_task_args = self.active_task_args;
                 let mut returned = Vec::new();
                 for ((arg, arg_ty), mode) in arguments.iter().zip(&sig.parameters).zip(&sig.refs) {
                     if let Some(mutable) = mode {
@@ -1307,11 +1398,15 @@ impl<'src, 'sig> Body<'src, 'sig> {
                         self.expr(arg, Some(*arg_ty))?;
                         if self.noncopy(*arg_ty) {
                             self.active_owned_args += 1;
+                            if self.must_settle(*arg_ty) {
+                                self.active_task_args += 1;
+                            }
                         }
                     }
                 }
                 self.push(I::Call(sig.index));
                 self.active_owned_args = outer_owned_args;
+                self.active_task_args = outer_task_args;
                 for (name, b) in returned.into_iter().rev() {
                     self.store(b.index, b.ty);
                     self.set_moved(name, false);
@@ -1614,7 +1709,14 @@ impl<'src, 'sig> Body<'src, 'sig> {
                     return fail(target.span, "assignment to immutable binding");
                 }
                 if self.noncopy(bind.ty) {
-                    return fail(target.span, "cannot replace a live nonCopy owner");
+                    return fail(
+                        target.span,
+                        if self.must_settle(bind.ty) {
+                            "cannot replace a live nonCopy owner (MustSettle task obligation)"
+                        } else {
+                            "cannot replace a live nonCopy owner"
+                        },
+                    );
                 }
                 self.expr(value, Some(bind.ty))?;
                 self.store(bind.index, bind.ty);
@@ -1622,7 +1724,14 @@ impl<'src, 'sig> Body<'src, 'sig> {
             Statement::Expr(expr) => {
                 let ty = self.expr(expr, None)?;
                 if self.noncopy(ty) {
-                    return fail(expr.span, "cannot discard nonCopy owner");
+                    return fail(
+                        expr.span,
+                        if self.must_settle(ty) {
+                            "cannot discard nonCopy owner (MustSettle task obligation)"
+                        } else {
+                            "cannot discard nonCopy owner"
+                        },
+                    );
                 }
                 self.discard(ty);
             }
@@ -1837,7 +1946,14 @@ impl<'src, 'sig> Body<'src, 'sig> {
             let ty = self.expr(expr, result)?;
             if result.is_none() {
                 if self.noncopy(ty) {
-                    return fail(expr.span, "cannot discard nonCopy owner");
+                    return fail(
+                        expr.span,
+                        if self.must_settle(ty) {
+                            "cannot discard nonCopy owner (MustSettle task obligation)"
+                        } else {
+                            "cannot discard nonCopy owner"
+                        },
+                    );
                 }
                 self.discard(ty);
             }
@@ -1979,6 +2095,7 @@ fn collect_nominal_layouts<'src>(module: &crate::Module<'src>) -> CResult<Vec<En
                 variants: vec![],
                 try_tags: None,
                 noncopy: true,
+                obligation: ObligationClass::None,
                 fields: None,
                 resource: true,
             });
@@ -2027,17 +2144,39 @@ fn collect_nominal_layouts<'src>(module: &crate::Module<'src>) -> CResult<Vec<En
                 variants: vec![],
                 try_tags: None,
                 noncopy: false,
+                obligation: ObligationClass::None,
                 fields: Some(fields),
                 resource: false,
             });
         }
     }
+    // Linked modules are root-first, so a root wrapper may refer to a
+    // module's later enum. Resolve only declared acyclic dependencies in
+    // stable source order; never invent a placeholder layout or permit a
+    // recursively-sized nominal. Existing already-ordered layouts retain
+    // their relative order and all linked names remain exact.
+    let mut declared = std::collections::HashSet::new();
+    let mut remaining = Vec::new();
     for item in &module.items {
         if let Item::Enum(e) = &item.value {
-            if enums.iter().any(|d| d.name == e.name.value)
+            if !declared.insert(e.name.value)
+                || enums.iter().any(|d| d.name == e.name.value)
                 || matches!(e.name.value, "u64" | "bool" | "str16")
             {
                 return fail(e.name.span, "duplicate/reserved type name");
+            }
+            remaining.push((item, e));
+        }
+    }
+    while !remaining.is_empty() {
+        let count = remaining.len();
+        let mut deferred = Vec::new();
+        for (item, e) in remaining {
+            if e.variants.iter().any(|v|matches!(
+                v.value.payload.as_ref().map(|t|&t.value),
+                Some(Type::Named(name)) if declared.contains(name) && !enums.iter().any(|d|d.name==*name)
+            )){
+                deferred.push((item,e));continue;
             }
             let mut variants = Vec::new();
             for v in &e.variants {
@@ -2057,11 +2196,14 @@ fn collect_nominal_layouts<'src>(module: &crate::Module<'src>) -> CResult<Vec<En
                         | ScalarType::U64
                         | ScalarType::Product { .. }
                         | ScalarType::Resource(_)
-                ) || payload.layout().len() > 15
+                ) && !payload
+                    .enum_id()
+                    .is_some_and(|id| enums[id as usize].noncopy)
+                    || payload.layout().len() > 15
                 {
                     return fail(
                         v.span,
-                        "initial enum payload must be unit, u64, or explicit Copy scalar product of <=15 fields",
+                        "enum payload must be unit, u64, resource, explicit Copy scalar product, or acyclic nonCopy enum (<=15 payload lanes)",
                     );
                 }
                 variants.push((v.value.name.value, payload));
@@ -2099,12 +2241,15 @@ fn collect_nominal_layouts<'src>(module: &crate::Module<'src>) -> CResult<Vec<En
                 }
                 try_tags = Some((a, b));
             }
-            if variants
-                .iter()
-                .any(|(_, p)| matches!(p, ScalarType::Resource(_)))
-                && !noncopy
+            if variants.iter().any(|(_, p)| {
+                matches!(p, ScalarType::Resource(_))
+                    || p.enum_id().is_some_and(|id| enums[id as usize].noncopy)
+            }) && !noncopy
             {
-                return fail(item.span, "resource payload requires explicit nonCopy enum");
+                return fail(
+                    item.span,
+                    "resource or nonCopy payload requires explicit nonCopy enum",
+                );
             }
             if noncopy
                 && variants
@@ -2127,15 +2272,23 @@ fn collect_nominal_layouts<'src>(module: &crate::Module<'src>) -> CResult<Vec<En
                 variants,
                 try_tags,
                 noncopy,
+                obligation: ObligationClass::None,
                 fields: None,
                 resource: false,
             });
         }
+        if deferred.len() == count {
+            return fail(
+                deferred[0].1.name.span,
+                "cyclic nominal enum payload dependency",
+            );
+        }
+        remaining = deferred;
     }
     Ok(enums)
 }
 fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
-    let enums = collect_nominal_layouts(module)?;
+    let mut enums = collect_nominal_layouts(module)?;
     let mut sigs = HashMap::new();
     let mut types = TypeSection::new();
     let mut funcs = FunctionSection::new();
@@ -2474,6 +2627,9 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
         };
         imports.import(abi, primitive, wasm_encoder::EntityType::Function(index));
         sigs.insert(h.name.value, sig);
+    }
+    if has_codrive {
+        derive_task_obligations(&mut enums, &roles, module_span)?;
     }
     if has_diagnostics && report_type != publication_type {
         return fail(
@@ -3627,5 +3783,61 @@ fn execute_pure(artifact: &Artifact, fuel: u64) -> Result<Value, String> {
             .call(&mut store, ())
             .map(|()| Value::Unit)
             .map_err(|e| e.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod task_obligation_tests {
+    use super::*;
+
+    #[test]
+    fn task_obligation_roots_are_distinct_from_pool_and_pure_noncopies() {
+        let resource = |name| EnumDef {
+            name,
+            variants: vec![],
+            try_tags: None,
+            noncopy: true,
+            obligation: ObligationClass::None,
+            fields: None,
+            resource: true,
+        };
+        let sum = |name, payload| EnumDef {
+            name,
+            variants: vec![("Held", payload), ("Empty", ScalarType::Unit)],
+            try_tags: None,
+            noncopy: true,
+            obligation: ObligationClass::None,
+            fields: None,
+            resource: false,
+        };
+        let mut defs = vec![
+            resource("Input"),
+            resource("MemoryProvider"),
+            resource("Block"),
+            resource("Pool"),
+            resource("Ticket"),
+            resource("Bundle"),
+            resource("Residual"),
+            resource("TestOp"), // unrelated spelling, not a validated role
+            sum("PoolWrapper", ScalarType::Resource(3)),
+            sum("PureOwner", ScalarType::U64),
+            sum("Inner", ScalarType::Resource(4)),
+        ];
+        let inner = enum_type(10, &defs[10]);
+        defs.push(sum("Outer", inner));
+        let roles = std::array::from_fn(|i| Some(ScalarType::Resource(i as u32)));
+        derive_task_obligations(&mut defs, &roles, (0..0).into()).unwrap();
+        for id in [0, 1, 2, 3, 7] {
+            assert!(!task_obligation(ScalarType::Resource(id), &defs));
+        }
+        for id in [4, 5, 6] {
+            assert!(task_obligation(ScalarType::Resource(id), &defs));
+        }
+        for id in [8, 9] {
+            assert!(!task_obligation(enum_type(id, &defs[id as usize]), &defs));
+        }
+        for id in [10, 11] {
+            assert!(task_obligation(enum_type(id, &defs[id as usize]), &defs));
+        }
     }
 }

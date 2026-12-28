@@ -260,3 +260,19 @@ problem, not license to force extra frame/yield; design separate.
 - [x] Actual stage1 GREEN rejects six loss shapes/no output and publishes
   executable legal controls (5 cases); no native Co-Drive parity claim.
 - [x] Independent actual review/full regression/exact native fixedpoint/push.
+
+### R26 bounded structural nested task obligations
+
+- [x] Actual RED nine tests rejected missing nested payload/forward
+  imported dependency; three prior scoped controls passed.
+- [x] Stable acyclic resolved nominal layout, explicit nested nonCopy sums
+  max16 lanes, recursive validated task-role metadata distinct from
+  ordinary nonCopy with concrete owner-loss/argument diagnostics.
+- [x] Full ordered owner capture and no owner rematerialization/partial
+  restore; actual nested error/ordinary transfer and actual worker reap,
+  actual imported fast vs settled results, fixed-two capacity preserved.
+- [x] Nine new actual tests GREEN (12 focused nested groups), actual CLI
+  Direct metadata unit validates task roles vs pool/pure names and nested union.
+  Independent actual diff and existing focused regressions/strict clippy clean.
+  error residual2095B 10042 and capacity-safe parent graph2612B 2078.
+- [x] Independent actual review/full regression/exact native fixedpoint/push.
