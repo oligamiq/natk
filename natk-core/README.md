@@ -3080,3 +3080,59 @@ settlements. Six raw tests pass and five non-watchdog tests repeated100
 remains compatible. Ordinary source `ParentWait` authority and final
 source proof are the next separate milestone, not yet implemented here;
 no generic TaskHandle/MustSettle claim.
+
+### Ordinary protected parent result and accountable source settlement
+
+R21 makes the R19/R20 protected test provider accessible in ordinary source
+through the separate explicit `std::task::test_parent_async` module. Its
+`ParentWait` is a nonCopy nominal with exact `Observed(TestPair)`,
+`TimedOut(TestPair)`, `ParentStopped(TestPair)` variants, and the validated
+source-only parent host authority consumes the real pair and returns that
+owned typed result. Source import requires exact role, by-value parameter,
+nominal order/payload and one exclusive async authority; ordinary and
+parent source modes cannot mix in this bounded artifact. The temporary
+source authority is never a valid published raw import. Parent source
+always uses exact parent graph lowering even for one direct await. At the
+physical resume, compiler establishes complete parameter width before
+allocating any locals, reads the actual appended host reason and original
+pair token, reconstructs the precise `(tag,pair)` owner in fresh local
+lanes, restores active and detached lexical scopes and continues ordinary
+source. No hidden reason local/global or extra saved guest lane; exact
+limit16 saved guest lanes => marker17 params and resume18 (with separate
+host reason), 17 saved lanes reject.
+
+Actual ordinary source root/direct3004B and nested helper3017B, explicit
+parent Stop event result302118, parent decision1 / actual terminal ack1,
+child stops2, actual guest registration/resume1, actual reaps2. The
+ParentStopped source arm uses finish_pair/residual/take without additional
+source observe/stop, and the caller actually consumes retained pool,
+mutable scalar/bool and nonCopy nominal owners. Source/raw parity: normal
+Left/Right wake produces distinct Observed101160/101217 with zero parent
+counter and one explicit loser stop; true watchdog TimedOut202118 keeps
+owned pair and caller explicitly stops/settles both, zero parent decision.
+Preconfirmed both retains real child values, result100259, no registration
+or parent stop and one explicit physical direct resume. Known dead parent
+source branch2896B removes the source placeholder and entire graph after
+checking dead source, returns ordinary exact artifact result2118 with no
+guest resume or parent capability; parent-event API is correctly rejected,
+ordinary Co-Drive executes it. Invalid result variant/signature, mixed
+host authority, unaccounted/duplicated owner and dead owner error reject.
+
+Final bytes independently prove actual protected marker Call and Return,
+exact consumer signature and actual first four reason/token reconstruction
+ops; host reason not counted as saved frame. In nested example actual
+Call2878..2880, physical resume nominal reconstruction2887..2895,
+5 saved guest lanes plus host reason. Dynamic root guest state expectations
+Retained, hard required removal fails; known dead graph all three hard
+state removals Verified; annotated/unannotated bytes identical. No host
+no_alloc/no_suspend proof from absence of guest state.
+
+Explicit CLI source or raw artifact:
+`cargo run -p natk-core --example run -- example.nk --codrive-parent-test --codrive-parent-event stop`
+(or event `left`/`right`; repeated in actual registration order; no event
+means watchdog). `--run-wasm` uses same explicit flag; ordinary
+`--codrive-test` cannot authorize parent_graph, and graph with known
+parent edge removed needs ordinary flag. No mixing capabilities. This
+bounded already-parked pair slice is not generic TaskHandle, persistent
+parent lifetime, structural MustSettle, settled deadline, production
+provider, or native/WASI parity.

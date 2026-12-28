@@ -183,3 +183,15 @@ problem, not license to force extra frame/yield; design separate.
   registration-only, malformed shapes, child stop/release race. Six green,
   100×5 non-watchdog repetitions green, strict clippy.
 - [x] Independent review/full regression/fixedpoint/push, then source.
+
+### R21 ordinary protected parent source result
+
+- [x] RED missing source-only parent authority/standard module and exact
+  nominal shape, after R20 raw-only protected graph.
+- [x] Validated exact parent source role/nominal tag order, exclusive graph
+  lowering, temporary import strip, actual host reason+pair nominal
+  reconstruction with reason outside captured lanes, exact proof.
+- [x] Seven actual source regressions, focused lib/raw/runtime/source +
+  strict clippy, actual explicit CLI and raw parity; direct3004B/nested3017B
+  parent302118, observed101160/101217, timeout202118, dead2896B no graph.
+- [x] Independent actual review/full regression/fixedpoint/push.

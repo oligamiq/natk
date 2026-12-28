@@ -1,0 +1,7 @@
+// Explicit bounded protected wait on two already parked test operations.
+// ParentStopped means actual terminal acknowledgement, not reaping. The
+// source owns the pair in every result and must settle or transfer it.
+use std::task::test::TestPair;
+#[noncopy]pub enum ParentWait{Observed(TestPair),TimedOut(TestPair),ParentStopped(TestPair)}
+#[host(pair_wait_parent_async)]
+pub extern async fn wait_parent_pair(p:TestPair)->ParentWait;

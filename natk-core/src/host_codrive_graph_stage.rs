@@ -13,6 +13,7 @@ struct Edge {
 }
 struct Graph<'src, 'sig> {
     authority: &'src str,
+    parent: bool,
     functions: &'sig HashMap<&'src str, &'sig Function<'src>>,
     hosts: &'sig HashMap<&'src str, &'src str>,
     used: std::collections::HashSet<&'src str>,
@@ -427,6 +428,7 @@ pub(in crate::compiler) fn lower<'src, 'sig>(
     }
     let mut graph = Graph {
         authority,
+        parent: hosts.get(authority).copied() == Some("pair_wait_parent_async"),
         functions,
         hosts,
         used: Default::default(),
@@ -842,6 +844,7 @@ fn emit_region<'src, 'sig>(
                     // reserve an actual edge or consume the live graph budget.
                     let mut scratch = Graph {
                         authority: graph.authority,
+                        parent: graph.parent,
                         functions: graph.functions,
                         hosts: graph.hosts,
                         used: Default::default(),
@@ -938,6 +941,7 @@ fn emit_arm<'src, 'sig>(
     let first = body.code.len();
     let mut scratch = Graph {
         authority: graph.authority,
+        parent: graph.parent,
         functions: graph.functions,
         hosts: graph.hosts,
         used: Default::default(),
@@ -1173,9 +1177,13 @@ fn split_edge<'src, 'sig>(
     else {
         unreachable!()
     };
-    let pair = wait.result;
+    let pair = wait.parameters[0];
+    let awaited = wait.result;
+    if !graph.parent {
+        require_type(callee.span, awaited, pair)?;
+    }
     if let Some(t) = ty {
-        require_type(t.span, scalar(t, start.enums)?, pair)?;
+        require_type(t.span, scalar(t, start.enums)?, awaited)?;
     }
     prefix(start, &region.statements[..at])?;
     if start.signature(callee)?.index != wait.index {
@@ -1246,10 +1254,24 @@ fn split_edge<'src, 'sig>(
     start.push(I::Call(edge_sentinel(edge)));
     start.push(I::Return);
     let mut resume = Body::new(start.signatures, start.enums, Some(region.result));
-    resume.params = 1 + lanes.len() as u32;
+    let reason_index = 1 + lanes.len() as u32;
+    // Set complete parameter width BEFORE any fresh local or restoration.
+    // Parent graph's final i64 is injected after real host wait, not saved.
+    resume.params = reason_index + u32::from(graph.parent);
     resume.ready_functions = start.ready_functions;
     resume.folded_scalars = Some(HashMap::new());
     resume.folded_nominals = Some(HashMap::new());
+    let awaited_index = if graph.parent {
+        let local = resume.fresh_local(awaited);
+        // Exact nominal tag/pair layout, actual host reason and actual
+        // original owned pair. No synthetic result or old hidden state.
+        resume.push(I::LocalGet(reason_index));
+        resume.push(I::LocalGet(0));
+        resume.store(local, awaited);
+        local
+    } else {
+        0
+    };
     let mut restored = Vec::with_capacity(frames.len());
     for (frame, (bindings, _)) in frames.iter().zip(ancestor_bindings) {
         let mut frame = frame.clone();
@@ -1274,8 +1296,8 @@ fn split_edge<'src, 'sig>(
     resume.bind(
         name,
         Binding {
-            index: 0,
-            ty: pair,
+            index: awaited_index,
+            ty: awaited,
             mutable: *mutable,
             moved: false,
             borrowed: None,

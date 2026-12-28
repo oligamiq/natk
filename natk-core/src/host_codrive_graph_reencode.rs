@@ -12,7 +12,18 @@ pub(super) fn relocate(
     old_imports: u32,
     removed: u32,
     edges: usize,
+    parent: bool,
 ) -> Result<Vec<u8>, String> {
+    let source_marker = if parent {
+        "pair_wait_parent_async"
+    } else {
+        "pair_wait_async"
+    };
+    let graph_abi = if parent {
+        host_codrive::PARENT_GRAPH_ABI
+    } else {
+        host_codrive::GRAPH_ABI
+    };
     if removed >= old_imports || edges > host_async::MAX_PENDING_STAGES {
         return Err("invalid Co-Drive graph relocation counts".into());
     }
@@ -80,14 +91,14 @@ pub(super) fn relocate(
                         return Err("graph import must be function".into());
                     };
                     if count == removed {
-                        if i.module != CODRIVE_ABI || i.name != "pair_wait_async" {
+                        if i.module != CODRIVE_ABI || i.name != source_marker {
                             return Err("graph removal is not legacy marker".into());
                         }
                     } else {
                         if count >= old_imports {
                             let edge = (count - old_imports) as usize;
                             if edge >= edges
-                                || i.module != host_codrive::GRAPH_ABI
+                                || i.module != graph_abi
                                 || i.name != host_codrive::GRAPH_EDGE_NAMES[edge]
                             {
                                 return Err("graph marker import ordering mismatch".into());

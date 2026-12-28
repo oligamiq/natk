@@ -20,6 +20,12 @@ struct Boundary {
     consumer_body: Range<usize>,
     frame_lanes: usize,
     graph: bool,
+    parent_graph: bool,
+}
+struct EntryLocal {
+    read: bool,
+    index: u32,
+    range: Range<usize>,
 }
 struct Facts {
     boundaries: Vec<Boundary>,
@@ -42,6 +48,8 @@ fn inspect(bytes: &[u8]) -> Result<Facts, String> {
     let mut imported = 0u32;
     let mut marker_index = None;
     let mut graph_markers = HashMap::new();
+    let mut graph_parent_mode = None;
+    let mut entry_locals = HashMap::<u32, Vec<EntryLocal>>::new();
     let mut graph_calls = Vec::new();
     let mut graph_returns = Vec::new();
     let mut marker_calls = vec![];
@@ -74,7 +82,15 @@ fn inspect(bytes: &[u8]) -> Result<Facts, String> {
                         }
                         marker_index = Some(imported);
                     }
-                    if imp.module == host_codrive::GRAPH_ABI {
+                    if matches!(
+                        imp.module,
+                        host_codrive::GRAPH_ABI | host_codrive::PARENT_GRAPH_ABI
+                    ) {
+                        let parent = imp.module == host_codrive::PARENT_GRAPH_ABI;
+                        if graph_parent_mode.is_some_and(|old| old != parent) {
+                            return Err("Co-Drive proof mixed graph namespaces".into());
+                        }
+                        graph_parent_mode = Some(parent);
                         let edge = host_codrive::graph_edge_index(imp.name)
                             .ok_or("Co-Drive proof invalid graph edge name")?;
                         if graph_markers.insert(imported, (edge, ty)).is_some() {
@@ -107,10 +123,26 @@ fn inspect(bytes: &[u8]) -> Result<Facts, String> {
                 let mut reader = body.get_operators_reader().map_err(|e| e.to_string())?;
                 let mut active_marker: Option<(usize, usize)> = None;
                 let mut active_graph: Option<(usize, usize)> = None;
+                let mut op_index = 0usize;
                 while !reader.eof() {
                     let begin = reader.original_position();
                     let op = reader.read().map_err(|e| e.to_string())?;
                     let end = reader.original_position();
+                    if op_index < 4 {
+                        let local = match op {
+                            Operator::LocalGet { local_index } => Some((true, local_index)),
+                            Operator::LocalSet { local_index } => Some((false, local_index)),
+                            _ => None,
+                        };
+                        if let Some((read, local_index)) = local {
+                            entry_locals.entry(index).or_default().push(EntryLocal {
+                                read,
+                                index: local_index,
+                                range: begin..end,
+                            });
+                        }
+                    }
+                    op_index += 1;
                     if let Some((first, count)) = active_marker.as_mut() {
                         match op {
                             Operator::LocalGet { .. } => *count += 1,
@@ -184,6 +216,7 @@ fn inspect(bytes: &[u8]) -> Result<Facts, String> {
     let export_section = export_section.ok_or("Co-Drive evidence missing export bounds")?;
     let mut boundaries = vec![];
     let graph = !graph_markers.is_empty();
+    let parent_graph = graph_parent_mode == Some(true);
     let stripped = marker_index.is_none() && !graph;
     if stripped {
         if exports.len() != 1
@@ -215,7 +248,11 @@ fn inspect(bytes: &[u8]) -> Result<Facts, String> {
                 .find(|(id, _)| *id == edge)
                 .ok_or("Co-Drive graph proof missing exact edge marker")?;
             let sig = &types[*marker_ty as usize];
-            if ty.params() != sig.params()
+            let mut expected = sig.params().to_vec();
+            if parent_graph {
+                expected.push(V::I64);
+            }
+            if ty.params() != expected
                 || ty.results() != [V::I32, V::I64]
                 || sig.params().first() != Some(&V::I64)
                 || sig.results() != [V::I64]
@@ -252,6 +289,38 @@ fn inspect(bytes: &[u8]) -> Result<Facts, String> {
             if !*read {
                 return Err("Co-Drive graph proof resume overwrote owned token".into());
             }
+            let marker_ty = graph_markers
+                .values()
+                .find(|(id, _)| *id == *edge)
+                .map(|(_, ty)| &types[*ty as usize])
+                .ok_or("Co-Drive proof missing graph marker type")?;
+            let restored_range = if parent_graph {
+                let ops = entry_locals
+                    .get(&consumer)
+                    .ok_or("parent graph proof missing reason/token reconstruction")?;
+                let [reason, token, payload, tag] = ops.as_slice() else {
+                    return Err(
+                        "parent graph proof requires four actual entry reconstruction ops".into(),
+                    );
+                };
+                if !reason.read
+                    || reason.index as usize != marker_ty.params().len()
+                    || !token.read
+                    || token.index != 0
+                    || payload.read
+                    || tag.read
+                    || (tag.index as usize) < consumer_ty.params().len()
+                    || tag.index.checked_add(1) != Some(payload.index)
+                {
+                    return Err(
+                        "parent graph proof invalid reason/token nominal tuple reconstruction"
+                            .into(),
+                    );
+                }
+                reason.range.start..tag.range.end
+            } else {
+                restore.clone()
+            };
             boundaries.push(Boundary {
                 producer: *producer,
                 consumer,
@@ -259,11 +328,12 @@ fn inspect(bytes: &[u8]) -> Result<Facts, String> {
                 consumer_name,
                 marker: marker.clone(),
                 save: save.clone(),
-                restore: restore.clone(),
+                restore: restored_range,
                 producer_body,
                 consumer_body,
-                frame_lanes: consumer_ty.params().len() - 1,
+                frame_lanes: marker_ty.params().len() - 1,
                 graph: true,
+                parent_graph,
             });
         }
     } else {
@@ -346,6 +416,7 @@ fn inspect(bytes: &[u8]) -> Result<Facts, String> {
                 consumer_body,
                 frame_lanes: *lanes,
                 graph: false,
+                parent_graph: false,
             });
             producer = consumer;
             producer_name = consumer_name;
@@ -449,7 +520,18 @@ pub(super) fn verify(
             let mut details = vec![];
             for boundary in &facts.boundaries {
                 ranges.push(boundary.marker.clone());
-                let detail = if boundary.graph {
+                let detail = if boundary.parent_graph {
+                    format!(
+                        "actual protected parent graph edge marker call at Wasm bytes {}..{} in {} (function {}); exact typed host frame with {} saved lane(s); defined {} (function {}) accepts original token plus same lanes plus host-provided reason; actual nominal reason/token reconstruction",
+                        boundary.marker.start,
+                        boundary.marker.end,
+                        boundary.producer_name,
+                        boundary.producer,
+                        boundary.frame_lanes,
+                        boundary.consumer_name,
+                        boundary.consumer
+                    )
+                } else if boundary.graph {
                     format!(
                         "actual graph edge marker call at Wasm bytes {}..{} in {} (function {}); exact typed host frame with {} lane(s); defined {} (function {}) accepts owned token plus same lanes",
                         boundary.marker.start,
