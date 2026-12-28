@@ -2,7 +2,9 @@
 //! linear memory, no ambient I/O. This adapter has no selection policy;
 //! ordinary source code chooses which actual completion to consume.
 use super::*;
-use crate::codrive::{ColdOp, Completion, DriveReport, Driver, ParkedOp, ResumePermit, Step};
+use crate::codrive::{
+    ColdOp, Completion, DriveReport, Driver, ParkedOp, ResumePermit, Step, TestWake,
+};
 use std::time::Duration;
 use wasmi::{Caller, Config, Engine, Error, Linker, Module as WasmiModule, Store};
 
@@ -32,9 +34,8 @@ pub(super) fn verify_imports(bytes: &[u8]) -> Result<(), String> {
                         "pair_advance" | "test_pair_release" | "test_pair_terminal" => {
                             (vec![V::I64, V::I32], vec![V::I64; 2])
                         }
-                        "pair_observe" | "op_advance" | "test_op_release" | "test_op_terminal" => {
-                            (vec![V::I64], vec![V::I64; 2])
-                        }
+                        "pair_observe" | "pair_wait" | "op_advance" | "test_op_release"
+                        | "test_op_terminal" => (vec![V::I64], vec![V::I64; 2]),
                         "pair_finish" | "pair_stop" => (vec![V::I64, V::I32], vec![V::I64]),
                         "winner_completion" => (vec![V::I64], vec![V::I64; 3]),
                         "winner_take_loser" | "op_stop" => (vec![V::I64], vec![V::I64]),
@@ -66,7 +67,7 @@ pub(super) fn verify_imports(bytes: &[u8]) -> Result<(), String> {
             _ => {}
         }
     }
-    if names.len() != CODRIVE_NAMES.len() {
+    if names.len() != 18 + usize::from(names.contains("pair_wait")) {
         return Err("incomplete Co-Drive ABI group".into());
     }
     let [(ENTRY, ExternalKind::Func, entry)] = exports.as_slice() else {
@@ -182,6 +183,7 @@ struct State {
     live: bool,
     next: i64,
     entries: [Option<(i64, Owned)>; 2],
+    wake: Option<TestWake>,
 }
 impl State {
     fn new() -> Self {
@@ -191,6 +193,7 @@ impl State {
             live: false,
             next: 2,
             entries: Default::default(),
+            wake: None,
         }
     }
     fn check_pool(&self, p: i64) -> Result<(), Error> {
@@ -340,6 +343,63 @@ impl State {
         self.put(slot, t, Owned::Pair([a, b]));
         Ok((mask, t))
     }
+    fn pair_wait(&mut self, t: i64) -> Result<(i64, i64), Error> {
+        // A nonblocking snapshot is always attempted first. Known ready
+        // and already-issued permissions do not arm a waiter.
+        let (mask, _) = self.pair_observe(t)?;
+        if mask != 0 {
+            return Ok((mask, t));
+        }
+        let i = self.index(t)?;
+        let Some((_, Owned::Pair([a, b]))) = &self.entries[i] else {
+            return Err(invalid("expected pair owner"));
+        };
+        let (Some(left), Some(right)) = (a.parked(), b.parked()) else {
+            return Err(invalid("wait requires two parked interests"));
+        };
+        let result = if let Some(wake) = self.wake.take() {
+            let key = match wake {
+                TestWake::Left => left.interest_key(),
+                TestWake::Right => right.interest_key(),
+            };
+            let events = self.driver.event_source();
+            std::thread::scope(|s| {
+                let (sender, receiver) = std::sync::mpsc::channel();
+                let event = s.spawn(move || {
+                    if receiver.recv_timeout(WATCHDOG).is_ok() {
+                        events.release(&key)?;
+                    }
+                    Ok::<(), crate::codrive::DriveError>(())
+                });
+                // If readiness is already confirmed, the sender is dropped
+                // without signalling; the controller exits without release.
+                let result =
+                    self.driver
+                        .wait_any_timeout_notify(left, Some(right), WATCHDOG, move || {
+                            let _ = sender.send(());
+                        });
+                event
+                    .join()
+                    .map_err(|_| crate::codrive::DriveError::HostFailure)??;
+                result
+            })
+            .map_err(host_error)?
+        } else {
+            self.driver
+                .wait_any_timeout(left, Some(right), WATCHDOG)
+                .map_err(host_error)?
+        };
+        let Some(mut permits) = result else {
+            return Ok((0, t));
+        };
+        let Some((_, Owned::Pair([a, b]))) = &mut self.entries[i] else {
+            unreachable!()
+        };
+        let mask = i64::from(permits.mask());
+        a.permit(permits.take_left());
+        b.permit(permits.take_right());
+        Ok((mask, t))
+    }
     fn pair_finish(&mut self, t: i64, right: i32) -> Result<i64, Error> {
         let side = Self::side(right)?;
         let (_, Owned::Pair([a, b])) =
@@ -444,7 +504,11 @@ impl State {
     }
 }
 
-pub(super) fn execute(artifact: &Artifact, fuel: u64) -> Result<(Value, DriveReport), String> {
+pub(super) fn execute(
+    artifact: &Artifact,
+    fuel: u64,
+    wake: Option<TestWake>,
+) -> Result<(Value, DriveReport), String> {
     if artifact.host != HostKind::CoDriveTest {
         return Err("explicit codrive test capability required".into());
     }
@@ -452,7 +516,9 @@ pub(super) fn execute(artifact: &Artifact, fuel: u64) -> Result<(Value, DriveRep
     config.consume_fuel(true);
     let engine = Engine::new(&config);
     let module = WasmiModule::new(&engine, artifact.wasm()).map_err(|e| e.to_string())?;
-    let mut store = Store::new(&engine, State::new());
+    let mut state = State::new();
+    state.wake = wake;
+    let mut store = Store::new(&engine, state);
     store.set_fuel(fuel).map_err(|e| e.to_string())?;
     let mut linker = Linker::<State>::new(&engine);
     macro_rules! host {
@@ -480,6 +546,9 @@ pub(super) fn execute(artifact: &Artifact, fuel: u64) -> Result<(Value, DriveRep
     host!("pair_observe", |mut c: Caller<'_, State>, t: i64| c
         .data_mut()
         .pair_observe(t));
+    host!("pair_wait", |mut c: Caller<'_, State>, t: i64| c
+        .data_mut()
+        .pair_wait(t));
     host!("pair_finish", |mut c: Caller<'_, State>, t: i64, r: i32| c
         .data_mut()
         .pair_finish(t, r));

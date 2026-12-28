@@ -6,6 +6,7 @@ use std::task::test::TestWinner;
 use std::task::test::advance_pair;
 use std::task::test::observe_pair;
 use std::task::test::finish_pair;
+use std::task::test::wait_pair;
 #[noncopy]
 pub enum SelectStep{Left(TestWinner),Right(TestWinner),NeedWait(TestPair),Refused(TestPair)}
 
@@ -25,4 +26,21 @@ pub fn select2_step(p:TestPair)->SelectStep{
     if (mask&2)==2{return SelectStep::Right(finish_pair(pair,true));}
     if right==3{return SelectStep::Refused(pair);}
     return SelectStep::NeedWait(pair);
+}
+
+// Bounded test-host wait, not a general Natk async continuation. A timeout
+// returns the still-owned pair; no operation is automatically cancelled.
+pub fn select2_wait_step(p:TestPair)->SelectStep{
+    match select2_step(p){
+        SelectStep::Left(w)=>{return SelectStep::Left(w);},
+        SelectStep::Right(w)=>{return SelectStep::Right(w);},
+        SelectStep::Refused(p)=>{return SelectStep::Refused(p);},
+        SelectStep::NeedWait(p)=>{
+            let mut pair:TestPair=p;
+            let mask:u64=wait_pair(&mut pair);
+            if (mask&1)==1{return SelectStep::Left(finish_pair(pair,false));}
+            if (mask&2)==2{return SelectStep::Right(finish_pair(pair,true));}
+            return SelectStep::NeedWait(pair);
+        },
+    }
 }

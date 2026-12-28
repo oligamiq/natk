@@ -560,3 +560,57 @@ fn after_event(p:TestPair)->u64{
         );
     }
 }
+
+#[test]
+fn explicit_source_wait_registers_only_for_real_both_pending_and_preserves_residual() {
+    use natk_core::{codrive::TestWake, execute_with_codrive_wake};
+    let pending = STANDARD_SELECT_SOURCE
+        .replace("select2_step", "select2_wait_step")
+        .replace("create(&mut p,false,42)", "create(&mut p,true,42)");
+    let a = compile(&pending).unwrap();
+    for (side, result) in [(TestWake::Left, 1042), (TestWake::Right, 1099)] {
+        let (value, r) = execute_with_codrive_wake(&a, 1_000_000, side).unwrap();
+        assert_eq!(value, Value::U64(result));
+        assert_eq!(
+            (
+                r.ready,
+                r.pending,
+                r.workers_started,
+                r.registrations,
+                r.stop_requests,
+                r.resumes,
+                r.settled
+            ),
+            (0, 2, 2, 1, 1, 2, 2)
+        );
+        assert!(r.rechecks >= 1);
+    }
+    let ready = STANDARD_SELECT_SOURCE.replace("select2_step", "select2_wait_step");
+    let a = compile(&ready).unwrap();
+    let (value, r) = execute_with_codrive_wake(&a, 1_000_000, TestWake::Right).unwrap();
+    assert_eq!(value, Value::U64(1042));
+    assert_eq!(
+        (r.ready, r.pending, r.workers_started, r.registrations),
+        (1, 0, 0, 0)
+    );
+}
+
+#[test]
+fn source_wait_without_event_returns_owned_pair_for_explicit_settlement() {
+    let source = STANDARD_SELECT_SOURCE
+        .replace("select2_step", "select2_wait_step")
+        .replace("create(&mut p,false,42)", "create(&mut p,true,42)");
+    let a = compile(&source).unwrap();
+    let (value, r) = execute_with_codrive_report(&a, 1_000_000).unwrap();
+    assert_eq!(value, Value::U64(2000));
+    assert_eq!(
+        (
+            r.pending,
+            r.registrations,
+            r.stop_requests,
+            r.resumes,
+            r.settled
+        ),
+        (2, 1, 2, 2, 2)
+    );
+}

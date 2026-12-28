@@ -112,7 +112,7 @@ impl HostKind {
         self.input() || self.storage()
     }
 }
-const CODRIVE_NAMES: [&str; 18] = [
+const CODRIVE_NAMES: [&str; 19] = [
     "pool_open",
     "op_new",
     "pair_make",
@@ -131,6 +131,7 @@ const CODRIVE_NAMES: [&str; 18] = [
     "test_op_terminal",
     "pair_stop",
     "test_pair_terminal",
+    "pair_wait",
 ];
 fn codrive_primitive(name: &str) -> bool {
     CODRIVE_NAMES.contains(&name)
@@ -2033,7 +2034,8 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
             + usize::from(names.contains("block_truncate"))
             + usize::from(has_output)
             + usize::from(has_diagnostics)
-            + CODRIVE_NAMES.len() * usize::from(has_codrive)
+            + 18 * usize::from(has_codrive)
+            + usize::from(names.contains("pair_wait"))
         || has_codrive
             && (has_input
                 || has_storage
@@ -2120,7 +2122,9 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
             "pair_advance" | "test_pair_release" | "test_pair_terminal" => {
                 parameters == [pair, boolean] && refs == [Some(true), None] && result == word
             }
-            "pair_observe" => parameters == [pair] && refs == [Some(true)] && result == word,
+            "pair_observe" | "pair_wait" => {
+                parameters == [pair] && refs == [Some(true)] && result == word
+            }
             "pair_finish" => {
                 parameters == [pair, boolean] && refs == [None, None] && result == winner
             }
@@ -2890,7 +2894,16 @@ pub fn execute_with_codrive_report(
     fuel: u64,
 ) -> Result<(Value, crate::codrive::DriveReport), String> {
     verify_artifact(artifact)?;
-    host_codrive::execute(artifact, fuel)
+    host_codrive::execute(artifact, fuel, None)
+}
+/// Explicit bounded test-host event scheduled only after actual wait registration.
+pub fn execute_with_codrive_wake(
+    artifact: &Artifact,
+    fuel: u64,
+    wake: crate::codrive::TestWake,
+) -> Result<(Value, crate::codrive::DriveReport), String> {
+    verify_artifact(artifact)?;
+    host_codrive::execute(artifact, fuel, Some(wake))
 }
 /// Execute with exactly one caller-provided owned input byte buffer.
 pub fn execute_with_input(artifact: &Artifact, fuel: u64, bytes: Vec<u8>) -> Result<Value, String> {

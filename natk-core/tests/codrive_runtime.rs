@@ -358,3 +358,45 @@ fn nonblocking_ready_snapshot_never_registers_or_loses_later_completion() {
         (before.registrations + 1, 4, 4)
     );
 }
+
+#[test]
+fn timed_wait_never_registers_already_confirmed_completion_and_timeout_preserves_owners() {
+    let mut d = Driver::new();
+    let left = parked(&mut d, 11);
+    let right = parked(&mut d, 22);
+    let e = d.event_source();
+    assert!(
+        d.wait_any_timeout(&left, Some(&right), Duration::from_millis(1))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(d.report().registrations, 1);
+    assert_eq!(d.finish().unwrap_err(), DriveError::Unresolved);
+    e.release(&left.interest_key()).unwrap();
+    e.wait_terminal(&left.interest_key(), WATCHDOG).unwrap();
+    let mut w = d
+        .wait_any_timeout(&left, Some(&right), Duration::ZERO)
+        .unwrap()
+        .unwrap();
+    assert_eq!(w.mask(), 1, "completion wins even with expired deadline");
+    assert_eq!(
+        d.report().registrations,
+        1,
+        "already terminal needs no registration"
+    );
+    assert_eq!(
+        d.resume(left, w.take_left().unwrap()).unwrap(),
+        Completion::Value(11)
+    );
+    d.request_stop(&right).unwrap();
+    e.wait_terminal(&right.interest_key(), WATCHDOG).unwrap();
+    let mut w = d
+        .wait_any_timeout(&right, None, Duration::ZERO)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        d.resume(right, w.take_left().unwrap()).unwrap(),
+        Completion::Cancelled
+    );
+    assert_eq!(d.finish().unwrap().settled, 2);
+}

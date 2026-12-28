@@ -14,6 +14,7 @@ pub enum Completion{Value(u64),Cancelled,HostFailure}
 #[host(pair_make)]extern fn pair_host(a:TestOp,b:TestOp)->TestPair;
 #[host(pair_advance)]extern fn advance_pair_host(p:&mut TestPair,right:bool)->u64;
 #[host(pair_observe)]extern fn observe_pair_host(p:&mut TestPair)->u64;
+#[host(pair_wait)]extern fn wait_pair_host(p:&mut TestPair)->u64;
 #[host(pair_finish)]extern fn finish_pair_host(p:TestPair,right:bool)->TestWinner;
 #[host(winner_completion)]extern fn winner_host(w:&TestWinner)->Completion;
 #[host(winner_take_loser)]extern fn loser_host(w:TestWinner)->TestOp;
@@ -33,6 +34,7 @@ pub fn create(p:&mut TestPool,pending:bool,value:u64)->OpResult{return new_host(
 pub fn pair(a:TestOp,b:TestOp)->TestPair{return pair_host(a,b);}
 pub fn advance_pair(p:&mut TestPair,right:bool)->u64{return advance_pair_host(&mut p,right);}
 pub fn observe_pair(p:&mut TestPair)->u64{return observe_pair_host(&mut p);}
+pub fn wait_pair(p:&mut TestPair)->u64{return wait_pair_host(&mut p);}
 pub fn finish_pair(p:TestPair,right:bool)->TestWinner{return finish_pair_host(p,right);}
 pub fn winner(w:&TestWinner)->Completion{return winner_host(&w);}
 pub fn residual(w:TestWinner)->TestOp{return loser_host(w);}

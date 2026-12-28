@@ -2400,3 +2400,24 @@ unknown or mixed capability groups are refused. The current host calls
 remain opaque for suspend/allocation optimization assertions, so hard
 requirements fail closed. This is not the general wait/select executor,
 source-level async continuation ABI or final select optimization.
+
+### Bounded test-host real wait (experimental)
+
+`std::task::select2::select2_wait_step` is ordinary source layered on
+`select2_step`. It waits only for the NeedWait pair, reuses the returned
+permit, and returns a still-owned NeedWait pair on watchdog timeout. The
+optional exact `pair_wait` import extends the 18-function legacy group to
+19 functions; the loader still validates existing 18-function artifacts.
+The host checks an already-confirmed completion before arming. Actual
+registration and predicate checks share the worker-publication mutex;
+waiting releases that mutex atomically. Completion is checked before the
+deadline decision, so an already-confirmed completion wins even for a zero
+timeout. No implicit stop is performed on timeout. The explicit
+`execute_with_codrive_wake` test controller releases one actual worker
+only after the registration signal, not before. It is skipped entirely
+when the Ready path has no wait.
+
+This is **blocking test-host** waiting, not a generic guest async
+continuation, not a general executor, and not compile-time elimination of
+select branches. The `no_suspend`/`no_alloc` host-effect verdict remains
+Unknown until the concrete semantics and final artifact prove otherwise.

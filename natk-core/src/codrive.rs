@@ -86,6 +86,13 @@ pub struct InterestKey {
     generation: u64,
 }
 
+/// Explicit test-only event schedule, released by a host controller after
+/// a real multi-interest registration. No general source IO authority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TestWake {
+    Left,
+    Right,
+}
 #[must_use]
 #[derive(Debug)]
 pub struct ParkedOp {
@@ -501,6 +508,56 @@ impl Driver {
                 .wake
                 .wait(state)
                 .map_err(|_| DriveError::HostFailure)?;
+        }
+    }
+    /// Bounded wait for a confirmed completion. Neither timeout nor an
+    /// immediately-ready result consumes an owner. An actual ready snapshot
+    /// takes precedence over a deadline, including a zero-duration query.
+    pub fn wait_any_timeout(
+        &self,
+        left: &ParkedOp,
+        right: Option<&ParkedOp>,
+        timeout: Duration,
+    ) -> Result<Option<WakeSet>, DriveError> {
+        self.wait_any_timeout_notify(left, right, timeout, || {})
+    }
+    pub(crate) fn wait_any_timeout_notify(
+        &self,
+        left: &ParkedOp,
+        right: Option<&ParkedOp>,
+        timeout: Duration,
+        registered: impl FnOnce(),
+    ) -> Result<Option<WakeSet>, DriveError> {
+        self.validate_pair(left, right)?;
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or(DriveError::Timeout)?;
+        let mut state = self.hub.state.lock().map_err(|_| DriveError::HostFailure)?;
+        if let Some(ready) = Self::ready_snapshot(&mut state, left, right)? {
+            return Ok(Some(ready));
+        }
+        if deadline <= Instant::now() {
+            return Ok(None);
+        }
+        state.report.registrations = state.report.registrations.saturating_add(1);
+        self.hub.observe.notify_all();
+        registered();
+        loop {
+            state.report.rechecks = state.report.rechecks.saturating_add(1);
+            self.hub.observe.notify_all();
+            if let Some(ready) = Self::ready_snapshot(&mut state, left, right)? {
+                return Ok(Some(ready));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(None);
+            }
+            let (next, _) = self
+                .hub
+                .wake
+                .wait_timeout(state, remaining)
+                .map_err(|_| DriveError::HostFailure)?;
+            state = next;
         }
     }
     pub fn request_stop(&self, operation: &ParkedOp) -> Result<(), DriveError> {
