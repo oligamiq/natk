@@ -3164,8 +3164,8 @@ fn prepare_codrive_nominal_two(s:&Input,symbols:&Block,layout:&Block,sigs:&Block
     return graph_bad(8,split.start,root_end);
 }
 
-// A terminal exhaustive nominal match may have one real host suspension
-// edge and otherwise ordinary terminal arms. Every arm uses the same
+// A terminal exhaustive nominal match admits one ordinary/protected
+// suspension edge or two ordinary Pair edges and ordinary terminal arms. Every arm uses the same
 // checked post-scrutinee owner snapshot. Awaiting an owned value transfers
 // only that arm's actual live frame; cold arms return without a marker.
 #[copy]
@@ -3206,7 +3206,7 @@ fn graph_match_capture(s:&Input,layout:&Block,locals:&mut Block,code:&mut Block,
     }
     return good(width|(mask<<8));
 }
-fn graph_terminal_match_arm(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,owner:u64,authority:u64,start:u64,end:u64)->GraphMatchEdge{
+fn graph_terminal_match_arm(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,owner:u64,authority:u64,start:u64,end:u64,second:bool)->GraphMatchEdge{
     let param:u64=parameter_at(&sigs,authority,0);
     let pair_ty:u64=sig_field(&sigs,param,5);
     let result_ty:u64=sig_field(&sigs,authority,5);
@@ -3254,7 +3254,9 @@ fn graph_terminal_match_arm(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,lo
                     if index==missing()||!byte(&mut code,65)||!byte(&mut code,1)||!local_get(&mut code,index){return graph_match_bad(101,n.start,n.end);}
                     let captured:CheckResult=graph_match_capture(&s,&layout,&mut locals,&mut code,n,end);
                     if captured.code!=0{return graph_match_error(captured);}
-                    if !byte(&mut code,16)||!uleb(&mut code,sig_field(&sigs,authority,11))||!byte(&mut code,15){return graph_match_bad(101,n.start,n.end);}
+                    let mut marker:u64=sig_field(&sigs,authority,11);
+                    if second{marker=callable_count(&sigs);}
+                    if !byte(&mut code,16)||!uleb(&mut code,marker)||!byte(&mut code,15){return graph_match_bad(101,n.start,n.end);}
                     let frame:OwnerResult=snapshot(&locals,&mut states);
                     if frame.code!=0{return graph_match_error(owner_error(frame));}
                     return GraphMatchEdge{code:0,start:0,end:0,frame:frame.value,split:n.start,arm_end:end,width:captured.value&255,mask:captured.value>>8};
@@ -3353,6 +3355,7 @@ fn prepare_codrive_terminal_match(s:&Input,symbols:&Block,layout:&Block,sigs:&Bl
     let scope:u64=function_scope(&sigs,owner);
     let mut pos:u64=n.body_start;let mut i:u64=0;let mut seen:u64=0;
     let mut pending:GraphMatchEdge=graph_match_cold();
+    let mut second:GraphMatchEdge=graph_match_cold();
     while i<n.count{
         let restored:OwnerResult=restore_snapshot(&mut locals,&states,entry.value);
         if restored.code!=0{return graph_body_error(owner_error(restored));}
@@ -3386,11 +3389,17 @@ fn prepare_codrive_terminal_match(s:&Input,symbols:&Block,layout:&Block,sigs:&Bl
         }
         match block(&s,token_span(after).end,n.body_end){
             Parsed::Ok(arm)=>{
-                let edge:GraphMatchEdge=graph_terminal_match_arm(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,authority,arm.start,arm.end);
+                let edge:GraphMatchEdge=graph_terminal_match_arm(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,authority,arm.start,arm.end,pending.frame!=missing());
                 if edge.code!=0{return graph_bad(edge.code,edge.start,edge.end);}
                 if edge.frame!=missing(){
-                    if pending.frame!=missing(){return graph_bad(2,arm.start,arm.end);}
-                    pending=edge;
+                    if pending.frame==missing(){pending=edge;}
+                    else{
+                        // The existing exact two-edge writer supports
+                        // ordinary one-owner Pair waits only. Protected
+                        // and third edges remain deliberately unsupported.
+                        if authority_kind!=35||second.frame!=missing(){return graph_bad(2,arm.start,arm.end);}
+                        second=edge;
+                    }
                 }
                 if !byte(&mut code,11){return graph_bad(101,arm.start,arm.end);}
                 let sep:Token=next(&s,arm.end);
@@ -3405,15 +3414,33 @@ fn prepare_codrive_terminal_match(s:&Input,symbols:&Block,layout:&Block,sigs:&Bl
     let mut expected:u64=18446744073709551615;if count<64{expected=(1<<count)-1;}
     let close:Token=next(&s,pos);
     if seen!=expected||pending.frame==missing()||symbol(&s,close)!=125||token_span(close).start!=n.body_end{return graph_bad(2,n.start,n.end);}
-    // No implicit success for malformed runtime variants. The only real
-    // suspension edge is the validated marker Return inside its actual arm.
+    // No implicit success for malformed runtime variants. Each suspension
+    // marker returns only from its actual selected arm.
     if !byte(&mut code,0)||!byte(&mut code,11){return graph_bad(101,n.start,n.end);}
     let first_decl:u64=length(&decls);let first_code:u64=length(&code);
     let restored:OwnerResult=restore_snapshot(&mut locals,&states,pending.frame);
     if restored.code!=0{return graph_body_error(owner_error(restored));}
-    let released:OwnerResult=release_snapshot(&mut states,entry.value);
-    if released.code!=0{return graph_body_error(owner_error(released));}
-    let resumed:CheckResult=graph_terminal_match_resume(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,authority,pending,first_decl);
-    if resumed.code!=0{return graph_body_error(resumed);}
+    if second.frame==missing(){
+        let released:OwnerResult=release_snapshot(&mut states,entry.value);
+        if released.code!=0{return graph_body_error(owner_error(released));}
+        let resumed:CheckResult=graph_terminal_match_resume(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,authority,pending,first_decl);
+        if resumed.code!=0{return graph_body_error(resumed);}
+    }else{
+        // Each arm owns an independent snapshot, capture shape and
+        // physical continuation. Keep both immutable snapshots live
+        // through both complete suffix checks, then serialize the exact
+        // existing two-edge preparation metadata.
+        let resumed:CheckResult=graph_terminal_match_resume(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,authority,pending,first_decl);
+        if resumed.code!=0{return graph_body_error(resumed);}
+        let second_decl:u64=length(&decls);let second_code:u64=length(&code);
+        let restored_second:OwnerResult=restore_snapshot(&mut locals,&states,second.frame);
+        if restored_second.code!=0{return graph_body_error(owner_error(restored_second));}
+        let resumed_second:CheckResult=graph_terminal_match_resume(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,authority,second,second_decl);
+        if resumed_second.code!=0{return graph_body_error(resumed_second);}
+        let released:OwnerResult=release_snapshot(&mut states,entry.value);
+        if released.code!=0{return graph_body_error(owner_error(released));}
+        match truncate(&mut states,0){Status::Ok=>{},Status::Err(e)=>{return graph_bad(11,n.start,n.end);},}
+        if !capture_word(&mut states,pending.width|(pending.mask<<8))||!capture_word(&mut states,second.width|(second.mask<<8))||!capture_word(&mut states,first_decl)||!capture_word(&mut states,first_code)||!capture_word(&mut states,second_decl)||!capture_word(&mut states,second_code){return graph_bad(11,n.start,n.end);}
+    }
     return GraphBody{code:0,start:0,end:0,width:pending.width,mask:pending.mask,first_decl:first_decl,first_code:first_code,wrapper:missing()};
 }

@@ -1752,6 +1752,13 @@ fn emit_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&
     let graph:GraphBody=prepare_codrive_graph(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,authority);
     if graph.code!=0{return pack_status(200+graph.code,graph.start,graph.end);}
     if graph.wrapper!=missing()&&length(&states)==4{return emit_codrive_nominal_two(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,owner,authority,graph);}
+    // Root nominal match with two direct alternatives produces the same
+    // checked frame/partition metadata as the existing direct two-edge
+    // preparation. No wrapper/caller-suffix relocation is needed.
+    if graph.wrapper==missing()&&length(&states)==6&&graph.start==0&&graph.end==0{
+        if record_field(&sigs,authority,10)!=35||seq_word(&states,0)!=(graph.width|(graph.mask<<8))||seq_word(&states,2)!=graph.first_decl||seq_word(&states,3)!=graph.first_code{return 102;}
+        return emit_prepared_codrive_two(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,owner,authority);
+    }
     let last_decl:u64=length(&decls);let last_code:u64=length(&code);
     let static_ready:bool=graph.end!=0;
     let authority_kind:u64=record_field(&sigs,authority,10);
@@ -2075,6 +2082,9 @@ fn emit_codrive_two(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mu
     if branched{prepared=prepare_codrive_branch(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,authority);}
     else{prepared=prepare_codrive_two(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,authority);}
     if prepared.code!=0{return pack_status(200+prepared.code,prepared.start,prepared.end);}
+    return emit_prepared_codrive_two(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,owner,authority);
+}
+fn emit_prepared_codrive_two(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,owner:u64,authority:u64)->u64{
     if length(&states)!=6{return 102;}
     let shape0:u64=seq_word(&states,0);let shape1:u64=seq_word(&states,1);
     let d0:u64=seq_word(&states,2);let c0:u64=seq_word(&states,3);let d1:u64=seq_word(&states,4);let c1:u64=seq_word(&states,5);

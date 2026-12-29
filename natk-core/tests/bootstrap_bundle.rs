@@ -13728,3 +13728,188 @@ fn native_r50_variable_scope_real_configured_runtime_complete_members() {
         (2, 0, 2, 2)
     );
 }
+
+fn r52_terminal_nominal_multi_source(which: u64) -> String {
+    let src = r32_direct_source(true);
+    let (prefix, _) = src.split_once("async fn main()->u64{").unwrap();
+    let left_pending = which < 2;
+    format!(
+        r#"{prefix}
+#[noncopy]enum Pick{{First(TestPair),Second(TestPair),ColdA(TestPair),ColdB(TestPair)}}
+fn pick(p:TestPair,which:u64)->Pick{{if which==0{{return Pick::First(p);}}if which==1{{return Pick::Second(p);}}if which==2{{return Pick::ColdA(p);}}return Pick::ColdB(p);}}
+async fn main()->u64{{
+    let mut pool:TestPool=open_owner();
+    let a:TestOp=create_owner(&mut pool,{left_pending},42);
+    let b:TestOp=create_owner(&mut pool,true,99);
+    let mut p:TestPair=pair(a,b);
+    park_pair(&mut p);
+    let mut which:u64={which};
+    let chosen:Pick=pick(p,which);
+    match chosen{{
+      Pick::First(q)=>{{let mut score:u64=17;let returned:TestPair=await wait_owned(q);return settle_pair(returned)+finish_bucket(pool)+score;}},
+      Pick::Second(q)=>{{let mut score:u64=23;let mut flag:bool=false;let returned:TestPair=await wait_owned(q);return settle_pair(returned)+finish_bucket(pool)+adjust(score,flag);}},
+      Pick::ColdA(q)=>{{return settle_pair(q)+finish_bucket(pool)+5;}},
+      Pick::ColdB(q)=>{{return settle_pair(q)+finish_bucket(pool)+9;}},
+    }}
+}}
+"#
+    )
+}
+
+#[test]
+fn native_terminal_nominal_two_direct_edges_and_cold_path_exact_parity() {
+    use natk_core::codrive::TestWake::{Left, Right};
+    use wasmparser::ValType::{I32, I64};
+    let c = compiler();
+    for which in 0..4 {
+        let source = r52_terminal_nominal_multi_source(which);
+        let stage0 = natk_core::compile(&source).unwrap();
+        let (status, bytes) = output(&c, framed(&source, &r32_modules(R32_ASYNC)));
+        assert_eq!(status, Value::U64(0), "{which}: {source}");
+        let bytes = bytes.unwrap();
+        r44b_shape(&bytes, &[I64, I64, I64], &[I64, I64, I64, I32]);
+        let native = natk_core::load_bootstrap_artifact(bytes).unwrap();
+        for (wake, expected) in [
+            (
+                Left,
+                if which == 0 {
+                    1059
+                } else if which == 1 {
+                    1165
+                } else if which == 2 {
+                    1047
+                } else {
+                    1051
+                },
+            ),
+            (
+                Right,
+                if which == 0 {
+                    1116
+                } else if which == 1 {
+                    1222
+                } else if which == 2 {
+                    1047
+                } else {
+                    1051
+                },
+            ),
+        ] {
+            for a in [&stage0, &native] {
+                let (v, r) = natk_core::execute_with_codrive_wake(a, 1_000_000, wake).unwrap();
+                assert_eq!(v, Value::U64(expected), "{which} {wake:?}");
+                assert_eq!(
+                    (r.registrations, r.guest_resume_calls),
+                    (usize::from(which < 2) as u64, usize::from(which < 2) as u64)
+                );
+                if which < 2 {
+                    assert_eq!(
+                        (r.workers_started, r.stop_requests, r.resumes, r.settled),
+                        (2, 1, 2, 2)
+                    );
+                } else {
+                    assert_eq!(
+                        (r.workers_started, r.registrations, r.guest_resume_calls),
+                        (0, 0, 0)
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn native_terminal_nominal_two_edges_distinct_owner_frames_and_final_proof() {
+    use natk_core::codrive::TestWake::Left;
+    use wasmparser::ValType::{I32, I64};
+    let c = compiler();
+    let base = r52_terminal_nominal_multi_source(0);
+    let expanded=base.replace("async fn main()->u64{",r#"
+#[noncopy]enum Inner52{Empty,Held(u64)}
+#[noncopy]enum Outer52{Empty,Held(Inner52)}
+fn eat_inner52(x:Inner52)->u64{match x{Inner52::Empty=>{return 0;},Inner52::Held(n)=>{return n;},}}
+fn eat_outer52(x:Outer52)->u64{match x{Outer52::Empty=>{return 0;},Outer52::Held(n)=>{return eat_inner52(n);},}}
+async fn main()->u64{"#)
+        .replace("let mut score:u64=17;","let mut score:u64=17;let kept:Outer52=Outer52::Held(Inner52::Held(9));")
+        .replace("finish_bucket(pool)+score;}","finish_bucket(pool)+score+eat_outer52(kept);}")
+        .replace("let mut flag:bool=false;","let mut flag:bool=false;let kept:Inner52=Inner52::Held(11);")
+        .replace("finish_bucket(pool)+adjust(score,flag);}","finish_bucket(pool)+adjust(score,flag)+eat_inner52(kept);}");
+    let modules = r32_modules(R32_ASYNC);
+    for (source, want) in [
+        (expanded.clone(), 1068),
+        (
+            expanded.replace("let mut which:u64=0;", "let mut which:u64=1;"),
+            1176,
+        ),
+    ] {
+        let a = r44b_publish(
+            &c,
+            &source,
+            &[I64, I64, I64, I64, I64, I64],
+            &[I64, I64, I64, I32, I64, I64],
+        );
+        let stage0 = natk_core::compile(&source).unwrap();
+        for a in [&a, &stage0] {
+            let (v, r) = natk_core::execute_with_codrive_wake(a, 3_000_000, Left).unwrap();
+            assert_eq!(v, Value::U64(want));
+            assert_eq!(
+                (r.registrations, r.guest_resume_calls, r.settled),
+                (1, 1, 2)
+            );
+        }
+        let attr = "#[expect(async_save,async_restore,async_state_transition,no_suspend,no_alloc)]";
+        let annotated = r35_annotate(&source, attr);
+        let (s, b, rows) = r35_diag(&c, &annotated, &modules);
+        assert_eq!(s, Value::U64(0));
+        assert_eq!(b.unwrap().as_slice(), a.wasm());
+        assert_eq!(
+            rows.unwrap(),
+            r35_rows(
+                &annotated,
+                &modules,
+                &[(attr, &[(4, 107), (8, 106), (16, 106), (32, 106), (64, 106)])]
+            )
+        );
+        r35_reject(
+            &c,
+            &r35_annotate(&source, "#[require(async_state_transition)]"),
+            &modules,
+            Some(106),
+        );
+        r35_reject(
+            &c,
+            &r35_annotate(&source, "#[require(no_alloc)]"),
+            &modules,
+            Some(107),
+        );
+        for invalid in [
+            source.replace("+eat_inner52(kept)", ""),
+            source.replace("+eat_outer52(kept)", ""),
+        ] {
+            assert_ne!(invalid, source);
+            r35_reject(&c, &invalid, &modules, None);
+        }
+    }
+    for invalid in [
+        base.replace("return settle_pair(returned)+finish_bucket(pool)+adjust(score,flag);","return finish_bucket(pool)+adjust(score,flag);"),
+        base.replace("return settle_pair(returned)+finish_bucket(pool)+score;","return true;"),
+        base.replace("return settle_pair(q)+finish_bucket(pool)+9;","return settle_pair(q)+9;"),
+        base.replace("Pick::ColdB(q)=>{return settle_pair(q)+finish_bucket(pool)+9;}","Pick::ColdB(q)=>{let resumed:TestPair=await wait_owned(q);return settle_pair(resumed)+finish_bucket(pool)+9;}"),
+    ]{
+        assert_ne!(invalid,base);
+        r35_reject(&c,&invalid,&modules,None);
+    }
+    let a = r44b_publish(&c, &base, &[I64, I64, I64], &[I64, I64, I64, I32]);
+    let verifier = natk_pending_verifier(
+        &VERIFY_PENDING
+            .replace("::pending_test_wasm;", "::codrive_graph_wasm;")
+            .replace("pending_test_wasm(&b)", "codrive_graph_wasm(&b)"),
+    );
+    assert!(r31_prove(&verifier, a.wasm()));
+    let mut bad = a.wasm().to_vec();
+    let field = bad.windows(6).position(|w| w == b"edge_1").unwrap();
+    bad[field + 5] = b'0';
+    wasmparser::Validator::new().validate_all(&bad).unwrap();
+    assert!(!r31_prove(&verifier, &bad));
+    assert!(natk_core::load_bootstrap_artifact(bad).is_err());
+}
