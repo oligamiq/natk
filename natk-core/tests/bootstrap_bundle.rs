@@ -9618,3 +9618,442 @@ fn selfhost_codrive_task_class_uses_validated_role_not_spelling_or_ordinary_pool
     assert_ne!(bad, source);
     r35_reject(&c, &bad, &r45b_modules(R45B_OP), Some(212));
 }
+// R46c actual stage1-native bounded opaque Task and JoinTicket source.
+// Only the direct root ticket await profile; ordinary synchronous helper
+// handles the exact owned Spawned/Refused alternatives.
+const R46C_TASK: &str = include_str!("../../library/std/task/test_task_async.nk");
+fn r46c_modules(task: &str) -> [(&str, &str); 2] {
+    [
+        ("std::task::test", R30_STD_TEST),
+        ("std::task::test_task_async", task),
+    ]
+}
+fn r46c_source(pending: bool, failure: bool, policy: &str) -> String {
+    let sample = r32_direct_source(true);
+    let (prefix, _) = sample.split_once("async fn main()->u64{").unwrap();
+    let prefix = prefix.replace(
+        "use std::task::test_async::wait_owned_pair as wait_owned;",
+        "",
+    );
+    format!(
+        r#"{prefix}
+use std::task::test_task_async::TaskHandleU64;
+use std::task::test_task_async::JoinTicketU64;
+use std::task::test_task_async::TaskSpawnU64;
+use std::task::test_task_async::TaskExitU64;
+use std::task::test_task_async::spawn;
+use std::task::test_task_async::request_cancel;
+use std::task::test_task_async::prepare_join;
+use std::task::test_task_async::prepare_cancel_join;
+use std::task::test_task_async::drive_join as drive;
+use std::task::test_task_async::take_join;
+use std::task::test_task_async::test_create_failure;
+fn spawn_owner(o:TestOp)->TaskHandleU64{{
+    match spawn(o){{
+        TaskSpawnU64::Spawned(t)=>{{return t;}},
+        // This helper is used for the first task while quota is free.
+        // On actual refusal, retry with exactly the returned cold owner;
+        // do not pretend refusal is completion or erase the cold task.
+        TaskSpawnU64::Refused(cold)=>{{return spawn_owner(cold);}},
+    }}
+}}
+fn failure(p:&mut TestPool)->TestOp{{
+    match test_create_failure(&mut p){{OpResult::Ok(o)=>{{return o;}},OpResult::Err(e)=>{{return failure(&mut p);}},}}
+}}
+fn decode_exit(e:TaskExitU64)->u64{{
+    match e{{TaskExitU64::Completed(v)=>{{return v;}},TaskExitU64::Cancelled=>{{return 100;}},TaskExitU64::HostFailure=>{{return 200;}},}}
+}}
+async fn main()->u64{{
+    let mut pool:TestPool=open_owner();
+    let op:TestOp={};
+    let mut task:TaskHandleU64=spawn_owner(op);
+    {}
+    let mut bias:u64=9;
+    let mut flag:bool=true;
+    let driven:JoinTicketU64=await drive(ticket);
+    let exit:TaskExitU64=take_join(driven);
+    return decode_exit(exit)+finish_bucket(pool)+adjust(bias,flag);
+}}"#,
+        if failure {
+            "failure(&mut pool)".to_owned()
+        } else {
+            format!("create_owner(&mut pool,{pending},42)")
+        },
+        match policy {
+            "explicit" => "request_cancel(&mut task);let ticket:JoinTicketU64=prepare_join(task);",
+            "lazy" => "let ticket:JoinTicketU64=prepare_cancel_join(task);",
+            _ => "let ticket:JoinTicketU64=prepare_join(task);",
+        }
+    )
+}
+fn r46c_shape(bytes: &[u8], frame: &[wasmparser::ValType]) {
+    use std::collections::HashSet;
+    use wasmparser::{
+        Operator, Parser, Payload, TypeRef,
+        ValType::{I32, I64},
+    };
+    let mut types = Vec::new();
+    let mut functions = Vec::new();
+    let mut imported = 0usize;
+    let mut base = HashSet::new();
+    let mut task = HashSet::new();
+    let (mut edge, mut root, mut resume) = (None, None, None);
+    let mut physical = 0usize;
+    let mut marker_calls = 0;
+    let mut export_count = 0;
+    for p in Parser::new(0).parse_all(bytes) {
+        match p.unwrap() {
+            Payload::TypeSection(s) => {
+                types.extend(s.into_iter_err_on_gc_types().map(Result::unwrap))
+            }
+            Payload::ImportSection(s) => {
+                for i in s.into_imports() {
+                    let i = i.unwrap();
+                    let TypeRef::Func(t) = i.ty else {
+                        panic!("nonfunction import")
+                    };
+                    assert_eq!(t as usize, imported);
+                    match i.module {
+                        "natk.codrive.task.test.graph.v1" => {
+                            assert_eq!(i.name, "edge_0");
+                            assert!(edge.replace(imported).is_none());
+                        }
+                        "natk.codrive.task.test.v1" => {
+                            assert!(task.insert(i.name));
+                            let sig = &types[t as usize];
+                            assert_eq!(sig.params(), [I64]);
+                            let outputs = match i.name {
+                                "task_spawn" | "task_take_join" => 2,
+                                "task_request_cancel"
+                                | "task_prepare_join"
+                                | "task_prepare_cancel_join" => 1,
+                                "task_test_create_failure" => 3,
+                                _ => panic!("wrong task field"),
+                            };
+                            assert_eq!(sig.results(), vec![I64; outputs]);
+                        }
+                        "natk.codrive.test.v1" => {
+                            assert!(base.insert(i.name));
+                        }
+                        _ => panic!("unexpected namespace"),
+                    }
+                    assert!(!matches!(
+                        i.name,
+                        "task_wait_join_async" | "pair_wait_async" | "op_wait_async"
+                    ));
+                    functions.push(t);
+                    imported += 1;
+                }
+            }
+            Payload::FunctionSection(s) => {
+                for f in s {
+                    let f = f.unwrap();
+                    assert_eq!(f as usize, functions.len());
+                    functions.push(f);
+                }
+            }
+            Payload::ExportSection(s) => {
+                for e in s {
+                    let e = e.unwrap();
+                    export_count += 1;
+                    match e.name {
+                        "_start" => root = Some(e.index as usize),
+                        "__natk_resume" => resume = Some(e.index as usize),
+                        _ => panic!("extra export"),
+                    }
+                }
+            }
+            Payload::CodeSectionEntry(b) => {
+                let idx = imported + physical;
+                physical += 1;
+                let ops = b
+                    .get_operators_reader()
+                    .unwrap()
+                    .into_iter()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap();
+                for (j, op) in ops.iter().enumerate() {
+                    if let Operator::Call { function_index } = op {
+                        let callee = Some(*function_index as usize);
+                        assert!(callee != root && callee != resume);
+                        if callee == edge {
+                            assert_eq!(Some(idx), root);
+                            assert!(matches!(ops[j + 1], Operator::Return));
+                            marker_calls += 1;
+                        }
+                    }
+                }
+            }
+            Payload::Version { .. } | Payload::CodeSectionStart { .. } | Payload::End(_) => {}
+            _ => panic!("hidden state/section"),
+        }
+    }
+    assert_eq!(
+        (base.len(), task.len(), imported, export_count, marker_calls),
+        (19, 6, 26, 2, 1)
+    );
+    let sig = |f: usize| &types[functions[f] as usize];
+    let root = sig(root.unwrap());
+    assert!(root.params().is_empty());
+    assert_eq!(root.results(), [I32, I64]);
+    let marker = sig(edge.unwrap());
+    assert_eq!(marker.params(), frame);
+    assert_eq!(marker.results(), [I64]);
+    let resumed = sig(resume.unwrap());
+    assert_eq!(resumed.params(), frame);
+    assert_eq!(resumed.results(), [I32, I64]);
+}
+fn r46c_publish(c: &Artifact, source: &str, task: &str, frame: &[wasmparser::ValType]) -> Artifact {
+    let (status, bytes) = output(c, framed(source, &r46c_modules(task)));
+    assert_eq!(status, Value::U64(0), "{source}");
+    let bytes = bytes.unwrap();
+    r46c_shape(&bytes, frame);
+    natk_core::load_bootstrap_artifact(bytes).unwrap()
+}
+#[test]
+fn selfhost_codrive_native_task_join_real_ready_parked_failure_and_explicit_cancel() {
+    use natk_core::codrive::{OpWake, TaskWake, TestWake};
+    use wasmparser::ValType::{I32, I64};
+    let c = compiler();
+    let frame = [I64, I64, I64, I32]; // ticket,pool,bias,flag
+    for (pending, failure, policy, wake, want, workers, stops) in [
+        (true, false, "ordinary", true, 51, 1, 0),
+        (false, false, "ordinary", false, 51, 0, 0),
+        (true, true, "ordinary", true, 209, 1, 0),
+        (true, false, "explicit", false, 109, 1, 1),
+        (true, false, "lazy", false, 109, 1, 1),
+        (false, false, "lazy", false, 51, 0, 0),
+    ] {
+        let a = r46c_publish(
+            &c,
+            &r46c_source(pending, failure, policy),
+            R46C_TASK,
+            &frame,
+        );
+        assert!(execute(&a, 3_000_000).is_err());
+        assert!(natk_core::execute_with_codrive_report(&a, 3_000_000).is_err());
+        assert!(natk_core::execute_with_codrive_wake(&a, 3_000_000, TestWake::Left).is_err());
+        assert!(
+            natk_core::execute_with_codrive_op_wakes(&a, 3_000_000, [OpWake::Release]).is_err()
+        );
+        assert!(natk_core::execute_with_codrive_parent_events(&a, 3_000_000, []).is_err());
+        assert!(natk_core::execute_with_codrive_deadline_wakes(&a, 3_000_000, []).is_err());
+        let events = if wake {
+            vec![TaskWake::Release]
+        } else {
+            vec![]
+        };
+        let (v, r) = natk_core::execute_with_codrive_task_wakes(&a, 3_000_000, events).unwrap();
+        assert_eq!(v, Value::U64(want));
+        assert_eq!(
+            (
+                r.workers_started,
+                r.resumes,
+                r.stop_requests,
+                r.settled,
+                r.guest_start_returns,
+                r.guest_resume_calls
+            ),
+            (workers, workers, stops, workers, 1, 1)
+        );
+        if wake {
+            assert_eq!(r.registrations, 1);
+        } else if workers == 0 {
+            assert_eq!(r.registrations, 0);
+        } else {
+            assert!(r.registrations <= 1);
+        }
+    }
+}
+#[test]
+fn selfhost_codrive_native_task_join_structural_frame_and_physical_proof() {
+    use natk_core::codrive::TaskWake;
+    use wasmparser::ValType::{I32, I64};
+    let c = compiler();
+    // Actual second owner is a cold operation, not a second task or fake
+    // join. Carry it as a complete structural task-bearing nominal tuple
+    // across the ticket boundary, then explicitly settle the cold owner.
+    let source=r46c_source(true,false,"ordinary").replace("async fn main()->u64{",r#"
+#[noncopy]enum CarryInner{Empty,Op(TestOp)}
+#[noncopy]enum CarryOuter{Empty,Held(CarryInner)}
+fn settle_inner(v:CarryInner)->u64{match v{CarryInner::Empty=>{return 0;},CarryInner::Op(o)=>{return settle_op(o);},}}
+fn settle_outer(v:CarryOuter)->u64{match v{CarryOuter::Empty=>{return 0;},CarryOuter::Held(i)=>{return settle_inner(i);},}}
+async fn main()->u64{"#)
+        .replace("let driven:JoinTicketU64=await drive(ticket);","let side:TestOp=create_owner(&mut pool,false,99);let carry:CarryOuter=CarryOuter::Held(CarryInner::Op(side));let driven:JoinTicketU64=await drive(ticket);")
+        .replace("decode_exit(exit)+finish_bucket(pool)","decode_exit(exit)+settle_outer(carry)+finish_bucket(pool)");
+    let a = r46c_publish(&c, &source, R46C_TASK, &[I64, I64, I64, I32, I64, I64, I64]);
+    let (v, r) =
+        natk_core::execute_with_codrive_task_wakes(&a, 3_000_000, [TaskWake::Release]).unwrap();
+    assert_eq!(v, Value::U64(1051));
+    assert_eq!(
+        (
+            r.workers_started,
+            r.stop_requests,
+            r.settled,
+            r.guest_resume_calls
+        ),
+        (1, 0, 1, 1)
+    );
+    let modules = r46c_modules(R46C_TASK);
+    let attr = "#[expect(async_save,async_restore,async_state_transition,no_suspend,no_alloc)]";
+    let annotated = r35_annotate(&source, attr);
+    let (status, bytes, rows) = r35_diag(&c, &annotated, &modules);
+    assert_eq!(status, Value::U64(0));
+    assert_eq!(bytes.unwrap().as_slice(), a.wasm());
+    assert_eq!(
+        rows.unwrap(),
+        r35_rows(
+            &annotated,
+            &modules,
+            &[(attr, &[(4, 107), (8, 106), (16, 106), (32, 106), (64, 106)])]
+        )
+    );
+    r35_reject(
+        &c,
+        &r35_annotate(&source, "#[require(async_restore)]"),
+        &modules,
+        Some(106),
+    );
+    r35_reject(
+        &c,
+        &source.replace("+settle_outer(carry)", ""),
+        &modules,
+        Some(212),
+    );
+}
+#[test]
+fn selfhost_codrive_native_task_join_rejects_wrong_role_owner_and_unsupported_profile() {
+    let c = compiler();
+    let source = r46c_source(true, false, "ordinary");
+    let modules = r46c_modules(R46C_TASK);
+    for task in [
+        R46C_TASK.replace(
+            "Spawned(TaskHandleU64),Refused(TestOp)",
+            "Refused(TestOp),Spawned(TaskHandleU64)",
+        ),
+        R46C_TASK.replace("Refused(TestOp)", "Refused(TaskHandleU64)"),
+        R46C_TASK.replace(
+            "Completed(u64),Cancelled,HostFailure",
+            "Cancelled,Completed(u64),HostFailure",
+        ),
+        R46C_TASK.replace("Completed(u64)", "Value(u64)"),
+        R46C_TASK.replace(
+            "request_cancel_host(t:&mut TaskHandleU64)",
+            "request_cancel_host(t:TaskHandleU64)",
+        ),
+        R46C_TASK.replace(
+            "prepare_join_host(t:TaskHandleU64)->JoinTicketU64",
+            "prepare_join_host(t:TaskHandleU64)->TaskHandleU64",
+        ),
+        R46C_TASK.replace(
+            "drive_join(j:JoinTicketU64)->JoinTicketU64",
+            "drive_join(j:TaskHandleU64)->TaskHandleU64",
+        ),
+        R46C_TASK.replace("task_wait_join_async", "task_wait_join_asyn"),
+        R46C_TASK.replace("pub extern async fn drive_join", "pub extern fn drive_join"),
+        R46C_TASK.replace("extern fn take_join_host", "extern async fn take_join_host"),
+    ] {
+        assert_ne!(task, R46C_TASK);
+        r35_reject(&c, &source, &r46c_modules(&task), None);
+    }
+    for s in [
+        source.replace("return spawn_owner(cold);","return spawn_owner(o);"),
+        source.replace("let ticket:JoinTicketU64=prepare_join(task);","let ticket:JoinTicketU64=prepare_join(task);request_cancel(&mut task);"),
+        source.replace("take_join(driven)","take_join(ticket)"),
+        source.replace("let exit:TaskExitU64=take_join(driven);","let exit:TaskExitU64=TaskExitU64::Completed(42);"),
+        source.replace("+finish_bucket(pool)",""),
+        source.replace("await drive(ticket)","drive(ticket)"),
+        source.replace("await drive(ticket)","await drive(task)"),
+        source.replace("await drive(ticket)","await drive(&mut ticket)"),
+        source.replace("let driven:JoinTicketU64=await drive(ticket);","let mid:JoinTicketU64=await drive(ticket);let driven:JoinTicketU64=await drive(mid);"),
+        source.replace("let driven:JoinTicketU64=await drive(ticket);","let drive:u64=9;let driven:JoinTicketU64=await drive(ticket);"),
+        source.replace("async fn main()->u64{","async fn named(j:JoinTicketU64)->JoinTicketU64{return await drive(j);}async fn main()->u64{").replace("await drive(ticket)","await named(ticket)"),
+    ]{assert_ne!(s,source);r35_reject(&c,&s,&modules,None);}
+    let mixed = format!("use std::task::test_async::wait_owned_pair;{source}");
+    let mixed_modules = [
+        ("std::task::test", R30_STD_TEST),
+        ("std::task::test_task_async", R46C_TASK),
+        ("std::task::test_async", R32_ASYNC),
+    ];
+    r35_reject(&c, &mixed, &mixed_modules, None);
+}
+#[test]
+fn native_codrive_task_join_independent_raw_verifier_checks_group_namespace_and_return() {
+    use wasmparser::{
+        Operator, Parser, Payload,
+        ValType::{I32, I64},
+        Validator,
+    };
+    let c = compiler();
+    let source = r46c_source(true, false, "ordinary");
+    let a = r46c_publish(&c, &source, R46C_TASK, &[I64, I64, I64, I32]);
+    let verifier = natk_pending_verifier(
+        &VERIFY_PENDING
+            .replace("::pending_test_wasm;", "::codrive_graph_wasm;")
+            .replace("pending_test_wasm(&b)", "codrive_graph_wasm(&b)"),
+    );
+    assert!(r31_prove(&verifier, a.wasm()));
+    for name in [
+        "task.test.graph.v1",
+        "task_request_cancel",
+        "task_test_create_failure",
+    ] {
+        let mut bad = a.wasm().to_vec();
+        let pos = bad
+            .windows(name.len())
+            .position(|w| w == name.as_bytes())
+            .unwrap();
+        bad[pos + name.len() - 1] = b'x';
+        Validator::new().validate_all(&bad).unwrap();
+        assert!(!r31_prove(&verifier, &bad));
+        assert!(natk_core::load_bootstrap_artifact(bad).is_err());
+    }
+    let mut imported = 0u32;
+    let mut edge = None;
+    let mut physical = 0u32;
+    let mut root = None;
+    let mut bad = None;
+    for p in Parser::new(0).parse_all(a.wasm()) {
+        match p.unwrap() {
+            Payload::ImportSection(s) => {
+                for i in s.into_imports() {
+                    let i = i.unwrap();
+                    if i.module == "natk.codrive.task.test.graph.v1" {
+                        edge = Some(imported);
+                    }
+                    imported += 1;
+                }
+            }
+            Payload::ExportSection(s) => {
+                for e in s {
+                    let e = e.unwrap();
+                    if e.name == "_start" {
+                        root = Some(e.index);
+                    }
+                }
+            }
+            Payload::CodeSectionEntry(b) => {
+                if Some(imported + physical) == root {
+                    let mut reader = b.get_operators_reader().unwrap();
+                    while !reader.eof() {
+                        if let Operator::Call { function_index } = reader.read().unwrap()
+                            && Some(function_index) == edge
+                        {
+                            let pos = reader.original_position();
+                            assert_eq!(a.wasm()[pos], 15);
+                            let mut bytes = a.wasm().to_vec();
+                            bytes[pos] = 1;
+                            bad = Some(bytes);
+                        }
+                    }
+                }
+                physical += 1;
+            }
+            _ => {}
+        }
+    }
+    let bad = bad.unwrap();
+    Validator::new().validate_all(&bad).unwrap();
+    assert!(!r31_prove(&verifier, &bad));
+    assert!(natk_core::load_bootstrap_artifact(bad).is_err());
+}

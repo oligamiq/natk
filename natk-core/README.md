@@ -3893,3 +3893,24 @@ and lazy cancel100, preconfirmed completion42 over lazy cancellation.
 Independent exact typed raw marker/resume ABI, loader rerun and
 ownership/moved/wrong role/extra/no-await negative tests pass. Native
 source counterpart follows; not generic TaskHandle<T>.
+
+### Actual native typed opaque task/ticket source (R46c)
+
+Native selfhost accepts the same ordinary test_task_async module,
+exact TaskJoin authority ID39 and six distinct synchronous task
+primitives IDs40..45, complete actual validated nominal contracts
+with Task/Ticket structural roots. A direct root by-value ticket
+await uses the genuine strict separate task graph and full owner
+frame. An actual ordinary synchronous spawn helper checks both
+owned Spawned/Refused paths; native terminal root match-await and
+named/second task boundary remain unsupported. Actual native result51
+with one worker/registration/resume/reap and cold51 with zero worker/
+registration (one actual physical resume), true worker failure209,
+explicit/lazy cancel109 actual stop/reap, cold completion51.
+Independent nested cold Op99 crosses the actual Task ticket boundary
+as full three-lane structural owner and is explicitly settled by
+source (result1051), not a second Task or implicit drain. Actual
+proof diagnostics and valid-Core group/namespace/Return mutation
+reject; wrong role/moved/lost owner/extra/static-strip fail closed.
+Same nominal ticket before/after, runtime driven_ready gate authoritative;
+no generic TaskHandle<T> or automatic parent all-child semantics.

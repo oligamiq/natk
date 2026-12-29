@@ -1105,17 +1105,33 @@ fn graph_marker_shape(b:&Block,t:Section,index:u64,deadline:bool)->u64{
 #[copy]
 struct GraphImports{count:u64,marker:u64,shape:u64}
 fn graph_no_imports()->GraphImports{return GraphImports{count:missing(),marker:missing(),shape:missing()};}
+fn task_raw_field(b:&Block,p:u64,limit:u64,id:u64)->u64{
+    if id==0{return exact_name(&b,p,limit,"task_spawn");}
+    if id==1{return codrive_name_parts(&b,p,limit,"task_request_","cancel");}
+    if id==2{return codrive_name_parts(&b,p,limit,"task_prepare_","join");}
+    if id==3{return codrive_name_parts(&b,p,limit,"task_prepare_","cancel_join");}
+    if id==4{return exact_name(&b,p,limit,"task_take_join");}
+    if id==5{return codrive_name_parts(&b,p,limit,"task_test_create","_failure");}
+    return missing();
+}
+fn task_raw_signature(b:&Block,t:Section,index:u64,id:u64)->bool{
+    let shape:Section=codrive_type(&b,t,index);if shape.start==missing(){return false;}
+    let mut outputs:u64=1;if id==0||id==4{outputs=2;}if id==5{outputs=3;}
+    let p:u64=codrive_vec(&b,shape.start,shape.end,1,0);if p==missing(){return false;}
+    return codrive_vec(&b,p,shape.end,outputs,0)==shape.end;
+}
 fn graph_imports(b:&Block,t:Section,sec:Section)->GraphImports{
     let count:Decoded=u32_leb(&b,sec.start,sec.end);
-    if count.next==missing()||(count.value!=19&&count.value!=20){return graph_no_imports();}
+    if count.next==missing()||(count.value!=19&&count.value!=20&&count.value!=25&&count.value!=26){return graph_no_imports();}
     let mut p:u64=count.next;let mut i:u64=0;let mut mask:u64=0;
-    let mut marker:u64=missing();let mut shape:u64=missing();
+    let mut marker:u64=missing();let mut shape:u64=missing();let mut task_graph:bool=false;let mut task_mask:u64=0;
     while i<count.value{
         let mut graph_end:u64=codrive_name_parts(&b,p,sec.end,"natk.codrive.","test.graph.v1");
         let mut protected:bool=false;let mut deadline:bool=false;
         // Exact independent singular namespace. Same scalar frame width
         // as ordinary graph, but no appended reason and no Pair authority.
         if graph_end==missing(){graph_end=codrive_name_parts(&b,p,sec.end,"natk.codrive.","test.op_graph.v1");}
+        if graph_end==missing(){graph_end=protected_graph_name(&b,p,sec.end,"task.test.");if graph_end!=missing(){task_graph=true;}}
         if graph_end==missing(){
             graph_end=protected_graph_name(&b,p,sec.end,"test.parent_");protected=graph_end!=missing();
         }
@@ -1132,6 +1148,14 @@ fn graph_imports(b:&Block,t:Section,sec:Section)->GraphImports{
             shape=graph_marker_shape(&b,t,i,deadline);if shape==missing(){return graph_no_imports();}marker=i;
             if protected{shape=shape|(1<<24);}
         }else{
+            let task_end:u64=codrive_name_parts(&b,p,sec.end,"natk.codrive.","task.test.v1");
+            if task_end!=missing(){
+                let mut id:u64=0;let mut field_end:u64=missing();
+                while id<6{field_end=task_raw_field(&b,task_end,sec.end,id);if field_end!=missing(){break;}id=id+1;}
+                if id==6||field_end==missing()||(task_mask&(1<<id))!=0||byte(&b,field_end,sec.end)!=0{return graph_no_imports();}
+                p=exact_u32(&b,field_end+1,sec.end,i);if p==missing()||!task_raw_signature(&b,t,i,id){return graph_no_imports();}
+                task_mask=task_mask|(1<<id);
+            }else{
             p=codrive_name_parts(&b,p,sec.end,"natk.codrive.","test.v1");
             if p==missing(){return graph_no_imports();}
             let mut id:u64=0;let mut field_end:u64=missing();
@@ -1143,10 +1167,11 @@ fn graph_imports(b:&Block,t:Section,sec:Section)->GraphImports{
             p=exact_u32(&b,field_end+1,sec.end,i);
             if p==missing()||!codrive_signature(&b,t,i,id){return graph_no_imports();}
             mask=mask|(1<<id);
+            }
         }
         i=i+1;
     }
-    if p!=sec.end||marker==missing()||(mask&262143)!=262143{return graph_no_imports();}
+    if p!=sec.end||marker==missing()||(mask&262143)!=262143||(task_graph&&task_mask!=63)||(!task_graph&&task_mask!=0){return graph_no_imports();}
     return GraphImports{count:count.value,marker:marker,shape:shape};
 }
 #[copy]

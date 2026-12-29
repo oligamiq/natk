@@ -45,6 +45,7 @@ use bootstrap::signatures::parameter_at;
 use bootstrap::signatures::callable_count;
 use bootstrap::signatures::host_count;
 use bootstrap::signatures::primitive_name_head;
+use bootstrap::signatures::primitive_async;
 use bootstrap::signatures::primitive_name_tail;
 use bootstrap::signatures::primitive_abi_head;
 use bootstrap::signatures::primitive_abi_tail;
@@ -227,7 +228,7 @@ fn supported(s:&Input,symbols:&Block,sigs:&Block)->bool{
                         param=param+1;
                     }
                 }
-            }else if asynchronous!=(record_field(&sigs,i,10)>=35){return false;}
+            }else if asynchronous!=(primitive_async(record_field(&sigs,i,10))){return false;}
         }
         i=i+1;
     }
@@ -300,7 +301,7 @@ fn emit_header_mode(s:&Input,layout:&Block,sigs:&Block,out:&mut Block,graph:bool
     let mode:u64=record_field(&sigs,authority,10);
     let protected:bool=graph&&(mode==36||mode==37);
     let deadline:bool=graph&&mode==37;
-    let singular:bool=graph&&mode==38;
+    let singular:bool=graph&&(mode==38||mode==39);
     if (protected||singular)&&(wrapper!=missing()||shared){return false;}
     if shared{if !graph||wrapper==missing(){return false;}extra=2;}
     let count:u64=callable_count(&sigs);
@@ -320,7 +321,7 @@ fn emit_header_mode(s:&Input,layout:&Block,sigs:&Block,out:&mut Block,graph:bool
     while i<record_count(&sigs){
         if record_field(&sigs,i,0)==1&&record_field(&sigs,i,10)!=0{
             if record_field(&sigs,i,11)!=index{return false;}
-            if graph&&record_field(&sigs,i,10)>=35{
+            if graph&&primitive_async(record_field(&sigs,i,10)){
                 let mut inputs:u64=1+width;if deadline{inputs=inputs+2;}
                 if !byte(&mut out,96)||!uleb(&mut out,inputs)||!byte(&mut out,126){return false;}
                 if deadline&&(!byte(&mut out,126)||!byte(&mut out,127)){return false;}
@@ -360,8 +361,9 @@ fn emit_header_mode(s:&Input,layout:&Block,sigs:&Block,out:&mut Block,graph:bool
             if record_field(&sigs,i,0)==1{
                 let primitive:u64=record_field(&sigs,i,10);
                 if primitive!=0{
-                    if graph&&primitive>=35{
-                        if primitive==38{if !emit_name_parts(&mut out,"natk.codrive.","test.op_graph.v1"){return false;}}
+                    if graph&&primitive_async(primitive){
+                        if primitive==39{if !emit_protected_graph_name(&mut out,"task.test."){return false;}}
+                        else if primitive==38{if !emit_name_parts(&mut out,"natk.codrive.","test.op_graph.v1"){return false;}}
                         else if primitive==37{if !emit_protected_graph_name(&mut out,"test.deadline_"){return false;}}
                         else if primitive==36{if !emit_protected_graph_name(&mut out,"test.parent_"){return false;}}
                         else if !emit_name_parts(&mut out,"natk.codrive.","test.graph.v1"){return false;}
@@ -1585,7 +1587,7 @@ fn emit_sequence_from(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&
 fn codrive_graph_authority(sigs:&Block)->u64{
     let mut i:u64=0;
     while i<record_count(&sigs){
-        if record_field(&sigs,i,0)==1&&record_field(&sigs,i,10)>=35{return i;}i=i+1;
+        if record_field(&sigs,i,0)==1&&primitive_async(record_field(&sigs,i,10)){return i;}i=i+1;
     }
     return missing();
 }
@@ -1606,6 +1608,7 @@ fn emit_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&
     if graph.wrapper!=missing()&&length(&states)==4{return emit_codrive_nominal_two(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,owner,authority,graph);}
     let last_decl:u64=length(&decls);let last_code:u64=length(&code);
     let static_ready:bool=graph.end!=0;
+    if static_ready&&record_field(&sigs,authority,10)==39{return 102;}
     // The nominal match preparation always source-checks its complete
     // shared caller suffix, even when a strict earlier root terminal guard
     // removes that suffix and every graph stage from the physical artifact.
@@ -1757,7 +1760,7 @@ fn emit_header_omitting_graph(s:&Input,layout:&Block,sigs:&Block,out:&mut Block,
                 if record_field(&sigs,i,11)!=index{return false;}
                 if i!=authority{
                     let mut physical:u64=index;if index>removed{physical=index-1;}
-                    if primitive>=35||!emit_name_parts(&mut out,primitive_abi_head(primitive),primitive_abi_tail(primitive))||!emit_name_parts(&mut out,primitive_name_head(primitive),primitive_name_tail(primitive))||!byte(&mut out,0)||!uleb(&mut out,physical){return false;}
+                    if primitive_async(primitive)||!emit_name_parts(&mut out,primitive_abi_head(primitive),primitive_abi_tail(primitive))||!emit_name_parts(&mut out,primitive_name_head(primitive),primitive_name_tail(primitive))||!byte(&mut out,0)||!uleb(&mut out,physical){return false;}
                 }
                 index=index+1;
             }
@@ -1906,7 +1909,7 @@ fn emit_two_graph_header(s:&Input,layout:&Block,sigs:&Block,out:&mut Block,autho
             let primitive:u64=record_field(&sigs,i,10);let idx:u64=record_field(&sigs,i,11);
             if primitive!=0{
                 if i==authority{if !emit_two_marker_import(&mut out,idx,false){return false;}}
-                else if primitive>=35||!emit_name_parts(&mut out,primitive_abi_head(primitive),primitive_abi_tail(primitive))||!emit_name_parts(&mut out,primitive_name_head(primitive),primitive_name_tail(primitive))||!byte(&mut out,0)||!uleb(&mut out,idx){return false;}
+                else if primitive_async(primitive)||!emit_name_parts(&mut out,primitive_abi_head(primitive),primitive_abi_tail(primitive))||!emit_name_parts(&mut out,primitive_name_head(primitive),primitive_name_tail(primitive))||!byte(&mut out,0)||!uleb(&mut out,idx){return false;}
             }
         }
         i=i+1;

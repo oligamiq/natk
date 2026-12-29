@@ -185,7 +185,11 @@ fn mark_task_root(b:&mut Block,id:u64)->bool{
 // Compiler-owned prepared role metadata only. Acyclic nominal member
 // resolution already checked actual lane layout; fixed-point propagation
 // handles independently ordered forward/imported declarations as well.
-pub fn derive_task_obligations(b:&mut Block,op:u64,pair:u64,winner:u64)->LayoutResult{
+pub fn derive_task_obligations(b:&mut Block,op:u64,pair:u64,winner:u64)->LayoutResult{return derive_task_obligations_full(&mut b,op,pair,winner,0,0);}
+pub fn derive_task_obligations_full(b:&mut Block,op:u64,pair:u64,winner:u64,task:u64,ticket:u64)->LayoutResult{
+    if (task==0)!=(ticket==0){return bad(12,0,0);}
+    if task!=0&&(task==ticket||task==op||task==pair||task==winner||ticket==op||ticket==pair||ticket==winner){return bad(12,0,0);}
+    if task!=0&&(!mark_task_root(&mut b,task)||!mark_task_root(&mut b,ticket)){return bad(12,0,0);}
     if op==0||pair==0||winner==0||op==pair||op==winner||pair==winner{return bad(12,0,0);}
     if !mark_task_root(&mut b,op)||!mark_task_root(&mut b,pair)||!mark_task_root(&mut b,winner){return bad(12,0,0);}
     let n:u64=rows(&b)+16;let mut pass:u64=0;let mut changed:bool=true;

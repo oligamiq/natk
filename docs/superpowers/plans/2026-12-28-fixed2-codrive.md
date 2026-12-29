@@ -657,3 +657,17 @@ problem, not license to force extra frame/yield; design separate.
   strict workspace Clippy clean. Same ticket nominal, runtime authoritative
   driven_ready; native counterpart next.
 - [x] Independent actual review/full regression/exact native fixedpoint/push.
+
+### R46c actual native typed opaque task source
+
+- [x] Actual RED three native source/runtime/verifier positives fail,
+  wrong role/scope/owner group passes.
+- [x] Exact validated task role contracts and distinct async/sync IDs,
+  native strict separate graph and one actual direct ticket boundary,
+  ordinary source explicit spawn/refusal helper, all owner flags.
+- [x] Actual GREEN4 pending/cold51, failure209, explicit/lazy109 and
+  cold completion51; independent nested cold Op full capture/source
+  settlement1051, real proof/raw mutation and source owner rejection.
+  Independent actual audit, strict focused Clippy scanner-only style fix.
+  Native direct root only, no generic TaskHandle/static typestate claim.
+- [x] Independent actual review/full regression/exact native fixedpoint/push.

@@ -35,7 +35,7 @@ use bootstrap::layout::type_lookup;
 use bootstrap::layout::type_kind;
 use bootstrap::layout::type_noncopy;
 use bootstrap::layout::LayoutResult;
-use bootstrap::layout::derive_task_obligations;
+use bootstrap::layout::derive_task_obligations_full;
 use bootstrap::layout::type_lanes;
 use bootstrap::layout::member_count;
 use bootstrap::layout::member_at;
@@ -122,18 +122,19 @@ pub fn primitive_name_head(id:u64)->str16{
     if id==27{return "op_stop";}if id==28{return "pool_close";}
     if id==29{return "test_pair_";}if id==30{return "test_op_release";}
     if id==31{return "test_pair_";}if id==32{return "pair_stop";}if id==33{return "test_op_terminal";}
-    if id==34{return "pair_wait";}if id==35{return "pair_wait_async";}if id==36{return "pair_wait_parent";}if id==37{return "pair_wait_";}if id==38{return "op_wait_async";}return "";
+    if id==34{return "pair_wait";}if id==35{return "pair_wait_async";}if id==36{return "pair_wait_parent";}if id==37{return "pair_wait_";}if id==38{return "op_wait_async";}if id==39{return "task_wait_join_";}
+    if id==40{return "task_spawn";}if id==41{return "task_request_";}if id==42{return "task_prepare_";}if id==43{return "task_prepare_";}if id==44{return "task_take_join";}if id==45{return "task_test_create";}return "";
 }
 pub fn primitive_name_tail(id:u64)->str16{
     if id==22{return "completion";}if id==23{return "loser";}
-    if id==29{return "release";}if id==31{return "terminal";}if id==36{return "_async";}if id==37{return "deadline_async";}return "";
+    if id==29{return "release";}if id==31{return "terminal";}if id==36{return "_async";}if id==37{return "deadline_async";}if id==39{return "async";}if id==41{return "cancel";}if id==42{return "join";}if id==43{return "cancel_join";}if id==45{return "_failure";}return "";
 }
 pub fn primitive_abi_head(id:u64)->str16{
-    if id>=16&&id<=34{return "natk.codrive.";}
+    if (id>=16&&id<=34)||(id>=40&&id<=45){return "natk.codrive.";}
     return primitive_abi(id);
 }
 pub fn primitive_abi_tail(id:u64)->str16{
-    if id>=16&&id<=34{return "test.v1";}
+    if id>=16&&id<=34{return "test.v1";}if id>=40&&id<=45{return "task.test.v1";}
     return "";
 }
 fn word_parts(s:&Input,a:u64,b:u64,head:str16,tail:str16)->bool{
@@ -141,6 +142,7 @@ fn word_parts(s:&Input,a:u64,b:u64,head:str16,tail:str16)->bool{
     let mid:u64=a+head.byte_len;
     return word(&s,a,mid,head)&&word(&s,mid,b,tail);
 }
+pub fn primitive_async(id:u64)->bool{return id>=35&&id<=39;}
 fn host_id(s:&Input,n:SyntaxNode)->u64{
     let hash:Token=next(&s,n.start);if symbol(&s,hash)!=35{return 0;}
     let lb:Token=next(&s,token_span(hash).end);if symbol(&s,lb)!=91{return 0;}
@@ -152,7 +154,7 @@ fn host_id(s:&Input,n:SyntaxNode)->u64{
     let rb:Token=next(&s,token_span(rp).end);if symbol(&s,rb)!=93{return 0;}
     let after:Token=next(&s,token_span(rb).end);if symbol(&s,after)==35{return 0;}
     let mut id:u64=1;
-    while id<=38{if word_parts(&s,p.start,p.end,primitive_name_head(id),primitive_name_tail(id)){if ((n.aux&2)!=0)!=(id>=35){return 0;}return id;}id=id+1;}
+    while id<=45{if word_parts(&s,p.start,p.end,primitive_name_head(id),primitive_name_tail(id)){if ((n.aux&2)!=0)!=primitive_async(id){return 0;}return id;}id=id+1;}
     return 0;
 }
 fn ty_at(s:&Input,types:&Block,scope:u64,at:u64,limit:u64,reference:bool)->ParsedType{
@@ -304,16 +306,41 @@ fn codrive_valid(s:&Input,types:&Block,t:&Block,id:u64,pool:u64,op:u64,pair_role
     if prim==32{return count==2&&param(&t,id,0,pair_role,2)&&param(&t,id,1,2,0)&&r==3;}
     return false;
 }
+fn task_spawn_role(types:&Block,ty:u64)->u64{
+    if type_kind(&types,ty)!=4||member_count(&types,ty)!=2||!type_noncopy(&types,ty){return 0;}
+    let a:u64=member_at(&types,ty,0);let role:u64=member_type(&types,a);
+    if type_kind(&types,role)!=2||!type_noncopy(&types,role){return 0;}return role;
+}
+fn task_spawn_shape(s:&Input,types:&Block,ty:u64,task:u64,op:u64)->bool{
+    if !pair(&types,ty,task,op,true)||try_success(&types,ty)!=missing()||try_residual(&types,ty)!=missing(){return false;}
+    let a:u64=member_at(&types,ty,0);let b:u64=member_at(&types,ty,1);
+    return member_word(&s,&types,a,"Spawned")&&member_word(&s,&types,b,"Refused");
+}
+fn task_exit_shape(s:&Input,types:&Block,ty:u64)->bool{
+    if !completion_result(&types,ty)||try_success(&types,ty)!=missing()||try_residual(&types,ty)!=missing(){return false;}
+    let a:u64=member_at(&types,ty,0);let b:u64=member_at(&types,ty,1);let c:u64=member_at(&types,ty,2);
+    return member_word(&s,&types,a,"Completed")&&member_word(&s,&types,b,"Cancelled")&&member_word(&s,&types,c,"HostFailure");
+}
+fn task_valid(s:&Input,types:&Block,t:&Block,id:u64,pool:u64,op:u64,task:u64,ticket:u64,acquisition:u64,completion:u64)->bool{
+    let prim:u64=record_field(&t,id,10);let r:u64=record_field(&t,id,5);let count:u64=record_field(&t,id,7);
+    if prim==39{return count==1&&param(&t,id,0,ticket,0)&&r==ticket;}
+    if prim==40{return count==1&&param(&t,id,0,op,0)&&task_spawn_shape(&s,&types,r,task,op);}
+    if prim==41{return count==1&&param(&t,id,0,task,2)&&r==3;}
+    if prim==42||prim==43{return count==1&&param(&t,id,0,task,0)&&r==ticket;}
+    if prim==44{return count==1&&param(&t,id,0,ticket,0)&&r!=completion&&task_exit_shape(&s,&types,r);}
+    if prim==45{return count==1&&param(&t,id,0,pool,2)&&r==acquisition;}
+    return false;
+}
 fn check_hosts(s:&Input,types:&Block,t:&mut Block)->SignatureResult{
     let mut mask:u64=0;let mut inp:u64=0;let mut provider:u64=0;let mut block:u64=0;let mut publication:u64=0;
-    let mut pool:u64=0;let mut op:u64=0;let mut pair_role:u64=0;let mut winner:u64=0;let mut completion:u64=0;
+    let mut pool:u64=0;let mut op:u64=0;let mut pair_role:u64=0;let mut winner:u64=0;let mut completion:u64=0;let mut task:u64=0;let mut ticket:u64=0;let mut acquisition:u64=0;
     let mut i:u64=0;let mut count:u64=0;
     while i<record_count(&t){
         if record_field(&t,i,0)==1{
             let prim:u64=record_field(&t,i,10);
             if prim!=0{
                 let a:u64=record_field(&t,i,3);let b:u64=record_field(&t,i,4);
-                if prim>38{return bad(5,a,b);}
+                if prim>45{return bad(5,a,b);}
                 let bit:u64=1<<(prim-1);
                 if (mask&bit)!=0{return bad(5,a,b);}
                 mask=mask|bit;
@@ -326,13 +353,15 @@ fn check_hosts(s:&Input,types:&Block,t:&mut Block)->SignatureResult{
                 if prim==16||prim==17{
                     let role:u64=resource_role(&types,record_field(&t,i,5));
                     if role==0{return bad(6,a,b);}
-                    if prim==16{pool=role;}else{op=role;}
+                    if prim==16{pool=role;}else{op=role;acquisition=record_field(&t,i,5);}
                 }
                 if prim==18||prim==21{
                     let role:u64=record_field(&t,i,5);
                     if type_kind(&types,role)!=2||!type_noncopy(&types,role){return bad(6,a,b);}
                     if prim==18{pair_role=role;}else{winner=role;}
                 }
+                if prim==40{let r:u64=record_field(&t,i,5);task=task_spawn_role(&types,r);if task==0{return bad(6,a,b);}}
+                if prim==42{ticket=record_field(&t,i,5);if type_kind(&types,ticket)!=2||!type_noncopy(&types,ticket){return bad(6,a,b);}}
                 if prim==22||prim==26{
                     let r:u64=record_field(&t,i,5);
                     if !completion_result(&types,r)||(completion!=0&&completion!=r){return bad(6,a,b);}
@@ -348,8 +377,10 @@ fn check_hosts(s:&Input,types:&Block,t:&mut Block)->SignatureResult{
     if codrive{
         // IDs 16..33 all required; optional synchronous pair_wait at 34.
         // Never mix the actual test capability with any previous backing.
-        let async_modes:u64=(mask>>34)&15;
-        if (mask&32767)!=0||((mask>>15)&262143)!=262143||(async_modes!=0&&async_modes!=1&&async_modes!=2&&async_modes!=4&&async_modes!=8){return bad(5,0,0);}
+        let async_modes:u64=(mask>>34)&31;let task_mask:u64=(mask>>39)&63;
+        if (mask&32767)!=0||((mask>>15)&262143)!=262143||(async_modes!=0&&async_modes!=1&&async_modes!=2&&async_modes!=4&&async_modes!=8&&async_modes!=16){return bad(5,0,0);}
+        if (async_modes==16&&task_mask!=63)||(async_modes!=16&&task_mask!=0){return bad(5,0,0);}
+        if async_modes==16&&(task==0||ticket==0||task==ticket||task==pool||task==op||task==pair_role||task==winner||ticket==pool||ticket==op||ticket==pair_role||ticket==winner){return bad(6,0,0);}
         if pool==0||op==0||pair_role==0||winner==0||completion==0{return bad(6,0,0);}
         if pool==op||pool==pair_role||pool==winner||op==pair_role||op==winner||pair_role==winner{return bad(6,0,0);}
     }
@@ -367,7 +398,7 @@ fn check_hosts(s:&Input,types:&Block,t:&mut Block)->SignatureResult{
             let a:u64=record_field(&t,i,3);let b:u64=record_field(&t,i,4);
             if prim!=0{
                 if codrive{
-                    if !codrive_valid(&s,&types,&t,i,pool,op,pair_role,winner,completion){return bad(6,a,b);}
+                    if prim>=39{if !task_valid(&s,&types,&t,i,pool,op,task,ticket,acquisition,completion){return bad(6,a,b);}}else if !codrive_valid(&s,&types,&t,i,pool,op,pair_role,winner,completion){return bad(6,a,b);}
                 }else if !host_valid(&types,&t,i,inp,provider,block)||(prim==15&&record_field(&t,i,5)!=publication){return bad(6,a,b);}
             }else{
                 if !change(&mut t,i,11,count){return bad(7,a,b);}
@@ -381,7 +412,7 @@ fn check_hosts(s:&Input,types:&Block,t:&mut Block)->SignatureResult{
 // Run only on the compiler's complete validated registry from collect.
 // Validated actual opaque role identities, never source type spellings.
 pub fn classify_task_layout(types:&mut Block,t:&Block)->SignatureResult{
-    let mut op:u64=0;let mut pair_role:u64=0;let mut winner:u64=0;
+    let mut op:u64=0;let mut pair_role:u64=0;let mut winner:u64=0;let mut task:u64=0;let mut ticket:u64=0;
     let mut codrive:bool=false;let mut i:u64=0;
     while i<record_count(&t){
         if record_field(&t,i,0)==1{
@@ -393,11 +424,13 @@ pub fn classify_task_layout(types:&mut Block,t:&Block)->SignatureResult{
             }
             if prim==18{if pair_role!=0{return bad(6,0,0);}pair_role=record_field(&t,i,5);}
             if prim==21{if winner!=0{return bad(6,0,0);}winner=record_field(&t,i,5);}
+            if prim==40{if task!=0{return bad(6,0,0);}let r:u64=record_field(&t,i,5);task=task_spawn_role(&types,r);}
+            if prim==42{if ticket!=0{return bad(6,0,0);}ticket=record_field(&t,i,5);}
         }
         i=i+1;
     }
     if !codrive{return ok(0);}
-    let result:LayoutResult=derive_task_obligations(&mut types,op,pair_role,winner);
+    let result:LayoutResult=derive_task_obligations_full(&mut types,op,pair_role,winner,task,ticket);
     if result.code!=0{return bad(6,result.start,result.end);}return ok(0);
 }
 pub fn collect(s:&Input,symbols:&Block,types:&Block,t:&mut Block)->SignatureResult{
