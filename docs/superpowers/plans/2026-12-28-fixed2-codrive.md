@@ -843,3 +843,20 @@ and owned set source graph. No invented syntax or implicit packing/reap.
   Stage0 ordinary verifier cap remains16; no parity overclaim.
   Independent preaudit clean.
 - [x] Independent actual review/full regression/exact native fixedpoint/push.
+
+### R48d3 actual native typed protected complete two-task owner set
+
+- [x] Actual tests-only native RED4 old unsupported source boundary,
+  existing negative group passes.
+- [x] ID47 exact source authority/role, explicit distinct named ticket
+  operands, physical owner prefix2, complete independently captured
+  owner lanes + exact six reason/tickets reconstruction. Separate
+  native proof schema bit and independent final opcode/locals checks;
+  old prefix1 profiles preserved, partial owner masks reject.
+- [x] Actual GREEN5 native source integration (true stage1 artifacts),
+  Stop/ReleaseAll/Ready permutations, actual failure/lazy cancel and
+  parent race, explicit both reaps, independent Pool product closure,
+  hard proof and physical 16 capture limit, source/role/owner/cross
+  negatives and actual native verifier mutation tests. Independent
+  preaudit clean. No raw-only or generic task completion claim.
+- [x] Independent actual review/full regression/exact native fixedpoint/push.

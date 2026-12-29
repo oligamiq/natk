@@ -1970,16 +1970,18 @@ pub fn prepare_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,l
     let start:u64=sig_field(&sigs,owner,8);let end:u64=sig_field(&sigs,owner,9);
     if length(&locals)!=0||length(&states)!=0||length(&decls)!=0||length(&code)!=0||sig_field(&sigs,owner,7)!=0||sig_field(&sigs,owner,5)!=1||(sig_field(&sigs,owner,6)&2)==0{return graph_bad(2,start,end);}
     let authority_kind:u64=sig_field(&sigs,authority,10);
-    let protected:bool=authority_kind==36||authority_kind==37||authority_kind==46;
+    let set_mode:bool=authority_kind==47;
+    let protected:bool=authority_kind==36||authority_kind==37||authority_kind==46||set_mode;
     let deadline:bool=authority_kind==37;
-    let singular:bool=authority_kind==38||authority_kind==39||authority_kind==46;
+    let singular:bool=authority_kind==38||authority_kind==39||authority_kind==46||set_mode;
+    let mut owners:u64=1;if set_mode{owners=2;}
     let param:u64=parameter_at(&sigs,authority,0);
     let pair_ty:u64=sig_field(&sigs,param,5);
     let authority_result:u64=sig_field(&sigs,authority,5);
-    if protected&&(type_kind(&layout,authority_result)!=4||type_lanes(&layout,authority_result)!=2||!type_noncopy(&layout,authority_result)){return graph_bad(2,start,end);}
+    if protected&&(type_kind(&layout,authority_result)!=4||type_lanes(&layout,authority_result)!=1+owners||!type_noncopy(&layout,authority_result)){return graph_bad(2,start,end);}
     if type_kind(&layout,pair_ty)!=2||type_lanes(&layout,pair_ty)!=1{return graph_bad(2,start,end);}
     let open:Token=next(&s,start);if symbol(&s,open)!=123{return graph_bad(1,start,end);}
-    let mut pos:u64=token_span(open).end;let mut split:SyntaxNode=empty();let mut pair_row:u64=missing();
+    let mut pos:u64=token_span(open).end;let mut split:SyntaxNode=empty();let mut pair_row:u64=missing();let mut second_row:u64=missing();
     let mut duration_start:u64=0;let mut duration_end:u64=0;
     let mut policy_start:u64=0;let mut policy_end:u64=0;
     let mut seen_guard:bool=false;let mut ready_decl:u64=0;let mut ready_code:u64=0;let mut wrapper:u64=missing();let mut match_mode:bool=false;let mut nominal_mode:bool=false;
@@ -1993,7 +1995,7 @@ pub fn prepare_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,l
                             if a.kind==7&&a.op==1001{
                                 match grouped_expression(&s,a.left_start,a.left_end){
                                     Parse::Ok(call)=>{
-                                        let mut arity:u64=1;if deadline{arity=3;}
+                                        let mut arity:u64=owners;if deadline{arity=3;}
                                         if call.kind!=9||call.arity!=arity{return graph_bad(2,n.start,n.end);}
                                         let f:u64=function_at(&s,&symbols,&sigs,&locals,owner,call.left_start,call.left_end);
                                         if f!=authority{
@@ -2012,6 +2014,21 @@ pub fn prepare_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,l
                                                 let mut input:u64=pair_ty;
                                                 if nominal_mode{let wp:u64=parameter_at(&sigs,wrapper,0);input=sig_field(&sigs,wp,5);}
                                                 if pair_row==missing()||local_state(&locals,pair_row)!=1||local_mode(&locals,pair_row)!=0||local_type(&locals,pair_row)!=input||local_noncopy(&locals,pair_row)!=1{return graph_bad(2,arg.start,arg.end);}
+                                                if set_mode{
+                                                    let comma:Token=next(&s,arg.end);
+                                                    if symbol(&s,comma)!=44{return graph_bad(2,arg.start,arg.end);}
+                                                    match expression(&s,token_span(comma).end,1,call.right_end){
+                                                        Parse::Ok(other)=>{
+                                                            if other.kind!=3{return graph_bad(2,other.start,other.end);}
+                                                            let mut after:Token=next(&s,other.end);
+                                                            if symbol(&s,after)==44{after=next(&s,token_span(after).end);}
+                                                            if symbol(&s,after)!=41||token_span(after).start!=call.right_end{return graph_bad(2,other.start,other.end);}
+                                                            second_row=find_local(&s,&locals,other.start,other.end);
+                                                            if second_row==missing()||second_row==pair_row||local_state(&locals,second_row)!=1||local_mode(&locals,second_row)!=0||local_type(&locals,second_row)!=input||local_noncopy(&locals,second_row)!=1{return graph_bad(2,other.start,other.end);}
+                                                        },
+                                                        Parse::Err(e)=>{return graph_bad(1,e.start,e.end);},
+                                                    }
+                                                }
                                                 if deadline{
                                                     // The initial direct deadline slice admits only literal
                                                     // or local scalar commands. Compute arbitrary duration
@@ -2084,6 +2101,13 @@ pub fn prepare_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,l
     let moved:OwnerResult=use_value(&mut locals,pair_row);
     if moved.code!=0{return graph_body_error(owner_error(moved));}
     if pair_index==missing()||!byte(&mut code,65)||!byte(&mut code,1)||!local_get(&mut code,pair_index){return graph_bad(101,split.start,split.end);}
+    if set_mode{
+        let second_index:u64=local_index(&locals,second_row);
+        if second_index==missing()||second_index==pair_index{return graph_bad(2,split.start,split.end);}
+        let second_moved:OwnerResult=use_value(&mut locals,second_row);
+        if second_moved.code!=0{return graph_body_error(owner_error(second_moved));}
+        if !local_get(&mut code,second_index){return graph_bad(101,split.start,split.end);}
+    }
     if deadline{
         // Explicit host commands precede all guest captures. The pair has
         // already moved; these restricted scalar reads cannot lose it via
@@ -2096,6 +2120,8 @@ pub fn prepare_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,l
     // Moved/inactive rows are never resurrected.
     // Remap only after writing each old local index. The first incoming
     // parameter is the real returned pair; the rest are the exact frame.
+    // Exact static owner flags also reject any partially moved product.
+    // A wholly available independent product retains all physical lanes.
     if !graph_owner_classes(&layout,&locals){return graph_bad(12,split.start,split.end);}
     let mut row:u64=0;let mut width:u64=0;let mut mask:u64=0;
     while row<local_count(&locals){
@@ -2117,7 +2143,7 @@ pub fn prepare_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,l
                     if lane==127{mask=mask|(1<<(width+i));}else if lane!=126{return graph_bad(11,split.start,split.end);}
                     if !local_get(&mut code,index+i){return graph_bad(101,split.start,split.end);}i=i+1;
                 }
-                if !remap_graph_index(&mut locals,row,1+width){return graph_bad(11,split.start,split.end);}
+                if !remap_graph_index(&mut locals,row,owners+width){return graph_bad(11,split.start,split.end);}
                 width=width+lanes;
             }
         }else if state!=0&&state!=2{return graph_bad(2,split.start,split.end);}
@@ -2160,7 +2186,7 @@ pub fn prepare_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,l
         if restored.code!=0{return graph_body_error(owner_error(restored));}
     }
     let suffix_decl:u64=length(&decls);let suffix_code:u64=length(&code);
-    let mut resume_base:u64=1+width;
+    let mut resume_base:u64=owners+width;
     if protected{resume_base=resume_base+1;}
     let mut result_index:u64=0;
     if protected{
@@ -2168,7 +2194,9 @@ pub fn prepare_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,l
         // Reconstruct the two-lane owned source result in fresh locals.
         // Neither reason nor this reconstructed result is a saved lane.
         result_index=fresh(&layout,&mut decls,resume_base,suffix_decl,result_ty);
-        if result_index!=resume_base||!local_get(&mut code,1+width)||!local_get(&mut code,0)||!store(&layout,&mut code,result_index,result_ty){return graph_bad(101,split.start,split.end);}
+        if result_index!=resume_base||!local_get(&mut code,owners+width)||!local_get(&mut code,0){return graph_bad(101,split.start,split.end);}
+        if set_mode&&!local_get(&mut code,1){return graph_bad(101,split.start,split.end);}
+        if !store(&layout,&mut code,result_index,result_ty){return graph_bad(101,split.start,split.end);}
     }
     // Dead old Copy slots survive as lexical identities. A fresh full
     // typed local vector (not a capture) allows the ordinary suffix to assign them; the

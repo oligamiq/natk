@@ -4136,3 +4136,24 @@ borrowed Pool return lane17, while Stage0 ordinary independent effect
 verifier remains capped at16 (no false parity claim). This is ordinary
 owned-sum behavior, not evidence of actual parent cancellation; native
 complete dual-ticket async graph is the next separate slice.
+
+### Native typed exact protected two-task complete owner set (R48d3)
+
+The actual Natk-written compiler now recognizes the same separate
+standard source role (ID47), exact two owned ticket operands and exact
+nonCopy product/tag result; ordinary shared task imports and separate
+quota2 actual host role, exclusive one root direct boundary. Source uses
+explicit two actual ticket fields and explicit reaps. Native graph
+physical owner prefix2, actual reason+left+right six-op reconstruction,
+independent exact parameter/locals/namespace/protocol final verifier;
+all old single-owner modes retain prefix1. Independent whole owned
+product capture restores all lanes, partial masks reject. Actual
+stage1-produced ReleaseAll/Stop/mixed Done/both Done/failure/lazy local
+cancel and parent race, independently captured Pool/stamp closed,
+exact 16 captures (18 marker/19 resume params), 17 reject; actual native
+proof/require and wrong role/duplicate/wrong reason/second-token
+mutations rejected by independent physical verifier. This is bounded
+native parity with Stage0 exact complete-two owner set, not arbitrary
+TaskHandle<T>, dynamic task group/drain/transfer, generic named graph or
+production async WASI. Current test provider admits at most two logical
+owner records, including Done; no third unrelated live worker claim.

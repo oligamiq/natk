@@ -285,11 +285,13 @@ fn final_function_requirements(s:&Input,symbols:&Block,sigs:&Block,out:&Block)->
 pub fn emit_header(s:&Input,layout:&Block,sigs:&Block,out:&mut Block)->bool{
     return emit_header_mode(&s,&layout,&sigs,&mut out,false,0,0,missing(),false);
 }
-fn graph_stage_emit(out:&mut Block,resume:bool,width:u64,mask:u64,parent:bool)->bool{
+fn graph_stage_emit(out:&mut Block,resume:bool,width:u64,mask:u64,parent:bool,owners:u64)->bool{
     if !byte(&mut out,96){return false;}
     if resume{
-        let mut inputs:u64=1+width;if parent{inputs=inputs+1;}
-        if !uleb(&mut out,inputs)||!byte(&mut out,126)||!emit_capture_types(&mut out,width,mask){return false;}
+        let mut inputs:u64=owners+width;if parent{inputs=inputs+1;}
+        if !uleb(&mut out,inputs)||!byte(&mut out,126){return false;}
+        if owners==2&&!byte(&mut out,126){return false;}
+        if !emit_capture_types(&mut out,width,mask){return false;}
         if parent&&!byte(&mut out,126){return false;}
     }else if !uleb(&mut out,0){return false;}
     return uleb(&mut out,2)&&byte(&mut out,127)&&byte(&mut out,126);
@@ -299,9 +301,11 @@ fn emit_header_mode(s:&Input,layout:&Block,sigs:&Block,out:&mut Block,graph:bool
     let mut extra:u64=0;if graph{extra=1;}
     let authority:u64=codrive_graph_authority(&sigs);
     let mode:u64=record_field(&sigs,authority,10);
-    let protected:bool=graph&&(mode==36||mode==37||mode==46);
+    let set_mode:bool=graph&&mode==47;
+    let protected:bool=graph&&(mode==36||mode==37||mode==46||set_mode);
     let deadline:bool=graph&&mode==37;
-    let singular:bool=graph&&(mode==38||mode==39||mode==46);
+    let singular:bool=graph&&(mode==38||mode==39||mode==46||set_mode);
+    let mut owners:u64=1;if set_mode{owners=2;}
     if (protected||singular)&&(wrapper!=missing()||shared){return false;}
     if shared{if !graph||wrapper==missing(){return false;}extra=2;}
     let count:u64=callable_count(&sigs);
@@ -322,8 +326,9 @@ fn emit_header_mode(s:&Input,layout:&Block,sigs:&Block,out:&mut Block,graph:bool
         if record_field(&sigs,i,0)==1&&record_field(&sigs,i,10)!=0{
             if record_field(&sigs,i,11)!=index{return false;}
             if graph&&primitive_async(record_field(&sigs,i,10)){
-                let mut inputs:u64=1+width;if deadline{inputs=inputs+2;}
+                let mut inputs:u64=owners+width;if deadline{inputs=inputs+2;}
                 if !byte(&mut out,96)||!uleb(&mut out,inputs)||!byte(&mut out,126){return false;}
+                if set_mode&&!byte(&mut out,126){return false;}
                 if deadline&&(!byte(&mut out,126)||!byte(&mut out,127)){return false;}
                 if !emit_capture_types(&mut out,width,mask)||!uleb(&mut out,1)||!byte(&mut out,126){return false;}
             }else if !emit_type(&layout,&sigs,&mut out,i){return false;}
@@ -337,7 +342,7 @@ fn emit_header_mode(s:&Input,layout:&Block,sigs:&Block,out:&mut Block,graph:bool
             if record_field(&sigs,i,11)!=index{return false;}
             if i!=wrapper{
                 if graph&&index==main{
-                    if !graph_stage_emit(&mut out,false,width,mask,protected){return false;}
+                    if !graph_stage_emit(&mut out,false,width,mask,protected,owners){return false;}
                 }else if !emit_type(&layout,&sigs,&mut out,i){return false;}
             }
             index=index+1;
@@ -351,7 +356,7 @@ fn emit_header_mode(s:&Input,layout:&Block,sigs:&Block,out:&mut Block,graph:bool
         let result:u64=record_field(&sigs,wrapper,5);let lanes_count:u64=type_lanes(&layout,result);
         if lanes_count==0||lanes_count>2||!byte(&mut out,96)||!uleb(&mut out,lanes_count+width)||!lanes(&layout,&mut out,result)||!emit_capture_types(&mut out,width,mask)||!uleb(&mut out,1)||!byte(&mut out,126){return false;}
     }
-    if graph&&!graph_stage_emit(&mut out,true,width,mask,protected){return false;}
+    if graph&&!graph_stage_emit(&mut out,true,width,mask,protected,owners){return false;}
     if index!=count||!end_section(&mut out,types){return false;}
     if imports!=0{
         let section:u64=begin_section(&mut out,2);
@@ -362,7 +367,8 @@ fn emit_header_mode(s:&Input,layout:&Block,sigs:&Block,out:&mut Block,graph:bool
                 let primitive:u64=record_field(&sigs,i,10);
                 if primitive!=0{
                     if graph&&primitive_async(primitive){
-                        if primitive==46{if !emit_graph_name_tail(&mut out,"task.test.","parent_graph.v1"){return false;}}
+                        if primitive==47{if !emit_graph_name_tail(&mut out,"task.test.set2_","parent_graph.v1"){return false;}}
+                        else if primitive==46{if !emit_graph_name_tail(&mut out,"task.test.","parent_graph.v1"){return false;}}
                         else if primitive==39{if !emit_protected_graph_name(&mut out,"task.test."){return false;}}
                         else if primitive==38{if !emit_name_parts(&mut out,"natk.codrive.","test.op_graph.v1"){return false;}}
                         else if primitive==37{if !emit_protected_graph_name(&mut out,"test.deadline_"){return false;}}
@@ -1610,7 +1616,7 @@ fn emit_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&
     let last_decl:u64=length(&decls);let last_code:u64=length(&code);
     let static_ready:bool=graph.end!=0;
     let authority_kind:u64=record_field(&sigs,authority,10);
-    if static_ready&&(authority_kind==39||authority_kind==46){return 102;}
+    if static_ready&&(authority_kind==39||authority_kind==46||authority_kind==47){return 102;}
     // The nominal match preparation always source-checks its complete
     // shared caller suffix, even when a strict earlier root terminal guard
     // removes that suffix and every graph stage from the physical artifact.
@@ -1892,7 +1898,7 @@ fn emit_two_graph_header(s:&Input,layout:&Block,sigs:&Block,out:&mut Block,autho
         if record_field(&sigs,i,0)==1&&record_field(&sigs,i,10)==0{
             if record_field(&sigs,i,11)!=index{return false;}
             if i!=wrapper{
-                if index==main{if !graph_stage_emit(&mut out,false,0,0,false){return false;}}
+                if index==main{if !graph_stage_emit(&mut out,false,0,0,false,1){return false;}}
                 else if !emit_type(&layout,&sigs,&mut out,i){return false;}
             }
             index=index+1;
@@ -1903,7 +1909,7 @@ fn emit_two_graph_header(s:&Input,layout:&Block,sigs:&Block,out:&mut Block,autho
         let result:u64=record_field(&sigs,wrapper,5);let width:u64=shape0&255;let mask:u64=shape0>>8;
         if type_lanes(&layout,result)!=2||!byte(&mut out,96)||!uleb(&mut out,2+width)||!lanes(&layout,&mut out,result)||!emit_capture_types(&mut out,width,mask)||!uleb(&mut out,1)||!byte(&mut out,126){return false;}
     }
-    if index!=count||!graph_stage_emit(&mut out,true,shape0&255,shape0>>8,false)||!graph_stage_emit(&mut out,true,shape1&255,shape1>>8,false)||!end_section(&mut out,t){return false;}
+    if index!=count||!graph_stage_emit(&mut out,true,shape0&255,shape0>>8,false,1)||!graph_stage_emit(&mut out,true,shape1&255,shape1>>8,false,1)||!end_section(&mut out,t){return false;}
     let imp:u64=begin_section(&mut out,2);if imp==missing()||!uleb(&mut out,imports+1){return false;}
     i=0;
     while i<record_count(&sigs){

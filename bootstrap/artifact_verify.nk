@@ -1088,12 +1088,13 @@ pub fn codrive_scalar_wasm(out:&Block)->bool{
 
 // Derive single ordinary graph edge schema from the actual import type.
 // Return packed width | i32-mask<<8, or missing.
-fn graph_marker_shape(b:&Block,t:Section,index:u64,deadline:bool)->u64{
+fn graph_marker_shape(b:&Block,t:Section,index:u64,deadline:bool,set_mode:bool)->u64{
     let shape:Section=codrive_type(&b,t,index);if shape.start==missing(){return missing();}
     let args:Decoded=u32_leb(&b,shape.start,shape.end);
-    let mut prefix:u64=1;if deadline{prefix=3;}
+    let mut prefix:u64=1;if deadline{prefix=3;}else if set_mode{prefix=2;}
     if args.next==missing()||args.value<prefix||args.value>prefix+16||args.next>shape.end||args.value>shape.end-args.next||byte(&b,args.next,shape.end)!=126{return missing();}
     if deadline&&(byte(&b,args.next+1,shape.end)!=126||byte(&b,args.next+2,shape.end)!=127){return missing();}
+    if set_mode&&byte(&b,args.next+1,shape.end)!=126{return missing();}
     let width:u64=args.value-prefix;let mut mask:u64=0;let mut i:u64=0;
     while i<width{
         let lane:u64=byte(&b,args.next+prefix+i,shape.end);
@@ -1127,12 +1128,13 @@ fn graph_imports(b:&Block,t:Section,sec:Section)->GraphImports{
     let mut marker:u64=missing();let mut shape:u64=missing();let mut task_graph:bool=false;let mut task_mask:u64=0;
     while i<count.value{
         let mut graph_end:u64=codrive_name_parts(&b,p,sec.end,"natk.codrive.","test.graph.v1");
-        let mut protected:bool=false;let mut deadline:bool=false;
+        let mut protected:bool=false;let mut deadline:bool=false;let mut set_mode:bool=false;
         // Exact independent singular namespace. Same scalar frame width
         // as ordinary graph, but no appended reason and no Pair authority.
         if graph_end==missing(){graph_end=codrive_name_parts(&b,p,sec.end,"natk.codrive.","test.op_graph.v1");}
         if graph_end==missing(){graph_end=protected_graph_name(&b,p,sec.end,"task.test.");if graph_end!=missing(){task_graph=true;}}
         if graph_end==missing(){graph_end=protected_graph_name_tail(&b,p,sec.end,"task.test.","parent_graph.v1");if graph_end!=missing(){task_graph=true;protected=true;}}
+        if graph_end==missing(){graph_end=protected_graph_name_tail(&b,p,sec.end,"task.test.set2_","parent_graph.v1");if graph_end!=missing(){task_graph=true;protected=true;set_mode=true;}}
         if graph_end==missing(){
             graph_end=protected_graph_name(&b,p,sec.end,"test.parent_");protected=graph_end!=missing();
         }
@@ -1146,8 +1148,9 @@ fn graph_imports(b:&Block,t:Section,sec:Section)->GraphImports{
             if field_end==missing()||byte(&b,field_end,sec.end)!=0{return graph_no_imports();}
             p=exact_u32(&b,field_end+1,sec.end,i);
             if p==missing(){return graph_no_imports();}
-            shape=graph_marker_shape(&b,t,i,deadline);if shape==missing(){return graph_no_imports();}marker=i;
+            shape=graph_marker_shape(&b,t,i,deadline,set_mode);if shape==missing(){return graph_no_imports();}marker=i;
             if protected{shape=shape|(1<<24);}
+            if set_mode{shape=shape|(1<<25);}
         }else{
             let task_end:u64=codrive_name_parts(&b,p,sec.end,"natk.codrive.","task.test.v1");
             if task_end!=missing(){
@@ -1184,9 +1187,11 @@ fn graph_stage_type(b:&Block,t:Section,index:u64,resume:bool,packed:u64)->bool{
     if resume{
         let width:u64=packed&255;let mask:u64=(packed>>8)&65535;
         if (packed&(1<<24))!=0{
-            let first:u64=exact_u32(&b,rec.start,rec.end,2+width);
+            let mut owners:u64=1;if (packed&(1<<25))!=0{owners=2;}
+            let first:u64=exact_u32(&b,rec.start,rec.end,owners+1+width);
             if first==missing()||byte(&b,first,rec.end)!=126{return false;}
-            p=slice_lanes(&b,first+1,rec.end,width,mask);
+            if owners==2&&byte(&b,first+1,rec.end)!=126{return false;}
+            p=slice_lanes(&b,first+owners,rec.end,width,mask);
             if p==missing()||byte(&b,p,rec.end)!=126{return false;}p=p+1;
         }else{p=sequence_vector(&b,rec.start,rec.end,1,width,mask);}
     }
@@ -1205,6 +1210,21 @@ fn graph_exports(b:&Block,t:Section,sec:Section,imp:GraphImports,total:u64)->Gra
     if !graph_stage_type(&b,t,root.value,false,imp.shape)||!graph_stage_type(&b,t,total-1,true,imp.shape){return graph_no_exports();}
     return GraphExports{root:root.value,resume:total-1};
 }
+// Verify actual first fresh local declarations for two-ticket tuple;
+// local groups can legally contain multiple lanes, or zero lanes.
+fn first_i64_locals(b:&Block,at:u64,limit:u64,wanted:u64)->bool{
+    let count:Decoded=u32_leb(&b,at,limit);
+    if count.next==missing(){return false;}
+    let mut p:u64=count.next;let mut i:u64=0;let mut have:u64=0;
+    while i<count.value&&have<wanted{
+        let group:Decoded=u32_leb(&b,p,limit);
+        if group.next==missing()||!valtype(byte(&b,group.next,limit)){return false;}
+        if group.value!=0&&byte(&b,group.next,limit)!=126{return false;}
+        if group.value>=wanted-have{return true;}
+        have=have+group.value;p=group.next+1;i=i+1;
+    }
+    return have==wanted;
+}
 fn graph_code(b:&Block,sec:Section,imp:GraphImports,exp:GraphExports,defined:u64,total:u64)->bool{
     // First use actual common structural code parser including nested
     // control and bounded direct function indexes, then inspect exact
@@ -1221,11 +1241,18 @@ fn graph_code(b:&Block,sec:Section,imp:GraphImports,exp:GraphExports,defined:u64
         // Native protected resume reconstructs tag and exact owner in the
         // first two fresh locals; do not accidentally count reason as capture.
         if body_index==exp.resume&&(imp.shape&(1<<24))!=0{
-            let reason:u64=1+(imp.shape&255);
+            let set_mode:bool=(imp.shape&(1<<25))!=0;
+            let mut owners:u64=1;if set_mode{owners=2;}
+            let reason:u64=owners+(imp.shape&255);
             let local:u64=reason+1;
             let mut q:u64=op_at;
+            if set_mode&&!first_i64_locals(&b,size.next,end,3){return false;}
             if byte(&b,q,end)!=32{return false;}q=exact_u32(&b,q+1,end,reason);
             if q==missing()||byte(&b,q,end)!=32{return false;}q=exact_u32(&b,q+1,end,0);
+            if set_mode{
+                if q==missing()||byte(&b,q,end)!=32{return false;}q=exact_u32(&b,q+1,end,1);
+                if q==missing()||byte(&b,q,end)!=33{return false;}q=exact_u32(&b,q+1,end,local+2);
+            }
             if q==missing()||byte(&b,q,end)!=33{return false;}q=exact_u32(&b,q+1,end,local+1);
             if q==missing()||byte(&b,q,end)!=33{return false;}q=exact_u32(&b,q+1,end,local);
             if q==missing(){return false;}
@@ -1375,7 +1402,7 @@ fn two_graph_imports(b:&Block,t:Section,sec:Section)->TwoImports{
             if field_end==missing(){field_end=exact_name(&b,ge,sec.end,"edge_1");second=true;}
             if field_end==missing()||byte(&b,field_end,sec.end)!=0{return two_no_imports();}
             p=exact_u32(&b,field_end+1,sec.end,i);if p==missing(){return two_no_imports();}
-            let shape:u64=graph_marker_shape(&b,t,i,false);if shape==missing(){return two_no_imports();}
+            let shape:u64=graph_marker_shape(&b,t,i,false,false);if shape==missing(){return two_no_imports();}
             if second{
                 if edge1!=missing(){return two_no_imports();}edge1=i;shape1=shape;
             }else{
