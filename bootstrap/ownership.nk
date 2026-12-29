@@ -57,8 +57,50 @@ pub fn local_noncopy(b:&Block,row:u64)->u64{
     let flags:u64=local_owner_flags(&b,row);
     if flags==missing(){return missing();}return flags&1;
 }
-pub fn local_task_obligation(b:&Block,row:u64)->bool{return local_owner_flags(&b,row)==3;}
-fn valid_owner_flags(flags:u64)->bool{return flags==0||flags==1||flags==3;}
+fn owned_mask(flags:u64)->u64{return (flags>>8)&65535;}
+fn task_mask(flags:u64)->u64{return (flags>>24)&65535;}
+fn moved_mask(flags:u64)->u64{return (flags>>40)&65535;}
+fn valid_owner_flags(flags:u64)->bool{
+    let owned:u64=owned_mask(flags);let task:u64=task_mask(flags);let moved:u64=moved_mask(flags);
+    if owned==0{return flags==0||flags==1||flags==3;}
+    if (flags>>56)!=0||(flags&252)!=0||(flags&1)==0||(task&owned)!=task||(moved&owned)!=moved{return false;}
+    return ((flags&2)!=0)==(task!=0);
+}
+// A packed owned product is never borrowed. Partial moves keep the
+// binding available for other fields; a whole move is state2 with no
+// individual moved bits. Validate before snapshot mutation.
+fn valid_owner_row(flags:u64,st:u64,mode:u64)->bool{
+    if !valid_owner_flags(flags){return false;}
+    if owned_mask(flags)==0{return true;}
+    return mode==0&&(st==1||(st==2&&moved_mask(flags)==0));
+}
+pub fn local_task_obligation(b:&Block,row:u64)->bool{
+    let flags:u64=local_owner_flags(&b,row);
+    let owned:u64=owned_mask(flags);
+    if owned==0{return flags==3;}
+    let task:u64=task_mask(flags);let moved:u64=moved_mask(flags);
+    return (task&~moved)!=0;
+}
+fn local_has_owner(b:&Block,row:u64)->bool{
+    let flags:u64=local_owner_flags(&b,row);let owned:u64=owned_mask(flags);
+    if owned==0{return flags==1||flags==3;}
+    return (owned&~moved_mask(flags))!=0;
+}
+pub fn use_product_field(b:&mut Block,row:u64,ordinal:u64)->OwnerResult{
+    if ordinal>=16||local_live(&b,row)!=1{return owner_loss(&b,row,3);}
+    let flags:u64=local_owner_flags(&b,row);
+    let owned:u64=owned_mask(flags);
+    if !valid_owner_flags(flags)||owned==0{return row_error(&b,row,1);}
+    let bit:u64=1<<ordinal;
+    if (owned&bit)==0{return ok(row);}
+    if (moved_mask(flags)&bit)!=0{
+        if (task_mask(flags)&bit)!=0{return row_error(&b,row,12);}
+        return row_error(&b,row,3);
+    }
+    if local_mode(&b,row)!=0{return row_error(&b,row,4);}
+    if !change(&mut b,row,8,flags|(bit<<40)){return row_error(&b,row,11);}
+    return ok(row);
+}
 fn owner_loss(b:&Block,row:u64,ordinary:u64)->OwnerResult{
     if local_task_obligation(&b,row){return row_error(&b,row,12);}return row_error(&b,row,ordinary);
 }
@@ -169,8 +211,8 @@ fn insert(b:&mut Block,row:u64,start:u64,end:u64,ty:u64,mode:u64,mutable:u64,dep
 // 5 readonly, 6 discard/leak, 7 noncopy overwrite, 8 join mismatch,
 // 9 invalid snapshot, 11 explicit storage capacity, 12 task obligation loss.
 pub fn bind_local(s:&Input,b:&mut Block,start:u64,end:u64,ty:u64,mode:u64,mutable:u64,depth:u64,index:u64,noncopy:u64)->OwnerResult{
-    if start>=end||end>input_length(&s)||ty==0||ty==3||ty==missing()||index==missing()||mode>2||mutable>1||!valid_owner_flags(noncopy)||length(&b)%11!=0{return bad(1,start,end);}
-    if mode!=0&&((noncopy&1)==0||(mode==1&&mutable!=0)||(mode==2&&mutable!=1)){return bad(4,start,end);}
+    if start>=end||end>input_length(&s)||ty==0||ty==3||ty==missing()||index==missing()||mode>2||mutable>1||!valid_owner_flags(noncopy)||moved_mask(noncopy)!=0||length(&b)%11!=0{return bad(1,start,end);}
+    if mode!=0&&((noncopy&1)==0||owned_mask(noncopy)!=0||(mode==1&&mutable!=0)||(mode==2&&mutable!=1)){return bad(4,start,end);}
     let existing:u64=find_local(&s,&b,start,end);
     if existing!=missing()&&local_depth(&b,existing)==depth{return bad(2,start,end);}
     let count:u64=local_count(&b);
@@ -182,6 +224,7 @@ pub fn bind_local(s:&Input,b:&mut Block,start:u64,end:u64,ty:u64,mode:u64,mutabl
 pub fn use_value(b:&mut Block,row:u64)->OwnerResult{
     if local_live(&b,row)==0{return owner_loss(&b,row,3);}
     if local_noncopy(&b,row)==1{
+        if moved_mask(local_owner_flags(&b,row))!=0{return owner_loss(&b,row,3);}
         if local_mode(&b,row)!=0{return row_error(&b,row,4);}
         if !change(&mut b,row,0,2){return row_error(&b,row,11);}
     }
@@ -189,7 +232,8 @@ pub fn use_value(b:&mut Block,row:u64)->OwnerResult{
 }
 pub fn borrow_local(b:&mut Block,row:u64,mode:u64)->OwnerResult{
     if local_live(&b,row)==0{return row_error(&b,row,3);}
-    if local_noncopy(&b,row)!=1||mode<1||mode>2{return row_error(&b,row,4);}
+    let flags:u64=local_owner_flags(&b,row);
+    if local_noncopy(&b,row)!=1||owned_mask(flags)!=0||mode<1||mode>2{return row_error(&b,row,4);}
     if mode==2&&local_mutable(&b,row)!=1{return row_error(&b,row,5);}
     if !change(&mut b,row,0,mode+2){return row_error(&b,row,11);}
     return ok(row);
@@ -213,7 +257,7 @@ pub fn can_assign(b:&Block,row:u64)->OwnerResult{
 fn unsettled(b:&Block,row:u64)->bool{
     let state:u64=local_state(&b,row);
     if state==3||state==4{return true;}
-    return state==1&&(local_task_obligation(&b,row)||local_noncopy(&b,row)==1)&&local_mode(&b,row)==0;
+    return state==1&&local_has_owner(&b,row)&&local_mode(&b,row)==0;
 }
 pub fn has_transfers(b:&Block)->bool{
     let mut row:u64=0;
@@ -227,7 +271,7 @@ pub fn has_transfers(b:&Block)->bool{
 pub fn no_live_owned(b:&Block)->OwnerResult{
     let mut row:u64=0;
     while row<local_count(&b){
-        if local_state(&b,row)!=0&&!valid_owner_flags(local_owner_flags(&b,row)){return row_error(&b,row,1);}
+        if local_state(&b,row)!=0&&!valid_owner_row(local_owner_flags(&b,row),local_state(&b,row),local_mode(&b,row)){return row_error(&b,row,1);}
         if unsettled(&b,row){return owner_loss(&b,row,6);}
         row=row+1;
     }
@@ -283,7 +327,7 @@ pub fn snapshot(b:&Block,state:&mut Block)->OwnerResult{
     if length(&b)%11!=0{return bad(1,0,0);}
     let mut row:u64=0;
     while row<local_count(&b){
-        if local_state(&b,row)!=0&&!valid_owner_flags(local_owner_flags(&b,row)){return row_error(&b,row,1);}
+        if local_state(&b,row)!=0&&!valid_owner_row(local_owner_flags(&b,row),local_state(&b,row),local_mode(&b,row)){return row_error(&b,row,1);}
         row=row+1;
     }
     if length(&state)==0&&!put(&mut state,1){return bad(11,0,0);}
@@ -331,7 +375,8 @@ pub fn restore_snapshot(b:&mut Block,state:&Block,offset:u64)->OwnerResult{
     while check<count{
         let st:u64=read(&state,offset+1+check*11);
         let flags:u64=read(&state,offset+1+check*11+8);
-        if st!=0&&!valid_owner_flags(flags){return bad(9,0,0);}check=check+1;
+        let mode:u64=read(&state,offset+1+check*11+4);
+        if st!=0&&!valid_owner_row(flags,st,mode){return bad(9,0,0);}check=check+1;
     }
     let mut i:u64=0;
     while i<count*11{

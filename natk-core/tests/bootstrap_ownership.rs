@@ -16,6 +16,8 @@ use alloc::words::allocate;
 use alloc::words::close;
 use alloc::words::finish;
 use alloc::words::length;
+use alloc::words::set;
+use alloc::words::Status;
 use bootstrap::ownership::OwnerResult;
 use bootstrap::ownership::bind_local;
 use bootstrap::ownership::find_local;
@@ -34,6 +36,7 @@ use bootstrap::ownership::local_field;
 use bootstrap::ownership::remap_copy_index;
 use bootstrap::ownership::virtualize_copy_index;
 use bootstrap::ownership::use_value;
+use bootstrap::ownership::use_product_field;
 use bootstrap::ownership::borrow_local;
 use bootstrap::ownership::restore_local;
 use bootstrap::ownership::no_live_owned;
@@ -46,6 +49,7 @@ use bootstrap::ownership::join_snapshot;
 use bootstrap::ownership::reset;
 use bootstrap::ownership::release_snapshot;
 use bootstrap::ownership::reset_snapshots;
+fn set_test_word(b:&mut Block,index:u64,v:u64)->bool{match set(&mut b,index,v){Status::Ok=>{return true;},Status::Err(e)=>{return false;},}}
 fn inspect(s:&Input,b:&mut Block,state:&mut Block)->u64{
  QUERY
  return 0;
@@ -399,6 +403,70 @@ fn task_owner_flags_are_distinct_and_snapshot_preserves_obligation() {
  let pool_loss:OwnerResult=no_live_owned(&b);if pool_loss.code!=6{return 418;}
  let pool_transfer:OwnerResult=use_value(&mut b,q);if pool_transfer.code!=0{return 419;}
  let closed:OwnerResult=leave_scope(&mut b,1);if closed.code!=0{return 420;}
+ "#),
+        0
+    );
+}
+
+#[test]
+fn packed_product_masks_validate_partial_snapshot_and_reject_malformed_rows_atomically() {
+    assert_eq!(
+        run(r#"
+ let flags:u64=3|(32769<<8)|(1<<24);
+ let copy:OwnerResult=bind_local(&s,&mut b,0,1,1,0,0,1,3,0);
+ if copy.code!=0{return 1001;}
+ let bad_flags:OwnerResult=bind_local(&s,&mut b,4,5,42,0,0,1,7,flags|(1<<40));
+ if bad_flags.code!=1||length(&b)!=11{return 1002;}
+ let borrowed:OwnerResult=bind_local(&s,&mut b,4,5,42,1,0,1,7,flags);
+ if borrowed.code!=4||length(&b)!=11{return 1003;}
+ let init:OwnerResult=bind_local(&s,&mut b,4,5,42,0,1,1,7,flags);
+ if init.code!=0||init.value!=1{return 1004;}
+ let row:u64=init.value;
+ let loan:OwnerResult=borrow_local(&mut b,row,2);
+ if loan.code==0{return 1005;}
+ let first:OwnerResult=use_product_field(&mut b,row,0);
+ if first.code!=0||local_state(&b,row)!=1||local_field(&b,row,8)!=(flags|(1<<40)){return 1006;}
+ let missing_task:OwnerResult=use_product_field(&mut b,row,0);
+ if missing_task.code!=12{return 1007;}
+ let incomplete:OwnerResult=no_live_owned(&b);if incomplete.code!=6{return 1008;}
+ let whole:OwnerResult=use_value(&mut b,row);if whole.code==0{return 1009;}
+ let partial:OwnerResult=snapshot(&b,&mut state);if partial.code!=0{return 1010;}
+ let second:OwnerResult=use_product_field(&mut b,row,15);
+ if second.code!=0||local_state(&b,row)!=1{return 1011;}
+ let stamp:OwnerResult=use_product_field(&mut b,row,7);if stamp.code!=0{return 1012;}
+ let clear:OwnerResult=no_live_owned(&b);if clear.code!=0{return 1013;}
+ let mismatch:OwnerResult=join_snapshot(&b,&state,partial.value);if mismatch.code==0{return 1014;}
+ let restore:OwnerResult=restore_snapshot(&mut b,&state,partial.value);
+ if restore.code!=0||local_state(&b,row)!=1||local_field(&b,row,8)!=(flags|(1<<40)){return 1015;}
+ let exact:OwnerResult=join_snapshot(&b,&state,partial.value);if exact.code!=0{return 1016;}
+ let again:OwnerResult=use_product_field(&mut b,row,15);if again.code!=0{return 1017;}
+ let fully_moved:u64=flags|(32769<<40);
+ if local_field(&b,row,8)!=fully_moved{return 1018;}
+ // Corrupt the second row in controlled private storage. Also change the
+ // first row's physical index in the saved frame: a restore that mutates
+ // rows before validating the entire snapshot would overwrite live index 3.
+ let base:u64=partial.value+1+11;
+ if !set_test_word(&mut state,partial.value+1+7,88){return 1019;}
+ let mut case:u64=0;
+ while case<8{
+   let mut f:u64=flags|(1<<40);let mut st:u64=1;let mut mode:u64=0;
+   if case==0{f=f|(1<<25);}
+   if case==1{f=f|(1<<41);}
+   if case==2{f=f|(1<<56);}
+   if case==3{st=2;}
+   if case==4{st=3;}
+   if case==5{st=4;}
+   if case==6{mode=1;}
+   if case==7{mode=2;}
+   if !set_test_word(&mut state,base,st)||!set_test_word(&mut state,base+4,mode)||!set_test_word(&mut state,base+8,f){return 1020;}
+   let refused:OwnerResult=restore_snapshot(&mut b,&state,partial.value);
+   if refused.code!=9||local_index(&b,copy.value)!=3||local_state(&b,row)!=1||local_mode(&b,row)!=0||local_field(&b,row,8)!=fully_moved{return 1021;}
+   case=case+1;
+ }
+ if !set_test_word(&mut state,partial.value+1+7,3)||!set_test_word(&mut state,base,1)||!set_test_word(&mut state,base+4,0)||!set_test_word(&mut state,base+8,flags|(1<<40)){return 1022;}
+ let valid:OwnerResult=restore_snapshot(&mut b,&state,partial.value);if valid.code!=0{return 1023;}
+ let last:OwnerResult=use_product_field(&mut b,row,15);if last.code!=0{return 1024;}
+ let leave:OwnerResult=leave_scope(&mut b,1);if leave.code!=0{return 1025;}
  "#),
         0
     );

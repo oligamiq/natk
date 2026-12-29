@@ -813,3 +813,17 @@ and owned set source graph. No invented syntax or implicit packing/reap.
   of structural producer transfer predicate + zero-width guard; strict
   Clippy clean after frame-boundary context argument grouping.
 - [x] Independent actual review/full regression/exact native fixedpoint/push.
+
+### R48d1 actual native ordinary nonCopy structural product
+
+- [x] Actual tests-only native RED4 via old stage1 rejection.
+- [x] Exact static owner/task and dynamic moved masks within same native
+  arena row/layout, actual typed projection and initializer transfer,
+  structural remaining scope/return/branch checks and fail-closed modes.
+- [x] Actual GREEN4 native source integration twice: stage1 actual two
+  workers/reaps, declaration ABI/source order, shared branch masks,
+  imported aliases, 16-lane high-bit ownership, genuine negatives.
+  Independent source audit; added defensive packed snapshot state/mode
+  validation before row mutation, direct actual arena tests GREEN11
+  including malformed rows with earlier-row atomicity sentinel.
+- [x] Independent actual review/full regression/exact native fixedpoint/push.

@@ -34,6 +34,7 @@ use bootstrap::resolve::record_field as symbol_field;
 use bootstrap::layout::type_lookup;
 use bootstrap::layout::type_kind;
 use bootstrap::layout::type_noncopy;
+use bootstrap::layout::has_owned_product;
 use bootstrap::layout::LayoutResult;
 use bootstrap::layout::derive_task_obligations_full;
 use bootstrap::layout::type_lanes;
@@ -173,6 +174,7 @@ fn ty_at(s:&Input,types:&Block,scope:u64,at:u64,limit:u64,reference:bool)->Parse
             if ty==0||ty==3||(mode!=0&&!type_noncopy(&types,ty)){return ParsedType{code:2,ty:0,mode:mode,end:n.end};}
             // Match the current stage0 width-two nominal/resource loan
             // subset. New nested wide nonCopy values transfer by value.
+            if mode!=0&&type_kind(&types,ty)==3{return ParsedType{code:2,ty:0,mode:mode,end:n.end};}
             if mode!=0&&type_kind(&types,ty)==4&&type_lanes(&types,ty)!=2{return ParsedType{code:2,ty:0,mode:mode,end:n.end};}
             return ParsedType{code:0,ty:ty,mode:mode,end:n.end};
         },
@@ -467,5 +469,17 @@ pub fn collect(s:&Input,symbols:&Block,types:&Block,t:&mut Block)->SignatureResu
     let h:SignatureResult=check_hosts(&s,&types,&mut t);
     if h.code!=0{return h;}
     if host_count(&t)>0&&record_field(&t,main,5)!=1{return bad(6,record_field(&t,main,3),record_field(&t,main,4));}
+    let entry_ty:u64=record_field(&t,main,5);
+    if type_kind(&types,entry_ty)==3&&type_noncopy(&types,entry_ty){return bad(6,record_field(&t,main,3),record_field(&t,main,4));}
+    if has_owned_product(&types){
+        let mut row:u64=0;
+        while row<record_count(&t){
+            if record_field(&t,row,0)==1{
+                let prim:u64=record_field(&t,row,10);
+                if (record_field(&t,row,6)&2)!=0||(prim!=0&&(prim<16||prim>34)){return bad(6,record_field(&t,row,3),record_field(&t,row,4));}
+            }
+            row=row+1;
+        }
+    }
     return h;
 }

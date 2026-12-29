@@ -10542,3 +10542,247 @@ fn native_codrive_task_parent_independent_verifier_checks_actual_reason_reconstr
     // native source profile requires actual reason/ticket reconstruction.
     assert!(!r31_prove(&verifier, &bad));
 }
+// R48d1 native actual ordinary owned-product source tests; append bootstrap_bundle.rs.
+const R48D1_COMMON: &str = r#"
+use std::task::test::TestPool;
+use std::task::test::TestOp;
+use std::task::test::PoolResult;
+use std::task::test::OpResult;
+use std::task::test::Closing;
+use std::task::test::Completion;
+use std::task::test::open;
+use std::task::test::create;
+use std::task::test::advance;
+use std::task::test::observe;
+use std::task::test::test_release;
+use std::task::test::test_terminal;
+use std::task::test::take;
+use std::task::test::close;
+fn pool()->TestPool{match open(){PoolResult::Ok(p)=>{return p;},PoolResult::Err(e)=>{return pool();},}}
+fn acquire(p:&mut TestPool,v:u64)->TestOp{match create(&mut p,true,v){OpResult::Ok(o)=>{return o;},OpResult::Err(e)=>{return acquire(&mut p,v);},}}
+fn consume(o:TestOp)->u64{let mut held:TestOp=o;let status:u64=advance(&mut held);if status==2{test_release(&mut held);test_terminal(&mut held);observe(&mut held);}match take(held){Completion::Value(v)=>{return v;},Completion::Cancelled=>{return 10000;},Completion::HostFailure=>{return 20000;},}}
+fn close_pool(p:TestPool)->u64{match close(p){Closing::Closed=>{return 0;},Closing::Busy(p)=>{return 1000000+close_pool(p);},}}
+"#;
+const R48D1_PRODUCT: &str = r#"
+#[noncopy]struct Bundle{first:TestOp,second:TestOp,stamp:u64}
+fn pack(p:&mut TestPool)->Bundle{return Bundle{second:acquire(&mut p,22),stamp:5,first:acquire(&mut p,11)};}
+fn forward(b:Bundle)->Bundle{return b;}
+fn use_bundle(b:Bundle)->u64{let right:u64=consume(b.second);let left:u64=consume(b.first);return left*100+right+b.stamp;}
+fn main()->u64{let mut p:TestPool=pool();let b:Bundle=forward(pack(&mut p));return use_bundle(b)+close_pool(p);}
+"#;
+
+fn r48d1_source(body: &str) -> String {
+    format!("{R48D1_COMMON}{body}")
+}
+fn r48d1_publish(c: &Artifact, source: &str, modules: &[(&str, &str)]) -> Artifact {
+    r30_load_stage1(c, source, modules, true)
+}
+fn r48d1_check(a: &Artifact, value: u64) {
+    let (v, r) = natk_core::execute_with_codrive_report(a, 2_000_000).unwrap();
+    assert_eq!(v, Value::U64(value));
+    assert_eq!(
+        (
+            r.workers_started,
+            r.resumes,
+            r.settled,
+            r.stop_requests,
+            r.guest_resume_calls
+        ),
+        (2, 2, 2, 0, 0)
+    );
+}
+#[test]
+fn native_owned_product_actual_two_workers_whole_and_partial_field_order() {
+    use wasmparser::{Operator, Parser, Payload, ValType::I64};
+    let c = compiler();
+    let modules = [("std::task::test", R30_STD_TEST)];
+    let baseline = r48d1_source(R48D1_PRODUCT);
+    let a = r48d1_publish(&c, &baseline, &modules);
+    r48d1_check(&a, 1127);
+    let mut triple = false;
+    for p in Parser::new(0).parse_all(a.wasm()) {
+        if let Payload::TypeSection(s) = p.unwrap() {
+            for t in s.into_iter_err_on_gc_types() {
+                let t = t.unwrap();
+                triple |= t.params() == [I64; 3] && t.results() == [I64; 3];
+            }
+        }
+    }
+    assert!(triple, "actual native 3-lane whole product forward");
+    let actual=R48D1_PRODUCT.replace("fn pack(p:&mut TestPool)->Bundle{return Bundle{second:acquire(&mut p,22),stamp:5,first:acquire(&mut p,11)};}", "fn make_left(p:&mut TestPool)->TestOp{return acquire(&mut p,111);}fn make_right(p:&mut TestPool)->TestOp{return acquire(&mut p,222);}fn pack(p:&mut TestPool)->Bundle{return Bundle{second:make_right(&mut p),stamp:5,first:make_left(&mut p)};}");
+    assert_ne!(actual, R48D1_PRODUCT);
+    let a = r48d1_publish(&c, &r48d1_source(&actual), &modules);
+    r48d1_check(&a, 11327);
+    // Distinguish actual initializer evaluation order from declaration ABI
+    // order without interpreting opaque token values. Each real host
+    // acquisition wrapper has a unique scalar input; find physical indices.
+    let mut imports = 0u32;
+    let mut bodies = vec![];
+    for p in Parser::new(0).parse_all(a.wasm()) {
+        match p.unwrap() {
+            Payload::ImportSection(s) => imports = s.into_imports().count() as u32,
+            Payload::CodeSectionEntry(b) => {
+                let mut r = b.get_operators_reader().unwrap();
+                let mut calls = vec![];
+                let mut constants = vec![];
+                while !r.eof() {
+                    match r.read().unwrap() {
+                        Operator::Call { function_index } => calls.push(function_index),
+                        Operator::I64Const { value } => constants.push(value),
+                        _ => {}
+                    }
+                }
+                bodies.push((calls, constants));
+            }
+            _ => {}
+        }
+    }
+    let find = |n| {
+        let matches = bodies
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, k))| k.contains(&n))
+            .map(|(i, _)| imports + i as u32)
+            .collect::<Vec<_>>();
+        assert_eq!(matches.len(), 1);
+        matches[0]
+    };
+    let left = find(111);
+    let right = find(222);
+    assert!(
+        bodies
+            .iter()
+            .any(|(calls, _)| calls.as_slice() == [right, left]),
+        "actual written initializer call order"
+    );
+}
+#[test]
+fn native_owned_product_branches_and_imported_alias_actual_transfer() {
+    let c = compiler();
+    let modules = [("std::task::test", R30_STD_TEST)];
+    let old = "fn use_bundle(b:Bundle)->u64{let right:u64=consume(b.second);let left:u64=consume(b.first);return left*100+right+b.stamp;}";
+    let branch = "fn use_bundle(b:Bundle,flag:bool)->u64{let mut out:u64=0;if flag{out=consume(b.first)*100;out=out+consume(b.second);}else{out=consume(b.second);out=out+consume(b.first)*100;}return out+b.stamp;}";
+    for flag in ["true", "false"] {
+        let src = R48D1_PRODUCT.replace(old, branch).replace(
+            "use_bundle(b)+close_pool(p)",
+            &format!("use_bundle(b,{flag})+close_pool(p)"),
+        );
+        r48d1_check(&r48d1_publish(&c, &r48d1_source(&src), &modules), 1127);
+    }
+    let linked = r#"use std::task::test::TestOp as ActualResource;#[noncopy]pub struct Owned{pub first:ActualResource,pub second:ActualResource,pub stamp:u64}pub fn pack(a:ActualResource,b:ActualResource)->Owned{return Owned{second:b,stamp:5,first:a};}pub fn forward(v:Owned)->Owned{return v;}"#;
+    let source = r48d1_source(
+        "use demo::owners::Owned as Bundle;use demo::owners::pack as make;use demo::owners::forward;fn main()->u64{let mut p:TestPool=pool();let a:TestOp=acquire(&mut p,11);let b:TestOp=acquire(&mut p,22);let x:Bundle=forward(make(a,b));return consume(x.first)*100+consume(x.second)+x.stamp+close_pool(p);}",
+    );
+    let linked_modules = [("std::task::test", R30_STD_TEST), ("demo::owners", linked)];
+    r48d1_check(&r48d1_publish(&c, &source, &linked_modules), 1127);
+}
+#[test]
+fn native_owned_product_loss_partial_borrow_and_inflight_fail_closed() {
+    let c = compiler();
+    let modules = [("std::task::test", R30_STD_TEST)];
+    let old = "fn use_bundle(b:Bundle)->u64{let right:u64=consume(b.second);let left:u64=consume(b.first);return left*100+right+b.stamp;}";
+    for bad in [
+        "fn use_bundle(b:Bundle)->u64{return consume(b.first);}",
+        "fn use_bundle(b:Bundle)->u64{consume(b.first);return consume(b.first)+consume(b.second);}",
+        "fn use_bundle(b:Bundle)->u64{consume(b.first);let again:Bundle=forward(b);return consume(again.second);}",
+        "fn use_bundle(b:Bundle)->u64{b;return 0;}",
+        "fn use_bundle(b:Bundle)->u64{let mut b2:Bundle=b;b2.first=b2.second;return 0;}",
+        "fn use_bundle(b:Bundle)->u64{let t:TestOp=forward(b).first;return consume(t);}",
+        "fn use_bundle(b:Bundle)->u64{let t:TestOp=b.first;t;return consume(b.second);}",
+        "fn use_bundle(b:Bundle)->u64{if false{return consume(b.first);}return consume(b.first)+consume(b.second);}",
+        "fn use_bundle(b:Bundle)->u64{let o:TestOp=b.first;consume(o);let n:TestOp=b.first;return consume(n)+consume(b.second);}",
+    ] {
+        let src = R48D1_PRODUCT.replace(old, bad);
+        assert_ne!(src, R48D1_PRODUCT);
+        r35_reject(&c, &r48d1_source(&src), &modules, None);
+    }
+    let different=R48D1_PRODUCT.replace(old,"fn use_bundle(b:Bundle,flag:bool)->u64{if flag{consume(b.first);}else{consume(b.second);}return b.stamp;}").replace("use_bundle(b)+close_pool(p)","use_bundle(b,true)+close_pool(p)");
+    r35_reject(&c, &r48d1_source(&different), &modules, None);
+    for extra in [
+        "fn inspect(b:&Bundle)->u64{return b.stamp;}",
+        "fn inspect(b:&mut Bundle)->u64{return b.stamp;}",
+        "#[noncopy]struct Tiny{op:TestOp}fn inspect(b:&Tiny)->u64{return 0;}",
+        "#[try(Ok,Err)]#[noncopy]enum Attempt{Ok(TestOp),Err(u64)}fn fail()->Attempt{return Attempt::Err(7);}fn bad(p:&mut TestPool)->Attempt{let b:Bundle=Bundle{first:acquire(&mut p,11),second:fail()?,stamp:5};consume(b.second);return Attempt::Ok(b.first);}",
+        "#[try(Ok,Err)]#[noncopy]enum Attempt{Ok(TestOp),Err(u64)}fn fail()->Attempt{return Attempt::Err(7);}fn combine(a:TestOp,b:TestOp)->TestOp{consume(b);return a;}fn bad(b:Bundle)->Attempt{consume(b.second);let x:TestOp=combine(b.first,fail()?);return Attempt::Ok(x);}",
+        "#[noncopy]enum Unsupported{Held(Bundle),Empty}",
+        "fn bad(b:Bundle,flag:bool)->u64{if flag{let local:Bundle=b;consume(local.first);}else{consume(b.first);consume(b.second);}return 0;}",
+    ] {
+        r35_reject(
+            &c,
+            &r48d1_source(&format!("{R48D1_PRODUCT}{extra}")),
+            &modules,
+            None,
+        );
+    }
+    for src in [
+        R48D1_PRODUCT.replace("#[noncopy]struct Bundle", "#[copy]struct Bundle"),
+        R48D1_PRODUCT.replace("stamp:5,first:", "first:"),
+        R48D1_PRODUCT.replace("stamp:5,first:", "stamp:5,stamp:6,first:"),
+        R48D1_PRODUCT.replace("stamp:5,first:", "stamp:true,first:"),
+        R48D1_PRODUCT.replace("fn main()", "async fn main()"),
+    ] {
+        assert_ne!(src, R48D1_PRODUCT);
+        r35_reject(&c, &r48d1_source(&src), &modules, None);
+    }
+    r35_reject(
+        &c,
+        "#[noncopy]struct ScalarOnly{stamp:u64}fn main()->u64{return 0;}",
+        &[],
+        None,
+    );
+    // The entry result itself cannot transfer real ownership to the raw
+    // executable scalar ABI, even with no outstanding lexical duty.
+    r35_reject(
+        &c,
+        "resource R;#[noncopy]struct Owned{item:R}fn impossible()->Owned{return impossible();}fn main()->Owned{return impossible();}",
+        &[],
+        None,
+    );
+    let task_loss = r48d1_source(&format!(
+        "{R48D1_PRODUCT}#[noncopy]struct Mixed{{pool:TestPool,op:TestOp}}fn leak(m:Mixed)->u64{{close_pool(m.pool);return 0;}}"
+    ));
+    r35_reject(&c, &task_loss, &modules, Some(212));
+    let pool_loss = r48d1_source(&format!(
+        "{R48D1_PRODUCT}#[noncopy]struct Mixed{{pool:TestPool,op:TestOp}}fn leak(m:Mixed)->u64{{consume(m.op);return 0;}}"
+    ));
+    r35_reject(&c, &pool_loss, &modules, Some(206));
+}
+#[test]
+fn native_owned_product_full_mask_and_max_width_actual_abi() {
+    use wasmparser::{Parser, Payload, ValType::I64};
+    let c = compiler();
+    let modules = [("std::task::test", R30_STD_TEST)];
+    let make = |count: usize, leak: bool| {
+        let fields = (1..=count)
+            .map(|i| format!("m{i}:u64,"))
+            .collect::<String>();
+        let init = (1..=count)
+            .map(|i| format!("m{i}:{i},"))
+            .collect::<String>();
+        let expr = if leak {
+            "return consume(w.first)+w.m14;"
+        } else {
+            "let right:u64=consume(w.last);let left:u64=consume(w.first);return left*100+right+w.m14;"
+        };
+        r48d1_source(&format!("
+#[noncopy]struct Wide{{first:TestOp,{fields}last:TestOp}}
+fn pack(a:TestOp,b:TestOp)->Wide{{return Wide{{last:b,{init}first:a}};}}
+fn forward(w:Wide)->Wide{{return w;}}
+fn consume_wide(w:Wide)->u64{{{expr}}}
+fn main()->u64{{let mut p:TestPool=pool();let a:TestOp=acquire(&mut p,11);let b:TestOp=acquire(&mut p,22);return consume_wide(forward(pack(a,b)))+close_pool(p);}}"))
+    };
+    let a = r48d1_publish(&c, &make(14, false), &modules);
+    r48d1_check(&a, 1136);
+    let mut exact = false;
+    for p in Parser::new(0).parse_all(a.wasm()) {
+        if let Payload::TypeSection(s) = p.unwrap() {
+            for t in s.into_iter_err_on_gc_types() {
+                let t = t.unwrap();
+                exact |= t.params() == [I64; 16] && t.results() == [I64; 16];
+            }
+        }
+    }
+    assert!(exact, "actual native width16 by-value scalar transfer");
+    r35_reject(&c, &make(14, true), &modules, Some(212));
+    r35_reject(&c, &make(15, false), &modules, None);
+}

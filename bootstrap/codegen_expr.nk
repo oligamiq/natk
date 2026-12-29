@@ -68,6 +68,7 @@ use bootstrap::ownership::local_known;
 use bootstrap::ownership::local_constant_value;
 use bootstrap::ownership::local_nominal_tag;
 use bootstrap::ownership::use_value;
+use bootstrap::ownership::use_product_field;
 use bootstrap::ownership::borrow_local;
 use bootstrap::ownership::restore_local;
 use bootstrap::ownership::no_live_owned;
@@ -568,10 +569,14 @@ fn emit_expr_raw(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut B
             let m:u64=member_lookup(&s,&layout,a.value,n.right_start,n.right_end);
             let ordinal:u64=member_ordinal(&layout,m);
             if row!=missing(){
-                if local_live(&locals,row)!=1{return false;}
+                if type_noncopy(&layout,a.value){
+                    let r:OwnerResult=use_product_field(&mut locals,row,ordinal);
+                    if r.code!=0{return false;}
+                }else if local_live(&locals,row)!=1{return false;}
                 let index:u64=local_index(&locals,row);
                 return index!=missing()&&local_get(&mut out,index+ordinal);
             }
+            if type_noncopy(&layout,a.value){return false;}
             if !emit_span_inflight(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n.left_start,n.left_end,a.value,ordinary,inflight){return false;}
             let idx:u64=fresh(&layout,&mut decls,base,start,a.value);
             return idx!=missing()&&store(&layout,&mut out,idx,a.value)&&local_get(&mut out,idx+ordinal);
@@ -586,7 +591,7 @@ fn emit_expr_raw(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut B
     if n.kind==13{
         let idx:u64=fresh(&layout,&mut decls,base,start,ty);
         if idx==missing(){return false;}
-        let mut at:u64=n.right_start;let mut i:u64=0;
+        let mut at:u64=n.right_start;let mut i:u64=0;let mut pending_owner:bool=inflight;
         while i<n.arity{
             let field:Token=next(&s,at);let p:Span=token_span(field);
             let m:u64=member_lookup(&s,&layout,ty,p.start,p.end);
@@ -594,7 +599,9 @@ fn emit_expr_raw(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut B
             let colon:Token=next(&s,p.end);
             match expression(&s,token_span(colon).end,1,n.right_end){
                 Parse::Ok(a)=>{
-                    if !emit_expr_inflight(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,a,1,ordinary,inflight)||!local_set(&mut out,idx+ordinal){return false;}
+                    let field_ty:u64=member_type(&layout,m);
+                    if !emit_expr_inflight(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,a,field_ty,ordinary,pending_owner)||!local_set(&mut out,idx+ordinal){return false;}
+                    if type_noncopy(&layout,field_ty){pending_owner=true;}
                     let sep:Token=next(&s,a.end);at=token_span(sep).end;
                 },
                 Parse::Err(e)=>{return false;},

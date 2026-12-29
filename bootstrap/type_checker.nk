@@ -150,7 +150,17 @@ pub fn known(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&Block,own
         if n.kind==7&&n.op!=45&&n.op!=33&&n.op!=126{return bad(2,n.start,n.end);}
         return known_span(&s,&symbols,&layout,&sigs,&locals,owner,n.left_start,n.left_end);
     }
-    if n.kind==10||n.kind==11{return good(1);}
+    if n.kind==10{return good(1);}
+    if n.kind==11{
+        let a:CheckResult=known_span(&s,&symbols,&layout,&sigs,&locals,owner,n.left_start,n.left_end);
+        if a.code!=0{return a;}
+        if type_kind(&layout,a.value)==3{
+            let m:u64=member_lookup(&s,&layout,a.value,n.right_start,n.right_end);
+            if m==0{return bad(4,n.right_start,n.right_end);}
+            return good(member_type(&layout,m));
+        }
+        return good(1);
+    }
     if n.kind==12{
         let t:CheckResult=known_span(&s,&symbols,&layout,&sigs,&locals,owner,n.left_start,n.left_end);
         if t.code!=0{return t;}
@@ -268,8 +278,10 @@ pub fn typed(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&Block,own
         if type_kind(&layout,a.value)==3{
             let m:u64=member_lookup(&s,&layout,a.value,n.right_start,n.right_end);
             if m==0{return bad(4,n.right_start,n.right_end);}
+            if type_noncopy(&layout,a.value)&&find_local(&s,&locals,n.left_start,n.left_end)==missing(){return bad(5,n.left_start,n.left_end);}
+            let field_ty:u64=member_type(&layout,m);
             let r:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&locals,owner,n.left_start,n.left_end,a.value);
-            if r.code!=0{return r;}return good(1);
+            if r.code!=0{return r;}return good(field_ty);
         }
         if word(&s,n.right_start,n.right_end,"byte_len"){
             let r:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&locals,owner,n.left_start,n.left_end,4);
@@ -295,7 +307,8 @@ pub fn typed(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&Block,own
             let colon:Token=next(&s,p.end);
             match expression(&s,token_span(colon).end,1,n.right_end){
                 Parse::Ok(a)=>{
-                    let r:CheckResult=typed(&s,&symbols,&layout,&sigs,&locals,owner,a,1);
+                    let field_ty:u64=member_type(&layout,m);
+                    let r:CheckResult=typed(&s,&symbols,&layout,&sigs,&locals,owner,a,field_ty);
                     if r.code!=0{return r;}
                     let delim:Token=next(&s,a.end);at=token_span(delim).end;
                 },

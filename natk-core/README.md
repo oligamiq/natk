@@ -4100,3 +4100,21 @@ predicate as capture/restore, excludes zero-width locals. This is the
 Stage0 bounded concrete path, not native parity, general task groups,
 full generic TaskHandle<T>, arbitrary graph/drain/transfer, or production
 WASI async integration.
+
+### Native ordinary nonCopy structural owner product (R48d1)
+
+The actual Natk-written compiler now accepts the corresponding bounded
+one-lane resource/u64 product, explicit field-level moves and whole
+transfer. Existing layout/ownership arena row widths and capacity remain
+unchanged: packed static owner/task and actual moved masks validated;
+remaining obligations drive scope/return checks, available Copy metadata
+remains accessible after owned fields are extracted. Whole moves reject
+partial masks, all product borrow modes reject in this subset. Snapshot
+joins preserve exact flags; invalid packed task/moved subsets, high bits,
+state/mode and moved-state combinations preflight before mutation. Actual
+source-order constructor transfer and declaration-order physical ABI,
+transient initializer/argument `?` rejection, real two TestOp workers
+explicitly reaped through actual stage1-produced artifacts, imported
+aliases, both branch paths and max16 high-bit field tested. Native root
+owner escape, unsupported async/backing/owned sum payload reject; next
+native sum and true dual-ticket graph are separate dependencies.
