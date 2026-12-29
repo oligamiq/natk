@@ -31,8 +31,10 @@ fn body_ops(a: &Artifact) -> Vec<Operator<'_>> {
             _ => {}
         }
     }
-    assert!(bodies.len() >= 2);
-    bodies.swap_remove(enter.unwrap() - imports)
+    let entry = enter.unwrap() - imports;
+    // Folded unreferenced helpers may disappear from the executable.
+    assert!(entry < bodies.len());
+    bodies.swap_remove(entry)
 }
 fn calls(a: &Artifact) -> usize {
     body_ops(a)
@@ -58,7 +60,7 @@ fn verified(a: &Artifact, expected: usize) {
     }
 }
 #[test]
-fn folded_sync_calls_are_absent_with_defined_callee_and_final_scope_proof() {
+fn folded_sync_calls_are_absent_after_final_compaction_and_scope_proof() {
     for src in [
         "#[require(call,computation)]fn main()->u64{answer()}fn answer()->u64{6*7}",
         "fn answer()->u64{6*7}#[require(call,computation)]fn main()->u64{(answer())}",

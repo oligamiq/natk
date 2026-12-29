@@ -1031,3 +1031,21 @@ production async I/O and open language syntax stay separate.
 Next R50b actual configurable provider capacity and variable registry
 using same typed source/native artifact and scope_open(capacity), legacy
 fixed defaults intact. No generic declaration syntax decision inferred.
+
+### R51a final Stage0 pure artifact DCE and type interning
+
+- [x] User actual 51B duplicate42 reproduction; direct main40B.
+  Tests-only RED5, existing dead source invalid case passes.
+- [x] All original source lowering/strict bytes/trace validation, not
+  premature hard requirement on pre-DCE bytes. Actual sole `_start`
+  direct-call closure, no annotation roots, stable original retained
+  ordering, actual Call/export indexes and exact signature interning;
+  fresh final verification and live evidence reparse, dead scope final
+  absence witness without stale indexes/offsets, unknown hard fails.
+- [x] Actual GREEN6 new + GREEN8 existing folded/composed regression
+  after replacing old count>=2 shape-only helper precondition with
+  exact actual root index validity (all original operation/semantic
+  and proof checks retained). Explicit 40B user repro and actual
+  wasm-tools print one type/body. Independent audit clean, strict
+  focused Clippy. Native parity/terminal return separate.
+- [x] Independent actual review/full regression/exact native fixedpoint/push.

@@ -443,6 +443,24 @@ pub(super) fn verify(
     host: HostKind,
     imports: u32,
 ) -> Result<Vec<OptimizationEvidence>, Diagnostic> {
+    verify_mode(bytes, traces, host, imports, true)
+}
+/// Structural and trace validation of all originally lowered pure source
+/// bodies. Hard optimization requirements are decided only against the
+/// actual final reachable artifact, not this pre-compaction candidate.
+pub(super) fn verify_before_pure_compaction(
+    bytes: &[u8],
+    traces: &[(&str, Trace<'_>)],
+) -> Result<Vec<OptimizationEvidence>, Diagnostic> {
+    verify_mode(bytes, traces, HostKind::Pure, 0, false)
+}
+fn verify_mode(
+    bytes: &[u8],
+    traces: &[(&str, Trace<'_>)],
+    host: HostKind,
+    imports: u32,
+    enforce: bool,
+) -> Result<Vec<OptimizationEvidence>, Diagnostic> {
     let internal = |message: String| Diagnostic {
         phase: Phase::Verify,
         span: (0..0).into(),
@@ -731,7 +749,7 @@ pub(super) fn verify(
                 }
                 ranges = merged;
             }
-            if request.required && status != OptimizationStatus::Verified {
+            if enforce && request.required && status != OptimizationStatus::Verified {
                 return Err(Diagnostic {
                     phase: Phase::Verify,
                     span: request.span,

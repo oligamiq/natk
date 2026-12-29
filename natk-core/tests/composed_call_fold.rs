@@ -31,8 +31,10 @@ fn body_ops(a: &Artifact) -> Vec<Operator<'_>> {
             _ => {}
         }
     }
-    assert!(bodies.len() >= 2);
-    bodies.swap_remove(enter.unwrap() - imports)
+    let entry = enter.unwrap() - imports;
+    // Folded unreferenced helpers may disappear from the executable.
+    assert!(entry < bodies.len());
+    bodies.swap_remove(entry)
 }
 fn calls(a: &Artifact) -> usize {
     body_ops(a)

@@ -4345,3 +4345,25 @@ every reap. Old Pair/Single/TaskSet2/default modes remain bounded as
 before. This is host driver support, no guest implicit storage; actual
 configured typed scope provider integration via existing scope_open
 and same source/native artifact is next, not a fixed TaskSet3.
+
+### Stage0 final pure direct-call compaction (R51a)
+
+All source functions, even unused/malformed or annotated bodies, are
+lowered and source type/owner/effect/annotation checked first. Strict
+pre-compaction actual bytes and origin traces are validated without
+premature hard optimization verdict. Only closed import-free scalar
+Core Wasm with sole actual `_start` export: parse actual final folded
+Call operations, transitive executable closure including recursive
+cycles, retain original relative definition order, remap exact Call
+immediates/export indexes and intern identical ordered physical type
+signatures. Independent strict verifier of rewritten actual bytes and
+fresh live trace/byte-range proof; dead known source scopes have final
+physical absence proof (`function_index=None`, complete closure evidence,
+not a global absence claim), unsupported property Unknown/hard rejects;
+annotations never affect emitted bytes. Live hard violations still
+reject. Host/backing/explicit graph and unsupported Core features are
+not rewritten. User example answer() returning42 then folded main42:
+actual Stage0 51→40B, single type/function `_start` only, same bytes as
+direct main. Actual high-index relocation, recursive closure, ordered
+multilane signatures, reload and final proof checks. Native parity and
+terminal redundant Return removal are separate stages.

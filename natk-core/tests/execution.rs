@@ -159,7 +159,12 @@ fn main_is_the_only_entry_and_returns_its_value() {
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].name, "_start");
     assert_eq!(entries[0].kind, ExternalKind::Func);
-    assert_eq!(entries[0].index, 1); // directly exports source main, not a wrapper
+    assert_eq!(entries[0].index, 0); // folded unused helper is physically removed
+    let bodies = Parser::new(0)
+        .parse_all(artifact.wasm())
+        .filter(|p| matches!(p, Ok(Payload::CodeSectionEntry(_))))
+        .count();
+    assert_eq!(bodies, 1); // directly exports the retained main, not a wrapper
     assert_eq!(eval("fn main() -> u64 { 42 }"), Value::U64(42));
     assert_eq!(
         eval("fn main() -> bool { return true; }"),

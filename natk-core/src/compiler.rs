@@ -41,6 +41,8 @@ mod host_stdout;
 pub use host_input::MAX_INPUT_BYTES;
 #[path = "optimization.rs"]
 mod optimization;
+#[path = "pure_compact.rs"]
+mod pure_compact;
 pub use optimization::{OptimizationEvidence, OptimizationStatus};
 #[path = "stdout_effect.rs"]
 mod stdout_effect;
@@ -3348,7 +3350,17 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
         (false, false, false) => HostKind::Pure,
         _ => return fail(module_span, "artifact publication requires storage"),
     };
-    let optimization = optimization::verify(&wasm, &traces, host, imported)?;
+    // Every source implementation has already been type/owner lowered.
+    // Validate all original pure bodies and origin traces before erasing
+    // unreachable functions; decide hard optimization assertions only
+    // against final emitted bytes. Annotations never become code roots.
+    let (wasm, optimization) = if host == HostKind::Pure {
+        let checked = optimization::verify_before_pure_compaction(&wasm, &traces)?;
+        pure_compact::compact_verified(wasm, traces, checked, module_span)?
+    } else {
+        let optimization = optimization::verify(&wasm, &traces, host, imported)?;
+        (wasm, optimization)
+    };
     Ok(Artifact {
         wasm,
         entry_type,
