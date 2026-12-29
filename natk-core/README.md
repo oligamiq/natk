@@ -4505,10 +4505,13 @@ native named/multi-stage async, other backed and non-I/O WASI Debug
 routes remain explicitly unsupported. Native Debug keeps physical terminal
 returns; Release can use checked structured terminal values, including
 nominal multi-lane results. A bounded ordinary root nominal match with
-two direct potentially-Pending owned Pair arms now uses the existing
-native physical two-edge graph, with independent exact source owner
-snapshots and capture/resume shapes, actual cold return alternatives,
-and no implicit guest state. This new graph route is Release-only;
-protected/named multi-edge and three+ arms remain separately bounded. See
+two or three direct potentially-Pending owned Pair arms now uses exact
+native physical two/three-edge graphs. Each independently checked source
+owner snapshot and typed capture/resume shape reaches only its selected
+physical terminal marker; actual cold return alternatives have no wait
+and there is no implicit guest state. The three-edge independent verifier
+checks exact marker types/exports, root-only terminal calls, no duplicate
+edge and preserved one/two-edge output. These graph routes are Release-only;
+protected/named multi-edge and four+ arms remain separately bounded. See
 `docs/superpowers/plans/2026-12-29-natk-output-build-profiles.md` for the explicit
 native integration path and proof requirements.

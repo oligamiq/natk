@@ -14047,7 +14047,13 @@ fn r53_three_root_shape(bytes: &[u8]) {
 #[test]
 fn native_terminal_nominal_three_direct_edges_actual_parity() {
     use natk_core::codrive::TestWake::{Left, Right};
-    let c = compiler();
+    let c = r52_native_test_compiler();
+    let source = r53_terminal_three_source(0);
+    let mut explicit_debug = b"@core-debug".to_vec();
+    explicit_debug.extend(framed(&source, &r32_modules(R32_ASYNC)));
+    let (status, artifact) = output(&c, explicit_debug);
+    assert!(matches!(status, Value::U64(n) if n & 1023 == 108));
+    assert!(artifact.is_none());
     for which in 0..4 {
         let source = r53_terminal_three_source(which);
         let stage0 = natk_core::compile(&source)
