@@ -304,10 +304,18 @@ fn run(opts: Options) -> RunResult<i32> {
             "explicit input/storage/output authorizations must match the artifact",
         ));
     }
-    if a.is_file_output() != opts.dir.is_some() {
-        return Err(usage(
-            "explicit --dir authorization must match the artifact",
-        ));
+    match (a.is_file_output(), opts.dir.is_some()) {
+        (true, false) => {
+            return Err(usage(
+                "this program uses filesystem I/O; provide --dir <authorized-directory>",
+            ));
+        }
+        (false, true) => {
+            return Err(usage(
+                "this program does not use filesystem I/O; remove --dir",
+            ));
+        }
+        _ => {}
     }
     let authorized_bytes = if let Some(p) = &opts.input {
         let mut bytes = Vec::new();

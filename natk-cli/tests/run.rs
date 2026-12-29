@@ -75,6 +75,23 @@ fn file_permission_is_explicit_and_preserves_existing_files() {
             "{target} granted ambient file access"
         );
         assert!(!d.path().join("output.txt").exists());
+        if target == "core-memoryless" {
+            assert_eq!(denied.status.code(), Some(2));
+            fail(
+                &denied,
+                "this program uses filesystem I/O; provide --dir <authorized-directory>",
+            );
+            let unused = run(
+                d.path(),
+                "fn main()->u64{return 42;}",
+                &["--dir", allowed.to_str().unwrap()],
+            );
+            assert_eq!(unused.status.code(), Some(2));
+            fail(
+                &unused,
+                "this program does not use filesystem I/O; remove --dir",
+            );
+        }
         let args = ["--target", target, "--dir", allowed.to_str().unwrap()];
         ok(&run(d.path(), FILE, &args), b"");
         assert_eq!(
