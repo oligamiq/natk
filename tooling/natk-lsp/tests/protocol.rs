@@ -277,6 +277,10 @@ fn proof_is_explicit_real_final_artifact_and_versioned() {
             .iter()
             .any(|e| e["property"] == "no_suspend" && e["status"] == "Verified")
     );
+    let message = c.wait(|v| v["method"] == "window/showMessage");
+    let text = message["params"]["message"].as_str().unwrap();
+    assert!(text.contains("no_alloc = Verified") && text.contains("no_suspend = Verified"));
+
     c.send(json!({"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":uri,"version":2},"contentChanges":[{"text":"fn main()->u64{return 43;}"}]}}));
     let _ =
         c.wait(|v| v["method"] == "textDocument/publishDiagnostics" && v["params"]["version"] == 2);

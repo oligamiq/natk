@@ -514,18 +514,14 @@ fn run() -> Result<(), Box<dyn Error>> {
                                 .get(&job.uri)
                                 .is_some_and(|d| d.document.version() == job.version)
                         {
-                            let summary = format!(
-                                "Natk final artifact: {}; {} evidence item(s)",
-                                value["artifactProof"].as_str().unwrap_or("Unknown"),
-                                value["evidence"].as_array().map_or(0, Vec::len)
-                            );
+                            let (message_type, summary) = proof::display(&value);
                             server.proofs.insert(job.uri.clone(), value.clone());
                             conn.sender
                                 .send(Response::new_ok(job.id.clone(), value).into())?;
                             conn.sender.send(
                                 Notification::new(
                                     "window/showMessage".into(),
-                                    json!({"type":3,"message":summary}),
+                                    json!({"type":message_type,"message":summary}),
                                 )
                                 .into(),
                             )?;

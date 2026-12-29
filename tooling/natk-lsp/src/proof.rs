@@ -72,3 +72,37 @@ impl Job {
         }
     }
 }
+
+/// Editor-visible evidence summary; the complete structured report stays
+/// available from natk/analysisStatus for precise ranges and witnesses.
+pub fn display(value: &Value) -> (u32, String) {
+    if value["artifactProof"] == "ArtifactChecked" {
+        let mut lines = vec![format!("Natk final Core Wasm: {} bytes", value["byteSize"])];
+        if let Some(entries) = value["evidence"].as_array() {
+            for e in entries.iter().take(12) {
+                lines.push(format!(
+                    "{}: {} = {}",
+                    e["function"].as_str().unwrap_or("?"),
+                    e["property"].as_str().unwrap_or("?"),
+                    e["status"].as_str().unwrap_or("Unknown")
+                ));
+            }
+            if entries.len() > 12 {
+                lines.push(format!(
+                    "{} more; see natk/analysisStatus",
+                    entries.len() - 12
+                ))
+            }
+            if entries.is_empty() {
+                lines.push("No requested optimization properties.".into())
+            }
+        }
+        (3, lines.join("\n"))
+    } else {
+        let message = value
+            .pointer("/diagnostics/0/message")
+            .and_then(Value::as_str)
+            .unwrap_or("No verified artifact");
+        (1, format!("Natk final artifact failed: {message}"))
+    }
+}
