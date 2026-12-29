@@ -638,6 +638,10 @@ fn warning_catalog(s:&Input,symbols:&Block,sigs:&Block)->CheckResult{
             let group:OptimizationGroup=function_optimization(&s,&symbols,&sigs,i);
             if group.code!=0{return CheckResult{code:2,start:group.start,end:group.end,value:0};}
             if group.hard!=0||group.warning_words!=0{
+                // Terminal I/O has no verified source proof scope yet. Its
+                // intrinsic registry is not included in host_count. Never
+                // silently pass unsupported requirements or expectations.
+                if io_group(&sigs){return CheckResult{code:2,start:group.start,end:group.end,value:0};}
                 if codrive_graph_authority(&sigs)!=missing()&&!codrive_root_group(&s,&sigs,i,group){return CheckResult{code:2,start:group.start,end:group.end,value:0};}
                 if group.start<previous||group.end<=group.start{return CheckResult{code:2,start:group.start,end:group.end,value:0};}
                 if check_property_mask(group.hard|group.expected)!=0&&host_count(&sigs)!=0{return CheckResult{code:2,start:group.start,end:group.end,value:0};}
@@ -1065,10 +1069,12 @@ fn debug_ordinary(sigs:&Block,target:u64)->bool{
     }
     return true;
 }
-// Debug supports only ordinary Core and the exact terminal, single
-// host interest planner. Other effects must not silently use release policy.
+// Debug permits ordinary Core, the exact terminal single-interest
+// planner and verified terminal I/O (real source policy emission). Other
+// effects/targets must not silently use release policy.
 fn debug_output_supported(s:&Input,symbols:&Block,sigs:&Block,target:u64)->bool{
     if debug_ordinary(&sigs,target){return true;}
+    if target==0&&io_group(&sigs){return true;}
     if target!=0||host_count(&sigs)!=0||callable_count(&sigs)!=1{return false;}
     let p:PendingPlan=pending_plan(&s,&symbols,&sigs);
     return p.code==1;
@@ -1308,7 +1314,7 @@ fn compile_prepared_inner(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,loca
         if plan.status!=0{return compiled(plan.status,false);}
         if target==1{return compiled(emit_wasi_p1(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,plan),false);}
         if target==2||target==3{return compiled(emit_wasi_component(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,plan,target),false);}
-        return compiled(emit_io(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,plan),false);
+        return compiled(emit_io(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,plan,optimize),false);
     }
     // These target profiles currently implement exactly the verified bounded
     // terminal-I/O ABI; do not fall back to incompatible Core artifacts.
@@ -2355,7 +2361,7 @@ fn io_start_body(code:&mut Block,p:IoPlan,file:bool,ready:bool)->bool{
     }
     return io_result(&mut code,0,p.success,p.residual)&&byte(&mut code,11);
 }
-fn emit_io(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,plan:IoPlan)->u64{
+fn emit_io(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,plan:IoPlan,optimize:bool)->u64{
     let file:bool=plan.destination==70;let ready:bool=plan.text_len==0&&!file;
     if !io_header(&mut out,file,ready){return 102;}
     let bodies:u64=begin_section(&mut out,10);let mut n:u64=3;if ready{n=2;}
@@ -2371,7 +2377,7 @@ fn emit_io(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,s
     }
     // Real ordinary source policy body, with original local/checked
     // arithmetic rules. Independent verifier rejects any surviving Call.
-    let emitted:CheckResult=emit_function_result(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,plan.policy);
+    let emitted:CheckResult=emit_function_result_profile(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,plan.policy,optimize);
     if emitted.code!=0{return pack_status(200+emitted.code,emitted.start,emitted.end);}
     if !end_section(&mut out,bodies){return 102;}
     if !io_stdout_wasm(&out,file,ready,plan.success,plan.residual){return 104;}

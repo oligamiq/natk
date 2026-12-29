@@ -710,3 +710,208 @@ fn native_component_final_verifiers_reject_tampered_valid_wasm() {
         );
     }
 }
+
+#[test]
+fn native_debug_core_io_retains_actual_policy_ops_and_settles_output() {
+    use wasmparser::{Operator, Parser, Payload};
+    let compiler = native_compiler();
+    let custom = CUSTOM.replace("return 2;", "let b:bool=false&&true;return 1+1;");
+    let modules = [SourceModule {
+        path: "custom",
+        source: &custom,
+    }];
+    let mut prior_report = None;
+    for marker in ["@core-release", "@core-debug"] {
+        let (status, publication) = compile_native_target(compiler, CUSTOM_ROOT, &modules, marker);
+        assert_eq!(status, Value::U64(0), "{marker}");
+        let bytes = publication.unwrap();
+        wasmparser::Validator::new().validate_all(&bytes).unwrap();
+        let mut additions = 0;
+        let mut calls = Vec::new();
+        for payload in Parser::new(0).parse_all(&bytes) {
+            match payload.unwrap() {
+                Payload::CodeSectionEntry(body) => {
+                    for op in body.get_operators_reader().unwrap() {
+                        match op.unwrap() {
+                            Operator::I64Add => additions += 1,
+                            Operator::Call { function_index } => calls.push(function_index),
+                            _ => {}
+                        }
+                    }
+                }
+                Payload::MemorySection(_)
+                | Payload::GlobalSection(_)
+                | Payload::TableSection(_)
+                | Payload::DataSection(_) => panic!("hidden backing"),
+                _ => {}
+            }
+        }
+        assert_eq!(additions > 0, marker == "@core-debug");
+        assert_eq!(calls, [0, 1, 2]);
+        let art = load_bootstrap_artifact(bytes).unwrap();
+        let sink = Sink::default();
+        let (result, report) = execute_with_output(
+            &art,
+            100_000,
+            Some(Box::new(sink.clone())),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        assert_eq!(result, Value::Enum { tag: 1, payload: 0 });
+        assert_eq!(*sink.0.lock().unwrap(), b"abcde");
+        assert!(report.pending > 0);
+        assert_eq!(report.registrations, report.resumes);
+        if let Some(old) = prior_report {
+            assert_eq!(old, (report.pending, report.registrations, report.resumes));
+        }
+        prior_report = Some((report.pending, report.registrations, report.resumes));
+        for invalid in [
+            CUSTOM_ROOT.replace("return await", "let duplicate=cap;return await"),
+            CUSTOM_ROOT.replace("return await", "return"),
+            CUSTOM_ROOT.replace("async fn main", "#[require(no_suspend)]async fn main"),
+            CUSTOM_ROOT.replace(
+                "return await send(\"abcdefghi\",cap);",
+                "return Result::Good;",
+            ),
+        ] {
+            let (status, publication) = compile_native_target(compiler, &invalid, &modules, marker);
+            assert_ne!(status, Value::U64(0), "{invalid}");
+            assert!(publication.is_none());
+        }
+    }
+}
+
+#[test]
+fn native_debug_core_stdlib_io_preserves_file_authority_and_actual_output() {
+    let compiler = native_compiler();
+    let dir = std::env::temp_dir().join(format!(
+        "natk-native-debug-io-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&dir).unwrap();
+    for marker in ["@core-release", "@core-debug"] {
+        let modules = stdio_modules(true);
+        let (s, b) = compile_native_target(compiler, FILE, &modules, marker);
+        assert_eq!(s, Value::U64(0));
+        let bytes = b.unwrap();
+        wasmparser::Validator::new().validate_all(&bytes).unwrap();
+        let art = load_bootstrap_artifact(bytes).unwrap();
+        assert!(natk_core::execute(&art, 100_000).is_err());
+        assert!(!dir.join("output.txt").exists());
+        let (result, report) =
+            execute_with_directory(&art, 100_000, &dir, Arc::new(AtomicBool::new(false))).unwrap();
+        assert_eq!(result, Value::Enum { tag: 0, payload: 0 });
+        assert!(report.pending > 0);
+        assert_eq!(report.registrations, report.resumes);
+        assert_eq!(
+            fs::read(dir.join("output.txt")).unwrap(),
+            b"Hello, world!\n"
+        );
+        let (result, _) =
+            execute_with_directory(&art, 100_000, &dir, Arc::new(AtomicBool::new(false))).unwrap();
+        assert_eq!(
+            result,
+            Value::Enum {
+                tag: 1,
+                payload: 1 << 32
+            }
+        );
+        assert_eq!(
+            fs::read(dir.join("output.txt")).unwrap(),
+            b"Hello, world!\n"
+        );
+        fs::remove_file(dir.join("output.txt")).unwrap();
+        for invalid in ["../escape", "/absolute", "nested/file"] {
+            let (s, b) = compile_native_target(
+                compiler,
+                &FILE.replace("output.txt", invalid),
+                &modules,
+                marker,
+            );
+            assert_ne!(s, Value::U64(0));
+            assert!(b.is_none());
+        }
+        for (source, expected) in [
+            (HELLO.to_owned(), b"Hello, world!\n".as_slice()),
+            (HELLO.replace("Hello, world!\\n", ""), b"".as_slice()),
+        ] {
+            let (s, b) = compile_native_target(compiler, &source, &stdio_modules(false), marker);
+            assert_eq!(s, Value::U64(0));
+            let art = load_bootstrap_artifact(b.unwrap()).unwrap();
+            let sink = Sink::default();
+            let (result, report) = execute_with_output(
+                &art,
+                100_000,
+                Some(Box::new(sink.clone())),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .unwrap();
+            assert_eq!(result, Value::Enum { tag: 0, payload: 0 });
+            assert_eq!(*sink.0.lock().unwrap(), expected);
+            assert_eq!(report.registrations, report.resumes);
+            if expected.is_empty() {
+                assert_eq!(report.pending, 0);
+            }
+        }
+    }
+    fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn native_core_io_unsupported_source_proofs_fail_closed_in_both_profiles() {
+    let compiler = native_compiler();
+    for marker in [
+        "@core-release",
+        "@core-debug",
+        "@wasi-p1",
+        "@wasi-p2",
+        "@wasi-p3",
+    ] {
+        for attr in [
+            "#[require(no_suspend)]",
+            "#[expect(no_suspend)]",
+            "#[require(computation)]",
+        ] {
+            let source = CUSTOM_ROOT.replace("async fn main", &format!("{attr}async fn main"));
+            let modules = [SourceModule {
+                path: "custom",
+                source: CUSTOM,
+            }];
+            let (s, b) = compile_native_target(compiler, &source, &modules, marker);
+            assert!(
+                matches!(s, Value::U64(n) if n & 1023 == 107),
+                "{marker} {attr}: {s:?}"
+            );
+            assert!(b.is_none());
+        }
+        for root in [
+            CUSTOM_ROOT.replace("return await", "#[require(no_suspend)]return await"),
+            CUSTOM_ROOT.replace("return await", "#[expect(no_suspend)]return await"),
+        ] {
+            let modules = [SourceModule {
+                path: "custom",
+                source: CUSTOM,
+            }];
+            let (s, b) = compile_native_target(compiler, &root, &modules, marker);
+            assert_ne!(s, Value::U64(0), "{marker} {root}");
+            assert!(b.is_none());
+        }
+        for source in [
+            CUSTOM.replace("fn portion", "#[require(computation)]fn portion"),
+            CUSTOM.replace("return 2;", "#[require(computation)]return 2;"),
+            CUSTOM.replace("fn portion", "#[expect(computation)]fn portion"),
+        ] {
+            let modules = [SourceModule {
+                path: "custom",
+                source: &source,
+            }];
+            let (s, b) = compile_native_target(compiler, CUSTOM_ROOT, &modules, marker);
+            assert_ne!(s, Value::U64(0), "{marker} {source}");
+            assert!(b.is_none());
+        }
+    }
+}
