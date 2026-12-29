@@ -15,7 +15,37 @@ use std::{
     sync::{Arc, atomic::AtomicBool},
 };
 
-const USAGE: &str = "Usage: natk run <source.nk> [--target core-memoryless|wasi-p1|wasi-p2|wasi-p3] [--dir <directory>] [--module <path> <file.nk>]... [--optimization-report] [--fuel <limit>] [--emit-wasm <new-file>] [--input-file <file>] [--arena-words <budget>] [--output-file <new-file>]";
+const TOP_HELP: &str = "Natk command-line interface
+
+Usage: natk <command> [options]
+
+Commands:
+  run       Compile and execute a standalone Natk source file
+
+Options:
+  -h, --help      Show this help
+  -V, --version   Show the CLI version
+
+Use natk run --help (or natk help run) for run options.";
+const RUN_HELP: &str = "Compile and execute a standalone Natk source file
+
+Usage: natk run <source.nk> [options]
+
+Options:
+  --target <target>              core-memoryless (default), wasi-p1, wasi-p2, wasi-p3
+  --dir <directory>              Explicit filesystem directory authorization
+  --module <path> <file.nk>      Explicit source module (repeatable)
+  --optimization-report          Print verified optimization evidence and warnings
+  --fuel <limit>                 Positive execution fuel limit
+  --emit-wasm <new-file>          Also save the compiled Wasm artifact
+  --input-file <file>            Authorize bounded Core input backing
+  --arena-words <budget>         Explicit Core storage budget
+  --output-file <new-file>       Authorize Core artifact publication
+  -h, --help                    Show this help
+
+WASI targets require a compatible installed Wasmtime runtime.
+No filesystem or input/storage access is inferred.
+Guest arguments are not supported by the current Natk ABI.";
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Target {
@@ -421,18 +451,47 @@ fn run(opts: Options) -> RunResult<i32> {
 
 fn main() {
     let mut args = env::args_os().skip(1);
-    let result = match args.next().as_deref().and_then(|s| s.to_str()) {
+    let command = args.next();
+    let is_run = command.as_deref().is_some_and(|s| s == "run");
+    let result = match command.as_deref().and_then(|s| s.to_str()) {
         Some("run") => match args.next() {
             Some(arg) if arg == "--help" || arg == "-h" => {
-                println!("{USAGE}");
-                Ok(0)
+                if args.next().is_some() {
+                    Err(usage("unexpected argument after help option"))
+                } else {
+                    println!("{RUN_HELP}");
+                    Ok(0)
+                }
             }
             Some(arg) => parse(std::iter::once(arg).chain(args)).and_then(run),
             None => Err(usage("run requires a source file")),
         },
         Some("--help" | "-h") => {
-            println!("{USAGE}");
-            Ok(0)
+            if args.next().is_some() {
+                Err(usage("unexpected argument after help option"))
+            } else {
+                println!("{TOP_HELP}");
+                Ok(0)
+            }
+        }
+        Some("help") => match args.next() {
+            None => {
+                println!("{TOP_HELP}");
+                Ok(0)
+            }
+            Some(arg) if arg == "run" && args.next().is_none() => {
+                println!("{RUN_HELP}");
+                Ok(0)
+            }
+            _ => Err(usage("unknown help topic")),
+        },
+        Some("--version" | "-V") => {
+            if args.next().is_some() {
+                Err(usage("unexpected argument after version option"))
+            } else {
+                println!("natk {}", env!("CARGO_PKG_VERSION"));
+                Ok(0)
+            }
         }
         _ => Err(usage("expected run subcommand")),
     };
@@ -441,7 +500,11 @@ fn main() {
         Err((code, message)) => {
             eprintln!("{message}");
             if code == 2 {
-                eprintln!("{USAGE}");
+                if is_run {
+                    eprintln!("{RUN_HELP}");
+                } else {
+                    eprintln!("{TOP_HELP}");
+                }
             }
             std::process::exit(code);
         }

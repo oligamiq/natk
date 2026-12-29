@@ -11,6 +11,9 @@ natk run hello.nk --target wasi-p3
 natk run read.nk --target wasi-p3 --dir ./data
 ```
 
+Use `natk -h`, `natk help`, or `natk run --help` for command and option
+reference, and `natk --version` for the CLI package version.
+
 The default target is `core-memoryless`; the driver compiles the source with
 `natk-core` and executes that artifact using its Core runner. Pure scalar
 results are printed, while an I/O program writes its own output. WASI P1, P2

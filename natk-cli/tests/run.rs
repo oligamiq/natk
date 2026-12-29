@@ -254,3 +254,47 @@ fn missing_runtime_is_reported_not_silently_substituted() {
         .unwrap();
     fail(&out, "wasmtime");
 }
+
+#[test]
+fn help_and_version_require_no_source_or_permissions() {
+    let d = tempfile::tempdir().unwrap();
+    for args in [&["-h"][..], &["--help"], &["help"]] {
+        let out = command(d.path()).args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{args:?}");
+        assert!(out.stderr.is_empty());
+        let help = String::from_utf8(out.stdout).unwrap();
+        assert!(help.contains("Usage: natk <command>"));
+        assert!(help.contains("run"));
+        assert!(!help.contains("build") && !help.contains("check") && !help.contains("new"));
+    }
+    for args in [&["run", "-h"][..], &["run", "--help"], &["help", "run"]] {
+        let out = command(d.path()).args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{args:?}");
+        assert!(out.stderr.is_empty());
+        let help = String::from_utf8(out.stdout).unwrap();
+        assert!(help.contains("Usage: natk run <source.nk>"));
+        assert!(help.contains("--dir"));
+    }
+    for args in [&["-V"][..], &["--version"]] {
+        let out = command(d.path()).args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        assert!(out.stderr.is_empty());
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            concat!("natk ", env!("CARGO_PKG_VERSION"), "\n")
+        );
+    }
+    for args in [
+        &["bogus"][..],
+        &["--bogus"],
+        &["help", "bogus"],
+        &["run", "--bogus"],
+        &["-h", "--bogus"],
+    ] {
+        let out = command(d.path()).args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty());
+        assert!(!out.stderr.is_empty());
+    }
+    assert_eq!(fs::read_dir(d.path()).unwrap().count(), 0);
+}
