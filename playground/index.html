@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; worker-src 'self'; connect-src 'self' blob:; img-src 'self' data:; base-uri 'none'; object-src 'none'; form-action 'none'">
+  <title>Natk Playground</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="app.mjs"></script>
+</head>
+<body>
+<header>
+  <div><h1>Natk <span>Playground</span></h1><p>Self-hosted compiler · Core Wasm</p></div>
+  <p class="privacy"><span aria-hidden="true">●</span> ブラウザ内実行・ソース送信なし</p>
+</header>
+<main>
+  <section class="editor panel" aria-labelledby="editor-title">
+    <div class="heading"><h2 id="editor-title">ソースコード</h2><label>サンプル
+      <select id="example"><option value="answer">42</option><option value="arith">演算とモジュール</option><option value="borrow">所有権と参照</option><option value="warning">最適化警告</option><option value="sieve">ループ</option></select>
+    </label></div>
+    <label class="file-label" for="source">main.nk</label>
+    <textarea id="source" rows="14" spellcheck="false" autocomplete="off" autocapitalize="off" aria-label="Natk source"></textarea>
+    <div id="modules"></div>
+    <button type="button" class="secondary" id="add-module">＋ モジュールを追加</button>
+    <div class="actions">
+      <button id="run" type="button" disabled>▶ 実行</button>
+      <button id="compile" type="button" class="secondary" disabled>コンパイルのみ</button>
+      <button id="stop" type="button" class="secondary" disabled>停止</button>
+    </div>
+  </section>
+  <section class="panel output" aria-labelledby="output-title">
+    <h2 id="output-title">実行結果</h2>
+    <div id="status" data-state="loading" role="status" aria-live="polite">コンパイラの準備中…</div>
+    <pre id="result" aria-live="polite"></pre>
+    <div class="artifact"><div><strong>Core Wasm</strong><span id="size">未生成</span></div>
+      <button id="download" type="button" class="secondary" disabled>Wasmを保存</button>
+      <a id="download-link" download="main.wasm" hidden></a>
+      <button id="show-wat" type="button" class="secondary" disabled>WAT表示</button>
+    </div>
+    <h3>WAT</h3><pre id="wat" aria-live="polite">—</pre>
+    <h3>診断</h3><pre id="diagnostics" aria-live="polite">—</pre>
+    <details><summary>実行できる範囲</summary>
+      <p>現行Natk自己ホストコンパイラの純粋Coreサブセット。参照、型、モジュール、最適化検査を実際にコンパイルします。標準I/O、WASI、外部ホスト呼び出しは実行対象外です。</p>
+      <p>入力64KiB、明示的ホスト記憶8MiB、Wasm出力1MiB、各Worker実行5秒。準備済みコンパイラ以外にソースを送信しません。</p>
+      <p id="revision"></p>
+    </details>
+  </section>
+</main>
+<footer>Natk Playground • 静的ローカル実行環境</footer>
+</body>
+</html>
