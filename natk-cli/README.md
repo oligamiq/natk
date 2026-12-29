@@ -1,6 +1,6 @@
 # Natk command line
 
-The standalone driver currently provides the `run` subcommand. Build or install
+The standalone driver provides the `run` and `build` subcommands. Build or install
 it directly from this package (no generated workspace is needed):
 
 ```sh
@@ -9,6 +9,8 @@ cargo install --locked --path natk-cli
 natk run hello.nk
 natk run hello.nk --target wasi-p3
 natk run read.nk --target wasi-p3 --dir ./data
+natk build hello.nk
+natk build hello.nk --target wasi-p3 -o command.wasm
 ```
 
 Use `natk -h`, `natk help`, or `natk run --help` for command and option
@@ -44,3 +46,10 @@ requirements and cannot be combined with `--dir`. Existing output files are
 never overwritten. Options after `--` (guest arguments) are presently rejected
 because the current Natk entry ABI has no guest-argument contract. The
 standalone CLI does not introduce one.
+
+## Build only
+
+Use `natk build <source.nk>` to compile without running the artifact. The default
+output is the source path with a `.wasm` extension; choose a new location with
+`-o/--output`. Existing files are not overwritten. Build mode never starts a
+runtime or authorizes guest I/O. Use `natk build --help` for supported options.

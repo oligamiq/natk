@@ -1,9 +1,9 @@
 use natk_core::{
-    MAX_INPUT_BYTES, MAX_STORAGE_WORDS, OptimizationEvidence, OptimizationStatus, STANDARD_MODULES,
-    SourceModule, Value, compile_wasi_p1_with_modules, compile_wasi_p2_with_modules,
-    compile_wasi_p3_with_modules, compile_with_modules, execute,
-    execute_with_artifact_and_diagnostics, execute_with_directory, execute_with_input,
-    execute_with_input_and_storage, execute_with_storage,
+    Artifact, MAX_INPUT_BYTES, MAX_STORAGE_WORDS, OptimizationEvidence, OptimizationStatus,
+    STANDARD_MODULES, SourceModule, Value, WasiLegacyArtifact, WasiP3Artifact,
+    compile_wasi_p1_with_modules, compile_wasi_p2_with_modules, compile_wasi_p3_with_modules,
+    compile_with_modules, execute, execute_with_artifact_and_diagnostics, execute_with_directory,
+    execute_with_input, execute_with_input_and_storage, execute_with_storage,
 };
 use std::{
     env,
@@ -21,12 +21,13 @@ Usage: natk <command> [options]
 
 Commands:
   run       Compile and execute a standalone Natk source file
+  build     Compile a standalone Natk source file to Wasm
 
 Options:
   -h, --help      Show this help
   -V, --version   Show the CLI version
 
-Use natk run --help (or natk help run) for run options.";
+Use natk run --help or natk build --help for command options.";
 const RUN_HELP: &str = "Compile and execute a standalone Natk source file
 
 Usage: natk run <source.nk> [options]
@@ -46,6 +47,40 @@ Options:
 WASI targets require a compatible installed Wasmtime runtime.
 No filesystem or input/storage access is inferred.
 Guest arguments are not supported by the current Natk ABI.";
+const BUILD_HELP: &str = "Compile a standalone Natk source file to Wasm without executing it
+
+Usage: natk build <source.nk> [options]
+
+Options:
+  --target <target>              core-memoryless (default), wasi-p1, wasi-p2, wasi-p3
+  -o, --output <new-file.wasm>   Artifact path (default: source path with .wasm extension)
+  --module <path> <file.nk>      Explicit source module (repeatable)
+  --optimization-report          Print verified optimization evidence and warnings
+  -h, --help                    Show this help
+
+Existing output files are not overwritten. No runtime or guest permissions
+are required. A source file is mandatory; project manifests are not supported.";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Run,
+    Build,
+}
+
+impl Mode {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Run => "run",
+            Self::Build => "build",
+        }
+    }
+    fn help(self) -> &'static str {
+        match self {
+            Self::Run => RUN_HELP,
+            Self::Build => BUILD_HELP,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Target {
@@ -88,10 +123,15 @@ fn set_once<T>(slot: &mut Option<T>, val: T, flag: &str) -> RunResult<()> {
     *slot = Some(val);
     Ok(())
 }
-fn parse(mut args: impl Iterator<Item = OsString>) -> RunResult<Options> {
-    let source = value(&mut args, "run")?;
+fn parse(mut args: impl Iterator<Item = OsString>, mode: Mode) -> RunResult<Options> {
+    let source = args
+        .next()
+        .ok_or_else(|| usage(format!("{} requires an explicit source path", mode.name())))?;
     if source.to_string_lossy().starts_with('-') {
-        return Err(usage("run requires an explicit source path"));
+        return Err(usage(format!(
+            "{} requires an explicit source path",
+            mode.name()
+        )));
     }
     let mut opts = Options {
         source: source.into(),
@@ -109,6 +149,19 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> RunResult<Options> {
     while let Some(flag) = args.next() {
         let f = flag.to_str().ok_or_else(|| usage("option must be UTF-8"))?;
         match f {
+            "-o" | "--output" if mode == Mode::Build => {
+                set_once(&mut opts.emit, value(&mut args, f)?.into(), "--output")?;
+            }
+            "--emit-wasm" if mode == Mode::Build => {
+                return Err(usage("build uses -o/--output instead of --emit-wasm"));
+            }
+            "--dir" | "--input-file" | "--output-file" | "--arena-words" | "--fuel"
+                if mode == Mode::Build =>
+            {
+                return Err(usage(format!(
+                    "{f} is a run option; build does not execute guest code"
+                )));
+            }
             "--target" => {
                 let t = match value(&mut args, f)?.to_str() {
                     Some("core-memoryless") => Target::Core,
@@ -161,6 +214,16 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> RunResult<Options> {
         }
     }
     opts.target = target.unwrap_or_default();
+    if mode == Mode::Build {
+        let output = opts
+            .emit
+            .get_or_insert_with(|| opts.source.with_extension("wasm"));
+        if output.extension().and_then(|s| s.to_str()) != Some("wasm") {
+            return Err(usage("build output must have a .wasm extension"));
+        }
+        return Ok(opts);
+    }
+
     if (opts.target != Target::Core || opts.dir.is_some())
         && (opts.input.is_some() || opts.arena.is_some() || opts.output.is_some())
     {
@@ -286,7 +349,28 @@ fn imports_test_host(wasm: &[u8]) -> RunResult<bool> {
     }
     Ok(false)
 }
-fn run(opts: Options) -> RunResult<i32> {
+enum Compiled {
+    Core(Artifact),
+    Legacy(WasiLegacyArtifact),
+    P3(WasiP3Artifact),
+}
+impl Compiled {
+    fn wasm(&self) -> &[u8] {
+        match self {
+            Self::Core(a) => a.wasm(),
+            Self::Legacy(a) => a.wasm(),
+            Self::P3(a) => a.wasm(),
+        }
+    }
+    fn optimization_report(&self) -> &[OptimizationEvidence] {
+        match self {
+            Self::Core(a) => a.optimization_report(),
+            Self::Legacy(a) => a.optimization_report(),
+            Self::P3(a) => a.optimization_report(),
+        }
+    }
+}
+fn compile_artifact(opts: &Options) -> RunResult<Compiled> {
     let source = fs::read_to_string(&opts.source)
         .map_err(|e| failure(format!("Cannot read {:?}: {e}", opts.source)))?;
     let modules = opts
@@ -303,26 +387,42 @@ fn run(opts: Options) -> RunResult<i32> {
         path: name,
         source: src,
     }));
-    match opts.target {
-        Target::P1 | Target::P2 => {
-            let a = if opts.target == Target::P1 {
-                compile_wasi_p1_with_modules(&source, &registry)
-            } else {
-                compile_wasi_p2_with_modules(&source, &registry)
-            }
-            .map_err(compile_error)?;
-            report(a.optimization_report(), opts.report);
-            return run_wasi(a.wasm(), &opts);
-        }
-        Target::P3 => {
-            let a = compile_wasi_p3_with_modules(&source, &registry).map_err(compile_error)?;
-            report(a.optimization_report(), opts.report);
-            return run_wasi(a.wasm(), &opts);
-        }
-        Target::Core => {}
+    let compiled = match opts.target {
+        Target::P1 => compile_wasi_p1_with_modules(&source, &registry).map(Compiled::Legacy),
+        Target::P2 => compile_wasi_p2_with_modules(&source, &registry).map(Compiled::Legacy),
+        Target::P3 => compile_wasi_p3_with_modules(&source, &registry).map(Compiled::P3),
+        Target::Core => compile_with_modules(&source, &registry).map(Compiled::Core),
     }
-    let a = compile_with_modules(&source, &registry).map_err(compile_error)?;
-    report(a.optimization_report(), opts.report);
+    .map_err(compile_error)?;
+    report(compiled.optimization_report(), opts.report);
+    Ok(compiled)
+}
+fn build(opts: Options) -> RunResult<i32> {
+    let compiled = compile_artifact(&opts)?;
+    let path = opts.emit.as_deref().expect("validated build output");
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                failure(format!(
+                    "Output {path:?} already exists; choose a new output path with -o"
+                ))
+            } else {
+                failure(format!("Cannot create {path:?}: {error}"))
+            }
+        })?;
+    file.write_all(compiled.wasm())
+        .map_err(|error| failure(format!("Cannot write {path:?}: {error}")))?;
+    Ok(0)
+}
+fn run(opts: Options) -> RunResult<i32> {
+    let compiled = compile_artifact(&opts)?;
+    let a = match compiled {
+        Compiled::Core(a) => a,
+        other => return run_wasi(other.wasm(), &opts),
+    };
     if a.requires_codrive_test() || imports_test_host(a.wasm())? {
         return Err(usage("test host imports are not supported by natk run"));
     }
@@ -452,59 +552,74 @@ fn run(opts: Options) -> RunResult<i32> {
 fn main() {
     let mut args = env::args_os().skip(1);
     let command = args.next();
-    let is_run = command.as_deref().is_some_and(|s| s == "run");
-    let result = match command.as_deref().and_then(|s| s.to_str()) {
-        Some("run") => match args.next() {
+    let mode = match command.as_deref().and_then(|s| s.to_str()) {
+        Some("run") => Some(Mode::Run),
+        Some("build") => Some(Mode::Build),
+        _ => None,
+    };
+    let result = if let Some(mode) = mode {
+        match args.next() {
             Some(arg) if arg == "--help" || arg == "-h" => {
                 if args.next().is_some() {
                     Err(usage("unexpected argument after help option"))
                 } else {
-                    println!("{RUN_HELP}");
+                    println!("{}", mode.help());
                     Ok(0)
                 }
             }
-            Some(arg) => parse(std::iter::once(arg).chain(args)).and_then(run),
-            None => Err(usage("run requires a source file")),
-        },
-        Some("--help" | "-h") => {
-            if args.next().is_some() {
-                Err(usage("unexpected argument after help option"))
-            } else {
-                println!("{TOP_HELP}");
-                Ok(0)
+            Some(arg) => {
+                parse(std::iter::once(arg).chain(args), mode).and_then(|opts| match mode {
+                    Mode::Run => run(opts),
+                    Mode::Build => build(opts),
+                })
             }
+            None => Err(usage(format!(
+                "{} requires an explicit source path",
+                mode.name()
+            ))),
         }
-        Some("help") => match args.next() {
-            None => {
-                println!("{TOP_HELP}");
-                Ok(0)
+    } else {
+        match command.as_deref().and_then(|s| s.to_str()) {
+            Some("--help" | "-h") => {
+                if args.next().is_some() {
+                    Err(usage("unexpected argument after help option"))
+                } else {
+                    println!("{TOP_HELP}");
+                    Ok(0)
+                }
             }
-            Some(arg) if arg == "run" && args.next().is_none() => {
-                println!("{RUN_HELP}");
-                Ok(0)
+            Some("help") => match args.next() {
+                None => {
+                    println!("{TOP_HELP}");
+                    Ok(0)
+                }
+                Some(arg) if arg == "run" && args.next().is_none() => {
+                    println!("{RUN_HELP}");
+                    Ok(0)
+                }
+                Some(arg) if arg == "build" && args.next().is_none() => {
+                    println!("{BUILD_HELP}");
+                    Ok(0)
+                }
+                _ => Err(usage("unknown help topic")),
+            },
+            Some("--version" | "-V") => {
+                if args.next().is_some() {
+                    Err(usage("unexpected argument after version option"))
+                } else {
+                    println!("natk {}", env!("CARGO_PKG_VERSION"));
+                    Ok(0)
+                }
             }
-            _ => Err(usage("unknown help topic")),
-        },
-        Some("--version" | "-V") => {
-            if args.next().is_some() {
-                Err(usage("unexpected argument after version option"))
-            } else {
-                println!("natk {}", env!("CARGO_PKG_VERSION"));
-                Ok(0)
-            }
+            _ => Err(usage("expected run or build subcommand")),
         }
-        _ => Err(usage("expected run subcommand")),
     };
     match result {
         Ok(code) => std::process::exit(code),
         Err((code, message)) => {
             eprintln!("{message}");
             if code == 2 {
-                if is_run {
-                    eprintln!("{RUN_HELP}");
-                } else {
-                    eprintln!("{TOP_HELP}");
-                }
+                eprintln!("{}", mode.map_or(TOP_HELP, Mode::help));
             }
             std::process::exit(code);
         }

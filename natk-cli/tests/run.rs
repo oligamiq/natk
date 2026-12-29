@@ -265,7 +265,8 @@ fn help_and_version_require_no_source_or_permissions() {
         let help = String::from_utf8(out.stdout).unwrap();
         assert!(help.contains("Usage: natk <command>"));
         assert!(help.contains("run"));
-        assert!(!help.contains("build") && !help.contains("check") && !help.contains("new"));
+        assert!(help.contains("build"));
+        assert!(!help.contains("check") && !help.contains("new"));
     }
     for args in [&["run", "-h"][..], &["run", "--help"], &["help", "run"]] {
         let out = command(d.path()).args(args).output().unwrap();
@@ -297,4 +298,165 @@ fn help_and_version_require_no_source_or_permissions() {
         assert!(!out.stderr.is_empty());
     }
     assert_eq!(fs::read_dir(d.path()).unwrap().count(), 0);
+}
+
+fn build(dir: &Path, src: &str, args: &[&str]) -> Output {
+    command(dir)
+        .arg("build")
+        .arg(source(dir, src))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn build_without_running_or_authorizing_guest_io() {
+    let d = tempfile::tempdir().unwrap();
+    let output = build(d.path(), "fn main()->u64{return 42;}", &[]);
+    ok(&output, b"");
+    let default = d.path().join("app with space.wasm");
+    let pure = fs::read(&default).unwrap();
+    assert_eq!(pure.len(), 40);
+    assert!(
+        Command::new("wasm-tools")
+            .arg("validate")
+            .arg(&default)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fail(
+        &build(d.path(), "fn main()->u64{return 7;}", &[]),
+        "choose a new output path with -o",
+    );
+    assert_eq!(fs::read(&default).unwrap(), pure);
+    let out = d.path().join("file.wasm");
+    ok(&build(d.path(), FILE, &["-o", out.to_str().unwrap()]), b"");
+    assert!(out.exists());
+    assert!(!d.path().join("output.txt").exists());
+    assert!(
+        Command::new("wasm-tools")
+            .arg("validate")
+            .arg(&out)
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[test]
+fn build_standard_wasi_artifacts_without_runtime_in_path() {
+    let d = tempfile::tempdir().unwrap();
+    for target in ["wasi-p1", "wasi-p2", "wasi-p3"] {
+        let out = d.path().join(format!("{target}.wasm"));
+        let result = command(d.path())
+            .env("PATH", d.path())
+            .arg("build")
+            .arg(source(d.path(), HELLO))
+            .args(["--target", target, "--output", out.to_str().unwrap()])
+            .output()
+            .unwrap();
+        ok(&result, b"");
+        assert!(
+            Command::new("wasm-tools")
+                .arg("validate")
+                .arg(&out)
+                .status()
+                .unwrap()
+                .success()
+        );
+        ok(
+            &Command::new("wasmtime")
+                .arg("run")
+                .arg(&out)
+                .output()
+                .unwrap(),
+            b"Hello, world!\n",
+        );
+    }
+    let out = d.path().join("file-p3.wasm");
+    ok(
+        &build(
+            d.path(),
+            FILE,
+            &["--target", "wasi-p3", "--output", out.to_str().unwrap()],
+        ),
+        b"",
+    );
+    assert!(!d.path().join("output.txt").exists());
+}
+
+#[test]
+fn build_options_and_compiler_diagnostics() {
+    let d = tempfile::tempdir().unwrap();
+    for args in [
+        &["build", "--help"][..],
+        &["build", "-h"],
+        &["help", "build"],
+    ] {
+        let out = command(d.path()).args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}");
+        assert!(out.stderr.is_empty());
+        assert!(String::from_utf8_lossy(&out.stdout).contains("Usage: natk build <source.nk>"));
+    }
+    fail(
+        &command(d.path()).arg("build").output().unwrap(),
+        "explicit source",
+    );
+    for args in [
+        vec!["--target", "bad"],
+        vec!["--dir", "."],
+        vec!["--fuel", "1"],
+        vec!["--output", "x.txt"],
+        vec!["--emit-wasm", "x.wasm"],
+        vec!["-o", "first.wasm", "--output", "second.wasm"],
+    ] {
+        let r = build(d.path(), HELLO, &args);
+        assert_eq!(
+            r.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&r.stderr)
+        );
+    }
+    let out = d.path().join("bad.wasm");
+    fail(
+        &build(d.path(), "fn main(){", &["-o", out.to_str().unwrap()]),
+        "Parse",
+    );
+    assert!(!out.exists());
+    fail(
+        &build(
+            d.path(),
+            include_str!("../../book/examples/negative-require.nk"),
+            &["-o", out.to_str().unwrap()],
+        ),
+        "optimization",
+    );
+    assert!(!out.exists());
+    let module = d.path().join("dep.nk");
+    fs::write(&module, "pub fn answer()->u64{return 42;}").unwrap();
+    let output = d.path().join("module.wasm");
+    ok(
+        &build(
+            d.path(),
+            "use dep::answer;fn main()->u64{return answer();}",
+            &[
+                "--module",
+                "dep",
+                module.to_str().unwrap(),
+                "-o",
+                output.to_str().unwrap(),
+            ],
+        ),
+        b"",
+    );
+    let proof = d.path().join("proof.wasm");
+    let opt = build(
+        d.path(),
+        OPT,
+        &["--optimization-report", "-o", proof.to_str().unwrap()],
+    );
+    ok(&opt, b"");
+    assert!(String::from_utf8_lossy(&opt.stderr).contains("Verified"));
 }
