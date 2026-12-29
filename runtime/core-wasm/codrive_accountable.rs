@@ -34,6 +34,7 @@ struct Scope {
     raw: i64,
     capacity: usize,
     accepted: Option<Offer>,
+    closing: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Member {
@@ -59,6 +60,17 @@ enum TransferFailure {
     Refused { original: i64, error: ScopeError },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FrozenMember {
+    member: Member,
+    ticket: bool,
+}
+struct ScopeFrame {
+    scope: Scope,
+    members: [Option<FrozenMember>; 2],
+    args: Vec<wasmi::Val>,
+}
+
 struct AccountableTaskState {
     state: State,
     provider: u64,
@@ -67,6 +79,9 @@ struct AccountableTaskState {
     // token tracks Task->Ticket and accepted transfer->claim transitions.
     members: [Option<Member>; 2],
     next_scope: u64,
+    graph_stage: Option<bool>, // false actual root, true actual resume
+    scope_frame: Option<ScopeFrame>,
+    parent_events: VecDeque<TaskSetParentEvent>,
 }
 
 impl AccountableTaskState {
@@ -82,6 +97,9 @@ impl AccountableTaskState {
             scopes: [None; 2],
             members: [None; 2],
             next_scope: 1,
+            graph_stage: None,
+            scope_frame: None,
+            parent_events: VecDeque::new(),
         })
     }
     fn open_pool(&mut self) -> (i64, i64) {
@@ -91,7 +109,8 @@ impl AccountableTaskState {
         if !self.state.live {
             return Err(ScopeError::Invalid);
         }
-        if self.state.graph_frame.is_some()
+        if self.scope_frame.is_some()
+            || self.state.graph_frame.is_some()
             || self.state.armed_owner.is_some()
             || self.state.stage_active
             || self.state.graph_stage.is_some()
@@ -145,6 +164,7 @@ impl AccountableTaskState {
             raw,
             capacity,
             accepted: None,
+            closing: false,
         });
         self.state.next = raw_next;
         self.next_scope = next;
@@ -187,7 +207,9 @@ impl AccountableTaskState {
             return Err(ScopeError::Invalid);
         }
         // Outstanding destination consent reserves one capacity unit.
-        if self.member_count(key) + usize::from(scope.accepted.is_some()) >= scope.capacity {
+        if scope.closing
+            || self.member_count(key) + usize::from(scope.accepted.is_some()) >= scope.capacity
+        {
             return Ok((1, token));
         }
         let result = self
@@ -245,7 +267,10 @@ impl AccountableTaskState {
             return Err(ScopeError::Invalid);
         }
         let dest = self.scope(destination)?;
-        if dest.accepted.is_some() || self.member_count(destination) >= dest.capacity {
+        if dest.closing
+            || dest.accepted.is_some()
+            || self.member_count(destination) >= dest.capacity
+        {
             return Err(ScopeError::Full);
         }
         let nonce = self.state.next;
@@ -298,7 +323,7 @@ impl AccountableTaskState {
             return Err(refuse(ScopeError::Invalid));
         }
         let dest = self.scope(offer.destination).map_err(refuse)?;
-        if dest.accepted != Some(offer) {
+        if dest.closing || dest.accepted != Some(offer) {
             return Err(refuse(ScopeError::Invalid));
         }
         if self.member_count(offer.destination) >= dest.capacity {
@@ -428,7 +453,11 @@ impl AccountableTaskState {
         self.state.close(POOL).map_err(|_| ScopeError::Provider)
     }
     fn finish(&self) -> Result<DriveReport, ScopeError> {
-        if self.scopes.iter().any(Option::is_some) || self.members.iter().any(Option::is_some) {
+        if self.scopes.iter().any(Option::is_some)
+            || self.members.iter().any(Option::is_some)
+            || self.scope_frame.is_some()
+            || self.graph_stage.is_some()
+        {
             return Err(ScopeError::Busy);
         }
         self.state.finish().map_err(|_| ScopeError::Provider)
@@ -584,6 +613,194 @@ impl AccountableTaskState {
         Ok((op.test_event(&self.state.driver, release)?, token))
     }
 }
+impl AccountableTaskState {
+    // Registry only: validate every actual task/ticket has its registered
+    // unique membership, and freeze just the selected current scope.
+    fn frozen_members(&self, key: ScopeKey) -> Result<[Option<FrozenMember>; 2], ScopeError> {
+        let scope = self.scope(key)?;
+        let mut result = [None; 2];
+        for (index, member) in self.members.iter().enumerate() {
+            let actual = &self.state.entries[index];
+            let Some(member) = member else {
+                if matches!(actual, Some((_, Owned::Task(_) | Owned::JoinTicket(_)))) {
+                    return Err(ScopeError::Invalid);
+                }
+                continue;
+            };
+            self.scope(member.scope)?;
+            let ticket = match actual {
+                Some((token, Owned::Task(_))) if *token == member.token => false,
+                Some((token, Owned::JoinTicket(ticket)))
+                    if *token == member.token
+                        && member.mailbox.is_none()
+                        && ticket.policy == JoinPolicy::Ordinary =>
+                {
+                    true
+                }
+                _ => return Err(ScopeError::Invalid),
+            };
+            if member.scope == key {
+                result[index] = Some(FrozenMember {
+                    member: *member,
+                    ticket,
+                });
+            }
+        }
+        if result.iter().flatten().count() > scope.capacity {
+            return Err(ScopeError::Invalid);
+        }
+        Ok(result)
+    }
+    fn mark_scope(&mut self, args: &[wasmi::Val]) -> Result<i64, Error> {
+        self.check_mutation().map_err(raw_error)?;
+        if self.graph_stage != Some(false) || !(1..=17).contains(&args.len()) {
+            return Err(invalid(
+                "accountable scope marker outside root or invalid frame",
+            ));
+        }
+        let Some(wasmi::Val::I64(raw)) = args.first() else {
+            return Err(invalid("scope marker missing scope token"));
+        };
+        let key = self.key_for_raw(*raw).map_err(raw_error)?;
+        let scope = *self.scope(key).map_err(raw_error)?;
+        if scope.closing {
+            return Err(invalid("scope already closing"));
+        }
+        let members = self.frozen_members(key).map_err(raw_error)?;
+        self.scope_frame = Some(ScopeFrame {
+            scope,
+            members,
+            args: args.to_vec(),
+        });
+        Ok(*raw)
+    }
+    fn member_operation(&self, index: usize) -> &Operation {
+        match &self.state.entries[index] {
+            Some((_, Owned::Task(op))) => op,
+            Some((_, Owned::JoinTicket(ticket))) => &ticket.operation,
+            _ => unreachable!("validated scope membership"),
+        }
+    }
+    fn member_operation_mut(&mut self, index: usize) -> &mut Operation {
+        match &mut self.state.entries[index] {
+            Some((_, Owned::Task(op))) => op,
+            Some((_, Owned::JoinTicket(ticket))) => &mut ticket.operation,
+            _ => unreachable!("validated scope membership"),
+        }
+    }
+    // Host-only, after actual root Return. Match entire frozen registry
+    // version; captured scalar lanes never participate in membership.
+    fn drive_scope_after_return(
+        &mut self,
+        returned: i64,
+        timeout: Duration,
+    ) -> Result<(Vec<wasmi::Val>, i64), Error> {
+        if self.graph_stage.is_some()
+            || self.state.stage_active
+            || self.state.graph_stage.is_some()
+            || self.state.graph_frame.is_some()
+            || self.state.armed_owner.is_some()
+        {
+            return Err(invalid("scope drive requires physical guest return"));
+        }
+        let frame = self
+            .scope_frame
+            .as_ref()
+            .ok_or_else(|| invalid("missing frozen scope frame"))?;
+        let scope = frame.scope;
+        if returned != scope.raw
+            || *self.scope(scope.key).map_err(raw_error)? != scope
+            || self.frozen_members(scope.key).map_err(raw_error)? != frame.members
+        {
+            return Err(invalid("scope frame/owner mismatch"));
+        }
+        let members = frame.members;
+        // Stable actual registry-slot order. Only not-yet-confirmed actual
+        // parked operations enter the existing complete wait driver.
+        let mut unresolved = [None; 2];
+        let mut count = 0usize;
+        for (index, member) in members.iter().enumerate() {
+            if member.is_some() {
+                let op = self.member_operation(index);
+                if !op.ready() {
+                    if op.parked().is_none() {
+                        return Err(invalid("scope member missing actual parked worker"));
+                    }
+                    unresolved[count] = Some(index);
+                    count += 1;
+                }
+            }
+        }
+        let (reason, mut wake) = if let Some(first) = unresolved[0] {
+            // Split field borrows explicitly, never take/move a child
+            // out of the accountable ledger merely to wait for it.
+            let entries = &self.state.entries;
+            let op_at = |index: usize| match &entries[index] {
+                Some((_, Owned::Task(op))) => op,
+                Some((_, Owned::JoinTicket(ticket))) => &ticket.operation,
+                _ => unreachable!("validated frozen member"),
+            };
+            let left = op_at(first).parked().expect("validated pending member");
+            let right = unresolved[1].map(|i| op_at(i).parked().expect("validated pending member"));
+            match wait_with_task_set_parent_events(
+                &self.state.driver,
+                left,
+                right,
+                &mut self.parent_events,
+                timeout,
+                0,
+            )
+            .map_err(host_error)?
+            {
+                ParentWait::Observed(w) => (0, Some(w)),
+                ParentWait::ParentStopped(w) => (1, Some(w)),
+                ParentWait::TimedOut => {
+                    return Err(invalid(
+                        "accountable scope watchdog expired with live owners",
+                    ));
+                }
+            }
+        } else {
+            (0, None)
+        };
+        if let Some(wake) = wake.as_mut() {
+            if wake.mask() != if count == 1 { 1 } else { 3 } {
+                return Err(invalid("scope wait invalid full permit set"));
+            }
+            let first = wake
+                .take_left()
+                .ok_or_else(|| invalid("scope wait missing first permit"))?;
+            let second = if count == 2 {
+                Some(
+                    wake.take_right()
+                        .ok_or_else(|| invalid("scope wait missing second permit"))?,
+                )
+            } else {
+                None
+            };
+            // All actual permits now present; install together into the
+            // original owned operations. Task/receipt/ticket unchanged.
+            self.member_operation_mut(unresolved[0].expect("first real member"))
+                .permit(Some(first));
+            if let Some(second) = second {
+                self.member_operation_mut(unresolved[1].expect("second real member"))
+                    .permit(Some(second));
+            }
+        }
+        // Accepted external parent cancellation closes *admission*,
+        // not ownership. Revoked incoming offer is only a reservation.
+        if reason == 1 {
+            let closing = self.scopes[scope.key.slot]
+                .as_mut()
+                .expect("validated scope");
+            closing.closing = true;
+            closing.accepted = None;
+        }
+        let frame = self.scope_frame.take().expect("validated frame");
+        Ok((frame.args, reason))
+    }
+}
+
 fn raw_error(error: ScopeError) -> Error {
     invalid(&format!("accountable task scope: {error:?}"))
 }
@@ -595,7 +812,10 @@ pub(super) fn has_namespace(bytes: &[u8]) -> Result<bool, String> {
     for p in Parser::new(0).parse_all(bytes) {
         if let Payload::ImportSection(section) = p.map_err(|e| e.to_string())? {
             for i in section.into_imports() {
-                if i.map_err(|e| e.to_string())?.module == SCOPE_ABI {
+                if matches!(
+                    i.map_err(|e| e.to_string())?.module,
+                    SCOPE_ABI | SCOPE_PARENT_GRAPH_ABI
+                ) {
                     return Ok(true);
                 }
             }
@@ -604,11 +824,18 @@ pub(super) fn has_namespace(bytes: &[u8]) -> Result<bool, String> {
     Ok(false)
 }
 pub(super) fn verify_imports(bytes: &[u8]) -> Result<(), String> {
-    use wasmparser::{ExternalKind, Parser, Payload, TypeRef, ValType as V};
+    inspect_imports(bytes).map(|_| ())
+}
+fn inspect_imports(bytes: &[u8]) -> Result<Option<Vec<wasmparser::ValType>>, String> {
+    use wasmparser::{ExternalKind, Operator, Parser, Payload, TypeRef, ValType as V};
     let mut types = vec![];
     let mut defs = vec![];
     let mut names = std::collections::HashSet::new();
     let mut entry = None;
+    let mut resume = None;
+    let mut marker: Option<(u32, Vec<V>)> = None;
+    let mut calls = Vec::new();
+    let mut body_count = 0u32;
     for p in Parser::new(0).parse_all(bytes) {
         match p.map_err(|e| e.to_string())? {
             Payload::TypeSection(s) => {
@@ -619,6 +846,26 @@ pub(super) fn verify_imports(bytes: &[u8]) -> Result<(), String> {
             Payload::ImportSection(s) => {
                 for i in s.into_imports() {
                     let i = i.map_err(|e| e.to_string())?;
+                    if i.module == SCOPE_PARENT_GRAPH_ABI {
+                        let TypeRef::Func(index) = i.ty else {
+                            return Err("scope graph marker must be function".into());
+                        };
+                        let ty = types
+                            .get(index as usize)
+                            .ok_or("scope graph missing type")?;
+                        let params = ty.params();
+                        if i.name != "edge_0"
+                            || marker.is_some()
+                            || !(1..=17).contains(&params.len())
+                            || params[0] != V::I64
+                            || !params.iter().all(|v| matches!(v, V::I32 | V::I64))
+                            || ty.results() != [V::I64]
+                        {
+                            return Err("accountable scope graph marker signature mismatch".into());
+                        }
+                        marker = Some((names.len() as u32, params.to_vec()));
+                        continue;
+                    }
                     if i.module != SCOPE_ABI || !names.insert(i.name) {
                         return Err("mixed or duplicate accountable scope capability".into());
                     }
@@ -655,13 +902,41 @@ pub(super) fn verify_imports(bytes: &[u8]) -> Result<(), String> {
             Payload::ExportSection(s) => {
                 for e in s {
                     let e = e.map_err(|e| e.to_string())?;
-                    if e.kind != ExternalKind::Func
-                        || e.name != ENTRY
-                        || entry.replace(e.index).is_some()
-                    {
-                        return Err("accountable scope requires sole defined scalar entry".into());
+                    if e.kind != ExternalKind::Func {
+                        return Err("scope exports must be functions".into());
+                    }
+                    match e.name {
+                        ENTRY if entry.replace(e.index).is_none() => {}
+                        "__natk_resume" if resume.replace(e.index).is_none() => {}
+                        _ => return Err("accountable scope invalid exports".into()),
                     }
                 }
+            }
+            Payload::CodeSectionEntry(body) => {
+                if let Some((index, _)) = &marker {
+                    let caller = (names.len() as u32 + 1)
+                        .checked_add(body_count)
+                        .ok_or("scope body index overflow")?;
+                    let mut reader = body.get_operators_reader().map_err(|e| e.to_string())?;
+                    let mut armed = false;
+                    while !reader.eof() {
+                        let op = reader.read().map_err(|e| e.to_string())?;
+                        if armed && !matches!(op, Operator::Return) {
+                            return Err("scope marker must immediately Return".into());
+                        }
+                        armed = false;
+                        if let Operator::Call { function_index } = op {
+                            calls.push((caller, function_index));
+                            armed = function_index == *index;
+                        }
+                    }
+                    if armed {
+                        return Err("scope marker missing Return".into());
+                    }
+                }
+                body_count = body_count
+                    .checked_add(1)
+                    .ok_or("scope body count overflow")?;
             }
             _ => {}
         }
@@ -669,26 +944,69 @@ pub(super) fn verify_imports(bytes: &[u8]) -> Result<(), String> {
     if names.len() != SCOPE_NAMES.len() {
         return Err("incomplete accountable scope import group".into());
     }
-    let ty = entry
-        .and_then(|index| (index as usize).checked_sub(names.len()))
-        .and_then(|i| defs.get(i))
-        .and_then(|i| types.get(*i as usize))
-        .ok_or("accountable scope defined entry required")?;
-    if !ty.params().is_empty() || ty.results() != [V::I64] {
-        return Err("accountable scope scalar entry signature mismatch".into());
+    let imported = names.len() + usize::from(marker.is_some());
+    let defined = |index: u32| {
+        (index as usize)
+            .checked_sub(imported)
+            .and_then(|i| defs.get(i))
+            .and_then(|i| types.get(*i as usize))
+    };
+    let entry = entry.ok_or("accountable scope defined entry required")?;
+    let ty = defined(entry).ok_or("accountable scope defined entry required")?;
+    if let Some((index, params)) = marker {
+        let resume = resume.ok_or("scope graph resume missing")?;
+        let res = defined(resume).ok_or("scope graph resume must be defined")?;
+        let mut expected = params.clone();
+        expected.push(V::I64);
+        if entry == resume
+            || !ty.params().is_empty()
+            || ty.results() != [V::I32, V::I64]
+            || res.params() != expected
+            || res.results() != [V::I32, V::I64]
+        {
+            return Err("accountable scope graph stage mismatch".into());
+        }
+        let mut markers = 0;
+        for (caller, callee) in calls {
+            if callee == entry || callee == resume {
+                return Err("scope graph stages only host invoked".into());
+            }
+            if callee == index {
+                if caller != entry {
+                    return Err("scope marker outside root".into());
+                }
+                markers += 1;
+            }
+        }
+        if markers != 1 {
+            return Err("scope graph requires exactly one actual marker".into());
+        }
+        Ok(Some(params))
+    } else {
+        if resume.is_some() || !ty.params().is_empty() || ty.results() != [V::I64] {
+            return Err("accountable scope scalar entry signature mismatch".into());
+        }
+        Ok(None)
     }
-    Ok(())
 }
-pub(super) fn execute(artifact: &Artifact, fuel: u64) -> Result<(Value, DriveReport), String> {
+pub(super) fn execute(
+    artifact: &Artifact,
+    fuel: u64,
+    events: Option<VecDeque<TaskSetParentEvent>>,
+) -> Result<(Value, DriveReport), String> {
     if artifact.host != HostKind::CoDriveTest {
         return Err("explicit accountable scope test capability required".into());
     }
-    verify_imports(artifact.wasm())?;
+    let graph = inspect_imports(artifact.wasm())?;
+    if graph.is_some() != events.is_some() {
+        return Err("explicit accountable scope graph capability mismatch".into());
+    }
     let mut config = Config::default();
     config.consume_fuel(true);
     let engine = Engine::new(&config);
     let module = WasmiModule::new(&engine, artifact.wasm()).map_err(|e| e.to_string())?;
-    let state = AccountableTaskState::new().map_err(|e| format!("{e:?}"))?;
+    let mut state = AccountableTaskState::new().map_err(|e| format!("{e:?}"))?;
+    state.parent_events = events.unwrap_or_default();
     let mut store = Store::new(&engine, state);
     store.set_fuel(fuel).map_err(|e| e.to_string())?;
     let mut linker = Linker::<AccountableTaskState>::new(&engine);
@@ -701,7 +1019,12 @@ pub(super) fn execute(artifact: &Artifact, fuel: u64) -> Result<(Value, DriveRep
     }
     host!(
         "pool_open",
-        |mut c: Caller<'_, AccountableTaskState>| -> (i64, i64) { c.data_mut().open_pool() }
+        |mut c: Caller<'_, AccountableTaskState>| -> Result<(i64, i64), Error> {
+            if c.data().scope_frame.is_some() {
+                return Err(invalid("accountable scope frame already transferred"));
+            }
+            Ok(c.data_mut().open_pool())
+        }
     );
     host!("pool_close", |mut c: Caller<'_, AccountableTaskState>,
                          pool: i64|
@@ -825,14 +1148,79 @@ pub(super) fn execute(artifact: &Artifact, fuel: u64) -> Result<(Value, DriveRep
             .data()
             .raw_test_event(scope, t, false)
     );
+    if let Some(params) = &graph {
+        let params = params.iter().map(|v| match v {
+            wasmparser::ValType::I32 => wasmi::ValType::I32,
+            wasmparser::ValType::I64 => wasmi::ValType::I64,
+            _ => unreachable!("verified scalar frame"),
+        });
+        linker
+            .func_new(
+                SCOPE_PARENT_GRAPH_ABI,
+                "edge_0",
+                wasmi::FuncType::new(params, [wasmi::ValType::I64]),
+                |mut c: Caller<'_, AccountableTaskState>,
+                 args: &[wasmi::Val],
+                 results: &mut [wasmi::Val]| {
+                    let token = c.data_mut().mark_scope(args)?;
+                    results[0] = wasmi::Val::I64(token);
+                    Ok(())
+                },
+            )
+            .map_err(|e| e.to_string())?;
+    }
     let instance = linker
         .instantiate_and_start(&mut store, &module)
         .map_err(|e| e.to_string())?;
-    let value = instance
-        .get_typed_func::<(), i64>(&store, ENTRY)
-        .map_err(|e| e.to_string())?
-        .call(&mut store, ())
-        .map_err(|e| e.to_string())?;
+    let value = if graph.is_some() {
+        store.data_mut().graph_stage = Some(false);
+        let (status, payload) = instance
+            .get_typed_func::<(), (i32, i64)>(&store, ENTRY)
+            .map_err(|e| e.to_string())?
+            .call(&mut store, ())
+            .map_err(|e| e.to_string())?;
+        store.data_mut().graph_stage = None;
+        store.data_mut().state.guest_start_returns += 1;
+        match status {
+            0 => {
+                if store.data().scope_frame.is_some() {
+                    return Err("scope graph terminal abandoned frozen frame".into());
+                }
+                payload
+            }
+            1 => {
+                let (mut args, reason) = store
+                    .data_mut()
+                    .drive_scope_after_return(payload, WATCHDOG)
+                    .map_err(|e| e.to_string())?;
+                args.push(wasmi::Val::I64(reason));
+                let resume = instance
+                    .get_func(&store, "__natk_resume")
+                    .ok_or("missing scope graph resume")?;
+                let mut returned = [wasmi::Val::I32(0), wasmi::Val::I64(0)];
+                store.data_mut().graph_stage = Some(true);
+                store.data_mut().state.guest_resume_calls += 1;
+                resume
+                    .call(&mut store, &args, &mut returned)
+                    .map_err(|e| e.to_string())?;
+                store.data_mut().graph_stage = None;
+                let [wasmi::Val::I32(0), wasmi::Val::I64(value)] = returned else {
+                    return Err("scope resume must terminate".into());
+                };
+                if store.data().scope_frame.is_some() {
+                    return Err("scope resume abandoned frozen frame".into());
+                }
+                value
+            }
+            _ => return Err("invalid accountable scope graph status".into()),
+        }
+    } else {
+        instance
+            .get_typed_func::<(), i64>(&store, ENTRY)
+            .map_err(|e| e.to_string())?
+            .call(&mut store, ())
+            .map_err(|e| e.to_string())?
+    };
     let report = store
         .data()
         .finish()
@@ -1110,5 +1498,174 @@ mod tests {
         assert_eq!(complete(&mut s, a, local, false), (0, 81));
         assert_eq!(closed(&mut s, a, b).workers_started, 0);
         assert_eq!(closed(&mut foreign, fa, fb).workers_started, 0);
+    }
+
+    // Structural handoff unit; production raw runner invokes the actual
+    // Wasm Return/resume and separately verifies marker placement.
+    fn mark(s: &mut AccountableTaskState, key: ScopeKey, captures: &[wasmi::Val]) -> i64 {
+        let raw = s.scope(key).unwrap().raw;
+        let mut args = vec![wasmi::Val::I64(raw)];
+        args.extend_from_slice(captures);
+        s.graph_stage = Some(false);
+        assert_eq!(s.mark_scope(&args).unwrap(), raw);
+        assert!(s.drive_scope_after_return(raw, Duration::ZERO).is_err());
+        s.graph_stage = None;
+        raw
+    }
+    fn reap_task(s: &mut AccountableTaskState, key: ScopeKey, task: i64) -> (i64, i64) {
+        let ticket = s.prepare(key, task, JoinPolicy::Ordinary).unwrap();
+        assert_eq!(s.poll_join(key, ticket).unwrap(), (1, ticket));
+        s.take_join(key, ticket).unwrap()
+    }
+    #[test]
+    fn registered_scope_zero_and_ready_only_observe_without_event_or_worker() {
+        let (mut s, a, b) = setup();
+        s.parent_events.push_back(TaskSetParentEvent::Stop);
+        let raw = mark(&mut s, a, &[]);
+        assert_eq!(
+            s.drive_scope_after_return(raw, Duration::ZERO).unwrap().1,
+            0
+        );
+        assert_eq!(s.parent_events.len(), 1);
+        let task = spawn(&mut s, a, 0, 91);
+        let raw = mark(&mut s, a, &[]);
+        assert_eq!(
+            s.drive_scope_after_return(raw, Duration::ZERO).unwrap().1,
+            0
+        );
+        assert_eq!(s.parent_events.len(), 1);
+        assert_eq!(s.close_scope(a), Err(ScopeError::Busy));
+        assert_eq!(reap_task(&mut s, a, task), (0, 91));
+        let report = closed(&mut s, a, b);
+        assert_eq!(
+            (
+                report.registrations,
+                report.workers_started,
+                report.parent_stop_requests,
+                report.parent_terminal_acks,
+                report.settled
+            ),
+            (0, 0, 0, 0, 0)
+        );
+    }
+    #[test]
+    fn registered_scope_stop_keeps_unprepared_and_ticket_owners_until_explicit_reap() {
+        let (mut s, a, b) = setup();
+        let task = spawn(&mut s, a, 1, 71);
+        let second = spawn(&mut s, a, 1, 72);
+        let ticket = s.prepare(a, second, JoinPolicy::Ordinary).unwrap();
+        s.parent_events.push_back(TaskSetParentEvent::Stop);
+        let raw = mark(&mut s, a, &[wasmi::Val::I64(77)]);
+        assert_eq!(s.close_scope(a), Err(ScopeError::Frozen));
+        let before = s.members;
+        let (args, reason) = s.drive_scope_after_return(raw, WATCHDOG).unwrap();
+        assert_eq!(reason, 1);
+        assert!(
+            matches!(args.as_slice(),[wasmi::Val::I64(scope),wasmi::Val::I64(77)] if *scope==raw)
+        );
+        assert_eq!(s.members, before);
+        assert!(s.scope(a).unwrap().closing);
+        assert_eq!(s.close_scope(a), Err(ScopeError::Busy));
+        let report = s.state.driver.report();
+        assert_eq!(
+            (
+                report.parent_stop_requests,
+                report.parent_terminal_acks,
+                report.stop_requests,
+                report.settled
+            ),
+            (1, 1, 2, 0)
+        );
+        assert_eq!(reap_task(&mut s, a, task), (1, 0));
+        assert_eq!(s.poll_join(a, ticket).unwrap(), (1, ticket));
+        assert_eq!(s.take_join(a, ticket).unwrap(), (1, 0));
+        let cold = s.create_op(0, 73).unwrap();
+        assert_eq!(s.spawn(a, cold).unwrap(), (1, cold));
+        s.state.op_stop(cold).unwrap();
+        assert_eq!(s.state.op_take(cold).unwrap(), (1, 0));
+        assert_eq!(closed(&mut s, a, b).settled, 2);
+    }
+    #[test]
+    fn registered_scope_transferred_mailbox_is_not_source_child_and_remains_claimable() {
+        let (mut s, a, b) = setup();
+        let left = spawn(&mut s, a, 1, 81);
+        let right = spawn(&mut s, a, 1, 82);
+        let offer = s.accept(b, a, right).unwrap();
+        let receipt = s.transfer(a, right, offer).unwrap();
+        let hidden = s.members[receipt.entry].unwrap().token;
+        let pending = s
+            .member_operation(receipt.entry)
+            .parked()
+            .unwrap()
+            .interest_key();
+        s.parent_events.push_back(TaskSetParentEvent::Stop);
+        let raw = mark(&mut s, a, &[wasmi::Val::I64(hidden)]);
+        assert_eq!(s.drive_scope_after_return(raw, WATCHDOG).unwrap().1, 1);
+        assert_eq!(s.state.driver.report().stop_requests, 1);
+        assert_eq!(s.member_count(b), 1);
+        assert!(!s.member_operation(receipt.entry).ready());
+        assert_eq!(s.close_scope(b), Err(ScopeError::Busy));
+        assert_eq!(reap_task(&mut s, a, left), (1, 0));
+        // Recipient's own scope, including the unclaimed mailbox, now
+        // receives its own actual stop; the old source capture had no effect.
+        s.parent_events.push_back(TaskSetParentEvent::Stop);
+        let raw = mark(&mut s, b, &[]);
+        assert_eq!(s.drive_scope_after_return(raw, WATCHDOG).unwrap().1, 1);
+        s.state
+            .driver
+            .event_source()
+            .wait_terminal(&pending, WATCHDOG)
+            .unwrap();
+        assert_eq!(s.close_scope(b), Err(ScopeError::Busy));
+        let claimed = s.claim(b, receipt).unwrap();
+        assert_eq!(reap_task(&mut s, b, claimed), (1, 0));
+        let report = closed(&mut s, a, b);
+        assert_eq!(
+            (
+                report.parent_stop_requests,
+                report.parent_terminal_acks,
+                report.stop_requests,
+                report.settled
+            ),
+            (2, 2, 2, 2)
+        );
+    }
+    #[test]
+    fn registered_scope_timeout_retains_frozen_members_and_revokes_reservation_only_on_stop() {
+        let (mut s, a, b) = setup();
+        let left = spawn(&mut s, a, 1, 101);
+        let right = spawn(&mut s, b, 0, 102);
+        let inbound = s.accept(a, b, right).unwrap();
+        let raw = mark(&mut s, a, &[]);
+        assert!(s.drive_scope_after_return(raw, Duration::ZERO).is_err());
+        assert_eq!(s.scope(a).unwrap().accepted, Some(inbound));
+        assert!(!s.scope(a).unwrap().closing);
+        assert_eq!(s.state.driver.report().stop_requests, 0);
+        let before = s.members;
+        // Only the private handoff may retry this abnormal timeout; the
+        // raw production runner reports error, not normal continuation.
+        s.parent_events.push_back(TaskSetParentEvent::Stop);
+        assert_eq!(s.drive_scope_after_return(raw, WATCHDOG).unwrap().1, 1);
+        assert_eq!(s.members, before);
+        assert_eq!(s.scope(a).unwrap().accepted, None);
+        assert_eq!(
+            s.transfer(b, right, inbound),
+            Err(TransferFailure::Refused {
+                original: right,
+                error: ScopeError::Invalid
+            })
+        );
+        assert_eq!(reap_task(&mut s, a, left), (1, 0));
+        assert_eq!(reap_task(&mut s, b, right), (0, 102));
+        let report = closed(&mut s, a, b);
+        assert_eq!(
+            (
+                report.parent_stop_requests,
+                report.parent_terminal_acks,
+                report.stop_requests,
+                report.settled
+            ),
+            (1, 1, 1, 1)
+        );
     }
 }

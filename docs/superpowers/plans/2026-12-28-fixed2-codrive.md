@@ -883,3 +883,23 @@ actual local children (variable 0/1/2 within bound, exclude accepted
 transfers) rather than scanning capture lanes. Typed source API follows
 real membership/protection; generic TaskHandle<T>/arbitrary scope and
 production WASI remain separate, no invented syntax.
+
+### R49b actual protected current registered scope owner set
+
+- [x] Actual tests-only RED missing protected accountable runner.
+- [x] Exact registry freeze at actual marker, physical Return before
+  real 0/1/2 unresolved member wait, mailbox/unprepared Task preserved,
+  excludes transferred/merely captured, complete permit install only,
+  accepted closing/revocation of incoming reservation/no implicit reap.
+- [x] Actual GREEN5 raw + GREEN9 scoped private (4 new), real two-scope
+  worker isolation, mailbox and zero/ready, mixed Task/Ticket, actual
+  watchdog/frozen retry, explicit remaining owner reaps and exact
+  verifier/cross capabilities. Initial mailbox fixture attempted
+  unverified i64 narrowing; corrected to full i64 scope capture, retain
+  separate real i32 Copy capture. No allowlist change. Independent
+  preaudit clean, strict Clippy after needless borrow correction.
+- [x] Independent actual review/full regression/exact native fixedpoint/push.
+
+Next R49c requires typed source scope/offer/receipt/resource ownership and
+ordinary scoped API plus actual graph boundary; use canonical existing
+syntax only, verify real source/runtime and native parity as distinct.

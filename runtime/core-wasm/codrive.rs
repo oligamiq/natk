@@ -124,6 +124,7 @@ pub(super) fn verify_imports(bytes: &[u8]) -> Result<(), String> {
     }
 }
 pub(super) const SCOPE_ABI: &str = "natk.codrive.task.scope.test.v1";
+pub(super) const SCOPE_PARENT_GRAPH_ABI: &str = "natk.codrive.task.scope.test.parent_graph.v1";
 pub(super) const SCOPE_NAMES: [&str; 18] = [
     "pool_open",
     "pool_close",
@@ -148,7 +149,14 @@ pub(super) fn execute_with_accountable_scope(
     artifact: &Artifact,
     fuel: u64,
 ) -> Result<(Value, DriveReport), String> {
-    accountable::execute(artifact, fuel)
+    accountable::execute(artifact, fuel, None)
+}
+pub(super) fn execute_with_accountable_parent_events(
+    artifact: &Artifact,
+    fuel: u64,
+    events: impl IntoIterator<Item = TaskSetParentEvent>,
+) -> Result<(Value, DriveReport), String> {
+    accountable::execute(artifact, fuel, Some(events.into_iter().collect()))
 }
 
 // Exact graph edge parameter schema derived from the actual module. Empty

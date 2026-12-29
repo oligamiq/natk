@@ -3594,6 +3594,7 @@ pub fn load_bootstrap_artifact(bytes: Vec<u8>) -> Result<Artifact, String> {
                         (host_storage::DIAG_ABI, "block_report") => diagnostics = true,
                         (host_async::ABI, "begin" | "resume" | "begin_final") => pending = true,
                         (CODRIVE_ABI, name) if CODRIVE_NAMES.contains(&name) => codrive = true,
+                        (host_codrive::SCOPE_PARENT_GRAPH_ABI, "edge_0") => codrive = true,
                         (host_codrive::SCOPE_ABI, name)
                             if host_codrive::SCOPE_NAMES.contains(&name) =>
                         {
@@ -3975,6 +3976,16 @@ pub fn execute_with_codrive_accountable_scope(
 ) -> Result<(Value, crate::codrive::DriveReport), String> {
     verify_artifact(artifact)?;
     host_codrive::execute_with_accountable_scope(artifact, fuel)
+}
+/// Explicit registered accountable scope parent graph. The scope ledger
+/// owns current membership; caller-supplied captures do not select children.
+pub fn execute_with_codrive_accountable_parent_events(
+    artifact: &Artifact,
+    fuel: u64,
+    events: impl IntoIterator<Item = crate::codrive::TaskSetParentEvent>,
+) -> Result<(Value, crate::codrive::DriveReport), String> {
+    verify_artifact(artifact)?;
+    host_codrive::execute_with_accountable_parent_events(artifact, fuel, events)
 }
 /// Execute with exactly one caller-provided owned input byte buffer.
 pub fn execute_with_input(artifact: &Artifact, fuel: u64, bytes: Vec<u8>) -> Result<Value, String> {

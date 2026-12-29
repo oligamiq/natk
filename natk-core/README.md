@@ -4181,3 +4181,28 @@ rejections; private tests additionally exercise provider identity,
 frozen actual frame and onward transfer. Current bounded test provider
 capacity2. This is raw runtime accountability, not typed source API,
 whole-frame registered membership protection or general TaskHandle<T>.
+
+### Actual registered scope protected parent graph (R49b)
+
+Separate exact scoped parent graph role; marker carries one explicit
+scope token and exact scalar captures, not an enumerated child set.
+Ledger freezes actual current member slot/token/role/mailbox identity;
+physical guest Return precedes actual host drive. Selects genuinely
+unresolved parked interests count0/1/2 within capacity, no dummy,
+no capture scanning. All-terminal-first before acceptance; accepted
+Stop requests only current unresolved children and waits actual all
+acknowledgments, then installs complete actual permits without converting
+Task to Ticket or reaping. Unprepared Task remains actual owned Task;
+unclaimed recipient mailbox retains receipt and actual membership,
+transferred-away children remain independent even if receipt is captured.
+Accepted Stop closes further admissions and revokes only unconsumed
+incoming reservation; existing members remain explicitly claimable,
+preparable and reapable. Empty/ready-only skip event/worker, ordinary
+watchdog retains frozen membership with no partial permits. Actual raw
+fixtures verify genuine two scopes/two workers isolation, mailbox
+recipient vs source, revoked incoming offer returns sender original,
+explicit closure/reaps, distinct exact capability runners and physical
+0..16 capture bounds. Scope capabilities remain i64, unrelated Copy i32
+capture tested separately; no verifier relaxation for narrowing casts.
+This is production raw runtime registered-scope protection, not typed
+source integration, arbitrary N or generic TaskHandle<T>.
