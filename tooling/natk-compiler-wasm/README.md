@@ -12,7 +12,9 @@ A host target is where **this compiler** runs; an output target is what
 the compiler generates. They are independent. The `wasm-release` Cargo
 profile is a size-oriented build of the Rust compiler itself (opt-level z,
 thin LTO, codegen-units 1, stripped symbols, panic abort). It is not a
-Natk output build profile and does not select Natk optimizations.
+Natk output build profile and does not select Natk optimizations. The
+transport ABI v1 selects the compiler output target but currently uses the
+ordinary Release output policy only; it does not expose Debug output.
 
 From the project root, with the required Rust target already installed:
 
@@ -225,3 +227,23 @@ Natk-written memoryless compiler (which instead uses explicit host
 backing). A separate minimal Core-only ABI experiment produced a
 1,547,458-byte Rust browser module and a 402,641-byte Natk stage1
 module; those are *not* the size of this full production package.
+
+### Integrated compiler revision snapshot (2026-12-29)
+
+Rebuilt and checked against the integrated compiler revision
+`2431dbf0353688d7c1f4bb911e1abf9ddae17425`, including finite/state match and
+current Release lowering:
+
+| Compiler host | Wasm bytes | SHA-256 |
+| --- | ---: | --- |
+| Browser Core | 2,466,547 | `fbb3594019c8b88ae6931163998a3ae0aa6afb2d80076173c02c95374b676b34` |
+| WASI P1 | 2,522,857 | `549722c5674694e4e53e1311f716458abe28056ed5afc542fa599c0c284df2c5` |
+| WASI P2 component | 2,632,333 | `fd260b323f70c87b876fd65de96964192a4c473d54bc3528565bad4677476748` |
+
+Workspace tests (30), strict Clippy, formatting, all three host validations,
+Node and actual headless Chrome (including worker), plus both stock Wasmtime
+compiler-host executions passed. Node and Chrome compiled the same new
+labeled state/finite match source with actual verified `require(branch)`
+evidence and executable result 42. The P1/P2 hosts' four output artifacts
+matched byte-for-byte, executed correctly, and rejected invalid source
+without publishing an artifact. No Playground compiler pin was changed.

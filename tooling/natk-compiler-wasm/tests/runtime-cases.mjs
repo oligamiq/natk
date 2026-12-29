@@ -23,6 +23,11 @@ export async function runCases(bytes) {
     expect(warnings.metadata.optimization.some(x=>x.property==='computation'&&x.status==='retained'),'actual optimization report missing');
     const unicode=compiler.compile({source:'fn main()->u64{42} // 日本語'});
     expect((await WebAssembly.instantiate(await WebAssembly.compile(unicode.artifact))).exports._start()===42n,'UTF8 source framing broke');
+    // This syntax was added after the original compiler-host snapshot.
+    const machine=compiler.compile({source:"enum State{First,Body,Other}#[require(branch)]fn parse(state:State)->bool{return 'parse: match state{State::First=>{continue 'parse State::Body;},State::Body=>{break 'parse true;},State::Other=>{break 'parse true;},};}fn main()->u64{let mut s:State=State::First;if parse(s){return match 6{0..=4|6=>42,_=>1/0};}return 0;}"});
+    expect(machine.metadata.status==='ok','latest finite/labeled state match rejected');
+    expect(machine.metadata.optimization.some(x=>x.property==='branch'&&x.status==='verified'),'actual state-match final branch proof missing');
+    expect((await WebAssembly.instantiate(await WebAssembly.compile(machine.artifact))).exports._start()===42n,'latest state-machine output wrong');
     let realOutputCount=0;
     for(const target of ['wasi-p1','wasi-p2','wasi-p3']){
         const compiled=compiler.compile({source:hello,target});
@@ -43,5 +48,5 @@ export async function runCases(bytes) {
     }
     const again=compiler.compile({source:'fn main()->u64{7}'});
     expect((await WebAssembly.instantiate(await WebAssembly.compile(again.artifact))).exports._start()===7n,'instance reuse failed');
-    return {coreValue:66,wasiOutputs:realOutputCount,invalidRejected:true,warningReported:true,unicode:true,reused:true};
+    return {coreValue:66,wasiOutputs:realOutputCount,invalidRejected:true,warningReported:true,unicode:true,machineValue:42,reused:true};
 }
