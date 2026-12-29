@@ -44,6 +44,7 @@ use bootstrap::signatures::record_field;
 use bootstrap::signatures::parameter_at;
 use bootstrap::signatures::callable_count;
 use bootstrap::signatures::host_count;
+use bootstrap::signatures::scoped_primitive;
 use bootstrap::signatures::primitive_name_head;
 use bootstrap::signatures::primitive_async;
 use bootstrap::signatures::primitive_name_tail;
@@ -77,6 +78,7 @@ use bootstrap::semantic::OptimizationAttr;
 use bootstrap::semantic::optimization_group;
 use bootstrap::semantic::optimization_attribute;
 use bootstrap::artifact_verify::pure_scalar_wasm;
+use bootstrap::artifact_verify::scoped_scalar_wasm;
 use bootstrap::artifact_verify::codrive_scalar_wasm;
 use bootstrap::artifact_verify::codrive_graph_wasm;
 use bootstrap::artifact_verify::codrive_async_shape;
@@ -375,6 +377,8 @@ fn emit_header_mode(s:&Input,layout:&Block,sigs:&Block,out:&mut Block,graph:bool
                         else if primitive==36{if !emit_protected_graph_name(&mut out,"test.parent_"){return false;}}
                         else if !emit_name_parts(&mut out,"natk.codrive.","test.graph.v1"){return false;}
                         if !emit_name(&mut out,"edge_0"){return false;}
+                    }else if scoped_primitive(primitive){
+                        if !emit_graph_name_tail(&mut out,"task.scope.","typed.test.v1")||!emit_name_parts(&mut out,primitive_name_head(primitive),primitive_name_tail(primitive)){return false;}
                     }else if !emit_name_parts(&mut out,primitive_abi_head(primitive),primitive_abi_tail(primitive))||!emit_name_parts(&mut out,primitive_name_head(primitive),primitive_name_tail(primitive)){return false;}
                     if !byte(&mut out,0)||!uleb(&mut out,record_field(&sigs,i,11)){return false;}
                 }
@@ -1286,6 +1290,9 @@ fn compile_prepared_inner(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,loca
     // before publication, independent of the source signature table.
     if imports==18||imports==19{
         if !codrive_scalar_wasm(&out){return compiled(104,false);}
+    }
+    if imports==20{
+        if !scoped_scalar_wasm(&out){return compiled(104,false);}
     }
     return compiled(0,false);
 }

@@ -11541,3 +11541,499 @@ fn native_task_set_parent_independent_native_verifier_checks_two_owner_reason_re
         // Raw generic shape alone is not a native source proof.
     }
 }
+// R49d1 actual native ordinary typed scope source; append bootstrap_bundle.rs.
+const R49D1_SCOPE: &str = include_str!("../../library/std/task/test_scope.nk");
+const R49D1_COMMON: &str = r#"
+use std::task::test_scope::TestPool;
+use std::task::test_scope::TestOp;
+use std::task::test_scope::TaskScope;
+use std::task::test_scope::TransferOffer;
+use std::task::test_scope::TransferReceipt;
+use std::task::test_scope::TaskHandleU64;
+use std::task::test_scope::JoinTicketU64;
+use std::task::test_scope::PoolResult;
+use std::task::test_scope::OpResult;
+use std::task::test_scope::OpTakeResult;
+use std::task::test_scope::PoolClosing;
+use std::task::test_scope::ScopeResult;
+use std::task::test_scope::ScopeClosing;
+use std::task::test_scope::SpawnResult;
+use std::task::test_scope::OfferResult;
+use std::task::test_scope::TransferResidual;
+use std::task::test_scope::TransferResult;
+use std::task::test_scope::ClaimResult;
+use std::task::test_scope::PrepareResult;
+use std::task::test_scope::PollResult;
+use std::task::test_scope::TakeResult;
+use std::task::test_scope::pool_open;
+use std::task::test_scope::pool_close;
+use std::task::test_scope::op_new;
+use std::task::test_scope::op_stop;
+use std::task::test_scope::op_take;
+use std::task::test_scope::scope_open;
+use std::task::test_scope::scope_close;
+use std::task::test_scope::task_spawn;
+use std::task::test_scope::scope_accept;
+use std::task::test_scope::offer_dispose;
+use std::task::test_scope::task_transfer;
+use std::task::test_scope::scope_claim;
+use std::task::test_scope::task_request_cancel;
+use std::task::test_scope::task_prepare_join;
+use std::task::test_scope::task_poll_join;
+use std::task::test_scope::task_take_join;
+use std::task::test_scope::test_task_release;
+use std::task::test_scope::test_task_terminal;
+use std::task::test_scope::test_ticket_release;
+use std::task::test_scope::test_ticket_terminal;
+fn get_pool()->TestPool{match pool_open(){PoolResult::Ok(p)=>{return p;},PoolResult::Err(e)=>{return get_pool();},}}
+fn finish_pool(p:TestPool)->u64{match pool_close(p){PoolClosing::Closed=>{return 0;},PoolClosing::Busy(p)=>{return 1000000+finish_pool(p);},}}
+fn get_scope(p:&mut TestPool,n:u64)->TaskScope{match scope_open(&mut p,n){ScopeResult::Opened(s)=>{return s;},ScopeResult::Refused(e)=>{return get_scope(&mut p,n);},}}
+fn finish_scope(s:TaskScope)->u64{match scope_close(s){ScopeClosing::Closed=>{return 0;},ScopeClosing::Busy(s)=>{return 1000000+finish_scope(s);},}}
+fn get_op(p:&mut TestPool,pending:bool,v:u64)->TestOp{match op_new(&mut p,pending,v){OpResult::Ok(o)=>{return o;},OpResult::Err(e)=>{return get_op(&mut p,pending,v);},}}
+fn discard_op(o:TestOp)->u64{let mut held:TestOp=o;op_stop(&mut held);match op_take(held){OpTakeResult::Value(v)=>{return v;},OpTakeResult::Cancelled=>{return 100;},OpTakeResult::HostFailure=>{return 200;},OpTakeResult::Refused(x)=>{return discard_op(x);},}}
+fn spawn_good(s:&mut TaskScope,o:TestOp)->TaskHandleU64{match task_spawn(&mut s,o){SpawnResult::Spawned(t)=>{return t;},SpawnResult::Refused(x)=>{return spawn_good(&mut s,x);},}}
+fn consent(d:&mut TaskScope,s:&TaskScope,t:&TaskHandleU64)->TransferOffer{match scope_accept(&mut d,&s,&t){OfferResult::Accepted(o)=>{return o;},OfferResult::Refused(e)=>{return consent(&mut d,&s,&t);},}}
+fn send_good(s:&mut TaskScope,t:TaskHandleU64,o:TransferOffer)->TransferReceipt{match task_transfer(&mut s,t,o){TransferResult::Transferred(r)=>{return r;},TransferResult::Refused(x)=>{return send_good(&mut s,x.task,x.offer);},}}
+fn claim_good(s:&mut TaskScope,r:TransferReceipt)->TaskHandleU64{match scope_claim(&mut s,r){ClaimResult::Claimed(t)=>{return t;},ClaimResult::Refused(x)=>{return claim_good(&mut s,x);},}}
+fn prepare_good(s:&mut TaskScope,t:TaskHandleU64)->JoinTicketU64{match task_prepare_join(&mut s,t){PrepareResult::Prepared(j)=>{return j;},PrepareResult::Refused(x)=>{return prepare_good(&mut s,x);},}}
+fn take_good(s:&mut TaskScope,j:JoinTicketU64)->u64{match task_take_join(&mut s,j){TakeResult::Completed(v)=>{return v;},TakeResult::Cancelled=>{return 100;},TakeResult::HostFailure=>{return 200;},TakeResult::Refused(x)=>{return take_good(&mut s,x);},}}
+fn observe(s:&TaskScope,j:&mut JoinTicketU64)->u64{match task_poll_join(&s,&mut j){PollResult::Pending=>{return 0;},PollResult::Ready=>{return 1;},PollResult::Refused=>{return 10000;},}}
+fn finish_join(s:&mut TaskScope,j:JoinTicketU64,pending:bool,cancelled:bool)->u64{
+ let mut held:JoinTicketU64=j;
+ let first:u64=observe(&s,&mut held);
+ if pending{test_ticket_release(&s,&mut held);}
+ if cancelled{test_ticket_terminal(&s,&mut held);}
+ let next_stage:u64=observe(&s,&mut held);
+ return take_good(&mut s,held)+first*1000+next_stage*10;
+}
+fn finish_task(s:&mut TaskScope,t:TaskHandleU64,pending:bool,cancelled:bool)->u64{return finish_join(&mut s,prepare_good(&mut s,t),pending,cancelled);}
+"#;
+// The helper above must evaluate prepare before lending s to finish_join:
+fn r49d1_common() -> String {
+    R49D1_COMMON.replace("return finish_join(&mut s,prepare_good(&mut s,t),pending,cancelled);","let j:JoinTicketU64=prepare_good(&mut s,t);return finish_join(&mut s,j,pending,cancelled);")
+}
+const R49D1_MAIN: &str = r#"
+fn main()->u64{
+ let mut p:TestPool=get_pool();
+ let mut a:TaskScope=get_scope(&mut p,2);
+ let mut b:TaskScope=get_scope(&mut p,1);
+ let o:TestOp=get_op(&mut p,true,74);
+ let t:TaskHandleU64=spawn_good(&mut a,o);
+ let f:TransferOffer=consent(&mut b,&a,&t);
+ let r:TransferReceipt=send_good(&mut a,t,f);
+ let released:u64=finish_scope(a);
+ let owner:TaskHandleU64=claim_good(&mut b,r);
+ let value:u64=finish_task(&mut b,owner,true,false);
+ return value+released+finish_scope(b)+finish_pool(p);
+}
+"#;
+const R49D1_WRONG: &str = r#"
+#[noncopy]struct CheckedTask{task:TaskHandleU64,score:u64}
+#[noncopy]struct CheckedReceipt{receipt:TransferReceipt,score:u64}
+#[noncopy]struct CheckedTicket{ticket:JoinTicketU64,score:u64}
+fn wrong_consent(d:&mut TaskScope,s:&TaskScope,t:&TaskHandleU64)->u64{
+ match scope_accept(&mut d,&s,&t){OfferResult::Accepted(o)=>{offer_dispose(o);return 100000;},OfferResult::Refused(e)=>{return 0;},}
+}
+fn wrong_send(a:&mut TaskScope,b:&mut TaskScope,t:TaskHandleU64,f:TransferOffer)->CheckedReceipt{
+ match task_transfer(&mut b,t,f){
+ TransferResult::Transferred(r)=>{return CheckedReceipt{receipt:r,score:100000};},
+ TransferResult::Refused(x)=>{return CheckedReceipt{receipt:send_good(&mut a,x.task,x.offer),score:0};},
+ }
+}
+fn wrong_claim(a:&mut TaskScope,b:&mut TaskScope,r:TransferReceipt)->CheckedTask{
+ match scope_claim(&mut a,r){
+ ClaimResult::Claimed(t)=>{return CheckedTask{task:t,score:100000};},
+ ClaimResult::Refused(x)=>{return CheckedTask{task:claim_good(&mut b,x),score:0};},
+ }
+}
+fn wrong_prepare(a:&mut TaskScope,b:&mut TaskScope,t:TaskHandleU64)->CheckedTicket{
+ match task_prepare_join(&mut a,t){
+ PrepareResult::Prepared(j)=>{return CheckedTicket{ticket:j,score:100000};},
+ PrepareResult::Refused(x)=>{return CheckedTicket{ticket:prepare_good(&mut b,x),score:0};},
+ }
+}
+fn take_refused(s:&mut TaskScope,t:JoinTicketU64,pending:bool)->u64{
+ match task_take_join(&mut s,t){
+ TakeResult::Completed(v)=>{return v+100000;},TakeResult::Cancelled=>{return 100100;},TakeResult::HostFailure=>{return 100200;},
+ TakeResult::Refused(j)=>{return finish_join(&mut s,j,pending,false);},
+ }
+}
+fn wrong_take(a:&mut TaskScope,b:&mut TaskScope,t:JoinTicketU64)->u64{
+ match task_take_join(&mut a,t){
+ TakeResult::Completed(v)=>{return v+100000;},TakeResult::Cancelled=>{return 100100;},TakeResult::HostFailure=>{return 100200;},
+ TakeResult::Refused(j)=>{return take_refused(&mut b,j,true);},
+ }
+}
+"#;
+
+fn r49d1_source(main: &str) -> String {
+    format!("{}{main}", r49d1_common())
+}
+fn r49d1_modules(scope: &str) -> [(&str, &str); 1] {
+    [("std::task::test_scope", scope)]
+}
+fn r49d1_publish(c: &Artifact, src: &str, modules: &[(&str, &str)]) -> Artifact {
+    use wasmparser::{
+        Parser, Payload, TypeRef,
+        ValType::{I32, I64},
+    };
+    let (status, bytes) = output(c, framed(src, modules));
+    assert_eq!(status, Value::U64(0), "{src}");
+    let bytes = bytes.unwrap();
+    let mut types = vec![];
+    let mut names = std::collections::BTreeSet::new();
+    let mut imported = 0u32;
+    let mut entry = 0;
+    for p in Parser::new(0).parse_all(&bytes) {
+        match p.unwrap() {
+            Payload::TypeSection(s) => {
+                types.extend(s.into_iter_err_on_gc_types().map(Result::unwrap))
+            }
+            Payload::ImportSection(s) => {
+                for i in s.into_imports() {
+                    let i = i.unwrap();
+                    assert_eq!(i.module, "natk.codrive.task.scope.typed.test.v1");
+                    assert!(names.insert(i.name));
+                    let TypeRef::Func(t) = i.ty else { panic!() };
+                    assert_eq!(t, imported);
+                    imported += 1;
+                    let ty = &types[t as usize];
+                    match i.name {
+                        "scoped_scope_accept" => {
+                            assert_eq!(ty.params(), [I64; 3]);
+                            assert_eq!(ty.results(), [I64; 5]);
+                        }
+                        "scoped_task_transfer" => {
+                            assert_eq!(ty.params(), [I64; 3]);
+                            assert_eq!(ty.results(), [I64; 4]);
+                        }
+                        "scoped_task_poll_join" => {
+                            assert_eq!(ty.params(), [I64; 2]);
+                            assert_eq!(ty.results(), [I64; 4]);
+                        }
+                        "scoped_task_request_cancel"
+                        | "scoped_test_task_release"
+                        | "scoped_test_task_terminal"
+                        | "scoped_test_ticket_release"
+                        | "scoped_test_ticket_terminal" => {
+                            assert_eq!(ty.params(), [I64; 2]);
+                            assert_eq!(ty.results(), [I32, I64, I64]);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Payload::ExportSection(s) => {
+                for e in s {
+                    assert_eq!(e.unwrap().name, "_start");
+                    entry += 1;
+                }
+            }
+            Payload::MemorySection(_) | Payload::TableSection(_) | Payload::GlobalSection(_) => {
+                panic!("hidden guest state")
+            }
+            _ => {}
+        }
+    }
+    assert_eq!((names.len(), entry), (20, 1));
+    for name in [
+        "scoped_test_task_terminal",
+        "scoped_test_ticket_release",
+        "scoped_test_ticket_terminal",
+    ] {
+        assert!(names.contains(name), "high primitive ID must survive");
+    }
+    natk_core::load_bootstrap_artifact(bytes).unwrap()
+}
+fn r49d1_run(a: &Artifact) -> (Value, natk_core::codrive::DriveReport) {
+    natk_core::execute_with_codrive_typed_accountable_scope(a, 3_000_000).unwrap()
+}
+#[test]
+fn native_typed_accountable_source_real_transfer_pending_done_and_cancel() {
+    let c = compiler();
+    let modules = r49d1_modules(R49D1_SCOPE);
+    for(main,want,workers,stop)in[
+  (R49D1_MAIN.to_owned(),84,1,0),
+  (R49D1_MAIN.replace("true,74","false,74").replace("owner,true,false","owner,false,false"),1084,0,0),
+  (R49D1_MAIN.replace("let owner:TaskHandleU64=claim_good(&mut b,r);","let mut owner:TaskHandleU64=claim_good(&mut b,r);task_request_cancel(&b,&mut owner);test_task_terminal(&b,&mut owner);").replace("owner,true,false","owner,false,false"),1110,1,1),
+ ]{
+  let a=r49d1_publish(&c,&r49d1_source(&main),&modules);let(v,r)=r49d1_run(&a);assert_eq!(v,Value::U64(want));
+  assert_eq!((r.workers_started,r.registrations,r.resumes,r.settled,r.stop_requests,r.guest_resume_calls),(workers,0,workers,workers,stop,0));
+  assert!(natk_core::execute_with_codrive_accountable_scope(&a,3_000_000).is_err());
+  assert!(natk_core::execute_with_codrive_typed_accountable_parent_events(&a,3_000_000,[]).is_err());
+ }
+}
+#[test]
+fn native_typed_accountable_source_wrong_scope_and_pending_residuals() {
+    let c = compiler();
+    let main = r#"
+fn main()->u64{
+ let mut p:TestPool=get_pool();let mut a:TaskScope=get_scope(&mut p,2);let mut b:TaskScope=get_scope(&mut p,1);
+ let o:TestOp=get_op(&mut p,true,74);let mut t:TaskHandleU64=spawn_good(&mut a,o);
+ let first:u64=wrong_consent(&mut a,&b,&t);
+ let mut bad:u64=0;if task_request_cancel(&b,&mut t){bad=100000;}
+ let f:TransferOffer=consent(&mut b,&a,&t);
+ let rc:CheckedReceipt=wrong_send(&mut a,&mut b,t,f);
+ let tc:CheckedTask=wrong_claim(&mut a,&mut b,rc.receipt);
+ let jc:CheckedTicket=wrong_prepare(&mut a,&mut b,tc.task);
+ let mut j:JoinTicketU64=jc.ticket;
+ let wrong_poll:u64=observe(&a,&mut j);
+ let value:u64=wrong_take(&mut a,&mut b,j);
+ return value+first+bad+rc.score+tc.score+jc.score+wrong_poll+finish_scope(a)+finish_scope(b)+finish_pool(p);
+}
+"#;
+
+    let a = r49d1_publish(
+        &c,
+        &format!("{}{R49D1_WRONG}{main}", r49d1_common()),
+        &r49d1_modules(R49D1_SCOPE),
+    );
+    let (v, r) = r49d1_run(&a);
+    assert_eq!(v, Value::U64(10084));
+    assert_eq!(
+        (r.workers_started, r.resumes, r.settled, r.stop_requests),
+        (1, 1, 1, 0)
+    );
+}
+#[test]
+fn native_typed_accountable_source_revoked_offer_residual_actual_disposal() {
+    let c = compiler();
+    let modules = r49d1_modules(R49D1_SCOPE);
+    let helper = r#"
+fn stale_send(a:&mut TaskScope,b:&mut TaskScope,t:TaskHandleU64,f:TransferOffer)->CheckedReceipt{
+ match task_transfer(&mut a,t,f){
+ TransferResult::Transferred(r)=>{return CheckedReceipt{receipt:r,score:100000};},
+ TransferResult::Refused(x)=>{let owner:TaskHandleU64=x.task;offer_dispose(x.offer);let fresh:TransferOffer=consent(&mut b,&a,&owner);return CheckedReceipt{receipt:send_good(&mut a,owner,fresh),score:0};},
+ }
+}
+"#;
+    let main=R49D1_MAIN.replace("let r:TransferReceipt=send_good(&mut a,t,f);","let old:u64=finish_scope(b);let mut new_scope:TaskScope=get_scope(&mut p,1);let checked:CheckedReceipt=stale_send(&mut a,&mut new_scope,t,f);let r:TransferReceipt=checked.receipt;").replace("claim_good(&mut b,r)","claim_good(&mut new_scope,r)").replace("finish_task(&mut b,owner","finish_task(&mut new_scope,owner").replace("value+released+finish_scope(b)","value+released+old+checked.score+finish_scope(new_scope)");
+    assert_ne!(main, R49D1_MAIN);
+
+    let a = r49d1_publish(
+        &c,
+        &format!("{}{R49D1_WRONG}{helper}{main}", r49d1_common()),
+        &modules,
+    );
+    let (v, r) = r49d1_run(&a);
+    assert_eq!(v, Value::U64(84));
+    assert_eq!((r.workers_started, r.stop_requests, r.settled), (1, 0, 1));
+    let lost = helper.replace("offer_dispose(x.offer);", "");
+    r35_reject(
+        &c,
+        &format!("{}{R49D1_WRONG}{lost}{main}", r49d1_common()),
+        &modules,
+        None,
+    );
+}
+#[test]
+fn native_typed_accountable_source_role_aliases_exact_contract_and_owner_diagnostics() {
+    let c = compiler();
+    let modules = r49d1_modules(R49D1_SCOPE);
+    let source = r49d1_source(R49D1_MAIN);
+    for (extra, code) in [
+        ("fn leak(s:TaskScope)->u64{return 0;}", 212),
+        ("fn leak(r:TransferReceipt)->u64{return 0;}", 212),
+        ("fn leak(t:TaskHandleU64)->u64{return 0;}", 212),
+        ("fn leak(j:JoinTicketU64)->u64{return 0;}", 212),
+        ("fn leak(o:TransferOffer)->u64{return 0;}", 206),
+        ("fn leak(p:TestPool)->u64{return 0;}", 206),
+        (
+            "fn leak(x:TransferResidual)->u64{offer_dispose(x.offer);return 0;}",
+            212,
+        ),
+    ] {
+        r35_reject(
+            &c,
+            &format!("{}{extra}{R49D1_MAIN}", r49d1_common()),
+            &modules,
+            Some(code),
+        );
+    }
+    for extra in [
+        "fn bad(s:&mut TaskScope,t:&TaskHandleU64)->OfferResult{return scope_accept(&mut s,&s,&t);}",
+        "#[copy]struct Bad{scope:TaskScope}",
+        "fn bad(x:TransferResidual)->TransferResidual{offer_dispose(x.offer);return x;}",
+        "#[try(Ok,Err)]#[noncopy]enum Attempt{Ok(TaskHandleU64),Err(u64)}fn fail()->Attempt{return Attempt::Err(7);}fn combine(s:&mut TaskScope,a:TaskHandleU64,b:TaskHandleU64)->TaskHandleU64{let j:JoinTicketU64=prepare_good(&mut s,b);take_good(&mut s,j);return a;}fn bad(s:&mut TaskScope,t:TaskHandleU64)->Attempt{let returned:TaskHandleU64=combine(&mut s,t,fail()?);return Attempt::Ok(returned);}",
+    ] {
+        r35_reject(
+            &c,
+            &format!("{}{extra}{R49D1_MAIN}", r49d1_common()),
+            &modules,
+            None,
+        );
+    }
+    for bad in [
+        R49D1_SCOPE.replace(
+            "pub task:TaskHandleU64,pub offer:TransferOffer",
+            "pub offer:TransferOffer,pub task:TaskHandleU64",
+        ),
+        R49D1_SCOPE.replace(
+            "Transferred(TransferReceipt),Refused(TransferResidual)",
+            "Refused(TransferResidual),Transferred(TransferReceipt)",
+        ),
+        R49D1_SCOPE.replace(
+            "d:&mut TaskScope,s:&TaskScope,t:&TaskHandleU64)->OfferResult;",
+            "d:&TaskScope,s:&TaskScope,t:&TaskHandleU64)->OfferResult;",
+        ),
+        R49D1_SCOPE.replace(
+            "t:&mut JoinTicketU64)->PollResult;",
+            "t:JoinTicketU64)->PollResult;",
+        ),
+        R49D1_SCOPE.replace(
+            "pub enum PollResult{Pending,Ready,Refused}",
+            "pub enum PollResult{Ready,Pending,Refused}",
+        ),
+        R49D1_SCOPE.replace("scoped_test_ticket_terminal", "scoped_test_ticket_release"),
+        R49D1_SCOPE.replace("Accepted(TransferOffer)", "Accepted(TaskScope)"),
+    ] {
+        assert_ne!(bad, R49D1_SCOPE);
+        r35_reject(&c, &source, &r49d1_modules(&bad), None);
+    }
+    r35_reject(
+        &c,
+        &source.replace("fn main()", "async fn main()"),
+        &modules,
+        None,
+    );
+    let mixed = format!("use std::task::test::open as legacy_open;{source}");
+    r35_reject(
+        &c,
+        &mixed,
+        &[
+            ("std::task::test_scope", R49D1_SCOPE),
+            ("std::task::test", R30_STD_TEST),
+        ],
+        None,
+    );
+    let renamed = R49D1_SCOPE
+        .replace("TestPool", "Bucket")
+        .replace("TestOp", "Work")
+        .replace("TaskScope", "Custodian")
+        .replace("TransferOffer", "Consent")
+        .replace("TransferReceipt", "Receipt")
+        .replace("TaskHandleU64", "Child")
+        .replace("JoinTicketU64", "Ticket");
+    let src = source
+        .replace("std::task::test_scope", "demo::scope")
+        .replace("TestPool", "Bucket")
+        .replace("TestOp", "Work")
+        .replace("TaskScope", "Custodian")
+        .replace("TransferOffer", "Consent")
+        .replace("TransferReceipt", "Receipt")
+        .replace("TaskHandleU64", "Child")
+        .replace("JoinTicketU64", "Ticket");
+    let a = r49d1_publish(&c, &src, &[("demo::scope", &renamed)]);
+    assert_eq!(r49d1_run(&a).0, Value::U64(84));
+}
+#[test]
+fn native_typed_accountable_independent_verifier_actual_and_malformed_exact_group() {
+    use wasmparser::{Parser, Payload, TypeRef, ValType as V, Validator};
+    let c = compiler();
+    let a = r49d1_publish(&c, &r49d1_source(R49D1_MAIN), &r49d1_modules(R49D1_SCOPE));
+    let verify = natk_pending_verifier(
+        &VERIFY_PENDING
+            .replace("::pending_test_wasm;", "::scoped_scalar_wasm;")
+            .replace("pending_test_wasm(&b)", "scoped_scalar_wasm(&b)"),
+    );
+    assert!(r31_prove(&verify, a.wasm()));
+    for from in [
+        b"natk.codrive.task.scope.typed.test.v1".as_slice(),
+        b"scoped_test_ticket_terminal".as_slice(),
+    ] {
+        let mut bad = a.wasm().to_vec();
+        let at = bad.windows(from.len()).position(|w| w == from).unwrap();
+        bad[at + from.len() - 1] = b'x';
+        Validator::new().validate_all(&bad).unwrap();
+        assert!(!r31_prove(&verify, &bad));
+        assert!(natk_core::load_bootstrap_artifact(bad).is_err());
+    }
+    // Derive exact native import rows from actual stage1 artifact but make
+    // a tiny independent memoryless function with one unique type per index.
+    // All imports unused, so wrong bool signature/missing group remain valid Core.
+    let mut types = vec![];
+    let mut specs = vec![];
+    for p in Parser::new(0).parse_all(a.wasm()) {
+        match p.unwrap() {
+            Payload::TypeSection(s) => {
+                types.extend(s.into_iter_err_on_gc_types().map(Result::unwrap))
+            }
+            Payload::ImportSection(s) => {
+                for i in s.into_imports() {
+                    let i = i.unwrap();
+                    let TypeRef::Func(t) = i.ty else { panic!() };
+                    let t = &types[t as usize];
+                    specs.push((i.name.to_owned(), t.params().to_vec(), t.results().to_vec()));
+                }
+            }
+            _ => {}
+        }
+    }
+    let make = |mode: u32| {
+        use wasm_encoder::{
+            CodeSection, EntityType, ExportKind, ExportSection, Function, FunctionSection,
+            ImportSection, Instruction, Module, TypeSection, ValType,
+        };
+        let convert = |v: &V| match v {
+            V::I32 => ValType::I32,
+            V::I64 => ValType::I64,
+            _ => panic!(),
+        };
+        let mut ts = TypeSection::new();
+        let mut im = ImportSection::new();
+        let mut n = 0u32;
+        for (name, inputs, outputs) in &specs {
+            if mode == 1 && name == "scoped_test_ticket_terminal" {
+                continue;
+            }
+            let mut out = outputs.clone();
+            if mode == 2 && name == "scoped_test_ticket_terminal" {
+                out[0] = V::I64;
+            }
+            let field = if mode == 3 && name == "scoped_test_ticket_terminal" {
+                "scoped_test_ticket_release"
+            } else {
+                name.as_str()
+            };
+            ts.ty()
+                .function(inputs.iter().map(convert), out.iter().map(convert));
+            im.import(
+                "natk.codrive.task.scope.typed.test.v1",
+                field,
+                EntityType::Function(n),
+            );
+            n += 1;
+        }
+        ts.ty().function([], [ValType::I64]);
+        let mut f = FunctionSection::new();
+        f.function(n);
+        let mut e = ExportSection::new();
+        e.export(
+            if mode == 4 { "wrong" } else { "_start" },
+            ExportKind::Func,
+            n,
+        );
+        let mut c = CodeSection::new();
+        let mut body = Function::new([]);
+        body.instruction(&Instruction::I64Const(0));
+        body.instruction(&Instruction::End);
+        c.function(&body);
+        let mut m = Module::new();
+        m.section(&ts)
+            .section(&im)
+            .section(&f)
+            .section(&e)
+            .section(&c);
+        m.finish()
+    };
+    let valid = make(0);
+    Validator::new().validate_all(&valid).unwrap();
+    assert!(r31_prove(&verify, &valid));
+    assert!(natk_core::load_bootstrap_artifact(valid).is_ok());
+    for mode in 1..=4 {
+        let bad = make(mode);
+        Validator::new().validate_all(&bad).unwrap();
+        assert!(!r31_prove(&verify, &bad));
+        assert!(natk_core::load_bootstrap_artifact(bad).is_err());
+    }
+}

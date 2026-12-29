@@ -1086,6 +1086,76 @@ pub fn codrive_scalar_wasm(out:&Block)->bool{
     return code(&out,c,defined,type_count);
 }
 
+// Independent typed-accountable raw field IDs 0..19. These exact
+// names/signatures are not read from the source signature table.
+fn scoped_field(b:&Block,p:u64,limit:u64,id:u64)->u64{
+    if id==0{return codrive_name_parts(&b,p,limit,"scoped_pool_open","");}
+    if id==1{return codrive_name_parts(&b,p,limit,"scoped_pool_clos","e");}
+    if id==2{return codrive_name_parts(&b,p,limit,"scoped_op_new","");}
+    if id==3{return codrive_name_parts(&b,p,limit,"scoped_op_stop","");}
+    if id==4{return codrive_name_parts(&b,p,limit,"scoped_op_take","");}
+    if id==5{return codrive_name_parts(&b,p,limit,"scoped_scope_ope","n");}
+    if id==6{return codrive_name_parts(&b,p,limit,"scoped_scope_clo","se");}
+    if id==7{return codrive_name_parts(&b,p,limit,"scoped_task_spaw","n");}
+    if id==8{return codrive_name_parts(&b,p,limit,"scoped_scope_acc","ept");}
+    if id==9{return codrive_name_parts(&b,p,limit,"scoped_offer_dis","pose");}
+    if id==10{return codrive_name_parts(&b,p,limit,"scoped_task_tran","sfer");}
+    if id==11{return codrive_name_parts(&b,p,limit,"scoped_scope_cla","im");}
+    if id==12{return codrive_name_parts(&b,p,limit,"scoped_task_requ","est_cancel");}
+    if id==13{return codrive_name_parts(&b,p,limit,"scoped_task_prep","are_join");}
+    if id==14{return codrive_name_parts(&b,p,limit,"scoped_task_poll","_join");}
+    if id==15{return codrive_name_parts(&b,p,limit,"scoped_task_take","_join");}
+    if id==16{return codrive_name_parts(&b,p,limit,"scoped_test_task","_release");}
+    if id==17{return codrive_name_parts(&b,p,limit,"scoped_test_task","_terminal");}
+    if id==18{return codrive_name_parts(&b,p,limit,"scoped_test_tick","et_release");}
+    if id==19{return codrive_name_parts(&b,p,limit,"scoped_test_tick","et_terminal");}
+    return missing();
+}
+fn scoped_signature(b:&Block,t:Section,index:u64,id:u64)->bool{
+    let shape:Section=codrive_type(&b,t,index);if shape.start==missing(){return false;}
+    let mut inputs:u64=1;let mut outputs:u64=2;let mut im:u64=0;let mut om:u64=0;
+    if id==0{inputs=0;}
+    if id==2{inputs=3;im=2;outputs=3;}
+    if id==3{outputs=1;}
+    if id==5||id==7||id==11||id==13||id==15{inputs=2;outputs=3;}
+    if id==8{inputs=3;outputs=5;}
+    if id==9{outputs=0;}
+    if id==10{inputs=3;outputs=4;}
+    if id==14{inputs=2;outputs=4;}
+    if id==12||id>=16{inputs=2;outputs=3;om=1;}
+    let p:u64=codrive_vec(&b,shape.start,shape.end,inputs,im);if p==missing(){return false;}
+    return codrive_vec(&b,p,shape.end,outputs,om)==shape.end;
+}
+fn scoped_imports(b:&Block,t:Section,sec:Section)->u64{
+    let count:Decoded=u32_leb(&b,sec.start,sec.end);if count.next==missing()||count.value!=20{return missing();}
+    let mut i:u64=0;let mut p:u64=count.next;let mut seen:u64=0;
+    while i<count.value{
+        p=protected_graph_name_tail(&b,p,sec.end,"task.scope.","typed.test.v1");
+        if p==missing(){return missing();}
+        let mut id:u64=0;let mut q:u64=missing();
+        while id<20{q=scoped_field(&b,p,sec.end,id);if q!=missing(){break;}id=id+1;}
+        if id==20||q==missing()||(seen&(1<<id))!=0||byte(&b,q,sec.end)!=0{return missing();}
+        p=exact_u32(&b,q+1,sec.end,i);if p==missing()||!scoped_signature(&b,t,i,id){return missing();}
+        seen=seen|(1<<id);i=i+1;
+    }
+    if seen!=1048575||p!=sec.end{return missing();}return count.value;
+}
+pub fn scoped_scalar_wasm(out:&Block)->bool{
+    let end:u64=length(&out);
+    if end<8{return false;}
+    if byte(&out,0,end)!=0||byte(&out,1,end)!=97||byte(&out,2,end)!=115||byte(&out,3,end)!=109
+        ||byte(&out,4,end)!=1||byte(&out,5,end)!=0||byte(&out,6,end)!=0||byte(&out,7,end)!=0{return false;}
+    let t:Section=section(&out,8,end,1);if t.start==missing(){return false;}
+    let total:u64=types(&out,t);if total==missing(){return false;}
+    let imp:Section=section(&out,t.end,end,2);if imp.start==missing(){return false;}
+    let imports:u64=scoped_imports(&out,t,imp);if imports==missing(){return false;}
+    let f:Section=section(&out,imp.end,end,3);if f.start==missing(){return false;}
+    let defined:u64=codrive_functions(&out,f,imports,total);if defined==missing(){return false;}
+    let e:Section=section(&out,f.end,end,7);if e.start==missing()||!codrive_entry(&out,t,e,imports,total){return false;}
+    let c:Section=section(&out,e.end,end,10);if c.start==missing()||c.end!=end{return false;}
+    return code(&out,c,defined,total);
+}
+
 // Derive single ordinary graph edge schema from the actual import type.
 // Return packed width | i32-mask<<8, or missing.
 fn graph_marker_shape(b:&Block,t:Section,index:u64,deadline:bool,set_mode:bool)->u64{

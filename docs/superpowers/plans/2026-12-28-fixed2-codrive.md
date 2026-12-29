@@ -973,3 +973,17 @@ native ordinary and graph parity remain separate.
   proof/annotation and explicit hard failure. Independent audit clean,
   strict Clippy. Native typed parity still separate.
 - [x] Independent actual review/full regression/exact native fixedpoint/push.
+
+### R49d1 actual native ordinary typed accountable scope
+
+- [x] Actual tests-only RED5 old native rejects typed source/verifier.
+- [x] Separate exact IDs48..67 local20 mask before legacy shift,
+  resolved seven resource identities and five structural roots; exact
+  source roles/refs and ordinary physical typed20 emitter, mandatory
+  independent native exact scalar-byte group verifier before publication.
+- [x] Actual GREEN5 native source integration via actual stage1 bytes,
+  true transfer/Ready/Pending/cancel, actual residual and revoked Offer
+  disposal, renamed roles and exact structural diagnostics, actual native
+  independent malformed byte exact group/role/sig/entry cases.
+  Independent preaudit clean. Native async remains separate.
+- [x] Independent actual review/full regression/exact native fixedpoint/push.

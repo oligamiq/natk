@@ -125,11 +125,53 @@ pub fn primitive_name_head(id:u64)->str16{
     if id==29{return "test_pair_";}if id==30{return "test_op_release";}
     if id==31{return "test_pair_";}if id==32{return "pair_stop";}if id==33{return "test_op_terminal";}
     if id==34{return "pair_wait";}if id==35{return "pair_wait_async";}if id==36{return "pair_wait_parent";}if id==37{return "pair_wait_";}if id==38{return "op_wait_async";}if id==39{return "task_wait_join_";}
-    if id==40{return "task_spawn";}if id==41{return "task_request_";}if id==42{return "task_prepare_";}if id==43{return "task_prepare_";}if id==44{return "task_take_join";}if id==45{return "task_test_create";}if id==46{return "task_wait_join_";}if id==47{return "task_wait_set_";}return "";
+    if id==40{return "task_spawn";}if id==41{return "task_request_";}if id==42{return "task_prepare_";}if id==43{return "task_prepare_";}if id==44{return "task_take_join";}if id==45{return "task_test_create";}if id==46{return "task_wait_join_";}if id==47{return "task_wait_set_";}
+    if id==48{return "scoped_pool_open";}
+    if id==49{return "scoped_pool_clos";}
+    if id==50{return "scoped_op_new";}
+    if id==51{return "scoped_op_stop";}
+    if id==52{return "scoped_op_take";}
+    if id==53{return "scoped_scope_ope";}
+    if id==54{return "scoped_scope_clo";}
+    if id==55{return "scoped_task_spaw";}
+    if id==56{return "scoped_scope_acc";}
+    if id==57{return "scoped_offer_dis";}
+    if id==58{return "scoped_task_tran";}
+    if id==59{return "scoped_scope_cla";}
+    if id==60{return "scoped_task_requ";}
+    if id==61{return "scoped_task_prep";}
+    if id==62{return "scoped_task_poll";}
+    if id==63{return "scoped_task_take";}
+    if id==64{return "scoped_test_task";}
+    if id==65{return "scoped_test_task";}
+    if id==66{return "scoped_test_tick";}
+    if id==67{return "scoped_test_tick";}
+    return "";
 }
 pub fn primitive_name_tail(id:u64)->str16{
     if id==22{return "completion";}if id==23{return "loser";}
-    if id==29{return "release";}if id==31{return "terminal";}if id==36{return "_async";}if id==37{return "deadline_async";}if id==39{return "async";}if id==41{return "cancel";}if id==42{return "join";}if id==43{return "cancel_join";}if id==45{return "_failure";}if id==46||id==47{return "parent_async";}return "";
+    if id==29{return "release";}if id==31{return "terminal";}if id==36{return "_async";}if id==37{return "deadline_async";}if id==39{return "async";}if id==41{return "cancel";}if id==42{return "join";}if id==43{return "cancel_join";}if id==45{return "_failure";}if id==46||id==47{return "parent_async";}
+    if id==48{return "";}
+    if id==49{return "e";}
+    if id==50{return "";}
+    if id==51{return "";}
+    if id==52{return "";}
+    if id==53{return "n";}
+    if id==54{return "se";}
+    if id==55{return "n";}
+    if id==56{return "ept";}
+    if id==57{return "pose";}
+    if id==58{return "sfer";}
+    if id==59{return "im";}
+    if id==60{return "est_cancel";}
+    if id==61{return "are_join";}
+    if id==62{return "_join";}
+    if id==63{return "_join";}
+    if id==64{return "_release";}
+    if id==65{return "_terminal";}
+    if id==66{return "et_release";}
+    if id==67{return "et_terminal";}
+    return "";
 }
 pub fn primitive_abi_head(id:u64)->str16{
     if (id>=16&&id<=34)||(id>=40&&id<=45){return "natk.codrive.";}
@@ -156,7 +198,7 @@ fn host_id(s:&Input,n:SyntaxNode)->u64{
     let rb:Token=next(&s,token_span(rp).end);if symbol(&s,rb)!=93{return 0;}
     let after:Token=next(&s,token_span(rb).end);if symbol(&s,after)==35{return 0;}
     let mut id:u64=1;
-    while id<=47{if word_parts(&s,p.start,p.end,primitive_name_head(id),primitive_name_tail(id)){if ((n.aux&2)!=0)!=primitive_async(id){return 0;}return id;}id=id+1;}
+    while id<=67{if word_parts(&s,p.start,p.end,primitive_name_head(id),primitive_name_tail(id)){if ((n.aux&2)!=0)!=primitive_async(id){return 0;}return id;}id=id+1;}
     return 0;
 }
 fn ty_at(s:&Input,types:&Block,scope:u64,at:u64,limit:u64,reference:bool)->ParsedType{
@@ -350,7 +392,117 @@ fn task_valid(s:&Input,types:&Block,t:&Block,id:u64,pool:u64,op:u64,task:u64,tic
     if prim==47{return count==2&&param(&t,id,0,ticket,0)&&param(&t,id,1,ticket,0)&&task_set_shape(&s,&types,r,ticket);}
     return false;
 }
+// Explicit bounded typed-accountability source mode. IDs 48..67 are
+// checked in a distinct local bitset, never shifted into the legacy mask.
+#[copy]
+struct ScopedRoles{pool:u64,op:u64,scope:u64,offer:u64,receipt:u64,task:u64,ticket:u64}
+pub fn scoped_primitive(id:u64)->bool{return id>=48&&id<=67;}
+fn scoped_group(t:&Block)->bool{
+    let mut i:u64=0;
+    while i<record_count(&t){
+        if record_field(&t,i,0)==1&&scoped_primitive(record_field(&t,i,10)){return true;}i=i+1;
+    }
+    return false;
+}
+fn scoped_role(types:&Block,t:&Block,primitive:u64)->u64{
+    let mut i:u64=0;
+    while i<record_count(&t){
+        if record_field(&t,i,0)==1&&record_field(&t,i,10)==primitive{
+            let result:u64=record_field(&t,i,5);return task_spawn_role(&types,result);
+        }i=i+1;
+    }
+    return 0;
+}
+fn scoped_roles(types:&Block,t:&Block)->ScopedRoles{
+    let pool:u64=scoped_role(&types,&t,48);
+    let op:u64=scoped_role(&types,&t,50);
+    let scope:u64=scoped_role(&types,&t,53);
+    let offer:u64=scoped_role(&types,&t,56);
+    let receipt:u64=scoped_role(&types,&t,58);
+    let task:u64=scoped_role(&types,&t,55);
+    let ticket:u64=scoped_role(&types,&t,61);
+    return ScopedRoles{pool:pool,op:op,scope:scope,offer:offer,receipt:receipt,task:task,ticket:ticket};
+}
+fn scoped_distinct(r:ScopedRoles)->bool{
+    return r.pool!=0&&r.op!=0&&r.scope!=0&&r.offer!=0&&r.receipt!=0&&r.task!=0&&r.ticket!=0
+        &&r.pool!=r.op&&r.pool!=r.scope&&r.pool!=r.offer&&r.pool!=r.receipt&&r.pool!=r.task&&r.pool!=r.ticket
+        &&r.op!=r.scope&&r.op!=r.offer&&r.op!=r.receipt&&r.op!=r.task&&r.op!=r.ticket
+        &&r.scope!=r.offer&&r.scope!=r.receipt&&r.scope!=r.task&&r.scope!=r.ticket
+        &&r.offer!=r.receipt&&r.offer!=r.task&&r.offer!=r.ticket&&r.receipt!=r.task&&r.receipt!=r.ticket&&r.task!=r.ticket;
+}
+fn scoped_sum(types:&Block,ty:u64,n:u64,owned:bool)->bool{
+    return type_kind(&types,ty)==4&&member_count(&types,ty)==n&&type_noncopy(&types,ty)==owned
+        &&try_success(&types,ty)==missing()&&try_residual(&types,ty)==missing();
+}
+fn scoped_variant(s:&Input,types:&Block,ty:u64,ord:u64,payload:u64,tag:str16)->bool{
+    let m:u64=member_at(&types,ty,ord);
+    return m!=0&&member_type(&types,m)==payload&&member_word(&s,&types,m,tag);
+}
+fn scoped_pair(s:&Input,types:&Block,ty:u64,a:u64,b:u64,first:str16,last:str16)->bool{
+    return scoped_sum(&types,ty,2,true)&&scoped_variant(&s,&types,ty,0,a,first)&&scoped_variant(&s,&types,ty,1,b,last);
+}
+fn scoped_take(s:&Input,types:&Block,ty:u64,owner:u64,first:str16)->bool{
+    return scoped_sum(&types,ty,4,true)&&scoped_variant(&s,&types,ty,0,1,first)
+        &&scoped_variant(&s,&types,ty,1,3,"Cancelled")&&scoped_variant(&s,&types,ty,2,3,"HostFailure")
+        &&scoped_variant(&s,&types,ty,3,owner,"Refused");
+}
+fn scoped_transfer(s:&Input,types:&Block,ty:u64,r:ScopedRoles)->bool{
+    if !scoped_sum(&types,ty,2,true)||!scoped_variant(&s,&types,ty,0,r.receipt,"Transferred"){return false;}
+    let m:u64=member_at(&types,ty,1);let product:u64=member_type(&types,m);
+    if !member_word(&s,&types,m,"Refused")||type_kind(&types,product)!=3||!type_noncopy(&types,product)
+        ||member_count(&types,product)!=2||type_lanes(&types,product)!=2{return false;}
+    let a:u64=member_at(&types,product,0);let b:u64=member_at(&types,product,1);
+    return member_type(&types,a)==r.task&&member_type(&types,b)==r.offer;
+}
+fn scoped_valid(s:&Input,types:&Block,t:&Block,id:u64,r:ScopedRoles)->bool{
+    let prim:u64=record_field(&t,id,10);let result:u64=record_field(&t,id,5);let n:u64=record_field(&t,id,7);
+    if prim==48{return n==0&&scoped_pair(&s,&types,result,r.pool,1,"Ok","Err");}
+    if prim==49{return n==1&&param(&t,id,0,r.pool,0)&&scoped_pair(&s,&types,result,3,r.pool,"Closed","Busy");}
+    if prim==50{return n==3&&param(&t,id,0,r.pool,2)&&param(&t,id,1,2,0)&&param(&t,id,2,1,0)&&scoped_pair(&s,&types,result,r.op,1,"Ok","Err");}
+    if prim==51{return n==1&&param(&t,id,0,r.op,2)&&result==3;}
+    if prim==52{return n==1&&param(&t,id,0,r.op,0)&&scoped_take(&s,&types,result,r.op,"Value");}
+    if prim==53{return n==2&&param(&t,id,0,r.pool,2)&&param(&t,id,1,1,0)&&scoped_pair(&s,&types,result,r.scope,1,"Opened","Refused");}
+    if prim==54{return n==1&&param(&t,id,0,r.scope,0)&&scoped_pair(&s,&types,result,3,r.scope,"Closed","Busy");}
+    if prim==55{return n==2&&param(&t,id,0,r.scope,2)&&param(&t,id,1,r.op,0)&&scoped_pair(&s,&types,result,r.task,r.op,"Spawned","Refused");}
+    if prim==56{return n==3&&param(&t,id,0,r.scope,2)&&param(&t,id,1,r.scope,1)&&param(&t,id,2,r.task,1)&&scoped_pair(&s,&types,result,r.offer,1,"Accepted","Refused");}
+    if prim==57{return n==1&&param(&t,id,0,r.offer,0)&&result==3;}
+    if prim==58{return n==3&&param(&t,id,0,r.scope,2)&&param(&t,id,1,r.task,0)&&param(&t,id,2,r.offer,0)&&scoped_transfer(&s,&types,result,r);}
+    if prim==59{return n==2&&param(&t,id,0,r.scope,2)&&param(&t,id,1,r.receipt,0)&&scoped_pair(&s,&types,result,r.task,r.receipt,"Claimed","Refused");}
+    if prim==60||prim==64||prim==65{return n==2&&param(&t,id,0,r.scope,1)&&param(&t,id,1,r.task,2)&&result==2;}
+    if prim==61{return n==2&&param(&t,id,0,r.scope,2)&&param(&t,id,1,r.task,0)&&scoped_pair(&s,&types,result,r.ticket,r.task,"Prepared","Refused");}
+    if prim==62{return n==2&&param(&t,id,0,r.scope,1)&&param(&t,id,1,r.ticket,2)&&scoped_sum(&types,result,3,false)
+        &&scoped_variant(&s,&types,result,0,3,"Pending")&&scoped_variant(&s,&types,result,1,3,"Ready")&&scoped_variant(&s,&types,result,2,3,"Refused");}
+    if prim==63{return n==2&&param(&t,id,0,r.scope,2)&&param(&t,id,1,r.ticket,0)&&scoped_take(&s,&types,result,r.ticket,"Completed");}
+    if prim==66||prim==67{return n==2&&param(&t,id,0,r.scope,1)&&param(&t,id,1,r.ticket,2)&&result==2;}
+    return false;
+}
+fn check_scoped_hosts(s:&Input,types:&Block,t:&mut Block)->SignatureResult{
+    let r:ScopedRoles=scoped_roles(&types,&t);
+    if !scoped_distinct(r){return bad(6,0,0);}
+    let mut mask:u64=0;let mut i:u64=0;let mut count:u64=0;
+    while i<record_count(&t){
+        if record_field(&t,i,0)==1{
+            let prim:u64=record_field(&t,i,10);let a:u64=record_field(&t,i,3);let b:u64=record_field(&t,i,4);
+            if prim!=0{
+                if !scoped_primitive(prim){return bad(5,a,b);}
+                let bit:u64=1<<(prim-48);if (mask&bit)!=0{return bad(5,a,b);}mask=mask|bit;
+                if !scoped_valid(&s,&types,&t,i,r){return bad(6,a,b);}
+                if !change(&mut t,i,11,count){return bad(7,a,b);}count=count+1;
+            }else if (record_field(&t,i,6)&2)!=0{return bad(6,a,b);}
+        }i=i+1;
+    }
+    if mask!=1048575{return bad(5,0,0);}
+    i=0;
+    while i<record_count(&t){
+        if record_field(&t,i,0)==1&&record_field(&t,i,10)==0{
+            let a:u64=record_field(&t,i,3);let b:u64=record_field(&t,i,4);
+            if !change(&mut t,i,11,count){return bad(7,a,b);}count=count+1;
+        }i=i+1;
+    }
+    return ok(count);
+}
 fn check_hosts(s:&Input,types:&Block,t:&mut Block)->SignatureResult{
+    if scoped_group(&t){return check_scoped_hosts(&s,&types,&mut t);}
     let mut mask:u64=0;let mut inp:u64=0;let mut provider:u64=0;let mut block:u64=0;let mut publication:u64=0;
     let mut pool:u64=0;let mut op:u64=0;let mut pair_role:u64=0;let mut winner:u64=0;let mut completion:u64=0;let mut task:u64=0;let mut ticket:u64=0;let mut acquisition:u64=0;
     let mut i:u64=0;let mut count:u64=0;
@@ -432,6 +584,13 @@ fn check_hosts(s:&Input,types:&Block,t:&mut Block)->SignatureResult{
 // Run only on the compiler's complete validated registry from collect.
 // Validated actual opaque role identities, never source type spellings.
 pub fn classify_task_layout(types:&mut Block,t:&Block)->SignatureResult{
+    if scoped_group(&t){
+        let r:ScopedRoles=scoped_roles(&types,&t);
+        if !scoped_distinct(r){return bad(6,0,0);}
+        // Same structural five-root fixed point, no nominal-name privilege.
+        let result:LayoutResult=derive_task_obligations_full(&mut types,r.op,r.scope,r.receipt,r.task,r.ticket);
+        if result.code!=0{return bad(6,result.start,result.end);}return ok(0);
+    }
     let mut op:u64=0;let mut pair_role:u64=0;let mut winner:u64=0;let mut task:u64=0;let mut ticket:u64=0;
     let mut codrive:bool=false;let mut i:u64=0;
     while i<record_count(&t){
@@ -496,7 +655,7 @@ pub fn collect(s:&Input,symbols:&Block,types:&Block,t:&mut Block)->SignatureResu
                 let prim:u64=record_field(&t,row,10);let asynchronous:bool=(record_field(&t,row,6)&2)!=0;
                 if set_mode{
                     if (asynchronous&&prim==0&&row!=main)||(prim!=0&&!(prim>=16&&prim<=34)&&!(prim>=40&&prim<=45)&&prim!=47){return bad(6,record_field(&t,row,3),record_field(&t,row,4));}
-                }else if asynchronous||(prim!=0&&(prim<16||prim>34)){return bad(6,record_field(&t,row,3),record_field(&t,row,4));}
+                }else if asynchronous||(prim!=0&&(prim<16||prim>34)&&!scoped_primitive(prim)){return bad(6,record_field(&t,row,3),record_field(&t,row,4));}
             }
             row=row+1;
         }

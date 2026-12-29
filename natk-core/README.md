@@ -4282,3 +4282,22 @@ settlement. Final physical prefix1 + actual reason tag reconstruction
 four checked ops, exact scope graph authority and evidence (not fake
 no_suspend). Native typed scope parity, arbitrary groups and generic
 TaskHandle<T> still separate.
+
+### Native ordinary typed accountable source scope (R49d1)
+
+The actual Natk-written compiler supports the corresponding ordinary
+`std::task::test_scope` library and exact typed20 host group. Independent
+source role IDs48..67 use separate bounded20 mask before any legacy mask
+shift. Seven distinct actual nominal acquisition roles, exact tag/field/
+reference contracts, five structural MustSettle roots; no spelling
+heuristic or implicit ownership transfer. Existing source borrow return
+lanes physically exact order. Native emitter and separate independent
+exact typed scalar-byte verifier (mandatory complete20, actual names,
+signatures and sole scalar entry/profile) before publication. Actual
+stage1-produced source artifacts execute dedicated typed runtime, true
+transfer/Ready/Pending/cancel/reap, valid wrong scope/pending actual
+residual, revoked issued Offer exact owned pair disposal, renamed
+structural-role module actual execution and exact owner diagnostics.
+Malformed independent byte group/name/signature/entry mutations reject.
+No native async authority introduced in this slice; native protected
+scope graph and generic TaskHandle<T> remain separate.
