@@ -1,0 +1,441 @@
+use natk_core::{
+    MAX_INPUT_BYTES, MAX_STORAGE_WORDS, OptimizationEvidence, OptimizationStatus, STANDARD_MODULES,
+    SourceModule, Value, compile_wasi_p1_with_modules, compile_wasi_p2_with_modules,
+    compile_wasi_p3_with_modules, compile_with_modules, execute,
+    execute_with_artifact_and_diagnostics, execute_with_directory, execute_with_input,
+    execute_with_input_and_storage, execute_with_storage,
+};
+use std::{
+    env,
+    ffi::OsString,
+    fs,
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{Arc, atomic::AtomicBool},
+};
+
+const USAGE: &str = "Usage: natk run <source.nk> [--target core-memoryless|wasi-p1|wasi-p2|wasi-p3] [--dir <directory>] [--module <path> <file.nk>]... [--optimization-report] [--fuel <limit>] [--emit-wasm <new-file>] [--input-file <file>] [--arena-words <budget>] [--output-file <new-file>]";
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Target {
+    #[default]
+    Core,
+    P1,
+    P2,
+    P3,
+}
+
+type Failure = (i32, String);
+type RunResult<T> = Result<T, Failure>;
+fn usage(message: impl Into<String>) -> Failure {
+    (2, message.into())
+}
+fn failure(message: impl Into<String>) -> Failure {
+    (1, message.into())
+}
+
+struct Options {
+    source: PathBuf,
+    target: Target,
+    dir: Option<PathBuf>,
+    modules: Vec<(String, PathBuf)>,
+    report: bool,
+    fuel: Option<u64>,
+    emit: Option<PathBuf>,
+    input: Option<PathBuf>,
+    arena: Option<usize>,
+    output: Option<PathBuf>,
+}
+fn value(args: &mut impl Iterator<Item = OsString>, flag: &str) -> RunResult<OsString> {
+    args.next()
+        .ok_or_else(|| usage(format!("{flag} requires a value")))
+}
+fn set_once<T>(slot: &mut Option<T>, val: T, flag: &str) -> RunResult<()> {
+    if slot.is_some() {
+        return Err(usage(format!("duplicate option {flag}")));
+    }
+    *slot = Some(val);
+    Ok(())
+}
+fn parse(mut args: impl Iterator<Item = OsString>) -> RunResult<Options> {
+    let source = value(&mut args, "run")?;
+    if source.to_string_lossy().starts_with('-') {
+        return Err(usage("run requires an explicit source path"));
+    }
+    let mut opts = Options {
+        source: source.into(),
+        target: Target::Core,
+        dir: None,
+        modules: Vec::new(),
+        report: false,
+        fuel: None,
+        emit: None,
+        input: None,
+        arena: None,
+        output: None,
+    };
+    let mut target = None;
+    while let Some(flag) = args.next() {
+        let f = flag.to_str().ok_or_else(|| usage("option must be UTF-8"))?;
+        match f {
+            "--target" => {
+                let t = match value(&mut args, f)?.to_str() {
+                    Some("core-memoryless") => Target::Core,
+                    Some("wasi-p1") => Target::P1,
+                    Some("wasi-p2") => Target::P2,
+                    Some("wasi-p3") => Target::P3,
+                    _ => return Err(usage("unsupported target")),
+                };
+                set_once(&mut target, t, f)?;
+            }
+            "--dir" => set_once(&mut opts.dir, value(&mut args, f)?.into(), f)?,
+            "--emit-wasm" => set_once(&mut opts.emit, value(&mut args, f)?.into(), f)?,
+            "--input-file" => set_once(&mut opts.input, value(&mut args, f)?.into(), f)?,
+            "--output-file" => set_once(&mut opts.output, value(&mut args, f)?.into(), f)?,
+            "--arena-words" => {
+                let n = value(&mut args, f)?
+                    .to_str()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .filter(|v| *v <= MAX_STORAGE_WORDS)
+                    .ok_or_else(|| {
+                        usage(format!("{f} requires a budget <= {MAX_STORAGE_WORDS}"))
+                    })?;
+                set_once(&mut opts.arena, n, f)?;
+            }
+            "--fuel" => {
+                let n = value(&mut args, f)?
+                    .to_str()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .filter(|v| *v > 0)
+                    .ok_or_else(|| usage("--fuel requires a positive integer"))?;
+                set_once(&mut opts.fuel, n, f)?;
+            }
+            "--module" => {
+                let name = value(&mut args, f)?
+                    .into_string()
+                    .map_err(|_| usage("module name must be UTF-8"))?;
+                let file = PathBuf::from(value(&mut args, f)?);
+                if opts.modules.iter().any(|(existing, _)| existing == &name) {
+                    return Err(usage(format!("duplicate module {name}")));
+                }
+                opts.modules.push((name, file));
+            }
+            "--optimization-report" if !opts.report => opts.report = true,
+            "--" => {
+                return Err(usage(
+                    "Guest arguments are not supported by the current Natk ABI",
+                ));
+            }
+            _ => return Err(usage(format!("unknown or duplicate option {f}"))),
+        }
+    }
+    opts.target = target.unwrap_or_default();
+    if (opts.target != Target::Core || opts.dir.is_some())
+        && (opts.input.is_some() || opts.arena.is_some() || opts.output.is_some())
+    {
+        return Err(usage(
+            "explicit input/storage/output backing is only available for the Core target, without --dir",
+        ));
+    }
+    if opts.output.is_some() && opts.arena.is_none() {
+        return Err(usage(
+            "--output-file requires an explicit --arena-words budget",
+        ));
+    }
+    if let Some(dir) = &mut opts.dir {
+        *dir = dir
+            .canonicalize()
+            .map_err(|e| usage(format!("Cannot authorize directory {dir:?}: {e}")))?;
+        if !dir.is_dir() {
+            return Err(usage(format!("Not a directory: {dir:?}")));
+        }
+        if opts.target != Target::Core && dir.to_string_lossy().contains("::") {
+            return Err(usage(
+                "WASI --dir cannot contain the runtime's :: guest-path separator",
+            ));
+        }
+    }
+    Ok(opts)
+}
+fn compile_error(errors: Vec<natk_core::Diagnostic>) -> Failure {
+    failure(
+        errors
+            .into_iter()
+            .map(|e| {
+                format!(
+                    "{:?}:{}..{}: {}",
+                    e.phase, e.span.start, e.span.end, e.message
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+}
+fn report(reports: &[OptimizationEvidence], verbose: bool) {
+    for e in reports {
+        if !verbose && e.status == OptimizationStatus::Verified {
+            continue;
+        }
+        let level = if e.status == OptimizationStatus::Verified {
+            "verified"
+        } else {
+            "warning"
+        };
+        eprintln!(
+            "optimization {level}: {} {:?} in {} [{}] (annotation {}..{}, scope {}..{}, Wasm function {:?}, bytes {:?}, module-wide {}){}",
+            e.property,
+            e.status,
+            e.function,
+            e.target,
+            e.source_span.start,
+            e.source_span.end,
+            e.scope_span.start,
+            e.scope_span.end,
+            e.function_index,
+            e.byte_ranges,
+            e.module_wide_proof,
+            e.witness
+                .as_ref()
+                .map(|w| format!(": {w}"))
+                .unwrap_or_default()
+        );
+    }
+}
+fn emit(path: &Path, bytes: &[u8]) -> RunResult<()> {
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .and_then(|mut f| f.write_all(bytes))
+        .map_err(|e| failure(format!("Cannot create {path:?}: {e}")))
+}
+fn maybe_emit(opts: &Options, wasm: &[u8]) -> RunResult<()> {
+    if let Some(path) = &opts.emit {
+        emit(path, wasm)?;
+    }
+    Ok(())
+}
+fn run_wasi(wasm: &[u8], opts: &Options) -> RunResult<i32> {
+    maybe_emit(opts, wasm)?;
+    let temporary = tempfile::Builder::new()
+        .prefix("natk-run-")
+        .tempdir()
+        .map_err(|e| failure(format!("Cannot create temporary execution directory: {e}")))?;
+    let path = temporary.path().join("run.wasm");
+    emit(&path, wasm)?;
+    let mut cmd = Command::new("wasmtime");
+    cmd.arg("run");
+    if let Some(dir) = &opts.dir {
+        cmd.arg("--dir").arg(dir);
+    }
+    if let Some(fuel) = opts.fuel {
+        cmd.arg("-W").arg(format!("fuel={fuel}"));
+    }
+    let status = cmd.arg(path).status().map_err(|e| {
+        failure(format!(
+            "Cannot launch wasmtime (install a runtime supporting the selected WASI target): {e}"
+        ))
+    })?;
+    Ok(status.code().unwrap_or(1))
+}
+fn imports_test_host(wasm: &[u8]) -> RunResult<bool> {
+    use wasmparser::{Parser, Payload};
+    for payload in Parser::new(0).parse_all(wasm) {
+        if let Payload::ImportSection(imports) =
+            payload.map_err(|e| failure(format!("Invalid compiler artifact: {e}")))?
+        {
+            for import in imports.into_imports() {
+                let import =
+                    import.map_err(|e| failure(format!("Invalid compiler import: {e}")))?;
+                if import.module.starts_with("natk.test.") {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+fn run(opts: Options) -> RunResult<i32> {
+    let source = fs::read_to_string(&opts.source)
+        .map_err(|e| failure(format!("Cannot read {:?}: {e}", opts.source)))?;
+    let modules = opts
+        .modules
+        .iter()
+        .map(|(name, p)| {
+            fs::read_to_string(p)
+                .map(|s| (name, s))
+                .map_err(|e| failure(format!("Cannot read module {p:?}: {e}")))
+        })
+        .collect::<RunResult<Vec<_>>>()?;
+    let mut registry = STANDARD_MODULES.to_vec();
+    registry.extend(modules.iter().map(|(name, src)| SourceModule {
+        path: name,
+        source: src,
+    }));
+    match opts.target {
+        Target::P1 | Target::P2 => {
+            let a = if opts.target == Target::P1 {
+                compile_wasi_p1_with_modules(&source, &registry)
+            } else {
+                compile_wasi_p2_with_modules(&source, &registry)
+            }
+            .map_err(compile_error)?;
+            report(a.optimization_report(), opts.report);
+            return run_wasi(a.wasm(), &opts);
+        }
+        Target::P3 => {
+            let a = compile_wasi_p3_with_modules(&source, &registry).map_err(compile_error)?;
+            report(a.optimization_report(), opts.report);
+            return run_wasi(a.wasm(), &opts);
+        }
+        Target::Core => {}
+    }
+    let a = compile_with_modules(&source, &registry).map_err(compile_error)?;
+    report(a.optimization_report(), opts.report);
+    if a.requires_codrive_test() || imports_test_host(a.wasm())? {
+        return Err(usage("test host imports are not supported by natk run"));
+    }
+    if a.requires_input() != opts.input.is_some()
+        || a.requires_storage() != opts.arena.is_some()
+        || a.requires_artifact_output() != opts.output.is_some()
+    {
+        return Err(usage(
+            "explicit input/storage/output authorizations must match the artifact",
+        ));
+    }
+    if a.is_file_output() != opts.dir.is_some() {
+        return Err(usage(
+            "explicit --dir authorization must match the artifact",
+        ));
+    }
+    let authorized_bytes = if let Some(p) = &opts.input {
+        let mut bytes = Vec::new();
+        fs::File::open(p)
+            .and_then(|f| f.take(MAX_INPUT_BYTES as u64 + 1).read_to_end(&mut bytes))
+            .map_err(|e| failure(format!("Cannot read authorized input {p:?}: {e}")))?;
+        if bytes.len() > MAX_INPUT_BYTES {
+            return Err(failure("authorized input exceeds 64 MiB bound"));
+        }
+        Some(bytes)
+    } else {
+        None
+    };
+    maybe_emit(&opts, a.wasm())?;
+    let result = if let Some(path) = &opts.output {
+        execute_with_artifact_and_diagnostics(
+            &a,
+            opts.fuel.unwrap_or(100_000_000),
+            authorized_bytes,
+            opts.arena.expect("validated budget"),
+        )
+        .and_then(|(value, publication, diagnostics)| {
+            if let Some(diagnostics) = diagnostics {
+                for row in diagnostics.rows() {
+                    let status = if row.status == 106 {
+                        "retained"
+                    } else {
+                        "unproved"
+                    };
+                    eprintln!(
+                        "warning: optimization expectation {} {status} at source bytes {}..{}",
+                        row.property_name(),
+                        row.start,
+                        row.end
+                    );
+                }
+            }
+            let publication = publication.ok_or_else(|| {
+                format!("source did not publish an artifact (entry returned {value:?})")
+            })?;
+            let mut output = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .map_err(|e| format!("Cannot create authorized artifact {path:?}: {e}"))?;
+            publication
+                .write_to(&mut output)
+                .and_then(|_| output.sync_all())
+                .map_err(|e| format!("Artifact output failed at {path:?}: {e}"))?;
+            Ok(value)
+        })
+    } else {
+        let budget = opts
+            .fuel
+            .unwrap_or(if authorized_bytes.is_some() || opts.arena.is_some() {
+                100_000_000
+            } else {
+                1_000_000
+            });
+        match (authorized_bytes, opts.arena, &opts.dir) {
+            (Some(bytes), Some(words), None) => {
+                execute_with_input_and_storage(&a, budget, bytes, words)
+            }
+            (Some(bytes), None, None) => execute_with_input(&a, budget, bytes),
+            (None, Some(words), None) => execute_with_storage(&a, budget, words),
+            (None, None, Some(dir)) => {
+                execute_with_directory(&a, budget, dir, Arc::new(AtomicBool::new(false)))
+                    .map(|(v, _)| v)
+            }
+            (None, None, None) => execute(&a, budget),
+            _ => Err("unsupported combined backing/output target".into()),
+        }
+    }
+    .map_err(|e| failure(format!("Execution failed: {e}")))?;
+    match result {
+        Value::U64(n) => println!("{n}"),
+        Value::Bool(b) => println!("{b}"),
+        Value::Str16 { bytes, len } => println!(
+            "{}",
+            std::str::from_utf8(&bytes[..len as usize]).expect("validated UTF-8")
+        ),
+        Value::Enum { tag, payload } => {
+            if let Some(success) = a.stdout_success_tag() {
+                if tag == success && payload == 0 {
+                    return Ok(0);
+                }
+                return Err(failure(format!(
+                    "I/O error kind={}, written={}",
+                    payload >> 32,
+                    payload & 0xffffffff
+                )));
+            }
+            println!("enum({tag}, {payload})");
+        }
+        Value::EnumWide { tag, payload, len } => {
+            println!("enum({tag}, {:?})", &payload[..len as usize])
+        }
+        Value::Product { fields, len } => println!("{:?}", &fields[..len as usize]),
+        Value::Unit => {}
+    }
+    Ok(0)
+}
+
+fn main() {
+    let mut args = env::args_os().skip(1);
+    let result = match args.next().as_deref().and_then(|s| s.to_str()) {
+        Some("run") => match args.next() {
+            Some(arg) if arg == "--help" || arg == "-h" => {
+                println!("{USAGE}");
+                Ok(0)
+            }
+            Some(arg) => parse(std::iter::once(arg).chain(args)).and_then(run),
+            None => Err(usage("run requires a source file")),
+        },
+        Some("--help" | "-h") => {
+            println!("{USAGE}");
+            Ok(0)
+        }
+        _ => Err(usage("expected run subcommand")),
+    };
+    match result {
+        Ok(code) => std::process::exit(code),
+        Err((code, message)) => {
+            eprintln!("{message}");
+            if code == 2 {
+                eprintln!("{USAGE}");
+            }
+            std::process::exit(code);
+        }
+    }
+}

@@ -1,0 +1,43 @@
+# Natk command line
+
+The standalone driver currently provides the `run` subcommand. Build or install
+it directly from this package (no generated workspace is needed):
+
+```sh
+cargo build --locked --release --manifest-path natk-cli/Cargo.toml
+cargo install --locked --path natk-cli
+natk run hello.nk
+natk run hello.nk --target wasi-p3
+natk run read.nk --target wasi-p3 --dir ./data
+```
+
+The default target is `core-memoryless`; the driver compiles the source with
+`natk-core` and executes that artifact using its Core runner. Pure scalar
+results are printed, while an I/O program writes its own output. WASI P1, P2
+and P3 emit their corresponding command artifact and invoke an installed
+`wasmtime run` using an ephemeral private file. Wasmtime must support the
+requested target; the driver will not substitute another ABI. WASI execution
+inherits stdout, stderr and exit status.
+
+`run` does not discover a project, create a manifest, write a lockfile or
+create a project target directory. Input, storage and filesystem access
+require explicit options as supported by the selected target. No test-host
+or simulated Co-Drive interfaces are exposed.
+
+| Option | Meaning |
+|---|---|
+| `--target core-memoryless\|wasi-p1\|wasi-p2\|wasi-p3` | Select compiler/runtime target |
+| `--dir DIRECTORY` | Authorize a directory; Core file output or WASI preopen |
+| `--module PATH FILE` | Add an explicitly named source module |
+| `--optimization-report` | Print verified optimization evidence as well as warnings |
+| `--fuel LIMIT` | Positive execution fuel limit |
+| `--emit-wasm FILE` | Also retain the compiled artifact in a new file |
+| `--input-file FILE` | Core only: authorize bounded input backing |
+| `--arena-words BUDGET` | Core only: explicit storage budget |
+| `--output-file FILE` | Core only: authorize artifact publication to a new file |
+
+The Core input/storage/publication options must match the compiled artifact's
+requirements and cannot be combined with `--dir`. Existing output files are
+never overwritten. Options after `--` (guest arguments) are presently rejected
+because the current Natk entry ABI has no guest-argument contract. The
+standalone CLI does not introduce one.
