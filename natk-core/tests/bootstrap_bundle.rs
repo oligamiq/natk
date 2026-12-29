@@ -13472,6 +13472,19 @@ fn nominal_constant_tail_dispatch_removes_only_dead_control_and_checks_all_arms(
     r35_reject(&c, &invalid, &[], None);
 }
 
+// The default tests compile the checkout's real native compiler source.
+// An explicitly supplied native compiler artifact also permits the exact
+// same source/host assertions against a verified self-hosted Stage3.
+fn r50_native_test_compiler() -> Artifact {
+    if let Some(path) = std::env::var_os("NATK_R50_NATIVE_TEST_COMPILER") {
+        let bytes = std::fs::read(&path).expect("explicit native compiler test artifact");
+        eprintln!("R50 actual explicit native compiler bytes: {}", bytes.len());
+        natk_core::load_bootstrap_artifact(bytes).expect("verified native compiler test artifact")
+    } else {
+        compiler()
+    }
+}
+
 fn r50_native_variable_scope_main(n: usize) -> String {
     let mut main = format!(
         "async fn main()->u64{{let mut p:TestPool=get_pool();let mut s:TaskScope=get_scope(&mut p,{});",
@@ -13498,7 +13511,7 @@ fn r50_native_variable_scope_main(n: usize) -> String {
 fn native_r50_variable_scope_source_and_exact_frame() {
     use natk_core::codrive::TaskSetParentEvent::{ReleaseAll, Stop};
     use wasmparser::ValType as V;
-    let c = compiler();
+    let c = r50_native_test_compiler();
     for n in [0, 1, 3, 5] {
         let a = r49d2_build(&c, &r50_native_variable_scope_main(n));
         r49d2_shape(&a, &vec![V::I64; n + 1]);
@@ -13568,7 +13581,7 @@ const R50_NATIVE_CAPACITY_RETRY: &str = r#"fn main()->u64{let mut p:TestPool=get
 #[test]
 fn native_r50_variable_scope_mailbox_and_capacity_artifact_shapes() {
     use wasmparser::ValType as V;
-    let c = compiler();
+    let c = r50_native_test_compiler();
     let parent = r49d2_build(&c, R50_NATIVE_MAILBOX);
     r49d2_shape(&parent, &[V::I64; 8]);
     let check = r49d1_publish(
@@ -13586,4 +13599,132 @@ fn native_r50_variable_scope_mailbox_and_capacity_artifact_shapes() {
         &r49d1_modules(R49D1_SCOPE),
     );
     assert!(!retry.wasm().is_empty());
+}
+
+#[test]
+fn native_r50_variable_scope_real_configured_runtime_complete_members() {
+    use natk_core::{
+        TypedScopeCapacity,
+        codrive::TaskSetParentEvent::{ReleaseAll, Stop},
+        execute_with_codrive_typed_accountable_parent_events_configured,
+        execute_with_codrive_typed_accountable_scope_configured,
+    };
+    use wasmparser::ValType as V;
+    let c = r50_native_test_compiler();
+    let capacity = TypedScopeCapacity {
+        owners: 6,
+        workers: 6,
+        scopes: 2,
+        offers: 1,
+    };
+    for n in [0usize, 1, 3, 5] {
+        let a = r49d2_build(&c, &r50_native_variable_scope_main(n));
+        r49d2_shape(&a, &vec![V::I64; n + 1]);
+        let n = n as u64;
+        for event in [ReleaseAll, Stop] {
+            let stopped = event == Stop && n != 0;
+            let expected = 7 + if stopped {
+                10000 + 1110 * n
+            } else {
+                1010 * n + n * (n + 1) / 2
+            };
+            let (v, r) = execute_with_codrive_typed_accountable_parent_events_configured(
+                &a,
+                5_000_000,
+                capacity,
+                [event],
+            )
+            .unwrap();
+            assert_eq!(v, Value::U64(expected));
+            assert_eq!(
+                (
+                    r.workers_started,
+                    r.registrations,
+                    r.parent_stop_requests,
+                    r.parent_terminal_acks,
+                    r.stop_requests,
+                    r.resumes,
+                    r.settled,
+                    r.guest_start_returns,
+                    r.guest_resume_calls
+                ),
+                (
+                    n,
+                    u64::from(n != 0),
+                    u64::from(stopped),
+                    u64::from(stopped),
+                    if stopped { n } else { 0 },
+                    n,
+                    n,
+                    1,
+                    1
+                )
+            );
+        }
+        assert!(natk_core::execute_with_codrive_typed_accountable_scope(&a, 5_000_000).is_err());
+    }
+    let a = r49d2_build(&c, R50_NATIVE_MAILBOX);
+    r49d2_shape(&a, &[V::I64; 8]);
+    for (event, expected, parent, stops) in [(Stop, 15587, 1, 4), (ReleaseAll, 5289, 0, 0)] {
+        let (v, r) = execute_with_codrive_typed_accountable_parent_events_configured(
+            &a,
+            5_000_000,
+            TypedScopeCapacity {
+                owners: 6,
+                workers: 5,
+                scopes: 2,
+                offers: 1,
+            },
+            [event],
+        )
+        .unwrap();
+        assert_eq!(v, Value::U64(expected));
+        assert_eq!(
+            (
+                r.workers_started,
+                r.registrations,
+                r.parent_stop_requests,
+                r.parent_terminal_acks,
+                r.stop_requests,
+                r.resumes,
+                r.settled
+            ),
+            (5, 1, parent, parent, stops, 5, 5)
+        );
+    }
+    let cap = TypedScopeCapacity {
+        owners: 3,
+        workers: 1,
+        scopes: 1,
+        offers: 0,
+    };
+    let a = r49d1_publish(
+        &c,
+        &r49d1_source(R50_NATIVE_CAPACITY_CHECK),
+        &r49d1_modules(R49D1_SCOPE),
+    );
+    let (v, r) =
+        execute_with_codrive_typed_accountable_scope_configured(&a, 2_000_000, cap).unwrap();
+    assert_eq!((v, r.workers_started), (Value::U64(42), 0));
+    let (v, r) = r49d1_run(&a);
+    assert_eq!((v, r.workers_started), (Value::U64(7), 0));
+    let (v, r) = execute_with_codrive_typed_accountable_scope_configured(
+        &a,
+        2_000_000,
+        TypedScopeCapacity { owners: 2, ..cap },
+    )
+    .unwrap();
+    assert_eq!((v, r.workers_started), (Value::U64(7), 0));
+    let a = r49d1_publish(
+        &c,
+        &r49d1_source(R50_NATIVE_CAPACITY_RETRY),
+        &r49d1_modules(R49D1_SCOPE),
+    );
+    let (v, r) =
+        execute_with_codrive_typed_accountable_scope_configured(&a, 3_000_000, cap).unwrap();
+    assert_eq!(v, Value::U64(113));
+    assert_eq!(
+        (r.workers_started, r.stop_requests, r.resumes, r.settled),
+        (2, 0, 2, 2)
+    );
 }

@@ -4403,9 +4403,10 @@ Existing native bootstrap typed scope registry/ownership/graph is present.
 Independent execution of seven actual native Stage3-produced artifacts
 under the same configured host gives the same results and exact ownership
 reports for these bounded fixtures; no new native registry code required.
-Durable native fixture tests are a separate follow-up. No generic
-declaration grammar, unbounded guest dynamic scope or universal executor
-claim.
+Durable native fixture tests exercise the same source/host assertions
+against the freshly compiled native compiler and an explicitly supplied
+verified Stage3 test artifact. No generic declaration grammar, unbounded
+guest dynamic scope or universal executor claim.
 
 ### Stage0 final pure direct-call compaction (R51a)
 
