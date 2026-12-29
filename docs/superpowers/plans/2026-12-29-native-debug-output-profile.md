@@ -84,3 +84,36 @@ proof outcomes. No Stage0 fallback was used for those final profile tests.
 - Core final independent ABI verifier reidentifies exact ready/pending terminal shape and actual instruction ranges for source-proven root and policy. Ready empty stdout does not invoke policy at runtime. Root no_suspend actual pending = Retained106, actual ready = Verified/no warning; policy exact no-call body no_suspend Verified. Retained computation/branch/call use actual decoded operator facts, policy absence proven in exact physical body. Root opaque host effects not inferred absent; allocation/check facts and unmapped scopes remain Unknown107. WASI adapter proof currently all Unknown. Whole function expect publishes actual ordered diagnostic rows with exact original source range; hard unknown/retained rejects before artifact or warning publication. Statement proof scopes still explicitly unsupported. No syntax changes or artifact metadata.
 - Native actual GREEN PID3494042: pending root mixed allocation/suspend warnings, actual output and no-attr bytes unchanged; empty Ready hard/expect no_suspend success and zero pending; policy tail 1+1 Release hard computation passes and Debug retained/hard rejects, actual identical partial-error payload/output; fused helper Unknown warn/publish and hard reject; P1–P3 root advisory Unknown publishes unchanged valid bytes, hard Unknown rejects; unsupported statement rejection. Scoped 35 green (I/O11 + branch14 + existing diagnostic scopes7 + CoDrive root3), 2 preexisting Wasmtime CLI tests ignored, strict Clippy/fmt/diff PID3495447.
 - Native fresh source999972B SHA256 4d1957328f2c100563a9a7c52373360025b971b229909b37651ab471bd769895; stage1/2/3 each511575B SHA256 e30a1a53589e64cee2096b6eb1b00c1601f32b21d1192d01f39c9cff6adb6977 validate/cmp PID3498524. All previous actual release byte fixtures, actual stdout/file output and debug differences unchanged. Stage3 real stdout advisory artifacts identical to no-attribute Release375B/Debug402B; actual CLI warns async_suspend retained and allocation unproved with exact source span92..122 (Release),90..120 (Debug). Wrapper's initial grep used source aliases instead of canonical display names, so resumed only remaining smoke on already verified stage3 PID3514130; actual hard rejection no publication and ready empty no warning/output both profiles. FP_DONE at /mnt/xubuntu-extra/natk-native-profile-fp.OrAOCP, no compiler rerun. Native WASI Debug and other async/backing Debug remain unsupported.
+
+## Combined native Core I/O profiles and diagnostic verification
+
+Integrated the independently verified Core terminal I/O profile and I/O
+final-artifact diagnostic changes on the combined core/CLI/tooling/native
+profile base. Added an actual compiler source test rejecting mixed I/O
+and CoDrive authority registries before artifact publication in both Core
+profiles and all three existing WASI targets (status155). The standalone
+I/O positive remains valid in both Core profiles. This keeps the explicit
+host capability boundary independently tested and does not infer effects
+from generic primitive IDs. The root/policy distinction, actual Ready or
+Pending terminal evidence, advisory publication and hard failure atomicity
+are unchanged. WASI effects remain Unknown at this milestone.
+
+Actual combined regression: 249 Rust tests, zero failed or ignored,
+including all 14 native I/O tests and the real stock Wasmtime P1/P2/P3
+command tests usually marked ignored; broad proof/expect/CoDrive/task
+regressions plus actual CLI and tooling tests. All 11 test/check commands
+exit zero, including three strict all-target Clippy and three fmt checks
+(PID3517879). The 27-unit exact native bundle is 1,028,504 bytes,
+SHA-256 `2bcca4442d8d7d41554c9cc6c24d63be313a779369394001c78b8810abc2d80a`.
+Stage1/Stage2/Stage3 are each 526,771 bytes, SHA-256
+`a0b260144b448df7e1f970c8bdaea40496dbe8f92f0e0e1b58f27cdd8a633453`,
+validate and compare byte-identically; 222 normal sample and 111 rejection
+checks passed (PID3518307). All 14 I/O tests also pass using the actual
+Stage3 compiler rather than the Stage0 fallback, including the two stock
+runtime tests, with the test source restored byte-identically afterwards
+(PID3554017). Fixedpoint evidence:
+`/mnt/xubuntu-extra/natk-native-io-profile-integrated-fixedpoint-20261230`;
+actual Stage3 I/O test log: `/mnt/xubuntu-extra/natk-native-io-stage3-tests.Sv2eew/stage3.log`.
+Native WASI Debug, arbitrary backed/multi-stage async Debug and additional
+source scopes remain unsupported here; verified P1 Debug is a separate
+follow-up candidate, not claimed by this milestone.

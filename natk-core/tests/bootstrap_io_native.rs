@@ -1043,3 +1043,56 @@ fn native_core_io_actual_root_and_policy_proofs_and_warnings() {
         assert!(b.is_none() && rows.is_empty());
     }
 }
+
+#[test]
+fn native_io_and_codrive_authority_registries_cannot_mix() {
+    let compiler = native_compiler();
+    let mut modules = stdio_modules(false);
+    modules.extend(
+        STANDARD_MODULES
+            .iter()
+            .copied()
+            .filter(|m| m.path == "std::task::test"),
+    );
+    modules.push(SourceModule {
+        path: "std::task::test_op_async",
+        source: include_str!("../../library/std/task/test_op_async.nk"),
+    });
+    assert_eq!(
+        modules
+            .iter()
+            .filter(|m| m.path.starts_with("std::task::"))
+            .count(),
+        2
+    );
+    // Actual distinct authority declarations are explicitly present even
+    // though their operation is not invoked by this ordinary I/O root.
+    let source = format!("use std::task::test::open;{HELLO}");
+    for target in [
+        "@core-release",
+        "@core-debug",
+        "@wasi-p1",
+        "@wasi-p2",
+        "@wasi-p3",
+    ] {
+        let (status, publication) = compile_native_target(compiler, &source, &modules, target);
+        let Value::U64(code) = status else {
+            panic!("invalid status");
+        };
+        assert_eq!(
+            code & 1023,
+            155,
+            "mixed registry must fail in host signature validation: {target} {code}"
+        );
+        assert!(publication.is_none());
+    }
+    // No unrelated authority declaration: exact same supported I/O root
+    // remains compilable in both actual Core profile routes.
+    for target in ["@core-release", "@core-debug"] {
+        let (status, bytes) = compile_native_target(compiler, HELLO, &stdio_modules(false), target);
+        assert_eq!(status, Value::U64(0));
+        wasmparser::Validator::new()
+            .validate_all(&bytes.unwrap())
+            .unwrap();
+    }
+}
