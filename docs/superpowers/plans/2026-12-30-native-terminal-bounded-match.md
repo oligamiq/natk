@@ -29,3 +29,41 @@
 - [x] GREEN: `emit_prepared_codrive_multi` and `emit_multi_graph_header` in `bootstrap/bundle_codegen.nk` count 3..8; exact root/marker/resume types, relocation by count-1, partitions, explicit bounds. No scratch survives actual output.
 - [x] GREEN: `codrive_multi_graph_wasm` in `bootstrap/artifact_verify.nk`: derive actual marker count 3..8 from import names, verify ordered contiguous suffix imports, exact type shapes, all resume exports, root-only terminal marker calls exactly once, no other calls to stages.
 - [x] Verify actual artifact parity/negatives and prior one/two/three tests, strict and three-generation fixed point. Commit only verified scope.
+
+## Integrated bounded 1..8 native alternatives and Rust WASI output profiles
+
+Both independently verified source changes cleanly integrated on the
+latest native 3-edge and configured R50 scope base. Independent read-only
+review of the actual combined native code found no blocking defects:
+ordered exact marker/resume types and counts, root-only immediate marker
+Return, no hidden guest state, six-word independent checked arm records,
+caller-provided scratch truncation before final output, exact monotone
+partition bounds and decoded relocation. Prior one/two/three emission
+layouts preserve bytes (stricter ordered native verification of arbitrary
+reordered raw marker imports does not affect emitted artifacts or Rust raw
+loader). Ninth actual alternative rejects rather than silently truncates.
+Protected/named generalized graph and native graph Debug remain separate.
+
+Actual 284 scoped Rust tests passed, zero failed, one existing explicit
+Core file_io ignored, all18 commands exited zero (PID3781630). Tests
+include actual stock Rust WASI profile/authority/runtime, native I/O 21,
+shared Core profile/file/CoDrive/proof, actual bounded choices through 8
+and 9 rejection, malformed eight-edge frame/resume verifier, previous
+nominal/R50/direct/protected/typed-scope parent, CLI/tooling and strict
+all-target Clippy/fmt in all three workspaces. The actual native source
+bundle is 27 units, 1,047,944 bytes SHA-256
+`1b8e7d0aa932bbd259559632adcae9a1c1cf774c2802eafada14799535d3b777`.
+Stage1/Stage2/Stage3 each 537,918 bytes, SHA-256
+`666e504261eef4d7103e70cae2c68813f27ac68543db72aa175c6f6cf860892e`,
+validate/cmp exactly and actual 222 successful sample/111 rejection
+checks. Exact final Stage3 tests 21 I/O +4 nominal +1 eight-edge wrong
+resume/proof +3 configured R50 =29/29, zero fail/ignore, actual same
+explicit compiler bytes. All33 exact generated artifacts validate/cmp:
+12 prior official WASI target/profile file/world, 10 prior official
+one/two/three graph fixtures, and 11 independently verified bounded four
+and eight-edge selections. Actual ninth graph and Debug eight-edge
+reject without artifact (Debug108). Evidence PID3782822 and
+`/mnt/xubuntu-extra/natk-bounded-rust-wasi-integrated-fixedpoint-20261230`,
+`/mnt/xubuntu-extra/natk-bounded-rust-wasi-stage3-tests.8kZ8h9/stage3.log`.
+No change to language memory grammar, runtime host ABI or arbitrary
+executor support is implied by this bounded direct graph expansion.

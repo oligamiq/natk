@@ -14227,7 +14227,7 @@ async fn main()->u64{{
 
 #[test]
 fn native_terminal_nominal_bounded_edges_match_stage0_maximum() {
-    let c = compiler();
+    let c = r52_native_test_compiler();
     for n in 4..=8 {
         let choices = if n == 8 {
             (0..=n).collect::<Vec<_>>()
@@ -14308,7 +14308,7 @@ fn native_terminal_nominal_bounded_edges_match_stage0_maximum() {
 
 #[test]
 fn native_terminal_eight_edges_final_proof_and_wrong_resume_rejection() {
-    let c = compiler();
+    let c = r52_native_test_compiler();
     let source = r54_terminal_edges_source(8, 7);
     let modules = r32_modules(R32_ASYNC);
     let (status, bytes) = output(&c, framed(&source, &modules));

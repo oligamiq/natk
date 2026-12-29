@@ -156,7 +156,8 @@ This is a structured diagnostic view of the actual checked lowering operations
 before final Wasm compaction. It is not a second semantics implementation,
 a source pretty-printer, a full control-flow IR dump, or a promise that each
 recorded checked operation survives optimization. Use `--stage wasm` for the
-actual emitted code. The selected Core output profile also applies to `--stage lowered`.
+actual emitted code. The selected output profile also applies to `--stage lowered`
+for the supported Core and WASI terminal I/O targets.
 
 - Ordinary Core `&` and `&mut` of supported nonCopy enums/resources use the
   owner value's existing typed lanes, plus extra return lanes after the normal
@@ -192,6 +193,9 @@ natk verify ordinary.nk --debug
 natk expand ordinary.nk --wat --debug
 natk expand ordinary.nk --stage lowered --debug
 natk new example --debug
+natk build examples/codes/hello-world.nk --target wasi-p3 --debug
+natk run examples/codes/hello-world.nk --target wasi-p2 --profile debug
+natk expand examples/codes/hello-world.nk --target wasi-p1 --stage lowered --debug
 ```
 
 Debug preserves ordinary Core function bodies, call sites, arithmetic/control
@@ -208,14 +212,17 @@ values in debug instead of release rematerialization (the test host is not
 exposed by this CLI). Conditional Pending also retains actual branch code and
 bounded optional continuation traffic under debug. Direct Co-Drive owned-pair
 stages and bounded terminal nominal matches also support debug (explicit
-authorized test runtime). Other specialized Core async/IO and WASI P1/P2/P3
-debug artifacts are not yet supported and report
-an explicit error rather than silently compiling release.
+authorized test runtime). Bounded terminal I/O on WASI P1, P2 and P3
+also supports real Debug and Release artifacts, including actual typed
+source policy arithmetic/control/local retention in Debug, with unchanged
+mandatory ownership and standard adapter protocol. Unsupported specialized
+Core async/terminal I/O and other WASI source shapes still fail explicitly
+rather than silently compiling Release.
 
 A local project's `[build] profile = "debug"` (or `"release"`) sets the default.
 CLI profile flags override the project value; conflicting or duplicate flags
 are errors. Explicit standalone source paths continue to ignore the manifest.
-`new/init --debug` chooses an ordinary Core starter because the existing stdout
-starter uses specialized effect lowering; `new/init --release` preserves the
-normal starter. `-o/--output` overrides the profile-specific filename; neither
-profile overwrites existing files.
+`new/init --debug` chooses an ordinary Core starter for the Core target;
+WASI Debug scaffolds the valid terminal stdout starter for the selected
+WASI target. `new/init --release` preserves the normal starter. `-o/--output`
+overrides the profile-specific filename; neither profile overwrites existing files.

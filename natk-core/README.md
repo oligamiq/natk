@@ -4489,7 +4489,17 @@ bounded nominal terminal match support debug, preserving live typed Copy
 values and the unchanged actual owner transfer and settle protocol. Debug
 retains proven-unreachable terminal alternatives physically; a Ready result
 does not register or resume the retained wait. Co-Drive graph, named
-composition and stdout/file lowerers reject unsupported debug emission.
+composition and Core terminal stdout/file lowerers still reject unsupported
+Rust Stage0 Debug emission. Rust Stage0's separate bounded WASI terminal
+I/O P1/P2/P3 backends now accept explicit profiles via
+compile_wasi_p1_with_profile, compile_wasi_p2_with_profile,
+compile_wasi_p3_with_profile, their _with_modules_and_profile and
+_with_modules_profile_and_lowering forms. Existing default Release
+wrappers retain their exact artifact bytes. Debug preserves actual typed
+source transfer-policy computation/control/locals; mandatory symbolic
+owner/effect and adapter lowering, opaque final-artifact Unknown proofs,
+file authorization and runtime protocol are unchanged. This does not
+claim general WASI program/async or Core terminal I/O Debug support.
 The native bootstrapped compiler supports ordinary synchronous Core Debug
 (including finite/state dispatch), exact direct terminal single Pending
 and verified terminal stdout/file routes via explicit root transport
@@ -4504,14 +4514,17 @@ Hard retained/unknown requirements fail before publication. General
 native named/multi-stage async, other backed and non-I/O WASI Debug
 routes remain explicitly unsupported. Native Debug keeps physical terminal
 returns; Release can use checked structured terminal values, including
-nominal multi-lane results. A bounded ordinary root nominal match with
-two or three direct potentially-Pending owned Pair arms now uses exact
-native physical two/three-edge graphs. Each independently checked source
-owner snapshot and typed capture/resume shape reaches only its selected
-physical terminal marker; actual cold return alternatives have no wait
-and there is no implicit guest state. The three-edge independent verifier
-checks exact marker types/exports, root-only terminal calls, no duplicate
-edge and preserved one/two-edge output. These graph routes are Release-only;
-protected/named multi-edge and four+ arms remain separately bounded. See
+nominal multi-lane results. Bounded ordinary root nominal matches now
+support one through eight direct potentially-Pending owned Pair arms,
+matching the existing Stage0 edge bound. Each independently checked
+source owner snapshot and typed capture/resume shape reaches only its
+selected physical terminal marker; actual cold return alternatives have
+no wait and there is no implicit guest state. The independent verifier
+checks ordered distinct exact marker types/exports, root-only terminal
+calls and selected resume identity; previous one/two/three-edge Release
+artifacts remain byte-identical. The bounded writer reuses explicit caller
+scratch, which is discarded before final output. Nine or more physical
+edges reject rather than truncate. These graph routes remain Release-only;
+protected multi-edge and named generalized graphs are separate bounds. See
 `docs/superpowers/plans/2026-12-29-natk-output-build-profiles.md` for the explicit
 native integration path and proof requirements.
