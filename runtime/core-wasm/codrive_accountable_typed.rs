@@ -268,7 +268,10 @@ pub(super) fn has_namespace(bytes: &[u8]) -> Result<bool, String> {
     for p in Parser::new(0).parse_all(bytes) {
         if let Payload::ImportSection(s) = p.map_err(|e| e.to_string())? {
             for i in s.into_imports() {
-                if i.map_err(|e| e.to_string())?.module == SCOPE_TYPED_ABI {
+                if matches!(
+                    i.map_err(|e| e.to_string())?.module,
+                    SCOPE_TYPED_ABI | SCOPE_TYPED_PARENT_GRAPH_ABI
+                ) {
                     return Ok(true);
                 }
             }
@@ -277,11 +280,18 @@ pub(super) fn has_namespace(bytes: &[u8]) -> Result<bool, String> {
     Ok(false)
 }
 pub(super) fn verify_imports(bytes: &[u8]) -> Result<(), String> {
-    use wasmparser::{ExternalKind, Parser, Payload, TypeRef, ValType as V};
+    inspect_imports(bytes).map(|_| ())
+}
+fn inspect_imports(bytes: &[u8]) -> Result<Option<Vec<wasmparser::ValType>>, String> {
+    use wasmparser::{ExternalKind, Operator, Parser, Payload, TypeRef, ValType as V};
     let mut types = vec![];
     let mut defs = vec![];
     let mut names = std::collections::HashSet::new();
     let mut entry = None;
+    let mut resume = None;
+    let mut marker: Option<(u32, Vec<V>)> = None;
+    let mut calls = Vec::new();
+    let mut body_count = 0u32;
     for p in Parser::new(0).parse_all(bytes) {
         match p.map_err(|e| e.to_string())? {
             Payload::TypeSection(s) => {
@@ -292,11 +302,33 @@ pub(super) fn verify_imports(bytes: &[u8]) -> Result<(), String> {
             Payload::ImportSection(s) => {
                 for i in s.into_imports() {
                     let i = i.map_err(|e| e.to_string())?;
+                    if i.module == SCOPE_TYPED_PARENT_GRAPH_ABI {
+                        let TypeRef::Func(index) = i.ty else {
+                            return Err("scope graph marker must be function".into());
+                        };
+                        let ty = types
+                            .get(index as usize)
+                            .ok_or("scope graph missing type")?;
+                        let params = ty.params();
+                        if i.name != "edge_0"
+                            || marker.is_some()
+                            || !(1..=17).contains(&params.len())
+                            || params[0] != V::I64
+                            || !params.iter().all(|v| matches!(v, V::I32 | V::I64))
+                            || ty.results() != [V::I64]
+                        {
+                            return Err(
+                                "typed accountable scope graph marker signature mismatch".into()
+                            );
+                        }
+                        marker = Some((names.len() as u32, params.to_vec()));
+                        continue;
+                    }
                     if i.module != SCOPE_TYPED_ABI || !names.insert(i.name) {
                         return Err("mixed or duplicate typed accountable scope capability".into());
                     }
                     let TypeRef::Func(index) = i.ty else {
-                        return Err("typed scope import must be function".into());
+                        return Err("scope import must be function".into());
                     };
                     let (params, results) = match i.name {
                         "scoped_pool_open" => (vec![], vec![V::I64; 2]),
@@ -339,13 +371,41 @@ pub(super) fn verify_imports(bytes: &[u8]) -> Result<(), String> {
             Payload::ExportSection(s) => {
                 for e in s {
                     let e = e.map_err(|e| e.to_string())?;
-                    if e.kind != ExternalKind::Func
-                        || e.name != ENTRY
-                        || entry.replace(e.index).is_some()
-                    {
-                        return Err("typed scope requires sole defined scalar entry".into());
+                    if e.kind != ExternalKind::Func {
+                        return Err("scope exports must be functions".into());
+                    }
+                    match e.name {
+                        ENTRY if entry.replace(e.index).is_none() => {}
+                        "__natk_resume" if resume.replace(e.index).is_none() => {}
+                        _ => return Err("typed accountable scope invalid exports".into()),
                     }
                 }
+            }
+            Payload::CodeSectionEntry(body) => {
+                if let Some((index, _)) = &marker {
+                    let caller = (names.len() as u32 + 1)
+                        .checked_add(body_count)
+                        .ok_or("scope body index overflow")?;
+                    let mut reader = body.get_operators_reader().map_err(|e| e.to_string())?;
+                    let mut armed = false;
+                    while !reader.eof() {
+                        let op = reader.read().map_err(|e| e.to_string())?;
+                        if armed && !matches!(op, Operator::Return) {
+                            return Err("scope marker must immediately Return".into());
+                        }
+                        armed = false;
+                        if let Operator::Call { function_index } = op {
+                            calls.push((caller, function_index));
+                            armed = function_index == *index;
+                        }
+                    }
+                    if armed {
+                        return Err("scope marker missing Return".into());
+                    }
+                }
+                body_count = body_count
+                    .checked_add(1)
+                    .ok_or("scope body count overflow")?;
             }
             _ => {}
         }
@@ -353,26 +413,70 @@ pub(super) fn verify_imports(bytes: &[u8]) -> Result<(), String> {
     if names.len() != SCOPE_TYPED_NAMES.len() {
         return Err("incomplete typed accountable scope import group".into());
     }
-    let ty = entry
-        .and_then(|index| (index as usize).checked_sub(names.len()))
-        .and_then(|i| defs.get(i))
-        .and_then(|i| types.get(*i as usize))
-        .ok_or("typed scope defined entry required")?;
-    if !ty.params().is_empty() || ty.results() != [V::I64] {
-        return Err("typed scope scalar entry signature mismatch".into());
+    let imported = names.len() + usize::from(marker.is_some());
+    let defined = |index: u32| {
+        (index as usize)
+            .checked_sub(imported)
+            .and_then(|i| defs.get(i))
+            .and_then(|i| types.get(*i as usize))
+    };
+    let entry = entry.ok_or("typed accountable scope defined entry required")?;
+    let ty = defined(entry).ok_or("typed accountable scope defined entry required")?;
+    if let Some((index, params)) = marker {
+        let resume = resume.ok_or("scope graph resume missing")?;
+        let res = defined(resume).ok_or("scope graph resume must be defined")?;
+        let mut expected = params.clone();
+        expected.push(V::I64);
+        if entry == resume
+            || !ty.params().is_empty()
+            || ty.results() != [V::I32, V::I64]
+            || res.params() != expected
+            || res.results() != [V::I32, V::I64]
+        {
+            return Err("typed accountable scope graph stage mismatch".into());
+        }
+        let mut markers = 0;
+        for (caller, callee) in calls {
+            if callee == entry || callee == resume {
+                return Err("scope graph stages only host invoked".into());
+            }
+            if callee == index {
+                if caller != entry {
+                    return Err("scope marker outside root".into());
+                }
+                markers += 1;
+            }
+        }
+        if markers != 1 {
+            return Err("scope graph requires exactly one actual marker".into());
+        }
+        Ok(Some(params))
+    } else {
+        if resume.is_some() || !ty.params().is_empty() || ty.results() != [V::I64] {
+            return Err("typed accountable scope scalar entry signature mismatch".into());
+        }
+        Ok(None)
     }
-    Ok(())
 }
-pub(super) fn execute(artifact: &Artifact, fuel: u64) -> Result<(Value, DriveReport), String> {
+pub(super) fn execute(
+    artifact: &Artifact,
+    fuel: u64,
+    events: Option<VecDeque<TaskSetParentEvent>>,
+) -> Result<(Value, DriveReport), String> {
     if artifact.host != HostKind::CoDriveTest {
         return Err("explicit typed accountable scope test capability required".into());
     }
-    verify_imports(artifact.wasm())?;
+    let graph = inspect_imports(artifact.wasm())?;
+    if graph.is_some() != events.is_some() {
+        return Err("explicit typed accountable scope graph capability mismatch".into());
+    }
     let mut config = Config::default();
     config.consume_fuel(true);
     let engine = Engine::new(&config);
     let module = WasmiModule::new(&engine, artifact.wasm()).map_err(|e| e.to_string())?;
-    let mut store = Store::new(&engine, TypedState::new().map_err(|e| format!("{e:?}"))?);
+    let mut state = TypedState::new().map_err(|e| format!("{e:?}"))?;
+    state.account.parent_events = events.unwrap_or_default();
+    let mut store = Store::new(&engine, state);
     store.set_fuel(fuel).map_err(|e| e.to_string())?;
     let mut linker = Linker::<TypedState>::new(&engine);
     macro_rules! host {
@@ -382,10 +486,15 @@ pub(super) fn execute(artifact: &Artifact, fuel: u64) -> Result<(Value, DriveRep
                 .map_err(|e| e.to_string())?;
         };
     }
-    host!("scoped_pool_open", |mut c: Caller<'_, TypedState>| c
-        .data_mut()
-        .account
-        .open_pool());
+    host!(
+        "scoped_pool_open",
+        |mut c: Caller<'_, TypedState>| -> Result<(i64, i64), Error> {
+            if c.data().account.scope_frame.is_some() {
+                return Err(invalid("typed accountable scope frame already transferred"));
+            }
+            Ok(c.data_mut().account.open_pool())
+        }
+    );
     host!(
         "scoped_pool_close",
         |mut c: Caller<'_, TypedState>, p: i64| c.data_mut().pool_close(p)
@@ -472,14 +581,78 @@ pub(super) fn execute(artifact: &Artifact, fuel: u64) -> Result<(Value, DriveRep
         "scoped_test_ticket_terminal",
         |c: Caller<'_, TypedState>, s: i64, t: i64| c.data().test_event(s, t, true, false)
     );
+    if let Some(params) = &graph {
+        let params = params.iter().map(|v| match v {
+            wasmparser::ValType::I32 => wasmi::ValType::I32,
+            wasmparser::ValType::I64 => wasmi::ValType::I64,
+            _ => unreachable!("verified scalar frame"),
+        });
+        linker
+            .func_new(
+                SCOPE_TYPED_PARENT_GRAPH_ABI,
+                "edge_0",
+                wasmi::FuncType::new(params, [wasmi::ValType::I64]),
+                |mut c: Caller<'_, TypedState>, args: &[wasmi::Val], results: &mut [wasmi::Val]| {
+                    let token = c.data_mut().account.mark_scope(args)?;
+                    results[0] = wasmi::Val::I64(token);
+                    Ok(())
+                },
+            )
+            .map_err(|e| e.to_string())?;
+    }
     let instance = linker
         .instantiate_and_start(&mut store, &module)
         .map_err(|e| e.to_string())?;
-    let value = instance
-        .get_typed_func::<(), i64>(&store, ENTRY)
-        .map_err(|e| e.to_string())?
-        .call(&mut store, ())
-        .map_err(|e| e.to_string())?;
+    let value = if graph.is_some() {
+        store.data_mut().account.graph_stage = Some(false);
+        let (status, payload) = instance
+            .get_typed_func::<(), (i32, i64)>(&store, ENTRY)
+            .map_err(|e| e.to_string())?
+            .call(&mut store, ())
+            .map_err(|e| e.to_string())?;
+        store.data_mut().account.graph_stage = None;
+        store.data_mut().account.state.guest_start_returns += 1;
+        match status {
+            0 => {
+                if store.data().account.scope_frame.is_some() {
+                    return Err("scope graph terminal abandoned frozen frame".into());
+                }
+                payload
+            }
+            1 => {
+                let (mut args, reason) = store
+                    .data_mut()
+                    .account
+                    .drive_scope_after_return(payload, WATCHDOG)
+                    .map_err(|e| e.to_string())?;
+                args.push(wasmi::Val::I64(reason));
+                let resume = instance
+                    .get_func(&store, "__natk_resume")
+                    .ok_or("missing scope graph resume")?;
+                let mut returned = [wasmi::Val::I32(0), wasmi::Val::I64(0)];
+                store.data_mut().account.graph_stage = Some(true);
+                store.data_mut().account.state.guest_resume_calls += 1;
+                resume
+                    .call(&mut store, &args, &mut returned)
+                    .map_err(|e| e.to_string())?;
+                store.data_mut().account.graph_stage = None;
+                let [wasmi::Val::I32(0), wasmi::Val::I64(value)] = returned else {
+                    return Err("scope resume must terminate".into());
+                };
+                if store.data().account.scope_frame.is_some() {
+                    return Err("scope resume abandoned frozen frame".into());
+                }
+                value
+            }
+            _ => return Err("invalid accountable scope graph status".into()),
+        }
+    } else {
+        instance
+            .get_typed_func::<(), i64>(&store, ENTRY)
+            .map_err(|e| e.to_string())?
+            .call(&mut store, ())
+            .map_err(|e| e.to_string())?
+    };
     let report = store
         .data()
         .finish()
@@ -604,5 +777,62 @@ mod tests {
         assert!(s.dispose_offer(offer).is_err());
         assert_eq!(s.pool_close(POOL).unwrap(), (0, 0));
         assert_eq!(s.finish().unwrap().settled, 0);
+    }
+    #[test]
+    fn typed_scope_parent_revokes_reservation_not_issued_offer_or_other_scope_owner() {
+        let (mut s, a, b) = setup();
+        let source_task = spawn(&mut s, a, 0, 66);
+        let dest_task = spawn(&mut s, b, 1, 91);
+        let (tag, offer, _, _, _) = s.scope_accept(b, a, source_task).unwrap();
+        assert_eq!(tag, 0);
+        let (tag, ticket, scope) = s.prepare_join(b, dest_task).unwrap();
+        assert_eq!((tag, scope), (0, b));
+        let args = [
+            wasmi::Val::I64(b),
+            wasmi::Val::I64(offer),
+            wasmi::Val::I64(ticket),
+            wasmi::Val::I32(42),
+        ];
+        s.account.graph_stage = Some(false);
+        assert_eq!(s.account.mark_scope(&args).unwrap(), b);
+        assert!(s.dispose_offer(offer).is_err());
+        assert!(s.poll_join(b, ticket).is_err());
+        assert!(s.account.drive_scope_after_return(b, WATCHDOG).is_err());
+        s.account.graph_stage = None;
+        s.account.parent_events.push_back(TaskSetParentEvent::Stop);
+        let (saved, reason) = s.account.drive_scope_after_return(b, WATCHDOG).unwrap();
+        assert_eq!(reason, 1);
+        assert_eq!(saved.len(), args.len());
+        assert!(
+            matches!(&saved[..], [wasmi::Val::I64(bs),wasmi::Val::I64(o),wasmi::Val::I64(j),wasmi::Val::I32(42)] if (*bs,*o,*j)==(b,offer,ticket))
+        );
+        assert_eq!(
+            s.account.scope(s.scope_key(b).unwrap()).unwrap().accepted,
+            None
+        );
+        assert!(s.issued[s.issued_index(offer).unwrap()].is_some());
+        assert_eq!(
+            s.task_transfer(a, source_task, offer).unwrap(),
+            (1, source_task, offer, a)
+        );
+        assert_eq!(s.poll_join(b, ticket).unwrap(), (1, 0, b, ticket));
+        assert_eq!(s.take_join(b, ticket).unwrap(), (1, 0, b));
+        assert_eq!(prepare_and_take(&mut s, a, source_task), (0, 66, a));
+        assert_eq!(s.account.raw_scope_close(a).unwrap(), (0, 0));
+        assert_eq!(s.account.raw_scope_close(b).unwrap(), (0, 0));
+        assert_eq!(s.pool_close(POOL).unwrap(), (1, POOL));
+        s.dispose_offer(offer).unwrap();
+        assert_eq!(s.pool_close(POOL).unwrap(), (0, 0));
+        let report = s.finish().unwrap();
+        assert_eq!(
+            (
+                report.workers_started,
+                report.parent_stop_requests,
+                report.parent_terminal_acks,
+                report.stop_requests,
+                report.settled
+            ),
+            (1, 1, 1, 1, 1)
+        );
     }
 }

@@ -4242,3 +4242,22 @@ fully renamed equivalent roles validate, malformed contracts/owner
 loss/overlapping loans/in-flight Try/partial whole/Copy/legacy-mixed/async
 reject. This is ordinary Stage0 source use, not actual typed protected
 scope source graph or native compiler parity yet.
+
+### Actual typed accountable protected raw graph (R49c3a)
+
+Exact typed20 namespace plus distinct `natk.codrive.task.scope.typed.test.parent_graph.v1`
+sole edge role and dedicated explicit event executor. Physical marker
+one full-width scope token + 0..16 scalar captures -> same scope token,
+actual `_start` Return before reused registry-derived complete-member
+wait, resume same scope/captures and actual reason. All typed borrowed
+lane callbacks use existing exact profile. Accepted Stop closes admission
+and revokes only live incoming reservation, issued Offer remains actual
+owned capability: typed refusal returns original Task+Offer, caller
+explicitly disposes, finish rejects leaked issued Offer. Mailbox/current
+membership genuine, transferred-away unrelated worker remains Pending
+until explicit release/reap; zero/ready no event, Task/Ticket roles
+preserved. Actual graph raw tests verify all paths/typed loan order,
+full-width scope capture and separate i32 scalar (no narrowing), exact
+0..16/17 fail and wrong group/physical status/marker/cross runners.
+This is production typed raw graph execution, not source compiler
+protected typed graph or native parity yet.

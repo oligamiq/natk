@@ -126,6 +126,8 @@ pub(super) fn verify_imports(bytes: &[u8]) -> Result<(), String> {
     }
 }
 pub(super) const SCOPE_TYPED_ABI: &str = "natk.codrive.task.scope.typed.test.v1";
+pub(super) const SCOPE_TYPED_PARENT_GRAPH_ABI: &str =
+    "natk.codrive.task.scope.typed.test.parent_graph.v1";
 pub(super) const SCOPE_TYPED_NAMES: [&str; 20] = [
     "scoped_pool_open",
     "scoped_pool_close",
@@ -153,6 +155,13 @@ pub(super) fn execute_with_typed_accountable_scope(
     fuel: u64,
 ) -> Result<(Value, DriveReport), String> {
     accountable::typed_execute(artifact, fuel)
+}
+pub(super) fn execute_with_typed_accountable_parent_events(
+    artifact: &Artifact,
+    fuel: u64,
+    events: impl IntoIterator<Item = TaskSetParentEvent>,
+) -> Result<(Value, DriveReport), String> {
+    accountable::typed_execute_parent(artifact, fuel, events.into_iter().collect())
 }
 pub(super) const SCOPE_ABI: &str = "natk.codrive.task.scope.test.v1";
 pub(super) const SCOPE_PARENT_GRAPH_ABI: &str = "natk.codrive.task.scope.test.parent_graph.v1";

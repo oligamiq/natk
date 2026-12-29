@@ -15,7 +15,14 @@ pub(super) fn typed_execute(
     artifact: &Artifact,
     fuel: u64,
 ) -> Result<(Value, DriveReport), String> {
-    typed::execute(artifact, fuel)
+    typed::execute(artifact, fuel, None)
+}
+pub(super) fn typed_execute_parent(
+    artifact: &Artifact,
+    fuel: u64,
+    events: VecDeque<TaskSetParentEvent>,
+) -> Result<(Value, DriveReport), String> {
+    typed::execute(artifact, fuel, Some(events))
 }
 use std::sync::atomic::{AtomicU64, Ordering};
 

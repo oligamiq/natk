@@ -943,3 +943,18 @@ generic TaskHandle<T>, arbitrary ownership scopes/production WASI.
 Next R49c3 actual typed same-scope protected graph, preserving explicit
 issued offers and exact current membership after physical Return;
 native ordinary and graph parity remain separate.
+
+### R49c3a actual typed20 registered protected raw graph
+
+- [x] Actual tests-only RED missing typed protected event executor.
+- [x] Exact typed20 + separate sole marker role, actual physical Return
+  then reused registered current scope protection and same scope/capture
+  reason roundtrip, issued Offer preserved despite reservation revoke,
+  explicit all owner settlement and separate capability.
+- [x] Actual GREEN5 raw + GREEN4 typed private (1 new), genuine Stop/
+  Release/zero/Done/Task+Ticket/mailbox, unrelated parked isolation,
+  actual issued Offer refusal and explicit disposal/finish, exact
+  capture/role/physical/cross negatives. Mailbox fixture kept full i64
+  capability capture, no verifier relaxation. Independent audit clean,
+  strict Clippy.
+- [x] Independent actual review/full regression/exact native fixedpoint/push.
