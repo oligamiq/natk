@@ -689,7 +689,6 @@ fn fm_compact(out:&mut Block,scratch:u64,first:u64)->bool{
     return fm_cut(&mut out,scratch+i);
 }
 fn emit_finite(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,decls:&mut Block,out:&mut Block,owner:u64,base:u64,start:u64,n:ExprNode,ty:u64,policy:EmissionPolicy,inflight:bool)->bool{
-    if !(policy.optimize==1){return false;}
     let check:CheckResult=finite_input(&s,&symbols,&layout,&sigs,&locals,owner,n);
     if check.code!=0{return false;}
     let input:u64=check.value;
@@ -716,7 +715,7 @@ fn emit_finite(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Blo
     }
     let mut direct:u64=0;
     let mut count:u64=plan.count;
-    if chosen==missing(){
+    if policy.optimize==1&&chosen==missing(){
         let merged:u64=fm_direct_count(&mut out,plan,ty);
         if merged==missing(){return false;}
         if merged!=0{direct=ty;count=merged;}
@@ -726,7 +725,8 @@ fn emit_finite(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Blo
     let first:u64=length(&out);
     let mut at:u64=n.right_start;let mut i:u64=0;let mut has_join:bool=false;
     let mut decision:u64=missing();let mut result:u64=missing();
-    let general:bool=chosen==missing()&&direct==0;
+    // Debug retains physical dispatch, but only source-reachable arms join owners.
+    let general:bool=policy.optimize==0||(chosen==missing()&&direct==0);
     if general{
         decision=fresh(&layout,&mut decls,base,start,1);result=fresh(&layout,&mut decls,base,start,ty);
         if decision==missing()||result==missing()||!fm_dispatch(&mut out,local,input,plan,0,count,0)||!local_set(&mut out,decision)||!byte(&mut out,2)||!byte(&mut out,64){return false;}
@@ -743,11 +743,11 @@ fn emit_finite(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Blo
                 if general{
                     if !store(&layout,&mut out,result,ty)||!byte(&mut out,12)||!uleb(&mut out,1)||!byte(&mut out,11){return false;}
                 }
-                let reachable:bool=i==chosen||(general&&(fm_get(&out,plan.active+i)&1)==1);
+                let reachable:bool=i==chosen||(chosen==missing()&&direct==0&&(fm_get(&out,plan.active+i)&1)==1);
                 if reachable{
                     if has_join{if join_frame(&locals,&out,joined.value).code!=0{return false;}}
                     else{if update_frame(&locals,&mut out,joined.value).code!=0{return false;}has_join=true;}
-                }else{if !fm_cut(&mut out,before){return false;}}
+                }else if policy.optimize==1{if !fm_cut(&mut out,before){return false;}}
                 at=token_span(next(&s,arm.end)).end;
             },
             Parse::Err(e)=>{return false;},
@@ -788,7 +788,6 @@ fn fm_terminals(out:&mut Block,plan:FinitePlan,arms:u64,ty:u64)->FinitePlan{
     return FinitePlan{code:0,active:plan.active,constants:constants,segments:plan.segments,count:plan.count};
 }
 fn emit_state(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,decls:&mut Block,out:&mut Block,owner:u64,base:u64,start:u64,n:ExprNode,ty:u64,policy:EmissionPolicy,inflight:bool)->bool{
-    if !(policy.optimize==1){return false;}
     let check:CheckResult=finite_input(&s,&symbols,&layout,&sigs,&locals,owner,n);
     if check.code!=0{return false;}
     let input:u64=check.value;let sc:u64=scope(&sigs,owner);
@@ -815,15 +814,17 @@ fn emit_state(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Bloc
     let scratch:u64=length(&out);
     let raw:FinitePlan=fm_plan(&s,n,input,&layout,sc,&mut out);
     if raw.code!=0{return false;}
-    let plan:FinitePlan=fm_terminals(&mut out,raw,n.arity,ty);
+    // The raw priority plan is mandatory lowering; terminal quotient is optional.
+    let mut plan:FinitePlan=raw;
+    if policy.optimize==1{plan=fm_terminals(&mut out,raw,n.arity,ty);}
     if plan.code!=0{return false;}
     let mut picked:bool=false;let mut value:u64=0;
-    if init_known{
+    if policy.optimize==1&&init_known{
         let row:u64=fm_pick(&out,plan,init_value);
         if fm_get(&out,plan.constants+row*2)==ty&&(ty==1||ty==2){picked=true;value=fm_get(&out,plan.constants+row*2+1);}
     }
     let mut direct:u64=0;let mut count:u64=plan.count;
-    if !picked{
+    if policy.optimize==1&&!picked{
         let merged:u64=fm_direct_count(&mut out,plan,ty);
         if merged==missing(){return false;}
         if merged!=0{direct=ty;count=merged;}
@@ -853,7 +854,7 @@ fn emit_state(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Bloc
                     }
                     if !byte(&mut out,11){return false;}
                 }
-                if !general||(fm_get(&out,plan.active+i)&1)==0{if !fm_cut(&mut out,before){return false;}}
+                if policy.optimize==1&&(!general||(fm_get(&out,plan.active+i)&1)==0){if !fm_cut(&mut out,before){return false;}}
                 at=token_span(next(&s,arm.end)).end;
             },
             Parse::Err(e)=>{return false;},

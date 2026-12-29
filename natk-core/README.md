@@ -982,9 +982,11 @@ govern ownership and checked semantics. The final validated identity map
 preserves every body/proof scope instead of applying Release DCE/type
 interning. Hard optimization assertions and advisory diagnostics use actual
 final bytes in both profiles. Native async/backed and WASI Debug targets
-are not implemented (status108, no artifact). Native finite expression/state
-machine Debug emission is also not implemented and fails closed, not silently
-Release. These are transport options, not `.nk` syntax. To pack a user source:
+are not implemented (status108, no artifact). Native finite expressions retain
+real prioritized dispatch and source arms in Debug, independently of selected
+owner facts. Labeled state machines retain physical loops and transitions;
+terminal quotient and equal-result merging are Release-only. These are
+transport options, not `.nk` syntax. To pack a user source:
 
 ```sh
 python3 tools/bundle_bootstrap.py /tmp/program.nkb --source main.nk --profile debug

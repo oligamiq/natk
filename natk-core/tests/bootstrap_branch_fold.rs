@@ -443,15 +443,89 @@ fn native_debug_unimplemented_target_and_effect_publish_no_artifact() {
 }
 
 #[test]
-fn native_debug_unsupported_finite_machine_does_not_publish_release() {
+fn native_debug_finite_dispatch_preserves_source_arms_and_owner_facts() {
     let c = compiler();
     for source in [
         "fn main()->u64{return match 7{7=>42,_=>1/0};}",
-        "fn main()->u64{return 'parse: match 0{0=>{continue 'parse 1;},_=>{break 'parse 42;},};}",
+        "fn f(c:u64)->u64{return match c{0=>42,1=>42,_=>42};}fn main()->u64{let mut c:u64=1;return f(c);}",
+        "#[noncopy]enum E{A(u64)}fn consume(e:E)->u64{match e{E::A(n)=>{return n;},}}fn main()->u64{let e:E=E::A(42);return match true{true=>consume(e),false=>0};}",
     ] {
-        assert_eq!(run(&compile(&c, source)).unwrap(), 42);
+        let r = compile(&c, source);
+        assert_eq!(run(&r).unwrap(), 42);
         let (s, b) = native_profile_request(&c, "@core-debug", source);
-        assert_ne!(s, Value::U64(0));
-        assert!(b.is_none());
+        assert_eq!(s, Value::U64(0), "{source}");
+        let d = b.unwrap();
+        assert_eq!(run(&d).unwrap(), 42);
+        assert!(count_conditional(&d) > count_conditional(&r), "{source}");
+    }
+    let required = "#[require(branch)]fn main()->u64{return match 7{7=>42,_=>1/0};}";
+    assert_eq!(run(&compile(&c, required)).unwrap(), 42);
+    let (s, b) = native_profile_request(&c, "@core-debug", required);
+    assert_ne!(s, Value::U64(0));
+    assert!(b.is_none());
+}
+
+#[test]
+fn native_debug_state_match_keeps_actual_loop_and_transition() {
+    let c = compiler();
+    let source = "enum State{First,Body}fn parse(state:State)->bool{return 'parse: match state{State::First=>{continue 'parse State::Body;},State::Body=>{break 'parse true;},};}fn main()->u64{if parse(State::First){return 42;}return 0;}";
+    let release = compile(&c, source);
+    assert_eq!(run(&release).unwrap(), 42);
+    let (s, b) = native_profile_request(&c, "@core-debug", source);
+    assert_eq!(s, Value::U64(0));
+    let debug = b.unwrap();
+    assert_eq!(run(&debug).unwrap(), 42);
+    let loops = |bytes: &[u8]| {
+        Parser::new(0)
+            .parse_all(bytes)
+            .map(|p| match p.unwrap() {
+                Payload::CodeSectionEntry(b) => b
+                    .get_operators_reader()
+                    .unwrap()
+                    .into_iter()
+                    .filter(|op| matches!(op, Ok(Operator::Loop { .. })))
+                    .count(),
+                _ => 0,
+            })
+            .sum::<usize>()
+    };
+    assert_eq!(loops(&release), 0);
+    assert!(loops(&debug) > 0);
+    let required = source.replace("fn parse", "#[require(branch)]fn parse");
+    assert!(
+        native_profile_request(&c, "@core-release", &required)
+            .1
+            .is_some()
+    );
+    let (s, b) = native_profile_request(&c, "@core-debug", &required);
+    assert_ne!(s, Value::U64(0));
+    assert!(b.is_none());
+}
+
+#[test]
+fn native_debug_finite_and_state_preserve_priority_errors_and_real_transition() {
+    let c = compiler();
+    for marker in ["@core-release", "@core-debug"] {
+        for source in [
+            "fn main()->u64{return match 0x50{0x41..=0x5a=>42,0x50=>1/0,_=>0};}",
+            "fn next()->u64{let mut n:u64=0;n=n+1;return n;}fn parse(s:u64)->u64{return 'parse: match s{0=>{continue 'parse next();},1=>{break 'parse 42;},_=>{break 'parse 1/0;},};}fn main()->u64{return parse(0);}",
+        ] {
+            let (s, b) = native_profile_request(&c, marker, source);
+            assert_eq!(s, Value::U64(0));
+            assert_eq!(run(&b.unwrap()).unwrap(), 42);
+        }
+        for invalid in [
+            "fn main()->u64{return match 5{_=>2,5=>false};}",
+            "fn main()->u64{return 'm: match 0{0=>{continue 'other 1;},_=>{break 'm 42;},};}",
+            "fn main()->u64{return 'm: match 0{0=>{continue 'm true;},_=>{break 'm 42;},};}",
+        ] {
+            let (s, b) = native_profile_request(&c, marker, invalid);
+            assert_ne!(s, Value::U64(0));
+            assert!(b.is_none());
+        }
+        let (s, b) =
+            native_profile_request(&c, marker, "fn main()->u64{return match 7{7=>1/0,_=>42};}");
+        assert_eq!(s, Value::U64(0));
+        assert!(run(&b.unwrap()).is_err());
     }
 }
