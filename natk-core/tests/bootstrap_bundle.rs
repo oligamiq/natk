@@ -10704,7 +10704,7 @@ fn native_owned_product_loss_partial_borrow_and_inflight_fail_closed() {
         "#[noncopy]struct Tiny{op:TestOp}fn inspect(b:&Tiny)->u64{return 0;}",
         "#[try(Ok,Err)]#[noncopy]enum Attempt{Ok(TestOp),Err(u64)}fn fail()->Attempt{return Attempt::Err(7);}fn bad(p:&mut TestPool)->Attempt{let b:Bundle=Bundle{first:acquire(&mut p,11),second:fail()?,stamp:5};consume(b.second);return Attempt::Ok(b.first);}",
         "#[try(Ok,Err)]#[noncopy]enum Attempt{Ok(TestOp),Err(u64)}fn fail()->Attempt{return Attempt::Err(7);}fn combine(a:TestOp,b:TestOp)->TestOp{consume(b);return a;}fn bad(b:Bundle)->Attempt{consume(b.second);let x:TestOp=combine(b.first,fail()?);return Attempt::Ok(x);}",
-        "#[noncopy]enum Unsupported{Held(Bundle),Empty}",
+        "enum Unsupported{Held(Bundle),Empty}",
         "fn bad(b:Bundle,flag:bool)->u64{if flag{let local:Bundle=b;consume(local.first);}else{consume(b.first);consume(b.second);}return 0;}",
     ] {
         r35_reject(
@@ -10785,4 +10785,225 @@ fn main()->u64{{let mut p:TestPool=pool();let a:TestOp=acquire(&mut p,11);let b:
     assert!(exact, "actual native width16 by-value scalar transfer");
     r35_reject(&c, &make(14, true), &modules, Some(212));
     r35_reject(&c, &make(15, false), &modules, None);
+}
+// R48d2 actual native ordinary owned-sum product tests; append bootstrap_bundle.rs.
+const R48D2_SUM: &str = r#"
+#[noncopy]struct TwoOwners{left:TestOp,right:TestOp}
+#[noncopy]enum Decision{Observed(TwoOwners),ParentStopped(TwoOwners)}
+fn acquire_two(p:&mut TestPool)->TwoOwners{return TwoOwners{right:acquire(&mut p,22),left:acquire(&mut p,11)};}
+fn choose(p:&mut TestPool,flag:bool)->Decision{let b:TwoOwners=acquire_two(&mut p);if flag{return Decision::Observed(b);}return Decision::ParentStopped(b);}
+fn forward_decision(d:Decision)->Decision{return d;}
+fn consume_two(b:TwoOwners)->u64{let r:u64=consume(b.right);let l:u64=consume(b.left);return l*100+r;}
+fn settle(d:Decision)->u64{match d{Decision::Observed(b)=>{return consume_two(b);},Decision::ParentStopped(b)=>{return 10000+consume_two(b);},}}
+"#;
+
+#[test]
+fn native_owned_sum_actual_product_tags_inactive_padding_and_try_residual() {
+    use wasmparser::{Parser, Payload, ValType::I64};
+    let c = compiler();
+    let modules = [("std::task::test", R30_STD_TEST)];
+    for (flag, expected) in [("true", 1122), ("false", 11122)] {
+        let source = r48d1_source(&format!(
+            "{R48D2_SUM}fn main()->u64{{let mut p:TestPool=pool();let d:Decision=forward_decision(choose(&mut p,{flag}));return settle(d)+close_pool(p);}}"
+        ));
+        let a = r48d1_publish(&c, &source, &modules);
+        r48d1_check(&a, expected);
+        let mut triple = false;
+        for p in Parser::new(0).parse_all(a.wasm()) {
+            if let Payload::TypeSection(s) = p.unwrap() {
+                for t in s.into_iter_err_on_gc_types() {
+                    let t = t.unwrap();
+                    triple |= t.params() == [I64; 3] && t.results() == [I64; 3];
+                }
+            }
+        }
+        assert!(triple, "actual native tag + two owned payload lanes");
+    }
+    let nested = r#"#[noncopy]enum Outer{Carry(Decision),Empty}fn wrap(d:Decision)->Outer{return Outer::Carry(d);}fn decode_outer(o:Outer)->u64{match o{Outer::Carry(d)=>{return settle(d);},Outer::Empty=>{return 7;},}}"#;
+    for (body, expected, workers) in [
+        (
+            "let d:Decision=choose(&mut p,true);return decode_outer(wrap(d))+close_pool(p);",
+            1122,
+            2,
+        ),
+        ("return decode_outer(Outer::Empty)+close_pool(p);", 7, 0),
+    ] {
+        let source = r48d1_source(&format!(
+            "{R48D2_SUM}{nested}fn main()->u64{{let mut p:TestPool=pool();{body}}}"
+        ));
+        let a = r48d1_publish(&c, &source, &modules);
+        let (v, r) = natk_core::execute_with_codrive_report(&a, 2_000_000).unwrap();
+        assert_eq!(v, Value::U64(expected));
+        assert_eq!(
+            (r.workers_started, r.resumes, r.settled),
+            (workers, workers, workers)
+        );
+    }
+    let flow = r#"#[try(Ok,Err)]#[noncopy]enum Flow{Ok(TwoOwners),Err(TwoOwners)}fn relay(x:Flow)->Flow{let b:TwoOwners=x?;return Flow::Ok(b);}fn outcome(x:Flow)->u64{match x{Flow::Ok(b)=>{return consume_two(b);},Flow::Err(b)=>{return 10000+consume_two(b);},}}"#;
+    for (variant, expected) in [("Ok", 1122), ("Err", 11122)] {
+        let source = r48d1_source(&format!(
+            "{R48D2_SUM}{flow}fn main()->u64{{let mut p:TestPool=pool();let b:TwoOwners=acquire_two(&mut p);return outcome(relay(Flow::{variant}(b)))+close_pool(p);}}"
+        ));
+        r48d1_check(&r48d1_publish(&c, &source, &modules), expected);
+    }
+    let scalar = r#"#[try(Ok,Err)]#[noncopy]enum MaybeOwners{Ok(TwoOwners),Err(u64)}fn relay(x:MaybeOwners)->MaybeOwners{let b:TwoOwners=x?;return MaybeOwners::Ok(b);}fn outcome(x:MaybeOwners)->u64{match x{MaybeOwners::Ok(b)=>{return consume_two(b);},MaybeOwners::Err(n)=>{return n;},}}"#;
+    let source = r48d1_source(&format!(
+        "{R48D2_SUM}{scalar}fn main()->u64{{return outcome(relay(MaybeOwners::Err(7)));}}"
+    ));
+    let a = r48d1_publish(&c, &source, &modules);
+    let (v, r) = natk_core::execute_with_codrive_report(&a, 2_000_000).unwrap();
+    assert_eq!(v, Value::U64(7));
+    assert_eq!((r.workers_started, r.resumes, r.settled), (0, 0, 0));
+}
+#[test]
+fn native_owned_sum_imported_forward_dag_and_heterogeneous_same_width_fields() {
+    let c = compiler();
+    let linked = r#"use std::task::test::TestOp;#[noncopy]pub enum Imported{Held(ImportedProduct),Empty}#[noncopy]pub struct ImportedProduct{pub left:TestOp,pub right:TestOp}"#;
+    let modules = [
+        ("std::task::test", R30_STD_TEST),
+        ("demo::nested_owned", linked),
+    ];
+    let source = r48d1_source(
+        r#"
+use demo::nested_owned::Imported as Inner;
+use demo::nested_owned::ImportedProduct as Product;
+#[noncopy]enum First{Held(Second),Empty}
+#[noncopy]enum Second{Held(Inner),Empty}
+fn decode_inner(x:Inner)->u64{match x{Inner::Held(b)=>{return consume(b.left)*100+consume(b.right);},Inner::Empty=>{return 7;},}}
+fn decode_second(x:Second)->u64{match x{Second::Held(i)=>{return decode_inner(i);},Second::Empty=>{return 8;},}}
+fn decode_first(x:First)->u64{match x{First::Held(s)=>{return decode_second(s);},First::Empty=>{return 9;},}}
+fn main()->u64{let mut p:TestPool=pool();let a:TestOp=acquire(&mut p,11);let b:TestOp=acquire(&mut p,22);let x:First=First::Held(Second::Held(Inner::Held(Product{right:b,left:a})));return decode_first(x)+close_pool(p);}
+"#,
+    );
+    r48d1_check(&r48d1_publish(&c, &source, &modules), 1122);
+    let pure = "pub resource R;#[noncopy]pub enum Inner{Held(Product),Empty}#[noncopy]pub struct Product{pub item:R,pub stamp:u64}";
+    let root = "use demo::pure_owned::Inner;#[noncopy]enum First{Held(Second),Empty}#[noncopy]enum Second{Held(Inner),Empty}fn impossible()->First{return impossible();}fn main()->First{return impossible();}";
+    r35_reject(&c, root, &[("demo::pure_owned", pure)], None);
+    let hetero = r#"
+#[noncopy]struct FirstLayout{op:TestOp,stamp:u64}
+#[noncopy]struct SecondLayout{stamp:u64,op:TestOp}
+#[noncopy]enum Choice{First(FirstLayout),Second(SecondLayout)}
+fn choose(p:&mut TestPool,flag:bool)->Choice{let o:TestOp=acquire(&mut p,42);if flag{return Choice::First(FirstLayout{stamp:700,op:o});}return Choice::Second(SecondLayout{op:o,stamp:900});}
+fn decode(x:Choice)->u64{match x{Choice::First(f)=>{return consume(f.op)+f.stamp;},Choice::Second(s)=>{return consume(s.op)+s.stamp;},}}
+"#;
+    for (flag, expected) in [("true", 742), ("false", 942)] {
+        let src = r48d1_source(&format!(
+            "{hetero}fn main()->u64{{let mut p:TestPool=pool();return decode(choose(&mut p,{flag}))+close_pool(p);}}"
+        ));
+        let a = r48d1_publish(&c, &src, &[("std::task::test", R30_STD_TEST)]);
+        let (v, r) = natk_core::execute_with_codrive_report(&a, 2_000_000).unwrap();
+        assert_eq!(v, Value::U64(expected));
+        assert_eq!((r.workers_started, r.resumes, r.settled), (1, 1, 1));
+    }
+}
+#[test]
+fn native_owned_sum_width16_and_borrowed_pool_roundtrip_actual_physical_bound() {
+    use wasmparser::{Parser, Payload, ValType::I64};
+    let c = compiler();
+    let modules = [("std::task::test", R30_STD_TEST)];
+    let source = |n: usize, borrowed: bool, wide_borrow: bool| {
+        let fields = (0..n).map(|i| format!(",m{i}:u64")).collect::<String>();
+        let init = (0..n)
+            .map(|i| format!(",m{i}:{}", i + 1))
+            .collect::<String>();
+        let last = n - 1;
+        let maker = if borrowed {
+            format!(
+                "fn create_wide(p:&mut TestPool)->Wide{{return Wide::Held(WideOwners{{left:acquire(&mut p,11),right:acquire(&mut p,22){init}}});}}"
+            )
+        } else {
+            format!(
+                "fn create_wide(a:TestOp,b:TestOp)->Wide{{return Wide::Held(WideOwners{{left:a,right:b{init}}});}}"
+            )
+        };
+        let run = if borrowed {
+            "return decode(forward(create_wide(&mut p)))+close_pool(p);"
+        } else {
+            "let a:TestOp=acquire(&mut p,11);let b:TestOp=acquire(&mut p,22);return decode(forward(create_wide(a,b)))+close_pool(p);"
+        };
+        let loan = if wide_borrow {
+            "fn inspect(w:&Wide)->u64{return 0;}"
+        } else {
+            ""
+        };
+        r48d1_source(&format!(
+            "#[noncopy]struct WideOwners{{left:TestOp,right:TestOp{fields}}}#[noncopy]enum Wide{{Held(WideOwners),Empty}}{maker}fn forward(x:Wide)->Wide{{return x;}}fn decode(x:Wide)->u64{{match x{{Wide::Held(b)=>{{return consume(b.left)*100+consume(b.right)+b.m{last};}},Wide::Empty=>{{return 0;}},}}}}{loan}fn main()->u64{{let mut p:TestPool=pool();{run}}}"
+        ))
+    };
+    for borrowed in [false, true] {
+        let a = r48d1_publish(&c, &source(13, borrowed, false), &modules);
+        r48d1_check(&a, 1135);
+        let (mut sixteen, mut seventeen) = (false, false);
+        for p in Parser::new(0).parse_all(a.wasm()) {
+            if let Payload::TypeSection(s) = p.unwrap() {
+                for t in s.into_iter_err_on_gc_types() {
+                    let t = t.unwrap();
+                    sixteen |= t.params() == [I64; 16] && t.results() == [I64; 16];
+                    seventeen |= t.params() == [I64] && t.results() == [I64; 17];
+                }
+            }
+        }
+        assert!(sixteen);
+        assert_eq!(
+            seventeen, borrowed,
+            "16-value sum + actual borrowed pool lane"
+        );
+    }
+    r35_reject(&c, &source(14, false, false), &modules, None);
+    r35_reject(&c, &source(13, false, true), &modules, None);
+}
+#[test]
+fn native_owned_sum_wrong_tag_partial_dead_try_and_copy_losses_fail_closed() {
+    let c = compiler();
+    let modules = [("std::task::test", R30_STD_TEST)];
+    let good = "fn settle(d:Decision)->u64{match d{Decision::Observed(b)=>{return consume_two(b);},Decision::ParentStopped(b)=>{return 10000+consume_two(b);},}}";
+    for bad in [
+        "fn settle(d:Decision)->u64{match d{Decision::Observed(b)=>{return consume(b.left);},Decision::ParentStopped(b)=>{return consume_two(b);},}}",
+        "fn settle(d:Decision)->u64{match d{Decision::Observed(b)=>{consume(b.left);return consume(b.left);},Decision::ParentStopped(b)=>{return consume_two(b);},}}",
+        "fn settle(d:Decision)->u64{match d{Decision::Observed(b)=>{consume(b.left);return consume_two(b);},Decision::ParentStopped(b)=>{return consume_two(b);},}}",
+        "fn settle(d:Decision)->u64{d;return 0;}",
+        "fn settle(d:Decision)->u64{match d{Decision::Observed(b)=>{return consume_two(b);},}}",
+        "fn settle(d:Decision)->u64{match d{Decision::Observed(b)=>{return consume_two(b);},Decision::Observed(c)=>{return consume_two(c);},}}",
+    ] {
+        let changed = R48D2_SUM.replace(good, bad);
+        assert_ne!(changed, R48D2_SUM);
+        r35_reject(
+            &c,
+            &r48d1_source(&format!("{changed}fn main()->u64{{return 0;}}")),
+            &modules,
+            None,
+        );
+    }
+    let copy = R48D2_SUM.replace("#[noncopy]enum Decision", "enum Decision");
+    r35_reject(
+        &c,
+        &r48d1_source(&format!("{copy}fn main()->u64{{return 0;}}")),
+        &modules,
+        None,
+    );
+    let wrong_copy = "#[copy]struct Stamp{n:u64}#[noncopy]enum Unsupported{Held(Stamp),Empty}fn main()->u64{return 0;}";
+    r35_reject(&c, wrong_copy, &[], None);
+    let pure = "resource R;#[noncopy]struct Pair{a:R,b:R}#[noncopy]enum Wrapped{Held(Pair),Empty}#[noncopy]enum Outer{Held(Wrapped),Empty}fn impossible()->Outer{return impossible();}fn main()->Outer{return impossible();}";
+    r35_reject(&c, pure, &[], None);
+    let bad_dead = "fn known(p:&mut TestPool)->u64{match Decision::Observed(acquire_two(&mut p)){Decision::Observed(b)=>{return consume_two(b);},Decision::ParentStopped(b)=>{return consume(b.left);},}}";
+    r35_reject(
+        &c,
+        &r48d1_source(&format!("{R48D2_SUM}{bad_dead}fn main()->u64{{return 0;}}")),
+        &modules,
+        None,
+    );
+    let bad_try = "#[try(Ok,Err)]#[noncopy]enum Flow{Ok(TwoOwners),Err(TwoOwners)}fn bad(a:TwoOwners,x:Flow)->Flow{consume(a.left);let b:TwoOwners=x?;consume(a.right);return Flow::Ok(b);}";
+    r35_reject(
+        &c,
+        &r48d1_source(&format!("{R48D2_SUM}{bad_try}fn main()->u64{{return 0;}}")),
+        &modules,
+        None,
+    );
+    let inflight = "#[try(Ok,Err)]#[noncopy]enum Flow{Ok(TwoOwners),Err(TwoOwners)}fn combine(a:TwoOwners,b:TwoOwners)->TwoOwners{consume_two(b);return a;}fn bad(a:TwoOwners,x:Flow)->Flow{let b:TwoOwners=combine(a,x?);return Flow::Ok(b);}";
+    r35_reject(
+        &c,
+        &r48d1_source(&format!("{R48D2_SUM}{inflight}fn main()->u64{{return 0;}}")),
+        &modules,
+        None,
+    );
 }

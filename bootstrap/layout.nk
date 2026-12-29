@@ -2,7 +2,7 @@
 // never move and nominal/member IDs remain stable as scopes are collected.
 // Type IDs 1..4 are built-ins; 0 means absent; IDs >=16 index twelve-word rows.
 // Row: kind, scope, name_start, name_end, owner, type_or_lanes,
-// ordinal_or_count, flags (noncopy=1/public=2/task=4), try_success, try_residual,
+// ordinal_or_count, flags (noncopy=1/public=2/task=4/owned-product payload=8), try_success, try_residual,
 // declaration_start, declaration_end. Member IDs are in a separate API domain.
 // Public layout is the actual stage0 scalar Wasm ABI, not a guest pointer model.
 use std::io::input::Input;
@@ -133,6 +133,15 @@ pub fn type_owner_flags(b:&Block,id:u64)->u64{
     if type_task_obligation(&b,id){return 3;}
     if type_noncopy(&b,id){return 1;}
     return 0;
+}
+// Product containment is distinct from MustSettle: even ordinary
+// resource products may not escape as an executable raw scalar result.
+// For an enum the bit is computed only when all actual DAG member widths
+// have been finalized. Alias identities resolve to the same layout row.
+pub fn contains_owned_product(b:&Block,id:u64)->bool{
+    let kind:u64=type_kind(&b,id);
+    if kind==3{return type_noncopy(&b,id);}
+    return kind==4&&(cell(&b,id,7)&8)!=0;
 }
 pub fn has_owned_product(b:&Block)->bool{
     let end:u64=rows(&b)+16;let mut id:u64=16;
@@ -391,7 +400,7 @@ fn enum_width(b:&Block,id:u64)->LayoutResult{
         if member==0||ty==0{return bad(7,start,end);}
         if ty!=1&&ty!=3&&kind!=2&&kind!=3&&kind!=4{return bad(7,ms,me);}
         if kind==2&&!outer{return bad(9,start,end);}
-        if kind==3&&(outer||type_noncopy(&b,ty)){return bad(9,start,end);}
+        if kind==3&&outer!=type_noncopy(&b,ty){return bad(9,start,end);}
         // The admitted nested feature is explicitly nonCopy on both
         // inner and outer. Ordinary Copy nested sums remain unsupported.
         if kind==4&&(!outer||!type_noncopy(&b,ty)){return bad(9,start,end);}
@@ -405,6 +414,16 @@ fn enum_width(b:&Block,id:u64)->LayoutResult{
     }
     if !ready{return ok(0);}
     return ok(width);
+}
+fn enum_contains_owned_product(b:&Block,id:u64)->bool{
+    let count:u64=member_count(&b,id);let mut ordinal:u64=0;
+    while ordinal<count{
+        let member:u64=member_at(&b,id,ordinal);
+        let ty:u64=member_type(&b,member);
+        if contains_owned_product(&b,ty){return true;}
+        ordinal=ordinal+1;
+    }
+    return false;
 }
 fn complete_enum_layouts(s:&Input,b:&mut Block)->LayoutResult{
     // Only headers already reserved at entry; appended member rows cannot
@@ -441,6 +460,12 @@ fn complete_enum_layouts(s:&Input,b:&mut Block)->LayoutResult{
                     pending=true;
                     if first==0{first=id;}
                 }else{
+                    // No recursion or repeated expansion: ready members
+                    // already hold exact widths and their containment bit.
+                    if enum_contains_owned_product(&b,id){
+                        let flags:u64=cell(&b,id,7);
+                        if !change(&mut b,id,7,flags|8){return bad(11,cell(&b,id,10),cell(&b,id,11));}
+                    }
                     if !change(&mut b,id,5,r.value){return bad(11,cell(&b,id,10),cell(&b,id,11));}
                     progress=true;
                 }

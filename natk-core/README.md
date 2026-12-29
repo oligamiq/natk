@@ -4118,3 +4118,21 @@ explicitly reaped through actual stage1-produced artifacts, imported
 aliases, both branch paths and max16 high-bit field tested. Native root
 owner escape, unsupported async/backing/owned sum payload reject; next
 native sum and true dual-ticket graph are separate dependencies.
+
+### Native ordinary owned-product sum/Try (R48d2)
+
+The actual Natk-written compiler admits the corresponding bounded
+nonCopy enum with active owned product payload. Transitive containment
+bit independent of public/noncopy/task flags is derived after actual
+acyclic layout widths, including forward imported types; executable
+root raw owner escape rejects. Actual source-native tag+product lanes,
+match binding initializes exact per-field masks, inactive zero padding,
+Try success transfers active product and error transfers full nominal.
+Real independent two-worker execution with explicit reaps, heterogeneous
+same-width owner/metadata field order, nested/imported dependency,
+invalid dead-arm ownership and partial/duplicate/Copy negatives. Nominal
+16 lanes supported; native raw CoDrive verifier permits additional
+borrowed Pool return lane17, while Stage0 ordinary independent effect
+verifier remains capped at16 (no false parity claim). This is ordinary
+owned-sum behavior, not evidence of actual parent cancellation; native
+complete dual-ticket async graph is the next separate slice.

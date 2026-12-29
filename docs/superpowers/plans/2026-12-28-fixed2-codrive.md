@@ -827,3 +827,19 @@ and owned set source graph. No invented syntax or implicit packing/reap.
   validation before row mutation, direct actual arena tests GREEN11
   including malformed rows with earlier-row atomicity sentinel.
 - [x] Independent actual review/full regression/exact native fixedpoint/push.
+
+### R48d2 actual native ordinary nonCopy sum product payload
+
+- [x] Actual tests-only RED3 old native owned product payload rejection,
+  existing negative group passes. Obsolete prior negative retargeted
+  Copy sum to retain genuine rejected owner case.
+- [x] Exact distinct containment bit8 derived after validated DAG child
+  widths; transitive root escape; existing actual match/Try transfer
+  and exact per-field masks, no relaxation of legacy Copy rules.
+- [x] Actual native GREEN4 integration: stage1-generated true workers,
+  match/Try success/error, nested/inactive/forward imported product,
+  heterogeneous same-width fields and exact width16 plus native
+  CoDrive physical17 borrowed-lane acceptance, unsupported negatives.
+  Stage0 ordinary verifier cap remains16; no parity overclaim.
+  Independent preaudit clean.
+- [x] Independent actual review/full regression/exact native fixedpoint/push.
