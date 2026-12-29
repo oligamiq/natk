@@ -34,6 +34,15 @@ pub(super) fn verify_imports(bytes: &[u8], host: HostKind) -> Result<(), String>
                         (ABI, "input_len") if host.input() => (vec![V::I64], vec![V::I64; 2]),
                         (ABI, "input_byte") if host.input() => (vec![V::I64; 2], vec![V::I64; 2]),
                         (ABI, "input_close") if host.input() => (vec![V::I64], vec![]),
+                        (host_source::ABI, "source_open") if host.source_files() => {
+                            (vec![V::I64; 3], vec![V::I64; 2])
+                        }
+                        (host_source::ABI, "source_read") if host.source_files() => {
+                            (vec![V::I64; 3], vec![V::I64; 4])
+                        }
+                        (host_source::ABI, "source_close") if host.source_files() => {
+                            (vec![V::I64], vec![])
+                        }
                         (host_storage::ABI, "provider_open") if host.storage() => {
                             (vec![], vec![V::I64; 2])
                         }
@@ -70,6 +79,7 @@ pub(super) fn verify_imports(bytes: &[u8], host: HostKind) -> Result<(), String>
     }
     if names.len()
         != 4 * usize::from(host.input())
+            + 3 * usize::from(host.source_files())
             + 8 * usize::from(host.storage())
             + usize::from(names.contains(&(host_storage::ABI, "block_truncate")))
             + usize::from(host.output())
@@ -203,6 +213,7 @@ pub(super) fn register_input<S: 'static>(
 struct State {
     input: InputOwner,
     storage: Option<host_storage::Storage>,
+    sources: Option<host_source::Sources>,
 }
 impl State {
     fn storage(&self) -> Result<&host_storage::Storage, Error> {
@@ -223,7 +234,18 @@ pub(super) fn execute(
     words: Option<usize>,
     output: bool,
 ) -> Result<(Value, Option<PublishedBytes>, Option<PublishedDiagnostics>), String> {
+    execute_backing(artifact, fuel, bytes, words, output, None)
+}
+pub(super) fn execute_backing(
+    artifact: &Artifact,
+    fuel: u64,
+    bytes: Option<Vec<u8>>,
+    words: Option<usize>,
+    output: bool,
+    sources: Option<Vec<SourceBinding>>,
+) -> Result<(Value, Option<PublishedBytes>, Option<PublishedDiagnostics>), String> {
     if !artifact.host.backing()
+        || artifact.host.source_files() != sources.is_some()
         || artifact.host.input() != bytes.is_some()
         || artifact.host.storage() != words.is_some()
         || artifact.host.output() != output
@@ -232,14 +254,80 @@ pub(super) fn execute(
     }
     let input = InputOwner::optional(bytes)?;
     let storage = words.map(host_storage::Storage::new).transpose()?;
+    let sources = sources.map(host_source::Sources::new).transpose()?;
     let mut config = Config::default();
     config.consume_fuel(true);
     let engine = Engine::new(&config);
     let module = WasmiModule::new(&engine, artifact.wasm()).map_err(|e| e.to_string())?;
-    let mut store = Store::new(&engine, State { input, storage });
+    let mut store = Store::new(
+        &engine,
+        State {
+            input,
+            storage,
+            sources,
+        },
+    );
     store.set_fuel(fuel).map_err(|e| e.to_string())?;
     let mut linker = Linker::<State>::new(&engine);
     register_input(&mut linker, |s| &mut s.input)?;
+    if artifact.host.source_files() {
+        linker
+            .func_wrap(
+                host_source::ABI,
+                "source_open",
+                |mut c: Caller<'_, State>,
+                 len: i64,
+                 lo: i64,
+                 hi: i64|
+                 -> Result<(i64, i64), Error> {
+                    c.data_mut()
+                        .sources
+                        .as_mut()
+                        .ok_or_else(|| Error::new("source authority not authorized"))?
+                        .open(len, lo, hi)
+                        .map_err(Error::new)
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        linker
+            .func_wrap(
+                host_source::ABI,
+                "source_read",
+                |mut c: Caller<'_, State>,
+                 file: i64,
+                 block: i64,
+                 count: i64|
+                 -> Result<(i64, i64, i64, i64), Error> {
+                    let state = c.data_mut();
+                    let sources = state
+                        .sources
+                        .as_mut()
+                        .ok_or_else(|| Error::new("source authority not authorized"))?;
+                    let storage = state
+                        .storage
+                        .as_mut()
+                        .ok_or_else(|| Error::new("storage not authorized"))?;
+                    sources
+                        .read(storage, file, block, count)
+                        .map_err(Error::new)
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        linker
+            .func_wrap(
+                host_source::ABI,
+                "source_close",
+                |mut c: Caller<'_, State>, file: i64| -> Result<(), Error> {
+                    c.data_mut()
+                        .sources
+                        .as_mut()
+                        .ok_or_else(|| Error::new("source authority not authorized"))?
+                        .close(file)
+                        .map_err(Error::new)
+                },
+            )
+            .map_err(|e| e.to_string())?;
+    }
     let abi = host_storage::ABI;
     linker
         .func_wrap(
@@ -384,7 +472,9 @@ pub(super) fn execute(
         .map_err(|e| e.to_string())?
         .call(&mut store, ())
         .map_err(|e| e.to_string())?;
-    if !store.data().input.settled() || store.data().storage.as_ref().is_some_and(|s| !s.settled())
+    if !store.data().input.settled()
+        || store.data().storage.as_ref().is_some_and(|s| !s.settled())
+        || store.data().sources.as_ref().is_some_and(|s| !s.settled())
     {
         return Err("explicit backing owner/domain was not settled".into());
     }

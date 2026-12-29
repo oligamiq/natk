@@ -1,0 +1,13 @@
+// Provisional explicit read-only source binding. The name is an authorized
+// logical alias, not a filesystem path. The caller supplies open readers.
+// Reads append to an existing reserved Block. No new backing is inferred.
+use alloc::words::Block;
+pub resource SourceFile;
+#[noncopy] pub enum Open {Ok(SourceFile),Err(u64)}
+pub enum Read {Bytes(u64),End,Err(u64)}
+#[host(source_open)] extern fn acquire_host(name:str16)->Open;
+#[host(source_read)] extern fn read_host(file:&mut SourceFile,block:&mut Block,count:u64)->Read;
+#[host(source_close)] extern fn close_host(file:SourceFile);
+pub fn open(name:str16)->Open{return acquire_host(name);}
+pub fn read(file:&mut SourceFile,block:&mut Block,count:u64)->Read{return read_host(&mut file,&mut block,count);}
+pub fn close(file:SourceFile){close_host(file);}

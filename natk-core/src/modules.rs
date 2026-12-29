@@ -125,6 +125,10 @@ pub const STANDARD_MODULES: &[SourceModule<'static>] = &[
         path: "std::fs",
         source: include_str!("../../library/std/fs/mod.nk"),
     },
+    SourceModule {
+        path: "std::fs::source",
+        source: include_str!("../../library/std/fs/source.nk"),
+    },
 ];
 fn error(span: Span, message: impl Into<String>) -> Vec<Diagnostic> {
     vec![Diagnostic {

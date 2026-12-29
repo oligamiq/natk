@@ -32,8 +32,11 @@ mod host_codrive_stage;
 mod host_codrive_strip;
 #[path = "../../runtime/core-wasm/input.rs"]
 mod host_input;
+#[path = "../../runtime/core-wasm/source_read.rs"]
+mod host_source;
 #[path = "../../runtime/core-wasm/storage.rs"]
 mod host_storage;
+pub use host_source::{MAX_SOURCE_FILES, MAX_SOURCE_READ_BYTES, SourceBinding};
 const CODRIVE_ABI: &str = "natk.codrive.test.v1";
 pub use host_storage::{DiagnosticRecord, MAX_STORAGE_WORDS, PublishedBytes, PublishedDiagnostics};
 #[path = "../../runtime/core-wasm/stdout.rs"]
@@ -90,6 +93,8 @@ enum HostKind {
     Storage,
     InputStorage,
     StorageOutput,
+    SourceStorage,
+    SourceStorageOutput,
     InputStorageOutput,
     InputStorageOutputDiagnostics,
     Stdout {
@@ -120,12 +125,20 @@ impl HostKind {
                 | Self::StorageOutput
                 | Self::InputStorageOutput
                 | Self::InputStorageOutputDiagnostics
+                | Self::SourceStorage
+                | Self::SourceStorageOutput
         )
+    }
+    fn source_files(self) -> bool {
+        matches!(self, Self::SourceStorage | Self::SourceStorageOutput)
     }
     fn output(self) -> bool {
         matches!(
             self,
-            Self::StorageOutput | Self::InputStorageOutput | Self::InputStorageOutputDiagnostics
+            Self::StorageOutput
+                | Self::InputStorageOutput
+                | Self::InputStorageOutputDiagnostics
+                | Self::SourceStorageOutput
         )
     }
     fn diagnostics(self) -> bool {
@@ -367,6 +380,9 @@ impl Artifact {
     }
     pub fn requires_diagnostic_output(&self) -> bool {
         self.host.diagnostics()
+    }
+    pub fn requires_source_files(&self) -> bool {
+        self.host.source_files()
     }
     pub fn requires_storage(&self) -> bool {
         self.host.storage()
@@ -3630,6 +3646,8 @@ fn lower(
     let mut async_codrive_authority = None;
     let mut graph_mode = HostGraphMode::Ordinary;
     let mut has_input = false;
+    let mut has_source = false;
+    let mut source_role = None;
     let mut has_storage = false;
     let mut has_output = false;
     let mut has_diagnostics = false;
@@ -3645,6 +3663,7 @@ fn lower(
             || h.is_async != HostGraphMode::from_source(kind.value).is_some()
             || (!host_input::primitive(kind.value)
                 && !storage_primitive(kind.value)
+                && !host_source::primitive(kind.value)
                 && kind.value != "block_publish"
                 && kind.value != "block_report"
                 && !any_codrive_primitive(kind.value))
@@ -3664,6 +3683,7 @@ fn lower(
             graph_mode = mode;
         }
         has_input |= host_input::primitive(kind.value);
+        has_source |= host_source::primitive(kind.value);
         has_storage |= storage_primitive(kind.value);
         has_output |= kind.value == "block_publish";
         has_diagnostics |= kind.value == "block_report";
@@ -3678,6 +3698,31 @@ fn lower(
                 .transpose()?
                 .unwrap_or(ScalarType::Unit);
             scope_roles.discover(kind.value, result, &enums, h.name.span)?;
+        }
+        if kind.value == "source_open" {
+            let result = h
+                .result
+                .as_ref()
+                .map(|t| scalar(t, &enums))
+                .transpose()?
+                .unwrap_or(ScalarType::Unit);
+            let ScalarType::Enum(id) = result else {
+                return fail(
+                    h.name.span,
+                    "source acquisition requires nonCopy enum(Resource,u64)",
+                );
+            };
+            let def = &enums[id as usize];
+            if !def.noncopy || def.variants.len() != 2 || def.variants[1].1 != ScalarType::U64 {
+                return fail(
+                    h.name.span,
+                    "source acquisition ABI requires nonCopy enum(Resource,u64)",
+                );
+            }
+            let resource @ ScalarType::Resource(_) = def.variants[0].1 else {
+                return fail(h.name.span, "source acquisition success must own resource");
+            };
+            source_role = Some(resource);
         }
         let role = match kind.value {
             "input_open" => Some(0),
@@ -3746,6 +3791,7 @@ fn lower(
             || has_codrive
             || has_task
             || has_input
+            || has_source
             || has_storage
             || has_output
             || has_diagnostics
@@ -3767,6 +3813,7 @@ fn lower(
         scope_roles.complete(module_span)?;
     } else if names.len()
         != 4 * usize::from(has_input)
+            + 3 * usize::from(has_source)
             + 8 * usize::from(has_storage)
             + usize::from(names.contains("block_truncate"))
             + usize::from(has_output)
@@ -3782,6 +3829,7 @@ fn lower(
             + host_codrive::TASK_NAMES.len() * usize::from(has_task)
         || has_codrive
             && (has_input
+                || has_source
                 || has_storage
                 || has_output
                 || has_diagnostics
@@ -3796,6 +3844,15 @@ fn lower(
         || has_task && roles[7..].iter().any(Option::is_none)
         || has_diagnostics && !(has_input && has_storage && has_output)
         || has_output && !has_storage
+        || has_source
+            && (!has_storage
+                || has_input
+                || has_diagnostics
+                || source_role.is_none()
+                || module
+                    .items
+                    .iter()
+                    .any(|item| matches!(&item.value, Item::Function(f) if f.is_async)))
         || has_input && roles[0].is_none()
         || has_storage && (roles[1].is_none() || roles[2].is_none())
     {
@@ -3805,10 +3862,11 @@ fn lower(
         );
     }
     // Provider, Block, and Input are distinct nominal ownership authorities.
-    if roles
-        .iter()
-        .flatten()
-        .any(|r| roles.iter().flatten().filter(|x| *x == r).count() != 1)
+    if source_role.is_some_and(|source| roles.iter().flatten().any(|role| *role == source))
+        || roles
+            .iter()
+            .flatten()
+            .any(|r| roles.iter().flatten().filter(|x| *x == r).count() != 1)
     {
         return fail(
             module_span,
@@ -3840,6 +3898,7 @@ fn lower(
             .transpose()?
             .unwrap_or(ScalarType::Unit);
         let input = roles[0].unwrap_or(ScalarType::Unit);
+        let source = source_role.unwrap_or(ScalarType::Unit);
         let provider = roles[1].unwrap_or(ScalarType::Unit);
         let block = roles[2].unwrap_or(ScalarType::Unit);
         let word = ScalarType::U64;
@@ -3964,6 +4023,17 @@ fn lower(
                 "pair_stop" => {
                     parameters == [pair, boolean] && refs == [Some(true), None] && result == unit
                 }
+                "source_open" => {
+                    parameters == [ScalarType::Str16]
+                        && refs == [None]
+                        && variant_pair(source, word, true)
+                }
+                "source_read" => {
+                    parameters == [source, block, word]
+                        && refs == [Some(true), Some(true), None]
+                        && matches!(result, ScalarType::Enum(id) if { let d = &enums[id as usize]; !d.noncopy && d.try_tags.is_none() && d.variants.iter().copied().eq([("Bytes",word),("End",unit),("Err",word)]) })
+                }
+                "source_close" => parameters == [source] && refs == [None] && result == unit,
                 "input_len" => parameters == [input] && refs == [Some(false)] && result == word,
                 "input_byte" => {
                     parameters == [input, word] && refs == [Some(false), None] && result == word
@@ -4049,6 +4119,8 @@ fn lower(
             host_codrive::TASK_ABI
         } else if codrive_primitive(primitive) {
             CODRIVE_ABI
+        } else if host_source::primitive(primitive) {
+            host_source::ABI
         } else if host_input::primitive(primitive) {
             host_input::ABI
         } else if primitive == "block_publish" {
@@ -4396,6 +4468,8 @@ fn lower(
     module.section(&funcs).section(&exports).section(&code);
     let wasm = module.finish();
     let host = match (has_input, has_storage, has_output) {
+        (false, true, true) if has_source => HostKind::SourceStorageOutput,
+        (false, true, false) if has_source => HostKind::SourceStorage,
         (true, true, true) if has_diagnostics => HostKind::InputStorageOutputDiagnostics,
         (true, true, true) => HostKind::InputStorageOutput,
         (false, true, true) => HostKind::StorageOutput,
@@ -4489,7 +4563,7 @@ fn compile_module(
     // Only the bounded effect lowerers lack scope provenance; their
     // annotations must become explicit Unknown reports, never disappear.
     let (effect_module, opaque) = optimization::effect_source(module).map_err(|e| vec![e])?;
-    let input_mode=module.items.iter().any(|i|matches!(&i.value,Item::Host(h) if h.attributes.iter().any(|a|a.value.name.value=="host"&&a.value.arguments.first().is_some_and(|p|host_input::primitive(p.value)||storage_primitive(p.value)||p.value=="block_publish"||p.value=="block_report"||any_codrive_primitive(p.value)))));
+    let input_mode=module.items.iter().any(|i|matches!(&i.value,Item::Host(h) if h.attributes.iter().any(|a|a.value.name.value=="host"&&a.value.arguments.first().is_some_and(|p|host_input::primitive(p.value)||host_source::primitive(p.value)||storage_primitive(p.value)||p.value=="block_publish"||p.value=="block_report"||any_codrive_primitive(p.value)))));
     let codrive_mode=module.items.iter().any(|i|matches!(&i.value,Item::Host(h) if h.attributes.iter().any(|a|a.value.name.value=="host"&&a.value.arguments.first().is_some_and(|p|any_codrive_primitive(p.value)))));
     let codrive_await_mode=module.items.iter().any(|i|matches!(&i.value,Item::Host(h) if h.attributes.iter().any(|a|a.value.name.value=="host"&&a.value.arguments.first().is_some_and(|p|HostGraphMode::from_source(p.value).is_some()))));
     let owned_product = owned_product_declaration(module);
@@ -4794,6 +4868,7 @@ pub fn load_bootstrap_artifact(bytes: Vec<u8>) -> Result<Artifact, String> {
     let mut pending = false;
     let mut codrive = false;
     let mut stdout = false;
+    let mut source = false;
     let (mut input, mut storage, mut output, mut diagnostics) = (false, false, false, false);
     for payload in Parser::new(0).parse_all(&bytes) {
         match payload.map_err(|e| e.to_string())? {
@@ -4810,6 +4885,7 @@ pub fn load_bootstrap_artifact(bytes: Vec<u8>) -> Result<Artifact, String> {
                     }
                     match (imp.module, imp.name) {
                         (host_input::ABI, name) if host_input::primitive(name) => input = true,
+                        (host_source::ABI, name) if host_source::primitive(name) => source = true,
                         (host_storage::ABI, name) if storage_primitive(name) => storage = true,
                         (host_storage::OUTPUT_ABI, "block_publish") => output = true,
                         (host_storage::DIAG_ABI, "block_report") => diagnostics = true,
@@ -4858,6 +4934,7 @@ pub fn load_bootstrap_artifact(bytes: Vec<u8>) -> Result<Artifact, String> {
                     // group verifier rejects incomplete, duplicate or mixed
                     // Pending protocols.
                     let max_imports = 13
+                        + 3 * usize::from(source)
                         + usize::from(imports.contains(&(host_storage::ABI, "block_truncate")))
                         + usize::from(imports.contains(&(host_storage::DIAG_ABI, "block_report")));
                     if imports.len()
@@ -4900,6 +4977,9 @@ pub fn load_bootstrap_artifact(bytes: Vec<u8>) -> Result<Artifact, String> {
             _ => {}
         }
     }
+    if source && (pending || codrive || stdout || input || diagnostics || !storage) {
+        return Err("mixed or incomplete source-read backing authority".into());
+    }
     if codrive && (pending || input || storage || output || diagnostics || stdout) {
         return Err("mixed Co-Drive capability groups".into());
     }
@@ -4933,6 +5013,8 @@ pub fn load_bootstrap_artifact(bytes: Vec<u8>) -> Result<Artifact, String> {
             return Err("bootstrap artifact has invalid defined _start signature".into());
         }
         match (input, storage, output) {
+            (false, true, true) if source => HostKind::SourceStorageOutput,
+            (false, true, false) if source => HostKind::SourceStorage,
             (false, false, false) if codrive => HostKind::CoDriveTest,
             (false, false, false) => HostKind::Pure,
             (true, false, false) => HostKind::Input,
@@ -4979,6 +5061,8 @@ pub fn verify_artifact(artifact: &Artifact) -> Result<(), String> {
         | HostKind::Storage
         | HostKind::InputStorage
         | HostKind::StorageOutput
+        | HostKind::SourceStorage
+        | HostKind::SourceStorageOutput
         | HostKind::InputStorageOutput
         | HostKind::InputStorageOutputDiagnostics => {
             verify_inner(artifact.wasm(), true, 16)?;
@@ -5110,6 +5194,8 @@ pub fn execute_with_report(artifact: &Artifact, fuel: u64) -> Result<(Value, Asy
         | HostKind::Storage
         | HostKind::InputStorage
         | HostKind::StorageOutput
+        | HostKind::SourceStorage
+        | HostKind::SourceStorageOutput
         | HostKind::InputStorageOutput
         | HostKind::InputStorageOutputDiagnostics => {
             Err("explicit authorized input/backing required".into())
@@ -5352,6 +5438,29 @@ pub fn execute_with_artifact_and_diagnostics(
 ) -> Result<(Value, Option<PublishedBytes>, Option<PublishedDiagnostics>), String> {
     verify_artifact(artifact)?;
     host_input::execute(artifact, fuel, bytes, Some(words), true)
+}
+/// Execute the explicit source-read and word backing protocol. The caller
+/// supplies already-open read authorities keyed by bounded logical aliases.
+pub fn execute_with_source_files(
+    artifact: &Artifact,
+    fuel: u64,
+    sources: Vec<SourceBinding>,
+    words: usize,
+) -> Result<Value, String> {
+    verify_artifact(artifact)?;
+    host_input::execute_backing(artifact, fuel, None, Some(words), false, Some(sources))
+        .map(|(v, _, _)| v)
+}
+/// Same source backing with explicit publication of the completed owned block.
+pub fn execute_with_source_files_and_output(
+    artifact: &Artifact,
+    fuel: u64,
+    sources: Vec<SourceBinding>,
+    words: usize,
+) -> Result<(Value, Option<PublishedBytes>), String> {
+    verify_artifact(artifact)?;
+    host_input::execute_backing(artifact, fuel, None, Some(words), true, Some(sources))
+        .map(|(v, p, _)| (v, p))
 }
 /// Run the explicit stdout ABI with a caller-authorized bounded writer.
 pub fn execute_with_output(

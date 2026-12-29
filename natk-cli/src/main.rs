@@ -1,13 +1,14 @@
 mod project;
 
 use natk_core::{
-    Artifact, BuildProfile, MAX_INPUT_BYTES, MAX_STORAGE_WORDS, OptimizationEvidence,
-    OptimizationStatus, STANDARD_MODULES, SourceModule, Value, WasiLegacyArtifact, WasiP3Artifact,
-    compile_wasi_p1_with_modules_and_profile, compile_wasi_p2_with_modules_and_profile,
-    compile_wasi_p3_with_modules_and_profile, compile_with_modules_and_profile, execute,
-    execute_with_artifact_and_diagnostics, execute_with_filesystem_permission, execute_with_input,
-    execute_with_input_and_storage, execute_with_storage, verify_artifact, verify_wasi_p1,
-    verify_wasi_p2, verify_wasi_p3,
+    Artifact, BuildProfile, MAX_INPUT_BYTES, MAX_SOURCE_FILES, MAX_STORAGE_WORDS,
+    OptimizationEvidence, OptimizationStatus, STANDARD_MODULES, SourceBinding, SourceModule, Value,
+    WasiLegacyArtifact, WasiP3Artifact, compile_wasi_p1_with_modules_and_profile,
+    compile_wasi_p2_with_modules_and_profile, compile_wasi_p3_with_modules_and_profile,
+    compile_with_modules_and_profile, execute, execute_with_artifact_and_diagnostics,
+    execute_with_filesystem_permission, execute_with_input, execute_with_input_and_storage,
+    execute_with_source_files, execute_with_source_files_and_output, execute_with_storage,
+    verify_artifact, verify_wasi_p1, verify_wasi_p2, verify_wasi_p3,
 };
 use std::{
     env,
@@ -52,6 +53,7 @@ Options:
   --fuel <limit>                 Positive execution fuel limit
   --emit-wasm <new-file>          Also save the compiled Wasm artifact
   --input-file <file>            Authorize bounded Core input backing
+  --source-file <alias> <file>   Authorize an explicit read-only Core source binding (repeatable)
   --arena-words <budget>         Explicit Core storage budget
   --output-file <new-file>       Authorize Core artifact publication
   -h, --help                    Show this help
@@ -245,6 +247,7 @@ struct Options {
     fuel: Option<u64>,
     emit: Option<PathBuf>,
     input: Option<PathBuf>,
+    source_files: Vec<(String, PathBuf)>,
     arena: Option<usize>,
     output: Option<PathBuf>,
 }
@@ -309,6 +312,7 @@ fn parse(args: impl Iterator<Item = OsString>, mode: Mode) -> RunResult<Options>
         fuel: None,
         emit: None,
         input: None,
+        source_files: Vec::new(),
         arena: None,
         output: None,
     };
@@ -339,6 +343,7 @@ fn parse(args: impl Iterator<Item = OsString>, mode: Mode) -> RunResult<Options>
             }
             "--dir"
             | "--input-file"
+            | "--source-file"
             | "--output-file"
             | "--arena-words"
             | "--fuel"
@@ -381,6 +386,27 @@ fn parse(args: impl Iterator<Item = OsString>, mode: Mode) -> RunResult<Options>
             }
             "--emit-wasm" => set_once(&mut opts.emit, value(&mut args, f)?.into(), f)?,
             "--input-file" => set_once(&mut opts.input, value(&mut args, f)?.into(), f)?,
+            "--source-file" => {
+                let alias = value(&mut args, f)?
+                    .into_string()
+                    .map_err(|_| usage("source alias must be UTF-8"))?;
+                let path = PathBuf::from(value(&mut args, f)?);
+                if alias.is_empty()
+                    || alias.len() > 16
+                    || alias == "."
+                    || alias == ".."
+                    || !alias
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+                    || opts.source_files.iter().any(|(name, _)| name == &alias)
+                {
+                    return Err(usage("invalid or duplicate source alias"));
+                }
+                if opts.source_files.len() >= MAX_SOURCE_FILES {
+                    return Err(usage("too many source bindings"));
+                }
+                opts.source_files.push((alias, path));
+            }
             "--output-file" => set_once(&mut opts.output, value(&mut args, f)?.into(), f)?,
             "--arena-words" => {
                 let n = value(&mut args, f)?
@@ -445,10 +471,18 @@ fn parse(args: impl Iterator<Item = OsString>, mode: Mode) -> RunResult<Options>
         return Ok(opts);
     }
     if (opts.target != Target::Core || opts.dir.is_some())
-        && (opts.input.is_some() || opts.arena.is_some() || opts.output.is_some())
+        && (opts.input.is_some()
+            || !opts.source_files.is_empty()
+            || opts.arena.is_some()
+            || opts.output.is_some())
     {
         return Err(usage(
             "explicit input/storage/output backing is only available for the Core target, without --dir",
+        ));
+    }
+    if !opts.source_files.is_empty() && (opts.input.is_some() || opts.arena.is_none()) {
+        return Err(usage(
+            "--source-file requires explicit --arena-words and cannot combine with --input-file",
         ));
     }
     if opts.output.is_some() && opts.arena.is_none() {
@@ -764,6 +798,19 @@ fn run(mut opts: Options) -> RunResult<i32> {
             "test host imports are not supported by natk run",
         ));
     }
+    if a.requires_source_files() && opts.source_files.is_empty() {
+        const MESSAGE: &str =
+            "this program uses source-file I/O; provide --source-file <alias> <authorized-file>";
+        if opts.permission_strict {
+            return Err(authorization(MESSAGE));
+        }
+        eprintln!("warning: {MESSAGE}");
+    }
+    if !a.requires_source_files() && !opts.source_files.is_empty() {
+        return Err(authorization(
+            "source-file authorizations must match the artifact",
+        ));
+    }
     if a.requires_input() != opts.input.is_some()
         || a.requires_storage() != opts.arena.is_some()
         || a.requires_artifact_output() != opts.output.is_some()
@@ -784,15 +831,58 @@ fn run(mut opts: Options) -> RunResult<i32> {
     } else {
         None
     };
+    // Explicit caller-selected paths are opened read-only *outside* the guest.
+    // The guest sees short aliases, never a path or ambient directory.
+    let authorized_sources = if a.requires_source_files() {
+        let mut files = Vec::new();
+        for (name, path) in &opts.source_files {
+            if !fs::metadata(path)
+                .map_err(|e| failure(format!("Cannot inspect authorized source {path:?}: {e}")))?
+                .is_file()
+            {
+                return Err(authorization(format!(
+                    "Authorized source {path:?} is not an ordinary file"
+                )));
+            }
+            let reader = fs::File::open(path)
+                .map_err(|e| failure(format!("Cannot open authorized source {path:?}: {e}")))?;
+            if !reader
+                .metadata()
+                .map_err(|e| failure(format!("Cannot inspect opened source {path:?}: {e}")))?
+                .is_file()
+            {
+                return Err(authorization(format!(
+                    "Authorized source {path:?} is not an ordinary file"
+                )));
+            }
+            files.push(SourceBinding {
+                name: name.clone(),
+                reader: Box::new(reader),
+            });
+        }
+        Some(files)
+    } else {
+        None
+    };
     maybe_emit(&opts, a.wasm())?;
     let result = if let Some(path) = &opts.output {
-        execute_with_artifact_and_diagnostics(
-            &a,
-            opts.fuel.unwrap_or(100_000_000),
-            authorized_bytes,
-            opts.arena.expect("validated budget"),
-        )
-        .and_then(|(value, publication, diagnostics)| {
+        let execution = if let Some(sources) = authorized_sources {
+            execute_with_source_files_and_output(
+                &a,
+                opts.fuel.unwrap_or(100_000_000),
+                sources,
+                opts.arena.expect("validated budget"),
+            )
+            .map(|(value, publication)| (value, publication, None))
+        } else {
+            execute_with_artifact_and_diagnostics(
+                &a,
+                opts.fuel.unwrap_or(100_000_000),
+                authorized_bytes,
+                opts.arena.expect("validated budget"),
+            )
+        };
+        execution.and_then(|(value, publication, diagnostics)| {
             if let Some(diagnostics) = diagnostics {
                 for row in diagnostics.rows() {
                     let status = if row.status == 106 {
@@ -830,21 +920,27 @@ fn run(mut opts: Options) -> RunResult<i32> {
             } else {
                 1_000_000
             });
-        match (authorized_bytes, opts.arena, &opts.dir) {
-            (Some(bytes), Some(words), None) => {
-                execute_with_input_and_storage(&a, budget, bytes, words)
+        if let Some(sources) = authorized_sources {
+            execute_with_source_files(&a, budget, sources, opts.arena.expect("validated budget"))
+        } else {
+            match (authorized_bytes, opts.arena, &opts.dir) {
+                (Some(bytes), Some(words), None) => {
+                    execute_with_input_and_storage(&a, budget, bytes, words)
+                }
+                (Some(bytes), None, None) => execute_with_input(&a, budget, bytes),
+                (None, Some(words), None) => execute_with_storage(&a, budget, words),
+                (None, None, directory) if a.is_file_output() => {
+                    execute_with_filesystem_permission(
+                        &a,
+                        budget,
+                        directory.as_deref(),
+                        Arc::new(AtomicBool::new(false)),
+                    )
+                    .map(|(v, _)| v)
+                }
+                (None, None, None) => execute(&a, budget),
+                _ => Err("unsupported combined backing/output target".into()),
             }
-            (Some(bytes), None, None) => execute_with_input(&a, budget, bytes),
-            (None, Some(words), None) => execute_with_storage(&a, budget, words),
-            (None, None, directory) if a.is_file_output() => execute_with_filesystem_permission(
-                &a,
-                budget,
-                directory.as_deref(),
-                Arc::new(AtomicBool::new(false)),
-            )
-            .map(|(v, _)| v),
-            (None, None, None) => execute(&a, budget),
-            _ => Err("unsupported combined backing/output target".into()),
         }
     }
     .map_err(|e| failure(format!("Execution failed: {e}")))?;

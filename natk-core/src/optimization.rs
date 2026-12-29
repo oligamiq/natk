@@ -777,6 +777,9 @@ fn verify_mode(
                 target: match host {
                     HostKind::Input => "core-memoryless+explicit-input",
                     HostKind::CoDriveTest => "core-memoryless+explicit-codrive-test",
+                    HostKind::SourceStorage | HostKind::SourceStorageOutput => {
+                        "core-memoryless+explicit-source-storage"
+                    }
                     HostKind::Storage | HostKind::StorageOutput => {
                         "core-memoryless+explicit-storage"
                     }

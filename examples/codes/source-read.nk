@@ -1,0 +1,47 @@
+use alloc::words::Provider;
+use alloc::words::Block;
+use alloc::words::ProviderResult;
+use alloc::words::BlockResult;
+use alloc::words::Closing;
+use alloc::words::Word;
+use alloc::words::Status;
+use alloc::words::open as provider_open;
+use alloc::words::allocate;
+use alloc::words::finish;
+use alloc::words::close as block_close;
+use alloc::words::get;
+use alloc::words::truncate;
+use std::fs::source::SourceFile;
+use std::fs::source::Open;
+use std::fs::source::Read;
+use std::fs::source::open;
+use std::fs::source::read;
+use std::fs::source::close;
+// Exactly four caller-budgeted words; every successful read is consumed
+// before truncating the initialized prefix for reuse. No hidden allocation.
+fn checksum(file:&mut SourceFile,b:&mut Block)->u64{
+    let mut total:u64=0;
+    while true{
+        match read(&mut file,&mut b,4){
+            Read::Bytes(n)=>{
+                let mut i:u64=0;
+                while i<n{match get(&b,i){Word::Ok(v)=>{total=total+v;},Word::Err(e)=>{return 1000+e;},}i=i+1;}
+                match truncate(&mut b,0){Status::Ok=>{},Status::Err(e)=>{return 1100+e;},}
+            },
+            Read::End=>{return total;},
+            Read::Err(e)=>{return 1200+e;},
+        }
+    }
+    return total;
+}
+fn selected(b:&mut Block)->u64{
+    match open("main.nk"){
+        Open::Ok(f)=>{let mut file=f;let n=checksum(&mut file,&mut b);close(file);return n;},
+        Open::Err(e)=>{return 1300+e;},
+    }
+}
+fn work(p:&Provider)->u64{
+    match allocate(&p,4){BlockResult::Ok(b)=>{let mut block=b;let n=selected(&mut block);block_close(block);return n;},BlockResult::Err(e)=>{return 1400+e;},}
+}
+fn settle(p:Provider,n:u64)->u64{match finish(p){Closing::Closed=>{return n;},Closing::Busy(p2)=>{return settle(p2,n);},}}
+fn main()->u64{match provider_open(){ProviderResult::Ok(p)=>{let n=work(&p);return settle(p,n);},ProviderResult::Err(e)=>{return 1500+e;},}}

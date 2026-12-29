@@ -1095,3 +1095,129 @@ fn main()->u64{let mut c=Counter::Count(40);let n=update(&mut c,true);return n+t
         b"82\n",
     );
 }
+
+#[test]
+fn source_read_is_explicit_bounded_and_read_only() {
+    let d = tempfile::tempdir().unwrap();
+    fs::write(d.path().join("main.nk"), b"unapproved").unwrap();
+    fs::write(d.path().join("chosen.txt"), b"abcdefghi").unwrap();
+    let src = include_str!("../../examples/codes/source-read.nk");
+    ok(
+        &run(
+            d.path(),
+            src,
+            &[
+                "--source-file",
+                "main.nk",
+                "chosen.txt",
+                "--arena-words",
+                "4",
+            ],
+        ),
+        b"909\n",
+    );
+    assert_eq!(fs::read(d.path().join("chosen.txt")).unwrap(), b"abcdefghi");
+    let denied = run(d.path(), src, &["--arena-words", "4"]);
+    ok(&denied, b"1301\n");
+    assert!(
+        String::from_utf8_lossy(&denied.stderr)
+            .contains("warning: this program uses source-file I/O")
+    );
+    fail(
+        &run(
+            d.path(),
+            src,
+            &["--arena-words", "4", "--permission-policy", "strict"],
+        ),
+        "provide --source-file",
+    );
+    fail(
+        &run(d.path(), src, &["--source-file", "main.nk", "chosen.txt"]),
+        "requires explicit --arena-words",
+    );
+    fail(
+        &run(
+            d.path(),
+            src,
+            &[
+                "--source-file",
+                "../main.nk",
+                "chosen.txt",
+                "--arena-words",
+                "4",
+            ],
+        ),
+        "invalid or duplicate source alias",
+    );
+    fail(
+        &run(
+            d.path(),
+            src,
+            &["--source-file", "main.nk", ".", "--arena-words", "4"],
+        ),
+        "not an ordinary file",
+    );
+    fail(
+        &run(
+            d.path(),
+            src,
+            &[
+                "--source-file",
+                "main.nk",
+                "chosen.txt",
+                "--arena-words",
+                "4",
+                "--target",
+                "wasi-p2",
+            ],
+        ),
+        "only available for the Core target",
+    );
+    fail(
+        &run(
+            d.path(),
+            "fn main()->u64{42}",
+            &[
+                "--source-file",
+                "main.nk",
+                "chosen.txt",
+                "--arena-words",
+                "4",
+            ],
+        ),
+        "authorizations must match the artifact",
+    );
+}
+
+#[test]
+fn source_read_can_publish_owned_bytes_without_overwrite() {
+    let d = tempfile::tempdir().unwrap();
+    fs::write(d.path().join("chosen.txt"), b"abc").unwrap();
+    let src = r#"
+use alloc::words::Provider;use alloc::words::Block;use alloc::words::ProviderResult;use alloc::words::BlockResult;use alloc::words::Closing;
+use alloc::words::open as provider_open;use alloc::words::allocate;use alloc::words::close as block_close;use alloc::words::finish;
+use alloc::publish::Publication;use alloc::publish::publish;
+use std::fs::source::Open;use std::fs::source::Read;use std::fs::source::open;use std::fs::source::read;use std::fs::source::close;
+fn step(b:&mut Block)->u64{match open("a.nk"){Open::Ok(f)=>{let mut file=f;let r=read(&mut file,&mut b,3);close(file);match r{Read::Bytes(n)=>{return n;},Read::End=>{return 0;},Read::Err(e)=>{return 100+e;},}},Open::Err(e)=>{return 200+e;},}}
+fn work(p:&Provider)->u64{match allocate(&p,3){BlockResult::Ok(b)=>{let mut block=b;let n=step(&mut block);if n!=3{block_close(block);return n+1000;}match publish(block){Publication::Ok=>{return 0;},Publication::Err(owner)=>{block_close(owner);return 300;},}},BlockResult::Err(e)=>{return 400+e;},}}
+fn settle(p:Provider,n:u64)->u64{match finish(p){Closing::Closed=>{return n;},Closing::Busy(p2)=>{return settle(p2,n);},}}
+fn main()->u64{match provider_open(){ProviderResult::Ok(p)=>{let n=work(&p);return settle(p,n);},ProviderResult::Err(e)=>{return 500+e;},}}
+"#;
+    let args = [
+        "--source-file",
+        "a.nk",
+        "chosen.txt",
+        "--arena-words",
+        "3",
+        "--output-file",
+        "out.bin",
+    ];
+    ok(&run(d.path(), src, &args), b"0\n");
+    assert_eq!(fs::read(d.path().join("out.bin")).unwrap(), b"abc");
+    fail(
+        &run(d.path(), src, &args),
+        "Cannot create authorized artifact",
+    );
+    assert_eq!(fs::read(d.path().join("out.bin")).unwrap(), b"abc");
+    assert_eq!(fs::read(d.path().join("chosen.txt")).unwrap(), b"abc");
+}

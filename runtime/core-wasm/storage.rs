@@ -138,6 +138,35 @@ impl Storage {
         }
     }
 
+    /// Explicit remaining initialized-prefix capacity. Source read checks
+    /// this before advancing the owned reader; no allocator is consulted.
+    pub(super) fn block_remaining(&self, block: i64) -> Result<usize, String> {
+        let b = self.block(block)?;
+        b.capacity
+            .checked_sub(b.words.len())
+            .ok_or_else(|| "storage initialized-prefix invariant".into())
+    }
+
+    pub(super) fn block_append_bytes(&mut self, block: i64, bytes: &[u8]) -> Result<(), String> {
+        let b = self.block_mut(block)?;
+        if bytes.len()
+            > b.capacity
+                .checked_sub(b.words.len())
+                .ok_or("storage initialized-prefix invariant")?
+            || bytes.len()
+                > b.words
+                    .capacity()
+                    .checked_sub(b.words.len())
+                    .ok_or("storage physical capacity invariant")?
+        {
+            return Err("source read exceeded reserved backing".into());
+        }
+        for &byte in bytes {
+            b.words.push(u64::from(byte));
+        }
+        Ok(())
+    }
+
     pub(super) fn block_push(&mut self, block: i64, word: i64) -> Result<(i64, i64, i64), String> {
         let b = self.block_mut(block)?;
         if b.words.len() >= b.capacity {
