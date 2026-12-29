@@ -55,8 +55,8 @@ pub struct DriveReport {
     /// External parent-stop decisions accepted by a protected wait, not
     /// controller notifications or explicit per-worker guest stop calls.
     pub parent_stop_requests: u64,
-    /// Accepted parent decisions for which BOTH actual terminal
-    /// acknowledgements were observed; reaping remains separate.
+    /// Accepted parent decisions for which every actual scoped interest
+    /// acknowledged terminal, one or two; reaping remains separate.
     pub parent_terminal_acks: u64,
     /// Explicit user-duration fast deadlines selected after a same-lock
     /// readiness check. No child stop or permit is issued on this path.
@@ -106,14 +106,14 @@ pub struct InterestKey {
     generation: u64,
 }
 
-/// Opaque signal identity for one protected wait on exactly two admitted
-/// parked interests. A fresh nonce distinguishes retries on the SAME pair;
+/// Opaque signal identity for one protected wait on one or two admitted
+/// parked interests. A fresh nonce distinguishes retries on the same set;
 /// clones authorize only requesting parent stop, never consuming an owner.
 #[derive(Debug, Clone)]
 pub struct ParentStopKey {
     hub: Weak<Hub>,
     nonce: u64,
-    pair: [(usize, u64); 2],
+    interests: ParentInterests,
 }
 #[must_use]
 #[derive(Debug)]
@@ -141,11 +141,26 @@ pub enum DeadlineWait {
     SettledExpired(WakeSet),
 }
 
-fn pair_identity(left: &ParkedOp, right: &ParkedOp) -> [(usize, u64); 2] {
-    [
-        (left.key.slot, left.key.generation),
-        (right.key.slot, right.key.generation),
-    ]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParentInterests {
+    One((usize, u64)),
+    Pair([(usize, u64); 2]),
+}
+impl ParentInterests {
+    fn as_slice(&self) -> &[(usize, u64)] {
+        match self {
+            Self::One(identity) => std::slice::from_ref(identity),
+            Self::Pair(identities) => identities,
+        }
+    }
+}
+fn parent_identity(left: &ParkedOp, right: Option<&ParkedOp>) -> ParentInterests {
+    let l = (left.key.slot, left.key.generation);
+    if let Some(right) = right {
+        ParentInterests::Pair([l, (right.key.slot, right.key.generation)])
+    } else {
+        ParentInterests::One(l)
+    }
 }
 
 /// Explicit test-only event schedule, released by a host controller after
@@ -254,7 +269,7 @@ struct Slot {
 #[derive(Debug)]
 struct ParentScope {
     nonce: u64,
-    pair: [(usize, u64); 2],
+    interests: ParentInterests,
     requested: bool,
     accepted: bool,
 }
@@ -270,13 +285,13 @@ impl State {
     fn parent_scope(&self, key: &ParentStopKey) -> Result<&ParentScope, DriveError> {
         self.parent_scope
             .as_ref()
-            .filter(|scope| scope.nonce == key.nonce && scope.pair == key.pair)
+            .filter(|scope| scope.nonce == key.nonce && scope.interests == key.interests)
             .ok_or(DriveError::StaleParentScope)
     }
     fn parent_scope_mut(&mut self, key: &ParentStopKey) -> Result<&mut ParentScope, DriveError> {
         self.parent_scope
             .as_mut()
-            .filter(|scope| scope.nonce == key.nonce && scope.pair == key.pair)
+            .filter(|scope| scope.nonce == key.nonce && scope.interests == key.interests)
             .ok_or(DriveError::StaleParentScope)
     }
     fn slot(&self, key: &InterestKey) -> Result<&Slot, DriveError> {
@@ -360,7 +375,7 @@ impl EventSource {
         }
         let mut state = self.hub.state.lock().map_err(|_| DriveError::HostFailure)?;
         state.parent_scope(key)?;
-        for (slot, generation) in key.pair {
+        for &(slot, generation) in key.interests.as_slice() {
             if !state
                 .slots
                 .get(slot)
@@ -716,10 +731,23 @@ impl Driver {
         left: &ParkedOp,
         right: &ParkedOp,
     ) -> Result<ParentStopKey, DriveError> {
-        self.validate_pair(left, Some(right))?;
+        self.open_scoped_parent(left, Some(right))
+    }
+    /// A true single admitted child interest, not a Pair with a dummy or duplicate.
+    pub fn open_task_parent_scope(&self, child: &ParkedOp) -> Result<ParentStopKey, DriveError> {
+        self.open_scoped_parent(child, None)
+    }
+    fn open_scoped_parent(
+        &self,
+        left: &ParkedOp,
+        right: Option<&ParkedOp>,
+    ) -> Result<ParentStopKey, DriveError> {
+        self.validate_pair(left, right)?;
         let mut state = self.hub.state.lock().map_err(|_| DriveError::HostFailure)?;
         state.slot(&left.key)?;
-        state.slot(&right.key)?;
+        if let Some(right) = right {
+            state.slot(&right.key)?;
+        }
         if state.parent_scope.is_some() {
             return Err(DriveError::ParentScopeActive);
         }
@@ -728,17 +756,17 @@ impl Driver {
             .checked_add(1)
             .ok_or(DriveError::Exhausted)?;
         state.parent_nonce = nonce;
-        let pair = pair_identity(left, right);
+        let interests = parent_identity(left, right);
         state.parent_scope = Some(ParentScope {
             nonce,
-            pair,
+            interests,
             requested: false,
             accepted: false,
         });
         Ok(ParentStopKey {
             hub: Arc::downgrade(&self.hub),
             nonce,
-            pair,
+            interests,
         })
     }
     /// Explicitly abandon an unused, unsignalled scope before waiting.
@@ -772,14 +800,54 @@ impl Driver {
         timeout: Duration,
         registered: impl FnOnce(),
     ) -> Result<ParentWait, DriveError> {
+        self.wait_scoped_parent_timeout_notify(left, Some(right), key, timeout, false, registered)
+    }
+    /// A single-task protected wait. Before accepting a parent signal,
+    /// confirmed completion wins. Once accepted, actual terminal ack is
+    /// required and no ordinary watchdog can return a residual as success.
+    pub fn wait_task_parent_timeout(
+        &self,
+        child: &ParkedOp,
+        key: &ParentStopKey,
+        timeout: Duration,
+        cancel_on_drive: bool,
+    ) -> Result<ParentWait, DriveError> {
+        self.wait_task_parent_timeout_notify(child, key, timeout, cancel_on_drive, || {})
+    }
+    pub(crate) fn wait_task_parent_timeout_notify(
+        &self,
+        child: &ParkedOp,
+        key: &ParentStopKey,
+        timeout: Duration,
+        cancel_on_drive: bool,
+        registered: impl FnOnce(),
+    ) -> Result<ParentWait, DriveError> {
+        self.wait_scoped_parent_timeout_notify(
+            child,
+            None,
+            key,
+            timeout,
+            cancel_on_drive,
+            registered,
+        )
+    }
+    fn wait_scoped_parent_timeout_notify(
+        &self,
+        left: &ParkedOp,
+        right: Option<&ParkedOp>,
+        key: &ParentStopKey,
+        timeout: Duration,
+        cancel_on_drive: bool,
+        registered: impl FnOnce(),
+    ) -> Result<ParentWait, DriveError> {
         if !key.hub.ptr_eq(&Arc::downgrade(&self.hub)) {
             return Err(DriveError::WrongDriver);
         }
         // Validate the full invocation before admitting it. In particular
         // an erroneous orientation with a real signalled scope cannot
         // discard that pending parent decision via error cleanup.
-        self.validate_pair(left, Some(right))?;
-        if pair_identity(left, right) != key.pair {
+        self.validate_pair(left, right)?;
+        if parent_identity(left, right) != key.interests {
             return Err(DriveError::WrongOwner);
         }
         let deadline = Instant::now()
@@ -789,7 +857,9 @@ impl Driver {
             let state = self.hub.state.lock().map_err(|_| DriveError::HostFailure)?;
             state.parent_scope(key)?;
             state.slot(&left.key)?;
-            state.slot(&right.key)?;
+            if let Some(right) = right {
+                state.slot(&right.key)?;
+            }
         }
         // Only admitted waits get abnormal error/unwind cleanup; normal
         // decisions close atomically in their own critical section.
@@ -798,22 +868,27 @@ impl Driver {
             key,
             active: true,
         };
-        let result = self.wait_parent_inner(left, right, key, deadline, registered);
+        let result =
+            self.wait_parent_inner(left, right, key, deadline, cancel_on_drive, registered);
         cleanup.active = result.is_err();
         result
     }
     fn wait_parent_inner(
         &self,
         left: &ParkedOp,
-        right: &ParkedOp,
+        right: Option<&ParkedOp>,
         key: &ParentStopKey,
         deadline: Instant,
+        cancel_on_drive: bool,
         registered: impl FnOnce(),
     ) -> Result<ParentWait, DriveError> {
         let mut state = self.hub.state.lock().map_err(|_| DriveError::HostFailure)?;
         state.parent_scope(key)?;
         state.slot(&left.key)?;
-        state.slot(&right.key)?;
+        if let Some(right) = right {
+            state.slot(&right.key)?;
+        }
+        let singular = right.is_none();
         let mut registered = Some(registered);
         let mut did_register = false;
         loop {
@@ -821,17 +896,31 @@ impl Driver {
                 state.report.rechecks = state.report.rechecks.saturating_add(1);
                 self.hub.observe.notify_all();
             }
+            // The existing Pair protocol treats the accepted parent
+            // decision before its ready snapshot. The new true single
+            // Task protocol is completion-first up to that acceptance;
+            // this preserves an immutable result and closes the signal
+            // scope atomically, even for a previously requested signal.
+            if singular
+                && !state.parent_scope(key)?.accepted
+                && let Some(wake) = Self::ready_snapshot(&mut state, left, None)?
+            {
+                state.parent_scope = None;
+                return Ok(ParentWait::Observed(wake));
+            }
             let scope = state.parent_scope(key)?;
             if scope.requested && !scope.accepted {
                 // This is the single protected parent decision. Validate
-                // both live slots before modifying either. A completed
+                // all actual scoped slots before modifying any. A completed
                 // child keeps its actual immutable terminal outcome.
                 state.slot(&left.key)?;
-                state.slot(&right.key)?;
+                if let Some(right) = right {
+                    state.slot(&right.key)?;
+                }
                 state.parent_scope_mut(key)?.accepted = true;
                 state.report.parent_stop_requests =
                     state.report.parent_stop_requests.saturating_add(1);
-                for child in [&left.key, &right.key] {
+                for child in std::iter::once(&left.key).chain(right.map(|r| &r.key)) {
                     let slot = state.slot_mut(child)?;
                     if slot.phase == Phase::Pending && !slot.stop {
                         slot.stop = true;
@@ -843,13 +932,15 @@ impl Driver {
             if state.parent_scope(key)?.accepted {
                 // Do not issue a partial wake snapshot or return an
                 // ordinary deadline after accepting parent cancellation.
-                // The actual test workers publish both terminal outcomes.
-                if matches!(state.slot(&left.key)?.phase, Phase::Terminal(_))
-                    && matches!(state.slot(&right.key)?.phase, Phase::Terminal(_))
-                {
-                    let wake = Self::ready_snapshot(&mut state, left, Some(right))?
+                // Every actual scoped worker publishes its terminal outcome.
+                let right_terminal = match right {
+                    Some(right) => matches!(state.slot(&right.key)?.phase, Phase::Terminal(_)),
+                    None => true,
+                };
+                if matches!(state.slot(&left.key)?.phase, Phase::Terminal(_)) && right_terminal {
+                    let wake = Self::ready_snapshot(&mut state, left, right)?
                         .ok_or(DriveError::NotReady)?;
-                    debug_assert_eq!(wake.mask(), 3);
+                    debug_assert_eq!(wake.mask(), if singular { 1 } else { 3 });
                     state.report.parent_terminal_acks =
                         state.report.parent_terminal_acks.saturating_add(1);
                     state.parent_scope = None;
@@ -862,7 +953,18 @@ impl Driver {
                     .map_err(|_| DriveError::HostFailure)?;
                 continue;
             }
-            if let Some(wake) = Self::ready_snapshot(&mut state, left, Some(right))? {
+            if singular && cancel_on_drive {
+                // This is the local lazy-ticket policy, not a parent
+                // decision. Exactly one actual child stop, even if a
+                // later external parent signal is accepted while Pending.
+                let slot = state.slot_mut(&left.key)?;
+                if slot.phase == Phase::Pending && !slot.stop {
+                    slot.stop = true;
+                    state.report.stop_requests = state.report.stop_requests.saturating_add(1);
+                    self.hub.wake.notify_all();
+                }
+            }
+            if let Some(wake) = Self::ready_snapshot(&mut state, left, right)? {
                 // Atomic result AND closure: a late controller request
                 // receives StaleParentScope and cannot be accepted.
                 state.parent_scope = None;
@@ -1060,7 +1162,8 @@ impl Driver {
             };
             if state.parent_scope.as_ref().is_some_and(|scope| {
                 scope
-                    .pair
+                    .interests
+                    .as_slice()
                     .contains(&(operation.key.slot, operation.key.generation))
             }) {
                 return Err(refused(operation, permit, DriveError::ParentScopeActive));
@@ -1127,5 +1230,351 @@ impl Drop for Driver {
         state.slots = Default::default();
         state.parent_scope = None;
         self.hub.observe.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod protected_task_scope_tests {
+    use super::*;
+    const WATCHDOG: Duration = Duration::from_secs(5);
+    fn park(d: &mut Driver, n: u64) -> ParkedOp {
+        match d.advance(ColdOp::pending(n)) {
+            Step::Parked(p) => p,
+            _ => panic!("expected real worker"),
+        }
+    }
+    fn stopped(out: ParentWait) -> WakeSet {
+        match out {
+            ParentWait::ParentStopped(wake) => {
+                assert_eq!(wake.mask(), 1);
+                wake
+            }
+            _ => panic!("expected actual parent stop"),
+        }
+    }
+    fn observed(out: ParentWait) -> WakeSet {
+        match out {
+            ParentWait::Observed(wake) => {
+                assert_eq!(wake.mask(), 1);
+                wake
+            }
+            _ => panic!("expected actual observed child"),
+        }
+    }
+    #[test]
+    fn single_parent_scope_real_ack_not_reap_and_unrelated_child_unaffected() {
+        let mut d = Driver::new();
+        let child = park(&mut d, 11);
+        let other = park(&mut d, 22);
+        let scope = d.open_task_parent_scope(&child).unwrap();
+        assert_eq!(
+            scope.interests.as_slice(),
+            &[(child.key.slot, child.key.generation)]
+        );
+        let event = d.event_source();
+        assert!(event.request_parent_stop(&scope).unwrap());
+        assert!(!event.request_parent_stop(&scope).unwrap());
+        assert_eq!(d.report().stop_requests, 0);
+        assert_eq!(d.close_parent_scope(&scope), Err(DriveError::Unresolved));
+        // Wrong arity and identity must not discard the signalled scope.
+        assert_eq!(
+            d.wait_parent_timeout(&child, &other, &scope, Duration::ZERO)
+                .unwrap_err(),
+            DriveError::WrongOwner
+        );
+        assert_eq!(
+            d.wait_task_parent_timeout(&other, &scope, Duration::ZERO, false)
+                .unwrap_err(),
+            DriveError::WrongOwner
+        );
+        assert_eq!(
+            d.open_parent_scope(&child, &other).unwrap_err(),
+            DriveError::ParentScopeActive
+        );
+        let mut wake = stopped(
+            d.wait_task_parent_timeout(&child, &scope, Duration::ZERO, false)
+                .unwrap(),
+        );
+        assert!(wake.take_right().is_none());
+        assert_eq!(d.report().registrations, 0);
+        let r = d.report();
+        assert_eq!(
+            (
+                r.parent_stop_requests,
+                r.parent_terminal_acks,
+                r.stop_requests,
+                r.resumes,
+                r.settled
+            ),
+            (1, 1, 1, 0, 0)
+        );
+        assert_eq!(
+            event.request_parent_stop(&scope),
+            Err(DriveError::StaleParentScope)
+        );
+        assert!(d.try_ready_any(&other, None).unwrap().is_none());
+        assert_eq!(d.finish(), Err(DriveError::Unresolved));
+        assert_eq!(
+            d.resume(child, wake.take_left().unwrap()).unwrap(),
+            Completion::Cancelled
+        );
+        event.release(&other.interest_key()).unwrap();
+        let mut other_wake = d.wait_any_timeout(&other, None, WATCHDOG).unwrap().unwrap();
+        assert_eq!(
+            d.resume(other, other_wake.take_left().unwrap()).unwrap(),
+            Completion::Value(22)
+        );
+        let r = d.finish().unwrap();
+        assert_eq!(
+            (r.workers_started, r.resumes, r.settled, r.stop_requests),
+            (2, 2, 2, 1)
+        );
+    }
+    #[test]
+    fn single_parent_real_registration_and_scoped_notification() {
+        let mut d = Driver::new();
+        let child = park(&mut d, 33);
+        let scope = d.open_task_parent_scope(&child).unwrap();
+        let signal = scope.clone();
+        let e = d.event_source();
+        let out = std::thread::scope(|s| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let worker = s.spawn(move || {
+                rx.recv_timeout(WATCHDOG).unwrap();
+                assert!(e.request_parent_stop(&signal).unwrap());
+            });
+            let out = d
+                .wait_task_parent_timeout_notify(&child, &scope, WATCHDOG, false, move || {
+                    tx.send(()).unwrap()
+                })
+                .unwrap();
+            worker.join().unwrap();
+            out
+        });
+        let mut wake = stopped(out);
+        let r = d.report();
+        assert_eq!(
+            (
+                r.registrations,
+                r.parent_stop_requests,
+                r.parent_terminal_acks,
+                r.stop_requests,
+                r.resumes
+            ),
+            (1, 1, 1, 1, 0)
+        );
+        assert_eq!(
+            d.resume(child, wake.take_left().unwrap()).unwrap(),
+            Completion::Cancelled
+        );
+        assert_eq!(d.finish().unwrap().settled, 1);
+    }
+    #[test]
+    fn known_terminal_completion_precedes_unaccepted_parent_and_local_cancel() {
+        let mut d = Driver::new();
+        let child = park(&mut d, 44);
+        let e = d.event_source();
+        let scope = d.open_task_parent_scope(&child).unwrap();
+        e.release(&child.interest_key()).unwrap();
+        e.wait_terminal(&child.interest_key(), WATCHDOG).unwrap();
+        assert!(e.request_parent_stop(&scope).unwrap());
+        let mut ready = observed(
+            d.wait_task_parent_timeout_notify(&child, &scope, Duration::ZERO, true, || {
+                panic!("ready must not register")
+            })
+            .unwrap(),
+        );
+        let r = d.report();
+        assert_eq!(
+            (
+                r.registrations,
+                r.parent_stop_requests,
+                r.parent_terminal_acks,
+                r.stop_requests,
+                r.resumes
+            ),
+            (0, 0, 0, 0, 0)
+        );
+        assert_eq!(
+            e.request_parent_stop(&scope),
+            Err(DriveError::StaleParentScope)
+        );
+        assert_eq!(
+            d.resume(child, ready.take_left().unwrap()).unwrap(),
+            Completion::Value(44)
+        );
+        assert_eq!(d.finish().unwrap().settled, 1);
+    }
+    #[test]
+    fn single_parent_timeout_stale_nonce_wrong_driver_and_local_cancel() {
+        let mut d = Driver::new();
+        let child = park(&mut d, 55);
+        let e = d.event_source();
+        let scope = d.open_task_parent_scope(&child).unwrap();
+        assert!(matches!(
+            d.wait_task_parent_timeout(&child, &scope, Duration::ZERO, false)
+                .unwrap(),
+            ParentWait::TimedOut
+        ));
+        assert_eq!(d.report().stop_requests, 0);
+        assert!(d.try_ready_any(&child, None).unwrap().is_none());
+        let next = d.open_task_parent_scope(&child).unwrap();
+        assert_ne!(scope.nonce, next.nonce);
+        assert_eq!(
+            e.request_parent_stop(&scope),
+            Err(DriveError::StaleParentScope)
+        );
+        let wrong = Driver::new();
+        assert_eq!(
+            wrong.event_source().request_parent_stop(&next),
+            Err(DriveError::WrongDriver)
+        );
+        let mut wake = observed(
+            d.wait_task_parent_timeout(&child, &next, WATCHDOG, true)
+                .unwrap(),
+        );
+        let r = d.report();
+        assert_eq!(
+            (
+                r.parent_stop_requests,
+                r.parent_terminal_acks,
+                r.stop_requests,
+                r.resumes
+            ),
+            (0, 0, 1, 0)
+        );
+        assert_eq!(
+            d.resume(child, wake.take_left().unwrap()).unwrap(),
+            Completion::Cancelled
+        );
+        let child = park(&mut d, 66);
+        let current = d.open_task_parent_scope(&child).unwrap();
+        assert_eq!(
+            e.request_parent_stop(&next),
+            Err(DriveError::StaleParentScope)
+        );
+        // Explicit child stop already requested; actual publication may
+        // beat parent acceptance. Both valid outcomes use one real stop.
+        d.request_stop(&child).unwrap();
+        assert!(e.request_parent_stop(&current).unwrap());
+        let out = d
+            .wait_task_parent_timeout(&child, &current, WATCHDOG, true)
+            .unwrap();
+        let mut wake = match out {
+            ParentWait::Observed(w) | ParentWait::ParentStopped(w) => w,
+            _ => panic!("expected ack"),
+        };
+        assert_eq!(wake.mask(), 1);
+        assert_eq!(d.report().stop_requests, 2);
+        assert_eq!(
+            d.resume(child, wake.take_left().unwrap()).unwrap(),
+            Completion::Cancelled
+        );
+        assert_eq!(d.finish().unwrap().settled, 2);
+    }
+    #[test]
+    fn active_pair_scope_retains_original_semantics_and_forbids_single_access() {
+        let mut d = Driver::new();
+        let left = park(&mut d, 77);
+        let right = park(&mut d, 88);
+        let scope = d.open_parent_scope(&left, &right).unwrap();
+        let e = d.event_source();
+        e.release(&left.interest_key()).unwrap();
+        e.wait_terminal(&left.interest_key(), WATCHDOG).unwrap();
+        assert!(e.request_parent_stop(&scope).unwrap());
+        assert_eq!(
+            d.wait_task_parent_timeout(&left, &scope, Duration::ZERO, true)
+                .unwrap_err(),
+            DriveError::WrongOwner
+        );
+        assert_eq!(
+            d.open_task_parent_scope(&left).unwrap_err(),
+            DriveError::ParentScopeActive
+        );
+        let ParentWait::ParentStopped(mut wake) = d
+            .wait_parent_timeout(&left, &right, &scope, Duration::ZERO)
+            .unwrap()
+        else {
+            panic!("original pair precedence")
+        };
+        assert_eq!(wake.mask(), 3);
+        assert_eq!(
+            d.resume(left, wake.take_left().unwrap()).unwrap(),
+            Completion::Value(77)
+        );
+        assert_eq!(
+            d.resume(right, wake.take_right().unwrap()).unwrap(),
+            Completion::Cancelled
+        );
+        let r = d.finish().unwrap();
+        assert_eq!(
+            (
+                r.parent_stop_requests,
+                r.parent_terminal_acks,
+                r.stop_requests,
+                r.settled
+            ),
+            (1, 1, 1, 2)
+        );
+    }
+    #[test]
+    fn registered_single_parent_release_only_actual_value() {
+        let mut d = Driver::new();
+        let child = park(&mut d, 99);
+        let scope = d.open_task_parent_scope(&child).unwrap();
+        let key = child.interest_key();
+        let e = d.event_source();
+        let out = std::thread::scope(|s| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let worker = s.spawn(move || {
+                rx.recv_timeout(WATCHDOG).unwrap();
+                e.release(&key).unwrap();
+            });
+            let out = d
+                .wait_task_parent_timeout_notify(&child, &scope, WATCHDOG, false, move || {
+                    tx.send(()).unwrap()
+                })
+                .unwrap();
+            worker.join().unwrap();
+            out
+        });
+        let mut wake = observed(out);
+        let r = d.report();
+        assert_eq!(
+            (
+                r.registrations,
+                r.parent_stop_requests,
+                r.parent_terminal_acks,
+                r.stop_requests,
+                r.resumes
+            ),
+            (1, 0, 0, 0, 0)
+        );
+        assert_eq!(
+            d.resume(child, wake.take_left().unwrap()).unwrap(),
+            Completion::Value(99)
+        );
+        assert_eq!(d.finish().unwrap().settled, 1);
+    }
+    #[test]
+    fn active_one_scope_refuses_reap_preserving_exact_owner_and_permit() {
+        let mut d = Driver::new();
+        let child = park(&mut d, 101);
+        let e = d.event_source();
+        e.release(&child.interest_key()).unwrap();
+        e.wait_terminal(&child.interest_key(), WATCHDOG).unwrap();
+        let mut wake = d.try_ready_any(&child, None).unwrap().unwrap();
+        let permit = wake.take_left().unwrap();
+        let scope = d.open_task_parent_scope(&child).unwrap();
+        let refused = d.resume(child, permit).unwrap_err();
+        assert_eq!(refused.error, DriveError::ParentScopeActive);
+        assert_eq!(d.report().resumes, 0);
+        assert_eq!(d.report().settled, 0);
+        d.close_parent_scope(&scope).unwrap();
+        assert_eq!(
+            d.resume(refused.operation, refused.permit).unwrap(),
+            Completion::Value(101)
+        );
+        assert_eq!(d.finish().unwrap().settled, 1);
     }
 }

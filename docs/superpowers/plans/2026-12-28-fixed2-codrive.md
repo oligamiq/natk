@@ -671,3 +671,16 @@ problem, not license to force extra frame/yield; design separate.
   Independent actual audit, strict focused Clippy scanner-only style fix.
   Native direct root only, no generic TaskHandle/static typestate claim.
 - [x] Independent actual review/full regression/exact native fixedpoint/push.
+
+### R47a actual driver single-child protected scope
+
+- [x] Tests-only RED missing actual One scope/wait methods.
+- [x] Genuine One/Pair identity with nonce and same publication lock,
+  actual singleton completion-first before acceptance; accepted parent
+  stop waits real terminal and produces permit, distinct local cancel,
+  no implicit reap. Legacy Pair order preserved.
+- [x] Actual GREEN7 actual private driver incl registered Release,
+  active One valid permit refused/restore+close/reap, wrong mode/nonce,
+  actual parent acknowledgement and unrelated child unaffected.
+  Legacy parent raw6 pass; independent actual audit and strict tools.
+- [x] Independent actual review/full regression/exact native fixedpoint/push.

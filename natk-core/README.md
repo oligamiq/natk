@@ -3914,3 +3914,20 @@ proof diagnostics and valid-Core group/namespace/Return mutation
 reject; wrong role/moved/lost owner/extra/static-strip fail closed.
 Same nominal ticket before/after, runtime driven_ready gate authoritative;
 no generic TaskHandle<T> or automatic parent all-child semantics.
+
+### Actual driver singleton protected parent scope (R47a)
+
+The actual driver distinguishes One and Pair protected scope identities,
+with real ordered slot/generation/hub binding and fresh nonce. A
+singleton can be registered and released or externally stopped without
+a dummy worker. Before an external request is accepted, actual known
+terminal completion wins; once accepted, the driver waits for the
+actual child's terminal acknowledgement and produces its exact
+singleton permit. A local cancellation requested on drive is separate
+from parent acceptance. No implicit reap: an active One scope refuses
+even a valid permit resume and preserves exact owner+permit until
+explicit close/reap. Wrong mode/owner/driver/stale nonce preserves other
+scope signals, unrelated actual worker unaffected, previous Pair
+request-first precedence unchanged. Seven actual private driver tests
+and six legacy Pair raw tests pass. Protected Task raw/source authority
+and per-frame all-child generalized scope remain separate.
