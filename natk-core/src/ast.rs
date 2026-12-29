@@ -84,12 +84,25 @@ pub enum FinitePattern<'src> {
     },
     Bool(bool),
     Wildcard,
+    Nominal {
+        enum_name: Spanned<&'src str>,
+        variant: Spanned<&'src str>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FiniteArm<'src> {
     pub patterns: Vec<Spanned<FinitePattern<'src>>>,
     pub body: Spanned<Expr<'src>>,
+}
+
+/// One direct labeled transfer is a typed replacement or terminal value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StateArm<'src> {
+    pub patterns: Vec<Spanned<FinitePattern<'src>>>,
+    pub label: Spanned<&'src str>,
+    pub redispatch: bool,
+    pub value: Spanned<Expr<'src>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -169,7 +182,13 @@ pub enum Statement<'src> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Expr<'src> {
+    StateMatch {
+        label: Spanned<&'src str>,
+        value: Box<Spanned<Self>>,
+        arms: Vec<Spanned<StateArm<'src>>>,
+    },
     FiniteMatch {
+        label: Option<Spanned<&'src str>>,
         value: Box<Spanned<Self>>,
         arms: Vec<Spanned<FiniteArm<'src>>>,
     },

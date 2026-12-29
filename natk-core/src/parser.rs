@@ -50,17 +50,34 @@ where
             kw("false").to(FinitePattern::Bool(false)),
             just(Token::Ident("_")).to(FinitePattern::Wildcard),
         )).map_with(|value,e|Spanned{value,span:e.span()});
-        let finite_arm = pattern.separated_by(sym("|")).at_least(1).collect::<Vec<_>>()
+        let label_prefix=sym("'").ignore_then(ident).then_ignore(sym(":")).boxed();
+        let finite_arm = pattern.clone().separated_by(sym("|")).at_least(1).collect::<Vec<_>>()
             .then_ignore(sym("=>")).then(expr.clone()).map_with(|(patterns,body),e|Spanned{
                 value:FiniteArm{patterns,body},span:e.span()
             });
-        let finite_match = kw("match").ignore_then(expr.clone()).then(
+        let finite_match = label_prefix.clone().or_not().then_ignore(kw("match"))
+            .then(expr.clone()).then(
             finite_arm.separated_by(sym(",")).at_least(1).allow_trailing().collect()
                 .delimited_by(sym("{"),sym("}"))
-        ).map_with(|(value,arms),e|Spanned{
-            value:Expr::FiniteMatch{value:Box::new(value),arms},span:e.span()
+        ).map_with(|((label,value),arms),e|Spanned{
+            value:Expr::FiniteMatch{label,value:Box::new(value),arms},span:e.span()
         }).boxed();
-        let atom = finite_match.or(literal).or(ident.then_ignore(sym("::")).then(ident).map_with(|(namespace,name),e| Spanned {value:Expr::Path{namespace:namespace.value,name},span:e.span()})).or(select! {
+        let nominal_pattern=ident.then_ignore(sym("::")).then(ident).map_with(|(enum_name,variant),e|Spanned{
+            value:FinitePattern::Nominal{enum_name,variant},span:e.span()
+        });
+        let transition=kw("continue").to(true).or(kw("break").to(false))
+            .then_ignore(sym("'")).then(ident).then(expr.clone()).then_ignore(sym(";"))
+            .delimited_by(sym("{"),sym("}"));
+        let state_arm=nominal_pattern.or(pattern).separated_by(sym("|")).at_least(1).collect::<Vec<_>>()
+            .then_ignore(sym("=>")).then(transition).map_with(|(patterns,((redispatch,label),value)),e|Spanned{
+                value:StateArm{patterns,label,redispatch,value},span:e.span()
+            });
+        let state_match=label_prefix.then_ignore(kw("match")).then(expr.clone()).then(
+            state_arm.separated_by(sym(",")).at_least(1).allow_trailing().collect().delimited_by(sym("{"),sym("}"))
+        ).map_with(|((label,value),arms),e|Spanned{
+            value:Expr::StateMatch{label,value:Box::new(value),arms},span:e.span()
+        }).boxed();
+        let atom = state_match.or(finite_match).or(literal).or(ident.then_ignore(sym("::")).then(ident).map_with(|(namespace,name),e| Spanned {value:Expr::Path{namespace:namespace.value,name},span:e.span()})).or(select! {
             Token::Ident(s) => Expr::Name(s),
             Token::Number(v) => Expr::Number(v),
             Token::StringLiteral(s) => Expr::StringLiteral(s),

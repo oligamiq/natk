@@ -2,7 +2,7 @@
 //! bounded host interests. No guest memory, hidden pointers, or implicit allocator.
 use crate::{
     BinaryOp, Block, Diagnostic, Expr, FiniteArm, FinitePattern, Function, Item, Phase, Span,
-    Spanned, Statement, Type, UnaryOp,
+    Spanned, StateArm, Statement, Type, UnaryOp,
 };
 use std::collections::HashMap;
 use wasm_encoder::{
@@ -1226,6 +1226,21 @@ impl<'src, 'sig> Body<'src, 'sig> {
     // default for contextless untyped integer literals.
     fn known(&self, expr: &Spanned<Expr<'src>>) -> CResult<Option<ScalarType>> {
         Ok(match &expr.value {
+            Expr::StateMatch { arms, .. } => {
+                let mut result = None;
+                for arm in arms {
+                    if arm.value.redispatch {
+                        continue;
+                    }
+                    if let Some(ty) = self.known(&arm.value.value)? {
+                        if let Some(old) = result {
+                            require_type(arm.value.value.span, ty, old)?;
+                        }
+                        result = Some(ty);
+                    }
+                }
+                result
+            }
             Expr::FiniteMatch { arms, .. } => {
                 let mut result = None;
                 for arm in arms {
@@ -1495,7 +1510,12 @@ impl<'src, 'sig> Body<'src, 'sig> {
             message: "untyped numeric expression has no resolved context".into(),
         })?;
         match &node.value {
-            Expr::FiniteMatch { value, arms } => self.finite_match(value, arms, ty, node.span)?,
+            Expr::StateMatch { label, value, arms } => {
+                self.state_match(label, value, arms, ty, node.span)?
+            }
+            Expr::FiniteMatch { value, arms, .. } => {
+                self.finite_match(value, arms, ty, node.span)?
+            }
             Expr::Number(raw) => {
                 require_type(node.span, ty, ScalarType::U64)?;
                 let bits = literal_u64(raw, node.span)?;
@@ -1887,6 +1907,12 @@ impl<'src, 'sig> Body<'src, 'sig> {
                     FinitePattern::Number { .. } => Some(ScalarType::U64),
                     FinitePattern::Bool(_) => Some(ScalarType::Bool),
                     FinitePattern::Wildcard => None,
+                    FinitePattern::Nominal { .. } => {
+                        return fail(
+                            pattern.span,
+                            "nominal state pattern requires labeled state match",
+                        );
+                    }
                 };
                 if let Some(pattern_ty) = pattern_ty {
                     if let Some(old) = input {
@@ -1909,6 +1935,12 @@ impl<'src, 'sig> Body<'src, 'sig> {
             for pattern in &arm.value.patterns {
                 let (first, last) = match &pattern.value {
                     FinitePattern::Wildcard => (0, maximum),
+                    FinitePattern::Nominal { .. } => {
+                        return fail(
+                            pattern.span,
+                            "nominal state pattern requires labeled state match",
+                        );
+                    }
                     FinitePattern::Bool(b) => (u64::from(*b), u64::from(*b)),
                     FinitePattern::Number { first, last } => {
                         let a = literal_u64(first.value, first.span)?;
@@ -2037,6 +2069,249 @@ impl<'src, 'sig> Body<'src, 'sig> {
         }
         self.scopes = reachable.expect("exhaustive nonempty partition");
         self.depth -= 1;
+        self.push(I::End);
+        self.load(target, result);
+        Ok(())
+    }
+
+    fn state_tag(&self, node: &Spanned<Expr<'src>>, input: ScalarType) -> Option<u64> {
+        match (input, optimization::constant(node)) {
+            (ScalarType::U64, Some(optimization::Constant::U64(n))) => Some(n),
+            (ScalarType::Bool, Some(optimization::Constant::Bool(b))) => Some(u64::from(b)),
+            _ => self
+                .nominal_constructor_tag(node)
+                .filter(|(ty, _)| *ty == input)
+                .map(|(_, tag)| tag as u64),
+        }
+    }
+    fn state_match(
+        &mut self,
+        label: &Spanned<&'src str>,
+        value: &Spanned<Expr<'src>>,
+        arms: &[Spanned<StateArm<'src>>],
+        result: ScalarType,
+        span: Span,
+    ) -> CResult<()> {
+        let mut input = self.known(value)?;
+        for arm in arms {
+            if arm.value.label.value != label.value {
+                return fail(arm.value.label.span, "unresolved state match label");
+            }
+            for pattern in &arm.value.patterns {
+                let pty = match &pattern.value {
+                    FinitePattern::Number { .. } => Some(ScalarType::U64),
+                    FinitePattern::Bool(_) => Some(ScalarType::Bool),
+                    FinitePattern::Wildcard => None,
+                    FinitePattern::Nominal { enum_name, variant } => {
+                        let (ty, _, payload) =
+                            self.enum_variant(enum_name.value, variant.value, variant.span)?;
+                        if payload != ScalarType::Unit {
+                            return fail(
+                                pattern.span,
+                                "payload-bearing state patterns require explicit binding",
+                            );
+                        }
+                        Some(ty)
+                    }
+                };
+                if let Some(ty) = pty {
+                    if let Some(old) = input {
+                        require_type(pattern.span, ty, old)?;
+                    }
+                    input = Some(ty);
+                }
+            }
+        }
+        let Some(input) = input else {
+            return fail(value.span, "state match requires typed state");
+        };
+        let maximum = match input {
+            ScalarType::Bool => 1,
+            ScalarType::U64 => u64::MAX,
+            _ => {
+                let Some(id) = input.enum_id() else {
+                    return fail(value.span, "state match requires scalar or nominal enum");
+                };
+                let variants = &self.enums[id as usize].variants;
+                if self.noncopy(input) || variants.iter().any(|(_, t)| *t != ScalarType::Unit) {
+                    return fail(
+                        value.span,
+                        "state redispatch currently requires Copy payloadless nominal state",
+                    );
+                }
+                variants.len().checked_sub(1).ok_or_else(|| Diagnostic {
+                    phase: Phase::Type,
+                    span: value.span,
+                    message: "state enum is empty".into(),
+                })? as u64
+            }
+        };
+        let mut rows = Vec::new();
+        for (index, arm) in arms.iter().enumerate() {
+            for pattern in &arm.value.patterns {
+                let (first, last) = match &pattern.value {
+                    FinitePattern::Wildcard => (0, maximum),
+                    FinitePattern::Bool(b) => (u64::from(*b), u64::from(*b)),
+                    FinitePattern::Number { first, last } => {
+                        let a = literal_u64(first.value, first.span)?;
+                        let b = last
+                            .as_ref()
+                            .map(|p| literal_u64(p.value, p.span))
+                            .transpose()?
+                            .unwrap_or(a);
+                        if a > b {
+                            return fail(pattern.span, "descending state match range");
+                        }
+                        (a, b)
+                    }
+                    FinitePattern::Nominal { enum_name, variant } => {
+                        let (_, tag, _) =
+                            self.enum_variant(enum_name.value, variant.value, variant.span)?;
+                        (tag as u64, tag as u64)
+                    }
+                };
+                rows.push((index, first, last));
+            }
+        }
+        let Some(segments) = crate::finite_match::partition(maximum, &rows) else {
+            return fail(span, "non-exhaustive state match");
+        };
+        let pick = |state: u64| {
+            segments
+                .iter()
+                .find(|p| state >= p.first && state <= p.last)
+                .map(|p| p.arm)
+        };
+        let initial = match (input, self.constant_candidate(value)) {
+            (ScalarType::U64, Some(optimization::Constant::U64(n))) => Some(n),
+            (ScalarType::Bool, Some(optimization::Constant::Bool(b))) => Some(u64::from(b)),
+            _ => self
+                .nominal_candidate(value)
+                .filter(|(ty, _)| *ty == input)
+                .map(|(_, tag)| tag as u64),
+        }
+        .and_then(pick);
+
+        // A pure direct transition graph may be quotiented by the actual
+        // terminal value of each state. Cycles and non-closed transitions
+        // deliberately have no inferred terminal outcome.
+        let mut results = vec![None; arms.len()];
+        let mut next = vec![None; arms.len()];
+        for (index, arm) in arms.iter().enumerate() {
+            if arm.value.redispatch {
+                next[index] = self.state_tag(&arm.value.value, input).and_then(pick);
+            } else {
+                results[index] = optimization::constant(&arm.value.value).filter(|v| {
+                    matches!(
+                        (result, v),
+                        (ScalarType::U64, optimization::Constant::U64(_))
+                            | (ScalarType::Bool, optimization::Constant::Bool(_))
+                    )
+                });
+            }
+        }
+        let mut terminal = vec![None; arms.len()];
+        for (index, slot) in terminal.iter_mut().enumerate() {
+            let mut cursor = index;
+            for _ in 0..=arms.len() {
+                if let Some(answer) = results[cursor] {
+                    *slot = Some(answer);
+                    break;
+                }
+                let Some(n) = next[cursor] else {
+                    break;
+                };
+                cursor = n;
+            }
+        }
+
+        self.expr(value, Some(input))?;
+        self.no_live_owned(span)?;
+        let state = self.fresh_local(input);
+        self.store(state, input);
+        let entry = self.scopes.clone();
+        let selected = initial.and_then(|i| terminal[i]);
+        let direct = selected.is_some() || segments.iter().all(|p| terminal[p.arm].is_some());
+        if direct {
+            for arm in arms {
+                self.scopes = entry.clone();
+                let first = self.code.len();
+                self.expr(
+                    &arm.value.value,
+                    Some(if arm.value.redispatch { input } else { result }),
+                )?;
+                self.no_live_owned(arm.span)?;
+                self.join_owners(&entry, &self.scopes, arm.span)?;
+                self.code.truncate(first);
+                self.origins.truncate(first);
+            }
+            self.scopes = entry;
+            if let Some(v) = selected {
+                match v {
+                    optimization::Constant::U64(n) => self.push(I::I64Const(n as i64)),
+                    optimization::Constant::Bool(b) => self.push(I::I32Const(i32::from(b))),
+                }
+                return Ok(());
+            }
+            let mut merged: Vec<crate::finite_match::Segment> = Vec::new();
+            for p in segments {
+                if let Some(last) = merged
+                    .last_mut()
+                    .filter(|old| terminal[old.arm] == terminal[p.arm])
+                {
+                    last.last = p.last;
+                } else {
+                    merged.push(p);
+                }
+            }
+            self.finite_dispatch(state, input, &merged, Some((&terminal, result)));
+            return Ok(());
+        }
+
+        // Actual transition replaces the previously captured state local;
+        // it never evaluates the original scrutinee again.
+        let decision = self.fresh_local(ScalarType::U64);
+        let target = self.fresh_local(result);
+        self.push(I::Block(BlockType::Empty));
+        self.push(I::Loop(BlockType::Empty));
+        self.depth += 2;
+        self.finite_dispatch(state, input, &segments, None);
+        self.store(decision, ScalarType::U64);
+        let live: std::collections::HashSet<_> = segments.iter().map(|p| p.arm).collect();
+        for (index, arm) in arms.iter().enumerate() {
+            self.scopes = entry.clone();
+            let first = self.code.len();
+            self.push(I::LocalGet(decision));
+            self.push(I::I64Const(index as i64));
+            self.push(I::I64Eq);
+            self.push(I::If(BlockType::Empty));
+            self.depth += 1;
+            self.expr(
+                &arm.value.value,
+                Some(if arm.value.redispatch { input } else { result }),
+            )?;
+            self.no_live_owned(arm.span)?;
+            self.join_owners(&entry, &self.scopes, arm.span)?;
+            if arm.value.redispatch {
+                self.store(state, input);
+                self.push(I::Br(1));
+            } else {
+                self.store(target, result);
+                self.push(I::Br(2));
+            }
+            self.depth -= 1;
+            self.push(I::End);
+            if !live.contains(&index) {
+                self.code.truncate(first);
+                self.origins.truncate(first);
+            }
+        }
+        self.scopes = entry;
+        // A typed valid state is covered; this is structural unreachable,
+        // never a synthetic successful exit for a nonterminating cycle.
+        self.push(I::Unreachable);
+        self.depth -= 2;
+        self.push(I::End);
         self.push(I::End);
         self.load(target, result);
         Ok(())

@@ -54,6 +54,8 @@ fn natk_pratt_parser_matches_stage0_expression_ast_shapes() {
         "f()",
         "match c { 0x41..=0x5a | 0x5f => 1, _ => 0 }",
         "match c { true => 42, false => 0, }",
+        "'classify: match c {0x41..=0x5a|0x5f=>1,_=>0}",
+        "'parse: match s{State::First=>{continue 'parse State::Body;},State::Body=>{break 'parse true;},}",
     ] {
         let text = format!("{source};");
         let parsed = parse(&text).unwrap();

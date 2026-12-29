@@ -126,7 +126,7 @@ fn lexer<'src>()
         just("||").to("||"),
     ))
     .map(Token::Symbol);
-    let single = one_of("(){}[];,:.#=+-*%<>!~&|^?").map(|c| {
+    let single = one_of("(){}[];,:.#=+-*%<>!~&|^?'").map(|c| {
         Token::Symbol(match c {
             '(' => "(",
             ')' => ")",
@@ -152,6 +152,7 @@ fn lexer<'src>()
             '|' => "|",
             '^' => "^",
             '?' => "?",
+            '\'' => "'",
             _ => unreachable!(),
         })
     });

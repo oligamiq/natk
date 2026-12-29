@@ -139,6 +139,14 @@ pub fn finite_pattern(s:&Input,at:u64,limit:u64)->Parse{
     if keyword(&s,t,"true"){return Parse::Ok(leaf(17,1,p));}
     if keyword(&s,t,"false"){return Parse::Ok(leaf(17,0,p));}
     if identity(t)&&same(&s,p,"_"){return Parse::Ok(leaf(18,0,p));}
+    if identity(t){
+        let path:Token=next(&s,p.end);let ps:Span=token_span(path);
+        if symbol(&s,path)==14906&&ps.end<=limit{
+            let v:Token=next(&s,ps.end);let vs:Span=token_span(v);
+            if !identity(v)||vs.end>limit{return Parse::Err(vs);}
+            return Parse::Ok(node(19,0,p.start,vs.end,p.start,p.end,vs.start,vs.end,2,leaf(3,0,p).hash,leaf(3,0,vs).hash));
+        }
+    }
     match t{
         Token::Number(q)=>{
             let op:Token=next(&s,q.end);let k:Span=token_span(op);
@@ -178,7 +186,7 @@ pub fn finite_arm(s:&Input,at:u64,limit:u64)->Parse{
     }
     return Parse::Err(span(cur,cur));
 }
-fn finite_match(s:&Input,start:Span,limit:u64)->Parse{
+fn finite_match(s:&Input,start:Span,limit:u64,label:u64)->Parse{
     let mut value:ExprNode=empty();
     match expression(&s,start.end,1,limit){
         Parse::Ok(n)=>{value=n;},Parse::Err(e)=>{return Parse::Err(e);},
@@ -189,13 +197,13 @@ fn finite_match(s:&Input,start:Span,limit:u64)->Parse{
     while at<limit{
         let t:Token=next(&s,at);let p:Span=token_span(t);
         if p.end>limit{return Parse::Err(p);}
-        if symbol(&s,t)==125&&count>0{return Parse::Ok(node(14,0,start.start,p.end,value.start,value.end,o.end,p.start,count,value.hash,hash));}
+        if symbol(&s,t)==125&&count>0{return Parse::Ok(node(14,label,start.start,p.end,value.start,value.end,o.end,p.start,count,value.hash,hash));}
         match finite_arm(&s,at,limit){
             Parse::Ok(arm)=>{
                 count=count+1;hash=rot(hash,7)^arm.hash;
                 let sep:Token=next(&s,arm.end);let q:Span=token_span(sep);
                 if q.end>limit{return Parse::Err(q);}
-                if symbol(&s,sep)==125{return Parse::Ok(node(14,0,start.start,q.end,value.start,value.end,o.end,q.start,count,value.hash,hash));}
+                if symbol(&s,sep)==125{return Parse::Ok(node(14,label,start.start,q.end,value.start,value.end,o.end,q.start,count,value.hash,hash));}
                 if symbol(&s,sep)!=44{return Parse::Err(q);}
                 at=q.end;
             },
@@ -203,6 +211,88 @@ fn finite_match(s:&Input,start:Span,limit:u64)->Parse{
         }
     }
     return Parse::Err(span(at,at));
+}
+// Labels retain their source spans. This lets the type checker reject
+// a wrong label even in a statically unselected arm.
+fn label_bits(p:Span)->u64{return (p.start<<28)|p.end;}
+pub fn state_arm(s:&Input,at:u64,limit:u64)->Parse{
+    let mut cur:u64=at;let mut first:u64=at;let mut count:u64=0;let mut hash:u64=0;
+    while cur<limit{
+        match finite_pattern(&s,cur,limit){
+            Parse::Ok(p)=>{
+                if count==0{first=p.start;}
+                count=count+1;hash=rot(hash,7)^p.hash;
+                let sep:Token=next(&s,p.end);let sp:Span=token_span(sep);
+                if sp.end>limit{return Parse::Err(sp);}
+                if symbol(&s,sep)==124{cur=sp.end;continue;}
+                if symbol(&s,sep)!=15933{return Parse::Err(sp);}
+                let open:Token=next(&s,sp.end);let o:Span=token_span(open);
+                if symbol(&s,open)!=123||o.end>limit{return Parse::Err(o);}
+                let action:Token=next(&s,o.end);let ap:Span=token_span(action);
+                let mut kind:u64=0;
+                if keyword(&s,action,"continue"){kind=21;}
+                if keyword(&s,action,"break"){kind=22;}
+                if kind==0||ap.end>limit{return Parse::Err(ap);}
+                let quote:Token=next(&s,ap.end);let q:Span=token_span(quote);
+                if symbol(&s,quote)!=39||q.end>limit{return Parse::Err(q);}
+                let label:Token=next(&s,q.end);let lp:Span=token_span(label);
+                if !identity(label)||lp.end>limit{return Parse::Err(lp);}
+                match expression(&s,lp.end,1,limit){
+                    Parse::Ok(value)=>{
+                        let semi:Token=next(&s,value.end);let se:Span=token_span(semi);
+                        if symbol(&s,semi)!=59||se.end>limit{return Parse::Err(se);}
+                        let close:Token=next(&s,se.end);let c:Span=token_span(close);
+                        if symbol(&s,close)!=125||c.end>limit{return Parse::Err(c);}
+                        return Parse::Ok(node(kind,label_bits(lp),first,c.end,first,p.end,value.start,value.end,count,hash,value.hash));
+                    },
+                    Parse::Err(e)=>{return Parse::Err(e);},
+                }
+            },
+            Parse::Err(e)=>{return Parse::Err(e);},
+        }
+    }
+    return Parse::Err(span(cur,cur));
+}
+fn state_match(s:&Input,start:Span,limit:u64,label:u64)->Parse{
+    let mut value:ExprNode=empty();
+    match expression(&s,start.end,1,limit){Parse::Ok(n)=>{value=n;},Parse::Err(e)=>{return Parse::Err(e);},}
+    let open:Token=next(&s,value.end);let o:Span=token_span(open);
+    if symbol(&s,open)!=123||o.end>limit{return Parse::Err(o);}
+    let mut at:u64=o.end;let mut count:u64=0;let mut hash:u64=0;
+    while at<limit{
+        let t:Token=next(&s,at);let p:Span=token_span(t);
+        if p.end>limit{return Parse::Err(p);}
+        if symbol(&s,t)==125&&count>0{return Parse::Ok(node(20,label,start.start,p.end,value.start,value.end,o.end,p.start,count,value.hash,hash));}
+        match state_arm(&s,at,limit){
+            Parse::Ok(arm)=>{
+                count=count+1;hash=rot(hash,7)^arm.hash;
+                let sep:Token=next(&s,arm.end);let q:Span=token_span(sep);
+                if q.end>limit{return Parse::Err(q);}
+                if symbol(&s,sep)==125{return Parse::Ok(node(20,label,start.start,q.end,value.start,value.end,o.end,q.start,count,value.hash,hash));}
+                if symbol(&s,sep)!=44{return Parse::Err(q);}
+                at=q.end;
+            },
+            Parse::Err(e)=>{return Parse::Err(e);},
+        }
+    }
+    return Parse::Err(span(at,at));
+}
+pub fn decision_arm(s:&Input,n:ExprNode,at:u64)->Parse{
+    if n.kind==20{return state_arm(&s,at,n.right_end);}
+    return finite_arm(&s,at,n.right_end);
+}
+fn labeled_match(s:&Input,quote:Span,limit:u64)->Parse{
+    let label:Token=next(&s,quote.end);let lp:Span=token_span(label);
+    if !identity(label)||lp.end>limit{return Parse::Err(lp);}
+    let colon:Token=next(&s,lp.end);let cp:Span=token_span(colon);
+    if symbol(&s,colon)!=58||cp.end>limit{return Parse::Err(cp);}
+    let kw:Token=next(&s,cp.end);let kp:Span=token_span(kw);
+    if !keyword(&s,kw,"match")||kp.end>limit{return Parse::Err(kp);}
+    let start:Span=span(quote.start,kp.end);let bits:u64=label_bits(lp);
+    match state_match(&s,start,limit,bits){
+        Parse::Ok(n)=>{return Parse::Ok(n);},
+        Parse::Err(e)=>{return finite_match(&s,start,limit,bits);},
+    }
 }
 fn atom(s:&Input,t:Token,limit:u64)->Parse{
     let p:Span=token_span(t);
@@ -234,12 +324,13 @@ fn atom(s:&Input,t:Token,limit:u64)->Parse{
             return Parse::Ok(leaf(3,0,q));
         },
         Token::Keyword(q)=>{
-            if same(&s,q,"match"){return finite_match(&s,q,limit);}
+            if same(&s,q,"match"){return finite_match(&s,q,limit,0);}
             if same(&s,q,"true"){return Parse::Ok(leaf(4,1,q));}
             if same(&s,q,"false"){return Parse::Ok(leaf(4,0,q));}
             return Parse::Err(q);
         },
         Token::Symbol(q)=>{
+            if symbol(&s,t)==39{return labeled_match(&s,q,limit);}
             if symbol(&s,t)!=40{return Parse::Err(q);}
             match expression(&s,q.end,1,limit){
                 Parse::Ok(inner)=>{

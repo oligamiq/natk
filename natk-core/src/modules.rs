@@ -448,7 +448,22 @@ impl<'a, 'src: 'a> Resolver<'a, 'src> {
     }
     fn expr(&self, e: &mut Expr<'a>, scope: &mut Vec<HashSet<&'a str>>) {
         match e {
-            Expr::FiniteMatch { value, arms } => {
+            Expr::StateMatch { value, arms, .. } => {
+                self.expr(&mut value.value, scope);
+                for arm in arms {
+                    for pattern in &mut arm.value.patterns {
+                        if let FinitePattern::Nominal { enum_name, .. } = &mut pattern.value {
+                            if let Some(t) = self.lookup(enum_name.value, Kind::Type) {
+                                enum_name.value = t;
+                            } else {
+                                self.unresolved(enum_name.span, enum_name.value);
+                            }
+                        }
+                    }
+                    self.expr(&mut arm.value.value.value, scope);
+                }
+            }
+            Expr::FiniteMatch { value, arms, .. } => {
                 self.expr(&mut value.value, scope);
                 for arm in arms {
                     self.expr(&mut arm.value.body.value, scope);

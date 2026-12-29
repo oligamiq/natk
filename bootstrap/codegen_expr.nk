@@ -16,7 +16,7 @@ use bootstrap::lexer_input::next;
 use bootstrap::parser::ExprNode;
 use bootstrap::parser::Parse;
 use bootstrap::parser::expression;
-use bootstrap::parser::finite_arm;
+use bootstrap::parser::decision_arm;
 use bootstrap::parser::finite_pattern;
 use bootstrap::parser::token_span;
 use bootstrap::parser::symbol;
@@ -38,7 +38,7 @@ use bootstrap::type_checker::typed;
 use bootstrap::type_checker::typed_span;
 use bootstrap::type_checker::finite_input;
 use bootstrap::type_checker::FiniteBounds;
-use bootstrap::type_checker::finite_bounds;
+use bootstrap::type_checker::decision_bounds;
 use bootstrap::type_checker::scope;
 use bootstrap::type_checker::comparison;
 use bootstrap::type_checker::short;
@@ -55,6 +55,7 @@ use bootstrap::layout::lane_type;
 use bootstrap::layout::type_noncopy;
 use bootstrap::layout::type_task_obligation;
 use bootstrap::layout::member_lookup;
+use bootstrap::layout::member_count;
 use bootstrap::layout::member_ordinal;
 use bootstrap::layout::member_at;
 use bootstrap::layout::member_type;
@@ -537,18 +538,18 @@ fn fm_event_sort(out:&mut Block,base:u64,count:u64)->bool{
     }
     return true;
 }
-fn fm_plan(s:&Input,n:ExprNode,input:u64,out:&mut Block)->FinitePlan{
+fn fm_plan(s:&Input,n:ExprNode,input:u64,layout:&Block,sc:u64,out:&mut Block)->FinitePlan{
     let base:u64=length(&out);let mut count:u64=0;
-    let mut maximum:u64=missing();if input==2{maximum=1;}
+    let mut maximum:u64=missing();if input==2{maximum=1;}else if type_kind(&layout,input)==4{maximum=member_count(&layout,input)-1;}
     let mut at:u64=n.right_start;let mut i:u64=0;
     while i<n.arity{
-        match finite_arm(&s,at,n.right_end){
+        match decision_arm(&s,n,at){
             Parse::Ok(arm)=>{
                 let mut p_at:u64=arm.left_start;let mut j:u64=0;
                 while j<arm.arity{
                     match finite_pattern(&s,p_at,arm.left_end){
                         Parse::Ok(p)=>{
-                            let bound:FiniteBounds=finite_bounds(&s,p);
+                            let bound:FiniteBounds=decision_bounds(&s,&layout,sc,n,p);
                             if bound.code!=0||bound.ty!=0&&bound.ty!=input{return bad_plan();}
                             let first:u64=bound.first;let mut last:u64=bound.last;
                             if bound.ty==0{last=maximum;}
@@ -579,12 +580,21 @@ fn fm_plan(s:&Input,n:ExprNode,input:u64,out:&mut Block)->FinitePlan{
     let constants:u64=length(&out);
     at=n.right_start;i=0;
     while i<n.arity{
-        match finite_arm(&s,at,n.right_end){
+        match decision_arm(&s,n,at){
             Parse::Ok(arm)=>{
                 match grouped_expression(&s,arm.right_start,arm.right_end){
                     Parse::Ok(body)=>{
                         let val:ScalarConstant=closed_scalar(&s,body);
-                        if !fm_put(&mut out,val.ty)||!fm_put(&mut out,val.value){return bad_plan();}
+                        let mut kind:u64=val.ty;let mut constant:u64=val.value;
+                        if arm.kind==21{
+                            kind=0;
+                            if val.ty==input{kind=100;}
+                            else if type_kind(&layout,input)==4&&body.kind==5{
+                                let v:Variant=variant_at(&s,&layout,sc,body);
+                                if v.code==0&&v.ty==input&&v.payload==3{kind=100;constant=member_ordinal(&layout,v.member);}
+                            }
+                        }
+                        if !fm_put(&mut out,kind)||!fm_put(&mut out,constant){return bad_plan();}
                     },
                     Parse::Err(e)=>{return bad_plan();},
                 }
@@ -680,7 +690,7 @@ fn emit_finite(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Blo
     let local:u64=fresh(&layout,&mut decls,base,start,input);
     if local==missing()||!store(&layout,&mut out,local,input){return false;}
     let scratch:u64=length(&out);
-    let plan:FinitePlan=fm_plan(&s,n,input,&mut out);
+    let sc:u64=scope(&sigs,owner);let plan:FinitePlan=fm_plan(&s,n,input,&layout,sc,&mut out);
     if plan.code!=0{return false;}
     let mut chosen:u64=missing();
     if known.ty==input{
@@ -708,7 +718,7 @@ fn emit_finite(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Blo
     }
     while i<n.arity{
         if restore_frame(&mut locals,&out,entry.value).code!=0{return false;}
-        match finite_arm(&s,at,n.right_end){
+        match decision_arm(&s,n,at){
             Parse::Ok(arm)=>{
                 let before:u64=length(&out);
                 if general{
@@ -738,8 +748,117 @@ fn emit_finite(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Blo
     return fm_compact(&mut out,scratch,first);
 }
 
+fn fm_pick(out:&Block,plan:FinitePlan,state:u64)->u64{
+    let mut lo:u64=0;let mut hi:u64=plan.count;
+    while hi-lo>1{
+        let mid:u64=lo+(hi-lo)/2;
+        if fm_get(&out,plan.segments+mid*2)<=state{lo=mid;}else{hi=mid;}
+    }
+    return fm_get(&out,plan.segments+lo*2+1);
+}
+fn fm_terminals(out:&mut Block,plan:FinitePlan,arms:u64,ty:u64)->FinitePlan{
+    let constants:u64=length(&out);let mut i:u64=0;
+    while i<arms{
+        let mut row:u64=i;let mut steps:u64=0;let mut kind:u64=0;let mut value:u64=0;
+        while steps<=arms{
+            let k:u64=fm_get(&out,plan.constants+row*2);
+            let v:u64=fm_get(&out,plan.constants+row*2+1);
+            if k==100{row=fm_pick(&out,plan,v);steps=steps+1;continue;}
+            if (ty==1||ty==2)&&k==ty{kind=k;value=v;}
+            break;
+        }
+        if !fm_put(&mut out,kind)||!fm_put(&mut out,value){return bad_plan();}
+        i=i+1;
+    }
+    return FinitePlan{code:0,active:plan.active,constants:constants,segments:plan.segments,count:plan.count};
+}
+fn emit_state(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,decls:&mut Block,out:&mut Block,owner:u64,base:u64,start:u64,n:ExprNode,ty:u64,ordinary:bool,inflight:bool)->bool{
+    let check:CheckResult=finite_input(&s,&symbols,&layout,&sigs,&locals,owner,n);
+    if check.code!=0{return false;}
+    let input:u64=check.value;let sc:u64=scope(&sigs,owner);
+    let mut init_known:bool=false;let mut init_value:u64=0;
+    if type_kind(&layout,input)==4{
+        if ordinary{
+            let tag:u64=ordinary_known_nominal_tag(&s,&symbols,&layout,&sigs,&locals,owner,n.left_start,n.left_end,input);
+            if tag!=missing(){init_known=true;init_value=tag;}
+        }
+    }else{
+        let mut k:ScalarConstant=constant_unknown();
+        if ordinary{k=ordinary_known_scalar_span(&s,&symbols,&layout,&sigs,&locals,owner,n.left_start,n.left_end);}
+        else{
+            match grouped_expression(&s,n.left_start,n.left_end){
+                Parse::Ok(v)=>{k=known_scalar(&s,&locals,v);},
+                Parse::Err(e)=>{return false;},
+            }
+        }
+        if k.ty==input{init_known=true;init_value=k.value;}
+    }
+    if !emit_span_inflight(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n.left_start,n.left_end,input,ordinary,inflight)||no_live_owned(&locals).code!=0{return false;}
+    let state:u64=fresh(&layout,&mut decls,base,start,input);
+    if state==missing()||!store(&layout,&mut out,state,input){return false;}
+    let scratch:u64=length(&out);
+    let raw:FinitePlan=fm_plan(&s,n,input,&layout,sc,&mut out);
+    if raw.code!=0{return false;}
+    let plan:FinitePlan=fm_terminals(&mut out,raw,n.arity,ty);
+    if plan.code!=0{return false;}
+    let mut picked:bool=false;let mut value:u64=0;
+    if init_known{
+        let row:u64=fm_pick(&out,plan,init_value);
+        if fm_get(&out,plan.constants+row*2)==ty&&(ty==1||ty==2){picked=true;value=fm_get(&out,plan.constants+row*2+1);}
+    }
+    let mut direct:u64=0;let mut count:u64=plan.count;
+    if !picked{
+        let merged:u64=fm_direct_count(&mut out,plan,ty);
+        if merged==missing(){return false;}
+        if merged!=0{direct=ty;count=merged;}
+    }
+    let general:bool=!picked&&direct==0;
+    let entry:OwnerResult=append_frame(&locals,&mut out);if entry.code!=0{return false;}
+    let first:u64=length(&out);
+    let mut decision:u64=missing();let mut result:u64=missing();
+    if general{
+        decision=fresh(&layout,&mut decls,base,start,1);result=fresh(&layout,&mut decls,base,start,ty);
+        if decision==missing()||result==missing()||!byte(&mut out,2)||!byte(&mut out,64)||!byte(&mut out,3)||!byte(&mut out,64)||!fm_dispatch(&mut out,state,input,plan,0,count,0)||!local_set(&mut out,decision){return false;}
+    }
+    let mut at:u64=n.right_start;let mut i:u64=0;
+    while i<n.arity{
+        if restore_frame(&mut locals,&out,entry.value).code!=0{return false;}
+        match decision_arm(&s,n,at){
+            Parse::Ok(arm)=>{
+                let before:u64=length(&out);
+                if general&&(!local_get(&mut out,decision)||!i64_const(&mut out,i)||!byte(&mut out,81)||!byte(&mut out,4)||!byte(&mut out,64)){return false;}
+                let mut expected:u64=ty;if arm.kind==21{expected=input;}
+                if !emit_span_inflight(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,arm.right_start,arm.right_end,expected,ordinary,inflight)||no_live_owned(&locals).code!=0||join_frame(&locals,&out,entry.value).code!=0{return false;}
+                if general{
+                    if arm.kind==21{
+                        if !store(&layout,&mut out,state,input)||!byte(&mut out,12)||!uleb(&mut out,1){return false;}
+                    }else{
+                        if !store(&layout,&mut out,result,ty)||!byte(&mut out,12)||!uleb(&mut out,2){return false;}
+                    }
+                    if !byte(&mut out,11){return false;}
+                }
+                if !general||(fm_get(&out,plan.active+i)&1)==0{if !fm_cut(&mut out,before){return false;}}
+                at=token_span(next(&s,arm.end)).end;
+            },
+            Parse::Err(e)=>{return false;},
+        }
+        i=i+1;
+    }
+    if restore_frame(&mut locals,&out,entry.value).code!=0{return false;}
+    if picked{
+        if ty==2{if !i32_const(&mut out,value){return false;}}
+        else{if !i64_const(&mut out,value){return false;}}
+    }else if direct!=0{
+        if !fm_dispatch(&mut out,state,input,plan,0,count,direct){return false;}
+    }else{
+        if !byte(&mut out,0)||!byte(&mut out,11)||!byte(&mut out,11)||!load(&layout,&mut out,result,ty){return false;}
+    }
+    return fm_compact(&mut out,scratch,first);
+}
+
 fn emit_expr_raw(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,decls:&mut Block,out:&mut Block,owner:u64,base:u64,start:u64,n:ExprNode,ty:u64,ordinary:bool,inflight:bool)->bool{
     let sc:u64=scope(&sigs,owner);
+    if n.kind==20{return emit_state(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n,ty,ordinary,inflight);}
     if n.kind==14{return emit_finite(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n,ty,ordinary,inflight);}
     if n.kind==1{return i64_const(&mut out,number_value(&s,n.start,n.end).value);}
     if n.kind==2{

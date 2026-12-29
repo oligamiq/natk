@@ -11,7 +11,7 @@ use bootstrap::lexer_input::next;
 use bootstrap::parser::ExprNode;
 use bootstrap::parser::Parse;
 use bootstrap::parser::expression;
-use bootstrap::parser::finite_arm;
+use bootstrap::parser::decision_arm;
 use bootstrap::parser::finite_pattern;
 use bootstrap::parser::token_span;
 use bootstrap::parser::symbol;
@@ -128,18 +128,34 @@ pub fn finite_bounds(s:&Input,p:ExprNode)->FiniteBounds{
     if a.code!=0||b.code!=0||a.value>b.value{return FiniteBounds{code:12,ty:0,first:0,last:0};}
     return FiniteBounds{code:0,ty:1,first:a.value,last:b.value};
 }
+pub fn decision_bounds(s:&Input,layout:&Block,sc:u64,n:ExprNode,p:ExprNode)->FiniteBounds{
+    if p.kind!=19{return finite_bounds(&s,p);}
+    if n.kind!=20{return FiniteBounds{code:2,ty:0,first:0,last:0};}
+    let ty:u64=type_lookup(&s,&layout,sc,p.left_start,p.left_end);
+    if type_kind(&layout,ty)!=4{return FiniteBounds{code:5,ty:0,first:0,last:0};}
+    let member:u64=member_lookup(&s,&layout,ty,p.right_start,p.right_end);
+    if member==0||member_type(&layout,member)!=3{return FiniteBounds{code:5,ty:0,first:0,last:0};}
+    let tag:u64=member_ordinal(&layout,member);
+    return FiniteBounds{code:0,ty:ty,first:tag,last:tag};
+}
+fn labels_equal(s:&Input,a:u64,b:u64)->bool{
+    let sa:u64=a>>28;let ea:u64=a&268435455;let sb:u64=b>>28;let eb:u64=b&268435455;
+    if ea<sa||eb<sb||ea-sa!=eb-sb||ea==sa{return false;}
+    let mut i:u64=0;while i<ea-sa{if byte(&s,sa+i)!=byte(&s,sb+i){return false;}i=i+1;}
+    return true;
+}
 pub fn finite_input(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&Block,owner:u64,n:ExprNode)->CheckResult{
     let k:CheckResult=known_span(&s,&symbols,&layout,&sigs,&locals,owner,n.left_start,n.left_end);
     if k.code!=0{return k;}
     let mut ty:u64=k.value;let mut at:u64=n.right_start;let mut i:u64=0;
     while i<n.arity{
-        match finite_arm(&s,at,n.right_end){
+        match decision_arm(&s,n,at){
             Parse::Ok(arm)=>{
                 let mut p_at:u64=arm.left_start;let mut j:u64=0;
                 while j<arm.arity{
                     match finite_pattern(&s,p_at,arm.left_end){
                         Parse::Ok(p)=>{
-                            let b:FiniteBounds=finite_bounds(&s,p);
+                            let sc:u64=scope(&sigs,owner);let b:FiniteBounds=decision_bounds(&s,&layout,sc,n,p);
                             if b.code!=0{return bad(b.code,p.start,p.end);}
                             if b.ty!=0{if ty!=0&&ty!=b.ty{return bad(5,p.start,p.end);}ty=b.ty;}
                             p_at=token_span(next(&s,p.end)).end;
@@ -154,17 +170,28 @@ pub fn finite_input(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&Bl
         }
         i=i+1;
     }
-    if ty!=1&&ty!=2{return bad(5,n.left_start,n.left_end);}
+    if ty!=1&&ty!=2{
+        if n.kind!=20||type_kind(&layout,ty)!=4||type_noncopy(&layout,ty){return bad(5,n.left_start,n.left_end);}
+        let count:u64=member_count(&layout,ty);let mut row:u64=0;
+        if count==0{return bad(5,n.left_start,n.left_end);}
+        while row<count{
+            let member:u64=member_at(&layout,ty,row);
+            if member==0||member_type(&layout,member)!=3{return bad(5,n.left_start,n.left_end);}
+            row=row+1;
+        }
+    }
     return typed_span(&s,&symbols,&layout,&sigs,&locals,owner,n.left_start,n.left_end,ty);
 }
 fn known_finite(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&Block,owner:u64,n:ExprNode)->CheckResult{
     let mut ty:u64=0;let mut at:u64=n.right_start;let mut i:u64=0;
     while i<n.arity{
-        match finite_arm(&s,at,n.right_end){
+        match decision_arm(&s,n,at){
             Parse::Ok(arm)=>{
-                let t:CheckResult=known_span(&s,&symbols,&layout,&sigs,&locals,owner,arm.right_start,arm.right_end);
-                if t.code!=0{return t;}
-                if t.value!=0{if ty!=0&&ty!=t.value{return bad(5,arm.right_start,arm.right_end);}ty=t.value;}
+                if arm.kind!=21{
+                    let t:CheckResult=known_span(&s,&symbols,&layout,&sigs,&locals,owner,arm.right_start,arm.right_end);
+                    if t.code!=0{return t;}
+                    if t.value!=0{if ty!=0&&ty!=t.value{return bad(5,arm.right_start,arm.right_end);}ty=t.value;}
+                }
                 at=token_span(next(&s,arm.end)).end;
             },
             Parse::Err(e)=>{return bad(1,e.start,e.end);},
@@ -178,9 +205,11 @@ fn typed_finite(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&Block,
     if input.code!=0{return input;}
     let mut at:u64=n.right_start;let mut i:u64=0;
     while i<n.arity{
-        match finite_arm(&s,at,n.right_end){
+        match decision_arm(&s,n,at){
             Parse::Ok(arm)=>{
-                let r:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&locals,owner,arm.right_start,arm.right_end,ty);
+                if n.kind==20&&!labels_equal(&s,n.op,arm.op){return bad(5,arm.start,arm.end);}
+                let mut expected:u64=ty;if arm.kind==21{expected=input.value;}
+                let r:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&locals,owner,arm.right_start,arm.right_end,expected);
                 if r.code!=0{return r;}
                 at=token_span(next(&s,arm.end)).end;
             },
@@ -191,7 +220,7 @@ fn typed_finite(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&Block,
     return good(ty);
 }
 pub fn known(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&Block,owner:u64,n:ExprNode)->CheckResult{
-    if n.kind==14{return known_finite(&s,&symbols,&layout,&sigs,&locals,owner,n);}
+    if n.kind==14||n.kind==20{return known_finite(&s,&symbols,&layout,&sigs,&locals,owner,n);}
     if n.kind==1||n.kind==2{return good(0);}
     if n.kind==4{return good(2);}
     if n.kind==3{
@@ -302,7 +331,7 @@ pub fn typed(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&Block,own
     if ty!=0&&expect!=0&&ty!=expect{return bad(5,n.start,n.end);}
     if ty==0{ty=expect;}
     if ty==0{return bad(5,n.start,n.end);}
-    if n.kind==14{return typed_finite(&s,&symbols,&layout,&sigs,&locals,owner,n,ty);}
+    if n.kind==14||n.kind==20{return typed_finite(&s,&symbols,&layout,&sigs,&locals,owner,n,ty);}
     if n.kind==1{
         if ty!=1||number_value(&s,n.start,n.end).code!=0{return bad(12,n.start,n.end);}
         return good(ty);

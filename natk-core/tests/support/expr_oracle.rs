@@ -18,27 +18,43 @@ fn seal(kind: u64, op: u64, start: usize, end: usize, arity: u64, left: u64, rig
 fn leaf(kind: u64, start: usize, end: usize) -> u64 {
     seal(kind, 0, start, end, 0, 0, 0)
 }
+fn label(p: &Spanned<&str>) -> u64 {
+    ((p.span.start as u64) << 28) | (p.span.end as u64)
+}
+fn pattern_hash(p: &Spanned<FinitePattern<'_>>) -> u64 {
+    let (kind, op, count, l, r) = match &p.value {
+        FinitePattern::Number { last, .. } => (16, 0, if last.is_some() { 2 } else { 1 }, 0, 0),
+        FinitePattern::Bool(b) => (17, u64::from(*b), 0, 0, 0),
+        FinitePattern::Wildcard => (18, 0, 0, 0, 0),
+        FinitePattern::Nominal { enum_name, variant } => (
+            19,
+            0,
+            2,
+            leaf(3, enum_name.span.start, enum_name.span.end),
+            leaf(3, variant.span.start, variant.span.end),
+        ),
+    };
+    seal(kind, op, p.span.start, p.span.end, count, l, r)
+}
 pub fn ast(e: &Spanned<Expr<'_>>) -> u64 {
     let start = e.span.start;
     let end = e.span.end;
     let (kind, op, n, l, r) = match &e.value {
-        Expr::FiniteMatch { value, arms } => (
+        Expr::FiniteMatch {
+            label: mark,
+            value,
+            arms,
+        } => (
             14,
-            0,
+            mark.as_ref().map_or(0, label),
             arms.len() as u64,
             ast(value),
             arms.iter().fold(0u64, |h, a| {
                 let arm = &a.value;
-                let patterns = arm.patterns.iter().fold(0u64, |ph, p| {
-                    let (kind, op, count) = match &p.value {
-                        FinitePattern::Number { last, .. } => {
-                            (16, 0, if last.is_some() { 2 } else { 1 })
-                        }
-                        FinitePattern::Bool(b) => (17, u64::from(*b), 0),
-                        FinitePattern::Wildcard => (18, 0, 0),
-                    };
-                    ph.rotate_left(7) ^ seal(kind, op, p.span.start, p.span.end, count, 0, 0)
-                });
+                let patterns = arm
+                    .patterns
+                    .iter()
+                    .fold(0u64, |ph, p| ph.rotate_left(7) ^ pattern_hash(p));
                 h.rotate_left(7)
                     ^ seal(
                         15,
@@ -48,6 +64,33 @@ pub fn ast(e: &Spanned<Expr<'_>>) -> u64 {
                         arm.patterns.len() as u64,
                         patterns,
                         ast(&arm.body),
+                    )
+            }),
+        ),
+        Expr::StateMatch {
+            label: mark,
+            value,
+            arms,
+        } => (
+            20,
+            label(mark),
+            arms.len() as u64,
+            ast(value),
+            arms.iter().fold(0u64, |h, a| {
+                let arm = &a.value;
+                let patterns = arm
+                    .patterns
+                    .iter()
+                    .fold(0u64, |ph, p| ph.rotate_left(7) ^ pattern_hash(p));
+                h.rotate_left(7)
+                    ^ seal(
+                        if arm.redispatch { 21 } else { 22 },
+                        label(&arm.label),
+                        a.span.start,
+                        a.span.end,
+                        arm.patterns.len() as u64,
+                        patterns,
+                        ast(&arm.value),
                     )
             }),
         ),

@@ -169,3 +169,58 @@ fn native_finite_match_invalid_cases_never_publish() {
         assert!(bytes.is_none(), "{source}");
     }
 }
+
+#[test]
+fn native_labeled_match_and_state_quotient() {
+    let c = compiler();
+    for source in [
+        "enum Xid{Start,Continue,None}fn classify(c:u64)->Xid{return 'classify: match c{0x41..=0x5a|0x61..=0x7a|0x5f=>Xid::Start,0x30..=0x39=>Xid::Continue,_=>Xid::None,};}fn main()->u64{match classify(0x41){Xid::Start=>{return 42;},Xid::Continue=>{return 2;},Xid::None=>{return 0;},}}",
+        "enum State{First,Body}fn parse(state:State)->bool{return 'parse: match state{State::First=>{continue 'parse State::Body;},State::Body=>{break 'parse true;},};}fn main()->u64{if parse(State::First){return 42;}return 0;}",
+        "fn next()->u64{let mut n:u64=0;n=n+1;return n;}fn parse(s:u64)->u64{return 'parse: match s{0=>{continue 'parse next();},1=>{break 'parse 42;},_=>{break 'parse 1/0;},};}fn main()->u64{return parse(0);}",
+        "enum State{First,Body,Other}#[require(branch)]fn parse(state:State)->bool{return 'parse: match state{State::First=>{continue 'parse State::Body;},State::Body=>{break 'parse true;},State::Other=>{break 'parse true;},};}fn main()->u64{let mut s:State=State::First;if parse(s){return 42;}return 0;}",
+    ] {
+        let (status, bytes) = output(&c, framed(source, &[]));
+        assert_eq!(status, Value::U64(0), "{source}");
+        let bytes = bytes.unwrap();
+        natk_core::verify_memoryless(&bytes).unwrap();
+        assert_eq!(run(&bytes).unwrap(), 42, "{source}");
+    }
+    let src =
+        "fn main()->u64{return 'parse: match 0{0=>{continue 'parse 0;},_=>{break 'parse 42;},};}";
+    let (status, bytes) = output(&c, framed(src, &[]));
+    assert_eq!(status, Value::U64(0));
+    let bytes = bytes.unwrap();
+    let mut config = wasmi::Config::default();
+    config.consume_fuel(true);
+    let engine = wasmi::Engine::new(&config);
+    let module = wasmi::Module::new(&engine, &bytes[..]).unwrap();
+    let mut store = wasmi::Store::new(&engine, ());
+    store.set_fuel(100).unwrap();
+    let instance = wasmi::Linker::new(&engine)
+        .instantiate_and_start(&mut store, &module)
+        .unwrap();
+    assert!(
+        instance
+            .get_typed_func::<(), i64>(&store, "_start")
+            .unwrap()
+            .call(&mut store, ())
+            .is_err()
+    );
+}
+
+#[test]
+fn native_labeled_match_rejects_wrong_scope_types_and_owner_loss() {
+    let c = compiler();
+    for source in [
+        "fn main()->u64{return 'm: match 0{0=>{continue 'other 1;},_=>{break 'm 42;},};}",
+        "fn main()->u64{return 'm: match 0{0=>{continue 'm true;},_=>{break 'm 42;},};}",
+        "fn main()->u64{return 'm: match 0{0=>{break 'm false;},_=>{break 'm 42;},};}",
+        "enum State{A,B}fn main()->u64{return 'm: match State::A{State::A=>{break 'm 42;},};}",
+        "enum State{A,B}fn main()->u64{return 'm: match State::A{State::Missing=>{break 'm 42;},_=>{break 'm 0;},};}",
+        "#[noncopy]enum Owner{A(u64)}fn main()->u64{let owner:Owner=Owner::A(1);return 'm: match 0{0=>{break 'm 42;},_=>{break 'm 0;},};}",
+    ] {
+        let (status, bytes) = output(&c, framed(source, &[]));
+        assert_ne!(status, Value::U64(0), "{source}");
+        assert!(bytes.is_none(), "{source}");
+    }
+}
