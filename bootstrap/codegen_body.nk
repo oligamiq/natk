@@ -147,6 +147,18 @@ fn expected_local_type(s:&Input,layout:&Block,sigs:&Block,owner:u64,n:SyntaxNode
     }
 }
 
+// Tail context has no outer loop target. Keep the checked selected arm
+// directly, preserving all inner labels and traced instruction words.
+pub fn compact_tail_code(code:&mut Block,dest:u64,first:u64,last:u64)->bool{
+    let end:u64=length(&code);
+    if dest>first||first>last||last>end{return false;}
+    let mut i:u64=0;
+    while i<last-first{
+        let op:u64=read_word(&code,first+i);
+        if !valid_code_word(op)||!sequence_set(&mut code,dest+i,op){return false;}i=i+1;
+    }
+    match truncate(&mut code,dest+i){Status::Ok=>{return true;},Status::Err(e)=>{return false;},}
+}
 // Replace a fully emitted closed conditional by its selected already
 // checked instruction region under one empty Block label. Preserve all
 // relative branch depths and retain declaration slots conservatively.
@@ -211,7 +223,7 @@ pub fn emit_block_mode(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:
                 let mut mode:u64=0;
                 if final_statement(&s,n,end){
                     if root{mode=end_mode(&s,&layout,&sigs,owner,n,end,ordinary);}
-                    else if inherited==2{mode=2;}
+                    else if inherited==2||inherited==3{mode=inherited;}
                 }
                 if mode!=0{
                     r=emit_stmt_mode(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,decl_start,n,scope,depth,loop_depth,ordinary,mode);
@@ -322,7 +334,7 @@ fn emit_return(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Blo
     let r:OwnerResult=no_live_owned(&locals);if r.code!=0{return owner_error(r);}
     if mode==2{return good(4);}
     if !return_owners(&layout,&sigs,&mut code,owner){return emit_error(n);}
-    if mode==1{return good(3);}
+    if mode==1||mode==3{return good(3);}
     if !byte(&mut code,15){return emit_error(n);}return good(1);
 }
 fn final_statement(s:&Input,n:SyntaxNode,limit:u64)->bool{
@@ -349,7 +361,10 @@ fn has_borrowed_params(sigs:&Block,owner:u64)->bool{
 fn end_mode(s:&Input,layout:&Block,sigs:&Block,owner:u64,n:SyntaxNode,limit:u64,ordinary:bool)->u64{
     if !ordinary||host_count(&sigs)!=0||!final_statement(&s,n,limit){return 0;}
     if n.kind==34{return 1;}
-    if terminal_block_type(&layout,&sigs,owner)!=missing()&&terminal_tree(&s,n,0){return 2;}
+    if terminal_tree(&s,n,0){
+        if terminal_block_type(&layout,&sigs,owner)!=missing(){return 2;}
+        return 3;
+    }
     return 0;
 }
 fn emit_stmt(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,owner:u64,base:u64,decl_start:u64,n:SyntaxNode,scope:u64,depth:u64,loop_depth:u64,ordinary:bool)->CheckResult{
@@ -430,6 +445,7 @@ fn emit_stmt_mode(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut 
         if !byte(&mut code,12)||!uleb(&mut code,label){return emit_error(n);}return good(1);
     }
     if n.kind==37{
+        if mode==3{return emit_block_mode(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,decl_start,n.body_start,n.body_end,scope+1,depth,loop_depth,false,ordinary,mode);}
         let mut bt:u64=64;if mode==2{bt=terminal_block_type(&layout,&sigs,owner);}
         if !byte(&mut code,2)||!byte(&mut code,bt){return emit_error(n);}
         let r:CheckResult=emit_block_mode(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,decl_start,n.body_start,n.body_end,scope+1,depth+1,loop_depth,false,ordinary,mode);
@@ -465,17 +481,21 @@ fn emit_stmt_mode(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut 
         let mut b:CheckResult=good(0);
         let mut no_begin:u64=yes_end;
         if n.aux!=0{
-            if !byte(&mut code,5){return emit_error(n);}
+            let mut no_depth:u64=depth+1;
+            if mode==3{
+                if !byte(&mut code,15)||!byte(&mut code,11){return emit_error(n);}
+                no_depth=depth;
+            }else if !byte(&mut code,5){return emit_error(n);}
             no_begin=length(&code);
             let keyword:Token=next(&s,yes.end);
             match statement(&s,token_span(keyword).end,n.end,false){
-                Parsed::Ok(no)=>{b=emit_stmt_mode(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,decl_start,no,scope,depth+1,loop_depth,ordinary,mode);},
+                Parsed::Ok(no)=>{b=emit_stmt_mode(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,decl_start,no,scope,no_depth,loop_depth,ordinary,mode);},
                 Parsed::Err(e)=>{return bad(1,e.start,e.end);},
             }
             if b.code!=0{return b;}
         }
         let no_end:u64=length(&code);
-        if !byte(&mut code,11){return emit_error(n);}
+        if mode!=3&&!byte(&mut code,11){return emit_error(n);}
         if selected<=1{
             let mut result:u64=b.value;let mut first:u64=no_begin;let mut last:u64=no_end;
             if selected==1{
@@ -487,16 +507,19 @@ fn emit_stmt_mode(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut 
             // only the reachable arm's owner state and terminality survive.
             let released:OwnerResult=release_snapshot(&mut states,initial.value);
             if released.code!=0{return owner_error(released);}
-            if !compact_if_arm(&mut code,code_start,first,last,bt){return emit_error(n);}
+            if mode==3{
+                if !compact_tail_code(&mut code,code_start,first,last){return emit_error(n);}
+            }else if !compact_if_arm(&mut code,code_start,first,last,bt){return emit_error(n);}
             return good(result);
         }
-        if b.value==1||b.value==4{
+        if b.value==1||b.value==3||b.value==4{
             let r:OwnerResult=restore_snapshot(&mut locals,&states,true_state.value);if r.code!=0{return owner_error(r);}
         }else if a.value==0{
             let r:OwnerResult=join_snapshot(&locals,&states,true_state.value);if r.code!=0{return owner_error(r);}
         }
         let released:OwnerResult=release_snapshot(&mut states,initial.value);if released.code!=0{return owner_error(released);}
         if mode==2{if a.value!=4||b.value!=4{return emit_error(n);}return good(4);}
+        if mode==3{if a.value!=3||b.value!=3{return emit_error(n);}return good(3);}
         return good(a.value&b.value);
     }
     if n.kind==39{

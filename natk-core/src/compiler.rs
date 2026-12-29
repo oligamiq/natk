@@ -763,6 +763,9 @@ fn pending_test_arguments<'a, 'src>(
 enum TerminalValue {
     None,
     Direct,
+    /// Multi-lane source terminal tree: earlier arms return; final arm
+    /// yields all physical result/owner lanes at the implicit function End.
+    Tail,
     Structured(BlockType),
 }
 impl TerminalValue {
@@ -774,6 +777,9 @@ impl TerminalValue {
     }
     fn structured(self) -> bool {
         matches!(self, Self::Structured(_))
+    }
+    fn tail(self) -> bool {
+        matches!(self, Self::Tail)
     }
 }
 struct Body<'src, 'sig> {
@@ -2717,7 +2723,8 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 let mut selected_arm = None;
                 let mut seen = vec![false; count];
                 let mut terminates = true;
-                for arm in arms {
+                for (ordinal, arm) in arms.iter().enumerate() {
+                    let last = ordinal + 1 == arms.len();
                     self.scopes = entry.clone();
                     let arm = &arm.value;
                     let (arm_ty, tag, payload) = self.enum_variant(
@@ -2735,10 +2742,19 @@ impl<'src, 'sig> Body<'src, 'sig> {
                     }
                     self.push(I::LocalGet(local));
                     self.push(I::I64Const(tag as i64));
-                    self.push(I::I64Eq);
-                    self.push(I::If(terminal.block_type()));
+                    if terminal.tail() && last {
+                        // The final valid tag falls through. Invalid tags
+                        // still execute the same real trap.
+                        self.push(I::I64Ne);
+                        self.push(I::If(BlockType::Empty));
+                        self.push(I::Unreachable);
+                        self.push(I::End);
+                    } else {
+                        self.push(I::I64Eq);
+                        self.push(I::If(terminal.block_type()));
+                        self.depth += 1;
+                    }
                     let arm_start = self.code.len();
-                    self.depth += 1;
                     self.scopes.push(HashMap::new());
                     if let Some(name) = &arm.binding {
                         let index = self.fresh_local(payload);
@@ -2786,6 +2802,18 @@ impl<'src, 'sig> Body<'src, 'sig> {
                             );
                         }
                         self.push(I::Else);
+                    } else if terminal.tail() {
+                        if !returned {
+                            return fail(
+                                arm.body.span,
+                                "terminal match arm did not yield a result",
+                            );
+                        }
+                        if !last {
+                            self.push(I::Return);
+                            self.depth -= 1;
+                            self.push(I::End);
+                        }
                     } else {
                         self.depth -= 1;
                         self.push(I::End);
@@ -2810,17 +2838,20 @@ impl<'src, 'sig> Body<'src, 'sig> {
                     // transfer, and keep one unconditional control block for
                     // original nested branch depths. All source arms were
                     // type/owner checked; dead bodies and comparisons vanish.
-                    // The known state is also a source validity fact. Debug
-                    // retains arm code but must use the same owner facts.
+                    // Source-known ownership is independent of emitted policy.
                     if self.profile.optimize() {
                         let chosen_origins: Vec<_> = self.origins.drain(range.clone()).collect();
                         let chosen_code: Vec<_> = self.code.drain(range).collect();
                         self.code.truncate(prefix_end);
                         self.origins.truncate(prefix_end);
-                        self.push(I::Block(terminal.block_type()));
+                        if !terminal.tail() {
+                            self.push(I::Block(terminal.block_type()));
+                        }
                         self.code.extend(chosen_code);
                         self.origins.extend(chosen_origins);
-                        self.push(I::End);
+                        if !terminal.tail() {
+                            self.push(I::End);
+                        }
                     }
                     self.scopes = state;
                     return Ok(returned);
@@ -2828,7 +2859,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 return Ok(terminates);
             }
             Statement::Block(block) => {
-                if terminal.structured() {
+                if terminal.structured() || terminal.tail() {
                     return self.block_mode(block, None, terminal);
                 }
                 return self.block(block, None);
@@ -2867,19 +2898,27 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 let then_end = self.code.len();
                 let mut else_start = then_end;
                 let b = if let Some(otherwise) = otherwise {
-                    self.push(I::Else);
+                    if terminal.tail() {
+                        self.push(I::Return);
+                        self.push(I::End);
+                        self.depth -= 1;
+                    } else {
+                        self.push(I::Else);
+                    }
                     else_start = self.code.len();
                     self.stmt_value(&otherwise.value, otherwise.span, terminal)?
                 } else {
                     false
                 };
-                if terminal.structured() && !(a && b) {
+                if (terminal.structured() || terminal.tail()) && !(a && b) {
                     return fail(span, "terminal conditional has a non-returning branch");
                 }
                 let false_state = self.scopes.clone();
                 let else_end = self.code.len();
-                self.depth -= 1;
-                self.push(I::End);
+                if !terminal.tail() {
+                    self.depth -= 1;
+                    self.push(I::End);
+                }
                 match selected {
                     Some(optimization::Constant::Bool(true)) => self.scopes = true_state,
                     Some(optimization::Constant::Bool(false)) => self.scopes = false_state,
@@ -2906,10 +2945,14 @@ impl<'src, 'sig> Body<'src, 'sig> {
                     let selected_code: Vec<_> = self.code.drain(range).collect();
                     self.code.truncate(start);
                     self.origins.truncate(start);
-                    self.push(I::Block(terminal.block_type()));
+                    if !terminal.tail() {
+                        self.push(I::Block(terminal.block_type()));
+                    }
                     self.code.extend(selected_code);
                     self.origins.extend(selected_origins);
-                    self.push(I::End);
+                    if !terminal.tail() {
+                        self.push(I::End);
+                    }
                 }
                 return Ok(a && b);
             }
@@ -3152,13 +3195,17 @@ fn check_function_body<'src, 'sig>(
         if outer_direct_return(&last.value) {
             terminal = TerminalValue::Direct;
         } else if terminal_tree(&last.value)
-            && (sig.refs.iter().all(Option::is_none) || !statement_has_scoped_proof(&last.value))
+            && (sig.result.layout().len() > 1
+                || sig.refs.iter().all(Option::is_none)
+                || !statement_has_scoped_proof(&last.value))
         {
             terminal = match sig.result.layout() {
                 [] => TerminalValue::Structured(BlockType::Empty),
                 [ty] => TerminalValue::Structured(BlockType::Result(*ty)),
-                // Current strict verifier forbids multi-result block type indices.
-                _ => TerminalValue::None,
+                // Avoid introducing block type indices and the associated
+                // type-table relocation: earlier arm returns are real, the
+                // final arm yields the full normal and owner lanes.
+                _ => TerminalValue::Tail,
             };
         }
     }
@@ -3175,7 +3222,7 @@ fn check_function_body<'src, 'sig>(
     }
     body.no_live_owned(function.body.span)?;
     match terminal {
-        TerminalValue::Direct => {}
+        TerminalValue::Direct | TerminalValue::Tail => {}
         TerminalValue::Structured(_) => body.load_return_owners(),
         TerminalValue::None => {
             body.append_owners(crate::semantic_lowering::ReturnEdge::Fallthrough)

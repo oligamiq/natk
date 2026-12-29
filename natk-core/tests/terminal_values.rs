@@ -184,3 +184,100 @@ fn terminal_owner_epilogue_never_escapes_scoped_optimization_evidence() {
         |e| e.property == "computation" && e.status == natk_core::OptimizationStatus::Retained
     ));
 }
+
+const NOMINAL_IF: &str = r#"
+#[noncopy] enum Choice{A(u64),B(u64)}
+fn choose(b:bool)->Choice { if b { return Choice::A(40); } else { return Choice::B(42); } }
+fn consume(c:Choice)->u64{match c{Choice::A(v)=>{return v;},Choice::B(v)=>{return v;},}}
+fn main()->u64 { let mut b:bool=false; return consume(choose(b)); }
+"#;
+const NOMINAL_MATCH: &str = r#"
+#[noncopy] enum In{A(u64),B(u64)}
+#[noncopy] enum Out{A(u64),B(u64)}
+fn choose(c:In)->Out { match c { In::A(v)=>{return Out::A(v);}, In::B(v)=>{return Out::B(v);}, } }
+fn consume(c:Out)->u64{match c{Out::A(v)=>{return v;},Out::B(v)=>{return v;},}}
+fn main()->u64 { let c=In::B(42); return consume(choose(c)); }
+"#;
+
+#[test]
+fn nominal_terminal_result_falls_through_without_synthetic_trap() {
+    for (src, is_match) in [(NOMINAL_IF, false), (NOMINAL_MATCH, true)] {
+        let a = compile(src).unwrap();
+        assert_eq!(execute(&a, 100_000).unwrap(), Value::U64(42));
+        let ops = bodies(a.wasm());
+        let f = &ops[0];
+        assert_eq!(
+            f.iter().filter(|op| matches!(op, Operator::Return)).count(),
+            1,
+            "{f:?}"
+        );
+        assert_eq!(
+            f.iter()
+                .filter(|op| matches!(op, Operator::Unreachable))
+                .count(),
+            usize::from(is_match),
+            "{f:?}"
+        );
+        assert!(!matches!(
+            f.as_slice(),
+            [.., Operator::Unreachable, Operator::End]
+        ));
+    }
+    for (src, want) in [
+        (NOMINAL_IF.replace("b:bool=false", "b:bool=true"), 40),
+        (NOMINAL_MATCH.replace("In::B(42)", "In::A(40)"), 40),
+    ] {
+        assert_eq!(
+            execute(&compile(&src).unwrap(), 100_000).unwrap(),
+            Value::U64(want)
+        );
+    }
+}
+
+const NOMINAL_OWNER: &str = r#"
+#[noncopy] enum Counter{Count(u64)}
+#[copy] struct Pair{pub value:u64,pub flag:u64}
+fn choose(c:&mut Counter,b:bool)->Pair {
+    if b { c.payload=c.payload+1;return Pair{value:c.payload,flag:1}; }
+    else { c.payload=c.payload+2;return Pair{value:c.payload,flag:0}; }
+}
+fn take(c:Counter)->u64 {match c{Counter::Count(n)=>{return n;},}}
+fn main()->u64 {let mut c=Counter::Count(40);let mut b:bool=false;let p=choose(&mut c,b);let n=take(c);if p.flag==1{return p.value+n+1;}return p.value+n;}
+"#;
+#[test]
+fn nominal_product_lanes_and_borrowed_owner_keep_scope() {
+    for (src, want) in [
+        (NOMINAL_OWNER.to_owned(), 84),
+        (NOMINAL_OWNER.replace("b:bool=false", "b:bool=true"), 83),
+    ] {
+        let a = compile(&src).unwrap();
+        assert_eq!(execute(&a, 100_000).unwrap(), Value::U64(want));
+        let ops = bodies(a.wasm());
+        let f = &ops[0];
+        assert_eq!(
+            f.iter().filter(|op| matches!(op, Operator::Return)).count(),
+            1
+        );
+        assert!(matches!(
+            f.as_slice(),
+            [
+                ..,
+                Operator::LocalGet { local_index: 0 },
+                Operator::LocalGet { local_index: 1 },
+                Operator::End
+            ]
+        ));
+    }
+    assert!(
+        compile(&NOMINAL_OWNER.replace("if b {", "#[require(computation)] if b {"))
+            .unwrap_err()
+            .iter()
+            .any(|e| e.message.contains("computation"))
+    );
+    let src = NOMINAL_OWNER.replace("if b {", "#[expect(computation)] if b {");
+    let a = compile(&src).unwrap();
+    assert!(a.optimization_report().iter().any(
+        |e| e.property == "computation" && e.status == natk_core::OptimizationStatus::Retained
+    ));
+    assert_eq!(execute(&a, 100_000).unwrap(), Value::U64(84));
+}

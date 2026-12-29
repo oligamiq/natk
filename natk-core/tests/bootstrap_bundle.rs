@@ -13200,3 +13200,229 @@ fn terminal_structured_values_native_and_stage0_validate_owner_and_match() {
     let artifact = natk_core::load_bootstrap_artifact(bytes.unwrap()).unwrap();
     assert!(natk_core::execute(&artifact, 100_000).is_err());
 }
+
+const R51_NOMINAL_IF: &str = r#"
+#[noncopy] enum Choice{A(u64),B(u64)}
+fn choose(b:bool)->Choice { if b { return Choice::A(40); } else { return Choice::B(42); } }
+fn consume(c:Choice)->u64{match c{Choice::A(v)=>{return v;},Choice::B(v)=>{return v;},}}
+fn main()->u64 { let mut b:bool=false; return consume(choose(b)); }
+"#;
+const R51_NOMINAL_MATCH: &str = r#"
+#[noncopy] enum In{A(u64),B(u64)}
+#[noncopy] enum Out{A(u64),B(u64)}
+fn choose(c:In)->Out { match c { In::A(v)=>{return Out::A(v);}, In::B(v)=>{return Out::B(v);}, } }
+fn consume(c:Out)->u64{match c{Out::A(v)=>{return v;},Out::B(v)=>{return v;},}}
+fn main()->u64 { let c=In::B(42); return consume(choose(c)); }
+"#;
+
+#[test]
+fn nominal_terminal_multilane_native_matches_stage0() {
+    use wasmparser::{Operator, Parser, Payload};
+    let c = compiler();
+    for (src, is_match) in [(R51_NOMINAL_IF, false), (R51_NOMINAL_MATCH, true)] {
+        for (selected, want) in [
+            (src.to_owned(), 42),
+            (
+                if is_match {
+                    src.replace("In::B(42)", "In::A(40)")
+                } else {
+                    src.replace("b:bool=false", "b:bool=true")
+                },
+                40,
+            ),
+        ] {
+            let native = r51_native_publish(&c, &selected, &[], want);
+            let stage0 = natk_core::compile(&selected).unwrap();
+            assert_eq!(
+                natk_core::execute(&stage0, 100000).unwrap(),
+                Value::U64(want)
+            );
+            for artifact in [native, stage0.wasm().to_vec()] {
+                let shape = r51_native_shape(&artifact);
+                assert_eq!(shape.types[shape.funcs[0] as usize].results().len(), 2);
+                let f = Parser::new(0)
+                    .parse_all(&artifact)
+                    .filter_map(|p| match p.unwrap() {
+                        Payload::CodeSectionEntry(b) => Some(b),
+                        _ => None,
+                    })
+                    .next()
+                    .unwrap();
+                let ops = f
+                    .get_operators_reader()
+                    .unwrap()
+                    .into_iter()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap();
+                assert_eq!(
+                    ops.iter()
+                        .filter(|op| matches!(op, Operator::Return))
+                        .count(),
+                    1,
+                    "{ops:?}"
+                );
+                assert_eq!(
+                    ops.iter()
+                        .filter(|op| matches!(op, Operator::Unreachable))
+                        .count(),
+                    usize::from(is_match),
+                    "{ops:?}"
+                );
+                assert!(!matches!(
+                    ops.as_slice(),
+                    [.., Operator::Unreachable, Operator::End]
+                ));
+                if is_match {
+                    assert!(ops.iter().any(|op| matches!(op, Operator::I64Ne)));
+                    // Expose only the existing function in a test copy. This
+                    // bypasses source-level nominal construction solely to
+                    // execute a malformed discriminant against the actual body.
+                    let mut module = wasm_encoder::Module::new();
+                    for payload in Parser::new(0).parse_all(&artifact) {
+                        if let Some((id, range)) = payload.unwrap().as_section() {
+                            if id == 7 {
+                                let mut exports = wasm_encoder::ExportSection::new();
+                                exports.export("probe", wasm_encoder::ExportKind::Func, 0);
+                                module.section(&exports);
+                            } else {
+                                module.section(&wasm_encoder::RawSection {
+                                    id,
+                                    data: &artifact[range],
+                                });
+                            }
+                        }
+                    }
+                    let engine = wasmi::Engine::default();
+                    let raw = module.finish();
+                    let module = wasmi::Module::new(&engine, &raw[..]).unwrap();
+                    let mut store = wasmi::Store::new(&engine, ());
+                    let instance = wasmi::Linker::new(&engine)
+                        .instantiate_and_start(&mut store, &module)
+                        .unwrap();
+                    let probe = instance
+                        .get_typed_func::<(i64, i64), (i64, i64)>(&store, "probe")
+                        .unwrap();
+                    assert_eq!(probe.call(&mut store, (0, 40)).unwrap(), (0, 40));
+                    assert_eq!(probe.call(&mut store, (1, 42)).unwrap(), (1, 42));
+                    assert!(probe.call(&mut store, (2, 99)).is_err());
+                }
+            }
+        }
+    }
+}
+
+const R51_NOMINAL_OWNER: &str = r#"
+#[noncopy] enum Counter{Count(u64)}
+#[copy] struct Pair{pub value:u64,pub flag:u64}
+fn choose(c:&mut Counter,b:bool)->Pair {
+    if b { c.payload=c.payload+1;return Pair{value:c.payload,flag:1}; }
+    else { c.payload=c.payload+2;return Pair{value:c.payload,flag:0}; }
+}
+fn take(c:Counter)->u64 {match c{Counter::Count(n)=>{return n;},}}
+fn main()->u64 {let mut c=Counter::Count(40);let mut b:bool=false;let p=choose(&mut c,b);let n=take(c);if p.flag==1{return p.value+n+1;}return p.value+n;}
+"#;
+
+#[test]
+fn nominal_product_owner_native_preserves_lane_return_and_scope() {
+    use wasmparser::{Operator, Parser, Payload, ValType};
+    let c = compiler();
+    for (src, want) in [
+        (R51_NOMINAL_OWNER.to_owned(), 84),
+        (R51_NOMINAL_OWNER.replace("b:bool=false", "b:bool=true"), 83),
+    ] {
+        let native = r51_native_publish(&c, &src, &[], want);
+        let stage0 = natk_core::compile(&src).unwrap();
+        assert_eq!(
+            natk_core::execute(&stage0, 100000).unwrap(),
+            Value::U64(want)
+        );
+        for artifact in [native, stage0.wasm().to_vec()] {
+            let shape = r51_native_shape(&artifact);
+            assert_eq!(
+                shape.types[shape.funcs[0] as usize].results(),
+                &[ValType::I64, ValType::I64, ValType::I64, ValType::I64]
+            );
+            let f = Parser::new(0)
+                .parse_all(&artifact)
+                .filter_map(|p| match p.unwrap() {
+                    Payload::CodeSectionEntry(b) => Some(b),
+                    _ => None,
+                })
+                .next()
+                .unwrap();
+            let ops = f
+                .get_operators_reader()
+                .unwrap()
+                .into_iter()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(
+                ops.iter()
+                    .filter(|op| matches!(op, Operator::Return))
+                    .count(),
+                1
+            );
+        }
+    }
+    let scoped = R51_NOMINAL_OWNER.replace("if b {", "#[require(computation)] if b {");
+    r35_reject(&c, &scoped, &[], Some(106));
+    let advisory = R51_NOMINAL_OWNER.replace("if b {", "#[expect(computation)] if b {");
+    let (status, artifact, rows) = r35_diag(&c, &advisory, &[]);
+    assert_eq!(status, Value::U64(0));
+    assert!(rows.is_some_and(|rows| rows.iter().any(|row| row.status == 106)));
+    assert_eq!(
+        natk_core::execute(
+            &natk_core::load_bootstrap_artifact(artifact.unwrap()).unwrap(),
+            100000
+        )
+        .unwrap(),
+        Value::U64(84)
+    );
+}
+
+#[test]
+fn nominal_constant_tail_dispatch_removes_only_dead_control_and_checks_all_arms() {
+    use wasmparser::{Operator, Parser, Payload};
+    let c = compiler();
+    let known_if = R51_NOMINAL_IF.replace("if b {", "#[require(branch)] if true {");
+    let known_match = R51_NOMINAL_MATCH
+        .replace("match c {", "#[require(branch)] match In::B(42) {")
+        .replace("fn choose(c:In)->Out", "fn choose(c:u64)->Out")
+        .replace("let c=In::B(42);", "let c:u64=42;");
+    for (src, want) in [(known_if, 40), (known_match, 42)] {
+        let native = r51_native_publish(&c, &src, &[], want);
+        let stage0 = natk_core::compile(&src).unwrap();
+        assert_eq!(
+            natk_core::execute(&stage0, 100000).unwrap(),
+            Value::U64(want)
+        );
+        for artifact in [native, stage0.wasm().to_vec()] {
+            let f = Parser::new(0)
+                .parse_all(&artifact)
+                .filter_map(|p| match p.unwrap() {
+                    Payload::CodeSectionEntry(b) => Some(b),
+                    _ => None,
+                })
+                .next()
+                .unwrap();
+            let ops = f
+                .get_operators_reader()
+                .unwrap()
+                .into_iter()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert!(
+                !ops.iter().any(|op| matches!(
+                    op,
+                    Operator::Return | Operator::Unreachable | Operator::If { .. }
+                )),
+                "{ops:?}"
+            );
+        }
+    }
+    let invalid = R51_NOMINAL_IF
+        .replace("if b {", "if true {")
+        .replace("return Choice::B(42);", "return 42;");
+    assert!(natk_core::compile(&invalid).is_err());
+    r35_reject(&c, &invalid, &[], None);
+}
