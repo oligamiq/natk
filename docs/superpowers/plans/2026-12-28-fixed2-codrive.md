@@ -987,3 +987,24 @@ native ordinary and graph parity remain separate.
   independent malformed byte exact group/role/sig/entry cases.
   Independent preaudit clean. Native async remains separate.
 - [x] Independent actual review/full regression/exact native fixedpoint/push.
+
+### R49d2 actual native typed protected registered scope source
+
+- [x] Native tests-only RED4 old protected source role rejected, one
+  negative group passes.
+- [x] ID68 in independent scoped21 mask, exact by-value Scope result,
+  typed20+actual sole graph authority, full owner captures and
+  independently verified four actual reason/scope reconstruction ops,
+  exact native graph namespace/type/physical parser, old modes unchanged.
+- [x] Actual GREEN5 native stage1 integration: genuine registered current
+  Task/Ticket/Ready/zero Stop and release, mailbox custody/empty source,
+  unrelated actual worker with revoked Offer residual/disposal, complete
+  Pool/Offer product, explicit reaps/close, owner/role/exclusive source
+  negatives, actual proof and independent native final byte mutations.
+  Independent preaudit clean.
+- [x] Independent actual review/full regression/exact native fixedpoint/push.
+
+Post-R49 bounded native and Stage0 accountable typed source graph complete
+only after full verification. General user-authored finite generic
+TaskHandle<T> instantiation, arbitrary task owner groups/live scope graph,
+production async I/O and open language syntax stay separate.

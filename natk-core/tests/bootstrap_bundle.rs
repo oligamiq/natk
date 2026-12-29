@@ -12037,3 +12037,495 @@ fn native_typed_accountable_independent_verifier_actual_and_malformed_exact_grou
         assert!(natk_core::load_bootstrap_artifact(bad).is_err());
     }
 }
+// R49d2 native typed registered protected scope; append bootstrap_bundle.rs. Requires integrated R49d1 helpers.
+const R49D2_PARENT: &str = include_str!("../../library/std/task/test_scope_parent_async.nk");
+const R49D2_PARENT_HELPER: &str = r#"
+use std::task::test_scope_parent_async::ScopeParentWait;
+use std::task::test_scope_parent_async::drive_scope_parent as drive;
+#[noncopy]struct ReturnedScope{scope:TaskScope,score:u64}
+fn unpack(w:ScopeParentWait)->ReturnedScope{match w{ScopeParentWait::Observed(s)=>{return ReturnedScope{scope:s,score:0};},ScopeParentWait::ParentStopped(s)=>{return ReturnedScope{scope:s,score:10000};},}}
+"#;
+const R49D2_MAIN: &str = r#"
+async fn main()->u64{
+ let mut p:TestPool=get_pool();
+ let mut s:TaskScope=get_scope(&mut p,2);
+ let a:TestOp=get_op(&mut p,true,74);
+ let t:TaskHandleU64=spawn_good(&mut s,a);
+ let b:TestOp=get_op(&mut p,true,33);
+ let t2:TaskHandleU64=spawn_good(&mut s,b);
+ let j:JoinTicketU64=prepare_good(&mut s,t2);
+ let mut bias:u64=9;
+ let mut flag:bool=true;
+ let w:ScopeParentWait=await drive(s);
+ let out:ReturnedScope=unpack(w);
+ let mut returned:TaskScope=out.scope;
+ let first:u64=finish_task(&mut returned,t,false,false);
+ let second:u64=finish_join(&mut returned,j,false,false);
+ return first+second+out.score+finish_scope(returned)+finish_pool(p)+bias+bonus(flag);
+}
+"#;
+fn r49d2_source(main: &str) -> String {
+    format!(
+        "{}{R49D2_PARENT_HELPER}fn bonus(flag:bool)->u64{{if flag{{return 1;}}return 0;}}{main}",
+        r49d1_common()
+    )
+}
+fn r49d2_modules(parent: &str) -> [(&str, &str); 2] {
+    [
+        ("std::task::test_scope", R49D1_SCOPE),
+        ("std::task::test_scope_parent_async", parent),
+    ]
+}
+fn r49d2_build(c: &Artifact, main: &str) -> Artifact {
+    let src = r49d2_source(main);
+    let (status, bytes) = output(c, framed(&src, &r49d2_modules(R49D2_PARENT)));
+    assert_eq!(status, Value::U64(0), "{src}");
+    natk_core::load_bootstrap_artifact(bytes.unwrap()).unwrap()
+}
+fn r49d2_run(
+    a: &Artifact,
+    event: natk_core::codrive::TaskSetParentEvent,
+) -> (Value, natk_core::codrive::DriveReport) {
+    natk_core::execute_with_codrive_typed_accountable_parent_events(a, 3_000_000, [event]).unwrap()
+}
+#[derive(Debug)]
+struct R49D2Shape {
+    marker: std::ops::Range<usize>,
+    reconstruct: std::ops::Range<usize>,
+    resume: u32,
+}
+fn r49d2_shape(a: &Artifact, captures: &[wasmparser::ValType]) -> R49D2Shape {
+    use wasmparser::{Operator, Parser, Payload, TypeRef, ValType as V};
+    let mut types = vec![];
+    let mut funcs = vec![];
+    let mut imports = 0u32;
+    let mut count = 0;
+    let mut physical = 0u32;
+    let (mut edge, mut edge_ty, mut start, mut resume) = (None, None, None, None);
+    let (mut marker, mut reconstruct) = (None, None);
+    for p in Parser::new(0).parse_all(a.wasm()) {
+        match p.unwrap() {
+            Payload::TypeSection(s) => {
+                types.extend(s.into_iter_err_on_gc_types().map(Result::unwrap))
+            }
+            Payload::ImportSection(s) => {
+                for i in s.into_imports() {
+                    let i = i.unwrap();
+                    match i.module {
+                        "natk.codrive.task.scope.typed.test.v1" => {
+                            count += 1;
+                            assert_ne!(i.name, "scoped_scope_wait_parent_async");
+                        }
+                        "natk.codrive.task.scope.typed.test.parent_graph.v1" => {
+                            assert_eq!(i.name, "edge_0");
+                            assert!(edge.replace(imports).is_none());
+                            let TypeRef::Func(t) = i.ty else { panic!() };
+                            edge_ty = Some(t);
+                        }
+                        _ => panic!("unexpected import namespace"),
+                    }
+                    imports += 1;
+                }
+            }
+            Payload::FunctionSection(s) => funcs.extend(s.into_iter().map(Result::unwrap)),
+            Payload::ExportSection(s) => {
+                for e in s {
+                    let e = e.unwrap();
+                    match e.name {
+                        "_start" => {
+                            assert!(start.replace(e.index).is_none());
+                        }
+                        "__natk_resume" => {
+                            assert!(resume.replace(e.index).is_none());
+                        }
+                        _ => panic!("extra export"),
+                    }
+                }
+            }
+            Payload::CodeSectionEntry(b) => {
+                let idx = imports + physical;
+                physical += 1;
+                let mut r = b.get_operators_reader().unwrap();
+                if Some(idx) == resume {
+                    let at = r.original_position();
+                    let reason = 1 + captures.len() as u32;
+                    assert!(
+                        matches!(r.read().unwrap(),Operator::LocalGet{local_index} if local_index==reason)
+                    );
+                    assert!(matches!(
+                        r.read().unwrap(),
+                        Operator::LocalGet { local_index: 0 }
+                    ));
+                    let Operator::LocalSet {
+                        local_index: payload,
+                    } = r.read().unwrap()
+                    else {
+                        panic!()
+                    };
+                    let Operator::LocalSet { local_index: tag } = r.read().unwrap() else {
+                        panic!()
+                    };
+                    assert_eq!((tag, payload), (reason + 1, reason + 2));
+                    reconstruct = Some(at..r.original_position());
+                } else {
+                    while !r.eof() {
+                        let at = r.original_position();
+                        if let Operator::Call { function_index } = r.read().unwrap()
+                            && Some(function_index) == edge
+                        {
+                            assert_eq!(Some(idx), start);
+                            assert!(marker.replace(at..r.original_position()).is_none());
+                            assert!(matches!(r.read().unwrap(), Operator::Return));
+                        }
+                    }
+                }
+            }
+            Payload::MemorySection(_) | Payload::TableSection(_) | Payload::GlobalSection(_) => {
+                panic!("hidden guest state")
+            }
+            _ => {}
+        }
+    }
+    assert_eq!((count, imports), (20, 21));
+    let m = &types[edge_ty.unwrap() as usize];
+    let root = &types[funcs[(start.unwrap() - imports) as usize] as usize];
+    let res = &types[funcs[(resume.unwrap() - imports) as usize] as usize];
+    let mut expected = vec![V::I64];
+    expected.extend(captures);
+    assert_eq!(m.params(), expected);
+    assert_eq!(m.results(), [V::I64]);
+    expected.push(V::I64);
+    assert_eq!(res.params(), expected);
+    assert_eq!(res.results(), [V::I32, V::I64]);
+    assert_eq!(root.params(), []);
+    assert_eq!(root.results(), [V::I32, V::I64]);
+    R49D2Shape {
+        marker: marker.unwrap(),
+        reconstruct: reconstruct.unwrap(),
+        resume: resume.unwrap(),
+    }
+}
+const R49D2_FRAME: &[wasmparser::ValType] = &[
+    wasmparser::ValType::I64,
+    wasmparser::ValType::I64,
+    wasmparser::ValType::I64,
+    wasmparser::ValType::I64,
+    wasmparser::ValType::I32,
+];
+#[test]
+fn native_typed_scope_parent_actual_unprepared_task_and_ticket_real_complete_wait() {
+    use natk_core::codrive::TaskSetParentEvent::{ReleaseAll, Stop};
+    use wasmparser::ValType as V;
+    let c = compiler();
+    for (main, event, result, workers, stops, parent) in [
+        (R49D2_MAIN.to_owned(), Stop, 12230, 2, 2, 1),
+        (R49D2_MAIN.to_owned(), ReleaseAll, 2137, 2, 0, 0),
+        (
+            R49D2_MAIN.replace("true,74", "false,74"),
+            Stop,
+            12204,
+            1,
+            1,
+            1,
+        ),
+        (
+            R49D2_MAIN.replace("true,33", "false,33"),
+            Stop,
+            12163,
+            1,
+            1,
+            1,
+        ),
+        (
+            R49D2_MAIN
+                .replace("true,74", "false,74")
+                .replace("true,33", "false,33"),
+            Stop,
+            2137,
+            0,
+            0,
+            0,
+        ),
+    ] {
+        let a = r49d2_build(&c, &main);
+        r49d2_shape(&a, R49D2_FRAME);
+        let loaded = natk_core::load_bootstrap_artifact(a.wasm().to_vec()).unwrap();
+        for a in [&a, &loaded] {
+            let (v, r) = r49d2_run(a, event);
+            assert_eq!(v, Value::U64(result));
+            assert_eq!(
+                (
+                    r.workers_started,
+                    r.registrations,
+                    r.parent_stop_requests,
+                    r.parent_terminal_acks,
+                    r.stop_requests,
+                    r.resumes,
+                    r.settled,
+                    r.guest_start_returns,
+                    r.guest_resume_calls
+                ),
+                (
+                    workers,
+                    u64::from(workers != 0),
+                    parent,
+                    parent,
+                    stops,
+                    workers,
+                    workers,
+                    1,
+                    1
+                )
+            );
+            assert!(natk_core::execute_with_codrive_typed_accountable_scope(a, 3_000_000).is_err());
+            assert!(
+                natk_core::execute_with_codrive_accountable_parent_events(a, 3_000_000, [])
+                    .is_err()
+            );
+        }
+    }
+    let zero = "async fn main()->u64{let mut p:TestPool=get_pool();let s:TaskScope=get_scope(&mut p,1);let w:ScopeParentWait=await drive(s);let out:ReturnedScope=unpack(w);return finish_scope(out.scope)+out.score+finish_pool(p)+7;}";
+    let a = r49d2_build(&c, zero);
+    r49d2_shape(&a, &[V::I64]);
+    let (v, r) = r49d2_run(&a, Stop);
+    assert_eq!(v, Value::U64(7));
+    assert_eq!(
+        (
+            r.workers_started,
+            r.registrations,
+            r.parent_stop_requests,
+            r.guest_resume_calls
+        ),
+        (0, 0, 0, 1)
+    );
+}
+#[test]
+fn native_typed_scope_parent_mailbox_receipt_and_empty_source() {
+    use natk_core::codrive::TaskSetParentEvent::{ReleaseAll, Stop};
+    use wasmparser::ValType as V;
+    let c = compiler();
+    let base = r#"
+async fn main()->u64{
+ let mut p:TestPool=get_pool();let mut a:TaskScope=get_scope(&mut p,2);let mut b:TaskScope=get_scope(&mut p,2);
+ let o:TestOp=get_op(&mut p,true,74);let t:TaskHandleU64=spawn_good(&mut a,o);
+ let f:TransferOffer=consent(&mut b,&a,&t);let receipt:TransferReceipt=send_good(&mut a,t,f);
+ let w:ScopeParentWait=await drive(b);let out:ReturnedScope=unpack(w);let mut returned:TaskScope=out.scope;
+ let owned:TaskHandleU64=claim_good(&mut returned,receipt);
+ let value:u64=finish_task(&mut returned,owned,false,false);
+ return value+out.score+finish_scope(returned)+finish_scope(a)+finish_pool(p);
+}
+"#;
+    let a = r49d2_build(&c, base);
+    r49d2_shape(&a, &[V::I64; 3]);
+    for (event, want, stop) in [(Stop, 11110, 1), (ReleaseAll, 1084, 0)] {
+        let (v, r) = r49d2_run(&a, event);
+        assert_eq!(v, Value::U64(want));
+        assert_eq!(
+            (
+                r.workers_started,
+                r.registrations,
+                r.stop_requests,
+                r.parent_stop_requests,
+                r.settled
+            ),
+            (1, 1, stop, stop, 1)
+        );
+    }
+    let source_only = base
+        .replace("await drive(b)", "await drive(a)")
+        .replace(
+            "claim_good(&mut returned,receipt)",
+            "claim_good(&mut b,receipt)",
+        )
+        .replace(
+            "finish_task(&mut returned,owned,false,false)",
+            "finish_task(&mut b,owned,true,false)",
+        )
+        .replace("finish_scope(a)", "finish_scope(b)");
+    let a = r49d2_build(&c, &source_only);
+    r49d2_shape(&a, &[V::I64; 3]);
+    let (v, r) = r49d2_run(&a, Stop);
+    assert_eq!(v, Value::U64(84));
+    assert_eq!(
+        (
+            r.workers_started,
+            r.registrations,
+            r.parent_stop_requests,
+            r.stop_requests,
+            r.settled
+        ),
+        (1, 0, 0, 0, 1)
+    );
+}
+const R49D2_REVOKE: &str = r#"
+#[noncopy]struct Saved{pool:TestPool,offer:TransferOffer}
+fn complete_revoked(b:&mut TaskScope,t:TaskHandleU64,o:TransferOffer)->u64{
+ match task_transfer(&mut b,t,o){
+ TransferResult::Transferred(r)=>{let unexpected:TaskHandleU64=claim_good(&mut b,r);return 100000+finish_task(&mut b,unexpected,true,false);},
+ TransferResult::Refused(x)=>{let owner:TaskHandleU64=x.task;offer_dispose(x.offer);return finish_task(&mut b,owner,true,false);},
+ }
+}
+fn close_saved(p:TestPool)->u64{return finish_pool(p);}
+async fn main()->u64{
+ let mut p:TestPool=get_pool();let mut a:TaskScope=get_scope(&mut p,2);let mut b:TaskScope=get_scope(&mut p,1);
+ let op_a:TestOp=get_op(&mut p,true,74);let task_a:TaskHandleU64=spawn_good(&mut a,op_a);
+ let op_b:TestOp=get_op(&mut p,true,33);let task_b:TaskHandleU64=spawn_good(&mut b,op_b);
+ let offer:TransferOffer=consent(&mut a,&b,&task_b);
+ let saved:Saved=Saved{offer:offer,pool:p};
+ let w:ScopeParentWait=await drive(a);let out:ReturnedScope=unpack(w);let mut returned:TaskScope=out.scope;
+ let local_value:u64=finish_task(&mut returned,task_a,false,false);
+ let closed:u64=finish_scope(returned);
+ let other_value:u64=complete_revoked(&mut b,task_b,saved.offer);
+ return local_value+closed+other_value+out.score+finish_scope(b)+close_saved(saved.pool);
+}
+"#;
+#[test]
+fn native_typed_scope_parent_revoked_offer_complete_product_and_proof() {
+    use natk_core::codrive::TaskSetParentEvent::Stop;
+    use wasmparser::ValType as V;
+    let c = compiler();
+    let a = r49d2_build(&c, R49D2_REVOKE);
+    r49d2_shape(&a, &[V::I64; 5]);
+    let (v, r) = r49d2_run(&a, Stop);
+    assert_eq!(v, Value::U64(11153));
+    assert_eq!(
+        (
+            r.workers_started,
+            r.registrations,
+            r.stop_requests,
+            r.parent_stop_requests,
+            r.parent_terminal_acks,
+            r.resumes,
+            r.settled
+        ),
+        (2, 1, 1, 1, 1, 2, 2)
+    );
+    let src = r49d2_source(R49D2_REVOKE);
+    let modules = r49d2_modules(R49D2_PARENT);
+    let attr = "#[expect(async_save,async_restore,async_state_transition,no_suspend,no_alloc)]";
+    let annotated = r35_annotate(&src, attr);
+    let (status, bytes, rows) = r35_diag(&c, &annotated, &modules);
+    assert_eq!(status, Value::U64(0));
+    assert_eq!(bytes.unwrap().as_slice(), a.wasm());
+    assert_eq!(
+        rows.unwrap(),
+        r35_rows(
+            &annotated,
+            &modules,
+            &[(attr, &[(4, 107), (8, 106), (16, 106), (32, 106), (64, 106)])]
+        )
+    );
+    for (key, code) in [
+        ("async_save", 106),
+        ("async_restore", 106),
+        ("async_state_transition", 106),
+        ("no_suspend", 106),
+        ("no_alloc", 107),
+    ] {
+        r35_reject(
+            &c,
+            &r35_annotate(&src, &format!("#[require({key})]")),
+            &modules,
+            Some(code),
+        );
+    }
+    r35_reject(
+        &c,
+        &src.replace("offer_dispose(x.offer);", ""),
+        &modules,
+        None,
+    );
+    let partial = src
+        .replace(
+            "let w:ScopeParentWait=await drive(a);",
+            "let early:TransferOffer=saved.offer;let w:ScopeParentWait=await drive(a);",
+        )
+        .replace("task_b,saved.offer)", "task_b,early)");
+    r35_reject(&c, &partial, &modules, None);
+}
+#[test]
+fn native_typed_scope_parent_source_exact_roles_owner_and_exclusive_authority() {
+    let c = compiler();
+    let src = r49d2_source(R49D2_MAIN);
+    let modules = r49d2_modules(R49D2_PARENT);
+    for changed in [
+        R49D2_PARENT.replace(
+            "Observed(TaskScope),ParentStopped(TaskScope)",
+            "ParentStopped(TaskScope),Observed(TaskScope)",
+        ),
+        R49D2_PARENT.replace("ParentStopped(TaskScope)", "ParentStopped(u64)"),
+        R49D2_PARENT.replace(
+            "Observed(TaskScope)",
+            "Observed(TaskScope),TimedOut(TaskScope)",
+        ),
+        R49D2_PARENT.replace("scope:TaskScope", "scope:&mut TaskScope"),
+        R49D2_PARENT.replace("#[noncopy]", ""),
+        R49D2_PARENT.replace("extern async fn", "extern fn"),
+    ] {
+        assert_ne!(changed, R49D2_PARENT);
+        r35_reject(&c, &src, &r49d2_modules(&changed), None);
+    }
+    for bad in [
+ R49D2_MAIN.replace("await drive(s)","await drive(t)"),
+ R49D2_MAIN.replace("await drive(s)","await drive(&mut s)"),
+ R49D2_MAIN.replace("let w:ScopeParentWait=await drive(s);","let w:TaskScope=await drive(s);"),
+ R49D2_MAIN.replace("let w:ScopeParentWait=await drive(s);","let w:ScopeParentWait=await drive(s);let extra:ScopeParentWait=await drive(s);"),
+ R49D2_MAIN.replace("async fn main()->u64{","async fn main()->u64{if true{return 0;}"),
+ R49D2_MAIN.replace("finish_task(&mut returned,t,false,false)","0"),
+ R49D2_MAIN.replace("finish_join(&mut returned,j,false,false)","0"),
+ R49D2_MAIN.replace("+finish_scope(returned)",""),
+ R49D2_MAIN.replace("await drive(s);","await relay(s);").replace("async fn main()->u64{","async fn relay(s:TaskScope)->ScopeParentWait{return await drive(s);}async fn main()->u64{"),
+ ]{
+ assert_ne!(bad,R49D2_MAIN);
+ r35_reject(&c,&r49d2_source(&bad),&modules,None);
+ }
+    let mixed = format!("use std::task::test_task_parent_async::drive_join_parent;{src}");
+    let mixed_modules = [
+        modules[0],
+        modules[1],
+        ("std::task::test", R30_STD_TEST),
+        ("std::task::test_task", R47D_TASK),
+        ("std::task::test_task_parent_async", R47D_PARENT),
+    ];
+    r35_reject(&c, &mixed, &mixed_modules, None);
+    let ordinary = r49d1_publish(&c, &r49d1_source(R49D1_MAIN), &r49d1_modules(R49D1_SCOPE));
+    assert!(
+        natk_core::execute_with_codrive_typed_accountable_parent_events(&ordinary, 3_000_000, [])
+            .is_err()
+    );
+}
+#[test]
+fn native_typed_scope_parent_independent_final_byte_shape() {
+    use wasmparser::Validator;
+    let c = compiler();
+    let a = r49d2_build(&c, R49D2_MAIN);
+    let physical = r49d2_shape(&a, R49D2_FRAME);
+    let verifier = natk_pending_verifier(
+        &VERIFY_PENDING
+            .replace("::pending_test_wasm;", "::scoped_graph_wasm;")
+            .replace("pending_test_wasm(&b)", "scoped_graph_wasm(&b)"),
+    );
+    assert!(r31_prove(&verifier, a.wasm()));
+    let ns = b"natk.codrive.task.scope.typed.test.parent_graph.v1";
+    let mut bad = a.wasm().to_vec();
+    let at = bad.windows(ns.len()).position(|w| w == ns).unwrap();
+    bad[at + ns.len() - 1] = b'x';
+    Validator::new().validate_all(&bad).unwrap();
+    assert!(!r31_prove(&verifier, &bad));
+    assert!(natk_core::load_bootstrap_artifact(bad).is_err());
+    let mut bad = a.wasm().to_vec();
+    assert_eq!(
+        &bad[physical.reconstruct.start..physical.reconstruct.start + 2],
+        &[32, 6]
+    );
+    bad[physical.reconstruct.start + 1] = 0;
+    Validator::new().validate_all(&bad).unwrap();
+    assert!(!r31_prove(&verifier, &bad));
+    let mut bad = a.wasm().to_vec();
+    assert_eq!(bad[physical.marker.end], 15);
+    // Nop in place of Return leaves status/payload on the stack for function end.
+    // Reject structurally even where the rest of the actual body is unreachable.
+    bad[physical.marker.end] = 1;
+    assert!(!r31_prove(&verifier, &bad));
+    assert!(physical.resume > 20);
+}

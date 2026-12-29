@@ -146,6 +146,7 @@ pub fn primitive_name_head(id:u64)->str16{
     if id==65{return "scoped_test_task";}
     if id==66{return "scoped_test_tick";}
     if id==67{return "scoped_test_tick";}
+    if id==68{return "scoped_scope_wai";}
     return "";
 }
 pub fn primitive_name_tail(id:u64)->str16{
@@ -171,6 +172,7 @@ pub fn primitive_name_tail(id:u64)->str16{
     if id==65{return "_terminal";}
     if id==66{return "et_release";}
     if id==67{return "et_terminal";}
+    if id==68{return "t_parent_async";}
     return "";
 }
 pub fn primitive_abi_head(id:u64)->str16{
@@ -186,7 +188,7 @@ fn word_parts(s:&Input,a:u64,b:u64,head:str16,tail:str16)->bool{
     let mid:u64=a+head.byte_len;
     return word(&s,a,mid,head)&&word(&s,mid,b,tail);
 }
-pub fn primitive_async(id:u64)->bool{return (id>=35&&id<=39)||id==46||id==47;}
+pub fn primitive_async(id:u64)->bool{return (id>=35&&id<=39)||id==46||id==47||id==68;}
 fn host_id(s:&Input,n:SyntaxNode)->u64{
     let hash:Token=next(&s,n.start);if symbol(&s,hash)!=35{return 0;}
     let lb:Token=next(&s,token_span(hash).end);if symbol(&s,lb)!=91{return 0;}
@@ -198,7 +200,7 @@ fn host_id(s:&Input,n:SyntaxNode)->u64{
     let rb:Token=next(&s,token_span(rp).end);if symbol(&s,rb)!=93{return 0;}
     let after:Token=next(&s,token_span(rb).end);if symbol(&s,after)==35{return 0;}
     let mut id:u64=1;
-    while id<=67{if word_parts(&s,p.start,p.end,primitive_name_head(id),primitive_name_tail(id)){if ((n.aux&2)!=0)!=primitive_async(id){return 0;}return id;}id=id+1;}
+    while id<=68{if word_parts(&s,p.start,p.end,primitive_name_head(id),primitive_name_tail(id)){if ((n.aux&2)!=0)!=primitive_async(id){return 0;}return id;}id=id+1;}
     return 0;
 }
 fn ty_at(s:&Input,types:&Block,scope:u64,at:u64,limit:u64,reference:bool)->ParsedType{
@@ -392,11 +394,11 @@ fn task_valid(s:&Input,types:&Block,t:&Block,id:u64,pool:u64,op:u64,task:u64,tic
     if prim==47{return count==2&&param(&t,id,0,ticket,0)&&param(&t,id,1,ticket,0)&&task_set_shape(&s,&types,r,ticket);}
     return false;
 }
-// Explicit bounded typed-accountability source mode. IDs 48..67 are
+// Explicit bounded typed-accountability source mode. IDs 48..68 are
 // checked in a distinct local bitset, never shifted into the legacy mask.
 #[copy]
 struct ScopedRoles{pool:u64,op:u64,scope:u64,offer:u64,receipt:u64,task:u64,ticket:u64}
-pub fn scoped_primitive(id:u64)->bool{return id>=48&&id<=67;}
+pub fn scoped_primitive(id:u64)->bool{return id>=48&&id<=68;}
 fn scoped_group(t:&Block)->bool{
     let mut i:u64=0;
     while i<record_count(&t){
@@ -474,6 +476,7 @@ fn scoped_valid(s:&Input,types:&Block,t:&Block,id:u64,r:ScopedRoles)->bool{
         &&scoped_variant(&s,&types,result,0,3,"Pending")&&scoped_variant(&s,&types,result,1,3,"Ready")&&scoped_variant(&s,&types,result,2,3,"Refused");}
     if prim==63{return n==2&&param(&t,id,0,r.scope,2)&&param(&t,id,1,r.ticket,0)&&scoped_take(&s,&types,result,r.ticket,"Completed");}
     if prim==66||prim==67{return n==2&&param(&t,id,0,r.scope,1)&&param(&t,id,1,r.ticket,2)&&result==2;}
+    if prim==68{return n==1&&param(&t,id,0,r.scope,0)&&scoped_pair(&s,&types,result,r.scope,r.scope,"Observed","ParentStopped");}
     return false;
 }
 fn check_scoped_hosts(s:&Input,types:&Block,t:&mut Block)->SignatureResult{
@@ -488,14 +491,18 @@ fn check_scoped_hosts(s:&Input,types:&Block,t:&mut Block)->SignatureResult{
                 let bit:u64=1<<(prim-48);if (mask&bit)!=0{return bad(5,a,b);}mask=mask|bit;
                 if !scoped_valid(&s,&types,&t,i,r){return bad(6,a,b);}
                 if !change(&mut t,i,11,count){return bad(7,a,b);}count=count+1;
-            }else if (record_field(&t,i,6)&2)!=0{return bad(6,a,b);}
+            }
         }i=i+1;
     }
-    if mask!=1048575{return bad(5,0,0);}
+    if mask!=1048575&&mask!=2097151{return bad(5,0,0);}
+    let protected:bool=mask==2097151;
     i=0;
     while i<record_count(&t){
         if record_field(&t,i,0)==1&&record_field(&t,i,10)==0{
             let a:u64=record_field(&t,i,3);let b:u64=record_field(&t,i,4);
+            let root:bool=record_field(&t,i,2)==0&&word(&s,a,b,"main");
+            if (record_field(&t,i,6)&2)!=0&&(!protected||!root){return bad(6,a,b);}
+            if protected&&root&&(record_field(&t,i,6)&2)==0{return bad(6,a,b);}
             if !change(&mut t,i,11,count){return bad(7,a,b);}count=count+1;
         }i=i+1;
     }
@@ -644,9 +651,12 @@ pub fn collect(s:&Input,symbols:&Block,types:&Block,t:&mut Block)->SignatureResu
     if has_owned_product(&types){
         // check_hosts validated exclusivity/group/roles first. Owned
         // products enter async only under this bounded complete-set mode.
-        let mut set_mode:bool=false;let mut row:u64=0;
+        let mut set_mode:bool=false;let mut scoped_parent:bool=false;let mut row:u64=0;
         while row<record_count(&t){
-            if record_field(&t,row,0)==1&&record_field(&t,row,10)==47{set_mode=true;}
+            if record_field(&t,row,0)==1{
+                let primitive:u64=record_field(&t,row,10);
+                if primitive==47{set_mode=true;}if primitive==68{scoped_parent=true;}
+            }
             row=row+1;
         }
         row=0;
@@ -655,6 +665,8 @@ pub fn collect(s:&Input,symbols:&Block,types:&Block,t:&mut Block)->SignatureResu
                 let prim:u64=record_field(&t,row,10);let asynchronous:bool=(record_field(&t,row,6)&2)!=0;
                 if set_mode{
                     if (asynchronous&&prim==0&&row!=main)||(prim!=0&&!(prim>=16&&prim<=34)&&!(prim>=40&&prim<=45)&&prim!=47){return bad(6,record_field(&t,row,3),record_field(&t,row,4));}
+                }else if scoped_parent{
+                    if (asynchronous&&prim==0&&row!=main)||(prim!=0&&!scoped_primitive(prim)){return bad(6,record_field(&t,row,3),record_field(&t,row,4));}
                 }else if asynchronous||(prim!=0&&(prim<16||prim>34)&&!scoped_primitive(prim)){return bad(6,record_field(&t,row,3),record_field(&t,row,4));}
             }
             row=row+1;

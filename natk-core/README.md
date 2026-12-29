@@ -4301,3 +4301,25 @@ structural-role module actual execution and exact owner diagnostics.
 Malformed independent byte group/name/signature/entry mutations reject.
 No native async authority introduced in this slice; native protected
 scope graph and generic TaskHandle<T> remain separate.
+
+### Native typed protected registered source scope (R49d2)
+
+Actual Natk-written compiler recognizes distinct protected source ID68
+and exact scoped21 local mask, by-value actual discovered Scope and
+ordered same-scope two-tag reason result. Existing typed20 ordinary
+borrow lanes and structural task classes; one direct root graph and
+complete independent owner lanes, no partially moved product capture.
+Exact native typed parent graph namespace, physical owner prefix1;
+actual marker/Return before runtime registry wait, four actual reason/
+original scope reconstruction instructions; independent native graph
+verifier exact import/signature/physical types/first-fresh-local and
+reason schema, prior modes unchanged. Actual stage1 source artifacts
+exercise current registered two/mixed/zero/ready members, mailbox
+recipient vs transferred source, true unrelated parked child and
+revoked Offer actual refusal/dispose, independent complete Pool/Offer
+product and explicit closes/reaps, source role/owner/exclusive authority
+negatives plus exact physical native verifier corruption and Retained
+proof/hard failure. This completes bounded ordinary + protected typed
+scope parity in Stage0 and native, not arbitrary N/generic TaskHandle<T>,
+open source syntax or production WASI. Normal scope exit unresolved
+still rejects; accepted protective stop retains explicit owners.

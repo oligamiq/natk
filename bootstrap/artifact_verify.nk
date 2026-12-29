@@ -1176,6 +1176,47 @@ fn graph_marker_shape(b:&Block,t:Section,index:u64,deadline:bool,set_mode:bool)-
 #[copy]
 struct GraphImports{count:u64,marker:u64,shape:u64}
 fn graph_no_imports()->GraphImports{return GraphImports{count:missing(),marker:missing(),shape:missing()};}
+// Exact independent typed protected-scope namespace, 50 bytes.
+fn scoped_parent_name(b:&Block,p:u64,limit:u64)->u64{
+    let d:Decoded=u32_leb(&b,p,limit);
+    let head:str16="natk.codrive.";let mid:str16="task.scope.typed";
+    let link:str16=".test.";let tail:str16="parent_graph.v1";
+    if d.next==missing()||d.next>limit||d.value!=head.byte_len+mid.byte_len+link.byte_len+tail.byte_len||d.value>limit-d.next{return missing();}
+    let mut i:u64=0;while i<head.byte_len{if byte(&b,d.next+i,limit)!=head[i]{return missing();}i=i+1;}
+    i=0;while i<mid.byte_len{if byte(&b,d.next+head.byte_len+i,limit)!=mid[i]{return missing();}i=i+1;}
+    i=0;while i<link.byte_len{if byte(&b,d.next+head.byte_len+mid.byte_len+i,limit)!=link[i]{return missing();}i=i+1;}
+    i=0;while i<tail.byte_len{if byte(&b,d.next+head.byte_len+mid.byte_len+link.byte_len+i,limit)!=tail[i]{return missing();}i=i+1;}
+    return d.next+d.value;
+}
+fn scoped_graph_imports(b:&Block,t:Section,sec:Section)->GraphImports{
+    let count:Decoded=u32_leb(&b,sec.start,sec.end);
+    if count.next==missing()||count.value!=21{return graph_no_imports();}
+    let mut p:u64=count.next;let mut i:u64=0;let mut seen:u64=0;
+    let mut marker:u64=missing();let mut shape:u64=missing();
+    while i<count.value{
+        let graph_end:u64=scoped_parent_name(&b,p,sec.end);
+        if graph_end!=missing(){
+            if marker!=missing(){return graph_no_imports();}
+            let q:u64=exact_name(&b,graph_end,sec.end,"edge_0");
+            if q==missing()||byte(&b,q,sec.end)!=0{return graph_no_imports();}
+            p=exact_u32(&b,q+1,sec.end,i);if p==missing(){return graph_no_imports();}
+            shape=graph_marker_shape(&b,t,i,false,false);if shape==missing(){return graph_no_imports();}
+            // Reason flag and typed registered-scope discriminator.
+            shape=shape|(1<<24)|(1<<26);marker=i;
+        }else{
+            p=protected_graph_name_tail(&b,p,sec.end,"task.scope.","typed.test.v1");
+            if p==missing(){return graph_no_imports();}
+            let mut id:u64=0;let mut q:u64=missing();
+            while id<20{q=scoped_field(&b,p,sec.end,id);if q!=missing(){break;}id=id+1;}
+            if id==20||q==missing()||(seen&(1<<id))!=0||byte(&b,q,sec.end)!=0{return graph_no_imports();}
+            p=exact_u32(&b,q+1,sec.end,i);if p==missing()||!scoped_signature(&b,t,i,id){return graph_no_imports();}
+            seen=seen|(1<<id);
+        }
+        i=i+1;
+    }
+    if p!=sec.end||marker==missing()||seen!=1048575{return graph_no_imports();}
+    return GraphImports{count:count.value,marker:marker,shape:shape};
+}
 fn task_raw_field(b:&Block,p:u64,limit:u64,id:u64)->u64{
     if id==0{return exact_name(&b,p,limit,"task_spawn");}
     if id==1{return codrive_name_parts(&b,p,limit,"task_request_","cancel");}
@@ -1317,6 +1358,7 @@ fn graph_code(b:&Block,sec:Section,imp:GraphImports,exp:GraphExports,defined:u64
             let local:u64=reason+1;
             let mut q:u64=op_at;
             if set_mode&&!first_i64_locals(&b,size.next,end,3){return false;}
+            if (imp.shape&(1<<26))!=0&&!first_i64_locals(&b,size.next,end,2){return false;}
             if byte(&b,q,end)!=32{return false;}q=exact_u32(&b,q+1,end,reason);
             if q==missing()||byte(&b,q,end)!=32{return false;}q=exact_u32(&b,q+1,end,0);
             if set_mode{
@@ -1346,15 +1388,18 @@ fn graph_code(b:&Block,sec:Section,imp:GraphImports,exp:GraphExports,defined:u64
     return p==sec.end&&markers==1;
 }
 pub fn codrive_graph_wasm(out:&Block)->bool{
-    return codrive_single_graph_wasm(&out)||codrive_two_graph_wasm(&out);
+    return codrive_single_graph_wasm(&out,false)||codrive_two_graph_wasm(&out)||scoped_graph_wasm(&out);
 }
-fn codrive_single_graph_wasm(out:&Block)->bool{
+pub fn scoped_graph_wasm(out:&Block)->bool{return codrive_single_graph_wasm(&out,true);}
+fn codrive_single_graph_wasm(out:&Block,scoped:bool)->bool{
     let end:u64=length(&out);
     if end<8||byte(&out,0,end)!=0||byte(&out,1,end)!=97||byte(&out,2,end)!=115||byte(&out,3,end)!=109||byte(&out,4,end)!=1||byte(&out,5,end)!=0||byte(&out,6,end)!=0||byte(&out,7,end)!=0{return false;}
     let t:Section=section(&out,8,end,1);if t.start==missing(){return false;}
     let total:u64=types(&out,t);if total==missing(){return false;}
     let i:Section=section(&out,t.end,end,2);if i.start==missing(){return false;}
-    let imp:GraphImports=graph_imports(&out,t,i);if imp.count==missing(){return false;}
+    let mut imp:GraphImports=graph_no_imports();
+    if scoped{imp=scoped_graph_imports(&out,t,i);}else{imp=graph_imports(&out,t,i);}
+    if imp.count==missing(){return false;}
     let f:Section=section(&out,i.end,end,3);if f.start==missing(){return false;}
     let defined:u64=codrive_functions(&out,f,imp.count,total);if defined==missing()||defined<2{return false;}
     let e:Section=section(&out,f.end,end,7);if e.start==missing(){return false;}

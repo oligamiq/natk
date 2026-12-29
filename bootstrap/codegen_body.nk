@@ -1971,9 +1971,9 @@ pub fn prepare_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,l
     if length(&locals)!=0||length(&states)!=0||length(&decls)!=0||length(&code)!=0||sig_field(&sigs,owner,7)!=0||sig_field(&sigs,owner,5)!=1||(sig_field(&sigs,owner,6)&2)==0{return graph_bad(2,start,end);}
     let authority_kind:u64=sig_field(&sigs,authority,10);
     let set_mode:bool=authority_kind==47;
-    let protected:bool=authority_kind==36||authority_kind==37||authority_kind==46||set_mode;
+    let protected:bool=authority_kind==36||authority_kind==37||authority_kind==46||set_mode||authority_kind==68;
     let deadline:bool=authority_kind==37;
-    let singular:bool=authority_kind==38||authority_kind==39||authority_kind==46||set_mode;
+    let singular:bool=authority_kind==38||authority_kind==39||authority_kind==46||set_mode||authority_kind==68;
     let mut owners:u64=1;if set_mode{owners=2;}
     let param:u64=parameter_at(&sigs,authority,0);
     let pair_ty:u64=sig_field(&sigs,param,5);
