@@ -5,7 +5,7 @@ use super::host_async::{MAX_PENDING_STAGES, RESUME_NAMES};
 use super::*;
 use crate::codrive::{
     ColdOp, Completion, DeadlinePolicy, DeadlineWait, DriveError, DriveReport, Driver, OpWake,
-    ParentEvent, ParentWait, ParkedOp, ResumePermit, Step, TestWake, WakeSet,
+    ParentEvent, ParentWait, ParkedOp, ResumePermit, Step, TaskWake, TestWake, WakeSet,
 };
 use std::{
     collections::VecDeque,
@@ -17,11 +17,27 @@ pub(super) const GRAPH_ABI: &str = "natk.codrive.test.graph.v1";
 pub(super) const PARENT_GRAPH_ABI: &str = "natk.codrive.test.parent_graph.v1";
 pub(super) const DEADLINE_GRAPH_ABI: &str = "natk.codrive.test.deadline_graph.v1";
 pub(super) const OP_GRAPH_ABI: &str = "natk.codrive.test.op_graph.v1";
+pub(super) const TASK_ABI: &str = "natk.codrive.task.test.v1";
+pub(super) const TASK_GRAPH_ABI: &str = "natk.codrive.task.test.graph.v1";
+pub(super) const TASK_NAMES: [&str; 6] = [
+    "task_spawn",
+    "task_request_cancel",
+    "task_prepare_join",
+    "task_prepare_cancel_join",
+    "task_take_join",
+    "task_test_create_failure",
+];
+// Explicit fixed admission configuration of THIS bounded test provider.
+// A live task handle or its lazy join ticket occupies the sole task slot;
+// the independent two-owner domain still admits a second cold test op.
+// This is not a universal language/task scheduler limit.
+const TASK_TEST_QUOTA: usize = 1;
 const MAX_DEADLINE_MS: u64 = 5000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GraphMode {
     Ordinary,
     Op,
+    TaskJoin,
     Parent,
     Deadline,
 }
@@ -30,6 +46,7 @@ impl GraphMode {
         match abi {
             GRAPH_ABI => Some(Self::Ordinary),
             OP_GRAPH_ABI => Some(Self::Op),
+            TASK_GRAPH_ABI => Some(Self::TaskJoin),
             PARENT_GRAPH_ABI => Some(Self::Parent),
             DEADLINE_GRAPH_ABI => Some(Self::Deadline),
             _ => None,
@@ -39,6 +56,7 @@ impl GraphMode {
         match self {
             Self::Ordinary => GRAPH_ABI,
             Self::Op => OP_GRAPH_ABI,
+            Self::TaskJoin => TASK_GRAPH_ABI,
             Self::Parent => PARENT_GRAPH_ABI,
             Self::Deadline => DEADLINE_GRAPH_ABI,
         }
@@ -50,7 +68,7 @@ impl GraphMode {
         matches!(self, Self::Parent | Self::Deadline)
     }
     fn strict_marker(self) -> bool {
-        self.reason() || self == Self::Op
+        self.reason() || matches!(self, Self::Op | Self::TaskJoin)
     }
 }
 pub(super) const GRAPH_EDGE_NAMES: [&str; MAX_PENDING_STAGES] = [
@@ -71,6 +89,7 @@ fn inspect_imports(bytes: &[u8]) -> Result<(EdgeSchemas, Option<GraphMode>), Str
     use wasmparser::{ExternalKind, Parser, Payload, TypeRef, ValType as V};
     let mut types = Vec::new();
     let mut names = std::collections::HashSet::new();
+    let mut task_names = std::collections::HashSet::new();
     let mut functions = Vec::new();
     let mut exports = Vec::new();
     let mut graph_edges: [Option<(u32, Vec<V>)>; MAX_PENDING_STAGES] = Default::default();
@@ -117,6 +136,24 @@ fn inspect_imports(bytes: &[u8]) -> Result<(EdgeSchemas, Option<GraphMode>), Str
                                 .is_some()
                         {
                             return Err("Co-Drive graph edge signature mismatch".into());
+                        }
+                        continue;
+                    }
+                    if i.module == TASK_ABI {
+                        let results = match i.name {
+                            "task_spawn" | "task_take_join" => vec![V::I64; 2],
+                            "task_request_cancel"
+                            | "task_prepare_join"
+                            | "task_prepare_cancel_join" => vec![V::I64],
+                            "task_test_create_failure" => vec![V::I64; 3],
+                            _ => return Err("unknown task test import".into()),
+                        };
+                        if !task_names.insert(i.name)
+                            || !types.get(idx as usize).is_some_and(|ty| {
+                                ty.params() == [V::I64] && ty.results() == results
+                            })
+                        {
+                            return Err("task test ABI signature mismatch".into());
                         }
                         continue;
                     }
@@ -193,6 +230,13 @@ fn inspect_imports(bytes: &[u8]) -> Result<(EdgeSchemas, Option<GraphMode>), Str
             _ => {}
         }
     }
+    if graph_abi == Some(GraphMode::TaskJoin) {
+        if task_names.len() != TASK_NAMES.len() {
+            return Err("incomplete task test ABI group".into());
+        }
+    } else if !task_names.is_empty() {
+        return Err("task test ABI requires explicit task graph".into());
+    }
     let asynchronous = names.contains("pair_wait_async");
     if names.len() != 18 + usize::from(names.contains("pair_wait")) + usize::from(asynchronous) {
         return Err("incomplete Co-Drive ABI group".into());
@@ -213,7 +257,7 @@ fn inspect_imports(bytes: &[u8]) -> Result<(EdgeSchemas, Option<GraphMode>), Str
     if graph_count != 0 {
         let mode = graph_abi.ok_or("missing graph mode")?;
         if asynchronous
-            || (mode == GraphMode::Op && graph_count != 1)
+            || (matches!(mode, GraphMode::Op | GraphMode::TaskJoin) && graph_count != 1)
             || exports.len() != graph_count + 1
             || !entry.params().is_empty()
             || entry.results() != [V::I32, V::I64]
@@ -259,8 +303,12 @@ fn inspect_imports(bytes: &[u8]) -> Result<(EdgeSchemas, Option<GraphMode>), Str
                 if edge < producer {
                     return Err("Co-Drive graph edge must advance to a later stage".into());
                 }
-                if mode == GraphMode::Op && used[edge] {
-                    return Err("op-only graph requires exactly one marker call".into());
+                if matches!(mode, GraphMode::Op | GraphMode::TaskJoin) && used[edge] {
+                    return Err(if mode == GraphMode::Op {
+                        "op-only graph requires exactly one marker call".into()
+                    } else {
+                        "task graph requires exactly one marker call".into()
+                    });
                 }
                 used[edge] = true;
             }
@@ -358,6 +406,43 @@ fn wait_with_op_wakes(
     timeout: Duration,
 ) -> Result<Option<WakeSet>, DriveError> {
     let Some(OpWake::Release) = wakes.front().copied() else {
+        return driver.wait_any_timeout(op, None, timeout);
+    };
+    let key = op.interest_key();
+    let events = driver.event_source();
+    let mut registered = false;
+    let result = std::thread::scope(|s| {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let event = s.spawn(move || {
+            if receiver.recv().is_ok() {
+                match events.release(&key) {
+                    Ok(()) | Err(DriveError::AlreadyReleased | DriveError::NotReady) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok::<(), DriveError>(())
+        });
+        let did_register = &mut registered;
+        let result = driver.wait_any_timeout_notify(op, None, timeout, move || {
+            *did_register = true;
+            let _ = sender.send(());
+        });
+        event.join().map_err(|_| DriveError::HostFailure)??;
+        result
+    });
+    if registered {
+        let _ = wakes.pop_front();
+    }
+    result
+}
+
+fn wait_with_task_wakes(
+    driver: &Driver,
+    op: &ParkedOp,
+    wakes: &mut VecDeque<TaskWake>,
+    timeout: Duration,
+) -> Result<Option<WakeSet>, DriveError> {
+    let Some(TaskWake::Release) = wakes.front().copied() else {
         return driver.wait_any_timeout(op, None, timeout);
     };
     let key = op.interest_key();
@@ -587,8 +672,22 @@ impl Operation {
 #[derive(Debug)]
 enum Owned {
     Op(Operation),
+    Task(Operation),
+    JoinTicket(JoinTicket),
     Pair([Operation; 2]),
     Winner(Completion, Operation),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JoinPolicy {
+    Ordinary,
+    CancelOnDrive,
+}
+#[derive(Debug)]
+struct JoinTicket {
+    operation: Operation,
+    policy: JoinPolicy,
+    driven_ready: bool,
 }
 
 // Explicit graph ABI frame: only the exact typed arguments passed to one
@@ -596,6 +695,7 @@ enum Owned {
 enum GraphWait {
     Ordinary,
     Op,
+    TaskJoin,
     Parent,
     Deadline {
         deadline: Instant,
@@ -619,6 +719,7 @@ struct State {
     parent_events: VecDeque<ParentEvent>,
     deadline_wakes: VecDeque<TestWake>,
     op_wakes: VecDeque<OpWake>,
+    task_wakes: VecDeque<TaskWake>,
     stage_active: bool,
     armed_owner: Option<i64>,
     graph_stage: Option<usize>,
@@ -638,6 +739,7 @@ impl State {
             parent_events: VecDeque::new(),
             deadline_wakes: VecDeque::new(),
             op_wakes: VecDeque::new(),
+            task_wakes: VecDeque::new(),
             stage_active: false,
             armed_owner: None,
             graph_stage: None,
@@ -810,6 +912,23 @@ impl State {
         }
         Ok(())
     }
+    fn validate_join_ticket(&self, t: i64) -> Result<(), Error> {
+        let Some((_, Owned::JoinTicket(ticket))) = &self.entries[self.index(t)?] else {
+            return Err(invalid("expected lazy join ticket owner"));
+        };
+        if ticket.driven_ready || matches!(&ticket.operation, Operation::Cold(_)) {
+            return Err(invalid("join ticket not awaiting drive"));
+        }
+        Ok(())
+    }
+    fn arm_join_ticket(&mut self, t: i64) -> Result<(), Error> {
+        if !self.stage_active || self.armed_owner.is_some() {
+            return Err(invalid("join ticket already armed or outside guest stage"));
+        }
+        self.validate_join_ticket(t)?;
+        self.armed_owner = Some(t);
+        Ok(())
+    }
     fn validate_parked_op(&self, t: i64) -> Result<(), Error> {
         let Some((_, Owned::Op(op))) = &self.entries[self.index(t)?] else {
             return Err(invalid("expected single operation owner"));
@@ -860,6 +979,7 @@ impl State {
         let wait = match mode {
             GraphMode::Ordinary => GraphWait::Ordinary,
             GraphMode::Op => GraphWait::Op,
+            GraphMode::TaskJoin => GraphWait::TaskJoin,
             GraphMode::Parent => GraphWait::Parent,
             GraphMode::Deadline => {
                 let [
@@ -888,10 +1008,12 @@ impl State {
         };
         let mut resume_args = vec![args[0].clone()];
         resume_args.extend_from_slice(&args[mode.prefix()..]);
-        if mode == GraphMode::Op {
-            self.arm_op(*owner)?;
-        } else {
-            self.pair_wait_async(*owner)?;
+        match mode {
+            GraphMode::Op => self.arm_op(*owner)?,
+            GraphMode::TaskJoin => self.arm_join_ticket(*owner)?,
+            _ => {
+                self.pair_wait_async(*owner)?;
+            }
         }
         self.graph_frame = Some(GraphFrame {
             edge,
@@ -937,6 +1059,175 @@ impl State {
         };
         op.permit(Some(permit));
         Ok(())
+    }
+    fn task_count(&self) -> usize {
+        self.entries
+            .iter()
+            .flatten()
+            .filter(|(_, owner)| matches!(owner, Owned::Task(_) | Owned::JoinTicket(_)))
+            .count()
+    }
+    // Admission and fresh-token reservation are checked before the driver
+    // consumes work. Refusal returns the original cold owner in place.
+    fn task_spawn(&mut self, t: i64) -> Result<(i64, i64), Error> {
+        let i = self.index(t)?;
+        if !matches!(&self.entries[i], Some((_, Owned::Op(Operation::Cold(_))))) {
+            return Err(invalid("task spawn requires a cold operation owner"));
+        }
+        if self.task_count() >= TASK_TEST_QUOTA {
+            return Ok((1, t));
+        }
+        let token = self.next;
+        let next = token
+            .checked_add(1)
+            .ok_or_else(|| invalid("codrive token space exhausted"))?;
+        let (_, Owned::Op(Operation::Cold(cold))) = self.take(t)? else {
+            unreachable!()
+        };
+        let operation = match self.driver.advance(cold) {
+            Step::Done(value) => Operation::Done(value),
+            Step::Parked(op) => Operation::Parked(op, None),
+            Step::Refused { operation, .. } => {
+                self.put(i, t, Owned::Op(Operation::Cold(operation)));
+                return Ok((1, t));
+            }
+        };
+        self.next = next;
+        self.put(i, token, Owned::Task(operation));
+        Ok((0, token))
+    }
+    fn task_request_cancel(&self, t: i64) -> Result<i64, Error> {
+        let Some((_, Owned::Task(operation))) = &self.entries[self.index(t)?] else {
+            return Err(invalid("expected task handle owner"));
+        };
+        if let Some(op) = operation.parked() {
+            self.driver.request_stop(op).map_err(host_error)?;
+        }
+        Ok(t)
+    }
+    fn task_prepare(&mut self, t: i64, policy: JoinPolicy) -> Result<i64, Error> {
+        let i = self.index(t)?;
+        if !matches!(&self.entries[i], Some((_, Owned::Task(_)))) {
+            return Err(invalid("expected task handle owner"));
+        }
+        let token = self.next;
+        let next = token
+            .checked_add(1)
+            .ok_or_else(|| invalid("codrive token space exhausted"))?;
+        let (_, Owned::Task(operation)) = self.take(t)? else {
+            unreachable!()
+        };
+        // Lazy ownership transfer only. In particular CancelOnDrive does
+        // not request cancellation, even for a currently parked worker.
+        self.next = next;
+        self.put(
+            i,
+            token,
+            Owned::JoinTicket(JoinTicket {
+                operation,
+                policy,
+                driven_ready: false,
+            }),
+        );
+        Ok(token)
+    }
+    fn task_test_create_failure(&mut self, p: i64) -> Result<(i64, i64, i64), Error> {
+        self.check_pool(p)?;
+        if self.logical_count() >= 2 {
+            return Ok((1, 1, p));
+        }
+        Ok((
+            0,
+            self.insert(Owned::Op(Operation::Cold(ColdOp::failing())))?,
+            p,
+        ))
+    }
+    fn task_drive_after_return(&mut self, t: i64, timeout: Duration) -> Result<(), Error> {
+        if self.armed_owner.is_some()
+            || self.graph_frame.is_some()
+            || self.stage_active
+            || self.graph_stage.is_some()
+        {
+            return Err(invalid("task drive requires physical guest return"));
+        }
+        self.validate_join_ticket(t)?;
+        let i = self.index(t)?;
+        let Some((_, Owned::JoinTicket(ticket))) = &self.entries[i] else {
+            unreachable!()
+        };
+        let permit = if ticket.operation.ready() {
+            None
+        } else {
+            let parked = ticket
+                .operation
+                .parked()
+                .ok_or_else(|| invalid("join ticket missing parked worker"))?;
+            // Actual confirmed completion wins before a stop request. A
+            // completion racing with request_stop remains immutable under
+            // the publication lock; no terminal outcome is overwritten.
+            let outcome = if let Some(wake) = self
+                .driver
+                .try_ready_any(parked, None)
+                .map_err(host_error)?
+            {
+                Some(wake)
+            } else {
+                if ticket.policy == JoinPolicy::CancelOnDrive {
+                    self.driver.request_stop(parked).map_err(host_error)?;
+                }
+                wait_with_task_wakes(&self.driver, parked, &mut self.task_wakes, timeout)
+                    .map_err(host_error)?
+            };
+            let Some(mut wake) = outcome else {
+                // The ticket is still the exact live owner. This bounded
+                // one-edge runner has no normal timeout TaskExit.
+                return Err(invalid("task join watchdog expired with live ticket"));
+            };
+            if wake.mask() != 1 {
+                return Err(invalid("task join invalid permit set"));
+            }
+            Some(
+                wake.take_left()
+                    .ok_or_else(|| invalid("task join missing actual permit"))?,
+            )
+        };
+        let Some((_, Owned::JoinTicket(ticket))) = &mut self.entries[i] else {
+            unreachable!()
+        };
+        if permit.is_some() {
+            ticket.operation.permit(permit);
+        }
+        if !ticket.operation.ready() {
+            return Err(invalid("task join not actually ready"));
+        }
+        ticket.driven_ready = true;
+        Ok(())
+    }
+    fn task_take_join(&mut self, t: i64) -> Result<(i64, i64), Error> {
+        let (slot, Owned::JoinTicket(ticket)) = self.take_if(t, |owner|
+            matches!(owner, Owned::JoinTicket(ticket) if ticket.driven_ready && ticket.operation.ready()))?
+        else { unreachable!() };
+        let outcome = match ticket.operation {
+            Operation::Done(value) => value,
+            Operation::Parked(op, Some(permit)) => match self.driver.resume(op, permit) {
+                Ok(value) => value,
+                Err(refused) => {
+                    let error = refused.error;
+                    self.put(
+                        slot,
+                        t,
+                        Owned::JoinTicket(JoinTicket {
+                            operation: Operation::Parked(refused.operation, Some(refused.permit)),
+                            policy: ticket.policy,
+                            driven_ready: true,
+                        }),
+                    );
+                    return Err(host_error(error));
+                }
+            },
+            _ => unreachable!("verified driven ticket"),
+        };
+        Ok(completion(outcome))
     }
     fn pair_wait(&mut self, t: i64) -> Result<(i64, i64), Error> {
         if self.armed_owner.is_some() {
@@ -1190,6 +1481,7 @@ pub(super) fn execute_with_wakes(
         None,
         None,
         None,
+        None,
     )
 }
 
@@ -1203,6 +1495,7 @@ pub(super) fn execute_with_parent_events(
         fuel,
         VecDeque::new(),
         Some(events.into_iter().collect()),
+        None,
         None,
         None,
     )
@@ -1219,6 +1512,7 @@ pub(super) fn execute_with_deadline_wakes(
         None,
         Some(wakes.into_iter().collect()),
         None,
+        None,
     )
 }
 pub(super) fn execute_with_op_wakes(
@@ -1233,6 +1527,22 @@ pub(super) fn execute_with_op_wakes(
         None,
         None,
         Some(wakes.into_iter().collect()),
+        None,
+    )
+}
+pub(super) fn execute_with_task_wakes(
+    artifact: &Artifact,
+    fuel: u64,
+    wakes: impl IntoIterator<Item = TaskWake>,
+) -> Result<(Value, DriveReport), String> {
+    execute_impl(
+        artifact,
+        fuel,
+        VecDeque::new(),
+        None,
+        None,
+        None,
+        Some(wakes.into_iter().collect()),
     )
 }
 fn execute_impl(
@@ -1242,6 +1552,7 @@ fn execute_impl(
     parent_events: Option<VecDeque<ParentEvent>>,
     deadline_wakes: Option<VecDeque<TestWake>>,
     op_wakes: Option<VecDeque<OpWake>>,
+    task_wakes: Option<VecDeque<TaskWake>>,
 ) -> Result<(Value, DriveReport), String> {
     if artifact.host != HostKind::CoDriveTest {
         return Err("explicit codrive test capability required".into());
@@ -1250,6 +1561,7 @@ fn execute_impl(
     if (mode == Some(GraphMode::Parent)) != parent_events.is_some()
         || (mode == Some(GraphMode::Deadline)) != deadline_wakes.is_some()
         || (mode == Some(GraphMode::Op)) != op_wakes.is_some()
+        || (mode == Some(GraphMode::TaskJoin)) != task_wakes.is_some()
     {
         return Err("explicit Co-Drive graph execution capability mismatch".into());
     }
@@ -1262,6 +1574,7 @@ fn execute_impl(
     state.parent_events = parent_events.unwrap_or_default();
     state.deadline_wakes = deadline_wakes.unwrap_or_default();
     state.op_wakes = op_wakes.unwrap_or_default();
+    state.task_wakes = task_wakes.unwrap_or_default();
     let mut store = Store::new(&engine, state);
     store.set_fuel(fuel).map_err(|e| e.to_string())?;
     let mut linker = Linker::<State>::new(&engine);
@@ -1343,6 +1656,37 @@ fn execute_impl(
     host!("test_op_terminal", |c: Caller<'_, State>, t: i64| c
         .data()
         .op_event(t, false));
+    if mode == Some(GraphMode::TaskJoin) {
+        macro_rules! task_host {
+            ($name:literal,$f:expr) => {
+                linker
+                    .func_wrap(TASK_ABI, $name, $f)
+                    .map_err(|e| e.to_string())?;
+            };
+        }
+        task_host!("task_spawn", |mut c: Caller<'_, State>, t: i64| c
+            .data_mut()
+            .task_spawn(t));
+        task_host!("task_request_cancel", |c: Caller<'_, State>, t: i64| c
+            .data()
+            .task_request_cancel(t));
+        task_host!("task_prepare_join", |mut c: Caller<'_, State>, t: i64| c
+            .data_mut()
+            .task_prepare(t, JoinPolicy::Ordinary));
+        task_host!(
+            "task_prepare_cancel_join",
+            |mut c: Caller<'_, State>, t: i64| c
+                .data_mut()
+                .task_prepare(t, JoinPolicy::CancelOnDrive)
+        );
+        task_host!("task_take_join", |mut c: Caller<'_, State>, t: i64| c
+            .data_mut()
+            .task_take_join(t));
+        task_host!(
+            "task_test_create_failure",
+            |mut c: Caller<'_, State>, p: i64| c.data_mut().task_test_create_failure(p)
+        );
+    }
     for (edge, schema) in graph.iter().enumerate() {
         let mode = mode.ok_or("missing graph profile")?;
         let params = schema.iter().map(|v| match v {
@@ -1408,21 +1752,20 @@ fn execute_impl(
                         || frame.edge < ordinal
                         || frame.edge >= graph.len()
                     {
-                        return Err(if matches!(&frame.wait, GraphWait::Op) {
-                            "Co-Drive graph pending marker/owner/edge mismatch".into()
-                        } else {
-                            "Co-Drive graph pending marker/pair/edge mismatch".into()
-                        });
+                        return Err(
+                            if matches!(&frame.wait, GraphWait::Op | GraphWait::TaskJoin) {
+                                "Co-Drive graph pending marker/owner/edge mismatch".into()
+                            } else {
+                                "Co-Drive graph pending marker/pair/edge mismatch".into()
+                            },
+                        );
                     }
-                    if matches!(&frame.wait, GraphWait::Op) {
-                        state
-                            .validate_parked_op(payload)
-                            .map_err(|e| e.to_string())?;
-                    } else {
-                        state
-                            .validate_parked_pair(payload)
-                            .map_err(|e| e.to_string())?;
+                    match &frame.wait {
+                        GraphWait::Op => state.validate_parked_op(payload),
+                        GraphWait::TaskJoin => state.validate_join_ticket(payload),
+                        _ => state.validate_parked_pair(payload),
                     }
+                    .map_err(|e| e.to_string())?;
                     state.armed_owner = None;
                     // Frame ownership is kept only while no guest stack is
                     // live. A timeout resumes with precisely the same pair.
@@ -1434,6 +1777,12 @@ fn execute_impl(
                         GraphWait::Op => {
                             state
                                 .op_wait_after_return(payload, WATCHDOG)
+                                .map_err(|e| e.to_string())?;
+                            None
+                        }
+                        GraphWait::TaskJoin => {
+                            state
+                                .task_drive_after_return(payload, WATCHDOG)
                                 .map_err(|e| e.to_string())?;
                             None
                         }
@@ -1553,6 +1902,184 @@ fn execute_impl(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn task_quota_refusal_and_lazy_cancel_keep_real_owners() {
+        let mut s = State::new();
+        s.open();
+        let (_, cold, _) = s.new_op(POOL, 1, 11).unwrap();
+        let (tag, task) = s.task_spawn(cold).unwrap();
+        assert_eq!(tag, 0);
+        assert_ne!(task, cold);
+        assert!(s.index(cold).is_err());
+        let (_, other, _) = s.new_op(POOL, 1, 22).unwrap();
+        assert_eq!(s.task_spawn(other).unwrap(), (1, other));
+        assert_eq!(s.driver.report().workers_started, 1);
+        let ticket = s.task_prepare(task, JoinPolicy::CancelOnDrive).unwrap();
+        assert_ne!(ticket, task);
+        assert!(s.task_request_cancel(task).is_err());
+        assert!(s.task_take_join(ticket).is_err());
+        assert_eq!(s.task_spawn(other).unwrap(), (1, other));
+        assert_eq!(s.driver.report().stop_requests, 0);
+        assert_eq!(s.task_count(), TASK_TEST_QUOTA);
+        assert_eq!(s.close(POOL).unwrap(), (1, POOL));
+
+        s.stage_active = true;
+        s.graph_stage = Some(0);
+        let args = [wasmi::Val::I64(ticket), wasmi::Val::I32(123)];
+        assert_eq!(s.graph_mark(0, GraphMode::TaskJoin, &args).unwrap(), ticket);
+        assert_eq!(s.driver.report().stop_requests, 0);
+        assert!(s.task_drive_after_return(ticket, Duration::ZERO).is_err());
+        assert!(s.task_take_join(ticket).is_err());
+        assert!(s.task_spawn(other).is_err());
+        let frame = s.graph_frame.take().unwrap();
+        assert_eq!(frame.owner, ticket);
+        assert!(matches!(frame.wait, GraphWait::TaskJoin));
+        assert!(
+            matches!(frame.args.as_slice(), [wasmi::Val::I64(token), wasmi::Val::I32(123)] if *token==ticket)
+        );
+        // Structural unit models the handoff; raw integration executes
+        // actual Wasm Return and separately invoked resume.
+        s.stage_active = false;
+        s.graph_stage = None;
+        s.armed_owner = None;
+        s.task_drive_after_return(ticket, WATCHDOG).unwrap();
+        assert_eq!(s.task_take_join(ticket).unwrap(), (1, 0));
+        assert_eq!(s.task_count(), 0);
+        assert_eq!(s.driver.report().stop_requests, 1);
+        assert_eq!(s.driver.report().settled, 1);
+
+        let (tag, task2) = s.task_spawn(other).unwrap();
+        assert_eq!(tag, 0);
+        assert_ne!(task2, other);
+        let ticket2 = s.task_prepare(task2, JoinPolicy::Ordinary).unwrap();
+        s.task_wakes.push_back(TaskWake::Release);
+        s.task_drive_after_return(ticket2, WATCHDOG).unwrap();
+        assert_eq!(s.task_take_join(ticket2).unwrap(), (0, 22));
+        assert_eq!(s.close(POOL).unwrap(), (0, 0));
+        let report = s.finish().unwrap();
+        assert_eq!(
+            (
+                report.workers_started,
+                report.resumes,
+                report.stop_requests,
+                report.settled
+            ),
+            (2, 2, 1, 2)
+        );
+    }
+    #[test]
+    fn task_watchdog_is_not_exit_and_stale_permit_restores_exact_ticket() {
+        let mut s = State::new();
+        s.open();
+        let (_, cold, _) = s.new_op(POOL, 1, 73).unwrap();
+        let (_, task) = s.task_spawn(cold).unwrap();
+        let ticket = s.task_prepare(task, JoinPolicy::Ordinary).unwrap();
+        assert!(s.task_drive_after_return(ticket, Duration::ZERO).is_err());
+        assert!(s.task_take_join(ticket).is_err());
+        assert_eq!(s.driver.report().stop_requests, 0);
+        let i = s.index(ticket).unwrap();
+        let Some((_, Owned::JoinTicket(value))) = &s.entries[i] else {
+            panic!("ticket")
+        };
+        assert!(!value.driven_ready && !value.operation.ready());
+        let key = value.operation.parked().unwrap().interest_key();
+        let events = s.driver.event_source();
+        events.release(&key).unwrap();
+        events.wait_terminal(&key, WATCHDOG).unwrap();
+        s.task_drive_after_return(ticket, Duration::ZERO).unwrap();
+        let Some((_, Owned::JoinTicket(value))) = &s.entries[i] else {
+            panic!("ticket")
+        };
+        // Actual second observation advances the permit epoch. The stored
+        // permit becomes stale, and failed reaping must not erase the owner.
+        let mut newer = s
+            .driver
+            .try_ready_any(value.operation.parked().unwrap(), None)
+            .unwrap()
+            .unwrap();
+        assert!(s.task_take_join(ticket).is_err());
+        assert_eq!(s.index(ticket).unwrap(), i);
+        assert_eq!(s.driver.report().settled, 0);
+        let Some((_, Owned::JoinTicket(value))) = &mut s.entries[i] else {
+            panic!("restored ticket")
+        };
+        assert!(value.driven_ready && value.operation.ready());
+        value.operation.permit(newer.take_left());
+        assert_eq!(s.task_take_join(ticket).unwrap(), (0, 73));
+        assert_eq!(s.close(POOL).unwrap(), (0, 0));
+        assert_eq!(s.finish().unwrap().settled, 1);
+    }
+    #[test]
+    fn task_cancel_drive_respects_actual_preconfirmed_completion() {
+        let mut s = State::new();
+        s.open();
+        let (_, cold, _) = s.new_op(POOL, 1, 19).unwrap();
+        let (_, task) = s.task_spawn(cold).unwrap();
+        let ticket = s.task_prepare(task, JoinPolicy::CancelOnDrive).unwrap();
+        let i = s.index(ticket).unwrap();
+        let Some((_, Owned::JoinTicket(value))) = &s.entries[i] else {
+            panic!("ticket")
+        };
+        let key = value.operation.parked().unwrap().interest_key();
+        let events = s.driver.event_source();
+        events.release(&key).unwrap();
+        events.wait_terminal(&key, WATCHDOG).unwrap();
+        s.task_wakes.push_back(TaskWake::Release);
+        s.task_drive_after_return(ticket, WATCHDOG).unwrap();
+        assert_eq!(s.task_wakes, VecDeque::from([TaskWake::Release]));
+        assert_eq!(s.task_take_join(ticket).unwrap(), (0, 19));
+        assert_eq!(s.close(POOL).unwrap(), (0, 0));
+        let report = s.finish().unwrap();
+        assert_eq!(
+            (
+                report.workers_started,
+                report.registrations,
+                report.stop_requests,
+                report.settled
+            ),
+            (1, 0, 0, 1)
+        );
+    }
+    #[test]
+    fn actual_driver_capacity_refusal_preserves_original_cold_operation() {
+        let mut s = State::new();
+        s.open();
+        // Private driver fixture fills real physical capacity independently
+        // of the bounded raw owner table. It accounts for both owners itself.
+        let Step::Parked(a) = s.driver.advance(ColdOp::pending(1)) else {
+            panic!("a")
+        };
+        let Step::Parked(b) = s.driver.advance(ColdOp::pending(2)) else {
+            panic!("b")
+        };
+        let (_, cold, _) = s.new_op(POOL, 1, 99).unwrap();
+        assert_eq!(s.task_spawn(cold).unwrap(), (1, cold));
+        assert_eq!(s.driver.report().workers_started, 2);
+        assert_eq!(s.task_count(), 0);
+        s.driver.request_stop(&a).unwrap();
+        s.driver.request_stop(&b).unwrap();
+        let events = s.driver.event_source();
+        events.wait_terminal(&a.interest_key(), WATCHDOG).unwrap();
+        events.wait_terminal(&b.interest_key(), WATCHDOG).unwrap();
+        let mut wake = s.driver.try_ready_any(&a, Some(&b)).unwrap().unwrap();
+        assert_eq!(
+            s.driver.resume(a, wake.take_left().unwrap()).unwrap(),
+            Completion::Cancelled
+        );
+        assert_eq!(
+            s.driver.resume(b, wake.take_right().unwrap()).unwrap(),
+            Completion::Cancelled
+        );
+        let (tag, task) = s.task_spawn(cold).unwrap();
+        assert_eq!(tag, 0);
+        let ticket = s.task_prepare(task, JoinPolicy::Ordinary).unwrap();
+        s.task_wakes.push_back(TaskWake::Release);
+        s.task_drive_after_return(ticket, WATCHDOG).unwrap();
+        assert_eq!(s.task_take_join(ticket).unwrap(), (0, 99));
+        assert_eq!(s.close(POOL).unwrap(), (0, 0));
+        assert_eq!(s.finish().unwrap().settled, 3);
+    }
+
     #[test]
     fn op_graph_frame_freezes_owner_and_zero_timeout_preserves_actual_residual() {
         let mut s = State::new();

@@ -3271,11 +3271,17 @@ pub fn load_bootstrap_artifact(bytes: Vec<u8>) -> Result<Artifact, String> {
                         (host_storage::DIAG_ABI, "block_report") => diagnostics = true,
                         (host_async::ABI, "begin" | "resume" | "begin_final") => pending = true,
                         (CODRIVE_ABI, name) if CODRIVE_NAMES.contains(&name) => codrive = true,
+                        (host_codrive::TASK_ABI, name)
+                            if host_codrive::TASK_NAMES.contains(&name) =>
+                        {
+                            codrive = true
+                        }
                         (
                             host_codrive::GRAPH_ABI
                             | host_codrive::PARENT_GRAPH_ABI
                             | host_codrive::DEADLINE_GRAPH_ABI
-                            | host_codrive::OP_GRAPH_ABI,
+                            | host_codrive::OP_GRAPH_ABI
+                            | host_codrive::TASK_GRAPH_ABI,
                             name,
                         ) if host_codrive::graph_edge_index(name).is_some() => codrive = true,
                         _ => return Err("unrecognized bootstrap backing capability import".into()),
@@ -3291,7 +3297,16 @@ pub fn load_bootstrap_artifact(bytes: Vec<u8>) -> Result<Artifact, String> {
                         + usize::from(imports.contains(&(host_storage::DIAG_ABI, "block_report")));
                     if imports.len()
                         > if codrive {
-                            CODRIVE_NAMES.len() + host_async::MAX_PENDING_STAGES
+                            CODRIVE_NAMES.len()
+                                + host_async::MAX_PENDING_STAGES
+                                + if imports
+                                    .iter()
+                                    .any(|(module, _)| *module == host_codrive::TASK_ABI)
+                                {
+                                    host_codrive::TASK_NAMES.len()
+                                } else {
+                                    0
+                                }
                         } else {
                             max_imports
                         }
@@ -3591,6 +3606,16 @@ pub fn execute_with_codrive_op_wakes(
 ) -> Result<(Value, crate::codrive::DriveReport), String> {
     verify_artifact(artifact)?;
     host_codrive::execute_with_op_wakes(artifact, fuel, wakes)
+}
+/// Explicit fixed task/join-ticket test graph capability; actual worker
+/// release is scheduled only after a real ticket registration.
+pub fn execute_with_codrive_task_wakes(
+    artifact: &Artifact,
+    fuel: u64,
+    wakes: impl IntoIterator<Item = crate::codrive::TaskWake>,
+) -> Result<(Value, crate::codrive::DriveReport), String> {
+    verify_artifact(artifact)?;
+    host_codrive::execute_with_task_wakes(artifact, fuel, wakes)
 }
 /// Execute with exactly one caller-provided owned input byte buffer.
 pub fn execute_with_input(artifact: &Artifact, fuel: u64, bytes: Vec<u8>) -> Result<Value, String> {

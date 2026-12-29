@@ -631,3 +631,15 @@ problem, not license to force extra frame/yield; design separate.
   loss/overwrite/discard. Independent actual audit and focused strict
   Clippy clean.
 - [x] Independent actual review/full regression/exact native fixedpoint/push.
+
+### R46a actual bounded raw opaque task/ticket lifecycle
+
+- [x] RED baseline missing explicit TaskWake/runner.
+- [x] Actual distinct owner/token roles, explicit test quota and physical
+  spawn/refusal, lazy preparation/actual drive, real completion-first
+  stop/ack/permit and explicit reap/rollback; strict separate capability.
+- [x] Actual GREEN7 raw and four new private lifecycle incl actual driver
+  capacity, legacy op7 and old structural test. Actual worker failure,
+  timeout abnormal, stale/undriven/wrong mode rejects. Independent actual
+  audit/strict workspace Clippy clean. Generic task/source not claimed.
+- [x] Independent actual review/full regression/exact native fixedpoint/push.

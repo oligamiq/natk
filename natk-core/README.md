@@ -3852,3 +3852,24 @@ deadline and fair graph, owner omission rejected. Actual classifier/
 snapshot/loan and role alias versus pure-name tests pass. This is
 validated test-role structural MustSettle, not generic TaskHandle<T>,
 general Drop, or automatic parent all-child drain.
+
+### Actual raw opaque Task/JoinTicket lifecycle (R46a)
+
+A separate explicit bounded test-task capability distinguishes owned
+ColdOp, Task and JoinTicket with fresh role tokens. Actual spawn calls
+the driver; explicit test-provider quota1 counts Task/Ticket until
+actual reap. Genuine admission/driver-capacity refusal returns the
+same cold owner, never a synthetic failure or consumed operation.
+Join preparation consumes Task into a lazy ticket and does not issue
+stop. Explicit request_cancel retains Task; CancelOnDrive physically
+drives the ticket, preserving actual completion-first behavior, one
+real interest, actual terminal acknowledgement and explicit task take.
+Actual worker failure produces HostFailure; watchdog remains abnormal
+error, not synthetic normal TaskExit. Driver reaping refusal restores
+exact ticket and actual permit. Strict six task imports plus separate
+one physical graph marker/runner, no mixed or stale authority; older
+Pair/Op/parent/deadline modes unchanged. Seven actual raw integration
+tests and four private lifecycle tests include quota/actual capacity,
+lazy versus explicit cancel, completion-first and stale permit rollback.
+This is bounded raw test-provider behavior, not generic TaskHandle<T>
+or a source-language task claim.

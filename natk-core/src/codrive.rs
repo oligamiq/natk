@@ -161,6 +161,12 @@ pub enum TestWake {
 pub enum OpWake {
     Release,
 }
+/// Explicit bounded task-ticket controller. Only a genuinely registered
+/// worker belonging to this ticket can receive the release event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskWake {
+    Release,
+}
 /// Explicit protected-wait controller schedule. Unlike ordinary TestWake,
 /// Stop can signal only the freshly opened parent scope of a real wait.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
