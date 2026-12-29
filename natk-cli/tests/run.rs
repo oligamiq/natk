@@ -758,3 +758,80 @@ fn manifest_permission_policy_is_configurable_without_grants() {
         "permission-policy must be warn or strict",
     );
 }
+
+#[test]
+fn expand_shows_actual_linked_ast_with_resolved_aliases() {
+    let d = tempfile::tempdir().unwrap();
+    let dep = d.path().join("dependency.nk");
+    fs::write(&dep, "pub fn answer()->u64{return 42;}").unwrap();
+    let root = source(
+        d.path(),
+        "use dep::answer as local; fn main()->u64{return local();}",
+    );
+    let out = command(d.path())
+        .arg("expand")
+        .arg(&root)
+        .args(["--module", "dep", dep.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ast = String::from_utf8(out.stdout).unwrap();
+    assert!(ast.contains("Linked AST"));
+    assert!(ast.matches("dep::answer").count() >= 2, "{ast}");
+    assert!(!ast.contains("\"local\""), "{ast}");
+    assert_eq!(fs::read_dir(d.path()).unwrap().count(), 2);
+    let invalid = source(
+        d.path(),
+        "use missing::answer;fn main()->u64{return answer();}",
+    );
+    fail(
+        &command(d.path())
+            .arg("expand")
+            .arg(invalid)
+            .output()
+            .unwrap(),
+        "unknown imported module",
+    );
+}
+
+#[test]
+fn expand_wat_prints_final_optimized_artifact_without_runtime() {
+    let d = tempfile::tempdir().unwrap();
+    let file = source(d.path(), "fn main()->u64{return 42;}");
+    for flags in [&["--stage", "wasm"][..], &["--wat"]] {
+        let out = command(d.path())
+            .env("PATH", d.path())
+            .arg("expand")
+            .arg(&file)
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let wat = String::from_utf8(out.stdout).unwrap();
+        assert!(wat.starts_with("(module"));
+        assert_eq!(wat.matches("(func (;").count(), 1, "{wat}");
+        assert!(wat.contains("i64.const 42") && wat.contains("export \"_start\""));
+    }
+    let err = source(
+        d.path(),
+        include_str!("../../book/examples/negative-require.nk"),
+    );
+    fail(
+        &command(d.path())
+            .arg("expand")
+            .arg(err)
+            .arg("--wat")
+            .output()
+            .unwrap(),
+        "optimization",
+    );
+    assert_eq!(fs::read_dir(d.path()).unwrap().count(), 1);
+}

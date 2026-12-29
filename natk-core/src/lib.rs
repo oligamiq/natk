@@ -6,7 +6,7 @@ pub mod codrive;
 mod compiler;
 mod lexer;
 mod modules;
-pub use modules::{STANDARD_MODULES, SourceModule};
+pub use modules::{STANDARD_MODULES, SourceModule, linked_ast_dump};
 mod parser;
 
 pub use ast::*;

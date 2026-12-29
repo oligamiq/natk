@@ -125,3 +125,20 @@ The explicit CLI option overrides the project setting. Required optimization
 proofs still fail compilation; this setting controls only filesystem
 permission mismatches. Core input/storage/publication authority remains
 explicit and must match the artifact.
+
+## Inspect compiler expansion
+
+```sh
+natk expand hello.nk
+natk expand hello.nk --stage wasm
+natk expand hello.nk --wat
+```
+
+The default view is the compiler's actual linked AST: reachable imports are
+resolved and references use canonical declaration names. This debug view is
+not a Natk source pretty-printer and is not intended for recompilation.
+The Wasm stage renders the real optimized final artifact as WAT (including
+standard WASI components). Both paths compile/verify the original source and
+preserve required-proof diagnostics; neither runs guest code nor writes files.
+The text renderer is linked into the CLI, with no external tool or runtime
+required.

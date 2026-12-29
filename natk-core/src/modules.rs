@@ -491,3 +491,13 @@ impl<'a, 'src: 'a> Resolver<'a, 'src> {
         }
     }
 }
+
+/// Diagnostic view of the actual linked syntax tree, after reachable imports
+/// and aliases have been resolved to canonical declaration names.
+/// This is a debug AST representation, not reconstructed Natk source.
+pub fn linked_ast_dump(
+    source: &str,
+    registry: &[SourceModule<'_>],
+) -> Result<String, Vec<Diagnostic>> {
+    with_linked(source, registry, |module| Ok(format!("{module:#?}")))
+}

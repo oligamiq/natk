@@ -27,6 +27,7 @@ Commands:
   build     Compile a standalone Natk source file to Wasm
   check     Check source and compiler diagnostics without output
   verify    Validate the final artifact and show optimization proofs
+  expand    Inspect the linked AST or final optimized Wasm text
   new       Create a Natk project in a new directory
   init      Initialize a Natk project in an existing directory
 
@@ -110,12 +111,28 @@ Options:
 
 The default directory is the current directory. Existing files are not overwritten.";
 
+const EXPAND_HELP: &str = "Inspect the actual linked syntax tree or final optimized Wasm text
+Usage: natk expand <source.nk> [options]
+
+Options:
+  --stage <stage>                ast (default, linked AST) or wasm (final WAT)
+  --wat                          Alias for --stage wasm
+  --target <target>              core-memoryless (default), wasi-p1, wasi-p2, wasi-p3
+  --module <path> <file.nk>      Explicit source module (repeatable)
+  --optimization-report          Print verified optimization evidence and warnings
+  -h, --help                    Show this help
+
+The linked AST is a debug representation with resolved names, not valid
+reconstructed Natk source. The compiler's actual final artifact is validated.
+No guest code is executed and no output file is written.";
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Run,
     Build,
     Check,
     Verify,
+    Expand,
     New,
     Init,
 }
@@ -127,6 +144,7 @@ impl Mode {
             Self::Build => "build",
             Self::Check => "check",
             Self::Verify => "verify",
+            Self::Expand => "expand",
             Self::New => "new",
             Self::Init => "init",
         }
@@ -137,6 +155,7 @@ impl Mode {
             Self::Build => BUILD_HELP,
             Self::Check => CHECK_HELP,
             Self::Verify => VERIFY_HELP,
+            Self::Expand => EXPAND_HELP,
             Self::New => NEW_HELP,
             Self::Init => INIT_HELP,
         }
@@ -188,6 +207,7 @@ struct Options {
     target: Target,
     dir: Option<PathBuf>,
     permission_strict: bool,
+    expand_wasm: bool,
     modules: Vec<(String, PathBuf)>,
     report: bool,
     fuel: Option<u64>,
@@ -239,6 +259,7 @@ fn parse(args: impl Iterator<Item = OsString>, mode: Mode) -> RunResult<Options>
         target: Target::Core,
         dir: None,
         permission_strict,
+        expand_wasm: false,
         modules: Vec::new(),
         report: false,
         fuel: None,
@@ -249,9 +270,19 @@ fn parse(args: impl Iterator<Item = OsString>, mode: Mode) -> RunResult<Options>
     };
     let mut target = None;
     let mut policy = None;
+    let mut expand_wasm = None;
     while let Some(flag) = args.next() {
         let f = flag.to_str().ok_or_else(|| usage("option must be UTF-8"))?;
         match f {
+            "--stage" if mode == Mode::Expand => {
+                let wasm = match value(&mut args, f)?.to_str() {
+                    Some("ast") => false,
+                    Some("wasm") => true,
+                    _ => return Err(usage("expand stage must be ast or wasm")),
+                };
+                set_once(&mut expand_wasm, wasm, "--stage")?;
+            }
+            "--wat" if mode == Mode::Expand => set_once(&mut expand_wasm, true, "--stage")?,
             "-o" | "--output" if mode == Mode::Build => {
                 set_once(&mut opts.emit, value(&mut args, f)?.into(), "--output")?;
             }
@@ -332,6 +363,7 @@ fn parse(args: impl Iterator<Item = OsString>, mode: Mode) -> RunResult<Options>
     }
     opts.target = target.unwrap_or(default_target);
     opts.permission_strict = policy.unwrap_or(opts.permission_strict);
+    opts.expand_wasm = expand_wasm.unwrap_or_default();
     if mode == Mode::Build {
         let output = opts
             .emit
@@ -342,7 +374,7 @@ fn parse(args: impl Iterator<Item = OsString>, mode: Mode) -> RunResult<Options>
         return Ok(opts);
     }
 
-    if matches!(mode, Mode::Check | Mode::Verify) {
+    if matches!(mode, Mode::Check | Mode::Verify | Mode::Expand) {
         if mode == Mode::Verify {
             opts.report = true;
         }
@@ -501,7 +533,10 @@ impl Compiled {
         }
     }
 }
-fn compile_artifact(opts: &Options) -> RunResult<Compiled> {
+fn with_sources<T>(
+    opts: &Options,
+    run: impl FnOnce(&str, &[SourceModule<'_>]) -> RunResult<T>,
+) -> RunResult<T> {
     let source = fs::read_to_string(&opts.source)
         .map_err(|e| failure(format!("Cannot read {:?}: {e}", opts.source)))?;
     let modules = opts
@@ -518,15 +553,41 @@ fn compile_artifact(opts: &Options) -> RunResult<Compiled> {
         path: name,
         source: src,
     }));
+    run(&source, &registry)
+}
+fn compile_artifact(opts: &Options) -> RunResult<Compiled> {
+    with_sources(opts, |source, registry| {
+        compile_sources(opts, source, registry)
+    })
+}
+fn compile_sources(
+    opts: &Options,
+    source: &str,
+    registry: &[SourceModule<'_>],
+) -> RunResult<Compiled> {
     let compiled = match opts.target {
-        Target::P1 => compile_wasi_p1_with_modules(&source, &registry).map(Compiled::Legacy),
-        Target::P2 => compile_wasi_p2_with_modules(&source, &registry).map(Compiled::Legacy),
-        Target::P3 => compile_wasi_p3_with_modules(&source, &registry).map(Compiled::P3),
-        Target::Core => compile_with_modules(&source, &registry).map(Compiled::Core),
+        Target::P1 => compile_wasi_p1_with_modules(source, registry).map(Compiled::Legacy),
+        Target::P2 => compile_wasi_p2_with_modules(source, registry).map(Compiled::Legacy),
+        Target::P3 => compile_wasi_p3_with_modules(source, registry).map(Compiled::P3),
+        Target::Core => compile_with_modules(source, registry).map(Compiled::Core),
     }
     .map_err(compile_error)?;
     report(compiled.optimization_report(), opts.report);
     Ok(compiled)
+}
+fn expand(opts: Options) -> RunResult<i32> {
+    with_sources(&opts, |source, registry| {
+        let artifact = compile_sources(&opts, source, registry)?;
+        if opts.expand_wasm {
+            let wat = wasmprinter::print_bytes(artifact.wasm())
+                .map_err(|e| failure(format!("Cannot print final Wasm: {e}")))?;
+            print!("{wat}");
+        } else {
+            let linked = natk_core::linked_ast_dump(source, registry).map_err(compile_error)?;
+            println!("Linked AST (resolved imports and aliases; debug representation):\n{linked}");
+        }
+        Ok(0)
+    })
 }
 fn build(opts: Options) -> RunResult<i32> {
     let compiled = compile_artifact(&opts)?;
@@ -723,6 +784,7 @@ fn main() {
         Some("build") => Some(Mode::Build),
         Some("check") => Some(Mode::Check),
         Some("verify") => Some(Mode::Verify),
+        Some("expand") => Some(Mode::Expand),
         Some("new") => Some(Mode::New),
         Some("init") => Some(Mode::Init),
         _ => None,
@@ -748,6 +810,7 @@ fn main() {
                 Mode::Build => build(opts),
                 Mode::Check => check(opts),
                 Mode::Verify => verify(opts),
+                Mode::Expand => expand(opts),
                 Mode::New | Mode::Init => unreachable!("project creation handled separately"),
             })
         }
@@ -780,6 +843,10 @@ fn main() {
                 }
                 Some(arg) if arg == "verify" && args.next().is_none() => {
                     println!("{VERIFY_HELP}");
+                    Ok(0)
+                }
+                Some(arg) if arg == "expand" && args.next().is_none() => {
+                    println!("{EXPAND_HELP}");
                     Ok(0)
                 }
                 Some(arg) if arg == "new" && args.next().is_none() => {
