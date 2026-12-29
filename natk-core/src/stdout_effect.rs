@@ -31,14 +31,6 @@ pub(super) struct StdoutPlan {
     pub(super) policy: TransferPolicy,
 }
 
-pub(super) fn stdout_plan(
-    module: &crate::Module<'_>,
-    report: Option<&mut crate::semantic_lowering::Report>,
-    target: &str,
-) -> Option<CResult<StdoutPlan>> {
-    stdout_plan_with_profile(module, report, target, BuildProfile::Release)
-}
-
 pub(super) fn stdout_plan_with_profile(
     module: &crate::Module<'_>,
     report: Option<&mut crate::semantic_lowering::Report>,

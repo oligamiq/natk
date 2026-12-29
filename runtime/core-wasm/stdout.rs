@@ -26,8 +26,14 @@ fn io_error(kind: u64, written: usize) -> u64 {
 pub(super) fn try_lower(
     module: &crate::Module<'_>,
     report: Option<&mut crate::semantic_lowering::Report>,
+    profile: BuildProfile,
 ) -> Option<CResult<Artifact>> {
-    stdout_effect::stdout_plan(module, report, "Core explicit-host").map(|result| {
+    // Only the ordinary source policy has optional profile-specific
+    // emission. Start/resume and Ready-only capability settlement are
+    // the exact mandatory verified protocol in both profiles.
+    let plan =
+        stdout_effect::stdout_plan_with_profile(module, report, "Core explicit-host", profile);
+    plan.map(|result| {
         result.map(
             |StdoutPlan {
                  destination,
@@ -800,7 +806,7 @@ mod file_tests {
         let source = include_str!("../../examples/codes/hello-file.nk");
         let dir = std::env::temp_dir().join(format!("natk-fault-file-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
-        for (src, write_failure, flush_failure, expected, payload) in [
+        for (src, write_failure, flush_failure, expected, payload, profile) in [
             (
                 source.to_owned(),
                 false,
@@ -829,8 +835,23 @@ mod file_tests {
                 b"".as_slice(),
                 2 << 32,
             ),
-        ] {
-            let art = crate::compile(&src).unwrap();
+        ]
+        .into_iter()
+        .flat_map(|(src, write_failure, flush_failure, expected, payload)| {
+            [BuildProfile::Release, BuildProfile::Debug]
+                .into_iter()
+                .map(move |profile| {
+                    (
+                        src.clone(),
+                        write_failure,
+                        flush_failure,
+                        expected,
+                        payload,
+                        profile,
+                    )
+                })
+        }) {
+            let art = crate::compile_with_profile(&src, profile).unwrap();
             let path = dir.join("output.txt");
             let destination = path.clone();
             let drops = Arc::new(AtomicUsize::new(0));

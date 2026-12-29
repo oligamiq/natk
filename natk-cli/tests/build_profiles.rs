@@ -253,10 +253,10 @@ fn policy_signals(bytes: &[u8]) -> Vec<(usize, usize)> {
 }
 
 #[test]
-fn wasi_policy_profiles_emit_genuine_different_verified_wasm() {
+fn terminal_io_policy_profiles_emit_genuine_different_verified_wasm() {
     let d = tempfile::tempdir().unwrap();
     fs::write(d.path().join("main.nk"), WASI_POLICY_SOURCE).unwrap();
-    for target in ["wasi-p1", "wasi-p2", "wasi-p3"] {
+    for target in ["core-memoryless", "wasi-p1", "wasi-p2", "wasi-p3"] {
         let release = format!("{target}.release.wasm");
         let debug = format!("{target}.debug.wasm");
         ok(command(
@@ -290,9 +290,9 @@ fn wasi_policy_profiles_emit_genuine_different_verified_wasm() {
 }
 
 #[test]
-fn wasi_profiles_run_expand_check_verify_and_file_authority() {
+fn terminal_io_profiles_run_expand_check_verify_and_file_authority() {
     let d = tempfile::tempdir().unwrap();
-    for target in ["wasi-p1", "wasi-p2", "wasi-p3"] {
+    for target in ["core-memoryless", "wasi-p1", "wasi-p2", "wasi-p3"] {
         for profile in ["--release", "--debug"] {
             fs::write(d.path().join("main.nk"), WASI_POLICY_SOURCE).unwrap();
             assert_eq!(

@@ -80,16 +80,14 @@ fn profile_does_not_change_source_validation_or_checked_traps() {
 }
 
 #[test]
-fn specialized_debug_is_explicitly_unsupported() {
+fn specialized_terminal_io_debug_is_verified() {
     let hello = include_str!("../../examples/codes/hello-world.nk");
-    assert!(compile_with_profile(hello, BuildProfile::Release).is_ok());
-    let errors = compile_with_profile(hello, BuildProfile::Debug).unwrap_err();
-    assert!(
-        errors
-            .iter()
-            .any(|e| e.message.contains("debug profile") && e.message.contains("unsupported")),
-        "{errors:?}"
-    );
+    let release = compile_with_profile(hello, BuildProfile::Release).unwrap();
+    let debug = compile_with_profile(hello, BuildProfile::Debug).unwrap();
+    verify_artifact(&release).unwrap();
+    verify_artifact(&debug).unwrap();
+    assert_eq!(release.wasm(), compile(hello).unwrap().wasm());
+    assert_ne!(release.wasm(), debug.wasm());
 }
 
 #[test]

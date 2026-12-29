@@ -4542,7 +4542,7 @@ fn compile_module(
             if input_mode || owned_product.is_some() {
                 None
             } else {
-                host_stdout::try_lower(&effect_module, report.as_deref_mut())
+                host_stdout::try_lower(&effect_module, report.as_deref_mut(), profile)
             }
         });
     let mut artifact = match specialized {
@@ -4556,6 +4556,7 @@ fn compile_module(
                     HostKind::PendingTest
                         | HostKind::PendingSlice { .. }
                         | HostKind::PendingSequence { .. }
+                        | HostKind::Stdout { .. }
                 ) {
                     Ok(artifact)
                 } else {
