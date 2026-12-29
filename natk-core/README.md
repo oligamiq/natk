@@ -4388,3 +4388,30 @@ synthetic structural trap, including attributed returns. Nested/control
 terminal paths still append structural traps where required; actual
 arithmetic traps and early returns remain intact. General redundant Return
 elimination remains a separate stage.
+
+## Output build profiles (Rust stage0)
+
+The compiler API now exposes `BuildProfile::{Debug, Release}`,
+`compile_with_profile(source, profile)` and
+`compile_with_modules_and_profile(source, registry, profile)`. Existing
+`compile` and `compile_with_modules` retain the release pipeline and output
+bytes. These are policies for the emitted Natk program, independent of the
+Rust compiler executable's Cargo build mode.
+
+Debug keeps ordinary Core physical functions, calls, emitted arithmetic,
+branches and local declarations instead of applying optional closed-value
+folding, branch/match pruning, local compaction and pure-function DCE/type
+interning. Both modes use the same type/owner checks, static semantic facts
+and checked failures. Final-byte optimization requirements are still enforced
+in debug, and retained/unknown expectations are reported honestly. No guest
+allocation, implicit capability, debug runtime, names or DWARF section is
+introduced. Debug can use more instructions/fuel than release.
+
+The exact direct `pending_once` Core lowering also accepts debug: the real
+ordinary argument evaluation obeys the selected profile, while its validated
+begin/resume contract remains unchanged. Broader specialized async/Co-Drive
+continuation and stdout/file lowerers cannot yet supply equivalent distinct
+debug emission; they explicitly reject debug. Native bootstrapped compiler
+and WASI command backends have no debug profile implementation yet. See
+`docs/superpowers/plans/2026-12-29-natk-output-build-profiles.md` for the explicit
+native integration path and proof requirements.

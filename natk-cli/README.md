@@ -50,7 +50,8 @@ standalone CLI does not introduce one.
 ## Build only
 
 Use `natk build <source.nk>` to compile without running the artifact. The default
-output is the source path with a `.wasm` extension; choose a new location with
+release output is the source path with a `.wasm` extension; debug uses
+`.debug.wasm` instead. Choose a new location with
 `-o/--output`. Existing files are not overwritten. Build mode never starts a
 runtime or authorizes guest I/O. Use `natk build --help` for supported options.
 
@@ -81,7 +82,8 @@ natk verify
 
 Use `natk init [directory]` in an existing directory; existing project files
 are never replaced. Both creation commands accept `--name` and `--target`.
-They create only `natk.toml` and `src/main.nk`. An example manifest is:
+They create only `natk.toml` and `src/main.nk`. Both accept profile options.
+An example release manifest is:
 
 ```toml
 [package]
@@ -137,7 +139,7 @@ natk expand hello.nk --wat
 The default view is the compiler's actual linked AST: reachable imports are
 resolved and references use canonical declaration names. This debug view is
 not a Natk source pretty-printer and is not intended for recompilation.
-The Wasm stage renders the real optimized final artifact as WAT (including
+The Wasm stage renders the real final artifact for the selected profile as WAT (including
 standard WASI components). Both paths compile/verify the original source and
 preserve required-proof diagnostics; neither runs guest code nor writes files.
 The text renderer is linked into the CLI, with no external tool or runtime
@@ -154,7 +156,7 @@ This is a structured diagnostic view of the actual checked lowering operations
 before final Wasm compaction. It is not a second semantics implementation,
 a source pretty-printer, a full control-flow IR dump, or a promise that each
 recorded checked operation survives optimization. Use `--stage wasm` for the
-actual emitted code.
+actual emitted code. The selected Core output profile also applies to `--stage lowered`.
 
 - Ordinary Core `&` and `&mut` of supported nonCopy enums/resources use the
   owner value's existing typed lanes, plus extra return lanes after the normal
@@ -174,3 +176,39 @@ actual emitted code.
   identifies missing specialized coverage; their final optimized Wasm remains
   available. General pointer references, implicit memory allocation and
   unsupported ownership forms are not enabled by this inspection feature.
+
+## Natk output build profiles
+
+A profile controls the **generated Natk program**, independently of whether the
+Rust implementation of the driver was built by Cargo in debug or release.
+Release is the compatibility default; explicit `--release`, `-r` or
+`--profile release` retains the existing optimization pipeline.
+
+```sh
+natk build ordinary.nk --debug    # ordinary.debug.wasm
+natk build ordinary.nk --release  # ordinary.wasm
+natk run ordinary.nk --profile debug
+natk verify ordinary.nk --debug
+natk expand ordinary.nk --wat --debug
+natk new example --debug
+```
+
+Debug preserves ordinary Core function bodies, call sites, arithmetic/control
+operations and local declarations that the release profile may fold, remove or
+compact. It does not relax overflow, bounds, ownership, or effect checks, nor
+grant runtime capabilities. Both modes verify their actual final artifact.
+An explicit required optimization can therefore fail under debug; expectations
+remain warnings. Debug does not currently emit names/DWARF or imply debugger
+breakpoint support. The exact direct Core `pending_once` argument emitter
+also follows the profile (the test host is not exposed by this CLI).
+Other specialized Core async/IO continuation lowering and WASI P1/P2/P3 debug
+artifacts are not yet supported and report an explicit error
+rather than silently compiling release.
+
+A local project's `[build] profile = "debug"` (or `"release"`) sets the default.
+CLI profile flags override the project value; conflicting or duplicate flags
+are errors. Explicit standalone source paths continue to ignore the manifest.
+`new/init --debug` chooses an ordinary Core starter because the existing stdout
+starter uses specialized effect lowering; `new/init --release` preserves the
+normal starter. `-o/--output` overrides the profile-specific filename; neither
+profile overwrites existing files.

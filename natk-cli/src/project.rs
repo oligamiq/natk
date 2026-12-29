@@ -1,4 +1,5 @@
-use super::{Mode, RunResult, Target, failure, set_once, usage, value};
+use super::{Mode, RunResult, Target, failure, parse_build_profile, set_once, usage, value};
+use natk_core::BuildProfile;
 use std::ffi::OsString;
 use std::{
     fs,
@@ -9,6 +10,7 @@ use std::{
 pub struct Project {
     pub source: PathBuf,
     pub target: Target,
+    pub profile: BuildProfile,
     pub permission_strict: bool,
 }
 
@@ -95,8 +97,13 @@ pub fn discover() -> RunResult<Option<Project>> {
     // The package version is descriptive until package resolution is introduced.
     string(package, "version")?;
     let build = table(&document, "build")?;
-    keys(build, &["target"])?;
+    keys(build, &["target", "profile"])?;
     let target = Target::parse(string(build, "target")?)?;
+    let profile = if build.contains_key("profile") {
+        parse_build_profile(string(build, "profile")?)?
+    } else {
+        BuildProfile::Release
+    };
     let permission_strict = if document.get("run").is_some() {
         let run = table(&document, "run")?;
         keys(run, &["permission-policy"])?;
@@ -116,6 +123,7 @@ pub fn discover() -> RunResult<Option<Project>> {
     Ok(Some(Project {
         source,
         target,
+        profile,
         permission_strict,
     }))
 }
@@ -138,6 +146,7 @@ pub fn create(mode: Mode, mut args: impl Iterator<Item = OsString>) -> RunResult
     let mut path = None;
     let mut name = None;
     let mut target = None;
+    let mut profile = None;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--name") => set_once(
@@ -156,6 +165,17 @@ pub fn create(mode: Mode, mut args: impl Iterator<Item = OsString>) -> RunResult
                 )?,
                 "--target",
             )?,
+            Some("--profile") => set_once(
+                &mut profile,
+                parse_build_profile(
+                    value(&mut args, "--profile")?
+                        .to_str()
+                        .ok_or_else(|| usage("profile must be UTF-8"))?,
+                )?,
+                "--profile",
+            )?,
+            Some("--debug") => set_once(&mut profile, BuildProfile::Debug, "--profile")?,
+            Some("--release" | "-r") => set_once(&mut profile, BuildProfile::Release, "--profile")?,
             Some(arg) if arg.starts_with('-') => {
                 return Err(usage(format!("unknown option {arg}")));
             }
@@ -188,6 +208,13 @@ pub fn create(mode: Mode, mut args: impl Iterator<Item = OsString>) -> RunResult
         return Err(usage("init requires an existing directory"));
     }
     let target = target.unwrap_or_default();
+    let profile = profile.unwrap_or_default();
+    if profile == BuildProfile::Debug && target != Target::Core {
+        return Err(usage(format!(
+            "debug profile unsupported for {}; select release explicitly",
+            target.name()
+        )));
+    }
     let manifest = root.join("natk.toml");
     let src = root.join("src");
     let source = src.join("main.nk");
@@ -218,12 +245,20 @@ pub fn create(mode: Mode, mut args: impl Iterator<Item = OsString>) -> RunResult
     if create_src {
         fs::create_dir(&src).map_err(|e| failure(format!("Cannot create {src:?}: {e}")))?;
     }
-    new_file(&source, include_str!("../../examples/codes/hello-world.nk"))?;
+    // The stdlib stdout starter uses specialized release-only lowering.
+    // A debug project starts with executable ordinary Core source instead.
+    let starter = if profile == BuildProfile::Debug {
+        "fn main() -> u64 { return 20 + 22; }\n"
+    } else {
+        include_str!("../../examples/codes/hello-world.nk")
+    };
+    new_file(&source, starter)?;
     new_file(
         &manifest,
         &format!(
-            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n[build]\ntarget = \"{}\"\n",
-            target.name()
+            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n[build]\ntarget = \"{}\"\nprofile = \"{}\"\n",
+            target.name(),
+            profile.name()
         ),
     )?;
     println!("Created Natk project {}", root.display());

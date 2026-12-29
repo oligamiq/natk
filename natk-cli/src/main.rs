@@ -1,10 +1,10 @@
 mod project;
 
 use natk_core::{
-    Artifact, MAX_INPUT_BYTES, MAX_STORAGE_WORDS, OptimizationEvidence, OptimizationStatus,
-    STANDARD_MODULES, SourceModule, Value, WasiLegacyArtifact, WasiP3Artifact,
+    Artifact, BuildProfile, MAX_INPUT_BYTES, MAX_STORAGE_WORDS, OptimizationEvidence,
+    OptimizationStatus, STANDARD_MODULES, SourceModule, Value, WasiLegacyArtifact, WasiP3Artifact,
     compile_wasi_p1_with_modules, compile_wasi_p2_with_modules, compile_wasi_p3_with_modules,
-    compile_with_modules, execute, execute_with_artifact_and_diagnostics,
+    compile_with_modules_and_profile, execute, execute_with_artifact_and_diagnostics,
     execute_with_filesystem_permission, execute_with_input, execute_with_input_and_storage,
     execute_with_storage, verify_artifact, verify_wasi_p1, verify_wasi_p2, verify_wasi_p3,
 };
@@ -27,7 +27,7 @@ Commands:
   build     Compile a standalone Natk source file to Wasm
   check     Check source and compiler diagnostics without output
   verify    Validate the final artifact and show optimization proofs
-  expand    Inspect the linked AST or final optimized Wasm text
+  expand    Inspect the linked AST or final Wasm text
   new       Create a Natk project in a new directory
   init      Initialize a Natk project in an existing directory
 
@@ -42,6 +42,8 @@ Usage: natk run <source.nk> [options]
 
 Options:
   --target <target>              core-memoryless (default), wasi-p1, wasi-p2, wasi-p3
+  --profile <profile>            release (default) or debug
+  --release, -r / --debug        Select release / debug artifact emission
   --dir <directory>              Explicit filesystem directory authorization
   --permission-policy <policy>   warn (default) or strict
   --module <path> <file.nk>      Explicit source module (repeatable)
@@ -63,7 +65,9 @@ Usage: natk build <source.nk> [options]
 
 Options:
   --target <target>              core-memoryless (default), wasi-p1, wasi-p2, wasi-p3
-  -o, --output <new-file.wasm>   Artifact path (default: source path with .wasm extension)
+  --profile <profile>            release (default) or debug
+  --release, -r / --debug        Select release / debug artifact emission
+  -o, --output <new-file.wasm>   Artifact path (default: .wasm or .debug.wasm beside source)
   --module <path> <file.nk>      Explicit source module (repeatable)
   --optimization-report          Print verified optimization evidence and warnings
   -h, --help                    Show this help
@@ -76,6 +80,8 @@ Usage: natk check <source.nk> [options]
 
 Options:
   --target <target>              core-memoryless (default), wasi-p1, wasi-p2, wasi-p3
+  --profile <profile>            release (default) or debug
+  --release, -r / --debug        Select release / debug artifact emission
   --module <path> <file.nk>      Explicit source module (repeatable)
   --optimization-report          Print verified optimization evidence and warnings
   -h, --help                    Show this help
@@ -86,6 +92,8 @@ Usage: natk verify <source.nk> [options]
 
 Options:
   --target <target>              core-memoryless (default), wasi-p1, wasi-p2, wasi-p3
+  --profile <profile>            release (default) or debug
+  --release, -r / --debug        Select release / debug artifact emission
   --module <path> <file.nk>      Explicit source module (repeatable)
   -h, --help                    Show this help
 
@@ -98,6 +106,8 @@ Usage: natk new <directory> [options]
 Options:
   --name <name>         Package name (default: directory basename)
   --target <target>     core-memoryless (default), wasi-p1, wasi-p2, wasi-p3
+  --profile <profile>   release (default) or debug
+  --release, -r / --debug  Record the profile in natk.toml
   -h, --help           Show this help
 
 Creates natk.toml and src/main.nk. The directory must not exist.";
@@ -107,17 +117,21 @@ Usage: natk init [directory] [options]
 Options:
   --name <name>         Package name (default: directory basename)
   --target <target>     core-memoryless (default), wasi-p1, wasi-p2, wasi-p3
+  --profile <profile>   release (default) or debug
+  --release, -r / --debug  Record the profile in natk.toml
   -h, --help           Show this help
 
 The default directory is the current directory. Existing files are not overwritten.";
 
-const EXPAND_HELP: &str = "Inspect the actual linked syntax tree or final optimized Wasm text
+const EXPAND_HELP: &str = "Inspect the actual linked syntax tree or final Wasm text
 Usage: natk expand <source.nk> [options]
 
 Options:
   --stage <stage>                ast (default), lowered (typed operations), or wasm (final WAT)
   --wat                          Alias for --stage wasm
   --target <target>              core-memoryless (default), wasi-p1, wasi-p2, wasi-p3
+  --profile <profile>            release (default) or debug
+  --release, -r / --debug        Select release / debug artifact emission
   --module <path> <file.nk>      Explicit source module (repeatable)
   --optimization-report          Print verified optimization evidence and warnings
   -h, --help                    Show this help
@@ -208,9 +222,20 @@ enum ExpandStage {
     Lowered,
     Wasm,
 }
+fn parse_build_profile(value: &str) -> RunResult<BuildProfile> {
+    match value {
+        "release" => Ok(BuildProfile::Release),
+        "debug" => Ok(BuildProfile::Debug),
+        _ => Err(usage(format!(
+            "unsupported build profile {value:?}; expected debug or release"
+        ))),
+    }
+}
+
 struct Options {
     source: PathBuf,
     target: Target,
+    profile: BuildProfile,
     dir: Option<PathBuf>,
     permission_strict: bool,
     expand_stage: ExpandStage,
@@ -243,26 +268,38 @@ fn parse(args: impl Iterator<Item = OsString>, mode: Mode) -> RunResult<Options>
     } else {
         None
     };
-    let (source, default_target, permission_strict) = if let Some(project) = project {
-        (project.source, project.target, project.permission_strict)
-    } else {
-        let source = args.next().ok_or_else(|| {
-            usage(format!(
-                "{} requires an explicit source path or natk.toml in the current directory",
-                mode.name()
-            ))
-        })?;
-        if source.to_string_lossy().starts_with('-') {
-            return Err(usage(format!(
-                "{} requires an explicit source path or natk.toml in the current directory",
-                mode.name()
-            )));
-        }
-        (PathBuf::from(source), Target::Core, false)
-    };
+    let (source, default_target, default_profile, permission_strict) =
+        if let Some(project) = project {
+            (
+                project.source,
+                project.target,
+                project.profile,
+                project.permission_strict,
+            )
+        } else {
+            let source = args.next().ok_or_else(|| {
+                usage(format!(
+                    "{} requires an explicit source path or natk.toml in the current directory",
+                    mode.name()
+                ))
+            })?;
+            if source.to_string_lossy().starts_with('-') {
+                return Err(usage(format!(
+                    "{} requires an explicit source path or natk.toml in the current directory",
+                    mode.name()
+                )));
+            }
+            (
+                PathBuf::from(source),
+                Target::Core,
+                BuildProfile::Release,
+                false,
+            )
+        };
     let mut opts = Options {
         source,
         target: Target::Core,
+        profile: default_profile,
         dir: None,
         permission_strict,
         expand_stage: ExpandStage::Ast,
@@ -275,6 +312,7 @@ fn parse(args: impl Iterator<Item = OsString>, mode: Mode) -> RunResult<Options>
         output: None,
     };
     let mut target = None;
+    let mut profile = None;
     let mut policy = None;
     let mut expand_stage = None;
     while let Some(flag) = args.next() {
@@ -318,6 +356,16 @@ fn parse(args: impl Iterator<Item = OsString>, mode: Mode) -> RunResult<Options>
                 )?;
                 set_once(&mut target, t, f)?;
             }
+            "--profile" => {
+                let selected = parse_build_profile(
+                    value(&mut args, f)?
+                        .to_str()
+                        .ok_or_else(|| usage("profile must be UTF-8"))?,
+                )?;
+                set_once(&mut profile, selected, "--profile")?;
+            }
+            "--debug" => set_once(&mut profile, BuildProfile::Debug, "--profile")?,
+            "--release" | "-r" => set_once(&mut profile, BuildProfile::Release, "--profile")?,
             "--permission-policy" => {
                 let strict = match value(&mut args, f)?.to_str() {
                     Some("warn") => false,
@@ -371,12 +419,18 @@ fn parse(args: impl Iterator<Item = OsString>, mode: Mode) -> RunResult<Options>
         }
     }
     opts.target = target.unwrap_or(default_target);
+    opts.profile = profile.unwrap_or(default_profile);
     opts.permission_strict = policy.unwrap_or(opts.permission_strict);
     opts.expand_stage = expand_stage.unwrap_or(ExpandStage::Ast);
     if mode == Mode::Build {
-        let output = opts
-            .emit
-            .get_or_insert_with(|| opts.source.with_extension("wasm"));
+        let output = opts.emit.get_or_insert_with(|| {
+            let extension = if opts.profile == BuildProfile::Debug {
+                "debug.wasm"
+            } else {
+                "wasm"
+            };
+            opts.source.with_extension(extension)
+        });
         if output.extension().and_then(|s| s.to_str()) != Some("wasm") {
             return Err(usage("build output must have a .wasm extension"));
         }
@@ -574,11 +628,19 @@ fn compile_sources(
     source: &str,
     registry: &[SourceModule<'_>],
 ) -> RunResult<Compiled> {
+    if opts.profile == BuildProfile::Debug && opts.target != Target::Core {
+        return Err(failure(format!(
+            "debug profile unsupported for {}; select release explicitly",
+            opts.target.name()
+        )));
+    }
     let compiled = match opts.target {
         Target::P1 => compile_wasi_p1_with_modules(source, registry).map(Compiled::Legacy),
         Target::P2 => compile_wasi_p2_with_modules(source, registry).map(Compiled::Legacy),
         Target::P3 => compile_wasi_p3_with_modules(source, registry).map(Compiled::P3),
-        Target::Core => compile_with_modules(source, registry).map(Compiled::Core),
+        Target::Core => {
+            compile_with_modules_and_profile(source, registry, opts.profile).map(Compiled::Core)
+        }
     }
     .map_err(compile_error)?;
     report(compiled.optimization_report(), opts.report);
@@ -587,9 +649,19 @@ fn compile_sources(
 fn expand(opts: Options) -> RunResult<i32> {
     with_sources(&opts, |source, registry| {
         if opts.expand_stage == ExpandStage::Lowered {
+            if opts.profile == BuildProfile::Debug && opts.target != Target::Core {
+                return Err(failure(format!(
+                    "debug profile unsupported for {}; select release explicitly",
+                    opts.target.name()
+                )));
+            }
             let (artifact, semantic) = match opts.target {
-                Target::Core => natk_core::compile_with_modules_and_lowering(source, registry)
-                    .map(|(a, r)| (Compiled::Core(a), r)),
+                Target::Core => natk_core::compile_with_modules_profile_and_lowering(
+                    source,
+                    registry,
+                    opts.profile,
+                )
+                .map(|(a, r)| (Compiled::Core(a), r)),
                 Target::P1 => {
                     natk_core::compile_wasi_p1_with_modules_and_lowering(source, registry)
                         .map(|(a, r)| (Compiled::Legacy(a), r))

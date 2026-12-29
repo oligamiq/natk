@@ -123,7 +123,10 @@ pub struct AsyncReport {
     pub restored_scalar_lanes: usize,
 }
 
-pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>> {
+pub(super) fn try_lower(
+    module: &crate::Module<'_>,
+    profile: BuildProfile,
+) -> Option<CResult<Artifact>> {
     let [item] = module.items.as_slice() else {
         return None;
     };
@@ -166,6 +169,7 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
         };
         let sigs = HashMap::new();
         let mut body = Body::new(&sigs, &[], Some(ScalarType::U64));
+        body.profile = profile;
         body.push(I::I64Const(1)); // Pending discriminator, protected below the block height.
         body.push(I::Block(BlockType::Result(ValType::I64)));
         body.depth += 1;

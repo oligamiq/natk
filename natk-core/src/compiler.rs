@@ -311,6 +311,32 @@ impl ScalarType {
         }
     }
 }
+/// Selects the optimization policy of the generated Natk artifact, not
+/// the build mode of the Rust compiler executable.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BuildProfile {
+    Debug,
+    #[default]
+    Release,
+}
+impl BuildProfile {
+    fn optimize(self) -> bool {
+        self == Self::Release
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Debug => "debug",
+            Self::Release => "release",
+        }
+    }
+}
+fn unsupported_debug_profile(span: Span, backend: &str) -> Diagnostic {
+    Diagnostic {
+        phase: Phase::Verify,
+        span,
+        message: format!("debug profile unsupported for {backend}; select release explicitly"),
+    }
+}
 #[derive(Debug)]
 pub struct Artifact {
     wasm: Vec<u8>,
@@ -731,6 +757,7 @@ fn pending_test_arguments<'a, 'src>(
     (name.value == "pending_once").then_some(arguments)
 }
 struct Body<'src, 'sig> {
+    profile: BuildProfile,
     signatures: &'sig HashMap<&'src str, Signature>,
     enums: &'sig [EnumDef<'src>],
     scopes: Vec<HashMap<&'src str, Binding>>,
@@ -777,6 +804,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
         result: Option<ScalarType>,
     ) -> Self {
         Self {
+            profile: BuildProfile::Release,
             signatures,
             enums,
             scopes: vec![HashMap::new()],
@@ -1836,7 +1864,11 @@ impl<'src, 'sig> Body<'src, 'sig> {
         }
         // Only proven immutable or closed values with no evaluated failure
         // or effect are folded, after ordinary typing and ownership checks.
-        let known_constant = self.constant_candidate(node);
+        let known_constant = self
+            .profile
+            .optimize()
+            .then(|| self.constant_candidate(node))
+            .flatten();
         let folded = match (ty, known_constant) {
             (ScalarType::U64, Some(optimization::Constant::U64(v))) => Some(I::I64Const(v as i64)),
             (ScalarType::Bool, Some(optimization::Constant::Bool(v))) => {
@@ -2709,14 +2741,18 @@ impl<'src, 'sig> Body<'src, 'sig> {
                     // transfer, and keep one unconditional control block for
                     // original nested branch depths. All source arms were
                     // type/owner checked; dead bodies and comparisons vanish.
-                    let chosen_origins: Vec<_> = self.origins.drain(range.clone()).collect();
-                    let chosen_code: Vec<_> = self.code.drain(range).collect();
-                    self.code.truncate(prefix_end);
-                    self.origins.truncate(prefix_end);
-                    self.push(I::Block(BlockType::Empty));
-                    self.code.extend(chosen_code);
-                    self.origins.extend(chosen_origins);
-                    self.push(I::End);
+                    // The known state is also a source validity fact. Debug
+                    // retains arm code but must use the same owner facts.
+                    if self.profile.optimize() {
+                        let chosen_origins: Vec<_> = self.origins.drain(range.clone()).collect();
+                        let chosen_code: Vec<_> = self.code.drain(range).collect();
+                        self.code.truncate(prefix_end);
+                        self.origins.truncate(prefix_end);
+                        self.push(I::Block(BlockType::Empty));
+                        self.code.extend(chosen_code);
+                        self.origins.extend(chosen_origins);
+                        self.push(I::End);
+                    }
                     self.scopes = state;
                     return Ok(returned);
                 }
@@ -2778,7 +2814,9 @@ impl<'src, 'sig> Body<'src, 'sig> {
                         self.scopes = true_state;
                     }
                 }
-                if let Some(optimization::Constant::Bool(selected)) = selected {
+                if self.profile.optimize()
+                    && let Some(optimization::Constant::Bool(selected)) = selected
+                {
                     // Retain an unconditional block to keep existing nested
                     // break/continue label depths. Both source branches were
                     // checked; only the actual branch is left in the artifact.
@@ -2877,7 +2915,9 @@ impl<'src, 'sig> Body<'src, 'sig> {
     }
     fn finish_traced(mut self) -> (wasm_encoder::Function, optimization::Trace<'src>) {
         self.push(I::End);
-        self.compact_locals();
+        if self.profile.optimize() {
+            self.compact_locals();
+        }
         let mut func = wasm_encoder::Function::new_with_locals_types(self.locals);
         for instr in &self.code {
             func.instruction(instr);
@@ -2902,6 +2942,7 @@ fn lower_function<'src, 'sig>(
     allow_closed_sync_calls: bool,
     fold_nominal_matches: bool,
     semantic_report: bool,
+    profile: BuildProfile,
 ) -> CResult<(wasm_encoder::Function, optimization::Trace<'src>)> {
     let body = check_function_body(
         function,
@@ -2911,6 +2952,7 @@ fn lower_function<'src, 'sig>(
         allow_closed_sync_calls,
         fold_nominal_matches,
         semantic_report,
+        profile,
     )?;
     Ok(body.finish_traced())
 }
@@ -2923,10 +2965,12 @@ fn check_function_body<'src, 'sig>(
     allow_closed_sync_calls: bool,
     fold_nominal_matches: bool,
     semantic_report: bool,
+    profile: BuildProfile,
 ) -> CResult<Body<'src, 'sig>> {
     let sig = &signatures[function.name.value];
     let mut body = Body::new(signatures, enums, Some(sig.result));
     body.semantic_operations = semantic_report.then(Vec::new);
+    body.profile = profile;
     body.folded_scalars = Some(HashMap::new());
     body.folded_nominals = fold_nominal_matches.then(HashMap::new);
     body.is_async = function.is_async;
@@ -3296,7 +3340,16 @@ pub fn check_editor_parsed<'src>(
             }
             for item in &module.items {
                 if let Item::Function(f) = &item.value {
-                    check_function_body(f, &signatures, &enums, &functions, true, true, false)?;
+                    check_function_body(
+                        f,
+                        &signatures,
+                        &enums,
+                        &functions,
+                        true,
+                        true,
+                        false,
+                        BuildProfile::Release,
+                    )?;
                 }
             }
             Ok(())
@@ -3325,6 +3378,7 @@ fn lower(
     module: &crate::Module<'_>,
     module_span: Span,
     mut report: Option<&mut crate::semantic_lowering::Report>,
+    profile: BuildProfile,
 ) -> CResult<Artifact> {
     let mut enums = collect_nominal_layouts(module)?;
     let mut sigs = HashMap::new();
@@ -3857,6 +3911,7 @@ fn lower(
                 imported == 0,
                 imported == 0 || has_codrive || has_typed_scope,
                 report.is_some(),
+                profile,
             )?;
             if let Some(report) = report.as_deref_mut() {
                 let sig = &sigs[function.name.value];
@@ -3902,6 +3957,12 @@ fn lower(
     if let Some(authority) = async_codrive_authority {
         if let Some(report) = report {
             report.specialized_backend = true;
+        }
+        if !profile.optimize() {
+            return Err(unsupported_debug_profile(
+                module_span,
+                "specialized Co-Drive continuation lowering",
+            ));
         }
         let mut mains = module.items.iter().filter_map(|i| match &i.value {
             Item::Function(f) if f.name.value == "main" => Some(f),
@@ -4124,7 +4185,7 @@ fn lower(
     // Validate all original pure bodies and origin traces before erasing
     // unreachable functions; decide hard optimization assertions only
     // against final emitted bytes. Annotations never become code roots.
-    let (wasm, optimization) = if host == HostKind::Pure {
+    let (wasm, optimization) = if host == HostKind::Pure && profile.optimize() {
         let checked = optimization::verify_before_pure_compaction(&wasm, &traces)?;
         pure_compact::compact_verified(wasm, traces, checked, module_span)?
     } else {
@@ -4145,8 +4206,21 @@ pub fn compile_with_modules(
     source: &str,
     registry: &[crate::SourceModule<'_>],
 ) -> Result<Artifact, Vec<Diagnostic>> {
+    compile_with_modules_and_profile(source, registry, BuildProfile::Release)
+}
+pub fn compile_with_profile(
+    source: &str,
+    profile: BuildProfile,
+) -> Result<Artifact, Vec<Diagnostic>> {
+    compile_with_modules_and_profile(source, crate::STANDARD_MODULES, profile)
+}
+pub fn compile_with_modules_and_profile(
+    source: &str,
+    registry: &[crate::SourceModule<'_>],
+    profile: BuildProfile,
+) -> Result<Artifact, Vec<Diagnostic>> {
     crate::modules::with_linked(source, registry, |module| {
-        compile_module(module, source.len(), None)
+        compile_module(module, source.len(), None, profile)
     })
 }
 /// Compile using the production path and capture checked semantic operations.
@@ -4154,9 +4228,17 @@ pub fn compile_with_modules_and_lowering(
     source: &str,
     registry: &[crate::SourceModule<'_>],
 ) -> Result<(Artifact, crate::semantic_lowering::Report), Vec<Diagnostic>> {
+    compile_with_modules_profile_and_lowering(source, registry, BuildProfile::Release)
+}
+/// Capture the actual selected profile's checked operations, without changing its final bytes.
+pub fn compile_with_modules_profile_and_lowering(
+    source: &str,
+    registry: &[crate::SourceModule<'_>],
+    profile: BuildProfile,
+) -> Result<(Artifact, crate::semantic_lowering::Report), Vec<Diagnostic>> {
     let mut report = crate::semantic_lowering::Report::default();
     let artifact = crate::modules::with_linked(source, registry, |module| {
-        compile_module(module, source.len(), Some(&mut report))
+        compile_module(module, source.len(), Some(&mut report), profile)
     })?;
     Ok((artifact, report))
 }
@@ -4177,6 +4259,7 @@ fn compile_module(
     module: &crate::Module<'_>,
     source_len: usize,
     mut report: Option<&mut crate::semantic_lowering::Report>,
+    profile: BuildProfile,
 ) -> Result<Artifact, Vec<Diagnostic>> {
     // Only the bounded effect lowerers lack scope provenance; their
     // annotations must become explicit Unknown reports, never disappear.
@@ -4211,8 +4294,8 @@ fn compile_module(
         }]);
     }
     let mut inline_trace = None;
-    let mut artifact = match (!codrive_mode && owned_product.is_none())
-        .then(|| host_async::try_lower(&effect_module))
+    let specialized = (!codrive_mode && owned_product.is_none())
+        .then(|| host_async::try_lower(&effect_module, profile))
         .flatten()
         .or_else(|| {
             (!codrive_mode && owned_product.is_none())
@@ -4236,7 +4319,25 @@ fn compile_module(
             } else {
                 host_stdout::try_lower(&effect_module, report.as_deref_mut())
             }
-        }) {
+        });
+    let mut artifact = match specialized {
+        Some(x) if !profile.optimize() => {
+            if let Some(report) = report.as_deref_mut() {
+                report.specialized_backend = true;
+            }
+            x.and_then(|artifact| {
+                if artifact.host == HostKind::PendingTest {
+                    // This exact direct interest shares the ordinary expression
+                    // emitter; its actual start argument has a debug policy.
+                    Ok(artifact)
+                } else {
+                    Err(unsupported_debug_profile(
+                        (0..source_len).into(),
+                        "specialized Core async or I/O lowering",
+                    ))
+                }
+            })
+        }
         Some(x) => {
             if let Some(report) = report.as_deref_mut() {
                 report.specialized_backend = true;
@@ -4251,6 +4352,7 @@ fn compile_module(
             },
             (0..source_len).into(),
             report,
+            profile,
         ),
     }
     .map_err(|e| vec![e])?;
