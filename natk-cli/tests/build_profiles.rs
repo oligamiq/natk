@@ -140,7 +140,7 @@ fn profile_flags_and_requirements_fail_closed() {
                     "build", "main.nk", "--target", target, "--debug", "-o", "bad.wasm",
                 ],
             ),
-            "debug profile",
+            "explicit single stdout async command subset",
         );
         assert!(!d.path().join("bad.wasm").exists());
     }
@@ -171,14 +171,20 @@ fn default_paths_and_debug_scaffold_are_independent() {
     assert_eq!(ok(command(&new, &["run"])).stdout, b"42\n");
     ok(command(&new, &["build"]));
     assert!(new.join("src/main.debug.wasm").is_file());
-    fail(
-        command(
+    for target in ["wasi-p1", "wasi-p2", "wasi-p3"] {
+        let project = format!("{target}-debug");
+        ok(command(
             d.path(),
-            &["new", "bad-target", "--target", "wasi-p1", "--debug"],
-        ),
-        "debug profile",
-    );
-    assert!(!d.path().join("bad-target").exists());
+            &["new", &project, "--target", target, "--debug"],
+        ));
+        let new = d.path().join(project);
+        let manifest = fs::read_to_string(new.join("natk.toml")).unwrap();
+        assert!(manifest.contains("profile = \"debug\""));
+        assert!(manifest.contains(&format!("target = \"{target}\"")));
+        ok(command(&new, &["build"]));
+        assert!(new.join("src/main.debug.wasm").is_file());
+        assert_eq!(ok(command(&new, &["run"])).stdout, b"Hello, world!\n");
+    }
 }
 
 #[test]
@@ -207,6 +213,208 @@ fn lowered_report_uses_selected_profile_and_rejects_unsupported_target() {
                 "expand", "main.nk", "--stage", "lowered", "--debug", "--target", "wasi-p1",
             ],
         ),
-        "debug profile",
+        "explicit single stdout async command subset",
     );
+}
+
+const WASI_POLICY_SOURCE: &str = r#"
+resource Cap;
+#[noncopy] #[try(Good,Bad)] enum Open{Bad(u64),Good(Cap)}
+#[try(Good,Bad)] enum Result{Bad(u64),Good}
+#[host(stdout_open)] extern fn get()->Open;
+fn portion(offset:u64,total:u64)->u64{
+ let b:bool=false&&true;let unused:u64=1+1;
+ if offset>=5{return 0;}if offset>=4{return 1;}return 1+1;
+}
+#[host(stdout_transfer,portion)] extern async fn transfer(out:Cap,text:str16)->Result;
+async fn main()->Result{let cap=get()?;return await transfer(cap,"abcde");}
+"#;
+
+fn policy_signals(bytes: &[u8]) -> Vec<(usize, usize)> {
+    wasmparser::Validator::new().validate_all(bytes).unwrap();
+    Parser::new(0)
+        .parse_all(bytes)
+        .filter_map(|p| {
+            let Payload::CodeSectionEntry(b) = p.unwrap() else {
+                return None;
+            };
+            let mut additions = 0;
+            let mut branches = 0;
+            for op in b.get_operators_reader().unwrap() {
+                match op.unwrap() {
+                    Operator::I64Add => additions += 1,
+                    Operator::If { .. } => branches += 1,
+                    _ => {}
+                }
+            }
+            Some((additions, branches))
+        })
+        .collect()
+}
+
+#[test]
+fn wasi_policy_profiles_emit_genuine_different_verified_wasm() {
+    let d = tempfile::tempdir().unwrap();
+    fs::write(d.path().join("main.nk"), WASI_POLICY_SOURCE).unwrap();
+    for target in ["wasi-p1", "wasi-p2", "wasi-p3"] {
+        let release = format!("{target}.release.wasm");
+        let debug = format!("{target}.debug.wasm");
+        ok(command(
+            d.path(),
+            &["build", "main.nk", "--target", target, "-o", &release],
+        ));
+        ok(command(
+            d.path(),
+            &[
+                "build",
+                "main.nk",
+                "--target",
+                target,
+                "--profile",
+                "debug",
+                "-o",
+                &debug,
+            ],
+        ));
+        let r = fs::read(d.path().join(release)).unwrap();
+        let b = fs::read(d.path().join(debug)).unwrap();
+        assert_ne!(r, b);
+        assert!(b.len() > r.len());
+        let r = policy_signals(&r);
+        let b = policy_signals(&b);
+        assert_eq!(r.len(), b.len());
+        let changed = r.iter().zip(&b).filter(|(a, b)| a != b).collect::<Vec<_>>();
+        assert_eq!(changed.len(), 1, "actual source policy body alone changes");
+        assert!(changed[0].1.0 > changed[0].0.0 && changed[0].1.1 > changed[0].0.1);
+    }
+}
+
+#[test]
+fn wasi_profiles_run_expand_check_verify_and_file_authority() {
+    let d = tempfile::tempdir().unwrap();
+    for target in ["wasi-p1", "wasi-p2", "wasi-p3"] {
+        for profile in ["--release", "--debug"] {
+            fs::write(d.path().join("main.nk"), WASI_POLICY_SOURCE).unwrap();
+            assert_eq!(
+                ok(command(
+                    d.path(),
+                    &["run", "main.nk", "--target", target, profile]
+                ))
+                .stdout,
+                b"abcde"
+            );
+            for action in ["check", "verify"] {
+                ok(command(
+                    d.path(),
+                    &[action, "main.nk", "--target", target, profile],
+                ));
+            }
+            let lowered = ok(command(
+                d.path(),
+                &[
+                    "expand", "main.nk", "--stage", "lowered", "--target", target, profile,
+                ],
+            ));
+            let lowered = String::from_utf8(lowered.stdout).unwrap();
+            assert!(lowered.contains("effect_plan") && lowered.contains("transfer_owner bytes=5"));
+            let wat = ok(command(
+                d.path(),
+                &[
+                    "expand", "main.nk", "--stage", "wasm", "--target", target, profile,
+                ],
+            ));
+            let artifact = format!("{target}-{profile}.wasm");
+            ok(command(
+                d.path(),
+                &[
+                    "build", "main.nk", "--target", target, profile, "-o", &artifact,
+                ],
+            ));
+            let expected =
+                wasmprinter::print_bytes(fs::read(d.path().join(artifact)).unwrap()).unwrap();
+            assert_eq!(String::from_utf8(wat.stdout).unwrap(), expected);
+            let stop =
+                WASI_POLICY_SOURCE.replace("if offset>=5{return 0;}", "if offset>=2{return 100;}");
+            fs::write(d.path().join("main.nk"), stop).unwrap();
+            let failed = command(d.path(), &["run", "main.nk", "--target", target, profile]);
+            assert!(!failed.status.success(), "{target} {profile}");
+            assert_eq!(failed.stdout, b"ab");
+            let overflow =
+                WASI_POLICY_SOURCE.replace("return 1+1;", "return 18446744073709551615+1;");
+            fs::write(d.path().join("main.nk"), overflow).unwrap();
+            let failed = command(d.path(), &["run", "main.nk", "--target", target, profile]);
+            assert!(!failed.status.success(), "{target} {profile}");
+            assert!(failed.stdout.is_empty());
+            fs::write(
+                d.path().join("main.nk"),
+                include_str!("../../examples/codes/hello-file.nk"),
+            )
+            .unwrap();
+            fail(
+                command(
+                    d.path(),
+                    &[
+                        "run",
+                        "main.nk",
+                        "--target",
+                        target,
+                        profile,
+                        "--permission-policy",
+                        "strict",
+                    ],
+                ),
+                "provide --dir",
+            );
+            assert!(!d.path().join("output.txt").exists());
+            let path = d.path().join(format!("{target}-{profile}"));
+            fs::create_dir(&path).unwrap();
+            let args = [
+                "run",
+                "main.nk",
+                "--target",
+                target,
+                profile,
+                "--dir",
+                path.to_str().unwrap(),
+            ];
+            assert!(ok(command(d.path(), &args)).stdout.is_empty());
+            assert_eq!(
+                fs::read(path.join("output.txt")).unwrap(),
+                b"Hello, world!\n"
+            );
+            let failed = command(d.path(), &args);
+            assert!(!failed.status.success());
+            assert_eq!(
+                fs::read(path.join("output.txt")).unwrap(),
+                b"Hello, world!\n"
+            );
+            // The same checked custom policy also executes against a real
+            // explicitly acquired file capability, not only stdout.
+            let custom_file = WASI_POLICY_SOURCE
+                .replace(
+                    "#[host(stdout_open)] extern fn get()->Open;",
+                    "#[host(file_create)] extern fn get(path:str16)->Open;",
+                )
+                .replace("let cap=get()?;", "let cap=get(\"policy.txt\")?;");
+            fs::write(d.path().join("main.nk"), &custom_file).unwrap();
+            assert!(ok(command(d.path(), &args)).stdout.is_empty());
+            assert_eq!(fs::read(path.join("policy.txt")).unwrap(), b"abcde");
+            let failed = command(d.path(), &args);
+            assert!(!failed.status.success());
+            assert_eq!(fs::read(path.join("policy.txt")).unwrap(), b"abcde");
+            let hard = custom_file.replace("async fn main", "#[require(no_alloc)] async fn main");
+            fs::write(d.path().join("main.nk"), hard).unwrap();
+            let forbidden = format!("{target}-{profile}-forbidden.wasm");
+            fail(
+                command(
+                    d.path(),
+                    &[
+                        "build", "main.nk", "--target", target, profile, "-o", &forbidden,
+                    ],
+                ),
+                "no_alloc",
+            );
+            assert!(!d.path().join(forbidden).exists());
+        }
+    }
 }

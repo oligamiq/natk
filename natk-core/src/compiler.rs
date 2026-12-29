@@ -53,12 +53,17 @@ pub use host_async::AsyncReport;
 mod wasi_legacy;
 pub use wasi_legacy::{
     WasiLegacyArtifact, compile_wasi_p1, compile_wasi_p1_with_modules,
-    compile_wasi_p1_with_modules_and_lowering, compile_wasi_p2, compile_wasi_p2_with_modules,
-    compile_wasi_p2_with_modules_and_lowering, verify_wasi_p1, verify_wasi_p2,
+    compile_wasi_p1_with_modules_and_lowering, compile_wasi_p1_with_modules_and_profile,
+    compile_wasi_p1_with_modules_profile_and_lowering, compile_wasi_p1_with_profile,
+    compile_wasi_p2, compile_wasi_p2_with_modules, compile_wasi_p2_with_modules_and_lowering,
+    compile_wasi_p2_with_modules_and_profile, compile_wasi_p2_with_modules_profile_and_lowering,
+    compile_wasi_p2_with_profile, verify_wasi_p1, verify_wasi_p2,
 };
 pub use wasi_p3::{
     WasiP3Artifact, compile_wasi_p3, compile_wasi_p3_with_modules,
-    compile_wasi_p3_with_modules_and_lowering, verify_wasi_p3,
+    compile_wasi_p3_with_modules_and_lowering, compile_wasi_p3_with_modules_and_profile,
+    compile_wasi_p3_with_modules_profile_and_lowering, compile_wasi_p3_with_profile,
+    verify_wasi_p3,
 };
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HostKind {

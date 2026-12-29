@@ -36,13 +36,22 @@ pub(super) fn stdout_plan(
     report: Option<&mut crate::semantic_lowering::Report>,
     target: &str,
 ) -> Option<CResult<StdoutPlan>> {
+    stdout_plan_with_profile(module, report, target, BuildProfile::Release)
+}
+
+pub(super) fn stdout_plan_with_profile(
+    module: &crate::Module<'_>,
+    report: Option<&mut crate::semantic_lowering::Report>,
+    target: &str,
+    profile: BuildProfile,
+) -> Option<CResult<StdoutPlan>> {
     if let Some(span) = owned_product_declaration(module) {
         return Some(fail(
             span,
             "owned product unsupported by this WASI effect subset",
         ));
     }
-    plan(module, report, target)
+    plan(module, report, target, profile)
 }
 
 pub(super) struct TransferPolicy {
@@ -82,6 +91,7 @@ struct TrySpec<'a> {
     ok_type: Option<&'a str>,
 }
 struct Eval<'a> {
+    profile: BuildProfile,
     functions: HashMap<&'a str, &'a Function<'a>>,
     hosts: HashMap<&'a str, &'a crate::HostDecl<'a>>,
     enums: HashMap<&'a str, &'a crate::EnumDecl<'a>>,
@@ -289,7 +299,7 @@ impl<'a> Eval<'a> {
                     span,
                     message: "missing ordinary source transfer policy function".into(),
                 })?;
-                let compiled = compile_policy(f)?;
+                let compiled = compile_policy(f, self.profile)?;
                 self.transfer = Some((*bytes, *len, compiled));
                 Ok(Sym::Outcome {
                     ty: spec.name,
@@ -674,6 +684,7 @@ pub(super) fn plan(
     module: &crate::Module<'_>,
     report: Option<&mut crate::semantic_lowering::Report>,
     target: &str,
+    profile: BuildProfile,
 ) -> Option<CResult<StdoutPlan>> {
     if !module
         .items
@@ -684,6 +695,7 @@ pub(super) fn plan(
     }
     Some((|| {
         let mut evaluator = Eval {
+            profile,
             functions: HashMap::new(),
             hosts: HashMap::new(),
             enums: HashMap::new(),
@@ -788,7 +800,7 @@ pub(super) fn plan(
     })())
 }
 
-fn compile_policy(function: &Function<'_>) -> CResult<TransferPolicy> {
+fn compile_policy(function: &Function<'_>, profile: BuildProfile) -> CResult<TransferPolicy> {
     if function.is_async
         || !function.attributes.is_empty()
         || function.parameters.len() != 2
@@ -815,6 +827,7 @@ fn compile_policy(function: &Function<'_>) -> CResult<TransferPolicy> {
         },
     );
     let mut body = Body::new(&sigs, &[], Some(ScalarType::U64));
+    body.profile = profile;
     body.params = 2;
     for (i, p) in function.parameters.iter().enumerate() {
         body.bind(
@@ -831,7 +844,9 @@ fn compile_policy(function: &Function<'_>) -> CResult<TransferPolicy> {
     }
     body.block(&function.body, Some(ScalarType::U64))?;
     body.push(I::End);
-    body.compact_locals();
+    if profile.optimize() {
+        body.compact_locals();
+    }
     let mut function = wasm_encoder::Function::new_with_locals_types(body.locals.iter().copied());
     let mut wat = String::from("(func $policy (param i64 i64) (result i64) ");
     use std::fmt::Write as _;

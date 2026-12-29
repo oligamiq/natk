@@ -26,12 +26,13 @@ fn assemble(
     template: &str,
     target: &str,
     verify: fn(&[u8]) -> Result<(), String>,
+    profile: BuildProfile,
     report: Option<&mut crate::semantic_lowering::Report>,
 ) -> Result<WasiLegacyArtifact, Vec<Diagnostic>> {
     let span = (0..source.len()).into();
     let (plan, opaque) = crate::modules::with_linked(source, registry, |module| {
         let (effect, opaque) = optimization::effect_source(module).map_err(|e| vec![e])?;
-        stdout_effect::stdout_plan(&effect,report,target)
+        stdout_effect::stdout_plan_with_profile(&effect, report, target, profile)
         .unwrap_or_else(|| {
             fail(
                 span,
@@ -310,18 +311,39 @@ pub fn compile_wasi_p1_with_modules(
     source: &str,
     registry: &[crate::SourceModule<'_>],
 ) -> Result<WasiLegacyArtifact, Vec<Diagnostic>> {
+    compile_wasi_p1_with_modules_and_profile(source, registry, BuildProfile::Release)
+}
+pub fn compile_wasi_p1_with_profile(
+    source: &str,
+    profile: BuildProfile,
+) -> Result<WasiLegacyArtifact, Vec<Diagnostic>> {
+    compile_wasi_p1_with_modules_and_profile(source, crate::STANDARD_MODULES, profile)
+}
+pub fn compile_wasi_p1_with_modules_and_profile(
+    source: &str,
+    registry: &[crate::SourceModule<'_>],
+    profile: BuildProfile,
+) -> Result<WasiLegacyArtifact, Vec<Diagnostic>> {
     assemble(
         source,
         registry,
         include_str!("../../runtime/wasi/p1/command.wat"),
         "WASI P1",
         verify_wasi_p1,
+        profile,
         None,
     )
 }
 pub fn compile_wasi_p1_with_modules_and_lowering(
     source: &str,
     registry: &[crate::SourceModule<'_>],
+) -> Result<(WasiLegacyArtifact, crate::semantic_lowering::Report), Vec<Diagnostic>> {
+    compile_wasi_p1_with_modules_profile_and_lowering(source, registry, BuildProfile::Release)
+}
+pub fn compile_wasi_p1_with_modules_profile_and_lowering(
+    source: &str,
+    registry: &[crate::SourceModule<'_>],
+    profile: BuildProfile,
 ) -> Result<(WasiLegacyArtifact, crate::semantic_lowering::Report), Vec<Diagnostic>> {
     let mut report = crate::semantic_lowering::Report::default();
     let artifact = assemble(
@@ -330,6 +352,7 @@ pub fn compile_wasi_p1_with_modules_and_lowering(
         include_str!("../../runtime/wasi/p1/command.wat"),
         "WASI P1",
         verify_wasi_p1,
+        profile,
         Some(&mut report),
     )?;
     Ok((artifact, report))
@@ -574,18 +597,39 @@ pub fn compile_wasi_p2_with_modules(
     source: &str,
     registry: &[crate::SourceModule<'_>],
 ) -> Result<WasiLegacyArtifact, Vec<Diagnostic>> {
+    compile_wasi_p2_with_modules_and_profile(source, registry, BuildProfile::Release)
+}
+pub fn compile_wasi_p2_with_profile(
+    source: &str,
+    profile: BuildProfile,
+) -> Result<WasiLegacyArtifact, Vec<Diagnostic>> {
+    compile_wasi_p2_with_modules_and_profile(source, crate::STANDARD_MODULES, profile)
+}
+pub fn compile_wasi_p2_with_modules_and_profile(
+    source: &str,
+    registry: &[crate::SourceModule<'_>],
+    profile: BuildProfile,
+) -> Result<WasiLegacyArtifact, Vec<Diagnostic>> {
     assemble(
         source,
         registry,
         include_str!("../../runtime/wasi/p2/command.wat"),
         "WASI P2",
         verify_wasi_p2,
+        profile,
         None,
     )
 }
 pub fn compile_wasi_p2_with_modules_and_lowering(
     source: &str,
     registry: &[crate::SourceModule<'_>],
+) -> Result<(WasiLegacyArtifact, crate::semantic_lowering::Report), Vec<Diagnostic>> {
+    compile_wasi_p2_with_modules_profile_and_lowering(source, registry, BuildProfile::Release)
+}
+pub fn compile_wasi_p2_with_modules_profile_and_lowering(
+    source: &str,
+    registry: &[crate::SourceModule<'_>],
+    profile: BuildProfile,
 ) -> Result<(WasiLegacyArtifact, crate::semantic_lowering::Report), Vec<Diagnostic>> {
     let mut report = crate::semantic_lowering::Report::default();
     let artifact = assemble(
@@ -594,6 +638,7 @@ pub fn compile_wasi_p2_with_modules_and_lowering(
         include_str!("../../runtime/wasi/p2/command.wat"),
         "WASI P2",
         verify_wasi_p2,
+        profile,
         Some(&mut report),
     )?;
     Ok((artifact, report))

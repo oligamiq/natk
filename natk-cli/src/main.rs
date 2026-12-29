@@ -3,10 +3,11 @@ mod project;
 use natk_core::{
     Artifact, BuildProfile, MAX_INPUT_BYTES, MAX_STORAGE_WORDS, OptimizationEvidence,
     OptimizationStatus, STANDARD_MODULES, SourceModule, Value, WasiLegacyArtifact, WasiP3Artifact,
-    compile_wasi_p1_with_modules, compile_wasi_p2_with_modules, compile_wasi_p3_with_modules,
-    compile_with_modules_and_profile, execute, execute_with_artifact_and_diagnostics,
-    execute_with_filesystem_permission, execute_with_input, execute_with_input_and_storage,
-    execute_with_storage, verify_artifact, verify_wasi_p1, verify_wasi_p2, verify_wasi_p3,
+    compile_wasi_p1_with_modules_and_profile, compile_wasi_p2_with_modules_and_profile,
+    compile_wasi_p3_with_modules_and_profile, compile_with_modules_and_profile, execute,
+    execute_with_artifact_and_diagnostics, execute_with_filesystem_permission, execute_with_input,
+    execute_with_input_and_storage, execute_with_storage, verify_artifact, verify_wasi_p1,
+    verify_wasi_p2, verify_wasi_p3,
 };
 use std::{
     env,
@@ -628,16 +629,13 @@ fn compile_sources(
     source: &str,
     registry: &[SourceModule<'_>],
 ) -> RunResult<Compiled> {
-    if opts.profile == BuildProfile::Debug && opts.target != Target::Core {
-        return Err(failure(format!(
-            "debug profile unsupported for {}; select release explicitly",
-            opts.target.name()
-        )));
-    }
     let compiled = match opts.target {
-        Target::P1 => compile_wasi_p1_with_modules(source, registry).map(Compiled::Legacy),
-        Target::P2 => compile_wasi_p2_with_modules(source, registry).map(Compiled::Legacy),
-        Target::P3 => compile_wasi_p3_with_modules(source, registry).map(Compiled::P3),
+        Target::P1 => compile_wasi_p1_with_modules_and_profile(source, registry, opts.profile)
+            .map(Compiled::Legacy),
+        Target::P2 => compile_wasi_p2_with_modules_and_profile(source, registry, opts.profile)
+            .map(Compiled::Legacy),
+        Target::P3 => compile_wasi_p3_with_modules_and_profile(source, registry, opts.profile)
+            .map(Compiled::P3),
         Target::Core => {
             compile_with_modules_and_profile(source, registry, opts.profile).map(Compiled::Core)
         }
@@ -649,12 +647,6 @@ fn compile_sources(
 fn expand(opts: Options) -> RunResult<i32> {
     with_sources(&opts, |source, registry| {
         if opts.expand_stage == ExpandStage::Lowered {
-            if opts.profile == BuildProfile::Debug && opts.target != Target::Core {
-                return Err(failure(format!(
-                    "debug profile unsupported for {}; select release explicitly",
-                    opts.target.name()
-                )));
-            }
             let (artifact, semantic) = match opts.target {
                 Target::Core => natk_core::compile_with_modules_profile_and_lowering(
                     source,
@@ -662,18 +654,24 @@ fn expand(opts: Options) -> RunResult<i32> {
                     opts.profile,
                 )
                 .map(|(a, r)| (Compiled::Core(a), r)),
-                Target::P1 => {
-                    natk_core::compile_wasi_p1_with_modules_and_lowering(source, registry)
-                        .map(|(a, r)| (Compiled::Legacy(a), r))
-                }
-                Target::P2 => {
-                    natk_core::compile_wasi_p2_with_modules_and_lowering(source, registry)
-                        .map(|(a, r)| (Compiled::Legacy(a), r))
-                }
-                Target::P3 => {
-                    natk_core::compile_wasi_p3_with_modules_and_lowering(source, registry)
-                        .map(|(a, r)| (Compiled::P3(a), r))
-                }
+                Target::P1 => natk_core::compile_wasi_p1_with_modules_profile_and_lowering(
+                    source,
+                    registry,
+                    opts.profile,
+                )
+                .map(|(a, r)| (Compiled::Legacy(a), r)),
+                Target::P2 => natk_core::compile_wasi_p2_with_modules_profile_and_lowering(
+                    source,
+                    registry,
+                    opts.profile,
+                )
+                .map(|(a, r)| (Compiled::Legacy(a), r)),
+                Target::P3 => natk_core::compile_wasi_p3_with_modules_profile_and_lowering(
+                    source,
+                    registry,
+                    opts.profile,
+                )
+                .map(|(a, r)| (Compiled::P3(a), r)),
             }
             .map_err(compile_error)?;
             report(artifact.optimization_report(), opts.report);

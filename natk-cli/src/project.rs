@@ -209,12 +209,6 @@ pub fn create(mode: Mode, mut args: impl Iterator<Item = OsString>) -> RunResult
     }
     let target = target.unwrap_or_default();
     let profile = profile.unwrap_or_default();
-    if profile == BuildProfile::Debug && target != Target::Core {
-        return Err(usage(format!(
-            "debug profile unsupported for {}; select release explicitly",
-            target.name()
-        )));
-    }
     let manifest = root.join("natk.toml");
     let src = root.join("src");
     let source = src.join("main.nk");
@@ -245,9 +239,10 @@ pub fn create(mode: Mode, mut args: impl Iterator<Item = OsString>) -> RunResult
     if create_src {
         fs::create_dir(&src).map_err(|e| failure(format!("Cannot create {src:?}: {e}")))?;
     }
-    // The stdlib stdout starter uses specialized release-only lowering.
-    // A debug project starts with executable ordinary Core source instead.
-    let starter = if profile == BuildProfile::Debug {
+    // Native Core Debug and WASI Debug have distinct supported lowering
+    // paths. The bounded terminal stdout starter is valid for every WASI
+    // profile; Core Debug uses its ordinary executable source.
+    let starter = if profile == BuildProfile::Debug && target == Target::Core {
         "fn main() -> u64 { return 20 + 22; }\n"
     } else {
         include_str!("../../examples/codes/hello-world.nk")
