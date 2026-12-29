@@ -190,12 +190,15 @@ natk build ordinary.nk --release  # ordinary.wasm
 natk run ordinary.nk --profile debug
 natk verify ordinary.nk --debug
 natk expand ordinary.nk --wat --debug
+natk expand ordinary.nk --stage lowered --debug
 natk new example --debug
 ```
 
 Debug preserves ordinary Core function bodies, call sites, arithmetic/control
 operations and local declarations that the release profile may fold, remove or
-compact. It does not relax overflow, bounds, ownership, or effect checks, nor
+compact, including ordinary finite/state match dispatch and loops. The lowered
+report uses the selected artifact profile. It does not relax overflow, bounds,
+ownership, or effect checks, nor
 grant runtime capabilities. Both modes verify their actual final artifact.
 An explicit required optimization can therefore fail under debug; expectations
 remain warnings. Debug does not currently emit names/DWARF or imply debugger

@@ -316,3 +316,74 @@ async fn main()->u64{
         );
     }
 }
+// Append natk-core/tests/build_profiles.rs after integrating Debug/Release and machine.
+#[test]
+fn debug_finite_match_keeps_real_dispatch_and_unchosen_trap() {
+    use natk_core::{BuildProfile, Value, compile_with_profile, execute};
+    use wasmparser::{Operator, Parser, Payload};
+    fn shape(bytes: &[u8]) -> (bool, bool) {
+        let mut branch = false;
+        let mut division = false;
+        for p in Parser::new(0).parse_all(bytes) {
+            if let Payload::CodeSectionEntry(b) = p.unwrap() {
+                for op in b.get_operators_reader().unwrap() {
+                    match op.unwrap() {
+                        Operator::If { .. } => branch = true,
+                        Operator::I64DivU => division = true,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        (branch, division)
+    }
+    let source = "fn main()->u64{return match 6{0..=4|6=>42,_=>1/0};}";
+    let debug = compile_with_profile(source, BuildProfile::Debug).unwrap();
+    let release = compile_with_profile(source, BuildProfile::Release).unwrap();
+    assert_eq!(shape(debug.wasm()), (true, true));
+    assert_eq!(shape(release.wasm()), (false, false));
+    for artifact in [&debug, &release] {
+        assert_eq!(execute(artifact, 100_000).unwrap(), Value::U64(42));
+    }
+    assert!(debug.wasm().len() > release.wasm().len());
+    // Known selected source ownership is a validity fact even in Debug.
+    let owner = "#[noncopy]enum O{A(u64)}fn consume(o:O)->u64{match o{O::A(n)=>{return n;},}}fn main()->u64{let o=O::A(42);return match 0{0=>consume(o),_=>7};}";
+    for profile in [BuildProfile::Debug, BuildProfile::Release] {
+        let a = compile_with_profile(owner, profile).unwrap();
+        assert_eq!(execute(&a, 100_000).unwrap(), Value::U64(42));
+    }
+}
+#[test]
+fn debug_state_match_keeps_real_loop_and_actual_final_proof() {
+    use natk_core::{
+        BuildProfile, STANDARD_MODULES, Value, compile_with_modules_profile_and_lowering,
+        compile_with_profile, execute,
+    };
+    use wasmparser::{Operator, Parser, Payload};
+    fn loop_exists(bytes: &[u8]) -> bool {
+        Parser::new(0).parse_all(bytes).any(|p| match p.unwrap() {
+            Payload::CodeSectionEntry(b) => b
+                .get_operators_reader()
+                .unwrap()
+                .into_iter()
+                .any(|o| matches!(o.unwrap(), Operator::Loop { .. })),
+            _ => false,
+        })
+    }
+    let src = "enum State{First,Body,Other}fn parse(state:State)->bool{return 'parse: match state{State::First=>{continue 'parse State::Body;},State::Body=>{break 'parse true;},State::Other=>{break 'parse true;},};}fn main()->u64{let mut s:State=State::First;if parse(s){return 42;}return 0;}";
+    let release = compile_with_profile(src, BuildProfile::Release).unwrap();
+    let debug = compile_with_profile(src, BuildProfile::Debug).unwrap();
+    assert!(!loop_exists(release.wasm()));
+    assert!(loop_exists(debug.wasm()));
+    for profile in [BuildProfile::Debug, BuildProfile::Release] {
+        let a = compile_with_profile(src, profile).unwrap();
+        let (b, report) =
+            compile_with_modules_profile_and_lowering(src, STANDARD_MODULES, profile).unwrap();
+        assert_eq!(a.wasm(), b.wasm());
+        assert!(report.to_string().contains("state_dispatch 'parse"));
+        assert_eq!(execute(&a, 100_000).unwrap(), Value::U64(42));
+    }
+    let required = src.replace("fn parse(", "#[require(branch)]fn parse(");
+    assert!(compile_with_profile(&required, BuildProfile::Release).is_ok());
+    assert!(compile_with_profile(&required, BuildProfile::Debug).is_err());
+}

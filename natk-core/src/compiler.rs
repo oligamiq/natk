@@ -2023,7 +2023,9 @@ impl<'src, 'sig> Body<'src, 'sig> {
         let local = self.fresh_local(input);
         self.store(local, input);
         let entry = self.scopes.clone();
-        if let Some(chosen) = chosen {
+        if self.profile.optimize()
+            && let Some(chosen) = chosen
+        {
             let mut selected_state = None;
             for (index, arm) in arms.iter().enumerate() {
                 self.scopes = entry.clone();
@@ -2054,7 +2056,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
                     | (ScalarType::Bool, Some(optimization::Constant::Bool(_)))
             )
         };
-        if segments.iter().all(|p| typed_pure(p.arm)) {
+        if self.profile.optimize() && segments.iter().all(|p| typed_pure(p.arm)) {
             for arm in arms {
                 self.scopes = entry.clone();
                 let first = self.code.len();
@@ -2100,13 +2102,15 @@ impl<'src, 'sig> Body<'src, 'sig> {
             self.push(I::End);
             // Static priority can make an arm unreachable. Its entire
             // source was checked; remove the unreachable code only now.
-            if live.contains(&index) {
+            let source_reachable =
+                chosen.map_or_else(|| live.contains(&index), |selected| selected == index);
+            if source_reachable {
                 if let Some(ref other) = reachable {
                     self.join_owners(other, &self.scopes, span)?;
                 } else {
                     reachable = Some(self.scopes.clone());
                 }
-            } else {
+            } else if self.profile.optimize() {
                 self.code.truncate(first);
                 self.origins.truncate(first);
             }
@@ -2290,7 +2294,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
         let entry = self.scopes.clone();
         let selected = initial.and_then(|i| terminal[i]);
         let direct = selected.is_some() || segments.iter().all(|p| terminal[p.arm].is_some());
-        if direct {
+        if self.profile.optimize() && direct {
             for arm in arms {
                 self.scopes = entry.clone();
                 let first = self.code.len();
@@ -2359,7 +2363,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
             }
             self.depth -= 1;
             self.push(I::End);
-            if !live.contains(&index) {
+            if !live.contains(&index) && self.profile.optimize() {
                 self.code.truncate(first);
                 self.origins.truncate(first);
             }
@@ -2941,8 +2945,7 @@ fn lower_function<'src, 'sig>(
     ready_functions: &'sig HashMap<&'src str, &'sig Function<'src>>,
     allow_closed_sync_calls: bool,
     fold_nominal_matches: bool,
-    semantic_report: bool,
-    profile: BuildProfile,
+    options: (bool, BuildProfile),
 ) -> CResult<(wasm_encoder::Function, optimization::Trace<'src>)> {
     let body = check_function_body(
         function,
@@ -2951,8 +2954,7 @@ fn lower_function<'src, 'sig>(
         ready_functions,
         allow_closed_sync_calls,
         fold_nominal_matches,
-        semantic_report,
-        profile,
+        options,
     )?;
     Ok(body.finish_traced())
 }
@@ -2964,9 +2966,9 @@ fn check_function_body<'src, 'sig>(
     ready_functions: &'sig HashMap<&'src str, &'sig Function<'src>>,
     allow_closed_sync_calls: bool,
     fold_nominal_matches: bool,
-    semantic_report: bool,
-    profile: BuildProfile,
+    options: (bool, BuildProfile),
 ) -> CResult<Body<'src, 'sig>> {
+    let (semantic_report, profile) = options;
     let sig = &signatures[function.name.value];
     let mut body = Body::new(signatures, enums, Some(sig.result));
     body.semantic_operations = semantic_report.then(Vec::new);
@@ -3347,8 +3349,7 @@ pub fn check_editor_parsed<'src>(
                         &functions,
                         true,
                         true,
-                        false,
-                        BuildProfile::Release,
+                        (false, BuildProfile::Release),
                     )?;
                 }
             }
@@ -3910,8 +3911,7 @@ fn lower(
                 &ready_functions,
                 imported == 0,
                 imported == 0 || has_codrive || has_typed_scope,
-                report.is_some(),
-                profile,
+                (report.is_some(), profile),
             )?;
             if let Some(report) = report.as_deref_mut() {
                 let sig = &sigs[function.name.value];

@@ -230,8 +230,7 @@ pub(super) fn prepare<'src>(
             &ready_functions,
             false,
             false,
-            false,
-            profile,
+            (false, profile),
         )?;
         // Pending stage bodies have a separate final-byte verifier. Until
         // helper traces are carried through that verifier, do not silently

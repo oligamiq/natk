@@ -4395,8 +4395,11 @@ The compiler API now exposes `BuildProfile::{Debug, Release}`,
 `compile_with_profile(source, profile)` and
 `compile_with_modules_and_profile(source, registry, profile)`. Existing
 `compile` and `compile_with_modules` retain the release pipeline and output
-bytes. These are policies for the emitted Natk program, independent of the
-Rust compiler executable's Cargo build mode.
+bytes. The observed typed report also accepts a profile through
+`compile_with_modules_profile_and_lowering(source, registry, profile)`;
+requesting that report never changes the emitted bytes. These are policies
+for the emitted Natk program, independent of the Rust compiler executable's
+Cargo build mode.
 
 Debug keeps ordinary Core physical functions, calls, emitted arithmetic,
 branches and local declarations instead of applying optional closed-value
@@ -4405,7 +4408,11 @@ interning. Both modes use the same type/owner checks, static semantic facts
 and checked failures. Final-byte optimization requirements are still enforced
 in debug, and retained/unknown expectations are reported honestly. No guest
 allocation, implicit capability, debug runtime, names or DWARF section is
-introduced. Debug can use more instructions/fuel than release.
+introduced. Debug can use more instructions/fuel than release. Ordinary
+finite matches retain their physical dispatch and source arms, and labeled
+state matches retain their physical loop rather than taking a proven terminal
+quotient. Source-known reachability still determines ownership validity, not
+the presence of dead physical code.
 
 Direct `pending_once`, sequential straight-line Pending continuations and
 named inline Pending continuations accept debug. Actual synchronous helper

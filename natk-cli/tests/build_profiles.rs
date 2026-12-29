@@ -180,3 +180,33 @@ fn default_paths_and_debug_scaffold_are_independent() {
     );
     assert!(!d.path().join("bad-target").exists());
 }
+
+#[test]
+fn lowered_report_uses_selected_profile_and_rejects_unsupported_target() {
+    let d = tempfile::tempdir().unwrap();
+    fs::write(
+        d.path().join("main.nk"),
+        "fn main()->u64{return match 6{0..=4|6=>42,_=>1/0};}",
+    )
+    .unwrap();
+    for profile in ["--debug", "--release"] {
+        let out = ok(command(
+            d.path(),
+            &["expand", "main.nk", "--stage", "lowered", profile],
+        ));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("finite_dispatch"));
+        assert_eq!(
+            ok(command(d.path(), &["run", "main.nk", profile])).stdout,
+            b"42\n"
+        );
+    }
+    fail(
+        command(
+            d.path(),
+            &[
+                "expand", "main.nk", "--stage", "lowered", "--debug", "--target", "wasi-p1",
+            ],
+        ),
+        "debug profile",
+    );
+}
