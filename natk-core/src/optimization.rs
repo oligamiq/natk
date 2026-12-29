@@ -400,6 +400,7 @@ pub(super) struct Request<'a> {
     pub(super) ids: Range<usize>,
 }
 pub(super) struct Trace<'a> {
+    pub(super) lowering: Option<Vec<crate::semantic_lowering::Operation>>,
     pub(super) ids: Vec<usize>,
     pub(super) checked: Vec<usize>,
     pub(super) bounds: Vec<usize>,

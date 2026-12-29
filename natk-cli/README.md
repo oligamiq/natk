@@ -142,3 +142,35 @@ standard WASI components). Both paths compile/verify the original source and
 preserve required-proof diagnostics; neither runs guest code nor writes files.
 The text renderer is linked into the CLI, with no external tool or runtime
 required.
+
+The semantic lowering stage is available via:
+
+```sh
+natk expand examples/codes/ownership.nk --stage lowered
+natk expand examples/codes/hello-file.nk --stage lowered --target wasi-p3
+```
+
+This is a structured diagnostic view of the actual checked lowering operations
+before final Wasm compaction. It is not a second semantics implementation,
+a source pretty-printer, a full control-flow IR dump, or a promise that each
+recorded checked operation survives optimization. Use `--stage wasm` for the
+actual emitted code.
+
+- Ordinary Core `&` and `&mut` of supported nonCopy enums/resources use the
+  owner value's existing typed lanes, plus extra return lanes after the normal
+  result. The caller restores returned owners in reverse stack order. These
+  are ownership roundtrips, not pointer creation or allocation.
+- Ordinary Core `?` uses the checked nominal Try contract, evaluates its
+  operand once, branches on its error tag, returns the complete residual with
+  the borrowed owner lanes, and transfers the success payload on the other
+  path. Return-owner records distinguish explicit, residual, and fallthrough
+  emit sites; a checked fallthrough may be unreachable and compacted away.
+- The bounded stdout/file effect backend records its checked Try contracts,
+  the actual acquisition destination, transfer byte count, and result tags
+  from the exact production plan used by Core and WASI P1/P2/P3. Host capability
+  acquisition and transfer remain runtime operations, not implicit grants.
+- Specialized Pending/Co-Drive graph and inline continuation lowerers do not
+  yet expose their full typed semantic operations here. The report explicitly
+  identifies missing specialized coverage; their final optimized Wasm remains
+  available. General pointer references, implicit memory allocation and
+  unsupported ownership forms are not enabled by this inspection feature.

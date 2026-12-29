@@ -835,3 +835,160 @@ fn expand_wat_prints_final_optimized_artifact_without_runtime() {
     );
     assert_eq!(fs::read_dir(d.path()).unwrap().count(), 1);
 }
+
+const ROUNDTRIP_TRY: &str = r#"
+#[noncopy] enum Counter { Count(u64) }
+#[try(Ok,Err)] enum Outcome { Ok(u64), Err(u64) }
+fn attempt(ok:bool)->Outcome {
+    if ok { return Outcome::Ok(1); } else { return Outcome::Err(7); }
+}
+fn update(c:&mut Counter, ok:bool)->Outcome {
+    let delta = attempt(ok)?;
+    c.payload = c.payload + delta;
+    return Outcome::Ok(c.payload);
+}
+fn read(c:&Counter)->u64 { return c.payload; }
+fn finish(c:Counter)->u64 { match c { Counter::Count(n)=>{return n;}, } }
+fn main()->u64 {
+    let mut c=Counter::Count(41);
+    match update(&mut c,false) { Outcome::Ok(n)=>{}, Outcome::Err(e)=>{}, }
+    match update(&mut c,true) { Outcome::Ok(n)=>{}, Outcome::Err(e)=>{}, }
+    let v=read(&c);
+    return v + finish(c);
+}
+"#;
+
+#[test]
+fn semantic_lowering_exposes_actual_owner_roundtrip_and_try_branches() {
+    let d = tempfile::tempdir().unwrap();
+    let file = source(d.path(), ROUNDTRIP_TRY);
+    let out = command(d.path())
+        .arg("expand")
+        .arg(&file)
+        .args(["--stage", "lowered"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lowered = String::from_utf8(out.stdout).unwrap();
+    for value in [
+        "Typed semantic lowering",
+        "function update",
+        "Counter [i64, i64]",
+        "loan_mut",
+        "loan_shared",
+        "call update",
+        "restore_owner",
+        "try_branch",
+        "success_tag=0",
+        "error_tag=1",
+        "return_residual",
+        "return_owner",
+        "edge=TryResidual",
+        "edge=Explicit",
+        "abi_params=[i64, i64, i32]",
+        "abi_results=[i64, i64, i64, i64]",
+        "result_offset=2",
+        "success_payload",
+        "Outcome [i64, i64]",
+    ] {
+        assert!(lowered.contains(value), "missing {value:?}: {lowered}");
+    }
+    assert_eq!(fs::read_dir(d.path()).unwrap().count(), 1);
+    ok(
+        &command(d.path()).arg("run").arg(&file).output().unwrap(),
+        b"84\n",
+    );
+    let invalid = source(
+        d.path(),
+        &ROUNDTRIP_TRY.replace("update(&mut c,false)", "update(&c,false)"),
+    );
+    fail(
+        &command(d.path())
+            .arg("expand")
+            .arg(invalid)
+            .args(["--stage", "lowered"])
+            .output()
+            .unwrap(),
+        "owner loan mode mismatch",
+    );
+}
+
+#[test]
+fn semantic_lowering_uses_real_effect_plan_for_file_try_and_await() {
+    let d = tempfile::tempdir().unwrap();
+    let file = source(d.path(), FILE);
+    for target in ["core-memoryless", "wasi-p1", "wasi-p2", "wasi-p3"] {
+        let out = command(d.path())
+            .arg("expand")
+            .arg(&file)
+            .args(["--stage", "lowered", "--target", target])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{target}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let report = String::from_utf8(out.stdout).unwrap();
+        for evidence in [
+            "effect_plan",
+            "file \"output.txt\"",
+            "try_branch",
+            "fallible=true",
+            "return_residual",
+            "transfer_owner",
+            "bytes=14",
+            "success_tag=0",
+            "error_tag=1",
+        ] {
+            assert!(
+                report.contains(evidence),
+                "{target}: missing {evidence}: {report}"
+            );
+        }
+    }
+    assert_eq!(fs::read_dir(d.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn semantic_lowering_rejects_incompatible_try_and_live_owner() {
+    let d = tempfile::tempdir().unwrap();
+    let invalid = r#"
+#[try(Ok,Err)] enum A { Ok(u64), Err(u64) }
+#[try(Ok,Err)] enum B { Ok(u64), Err(u64) }
+fn f()->A { return A::Err(7); }
+fn bad()->B { let v=f()?; return B::Ok(v); }
+fn main()->u64 { return 0; }
+"#;
+    let file = source(d.path(), invalid);
+    fail(
+        &command(d.path())
+            .arg("expand")
+            .arg(file)
+            .args(["--stage", "lowered"])
+            .output()
+            .unwrap(),
+        "incompatible Try residual",
+    );
+    let live = r#"
+#[noncopy] enum Owner { Value(u64) }
+#[try(Ok,Err)] enum Result { Ok(u64), Err(u64) }
+fn f()->Result { return Result::Err(7); }
+fn bad(o:Owner)->Result { let v=f()?; match o { Owner::Value(n)=>{return Result::Ok(n+v);}, } }
+fn main()->u64 {return 0;}
+"#;
+    let file = source(d.path(), live);
+    fail(
+        &command(d.path())
+            .arg("expand")
+            .arg(file)
+            .args(["--stage", "lowered"])
+            .output()
+            .unwrap(),
+        "live nonCopy owner",
+    );
+}

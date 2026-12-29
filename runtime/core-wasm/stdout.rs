@@ -23,8 +23,11 @@ fn io_error(kind: u64, written: usize) -> u64 {
     (kind << 32) | written as u64
 }
 
-pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>> {
-    stdout_effect::stdout_plan(module).map(|result| {
+pub(super) fn try_lower(
+    module: &crate::Module<'_>,
+    report: Option<&mut crate::semantic_lowering::Report>,
+) -> Option<CResult<Artifact>> {
+    stdout_effect::stdout_plan(module, report, "Core explicit-host").map(|result| {
         result.map(
             |StdoutPlan {
                  destination,

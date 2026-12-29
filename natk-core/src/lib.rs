@@ -6,6 +6,7 @@ pub mod codrive;
 mod compiler;
 mod lexer;
 mod modules;
+pub mod semantic_lowering;
 pub use modules::{STANDARD_MODULES, SourceModule, linked_ast_dump};
 mod parser;
 
@@ -14,9 +15,11 @@ pub use compiler::{
     Artifact, AsyncReport, DiagnosticRecord, EditorCheckCoverage, MAX_INPUT_BYTES,
     MAX_STORAGE_WORDS, OptimizationEvidence, OptimizationStatus, PublishedBytes,
     PublishedDiagnostics, ScalarType, Value, WasiLegacyArtifact, WasiP3Artifact, check_editor,
-    check_editor_parsed, compile, compile_wasi_p1, compile_wasi_p1_with_modules, compile_wasi_p2,
-    compile_wasi_p2_with_modules, compile_wasi_p3, compile_wasi_p3_with_modules,
-    compile_with_modules, execute, execute_with_artifact_and_diagnostics,
+    check_editor_parsed, compile, compile_wasi_p1, compile_wasi_p1_with_modules,
+    compile_wasi_p1_with_modules_and_lowering, compile_wasi_p2, compile_wasi_p2_with_modules,
+    compile_wasi_p2_with_modules_and_lowering, compile_wasi_p3, compile_wasi_p3_with_modules,
+    compile_wasi_p3_with_modules_and_lowering, compile_with_modules,
+    compile_with_modules_and_lowering, execute, execute_with_artifact_and_diagnostics,
     execute_with_artifact_output, execute_with_codrive_accountable_parent_events,
     execute_with_codrive_accountable_scope, execute_with_codrive_deadline_wakes,
     execute_with_codrive_op_wakes, execute_with_codrive_parent_events, execute_with_codrive_report,

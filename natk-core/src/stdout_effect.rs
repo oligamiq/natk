@@ -31,14 +31,18 @@ pub(super) struct StdoutPlan {
     pub(super) policy: TransferPolicy,
 }
 
-pub(super) fn stdout_plan(module: &crate::Module<'_>) -> Option<CResult<StdoutPlan>> {
+pub(super) fn stdout_plan(
+    module: &crate::Module<'_>,
+    report: Option<&mut crate::semantic_lowering::Report>,
+    target: &str,
+) -> Option<CResult<StdoutPlan>> {
     if let Some(span) = owned_product_declaration(module) {
         return Some(fail(
             span,
             "owned product unsupported by this WASI effect subset",
         ));
     }
-    plan(module)
+    plan(module, report, target)
 }
 
 pub(super) struct TransferPolicy {
@@ -86,6 +90,7 @@ struct Eval<'a> {
     destination: Option<Destination>,
     transfer: Option<([u8; 16], usize, TransferPolicy)>,
     depth: usize,
+    try_operations: Option<Vec<crate::semantic_lowering::EffectTry>>,
 }
 struct Frame<'a> {
     values: HashMap<&'a str, Option<Sym<'a>>>,
@@ -597,8 +602,19 @@ impl<'a> Eval<'a> {
                     span: e.span,
                     message: "? requires compatible return Try result".into(),
                 })?;
-                self.spec(ty, e.span)?;
-                self.spec(result, e.span)?;
+                let operand_spec = self.spec(ty, e.span)?;
+                let result_spec = self.spec(result, e.span)?;
+                if let Some(ops) = &mut self.try_operations {
+                    ops.push(crate::semantic_lowering::EffectTry {
+                        operand: operand_spec.name.to_owned(),
+                        result: result_spec.name.to_owned(),
+                        success_tag: operand_spec.ok,
+                        error_tag: operand_spec.err,
+                        result_error_tag: result_spec.err,
+                        payload: operand_spec.ok_type.map(str::to_owned),
+                        fallible,
+                    });
+                }
                 if fallible {
                     if frame.values.values().flatten().any(Sym::affine) {
                         return fail(e.span, "residual exit would abandon live owner");
@@ -633,7 +649,11 @@ impl<'a> Eval<'a> {
     }
 }
 
-pub(super) fn plan(module: &crate::Module<'_>) -> Option<CResult<StdoutPlan>> {
+pub(super) fn plan(
+    module: &crate::Module<'_>,
+    report: Option<&mut crate::semantic_lowering::Report>,
+    target: &str,
+) -> Option<CResult<StdoutPlan>> {
     if !module
         .items
         .iter()
@@ -651,6 +671,7 @@ pub(super) fn plan(module: &crate::Module<'_>) -> Option<CResult<StdoutPlan>> {
             destination: None,
             transfer: None,
             depth: 0,
+            try_operations: report.is_some().then(Vec::new),
         };
         let mut names = std::collections::HashSet::new();
         for item in &module.items {
@@ -711,10 +732,32 @@ pub(super) fn plan(module: &crate::Module<'_>) -> Option<CResult<StdoutPlan>> {
             span: main.body.span,
             message: "no explicit transfer operation".into(),
         })?;
+        let destination = evaluator
+            .destination
+            .expect("validated transfer requires acquisition");
+        if let Some(report) = report {
+            report.specialized_backend = true;
+            let destination_name = match destination {
+                Destination::Stdout => "stdout".to_owned(),
+                Destination::File { path, len } => format!(
+                    "file {:?}",
+                    std::str::from_utf8(&path[..len]).expect("validated UTF-8 filename")
+                ),
+            };
+            report.effect = Some(crate::semantic_lowering::EffectPlan {
+                target: target.to_owned(),
+                destination: destination_name,
+                bytes: len,
+                success_tag: spec.ok,
+                error_tag: spec.err,
+                tries: evaluator
+                    .try_operations
+                    .take()
+                    .expect("semantic report enabled"),
+            });
+        }
         Ok(StdoutPlan {
-            destination: evaluator
-                .destination
-                .expect("validated transfer requires acquisition"),
+            destination,
             bytes,
             len,
             ok: spec.ok,

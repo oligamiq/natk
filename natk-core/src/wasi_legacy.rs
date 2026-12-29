@@ -26,11 +26,12 @@ fn assemble(
     template: &str,
     target: &str,
     verify: fn(&[u8]) -> Result<(), String>,
+    report: Option<&mut crate::semantic_lowering::Report>,
 ) -> Result<WasiLegacyArtifact, Vec<Diagnostic>> {
     let span = (0..source.len()).into();
     let (plan, opaque) = crate::modules::with_linked(source, registry, |module| {
         let (effect, opaque) = optimization::effect_source(module).map_err(|e| vec![e])?;
-        stdout_effect::stdout_plan(&effect)
+        stdout_effect::stdout_plan(&effect,report,target)
         .unwrap_or_else(|| {
             fail(
                 span,
@@ -230,7 +231,23 @@ pub fn compile_wasi_p1_with_modules(
         include_str!("../../runtime/wasi/p1/command.wat"),
         "WASI P1",
         verify_wasi_p1,
+        None,
     )
+}
+pub fn compile_wasi_p1_with_modules_and_lowering(
+    source: &str,
+    registry: &[crate::SourceModule<'_>],
+) -> Result<(WasiLegacyArtifact, crate::semantic_lowering::Report), Vec<Diagnostic>> {
+    let mut report = crate::semantic_lowering::Report::default();
+    let artifact = assemble(
+        source,
+        registry,
+        include_str!("../../runtime/wasi/p1/command.wat"),
+        "WASI P1",
+        verify_wasi_p1,
+        Some(&mut report),
+    )?;
+    Ok((artifact, report))
 }
 pub fn verify_wasi_p1(bytes: &[u8]) -> Result<(), String> {
     use wasmparser::{Encoding, ExternalKind, Operator as O, Payload, TypeRef, ValType as V};
@@ -478,7 +495,23 @@ pub fn compile_wasi_p2_with_modules(
         include_str!("../../runtime/wasi/p2/command.wat"),
         "WASI P2",
         verify_wasi_p2,
+        None,
     )
+}
+pub fn compile_wasi_p2_with_modules_and_lowering(
+    source: &str,
+    registry: &[crate::SourceModule<'_>],
+) -> Result<(WasiLegacyArtifact, crate::semantic_lowering::Report), Vec<Diagnostic>> {
+    let mut report = crate::semantic_lowering::Report::default();
+    let artifact = assemble(
+        source,
+        registry,
+        include_str!("../../runtime/wasi/p2/command.wat"),
+        "WASI P2",
+        verify_wasi_p2,
+        Some(&mut report),
+    )?;
+    Ok((artifact, report))
 }
 pub fn verify_wasi_p2(bytes: &[u8]) -> Result<(), String> {
     use wasmparser::{

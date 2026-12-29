@@ -115,7 +115,7 @@ const EXPAND_HELP: &str = "Inspect the actual linked syntax tree or final optimi
 Usage: natk expand <source.nk> [options]
 
 Options:
-  --stage <stage>                ast (default, linked AST) or wasm (final WAT)
+  --stage <stage>                ast (default), lowered (typed operations), or wasm (final WAT)
   --wat                          Alias for --stage wasm
   --target <target>              core-memoryless (default), wasi-p1, wasi-p2, wasi-p3
   --module <path> <file.nk>      Explicit source module (repeatable)
@@ -202,12 +202,18 @@ fn failure(message: impl Into<String>) -> Failure {
     (1, message.into(), false)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExpandStage {
+    Ast,
+    Lowered,
+    Wasm,
+}
 struct Options {
     source: PathBuf,
     target: Target,
     dir: Option<PathBuf>,
     permission_strict: bool,
-    expand_wasm: bool,
+    expand_stage: ExpandStage,
     modules: Vec<(String, PathBuf)>,
     report: bool,
     fuel: Option<u64>,
@@ -259,7 +265,7 @@ fn parse(args: impl Iterator<Item = OsString>, mode: Mode) -> RunResult<Options>
         target: Target::Core,
         dir: None,
         permission_strict,
-        expand_wasm: false,
+        expand_stage: ExpandStage::Ast,
         modules: Vec::new(),
         report: false,
         fuel: None,
@@ -270,19 +276,22 @@ fn parse(args: impl Iterator<Item = OsString>, mode: Mode) -> RunResult<Options>
     };
     let mut target = None;
     let mut policy = None;
-    let mut expand_wasm = None;
+    let mut expand_stage = None;
     while let Some(flag) = args.next() {
         let f = flag.to_str().ok_or_else(|| usage("option must be UTF-8"))?;
         match f {
             "--stage" if mode == Mode::Expand => {
-                let wasm = match value(&mut args, f)?.to_str() {
-                    Some("ast") => false,
-                    Some("wasm") => true,
-                    _ => return Err(usage("expand stage must be ast or wasm")),
+                let stage = match value(&mut args, f)?.to_str() {
+                    Some("ast") => ExpandStage::Ast,
+                    Some("lowered") => ExpandStage::Lowered,
+                    Some("wasm") => ExpandStage::Wasm,
+                    _ => return Err(usage("expand stage must be ast, lowered or wasm")),
                 };
-                set_once(&mut expand_wasm, wasm, "--stage")?;
+                set_once(&mut expand_stage, stage, "--stage")?;
             }
-            "--wat" if mode == Mode::Expand => set_once(&mut expand_wasm, true, "--stage")?,
+            "--wat" if mode == Mode::Expand => {
+                set_once(&mut expand_stage, ExpandStage::Wasm, "--stage")?
+            }
             "-o" | "--output" if mode == Mode::Build => {
                 set_once(&mut opts.emit, value(&mut args, f)?.into(), "--output")?;
             }
@@ -363,7 +372,7 @@ fn parse(args: impl Iterator<Item = OsString>, mode: Mode) -> RunResult<Options>
     }
     opts.target = target.unwrap_or(default_target);
     opts.permission_strict = policy.unwrap_or(opts.permission_strict);
-    opts.expand_wasm = expand_wasm.unwrap_or_default();
+    opts.expand_stage = expand_stage.unwrap_or(ExpandStage::Ast);
     if mode == Mode::Build {
         let output = opts
             .emit
@@ -577,8 +586,30 @@ fn compile_sources(
 }
 fn expand(opts: Options) -> RunResult<i32> {
     with_sources(&opts, |source, registry| {
+        if opts.expand_stage == ExpandStage::Lowered {
+            let (artifact, semantic) = match opts.target {
+                Target::Core => natk_core::compile_with_modules_and_lowering(source, registry)
+                    .map(|(a, r)| (Compiled::Core(a), r)),
+                Target::P1 => {
+                    natk_core::compile_wasi_p1_with_modules_and_lowering(source, registry)
+                        .map(|(a, r)| (Compiled::Legacy(a), r))
+                }
+                Target::P2 => {
+                    natk_core::compile_wasi_p2_with_modules_and_lowering(source, registry)
+                        .map(|(a, r)| (Compiled::Legacy(a), r))
+                }
+                Target::P3 => {
+                    natk_core::compile_wasi_p3_with_modules_and_lowering(source, registry)
+                        .map(|(a, r)| (Compiled::P3(a), r))
+                }
+            }
+            .map_err(compile_error)?;
+            report(artifact.optimization_report(), opts.report);
+            print!("{semantic}");
+            return Ok(0);
+        }
         let artifact = compile_sources(&opts, source, registry)?;
-        if opts.expand_wasm {
+        if opts.expand_stage == ExpandStage::Wasm {
             let wat = wasmprinter::print_bytes(artifact.wasm())
                 .map_err(|e| failure(format!("Cannot print final Wasm: {e}")))?;
             print!("{wat}");

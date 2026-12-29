@@ -52,10 +52,14 @@ pub use host_async::AsyncReport;
 #[path = "wasi_legacy.rs"]
 mod wasi_legacy;
 pub use wasi_legacy::{
-    WasiLegacyArtifact, compile_wasi_p1, compile_wasi_p1_with_modules, compile_wasi_p2,
-    compile_wasi_p2_with_modules, verify_wasi_p1, verify_wasi_p2,
+    WasiLegacyArtifact, compile_wasi_p1, compile_wasi_p1_with_modules,
+    compile_wasi_p1_with_modules_and_lowering, compile_wasi_p2, compile_wasi_p2_with_modules,
+    compile_wasi_p2_with_modules_and_lowering, verify_wasi_p1, verify_wasi_p2,
 };
-pub use wasi_p3::{WasiP3Artifact, compile_wasi_p3, compile_wasi_p3_with_modules, verify_wasi_p3};
+pub use wasi_p3::{
+    WasiP3Artifact, compile_wasi_p3, compile_wasi_p3_with_modules,
+    compile_wasi_p3_with_modules_and_lowering, verify_wasi_p3,
+};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HostKind {
     Pure,
@@ -629,6 +633,28 @@ struct Signature {
     refs: Vec<Option<bool>>,
     result: ScalarType,
 }
+impl Signature {
+    fn abi_parameters(&self) -> Vec<ValType> {
+        self.parameters
+            .iter()
+            .flat_map(|ty| ty.layout().iter().copied())
+            .collect()
+    }
+    fn abi_results(&self) -> Vec<ValType> {
+        self.result
+            .layout()
+            .iter()
+            .copied()
+            .chain(
+                self.parameters
+                    .iter()
+                    .zip(&self.refs)
+                    .filter(|(_, mode)| mode.is_some())
+                    .flat_map(|(ty, _)| ty.layout().iter().copied()),
+            )
+            .collect()
+    }
+}
 #[derive(Debug, Clone, Copy)]
 struct Binding {
     index: u32,
@@ -638,6 +664,39 @@ struct Binding {
     // Product resource-field moves are tracked independently of whole-value moves.
     moved_fields: u16,
     borrowed: Option<bool>,
+}
+/// Checked owner transfer: the same typed local lanes enter a call and
+/// are restored from its extra return lanes. No address is created.
+struct OwnerRoundtrip<'src> {
+    name: &'src str,
+    binding: Binding,
+    mutable: bool,
+}
+/// A checked nominal Try branch. It consumes the complete enum once, then
+/// returns its residual or transfers the active success payload.
+struct TryBranch {
+    enum_ty: ScalarType,
+    success: usize,
+    error: usize,
+    payload: ScalarType,
+}
+fn value_shape(ty: ScalarType, enums: &[EnumDef<'_>]) -> crate::semantic_lowering::ValueShape {
+    let nominal = match ty {
+        ScalarType::Resource(id)
+        | ScalarType::Enum(id)
+        | ScalarType::EnumWide { id, .. }
+        | ScalarType::Product { id, .. } => enums[id as usize].name.to_owned(),
+        ScalarType::U64 => "u64".into(),
+        ScalarType::Bool => "bool".into(),
+        ScalarType::Str16 => "str16".into(),
+        ScalarType::Unit => "unit".into(),
+    };
+    let lanes = ty
+        .layout()
+        .iter()
+        .map(|lane| format!("{lane:?}").to_ascii_lowercase())
+        .collect();
+    crate::semantic_lowering::ValueShape { nominal, lanes }
 }
 fn ungroup<'a, 'src>(mut expr: &'a Spanned<Expr<'src>>) -> &'a Spanned<Expr<'src>> {
     while let Expr::Group(inner) = &expr.value {
@@ -678,6 +737,7 @@ struct Body<'src, 'sig> {
     locals: Vec<ValType>,
     params: u32,
     returned_owners: Vec<(u32, ScalarType)>,
+    semantic_operations: Option<Vec<crate::semantic_lowering::Operation>>,
     // By-value nonCopy operands already evaluated but not yet transferred
     // to a callee. Lexical moved=true is insufficient before actual Call.
     // Keep this separate from borrowed owner roundtrip transfers.
@@ -723,6 +783,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
             locals: Vec::new(),
             params: 0,
             returned_owners: Vec::new(),
+            semantic_operations: None,
             active_owned_args: 0,
             active_task_args: 0,
             active_transfers: 0,
@@ -930,9 +991,73 @@ impl<'src, 'sig> Body<'src, 'sig> {
         }
         Ok(())
     }
-    fn append_owners(&mut self) {
+    fn owner_lane(&self, index: u32, ty: ScalarType) -> crate::semantic_lowering::OwnerLane {
+        crate::semantic_lowering::OwnerLane {
+            local: index,
+            value: value_shape(ty, self.enums),
+        }
+    }
+    fn record(&mut self, op: impl FnOnce(&Self) -> crate::semantic_lowering::Operation) {
+        if self.semantic_operations.is_some() {
+            let op = op(self);
+            self.semantic_operations
+                .as_mut()
+                .expect("report enabled")
+                .push(op);
+        }
+    }
+    fn append_owners(&mut self, edge: crate::semantic_lowering::ReturnEdge) {
         for (i, ty) in self.returned_owners.clone() {
+            self.record(|this| crate::semantic_lowering::Operation::ReturnOwner {
+                owner: this.owner_lane(i, ty),
+                edge,
+            });
             self.load(i, ty);
+        }
+    }
+    fn transfer_owner(&mut self, owner: &OwnerRoundtrip<'src>) {
+        let b = owner.binding;
+        self.record(|this| crate::semantic_lowering::Operation::Loan {
+            owner: this.owner_lane(b.index, b.ty),
+            name: owner.name.to_owned(),
+            mutable: owner.mutable,
+        });
+        self.load(b.index, b.ty);
+        self.set_moved(owner.name, true);
+        self.active_transfers += 1;
+    }
+    fn restore_owner(&mut self, owner: OwnerRoundtrip<'src>) {
+        let b = owner.binding;
+        self.record(|this| crate::semantic_lowering::Operation::RestoreOwner {
+            owner: this.owner_lane(b.index, b.ty),
+            name: owner.name.to_owned(),
+        });
+        self.store(b.index, b.ty);
+        self.set_moved(owner.name, false);
+        self.active_transfers -= 1;
+    }
+    fn emit_try_branch(&mut self, branch: TryBranch) {
+        use crate::semantic_lowering::Operation;
+        let local = self.fresh_local(branch.enum_ty);
+        self.record(|this| Operation::TryBranch {
+            residual: value_shape(branch.enum_ty, this.enums),
+            local,
+            success_tag: branch.success,
+            error_tag: branch.error,
+        });
+        self.store(local, branch.enum_ty);
+        self.push(I::LocalGet(local));
+        self.push(I::I64Const(branch.error as i64));
+        self.push(I::I64Eq);
+        self.push(I::If(BlockType::Empty));
+        self.record(|this| Operation::ReturnResidual(value_shape(branch.enum_ty, this.enums)));
+        self.load(local, branch.enum_ty);
+        self.append_owners(crate::semantic_lowering::ReturnEdge::TryResidual);
+        self.push(I::Return);
+        self.push(I::End);
+        self.record(|this| Operation::SuccessPayload(value_shape(branch.payload, this.enums)));
+        if branch.payload != ScalarType::Unit {
+            self.load(local + 1, branch.payload);
         }
     }
     fn set_moved(&mut self, name: &str, moved: bool) {
@@ -1501,7 +1626,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 }
             }
             Expr::Try(operand) => {
-                let (enum_ty, _, error, payload) = self.try_info(operand)?;
+                let (enum_ty, success, error, payload) = self.try_info(operand)?;
                 require_type(node.span, ty, payload)?;
                 // Evaluate and consume the exact typed enum once. Its
                 // owned payload remains here, not in the lexical moved
@@ -1524,28 +1649,12 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 if self.active_transfers != 0 {
                     return fail(node.span, "? cannot abandon a transferred owner");
                 }
-                let local = self.fresh_local(enum_ty);
-                self.store(local, enum_ty);
-                self.push(I::LocalGet(local));
-                self.push(I::I64Const(error as i64));
-                self.push(I::I64Eq);
-                self.push(I::If(BlockType::Empty));
-                // Returned residual is the complete nominal tuple, tag,
-                // exact owner payload and any layout padding. The caller
-                // owns it; borrowed parameters roundtrip as on ordinary
-                // return. No cancellation or terminal acknowledgement is
-                // fabricated here. The physical early Return terminates
-                // this path before the success payload is loaded.
-                self.load(local, enum_ty);
-                self.append_owners();
-                self.push(I::Return);
-                self.push(I::End);
-                // On success, transfer precisely the active payload's
-                // typed lanes; any surrounding success expression/let/
-                // call performs its normal nonCopy owner accounting.
-                if payload != ScalarType::Unit {
-                    self.load(local + 1, payload);
-                }
+                self.emit_try_branch(TryBranch {
+                    enum_ty,
+                    success,
+                    error,
+                    payload,
+                });
             }
             Expr::Group(inner) => {
                 self.expr(inner, Some(ty))?;
@@ -1603,10 +1712,13 @@ impl<'src, 'sig> Body<'src, 'sig> {
                         if *mutable && !b.mutable {
                             return fail(arg.span, "mutable transfer requires mutable owner");
                         }
-                        self.load(b.index, b.ty);
-                        self.set_moved(name, true);
-                        self.active_transfers += 1;
-                        returned.push((name, b));
+                        let owner = OwnerRoundtrip {
+                            name,
+                            binding: b,
+                            mutable: *mutable,
+                        };
+                        self.transfer_owner(&owner);
+                        returned.push(owner);
                     } else {
                         self.expr(arg, Some(*arg_ty))?;
                         if self.noncopy(*arg_ty) {
@@ -1617,13 +1729,20 @@ impl<'src, 'sig> Body<'src, 'sig> {
                         }
                     }
                 }
+                self.record(|this| crate::semantic_lowering::Operation::Call {
+                    name: this
+                        .signatures
+                        .iter()
+                        .find(|(_, entry)| entry.index == sig.index)
+                        .map(|(name, _)| (*name).to_owned())
+                        .expect("validated signature"),
+                    index: sig.index,
+                });
                 self.push(I::Call(sig.index));
                 self.active_owned_args = outer_owned_args;
                 self.active_task_args = outer_task_args;
-                for (name, b) in returned.into_iter().rev() {
-                    self.store(b.index, b.ty);
-                    self.set_moved(name, false);
-                    self.active_transfers -= 1;
+                for owner in returned.into_iter().rev() {
+                    self.restore_owner(owner);
                 }
             }
             Expr::Unary {
@@ -1965,7 +2084,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
                     require_type(span, ScalarType::Unit, expected)?;
                 }
                 self.no_live_owned(span)?;
-                self.append_owners();
+                self.append_owners(crate::semantic_lowering::ReturnEdge::Explicit);
                 self.push(I::Return);
                 return Ok(true);
             }
@@ -2241,6 +2360,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
         (
             func,
             optimization::Trace {
+                lowering: self.semantic_operations,
                 ids: self.origins,
                 checked: self.checked,
                 bounds: self.bounds,
@@ -2256,6 +2376,7 @@ fn lower_function<'src, 'sig>(
     ready_functions: &'sig HashMap<&'src str, &'sig Function<'src>>,
     allow_closed_sync_calls: bool,
     fold_nominal_matches: bool,
+    semantic_report: bool,
 ) -> CResult<(wasm_encoder::Function, optimization::Trace<'src>)> {
     let body = check_function_body(
         function,
@@ -2264,6 +2385,7 @@ fn lower_function<'src, 'sig>(
         ready_functions,
         allow_closed_sync_calls,
         fold_nominal_matches,
+        semantic_report,
     )?;
     Ok(body.finish_traced())
 }
@@ -2275,9 +2397,11 @@ fn check_function_body<'src, 'sig>(
     ready_functions: &'sig HashMap<&'src str, &'sig Function<'src>>,
     allow_closed_sync_calls: bool,
     fold_nominal_matches: bool,
+    semantic_report: bool,
 ) -> CResult<Body<'src, 'sig>> {
     let sig = &signatures[function.name.value];
     let mut body = Body::new(signatures, enums, Some(sig.result));
+    body.semantic_operations = semantic_report.then(Vec::new);
     body.folded_scalars = Some(HashMap::new());
     body.folded_nominals = fold_nominal_matches.then(HashMap::new);
     body.is_async = function.is_async;
@@ -2314,7 +2438,7 @@ fn check_function_body<'src, 'sig>(
         );
     }
     body.no_live_owned(function.body.span)?;
-    body.append_owners();
+    body.append_owners(crate::semantic_lowering::ReturnEdge::Fallthrough);
     body.assertions.extend(optimization::requests(
         &function.attributes,
         0..body.next_origin,
@@ -2647,7 +2771,7 @@ pub fn check_editor_parsed<'src>(
             }
             for item in &module.items {
                 if let Item::Function(f) = &item.value {
-                    check_function_body(f, &signatures, &enums, &functions, true, true)?;
+                    check_function_body(f, &signatures, &enums, &functions, true, true, false)?;
                 }
             }
             Ok(())
@@ -2672,7 +2796,11 @@ pub fn check_editor_parsed<'src>(
         result
     }
 }
-fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
+fn lower(
+    module: &crate::Module<'_>,
+    module_span: Span,
+    mut report: Option<&mut crate::semantic_lowering::Report>,
+) -> CResult<Artifact> {
     let mut enums = collect_nominal_layouts(module)?;
     let mut sigs = HashMap::new();
     let mut types = TypeSection::new();
@@ -3110,24 +3238,7 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
             refs,
             result,
         };
-        types.ty().function(
-            sig.parameters
-                .iter()
-                .flat_map(|p| p.layout().iter().copied())
-                .collect::<Vec<_>>(),
-            sig.result
-                .layout()
-                .iter()
-                .copied()
-                .chain(
-                    sig.parameters
-                        .iter()
-                        .zip(&sig.refs)
-                        .filter(|(_, m)| m.is_some())
-                        .flat_map(|(t, _)| t.layout().iter().copied()),
-                )
-                .collect::<Vec<_>>(),
-        );
+        types.ty().function(sig.abi_parameters(), sig.abi_results());
         let abi = if typed_scope_primitive(primitive) {
             host_codrive::SCOPE_TYPED_ABI
         } else if host_codrive::TASK_NAMES.contains(&primitive) {
@@ -3190,24 +3301,7 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
         if f.name.value == "main" && !sig.parameters.is_empty() {
             return fail(f.name.span, "main must have no parameters");
         }
-        types.ty().function(
-            sig.parameters
-                .iter()
-                .flat_map(|p| p.layout().iter().copied())
-                .collect::<Vec<_>>(),
-            sig.result
-                .layout()
-                .iter()
-                .copied()
-                .chain(
-                    sig.parameters
-                        .iter()
-                        .zip(&sig.refs)
-                        .filter(|(_, m)| m.is_some())
-                        .flat_map(|(t, _)| t.layout().iter().copied()),
-                )
-                .collect::<Vec<_>>(),
-        );
+        types.ty().function(sig.abi_parameters(), sig.abi_results());
         funcs.function(index);
         sigs.insert(f.name.value, sig);
     }
@@ -3230,19 +3324,60 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
             {
                 continue;
             }
-            let (body, trace) = lower_function(
+            let (body, mut trace) = lower_function(
                 function,
                 &sigs,
                 &enums,
                 &ready_functions,
                 imported == 0,
                 imported == 0 || has_codrive || has_typed_scope,
+                report.is_some(),
             )?;
+            if let Some(report) = report.as_deref_mut() {
+                let sig = &sigs[function.name.value];
+                let mut local = 0;
+                let parameters = function
+                    .parameters
+                    .iter()
+                    .zip(&sig.parameters)
+                    .zip(&sig.refs)
+                    .map(|((param, ty), loan)| {
+                        let p = crate::semantic_lowering::Parameter {
+                            name: param.value.name.value.to_owned(),
+                            value: value_shape(*ty, &enums),
+                            local,
+                            loan: *loan,
+                        };
+                        local += ty.layout().len() as u32;
+                        p
+                    })
+                    .collect();
+                report.functions.push(crate::semantic_lowering::Function {
+                    name: function.name.value.to_owned(),
+                    index: sig.index,
+                    parameters,
+                    result: value_shape(sig.result, &enums),
+                    abi_parameters: sig
+                        .abi_parameters()
+                        .iter()
+                        .map(|lane| format!("{lane:?}").to_ascii_lowercase())
+                        .collect(),
+                    abi_results: sig
+                        .abi_results()
+                        .iter()
+                        .map(|lane| format!("{lane:?}").to_ascii_lowercase())
+                        .collect(),
+                    operations: trace.lowering.take().expect("semantic report enabled"),
+                });
+            }
             code.function(&body);
             traces.push((function.name.value, trace));
         }
     }
     if let Some(authority) = async_codrive_authority {
+        if let Some(report) = report.as_deref_mut() {
+            report.specialized_backend = true;
+        }
         let mut mains = module.items.iter().filter_map(|i| match &i.value {
             Item::Function(f) if f.name.value == "main" => Some(f),
             _ => None,
@@ -3486,8 +3621,19 @@ pub fn compile_with_modules(
     registry: &[crate::SourceModule<'_>],
 ) -> Result<Artifact, Vec<Diagnostic>> {
     crate::modules::with_linked(source, registry, |module| {
-        compile_module(module, source.len())
+        compile_module(module, source.len(), None)
     })
+}
+/// Compile using the production path and capture checked semantic operations.
+pub fn compile_with_modules_and_lowering(
+    source: &str,
+    registry: &[crate::SourceModule<'_>],
+) -> Result<(Artifact, crate::semantic_lowering::Report), Vec<Diagnostic>> {
+    let mut report = crate::semantic_lowering::Report::default();
+    let artifact = crate::modules::with_linked(source, registry, |module| {
+        compile_module(module, source.len(), Some(&mut report))
+    })?;
+    Ok((artifact, report))
 }
 fn owned_product_declaration(module: &crate::Module<'_>) -> Option<Span> {
     module.items.iter().find_map(|item| match &item.value {
@@ -3505,6 +3651,7 @@ fn owned_product_declaration(module: &crate::Module<'_>) -> Option<Span> {
 fn compile_module(
     module: &crate::Module<'_>,
     source_len: usize,
+    mut report: Option<&mut crate::semantic_lowering::Report>,
 ) -> Result<Artifact, Vec<Diagnostic>> {
     // Only the bounded effect lowerers lack scope provenance; their
     // annotations must become explicit Unknown reports, never disappear.
@@ -3562,10 +3709,15 @@ fn compile_module(
             if input_mode || owned_product.is_some() {
                 None
             } else {
-                host_stdout::try_lower(&effect_module)
+                host_stdout::try_lower(&effect_module, report.as_deref_mut())
             }
         }) {
-        Some(x) => x,
+        Some(x) => {
+            if let Some(report) = report.as_deref_mut() {
+                report.specialized_backend = true;
+            }
+            x
+        }
         None => lower(
             if codrive_await_mode {
                 &effect_module
@@ -3573,6 +3725,7 @@ fn compile_module(
                 module
             },
             (0..source_len).into(),
+            report,
         ),
     }
     .map_err(|e| vec![e])?;

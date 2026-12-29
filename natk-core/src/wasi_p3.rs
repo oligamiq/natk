@@ -28,10 +28,25 @@ pub fn compile_wasi_p3_with_modules(
     source: &str,
     registry: &[crate::SourceModule<'_>],
 ) -> Result<WasiP3Artifact, Vec<Diagnostic>> {
+    compile_wasi_p3_impl(source, registry, None)
+}
+pub fn compile_wasi_p3_with_modules_and_lowering(
+    source: &str,
+    registry: &[crate::SourceModule<'_>],
+) -> Result<(WasiP3Artifact, crate::semantic_lowering::Report), Vec<Diagnostic>> {
+    let mut report = crate::semantic_lowering::Report::default();
+    let artifact = compile_wasi_p3_impl(source, registry, Some(&mut report))?;
+    Ok((artifact, report))
+}
+fn compile_wasi_p3_impl(
+    source: &str,
+    registry: &[crate::SourceModule<'_>],
+    report: Option<&mut crate::semantic_lowering::Report>,
+) -> Result<WasiP3Artifact, Vec<Diagnostic>> {
     let span = (0..source.len()).into();
     let (plan, opaque) = crate::modules::with_linked(source, registry, |module| {
         let (effect, opaque) = optimization::effect_source(module).map_err(|e| vec![e])?;
-        stdout_effect::stdout_plan(&effect)
+        stdout_effect::stdout_plan(&effect, report, "WASI P3")
             .unwrap_or_else(|| {
                 fail(
                     span,
