@@ -154,6 +154,7 @@ enum HostGraphMode {
     TaskJoin,
     TaskParentJoin,
     TaskSetParent,
+    ScopeParent,
 }
 impl HostGraphMode {
     fn from_source(marker: &str) -> Option<Self> {
@@ -164,6 +165,7 @@ impl HostGraphMode {
             "task_wait_join_async" => Some(Self::TaskJoin),
             "task_wait_join_parent_async" => Some(Self::TaskParentJoin),
             "task_wait_set_parent_async" => Some(Self::TaskSetParent),
+            "scoped_scope_wait_parent_async" => Some(Self::ScopeParent),
             _ => None,
         }
     }
@@ -175,6 +177,7 @@ impl HostGraphMode {
             host_codrive::TASK_GRAPH_ABI => Some(Self::TaskJoin),
             host_codrive::TASK_PARENT_GRAPH_ABI => Some(Self::TaskParentJoin),
             host_codrive::TASK_SET_PARENT_GRAPH_ABI => Some(Self::TaskSetParent),
+            host_codrive::SCOPE_TYPED_PARENT_GRAPH_ABI => Some(Self::ScopeParent),
             _ => None,
         }
     }
@@ -186,6 +189,7 @@ impl HostGraphMode {
             Self::TaskJoin => "task_wait_join_async",
             Self::TaskParentJoin => "task_wait_join_parent_async",
             Self::TaskSetParent => "task_wait_set_parent_async",
+            Self::ScopeParent => "scoped_scope_wait_parent_async",
         }
     }
     fn abi(self) -> &'static str {
@@ -196,12 +200,24 @@ impl HostGraphMode {
             Self::TaskJoin => host_codrive::TASK_GRAPH_ABI,
             Self::TaskParentJoin => host_codrive::TASK_PARENT_GRAPH_ABI,
             Self::TaskSetParent => host_codrive::TASK_SET_PARENT_GRAPH_ABI,
+            Self::ScopeParent => host_codrive::SCOPE_TYPED_PARENT_GRAPH_ABI,
+        }
+    }
+    fn source_abi(self) -> &'static str {
+        if self == Self::ScopeParent {
+            host_codrive::SCOPE_TYPED_ABI
+        } else {
+            CODRIVE_ABI
         }
     }
     fn reason(self) -> bool {
         matches!(
             self,
-            Self::Parent | Self::Deadline | Self::TaskParentJoin | Self::TaskSetParent
+            Self::Parent
+                | Self::Deadline
+                | Self::TaskParentJoin
+                | Self::TaskSetParent
+                | Self::ScopeParent
         )
     }
     fn prefix(self) -> usize {
@@ -225,13 +241,14 @@ impl HostGraphMode {
 fn codrive_primitive(name: &str) -> bool {
     CODRIVE_NAMES.contains(&name)
         || host_codrive::TASK_NAMES.contains(&name)
-        || HostGraphMode::from_source(name).is_some()
+        || HostGraphMode::from_source(name).is_some_and(|mode| mode != HostGraphMode::ScopeParent)
 }
 
 #[path = "host_scope_contract.rs"]
 mod host_scope_contract;
 fn typed_scope_primitive(name: &str) -> bool {
     host_codrive::SCOPE_TYPED_NAMES.contains(&name)
+        || HostGraphMode::from_source(name) == Some(HostGraphMode::ScopeParent)
 }
 fn any_codrive_primitive(name: &str) -> bool {
     codrive_primitive(name) || typed_scope_primitive(name)
@@ -2648,7 +2665,8 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
         }
     }
     if has_typed_scope {
-        if names.len() != host_codrive::SCOPE_TYPED_NAMES.len()
+        let scope_parent = graph_mode == HostGraphMode::ScopeParent;
+        if names.len() != host_codrive::SCOPE_TYPED_NAMES.len() + usize::from(scope_parent)
             || !names.iter().all(|name| typed_scope_primitive(name))
             || has_codrive
             || has_task
@@ -2656,14 +2674,19 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
             || has_storage
             || has_output
             || has_diagnostics
-            || module
-                .items
-                .iter()
-                .any(|item| matches!(&item.value, Item::Function(f) if f.is_async))
+            || (!scope_parent
+                && module
+                    .items
+                    .iter()
+                    .any(|item| matches!(&item.value, Item::Function(f) if f.is_async)))
         {
             return fail(
                 module_span,
-                "incomplete/mixed typed accountable scope capability; synchronous source only",
+                if scope_parent {
+                    "incomplete/mixed typed accountable scope capability; one explicit protected scope authority only"
+                } else {
+                    "incomplete/mixed typed accountable scope capability; synchronous source only"
+                },
             );
         }
         scope_roles.complete(module_span)?;
@@ -3368,9 +3391,9 @@ fn compile_module(
     let codrive_mode=module.items.iter().any(|i|matches!(&i.value,Item::Host(h) if h.attributes.iter().any(|a|a.value.name.value=="host"&&a.value.arguments.first().is_some_and(|p|any_codrive_primitive(p.value)))));
     let codrive_await_mode=module.items.iter().any(|i|matches!(&i.value,Item::Host(h) if h.attributes.iter().any(|a|a.value.name.value=="host"&&a.value.arguments.first().is_some_and(|p|HostGraphMode::from_source(p.value).is_some()))));
     let owned_product = owned_product_declaration(module);
-    let task_set_mode = module.items.iter().any(|i|matches!(&i.value,Item::Host(h) if h.attributes.iter().any(|a|a.value.name.value=="host"&&a.value.arguments.first().is_some_and(|p|HostGraphMode::from_source(p.value)==Some(HostGraphMode::TaskSetParent)))));
+    let owned_graph_mode = module.items.iter().any(|i|matches!(&i.value,Item::Host(h) if h.attributes.iter().any(|a|a.value.name.value=="host"&&a.value.arguments.first().is_some_and(|p|matches!(HostGraphMode::from_source(p.value),Some(HostGraphMode::TaskSetParent | HostGraphMode::ScopeParent))))));
     if let Some(span) = owned_product
-        && !task_set_mode
+        && !owned_graph_mode
         && module.items.iter().any(|item| match &item.value {
             Item::Function(f) => f.is_async,
             Item::Host(h) => {

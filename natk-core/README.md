@@ -4261,3 +4261,24 @@ full-width scope capture and separate i32 scalar (no narrowing), exact
 0..16/17 fail and wrong group/physical status/marker/cross runners.
 This is production typed raw graph execution, not source compiler
 protected typed graph or native parity yet.
+
+### Stage0 typed accountable protected registered source scope (R49c3b)
+
+Existing source grammar and distinct ordinary library
+`std::task::test_scope_parent_async::{ScopeParentWait,drive_scope_parent}`
+adds exact by-value TaskScope -> same actual scope tagged Observed or
+ParentStopped. Typed20 + exclusive one authority, one root direct
+physical edge, no generic named/extra/dead-only graph. Actual registered
+membership selected by scope identity, not listed source child tokens.
+Source match receives owned same scope, captured independent full
+resource/product lanes restored; explicit scoped child prepare/poll/take,
+receipt claim, revoked Offer refusal/disposal and scope/pool close remain
+necessary. Partial product capture and wrong role/shape/owner/borrow/
+legacy-mixed boundaries fail closed. Actual mixed unprepared Task and
+Ticket/zero/Ready/Stop/ReleaseAll, mailbox recipient vs transferred empty
+source, unrelated actual parked child and revoked Offer after real Stop,
+independent complete non-task Pool/Offer product capture and explicit
+settlement. Final physical prefix1 + actual reason tag reconstruction
+four checked ops, exact scope graph authority and evidence (not fake
+no_suspend). Native typed scope parity, arbitrary groups and generic
+TaskHandle<T> still separate.

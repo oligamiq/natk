@@ -1,0 +1,9 @@
+// Explicit protected registered scope test provider. Actual current member
+// ledger is frozen and driven, not selected by arbitrary captured lanes.
+// Either outcome owns the same scope; no implicit disposal or child take.
+// ParentStopped denotes accepted cancellation plus actual terminal acknowledgments.
+// Watchdog with unresolved members is abnormal, not a successful outcome.
+use std::task::test_scope::TaskScope;
+#[noncopy]pub enum ScopeParentWait{Observed(TaskScope),ParentStopped(TaskScope)}
+#[host(scoped_scope_wait_parent_async)]
+pub extern async fn drive_scope_parent(scope:TaskScope)->ScopeParentWait;

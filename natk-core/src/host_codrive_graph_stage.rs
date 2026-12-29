@@ -445,7 +445,10 @@ pub(in crate::compiler) fn lower<'src, 'sig>(
     };
     if matches!(
         graph.mode,
-        HostGraphMode::TaskJoin | HostGraphMode::TaskParentJoin | HostGraphMode::TaskSetParent
+        HostGraphMode::TaskJoin
+            | HostGraphMode::TaskParentJoin
+            | HostGraphMode::TaskSetParent
+            | HostGraphMode::ScopeParent
     ) && (total != 1
         || functions
             .values()
@@ -453,7 +456,11 @@ pub(in crate::compiler) fn lower<'src, 'sig>(
     {
         return fail(
             root.body.span,
-            "task join source requires one direct root lexical await, no named async helpers",
+            if graph.mode == HostGraphMode::ScopeParent {
+                "protected registered scope source requires one direct root lexical await, no named async helpers"
+            } else {
+                "task join source requires one direct root lexical await, no named async helpers"
+            },
         );
     }
     let mut start = Body::new(sigs, enums, Some(result));
@@ -485,12 +492,19 @@ pub(in crate::compiler) fn lower<'src, 'sig>(
     }
     if matches!(
         graph.mode,
-        HostGraphMode::TaskJoin | HostGraphMode::TaskParentJoin | HostGraphMode::TaskSetParent
+        HostGraphMode::TaskJoin
+            | HostGraphMode::TaskParentJoin
+            | HostGraphMode::TaskSetParent
+            | HostGraphMode::ScopeParent
     ) && graph.edges.len() != 1
     {
         return fail(
             root.body.span,
-            "task join requires exactly one retained physical boundary",
+            if graph.mode == HostGraphMode::ScopeParent {
+                "protected registered scope requires exactly one retained physical boundary"
+            } else {
+                "task join requires exactly one retained physical boundary"
+            },
         );
     }
     if graph.edges.is_empty() {

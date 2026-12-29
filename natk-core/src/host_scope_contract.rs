@@ -138,6 +138,11 @@ impl Roles {
                     && refs == [Some(true), None]
                     && shape(&[("Opened", scope), ("Refused", U64)], true)
             }
+            "scoped_scope_wait_parent_async" => {
+                params == [scope]
+                    && refs == [None]
+                    && shape(&[("Observed", scope), ("ParentStopped", scope)], true)
+            }
             "scoped_scope_close" => {
                 params == [scope]
                     && refs == [None]

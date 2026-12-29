@@ -958,3 +958,18 @@ native ordinary and graph parity remain separate.
   capability capture, no verifier relaxation. Independent audit clean,
   strict Clippy.
 - [x] Independent actual review/full regression/exact native fixedpoint/push.
+
+### R49c3b actual protected typed Stage0 source registered scope
+
+- [x] Actual tests-only RED missing exact parent source module.
+- [x] Separate one by-value actual Scope role and ordered same-scope
+  two-tag result, typed21 exact group, actual one physical root boundary
+  and four reason/token reconstruction ops, complete owner captures.
+- [x] Actual GREEN4 source integration: real mixed Task/Ticket
+  Stop/Release/Ready/zero, mailbox recipient vs empty source, unrelated
+  actual parked child and revoked Offer exact Task+Offer residual,
+  complete independent Pool/Offer product/explicit disposal and reaps,
+  partial/owner/authority/group/named/extra/dead negative, exact final
+  proof/annotation and explicit hard failure. Independent audit clean,
+  strict Clippy. Native typed parity still separate.
+- [x] Independent actual review/full regression/exact native fixedpoint/push.
