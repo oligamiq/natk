@@ -148,6 +148,7 @@ pub fn primitive_name_head(id:u64)->str16{
     if id==66{return "scoped_test_tick";}
     if id==67{return "scoped_test_tick";}
     if id==68{return "scoped_scope_wai";}
+    if id==72{return "source_open";}if id==73{return "source_read";}if id==74{return "source_close";}
     return "";
 }
 pub fn primitive_name_tail(id:u64)->str16{
@@ -177,6 +178,7 @@ pub fn primitive_name_tail(id:u64)->str16{
     return "";
 }
 pub fn primitive_abi_head(id:u64)->str16{
+    if id>=72&&id<=74{return "natk.source.v1";}
     if (id>=16&&id<=34)||(id>=40&&id<=45){return "natk.codrive.";}
     return primitive_abi(id);
 }
@@ -201,6 +203,9 @@ fn host_id(s:&Input,n:SyntaxNode)->u64{
     if word(&s,p.start,p.end,"stdout_open"){io=69;}
     if word(&s,p.start,p.end,"file_create"){io=70;}
     if word(&s,p.start,p.end,"stdout_transfer"){io=71;}
+    if word(&s,p.start,p.end,"source_open"){io=72;}
+    if word(&s,p.start,p.end,"source_read"){io=73;}
+    if word(&s,p.start,p.end,"source_close"){io=74;}
     let mut rp:Token=next(&s,p.end);
     if io==71{
         if symbol(&s,rp)!=44{return 0;}
@@ -604,7 +609,57 @@ fn check_io_hosts(types:&Block,t:&mut Block)->SignatureResult{
     }
     return ok(count);
 }
+// Exact source-read group, disjoint from input, CoDrive and terminal I/O.
+pub fn source_group(t:&Block)->bool{
+    let mut i:u64=0;
+    while i<record_count(&t){
+        if record_field(&t,i,0)==1{let p:u64=record_field(&t,i,10);if p>=72&&p<=74{return true;}}
+        i=i+1;
+    }return false;
+}
+fn source_read_result(s:&Input,types:&Block,ty:u64)->bool{
+    if type_kind(&types,ty)!=4||member_count(&types,ty)!=3||type_noncopy(&types,ty)||try_success(&types,ty)!=missing()||try_residual(&types,ty)!=missing(){return false;}
+    let a:u64=member_at(&types,ty,0);let b:u64=member_at(&types,ty,1);let c:u64=member_at(&types,ty,2);
+    return member_type(&types,a)==1&&member_type(&types,b)==3&&member_type(&types,c)==1&&member_word(&s,&types,a,"Bytes")&&member_word(&s,&types,b,"End")&&member_word(&s,&types,c,"Err");
+}
+fn check_source_hosts(s:&Input,types:&Block,t:&mut Block)->SignatureResult{
+    let mut mask:u64=0;let mut source:u64=0;let mut provider:u64=0;let mut block:u64=0;let mut count:u64=0;let mut i:u64=0;
+    while i<record_count(&t){
+        if record_field(&t,i,0)==1{
+            let prim:u64=record_field(&t,i,10);
+            let a:u64=record_field(&t,i,3);let b:u64=record_field(&t,i,4);
+            if (record_field(&t,i,6)&2)!=0{return bad(6,a,b);}
+            if prim!=0{
+                let mut bit:u64=0;
+                if prim>=5&&prim<=14{bit=1<<(prim-5);}
+                else if prim>=72&&prim<=74{bit=1<<(prim-62);}
+                else{return bad(5,a,b);}
+                if (mask&bit)!=0{return bad(5,a,b);}mask=mask|bit;
+                if prim==5||prim==6||prim==72{
+                    let role:u64=resource_role(&types,record_field(&t,i,5));if role==0{return bad(6,a,b);}
+                    if prim==5{provider=role;}else if prim==6{block=role;}else{source=role;}
+                }
+                if !change(&mut t,i,11,count){return bad(7,a,b);}count=count+1;
+            }
+        }i=i+1;
+    }
+    if (mask&7423)!=7423{return bad(5,0,0);}
+    if source==0||provider==0||block==0||source==provider||source==block||provider==block{return bad(6,0,0);}
+    i=0;
+    while i<record_count(&t){
+        if record_field(&t,i,0)==1{
+            let prim:u64=record_field(&t,i,10);let n:u64=record_field(&t,i,7);let r:u64=record_field(&t,i,5);
+            let a:u64=record_field(&t,i,3);let b:u64=record_field(&t,i,4);
+            if prim==0{if !change(&mut t,i,11,count){return bad(7,a,b);}count=count+1;}
+            else if prim==72{if n!=1||!param(&t,i,0,4,0)||!pair(&types,r,source,1,true){return bad(6,a,b);}}
+            else if prim==73{if n!=3||!param(&t,i,0,source,2)||!param(&t,i,1,block,2)||!param(&t,i,2,1,0)||!source_read_result(&s,&types,r){return bad(6,a,b);}}
+            else if prim==74{if n!=1||!param(&t,i,0,source,0)||r!=3{return bad(6,a,b);}}
+            else if !host_valid(&types,&t,i,0,provider,block){return bad(6,a,b);}
+        }i=i+1;
+    }return ok(count);
+}
 fn check_hosts(s:&Input,types:&Block,t:&mut Block)->SignatureResult{
+    if source_group(&t){return check_source_hosts(&s,&types,&mut t);}
     if io_group(&t){return check_io_hosts(&types,&mut t);}
     if scoped_group(&t){return check_scoped_hosts(&s,&types,&mut t);}
     let mut mask:u64=0;let mut inp:u64=0;let mut provider:u64=0;let mut block:u64=0;let mut publication:u64=0;
@@ -688,7 +743,7 @@ fn check_hosts(s:&Input,types:&Block,t:&mut Block)->SignatureResult{
 // Run only on the compiler's complete validated registry from collect.
 // Validated actual opaque role identities, never source type spellings.
 pub fn classify_task_layout(types:&mut Block,t:&Block)->SignatureResult{
-    if io_group(&t){return ok(0);}
+    if io_group(&t)||source_group(&t){return ok(0);}
     if scoped_group(&t){
         let r:ScopedRoles=scoped_roles(&types,&t);
         if !scoped_distinct(r){return bad(6,0,0);}

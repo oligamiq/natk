@@ -13,3 +13,14 @@ Every read requests a positive count up to 4096. It validates both borrowed owne
 Current Core-only command: source bindings cannot be combined with old single `--input-file`, `--dir`, or non-Core targets. Missing binding under default `warn` means a typed denied open in an empty authorization table (not ambient access); `strict` rejects before executing. An explicit `--output-file` can collect a source program's existing owned Block publication with the usual create-new behavior. Existing file writer and NKB publication contracts are unchanged. The example returns numeric checksum or numeric explicit error code. Read-only source I/O is blocking in this slice, not a new asynchronous operation. The independently validated raw Core module contains only the new exact three function imports in `natk.source.v1` plus existing storage and optional publication ABI. No guest memory, tables, globals or data. Both mutable borrows roundtrip on every ordinary host result; source and destination role nominal identities/signatures are verified. Optimization proof properties involving source read are conservatively opaque until a proven effect contract is added; no false `no_suspend`/`no_alloc` guarantee.
 
 Next separate prerequisites: actual native compiler support for these existing bounded source signatures; actual standard WASI host mapping for explicit read descriptors and bounded transfer; explicit argument acquisition and longer path representation; then native module discovery/packing. No new language grammar or backend-specific memory type assumed here.
+
+### Native compiler parity
+The Natk-written compiler implements the same ordinary Core source group
+with internal primitive IDs 72–74. It accepts the complete storage group
+with optional publication/truncate and a distinct SourceFile role. Both
+source and storage mutable loans use the existing multi-lane ordinary
+lowering, including in Debug. This is not a WASI file-read implementation.
+The native ordinary backing path still rejects explicit optimization
+annotations whose proof or advisory diagnostics are not supported; hard
+requests must not publish an unverified artifact. The existing Rust
+backend's advisory Unknown reporting remains available.

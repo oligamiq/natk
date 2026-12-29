@@ -151,9 +151,8 @@ fn short_and_error_preserve_source_owner() {
     );
     assert!(natk_core::execute_with_storage(&a, 1_000_000, 3).is_err());
 }
-#[test]
-fn capacity_refusal_does_not_advance_file_or_modify_prefix_and_output_exact_bytes() {
-    let src=ROOT.replace("use alloc::words::length;", "use alloc::words::length;use alloc::words::push;use alloc::words::Status;use alloc::words::get;use alloc::words::Word;use alloc::publish::Publication;use alloc::publish::publish;")
+fn capacity_source() -> String {
+    ROOT.replace("use alloc::words::length;", "use alloc::words::length;use alloc::words::push;use alloc::words::Status;use alloc::words::get;use alloc::words::Word;use alloc::publish::Publication;use alloc::publish::publish;")
         .replace("let r=read(&mut file,&mut b,3);close(file);match r{Read::Bytes(n)=>{return n+length(&b);},Read::End=>{return 0;},Read::Err(e)=>{return e+100;},}",r#"
             match push(&mut b,90){Status::Ok=>{},Status::Err(e)=>{close(file);return e+1000;},}
             match read(&mut file,&mut b,3){Read::Err(e)=>{if e!=2{close(file);return e+1100;}},Read::Bytes(n)=>{close(file);return n+1200;},Read::End=>{close(file);return 1300;},}
@@ -161,7 +160,11 @@ fn capacity_refusal_does_not_advance_file_or_modify_prefix_and_output_exact_byte
             match read(&mut file,&mut b,2){Read::Bytes(n)=>{if n!=2{close(file);return n+1500;}},Read::End=>{close(file);return 1600;},Read::Err(e)=>{close(file);return e+1700;},}
             close(file);return 0;
         "#)
-        .replace("block_close(block);return n;", "if n!=0{block_close(block);return n;}match publish(block){Publication::Ok=>{return 0;},Publication::Err(owner)=>{block_close(owner);return 1800;},}");
+        .replace("block_close(block);return n;", "if n!=0{block_close(block);return n;}match publish(block){Publication::Ok=>{return 0;},Publication::Err(owner)=>{block_close(owner);return 1800;},}")
+}
+#[test]
+fn capacity_refusal_does_not_advance_file_or_modify_prefix_and_output_exact_bytes() {
+    let src = capacity_source();
     for profile in [BuildProfile::Release, BuildProfile::Debug] {
         let a = compile_with_modules_and_profile(&src, STANDARD_MODULES, profile).unwrap();
         let loaded = load_bootstrap_artifact(a.wasm().to_vec()).unwrap();
@@ -264,4 +267,188 @@ fn raw_valid_wasm_cannot_escape_source_owner_settlement_or_reuse() {
                 .unwrap_err();
         assert!(error.contains(message), "{error}");
     }
+}
+
+// Run against a caller-selected, independently validated native P2 command.
+// This deliberately does not fall back to the Rust compiler, even on error.
+#[test]
+#[ignore = "requires explicit NATK_NATIVE_SOURCE_READ_COMMAND and stock Wasmtime"]
+fn actual_native_source_read_parity() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let compiler =
+        std::env::var_os("NATK_NATIVE_SOURCE_READ_COMMAND").expect("native compiler command");
+    let compile = |root: &str, lib: &str, profile: &str, publish: bool| {
+        let mut input = format!("@core-{profile}\n{}\n{root}\n@\n", root.len());
+        let mut modules = vec![
+            ("alloc::words", include_str!("../../library/alloc/words.nk")),
+            ("std::fs::source", lib),
+        ];
+        if publish {
+            modules.push((
+                "alloc::publish",
+                include_str!("../../library/alloc/publish.nk"),
+            ));
+        }
+        modules.sort_by_key(|m| m.0);
+        for (name, src) in modules {
+            input.push_str(&format!("{name}\n{}\n{src}\n@\n", src.len()));
+        }
+        let mut process = Command::new("wasmtime")
+            .args(["run"])
+            .arg(&compiler)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        process
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let out = process.wait_with_output().unwrap();
+        if !out.status.success() {
+            assert!(out.stdout.is_empty(), "failure published artifact");
+            return Err(String::from_utf8_lossy(&out.stderr).into_owned());
+        }
+        wasmparser::Validator::new()
+            .validate_all(&out.stdout)
+            .unwrap();
+        assert!(!out.stdout.is_empty());
+        Ok(load_bootstrap_artifact(out.stdout).unwrap())
+    };
+    let source = include_str!("../../examples/codes/source-read.nk").replace(
+        "let mut total:u64=0;",
+        "let unused:u64=20+22;let mut total:u64=0;",
+    );
+    let mut outputs = vec![];
+    for profile in ["release", "debug"] {
+        let a = compile(&source, SOURCE_LIB, profile, false).unwrap();
+        assert!(a.requires_source_files());
+        for payload in [b"".as_slice(), b"a", b"abcdefghi"] {
+            assert_eq!(
+                execute_with_source_files(
+                    &a,
+                    1_000_000,
+                    vec![binding("main.nk", Cursor::new(payload))],
+                    4
+                )
+                .unwrap(),
+                Value::U64(payload.iter().map(|b| u64::from(*b)).sum())
+            );
+        }
+        assert_eq!(
+            execute_with_source_files(&a, 1_000_000, vec![], 4).unwrap(),
+            Value::U64(1301)
+        );
+        assert_eq!(
+            execute_with_source_files(&a, 1_000_000, vec![binding("main.nk", Failed)], 4).unwrap(),
+            Value::U64(1203)
+        );
+        assert_eq!(
+            execute_with_source_files(
+                &a,
+                1_000_000,
+                vec![binding("main.nk", Cursor::new(b"a"))],
+                3
+            )
+            .unwrap(),
+            Value::U64(1401)
+        );
+        for section in wasmparser::Parser::new(0).parse_all(a.wasm()) {
+            use wasmparser::Payload;
+            assert!(!matches!(
+                section.unwrap(),
+                Payload::MemorySection(_)
+                    | Payload::TableSection(_)
+                    | Payload::GlobalSection(_)
+                    | Payload::DataSection(_)
+                    | Payload::ElementSection(_)
+            ));
+        }
+        let published = compile(&capacity_source(), SOURCE_LIB, profile, true).unwrap();
+        let (value, out) = execute_with_source_files_and_output(
+            &published,
+            1_000_000,
+            vec![binding("main.nk", Cursor::new(b"abc"))],
+            3,
+        )
+        .unwrap();
+        assert_eq!(value, Value::U64(0));
+        assert_eq!(out.unwrap().into_bytes(), b"Zab");
+        let short = compile(ROOT, SOURCE_LIB, profile, false).unwrap();
+        assert_eq!(
+            execute_with_source_files(
+                &short,
+                1_000_000,
+                vec![binding("main.nk", Short(Cursor::new(b"abc".to_vec())))],
+                3
+            )
+            .unwrap(),
+            Value::U64(2)
+        );
+        outputs.push(a.wasm().to_vec());
+        assert!(
+            compile(
+                &ROOT.replace("close(file);match r", "match r"),
+                SOURCE_LIB,
+                profile,
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            compile(
+                ROOT,
+                &SOURCE_LIB.replace(
+                    "file:&mut SourceFile,block:&mut Block",
+                    "file:&SourceFile,block:&mut Block"
+                ),
+                profile,
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            compile(
+                ROOT,
+                &SOURCE_LIB.replace("#[host(source_close)]", "#[host(source_open)]"),
+                profile,
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            compile(
+                ROOT,
+                &SOURCE_LIB.replace("Bytes(u64),End,Err(u64)", "Something(u64),End,Err(u64)"),
+                profile,
+                false
+            )
+            .is_err()
+        );
+        let same_role = SOURCE_LIB
+            .replace("pub resource SourceFile;", "")
+            .replace("SourceFile", "Block");
+        assert!(compile(ROOT, &same_role, profile, false).is_err());
+        let mixed = format!("{SOURCE_LIB}\n#[host(input_open)] extern fn another()->Open;");
+        assert!(compile(ROOT, &mixed, profile, false).is_err());
+        let asynchronous = ROOT.replace("fn read_count", "async fn read_count");
+        assert!(compile(&asynchronous, SOURCE_LIB, profile, false).is_err());
+        assert!(
+            compile(
+                &source.replace("fn checksum", "#[require(no_suspend)]fn checksum"),
+                SOURCE_LIB,
+                profile,
+                false
+            )
+            .is_err()
+        );
+    }
+    assert_ne!(
+        outputs[0], outputs[1],
+        "actual profile-sensitive source body must differ"
+    );
 }
