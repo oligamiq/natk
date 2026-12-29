@@ -13729,6 +13729,16 @@ fn native_r50_variable_scope_real_configured_runtime_complete_members() {
     );
 }
 
+fn r52_native_test_compiler() -> Artifact {
+    if let Some(path) = std::env::var_os("NATK_R52_NATIVE_TEST_COMPILER") {
+        let bytes = std::fs::read(path).expect("explicit native match test compiler");
+        eprintln!("R52 actual explicit native compiler bytes: {}", bytes.len());
+        natk_core::load_bootstrap_artifact(bytes).expect("verified native match test compiler")
+    } else {
+        compiler()
+    }
+}
+
 fn r52_terminal_nominal_multi_source(which: u64) -> String {
     let src = r32_direct_source(true);
     let (prefix, _) = src.split_once("async fn main()->u64{").unwrap();
@@ -13760,7 +13770,7 @@ async fn main()->u64{{
 fn native_terminal_nominal_two_direct_edges_and_cold_path_exact_parity() {
     use natk_core::codrive::TestWake::{Left, Right};
     use wasmparser::ValType::{I32, I64};
-    let c = compiler();
+    let c = r52_native_test_compiler();
     for which in 0..4 {
         let source = r52_terminal_nominal_multi_source(which);
         let stage0 = natk_core::compile(&source).unwrap();
@@ -13822,8 +13832,16 @@ fn native_terminal_nominal_two_direct_edges_and_cold_path_exact_parity() {
 fn native_terminal_nominal_two_edges_distinct_owner_frames_and_final_proof() {
     use natk_core::codrive::TestWake::Left;
     use wasmparser::ValType::{I32, I64};
-    let c = compiler();
+    let c = r52_native_test_compiler();
     let base = r52_terminal_nominal_multi_source(0);
+    // The two-edge ordinary native graph is still a Release-only route.
+    // Enabling WASI terminal I/O Debug must not silently relax that gate.
+    let mut debug = b"@core-debug".to_vec();
+    debug.extend(framed(&base, &r32_modules(R32_ASYNC)));
+    let (status, artifact) = output(&c, debug);
+    assert!(matches!(status, Value::U64(n) if n & 1023 == 108));
+    assert!(artifact.is_none());
+
     let expanded=base.replace("async fn main()->u64{",r#"
 #[noncopy]enum Inner52{Empty,Held(u64)}
 #[noncopy]enum Outer52{Empty,Held(Inner52)}

@@ -162,3 +162,42 @@ and other backed native Debug remain unsupported at this milestone.
 - Actual RED108 PID3579394, GREEN PID3581536: @wasi-p3-debug accepted for the same source-proven terminal I/O plan, P3 Release @wasi-p3 unchanged, pure non-I/O targets rejected. The independently verified actual component's second program module first body (policy) retains I64Add/extra branch in Debug only and remains call-free. Actual P3 cli/run@0.3.0 export, entire memory module plus all nonpolicy program protocol bodies byte-identical across profiles PID3583662, so existing genuine P3 stream/future/settlement lowering not replaced by a synchronous or alternate host adapter. P3 root no_suspend advisory Unknown107 publishes actual warning with artifact identical to no-attribute, hard Unknown rejects.
 - Stock Wasmtime49 native tests3/3 PID3582935: both profiles actual stdout/file bytes, directory deny/allow and duplicate create no-overwrite; actual partial source-policy transfer abcde, bounded invalid request and checked arithmetic overflow trap error paths no output; prior P2/P3 Release runtime baseline. Native I/O14 + native branch14 + Rust P3 protocol/settlement6 + P2 verifier/regression5 + stock native runtime3 =42 passed; strict Clippy/fmt/diff PID3584427.
 - Fresh source1000066B SHA256 74a21e7523238e07aa23fd016476d2def23e96cd9e72e41f89768f5da223d416; native stage1/2/3 each511585B SHA256 b1355d17b52d7f73d115718ac1a01957978508e38fcc6e5385437996f8623687 actual validate/cmp PID3587593. Stage3 P3 stdout Release1702B/Debug1729B SHA256 302221387bb964923d012e4a48696cf55c085c8f0530d5e0cb6c9650f66d64f6 / 7f7f0c38766bdbf37a0d92fce2651e388465a1c7adddf66fc6a9dfd268666ac9, file Release3530B/Debug3557B SHA256 4fff8141ec98c3da0a46ef42a9b043ed159d4ae0a02155ae2afb0ff1e9ee7586 / 7d0d5fe624619c01c721dead31d6a44d837e9317d26b5306e443b7192f6e8842. Actual stock Wasmtime output equality and explicit-dir/no overwrite, old native P3 valid Release exact byte cmp, exact program policy body Debug add only; all prior Core/diagnostic/P1/P2 smokes pass. FP_DONE /mnt/xubuntu-extra/natk-native-profile-fp.zH98LO. All currently supported native terminal I/O targets have real profile policy emission; other native async/backing paths remain explicitly unsupported.
+
+## Combined native P2/P3 Debug with ordinary two-edge terminal match
+
+Integrated independent actual P2/P3 terminal source-policy Debug and
+ordinary two-edge nominal match candidates into the latest R50b host and
+native configured-scope branch. The source hunks are disjoint. Both
+existing mixed I/O/CoDrive authority rejection and R50 durable tests were
+retained; mixed @wasi-p2-debug/@wasi-p3-debug now also reject before
+publication. Ordinary native two-edge nominal graph remains Release-only;
+its Debug unsupported gate status108 is tested and does not imply support
+from the I/O profile changes. Actual root/policy diagnostics keep existing
+Unknown WASI proof verdict rather than infer host effects absent.
+
+Actual combined targeted regression ran 140 Rust tests, zero failed or
+ignored; all 14 commands exited zero (PID3684111). Includes all21 native
+I/O tests with actual stock Wasmtime P1/P2/P3 Release/Debug stdout/file,
+P3 partial/error path and explicit directory/create-new/no overwrite,
+actual Rust standard WASI runtime, branch/proof and two-edge graph
+selected independent owner continuations, R50 configured scope, direct
+prior graph/tampered physical verifier and actual task/protected parent,
+CLI/tooling and strict all-target core Clippy/fmt. Actual native bundle
+27 units, 1,031,775 bytes, SHA-256
+`a60449ab526e643c62c85b6a81be6dafe6238002778782d04c685ba6986cbba9`.
+Stage1/Stage2/Stage3 each 527,884 bytes SHA-256
+`984db3b83735cef8f90c0e40d86f2a8425d5c5969c0388139e7378e66c395e47`,
+validate and byte-compare exactly, with 222 actual successful sample
+checks and 111 rejections (PID3685171). Actual final Stage3 explicitly
+runs all21 I/O, two nominal multi-edge tests and three R50 configured
+scope tests (26/26, zero fail/ignore, PID3725782), no Stage0 fallback.
+The same Stage3 generates all 12 WASI target/profile stdout/file fixtures
+byte-identical to independently verified worker artifacts and all four
+new multi-arm selection fixtures plus older single and if-two graphs
+byte-identical to independently verified worker artifacts (18 exact
+compares, all validated). Evidence
+`/mnt/xubuntu-extra/natk-native-p2p3-match-fixedpoint-20261230`,
+`/mnt/xubuntu-extra/natk-native-p2p3-match-stage3-tests.KOM15p/stage3.log`.
+This is actual native terminal I/O P1/P2/P3 Debug and the bounded ordinary
+root two-edge nominal match. General named/backed/all async Debug and
+protected or higher-edge nominal graph forms are separate milestones.

@@ -31,6 +31,12 @@ fn native_compiler() -> &'static Artifact {
     COMPILER.get_or_init(build_native_compiler)
 }
 fn build_native_compiler() -> Artifact {
+    // The explicit self-hosted test compiler never falls back to Stage0.
+    if let Some(path) = std::env::var_os("NATK_IO_NATIVE_TEST_COMPILER") {
+        let bytes = fs::read(path).expect("explicit native I/O test compiler");
+        eprintln!("Actual explicit native I/O compiler bytes: {}", bytes.len());
+        return load_bootstrap_artifact(bytes).expect("verified native I/O test compiler");
+    }
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let mut sources: Vec<_> = fs::read_dir(root.join("bootstrap"))
         .unwrap()
@@ -1076,6 +1082,7 @@ fn native_io_and_codrive_authority_registries_cannot_mix() {
         "@wasi-p2",
         "@wasi-p2-debug",
         "@wasi-p3",
+        "@wasi-p3-debug",
     ] {
         let (status, publication) = compile_native_target(compiler, &source, &modules, target);
         let Value::U64(code) = status else {

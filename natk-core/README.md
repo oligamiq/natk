@@ -982,9 +982,9 @@ govern ownership and checked semantics. The final validated identity map
 preserves every body/proof scope instead of applying Release DCE/type
 interning. Hard optimization assertions and advisory diagnostics use actual
 final bytes in both profiles. The exact verified terminal single Pending,
-Core terminal I/O and WASI Preview 1 terminal I/O also have native Debug
-output; unsupported named/multistage/backed async and WASI P2/P3 Debug
-routes reject (status108, no artifact). Native finite expressions retain
+Core terminal I/O and WASI Preview 1/2/3 terminal I/O also have native
+Debug output; unsupported named/multistage/backed async and other WASI
+Debug routes reject (status108, no artifact). Native finite expressions retain
 real prioritized dispatch and source arms in Debug, independently of selected
 owner facts. Labeled state machines retain physical loops and transitions;
 terminal quotient and equal-result merging are Release-only. These are
@@ -4493,16 +4493,22 @@ composition and stdout/file lowerers reject unsupported debug emission.
 The native bootstrapped compiler supports ordinary synchronous Core Debug
 (including finite/state dispatch), exact direct terminal single Pending
 and verified terminal stdout/file routes via explicit root transport
-metadata. The native P1 I/O adapter also accepts `@wasi-p1-debug`,
-retaining its actual source policy operations while keeping the standard
-WASI adapter protocol, existing Release bytes and explicit file authority.
-Native terminal I/O verifies root and resolved policy function requirements
+metadata. Native P1/P2/P3 terminal I/O adapters accept
+`@wasi-p1-debug`, `@wasi-p2-debug` and `@wasi-p3-debug`, retaining actual
+source policy operations while keeping the standard WASI adapter
+protocol, existing Release bytes and explicit file authority. Native
+terminal I/O verifies root and resolved policy function requirements
 against its actual Core output and returns honest advisory diagnostics;
 unknown source scopes and opaque WASI effects do not prove absence.
-Hard retained/unknown requirements fail before publication. Its
-named/multi-stage async, other backed and WASI P2/P3 Debug routes remain
-explicitly unsupported. Native Debug keeps physical terminal returns;
-Release can use checked structured terminal values, including nominal
-multi-lane results. See
+Hard retained/unknown requirements fail before publication. General
+native named/multi-stage async, other backed and non-I/O WASI Debug
+routes remain explicitly unsupported. Native Debug keeps physical terminal
+returns; Release can use checked structured terminal values, including
+nominal multi-lane results. A bounded ordinary root nominal match with
+two direct potentially-Pending owned Pair arms now uses the existing
+native physical two-edge graph, with independent exact source owner
+snapshots and capture/resume shapes, actual cold return alternatives,
+and no implicit guest state. This new graph route is Release-only;
+protected/named multi-edge and three+ arms remain separately bounded. See
 `docs/superpowers/plans/2026-12-29-natk-output-build-profiles.md` for the explicit
 native integration path and proof requirements.
