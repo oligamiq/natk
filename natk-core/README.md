@@ -4003,3 +4003,19 @@ all-child protected drain/transfer, general Drop/closure lifetimes,
 provider/domain and production WASI integration are still separate.
 The native bootstrap fixed point is a compiler subset property, not a
 claim that all valid language programs self-compile.
+
+### Bounded complete two-child driver parent scope (R48a)
+
+Distinct ordered actual two-child TaskSet2 identities, not the Pair
+select protocol. All-terminal completion wins before accepting parent
+stop, including previously signalled scopes. Partial terminal status
+never issues an epoch or permit. Accepted parent stop preserves the
+already immutable result, requests only pending children not already
+stopped, waits for real terminal acknowledgement of both and returns
+both permits; callers still explicitly reap each owner. Ordinary
+watchdog before acceptance preserves the owners without partial permits.
+Local cancel-on-drive mask is explicit and positional. Pair and Single
+policies are retained. Wrong kind/orientation/mask and stale identities
+reject without erasing the legitimate scope. This is a single-dispatch
+driver slice; the raw two-task provider and source owner-set integration
+are separate, as is general concurrent scope-waiter admission.

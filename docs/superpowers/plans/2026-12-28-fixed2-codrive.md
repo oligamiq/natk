@@ -737,3 +737,15 @@ general nonCopy Drop/closure/provider semantics, arbitrary graph/named
 call continuations, production WASI async I/O, and native/Stage0 parity
 outside these exact source profiles are not complete. Exact compiler
 bootstrap fixed point does not establish those broader features.
+
+### R48a actual complete two-child driver scope
+
+- [x] Actual tests-only RED missing the distinct scope APIs.
+- [x] Explicit ordered actual identities, complete-set terminal-first
+  and accepted parent all-terminal semantics, independent local cancel
+  bitmask and no partial epoch or issue. Legacy Pair/Single unchanged.
+- [x] Actual GREEN6: partial preconfirmed stop only pending, full
+  preconfirmed completion wins, actual release/partial epoch/release
+  or stop, timeout/retry, local left-only, active reap refusal. Independent
+  preaudit no blocking issue in bounded single-dispatch profile.
+- [x] Independent actual review/full regression/exact native fixedpoint/push.
