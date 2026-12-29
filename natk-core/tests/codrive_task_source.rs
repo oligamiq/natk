@@ -234,3 +234,101 @@ fn task_source_ownership_and_physical_profile_fail_closed() {
     );
     assert_ne!(bad, MAIN);
 }
+
+#[path = "support/native_graph_helper.rs"]
+mod native_graph_helper;
+fn native_task(main: &str) -> Artifact {
+    native_graph_helper::compile(
+        &format!("{COMMON}{main}"),
+        &["std::task::test", "std::task::test_task_async"],
+    )
+}
+#[test]
+fn native_task_match_real_ready_pending_failure_and_cancel() {
+    for (main, wakes, expected, workers) in [
+        (MAIN.to_owned(), vec![TaskWake::Release], 42, 1),
+        (
+            MAIN.replace("&mut pool,true", "&mut pool,false"),
+            vec![],
+            42,
+            0,
+        ),
+        (
+            MAIN.replace("acquire_op(&mut pool,true)", "failure(&mut pool)"),
+            vec![TaskWake::Release],
+            200,
+            1,
+        ),
+        (
+            MAIN.replace("prepare_join(task)", "prepare_cancel_join(task)"),
+            vec![],
+            100,
+            1,
+        ),
+    ] {
+        let a = native_task(&main);
+        exact_graph(&a);
+        let (v, r) = execute_with_codrive_task_wakes(&a, 2_000_000, wakes).unwrap();
+        assert_eq!(v, Value::U64(expected));
+        assert_eq!(r.workers_started, workers);
+        assert_eq!((r.guest_start_returns, r.guest_resume_calls), (1, 1));
+    }
+}
+#[test]
+fn native_task_arbitrary_nominal_cold_arm_no_suspension_and_owner_rejection() {
+    // This source-defined nominal choice selects an actual cold owner,
+    // rather than relying on the task provider's default admission quota.
+    // The other arm still contains a real by-value await and must be checked.
+    let main = r#"
+#[noncopy]enum Gate{Sleep(JoinTicketU64),Cold(TestOp)}
+fn choose(p:&mut TestPool,flag:bool)->Gate{
+    let o:TestOp=acquire_op(&mut p,true);
+    if flag{
+        match spawn(o){TaskSpawnU64::Spawned(t)=>{return Gate::Sleep(prepare_join(t));},TaskSpawnU64::Refused(cold)=>{return Gate::Cold(cold);},}
+    }
+    return Gate::Cold(o);
+}
+async fn main()->u64{
+    let mut pool:TestPool=acquire_pool();
+    match choose(&mut pool,false){
+        Gate::Sleep(ticket)=>{let joined:JoinTicketU64=await drive(ticket);return decode(take_join(joined))+close_pool(pool);},
+        Gate::Cold(op)=>{return discard_cold(op)+close_pool(pool);}
+    }
+}
+"#;
+    let a = native_task(main);
+    let (v, r) = execute_with_codrive_task_wakes(&a, 2_000_000, []).unwrap();
+    assert_eq!(v, Value::U64(100));
+    assert_eq!(
+        (
+            r.guest_start_returns,
+            r.guest_resume_calls,
+            r.workers_started,
+            r.registrations
+        ),
+        (1, 0, 0, 0)
+    );
+    let actual_wait = main.replace("choose(&mut pool,false)", "choose(&mut pool,true)");
+    let a = native_task(&actual_wait);
+    let (v, r) = execute_with_codrive_task_wakes(&a, 2_000_000, [TaskWake::Release]).unwrap();
+    assert_eq!(v, Value::U64(42));
+    assert_eq!((r.workers_started, r.guest_resume_calls), (1, 1));
+    for bad in [
+        main.replace("discard_cold(op)+", ""),
+        main.replace("Gate::Cold(op)=>", "Gate::Sleep(op)=>"),
+        main.replace(
+            "Gate::Cold(op)=>{return discard_cold(op)+close_pool(pool);}",
+            "",
+        ),
+        main.replace("return discard_cold(op)+close_pool(pool);", "return false;"),
+        main.replace("decode(take_join(joined))+", ""),
+        main.replace("await drive(ticket)", "drive(ticket)"),
+    ] {
+        let (status, publication) = native_graph_helper::run(
+            &format!("{COMMON}{bad}"),
+            &["std::task::test", "std::task::test_task_async"],
+        );
+        assert_ne!(status, Value::U64(0));
+        assert!(publication.is_none());
+    }
+}

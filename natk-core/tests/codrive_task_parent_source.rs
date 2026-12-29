@@ -444,3 +444,70 @@ fn task_parent_source_local_cancel_is_not_automatically_parent_stop() {
         (0, 0, 0, 0, 0, 0, 1)
     );
 }
+
+#[path = "support/native_graph_helper.rs"]
+mod native_graph_helper;
+fn native_parent(main: &str) -> Artifact {
+    native_graph_helper::compile(
+        &format!("{COMMON}{main}"),
+        &[
+            "std::task::test",
+            "std::task::test_task",
+            "std::task::test_task_parent_async",
+        ],
+    )
+}
+#[test]
+fn native_parent_match_real_stop_release_ready_failure_and_owner() {
+    for (main, event, value, workers, accepted) in [
+        (MAIN.to_owned(), TaskParentEvent::Stop, 1100, 1, 1),
+        (MAIN.to_owned(), TaskParentEvent::Release, 42, 1, 0),
+        (
+            MAIN.replace("&mut pool,true", "&mut pool,false"),
+            TaskParentEvent::Stop,
+            42,
+            0,
+            0,
+        ),
+        (
+            MAIN.replace("acquire_op(&mut pool,true)", "failure(&mut pool)"),
+            TaskParentEvent::Release,
+            200,
+            1,
+            0,
+        ),
+    ] {
+        let a = native_parent(&main);
+        exact_graph(&a, 0);
+        let (v, r) = execute_with_codrive_task_parent_events(&a, 2_000_000, [event]).unwrap();
+        assert_eq!(v, Value::U64(value));
+        assert_eq!(r.workers_started, workers);
+        assert_eq!(
+            (
+                r.parent_stop_requests,
+                r.parent_terminal_acks,
+                r.guest_start_returns,
+                r.guest_resume_calls
+            ),
+            (accepted, accepted, 1, 1)
+        );
+    }
+    let spare=MAIN.replace("let ticket:JoinTicketU64=prepare_join(task);","let ticket:JoinTicketU64=prepare_join(task);let spare:TestOp=acquire_op(&mut pool,true);").replace("return decode_parent(driven)+close_pool(pool);","return decode_parent(driven)+discard_cold(spare)+close_pool(pool);");
+    let a = native_parent(&spare);
+    exact_graph(&a, 1);
+    let (v, r) =
+        execute_with_codrive_task_parent_events(&a, 2_000_000, [TaskParentEvent::Stop]).unwrap();
+    assert_eq!(v, Value::U64(1200));
+    assert_eq!((r.parent_stop_requests, r.parent_terminal_acks), (1, 1));
+    let lost = spare.replace("+discard_cold(spare)", "");
+    let (status, publication) = native_graph_helper::run(
+        &format!("{COMMON}{lost}"),
+        &[
+            "std::task::test",
+            "std::task::test_task",
+            "std::task::test_task_parent_async",
+        ],
+    );
+    assert_ne!(status, Value::U64(0));
+    assert!(publication.is_none());
+}
