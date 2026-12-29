@@ -566,118 +566,6 @@ pub(super) fn execute(
     ))
 }
 
-#[cfg(test)]
-mod file_tests {
-    use super::*;
-    use std::sync::atomic::AtomicUsize;
-    struct FaultWriter {
-        file: std::fs::File,
-        limit: usize,
-        accepted: usize,
-        write_failure: bool,
-        flush_failure: bool,
-        drops: Arc<AtomicUsize>,
-    }
-    impl Write for FaultWriter {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            if self.write_failure && self.accepted >= 3 {
-                return Err(io::Error::other("injected disk write failure"));
-            }
-            let n = self.file.write(&bytes[..bytes.len().min(self.limit)])?;
-            self.accepted += n;
-            Ok(n)
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            if self.flush_failure {
-                return Err(io::Error::other("injected disk finish failure"));
-            }
-            self.file.sync_all()
-        }
-    }
-    impl Drop for FaultWriter {
-        fn drop(&mut self) {
-            self.drops.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-    #[test]
-    fn actual_file_partial_write_flush_failure_and_settlement() {
-        let source = include_str!("../../examples/codes/hello-file.nk");
-        let dir = std::env::temp_dir().join(format!("natk-fault-file-{}", std::process::id()));
-        std::fs::create_dir(&dir).unwrap();
-        for (src, write_failure, flush_failure, expected, payload) in [
-            (
-                source.to_owned(),
-                false,
-                false,
-                b"Hello, world!\n".as_slice(),
-                0,
-            ),
-            (
-                source.to_owned(),
-                true,
-                false,
-                b"Hel".as_slice(),
-                (2 << 32) | 3,
-            ),
-            (
-                source.to_owned(),
-                false,
-                true,
-                b"Hello, world!\n".as_slice(),
-                (2 << 32) | 14,
-            ),
-            (
-                source.replace("Hello, world!\\n", ""),
-                false,
-                true,
-                b"".as_slice(),
-                2 << 32,
-            ),
-        ] {
-            let art = crate::compile(&src).unwrap();
-            let path = dir.join("output.txt");
-            let destination = path.clone();
-            let drops = Arc::new(AtomicUsize::new(0));
-            let seen = Arc::clone(&drops);
-            let opener: Opener = Box::new(move |name| {
-                assert_eq!(name, "output.txt");
-                Ok(Box::new(FaultWriter {
-                    file: std::fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(destination)?,
-                    limit: 3,
-                    accepted: 0,
-                    write_failure,
-                    flush_failure,
-                    drops: seen,
-                }))
-            });
-            let (result, report) = execute(
-                &art,
-                100_000,
-                None,
-                Some(opener),
-                Arc::new(AtomicBool::new(false)),
-            )
-            .unwrap();
-            assert_eq!(
-                result,
-                Value::Enum {
-                    tag: u64::from(payload != 0),
-                    payload
-                }
-            );
-            assert_eq!(report.pending, 1);
-            assert_eq!(report.resumes, 1);
-            assert_eq!(drops.load(Ordering::SeqCst), 1);
-            assert_eq!(std::fs::read(&path).unwrap(), expected);
-            std::fs::remove_file(path).unwrap();
-        }
-        std::fs::remove_dir(dir).unwrap();
-    }
-}
-
 // A source-less native artifact has no Rust Artifact metadata. Derive only
 // authority and the two actual nominal variant tags from the exact verified
 // emitted terminal-output protocol, never from caller-supplied metadata.
@@ -872,4 +760,116 @@ pub(super) fn infer_loaded_kind(
         file,
         ready_only,
     })
+}
+
+#[cfg(test)]
+mod file_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    struct FaultWriter {
+        file: std::fs::File,
+        limit: usize,
+        accepted: usize,
+        write_failure: bool,
+        flush_failure: bool,
+        drops: Arc<AtomicUsize>,
+    }
+    impl Write for FaultWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.write_failure && self.accepted >= 3 {
+                return Err(io::Error::other("injected disk write failure"));
+            }
+            let n = self.file.write(&bytes[..bytes.len().min(self.limit)])?;
+            self.accepted += n;
+            Ok(n)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            if self.flush_failure {
+                return Err(io::Error::other("injected disk finish failure"));
+            }
+            self.file.sync_all()
+        }
+    }
+    impl Drop for FaultWriter {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    #[test]
+    fn actual_file_partial_write_flush_failure_and_settlement() {
+        let source = include_str!("../../examples/codes/hello-file.nk");
+        let dir = std::env::temp_dir().join(format!("natk-fault-file-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        for (src, write_failure, flush_failure, expected, payload) in [
+            (
+                source.to_owned(),
+                false,
+                false,
+                b"Hello, world!\n".as_slice(),
+                0,
+            ),
+            (
+                source.to_owned(),
+                true,
+                false,
+                b"Hel".as_slice(),
+                (2 << 32) | 3,
+            ),
+            (
+                source.to_owned(),
+                false,
+                true,
+                b"Hello, world!\n".as_slice(),
+                (2 << 32) | 14,
+            ),
+            (
+                source.replace("Hello, world!\\n", ""),
+                false,
+                true,
+                b"".as_slice(),
+                2 << 32,
+            ),
+        ] {
+            let art = crate::compile(&src).unwrap();
+            let path = dir.join("output.txt");
+            let destination = path.clone();
+            let drops = Arc::new(AtomicUsize::new(0));
+            let seen = Arc::clone(&drops);
+            let opener: Opener = Box::new(move |name| {
+                assert_eq!(name, "output.txt");
+                Ok(Box::new(FaultWriter {
+                    file: std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(destination)?,
+                    limit: 3,
+                    accepted: 0,
+                    write_failure,
+                    flush_failure,
+                    drops: seen,
+                }))
+            });
+            let (result, report) = execute(
+                &art,
+                100_000,
+                None,
+                Some(opener),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .unwrap();
+            assert_eq!(
+                result,
+                Value::Enum {
+                    tag: u64::from(payload != 0),
+                    payload
+                }
+            );
+            assert_eq!(report.pending, 1);
+            assert_eq!(report.resumes, 1);
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+            assert_eq!(std::fs::read(&path).unwrap(), expected);
+            std::fs::remove_file(path).unwrap();
+        }
+        std::fs::remove_dir(dir).unwrap();
+    }
 }

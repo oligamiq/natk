@@ -36,3 +36,35 @@
 - Actual Stage3 artifacts execute in stock Wasmtime 49: exact 14B standard stdout and file, changed UTF-8 stdout 4B and named file 5B, missing directory and duplicate exit1 with original content unchanged in both profiles; invalid path and absent await yield no artifact.
 - 27 focused tests passed (native8, stdlib5, P1 3, P2 5, P3 6), plus explicit native component runtime test, native P1 runtime regression and old Rust P1/P2/P3 stock Wasmtime integration. Component tests include policy-defined partial output, invalid policy, empty, smaller custom file request within explicit backing, ABI profile separation and existing P3 Pending/cancel/settlement cases. Native independent final verifiers reject still-valid Wasm/component import/data tampering.
 - Actual Stage3 reproduces both previous native P1 artifacts and 13 existing R51b Core fixtures byte-identically. Current native component scope is the bounded terminal I/O source plan; the native compiler itself still runs on its existing explicit Core input/storage/artifact backing ABI.
+
+## Integrated Core/P1/P2/P3 on the finite-machine compiler
+
+The actual machine-aware compiler and CLI/LSP semantic report preserve the
+same three explicitly linked native adapter modules. The new independent
+finite-match test registry now includes the exact P1, common support and
+component adapter modules, without duplicate or inferred registrations.
+The existing source-less Core terminal output verifier is unchanged; its
+production function was moved before the unit test module to satisfy strict
+all-target Clippy, with exact function/test text preserved.
+
+Selected integration regression: 339 distinct passing tests (355 executions
+including 16 targeted reruns after the lint-only reorder), zero failures.
+Actual native Core/stock WASI stdout/file, independent adapter tamper
+verification, actual legacy runtime, explicit owner/async/CoDrive proof and
+real task-parent cancellation, finite match + exhaustive Unicode, full CLI
+26 and tooling16 were exercised. Both adapter generators reproduce exactly;
+Core all-target check/strict Clippy, CLI/tooling strict Clippy and format
+checks passed. Full prior machine workspace regression was verified separately;
+this integration does not claim a fresh unrelated full workspace regression.
+
+Actual combined native fixedpoint stage1=stage2=stage3, each 506594 B,
+SHA-256 8fd80a095408d6182f3f0b46eb04163c1ce3705ce2c4c88c3e12ea017bff2b5e;
+full functional/rejection script EXIT0. 27-source-unit bundle SHA-256
+0d5aa729c7cfb3f851080914721560e1ca5204356e28e9f2e115d6dcafb34e9d.
+Stage3 compiled all eight standard Core/P1/P2/P3 stdout/file artifacts;
+all independently validate and are byte-identical to the respective prior
+verified native outputs. Core host runner and stock Wasmtime 49 execute exact
+14 B stdout/file, with missing directory and duplicate file access failures in
+all three standard WASI profiles and original content preserved. Six actual
+Rust Stage0 standard WASI artifacts also remain byte-identical to the prior
+verified legacy byte baseline. No target substitution or implicit authority.
