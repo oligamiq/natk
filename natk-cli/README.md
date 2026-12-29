@@ -67,3 +67,35 @@ and required-optimization diagnostics, without writing Wasm or executing it.
 Verify additionally runs the selected target's final artifact validator and
 prints the compiler's final-byte optimization evidence. A failed required
 proof is an error; failed expectations remain warnings.
+
+## Local projects
+
+```sh
+natk new my-project
+cd my-project
+natk check
+natk run
+natk build
+natk verify
+```
+
+Use `natk init [directory]` in an existing directory; existing project files
+are never replaced. Both creation commands accept `--name` and `--target`.
+They create only `natk.toml` and `src/main.nk`. An example manifest is:
+
+```toml
+[package]
+name = "my-project"
+version = "0.1.0"
+
+[build]
+target = "core-memoryless"
+```
+
+When no source is supplied, the driver reads this manifest only in the
+current directory; it uses the contained project source `src/main.nk`.
+Explicit standalone sources ignore the manifest. Unsupported manifest keys,
+including workspace or dependency tables, are errors. The manifest target
+can be explicitly overridden with `--target`. No registry, dependency
+resolution, lockfile, automatic target directory or persistent compilation
+cache is implemented; WASI run uses a temporary artifact.

@@ -1,3 +1,5 @@
+mod project;
+
 use natk_core::{
     Artifact, MAX_INPUT_BYTES, MAX_STORAGE_WORDS, OptimizationEvidence, OptimizationStatus,
     STANDARD_MODULES, SourceModule, Value, WasiLegacyArtifact, WasiP3Artifact,
@@ -25,6 +27,8 @@ Commands:
   build     Compile a standalone Natk source file to Wasm
   check     Check source and compiler diagnostics without output
   verify    Validate the final artifact and show optimization proofs
+  new       Create a Natk project in a new directory
+  init      Initialize a Natk project in an existing directory
 
 Options:
   -h, --help      Show this help
@@ -49,6 +53,7 @@ Options:
 
 WASI targets require a compatible installed Wasmtime runtime.
 No filesystem or input/storage access is inferred.
+Omit the source to use natk.toml in the current directory.
 Guest arguments are not supported by the current Natk ABI.";
 const BUILD_HELP: &str = "Compile a standalone Natk source file to Wasm without executing it
 
@@ -62,7 +67,7 @@ Options:
   -h, --help                    Show this help
 
 Existing output files are not overwritten. No runtime or guest permissions
-are required. A source file is mandatory; project manifests are not supported.";
+are required. An explicit source or natk.toml in the current directory is required.";
 
 const CHECK_HELP: &str = "Compile and check a standalone Natk source file in memory
 Usage: natk check <source.nk> [options]
@@ -85,12 +90,33 @@ Options:
 Required proof failures are errors; expectation failures are warnings.
 No guest code is executed and no output artifact is written.";
 
+const NEW_HELP: &str = "Create a new Natk project
+Usage: natk new <directory> [options]
+
+Options:
+  --name <name>         Package name (default: directory basename)
+  --target <target>     core-memoryless (default), wasi-p1, wasi-p2, wasi-p3
+  -h, --help           Show this help
+
+Creates natk.toml and src/main.nk. The directory must not exist.";
+const INIT_HELP: &str = "Initialize a project in an existing directory
+Usage: natk init [directory] [options]
+
+Options:
+  --name <name>         Package name (default: directory basename)
+  --target <target>     core-memoryless (default), wasi-p1, wasi-p2, wasi-p3
+  -h, --help           Show this help
+
+The default directory is the current directory. Existing files are not overwritten.";
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Run,
     Build,
     Check,
     Verify,
+    New,
+    Init,
 }
 
 impl Mode {
@@ -100,6 +126,8 @@ impl Mode {
             Self::Build => "build",
             Self::Check => "check",
             Self::Verify => "verify",
+            Self::New => "new",
+            Self::Init => "init",
         }
     }
     fn help(self) -> &'static str {
@@ -108,6 +136,8 @@ impl Mode {
             Self::Build => BUILD_HELP,
             Self::Check => CHECK_HELP,
             Self::Verify => VERIFY_HELP,
+            Self::New => NEW_HELP,
+            Self::Init => INIT_HELP,
         }
     }
 }
@@ -121,6 +151,25 @@ enum Target {
     P3,
 }
 
+impl Target {
+    fn parse(value: &str) -> RunResult<Self> {
+        match value {
+            "core-memoryless" => Ok(Self::Core),
+            "wasi-p1" => Ok(Self::P1),
+            "wasi-p2" => Ok(Self::P2),
+            "wasi-p3" => Ok(Self::P3),
+            _ => Err(usage(format!("unsupported target {value:?}"))),
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            Self::Core => "core-memoryless",
+            Self::P1 => "wasi-p1",
+            Self::P2 => "wasi-p2",
+            Self::P3 => "wasi-p3",
+        }
+    }
+}
 type Failure = (i32, String, bool);
 type RunResult<T> = Result<T, Failure>;
 fn usage(message: impl Into<String>) -> Failure {
@@ -156,18 +205,35 @@ fn set_once<T>(slot: &mut Option<T>, val: T, flag: &str) -> RunResult<()> {
     *slot = Some(val);
     Ok(())
 }
-fn parse(mut args: impl Iterator<Item = OsString>, mode: Mode) -> RunResult<Options> {
-    let source = args
-        .next()
-        .ok_or_else(|| usage(format!("{} requires an explicit source path", mode.name())))?;
-    if source.to_string_lossy().starts_with('-') {
-        return Err(usage(format!(
-            "{} requires an explicit source path",
-            mode.name()
-        )));
-    }
+fn parse(args: impl Iterator<Item = OsString>, mode: Mode) -> RunResult<Options> {
+    let mut args = args.peekable();
+    let project = if args
+        .peek()
+        .is_none_or(|a| a.to_string_lossy().starts_with('-'))
+    {
+        project::discover()?
+    } else {
+        None
+    };
+    let (source, default_target) = if let Some(project) = project {
+        (project.source, project.target)
+    } else {
+        let source = args.next().ok_or_else(|| {
+            usage(format!(
+                "{} requires an explicit source path or natk.toml in the current directory",
+                mode.name()
+            ))
+        })?;
+        if source.to_string_lossy().starts_with('-') {
+            return Err(usage(format!(
+                "{} requires an explicit source path or natk.toml in the current directory",
+                mode.name()
+            )));
+        }
+        (PathBuf::from(source), Target::Core)
+    };
     let mut opts = Options {
-        source: source.into(),
+        source,
         target: Target::Core,
         dir: None,
         modules: Vec::new(),
@@ -196,13 +262,11 @@ fn parse(mut args: impl Iterator<Item = OsString>, mode: Mode) -> RunResult<Opti
                 )));
             }
             "--target" => {
-                let t = match value(&mut args, f)?.to_str() {
-                    Some("core-memoryless") => Target::Core,
-                    Some("wasi-p1") => Target::P1,
-                    Some("wasi-p2") => Target::P2,
-                    Some("wasi-p3") => Target::P3,
-                    _ => return Err(usage("unsupported target")),
-                };
+                let t = Target::parse(
+                    value(&mut args, f)?
+                        .to_str()
+                        .ok_or_else(|| usage("target must be UTF-8"))?,
+                )?;
                 set_once(&mut target, t, f)?;
             }
             "--dir" => set_once(&mut opts.dir, value(&mut args, f)?.into(), f)?,
@@ -249,7 +313,7 @@ fn parse(mut args: impl Iterator<Item = OsString>, mode: Mode) -> RunResult<Opti
             _ => return Err(usage(format!("unknown or duplicate option {f}"))),
         }
     }
-    opts.target = target.unwrap_or_default();
+    opts.target = target.unwrap_or(default_target);
     if mode == Mode::Build {
         let output = opts
             .emit
@@ -625,30 +689,33 @@ fn main() {
         Some("build") => Some(Mode::Build),
         Some("check") => Some(Mode::Check),
         Some("verify") => Some(Mode::Verify),
+        Some("new") => Some(Mode::New),
+        Some("init") => Some(Mode::Init),
         _ => None,
     };
     let result = if let Some(mode) = mode {
-        match args.next() {
-            Some(arg) if arg == "--help" || arg == "-h" => {
-                if args.next().is_some() {
-                    Err(usage("unexpected argument after help option"))
-                } else {
-                    println!("{}", mode.help());
-                    Ok(0)
-                }
+        let mut args = args.peekable();
+        if args
+            .peek()
+            .is_some_and(|arg| arg == "--help" || arg == "-h")
+        {
+            args.next();
+            if args.next().is_some() {
+                Err(usage("unexpected argument after help option"))
+            } else {
+                println!("{}", mode.help());
+                Ok(0)
             }
-            Some(arg) => {
-                parse(std::iter::once(arg).chain(args), mode).and_then(|opts| match mode {
-                    Mode::Run => run(opts),
-                    Mode::Build => build(opts),
-                    Mode::Check => check(opts),
-                    Mode::Verify => verify(opts),
-                })
-            }
-            None => Err(usage(format!(
-                "{} requires an explicit source path",
-                mode.name()
-            ))),
+        } else if matches!(mode, Mode::New | Mode::Init) {
+            project::create(mode, args)
+        } else {
+            parse(args, mode).and_then(|opts| match mode {
+                Mode::Run => run(opts),
+                Mode::Build => build(opts),
+                Mode::Check => check(opts),
+                Mode::Verify => verify(opts),
+                Mode::New | Mode::Init => unreachable!("project creation handled separately"),
+            })
         }
     } else {
         match command.as_deref().and_then(|s| s.to_str()) {
@@ -681,6 +748,14 @@ fn main() {
                     println!("{VERIFY_HELP}");
                     Ok(0)
                 }
+                Some(arg) if arg == "new" && args.next().is_none() => {
+                    println!("{NEW_HELP}");
+                    Ok(0)
+                }
+                Some(arg) if arg == "init" && args.next().is_none() => {
+                    println!("{INIT_HELP}");
+                    Ok(0)
+                }
                 _ => Err(usage("unknown help topic")),
             },
             Some("--version" | "-V") => {
@@ -700,7 +775,12 @@ fn main() {
             eprintln!("{message}");
             if show_usage {
                 if let Some(mode) = mode {
-                    eprintln!("Usage: natk {} <source.nk> [options]", mode.name());
+                    let argument = match mode {
+                        Mode::New => "<directory>",
+                        Mode::Init => "[directory]",
+                        _ => "<source.nk>",
+                    };
+                    eprintln!("Usage: natk {} {argument} [options]", mode.name());
                     eprintln!("For more information, try 'natk {} --help'.", mode.name());
                 } else {
                     eprintln!("Usage: natk <command> [options]");

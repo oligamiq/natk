@@ -14,3 +14,4 @@ path = "src/main.rs"
 natk-core = { path = "../natk-core" }
 tempfile = "3.27.0"
 wasmparser = "0.254.0"
+toml = "0.8.23"

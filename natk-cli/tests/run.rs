@@ -266,7 +266,7 @@ fn help_and_version_require_no_source_or_permissions() {
         assert!(help.contains("Usage: natk <command>"));
         assert!(help.contains("run"));
         assert!(help.contains("build") && help.contains("check") && help.contains("verify"));
-        assert!(!help.contains("new"));
+        assert!(help.contains("new") && help.contains("init"));
     }
     for args in [&["run", "-h"][..], &["run", "--help"], &["help", "run"]] {
         let out = command(d.path()).args(args).output().unwrap();
@@ -555,4 +555,131 @@ fn runtime_and_compile_diagnostics_do_not_dump_help() {
     assert!(stderr.contains("Usage: natk run <source.nk> [options]"));
     assert!(stderr.contains("natk run --help"));
     assert!(!stderr.contains("--optimization-report"));
+}
+
+#[test]
+fn new_creates_runnable_project_and_manifest_commands() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("my-project");
+    let out = command(d.path()).arg("new").arg(&root).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let manifest = fs::read_to_string(root.join("natk.toml")).unwrap();
+    assert!(manifest.contains("name = \"my-project\""));
+    assert!(manifest.contains("target = \"core-memoryless\""));
+    assert!(root.join("src/main.nk").exists());
+    ok(
+        &command(&root).arg("run").output().unwrap(),
+        b"Hello, world!\n",
+    );
+    ok(&command(&root).arg("check").output().unwrap(), b"");
+    ok(
+        &command(&root).arg("verify").output().unwrap(),
+        b"Artifact verified\n",
+    );
+    ok(&command(&root).arg("build").output().unwrap(), b"");
+    let wasm = root.join("src/main.wasm");
+    assert!(
+        Command::new("wasm-tools")
+            .arg("validate")
+            .arg(&wasm)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(!root.join("target").exists());
+    assert!(!root.join("natk.lock").exists());
+    fail(
+        &command(d.path()).arg("new").arg(&root).output().unwrap(),
+        "already exists",
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("natk.toml")).unwrap(),
+        manifest
+    );
+}
+
+#[test]
+fn init_preserves_files_and_supports_wasi_manifest_target() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("project with spaces");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("notes.txt"), "keep").unwrap();
+    let out = command(&root)
+        .args(["init", "--name", "wasi-sample", "--target", "wasi-p3"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read(root.join("notes.txt")).unwrap(), b"keep");
+    ok(
+        &command(&root).arg("run").output().unwrap(),
+        b"Hello, world!\n",
+    );
+    ok(&command(&root).arg("build").output().unwrap(), b"");
+    let wasm = root.join("src/main.wasm");
+    assert!(
+        Command::new("wasm-tools")
+            .arg("validate")
+            .arg(&wasm)
+            .status()
+            .unwrap()
+            .success()
+    );
+    ok(
+        &Command::new("wasmtime")
+            .arg("run")
+            .arg(&wasm)
+            .output()
+            .unwrap(),
+        b"Hello, world!\n",
+    );
+    fail(
+        &command(&root).arg("init").output().unwrap(),
+        "already exists",
+    );
+    let conflict = d.path().join("conflict");
+    fs::create_dir_all(conflict.join("src")).unwrap();
+    fs::write(conflict.join("src/main.nk"), "keep").unwrap();
+    fail(
+        &command(&conflict).arg("init").output().unwrap(),
+        "already exists",
+    );
+    assert_eq!(fs::read(conflict.join("src/main.nk")).unwrap(), b"keep");
+    assert!(!conflict.join("natk.toml").exists());
+}
+
+#[test]
+fn manifest_is_explicitly_validated_and_standalone_ignores_it() {
+    let d = tempfile::tempdir().unwrap();
+    fs::create_dir(d.path().join("src")).unwrap();
+    fs::write(d.path().join("src/main.nk"), HELLO).unwrap();
+    let manifest = d.path().join("natk.toml");
+    let base =
+        "[package]\nname = \"test\"\nversion = \"0.1.0\"\n[build]\ntarget = \"core-memoryless\"\n";
+    for (suffix, message) in [
+        ("[dependencies]\nfoo = \"1\"\n", "unsupported"),
+        ("[workspace]\nmembers=[]\n", "unsupported"),
+    ] {
+        fs::write(&manifest, format!("{base}{suffix}")).unwrap();
+        fail(&command(d.path()).arg("build").output().unwrap(), message);
+        assert!(!d.path().join("src/main.wasm").exists());
+        ok(&run(d.path(), "fn main()->u64{return 42;}", &[]), b"42\n");
+    }
+    fs::write(&manifest, base.replace("core-memoryless", "invalid-target")).unwrap();
+    fail(
+        &command(d.path()).arg("run").output().unwrap(),
+        "unsupported target",
+    );
+    fs::write(&manifest, "[broken").unwrap();
+    fail(
+        &command(d.path()).arg("check").output().unwrap(),
+        "Invalid manifest",
+    );
 }
