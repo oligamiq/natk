@@ -1,4 +1,4 @@
-use natk_core::{BinaryOp, Expr, Spanned, UnaryOp};
+use natk_core::{BinaryOp, Expr, FinitePattern, Spanned, UnaryOp};
 fn sym(s: &str) -> u64 {
     let mut n = 0;
     for (i, &b) in s.as_bytes().iter().enumerate() {
@@ -22,6 +22,35 @@ pub fn ast(e: &Spanned<Expr<'_>>) -> u64 {
     let start = e.span.start;
     let end = e.span.end;
     let (kind, op, n, l, r) = match &e.value {
+        Expr::FiniteMatch { value, arms } => (
+            14,
+            0,
+            arms.len() as u64,
+            ast(value),
+            arms.iter().fold(0u64, |h, a| {
+                let arm = &a.value;
+                let patterns = arm.patterns.iter().fold(0u64, |ph, p| {
+                    let (kind, op, count) = match &p.value {
+                        FinitePattern::Number { last, .. } => {
+                            (16, 0, if last.is_some() { 2 } else { 1 })
+                        }
+                        FinitePattern::Bool(b) => (17, u64::from(*b), 0),
+                        FinitePattern::Wildcard => (18, 0, 0),
+                    };
+                    ph.rotate_left(7) ^ seal(kind, op, p.span.start, p.span.end, count, 0, 0)
+                });
+                h.rotate_left(7)
+                    ^ seal(
+                        15,
+                        0,
+                        a.span.start,
+                        a.span.end,
+                        arm.patterns.len() as u64,
+                        patterns,
+                        ast(&arm.body),
+                    )
+            }),
+        ),
         Expr::Number(_) => (1, 0, 0, 0, 0),
         Expr::StringLiteral(_) => (2, 0, 0, 0, 0),
         Expr::Name(_) => (3, 0, 0, 0, 0),

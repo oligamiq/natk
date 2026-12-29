@@ -448,6 +448,12 @@ impl<'a, 'src: 'a> Resolver<'a, 'src> {
     }
     fn expr(&self, e: &mut Expr<'a>, scope: &mut Vec<HashSet<&'a str>>) {
         match e {
+            Expr::FiniteMatch { value, arms } => {
+                self.expr(&mut value.value, scope);
+                for arm in arms {
+                    self.expr(&mut arm.value.body.value, scope);
+                }
+            }
             Expr::Group(x) | Expr::Try(x) | Expr::Unary { operand: x, .. } => {
                 self.expr(&mut x.value, scope)
             }

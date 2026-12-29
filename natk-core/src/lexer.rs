@@ -112,6 +112,7 @@ fn lexer<'src>()
     // Longest spelling first; unlike a free-form operator run, a succession
     // such as `&!` becomes two tokens, and `!=` one token.
     let multi = choice((
+        just("..=").to("..="),
         just("::").to("::"),
         just("=>").to("=>"),
         just("->").to("->"),

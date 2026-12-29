@@ -41,7 +41,26 @@ where
             ident.then_ignore(sym(":")).then(expr.clone()).separated_by(sym(","))
                 .at_least(1).allow_trailing().collect().delimited_by(sym("{"),sym("}"))
         ).map_with(|(name,fields),e|Spanned{value:Expr::StructLiteral{name,fields},span:e.span()}).boxed();
-        let atom = literal.or(ident.then_ignore(sym("::")).then(ident).map_with(|(namespace,name),e| Spanned {value:Expr::Path{namespace:namespace.value,name},span:e.span()})).or(select! {
+        let endpoint = select!{Token::Number(v)=>v}.map_with(|value,e|Spanned{value,span:e.span()});
+        let numeric_pattern = endpoint.then(sym("..=").ignore_then(endpoint).or_not())
+            .map(|(first,last)|FinitePattern::Number{first,last});
+        let pattern = choice((
+            numeric_pattern,
+            kw("true").to(FinitePattern::Bool(true)),
+            kw("false").to(FinitePattern::Bool(false)),
+            just(Token::Ident("_")).to(FinitePattern::Wildcard),
+        )).map_with(|value,e|Spanned{value,span:e.span()});
+        let finite_arm = pattern.separated_by(sym("|")).at_least(1).collect::<Vec<_>>()
+            .then_ignore(sym("=>")).then(expr.clone()).map_with(|(patterns,body),e|Spanned{
+                value:FiniteArm{patterns,body},span:e.span()
+            });
+        let finite_match = kw("match").ignore_then(expr.clone()).then(
+            finite_arm.separated_by(sym(",")).at_least(1).allow_trailing().collect()
+                .delimited_by(sym("{"),sym("}"))
+        ).map_with(|(value,arms),e|Spanned{
+            value:Expr::FiniteMatch{value:Box::new(value),arms},span:e.span()
+        }).boxed();
+        let atom = finite_match.or(literal).or(ident.then_ignore(sym("::")).then(ident).map_with(|(namespace,name),e| Spanned {value:Expr::Path{namespace:namespace.value,name},span:e.span()})).or(select! {
             Token::Ident(s) => Expr::Name(s),
             Token::Number(v) => Expr::Number(v),
             Token::StringLiteral(s) => Expr::StringLiteral(s),

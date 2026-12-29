@@ -1,8 +1,8 @@
 //! Typed finite values, structured direct Core Wasm lowering, and explicit
 //! bounded host interests. No guest memory, hidden pointers, or implicit allocator.
 use crate::{
-    BinaryOp, Block, Diagnostic, Expr, Function, Item, Phase, Span, Spanned, Statement, Type,
-    UnaryOp,
+    BinaryOp, Block, Diagnostic, Expr, FiniteArm, FinitePattern, Function, Item, Phase, Span,
+    Spanned, Statement, Type, UnaryOp,
 };
 use std::collections::HashMap;
 use wasm_encoder::{
@@ -1226,6 +1226,18 @@ impl<'src, 'sig> Body<'src, 'sig> {
     // default for contextless untyped integer literals.
     fn known(&self, expr: &Spanned<Expr<'src>>) -> CResult<Option<ScalarType>> {
         Ok(match &expr.value {
+            Expr::FiniteMatch { arms, .. } => {
+                let mut result = None;
+                for arm in arms {
+                    if let Some(ty) = self.known(&arm.value.body)? {
+                        if let Some(old) = result {
+                            require_type(arm.value.body.span, ty, old)?;
+                        }
+                        result = Some(ty);
+                    }
+                }
+                result
+            }
             Expr::Name(name) => Some(self.lookup(name, expr.span)?.ty),
             Expr::StructLiteral { name, .. } => Some(self.product(name)?),
             Expr::Group(inner) => self.known(inner)?,
@@ -1483,6 +1495,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
             message: "untyped numeric expression has no resolved context".into(),
         })?;
         match &node.value {
+            Expr::FiniteMatch { value, arms } => self.finite_match(value, arms, ty, node.span)?,
             Expr::Number(raw) => {
                 require_type(node.span, ty, ScalarType::U64)?;
                 let bits = literal_u64(raw, node.span)?;
@@ -1818,6 +1831,217 @@ impl<'src, 'sig> Body<'src, 'sig> {
         }
         Ok(ty)
     }
+    /// Emit one balanced decision tree returning an arm index; arm bodies
+    /// are emitted exactly once. Comparisons use the scrutinee's typed lane.
+    fn finite_dispatch(
+        &mut self,
+        local: u32,
+        input: ScalarType,
+        segments: &[crate::finite_match::Segment],
+        outputs: Option<(&[Option<optimization::Constant>], ScalarType)>,
+    ) {
+        if let [only] = segments {
+            if let Some((outputs, _)) = outputs {
+                match outputs[only.arm].expect("typed pure arm") {
+                    optimization::Constant::U64(n) => self.push(I::I64Const(n as i64)),
+                    optimization::Constant::Bool(b) => self.push(I::I32Const(i32::from(b))),
+                }
+            } else {
+                self.push(I::I64Const(only.arm as i64));
+            }
+            return;
+        }
+        let mid = segments.len() / 2;
+        let split = segments[mid].first;
+        self.push(I::LocalGet(local));
+        if input == ScalarType::Bool {
+            debug_assert_eq!(split, 1);
+            self.push(I::I32Eqz);
+        } else {
+            self.push(I::I64Const(split as i64));
+            self.push(I::I64LtU);
+        }
+        let wasm_ty = if matches!(outputs, Some((_, ScalarType::Bool))) {
+            ValType::I32
+        } else {
+            ValType::I64
+        };
+        self.push(I::If(BlockType::Result(wasm_ty)));
+        self.finite_dispatch(local, input, &segments[..mid], outputs);
+        self.push(I::Else);
+        self.finite_dispatch(local, input, &segments[mid..], outputs);
+        self.push(I::End);
+    }
+
+    fn finite_match(
+        &mut self,
+        value: &Spanned<Expr<'src>>,
+        arms: &[Spanned<FiniteArm<'src>>],
+        result: ScalarType,
+        span: Span,
+    ) -> CResult<()> {
+        let mut input = self.known(value)?;
+        for arm in arms {
+            for pattern in &arm.value.patterns {
+                let pattern_ty = match pattern.value {
+                    FinitePattern::Number { .. } => Some(ScalarType::U64),
+                    FinitePattern::Bool(_) => Some(ScalarType::Bool),
+                    FinitePattern::Wildcard => None,
+                };
+                if let Some(pattern_ty) = pattern_ty {
+                    if let Some(old) = input {
+                        require_type(pattern.span, pattern_ty, old)?;
+                    }
+                    input = Some(pattern_ty);
+                }
+            }
+        }
+        let Some(input @ (ScalarType::U64 | ScalarType::Bool)) = input else {
+            return fail(value.span, "finite match requires a u64 or bool scrutinee");
+        };
+        let maximum = if input == ScalarType::Bool {
+            1
+        } else {
+            u64::MAX
+        };
+        let mut rows = Vec::new();
+        for (index, arm) in arms.iter().enumerate() {
+            for pattern in &arm.value.patterns {
+                let (first, last) = match &pattern.value {
+                    FinitePattern::Wildcard => (0, maximum),
+                    FinitePattern::Bool(b) => (u64::from(*b), u64::from(*b)),
+                    FinitePattern::Number { first, last } => {
+                        let a = literal_u64(first.value, first.span)?;
+                        let b = last
+                            .as_ref()
+                            .map(|p| literal_u64(p.value, p.span))
+                            .transpose()?
+                            .unwrap_or(a);
+                        if a > b {
+                            return fail(pattern.span, "descending finite match range");
+                        }
+                        (a, b)
+                    }
+                };
+                rows.push((index, first, last));
+            }
+        }
+        let Some(segments) = crate::finite_match::partition(maximum, &rows) else {
+            return fail(span, "non-exhaustive finite match");
+        };
+
+        let chosen = match (input, self.constant_candidate(value)) {
+            (ScalarType::U64, Some(optimization::Constant::U64(n))) => Some(n),
+            (ScalarType::Bool, Some(optimization::Constant::Bool(b))) => Some(u64::from(b)),
+            _ => None,
+        }
+        .and_then(|n| {
+            segments
+                .iter()
+                .find(|p| n >= p.first && n <= p.last)
+                .map(|p| p.arm)
+        });
+
+        // The input is evaluated once before any pattern test or arm.
+        self.expr(value, Some(input))?;
+        let local = self.fresh_local(input);
+        self.store(local, input);
+        let entry = self.scopes.clone();
+        if let Some(chosen) = chosen {
+            let mut selected_state = None;
+            for (index, arm) in arms.iter().enumerate() {
+                self.scopes = entry.clone();
+                let first = self.code.len();
+                self.expr(&arm.value.body, Some(result))?;
+                if index == chosen {
+                    selected_state = Some(self.scopes.clone());
+                } else {
+                    self.code.truncate(first);
+                    self.origins.truncate(first);
+                }
+            }
+            self.scopes = selected_state.expect("chosen arm checked");
+            return Ok(());
+        }
+
+        // Closed primitive result equality is a semantic proof, not text
+        // similarity. Every original arm must still pass ordinary typing.
+        // Reuse the typed partition without emitting a second arm dispatch.
+        let outputs: Vec<_> = arms
+            .iter()
+            .map(|arm| optimization::constant(&arm.value.body))
+            .collect();
+        let typed_pure = |arm: usize| {
+            matches!(
+                (result, outputs[arm]),
+                (ScalarType::U64, Some(optimization::Constant::U64(_)))
+                    | (ScalarType::Bool, Some(optimization::Constant::Bool(_)))
+            )
+        };
+        if segments.iter().all(|p| typed_pure(p.arm)) {
+            for arm in arms {
+                self.scopes = entry.clone();
+                let first = self.code.len();
+                self.expr(&arm.value.body, Some(result))?;
+                self.code.truncate(first);
+                self.origins.truncate(first);
+            }
+            self.scopes = entry;
+            let mut merged: Vec<crate::finite_match::Segment> = Vec::new();
+            for p in segments {
+                if let Some(last) = merged
+                    .last_mut()
+                    .filter(|old| outputs[old.arm] == outputs[p.arm])
+                {
+                    last.last = p.last;
+                } else {
+                    merged.push(p);
+                }
+            }
+            self.finite_dispatch(local, input, &merged, Some((&outputs, result)));
+            return Ok(());
+        }
+        let decision = self.fresh_local(ScalarType::U64);
+        self.finite_dispatch(local, input, &segments, None);
+        self.store(decision, ScalarType::U64);
+        let target = self.fresh_local(result);
+        let mut reachable: Option<Vec<HashMap<&'src str, Binding>>> = None;
+        let live: std::collections::HashSet<_> = segments.iter().map(|p| p.arm).collect();
+        self.push(I::Block(BlockType::Empty));
+        self.depth += 1;
+        for (index, arm) in arms.iter().enumerate() {
+            self.scopes = entry.clone();
+            let first = self.code.len();
+            self.push(I::LocalGet(decision));
+            self.push(I::I64Const(index as i64));
+            self.push(I::I64Eq);
+            self.push(I::If(BlockType::Empty));
+            self.depth += 1;
+            self.expr(&arm.value.body, Some(result))?;
+            self.store(target, result);
+            self.push(I::Br(1));
+            self.depth -= 1;
+            self.push(I::End);
+            // Static priority can make an arm unreachable. Its entire
+            // source was checked; remove the unreachable code only now.
+            if live.contains(&index) {
+                if let Some(ref other) = reachable {
+                    self.join_owners(other, &self.scopes, span)?;
+                } else {
+                    reachable = Some(self.scopes.clone());
+                }
+            } else {
+                self.code.truncate(first);
+                self.origins.truncate(first);
+            }
+        }
+        self.scopes = reachable.expect("exhaustive nonempty partition");
+        self.depth -= 1;
+        self.push(I::End);
+        self.load(target, result);
+        Ok(())
+    }
+
     fn trap_if(&mut self) {
         self.push(I::If(BlockType::Empty));
         self.checked.push(self.next_origin);

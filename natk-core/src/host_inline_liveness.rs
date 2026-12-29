@@ -103,6 +103,12 @@ impl<'src> Live<'src> {
 
 pub(super) fn collect_reads<'src>(expr: &Expr<'src>, live: &mut Live<'src>) {
     match expr {
+        Expr::FiniteMatch { value, arms } => {
+            collect_reads(&value.value, live);
+            for arm in arms {
+                collect_reads(&arm.value.body.value, live);
+            }
+        }
         Expr::Name(name) => {
             live.read(name, Demand::AllExcept(HashSet::new()));
         }

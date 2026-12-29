@@ -4,6 +4,7 @@ mod ast;
 #[doc(hidden)]
 pub mod codrive;
 mod compiler;
+mod finite_match;
 mod lexer;
 mod modules;
 pub mod semantic_lowering;
