@@ -2624,14 +2624,17 @@ pub fn prepare_codrive_two(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,loc
 // original defined call indices shift +1. No source helper may call either
 // marker. Equal-width checked rewriting preserves body-range offsets.
 pub fn insert_graph_calls(code:&mut Block,begin:u64,end:u64,imports:u64,total:u64,authority:u64,generated:bool)->bool{
-    return insert_graph_calls_mode(&mut code,begin,end,imports,total,authority,missing(),generated);
+    return insert_graph_calls_mode(&mut code,begin,end,imports,total,authority,missing(),generated,1);
 }
 pub fn insert_named_graph_calls(code:&mut Block,begin:u64,end:u64,imports:u64,total:u64,authority:u64,wrapper:u64,generated:bool)->bool{
     if wrapper<imports||wrapper>=total{return false;}
-    return insert_graph_calls_mode(&mut code,begin,end,imports,total,authority,wrapper,generated);
+    return insert_graph_calls_mode(&mut code,begin,end,imports,total,authority,wrapper,generated,1);
 }
-fn insert_graph_calls_mode(code:&mut Block,begin:u64,end:u64,imports:u64,total:u64,authority:u64,wrapper:u64,generated:bool)->bool{
-    if begin>end||end>length(&code)||imports>=total||authority>=imports||total>=4294967295{return false;}
+pub fn insert_three_graph_calls(code:&mut Block,begin:u64,end:u64,imports:u64,total:u64,authority:u64,generated:bool)->bool{
+    return insert_graph_calls_mode(&mut code,begin,end,imports,total,authority,missing(),generated,2);
+}
+fn insert_graph_calls_mode(code:&mut Block,begin:u64,end:u64,imports:u64,total:u64,authority:u64,wrapper:u64,generated:bool,shift:u64)->bool{
+    if begin>end||end>length(&code)||imports>=total||authority>=imports||total>=4294967295-shift{return false;}
     let mut p:u64=begin;
     while p<end{
         let word:u64=read_word(&code,p);if !valid_code_word(word){return false;}
@@ -2642,12 +2645,12 @@ fn insert_graph_calls_mode(code:&mut Block,begin:u64,end:u64,imports:u64,total:u
         }else if op==12||op==13||op==16||op==32||op==33{
             let arg:GraphLeb=graph_u32(&code,p,end);if arg.end==missing(){return false;}
             if op==16{
-                let mut limit:u64=total;if wrapper!=missing(){limit=limit+1;}
+                let mut limit:u64=total+shift-1;if wrapper!=missing(){limit=total+1;}
                 if arg.value>limit||arg.value==wrapper||(!generated&&(arg.value>=total||arg.value==authority)){return false;}
                 let mut physical:u64=arg.value;
                 if wrapper==missing(){
-                    if arg.value==total{physical=imports;}
-                    else if arg.value>=imports{physical=physical+1;}
+                    if arg.value>=total{physical=imports+arg.value-total;}
+                    else if arg.value>=imports{physical=physical+shift;}
                 }else{
                     // C is actual shared caller suffix, C+1 is second
                     // marker sentinel. Insertion and wrapper omission
@@ -2676,6 +2679,12 @@ fn insert_graph_calls_mode(code:&mut Block,begin:u64,end:u64,imports:u64,total:u
     return p==end;
 }
 pub fn emit_function_inserting_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,owner:u64,imports:u64,total:u64,authority:u64)->CheckResult{
+    return emit_function_inserting_graph_mode(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,owner,imports,total,authority,false);
+}
+pub fn emit_function_inserting_three_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,owner:u64,imports:u64,total:u64,authority:u64)->CheckResult{
+    return emit_function_inserting_graph_mode(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,owner,imports,total,authority,true);
+}
+fn emit_function_inserting_graph_mode(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,owner:u64,imports:u64,total:u64,authority:u64,three:bool)->CheckResult{
     let begin_decl:u64=length(&decls);let begin_code:u64=length(&code);
     let begun:CheckResult=begin_function(&s,&layout,&sigs,&mut locals,&mut states,owner);
     if begun.code!=0{return begun;}
@@ -2686,7 +2695,8 @@ pub fn emit_function_inserting_graph(s:&Input,symbols:&Block,layout:&Block,sigs:
     if !return_owners(&layout,&sigs,&mut code,owner)||!byte(&mut code,11){return bad(101,start,end);}
     let cleared:OwnerResult=reset(&mut locals);if cleared.code!=0{return owner_error(cleared);}
     let last:u64=length(&code);
-    if !insert_graph_calls(&mut code,begin_code,last,imports,total,authority,false)||!serialize_body(&decls,&code,&mut out,begin_decl,begin_code){return bad(101,start,end);}
+    let mut shift:u64=1;if three{shift=2;}
+    if !insert_graph_calls_mode(&mut code,begin_code,last,imports,total,authority,missing(),false,shift)||!serialize_body(&decls,&code,&mut out,begin_decl,begin_code){return bad(101,start,end);}
     return good(0);
 }
 
@@ -3206,7 +3216,7 @@ fn graph_match_capture(s:&Input,layout:&Block,locals:&mut Block,code:&mut Block,
     }
     return good(width|(mask<<8));
 }
-fn graph_terminal_match_arm(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,owner:u64,authority:u64,start:u64,end:u64,second:bool)->GraphMatchEdge{
+fn graph_terminal_match_arm(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,owner:u64,authority:u64,start:u64,end:u64,edge_index:u64)->GraphMatchEdge{
     let param:u64=parameter_at(&sigs,authority,0);
     let pair_ty:u64=sig_field(&sigs,param,5);
     let result_ty:u64=sig_field(&sigs,authority,5);
@@ -3255,7 +3265,7 @@ fn graph_terminal_match_arm(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,lo
                     let captured:CheckResult=graph_match_capture(&s,&layout,&mut locals,&mut code,n,end);
                     if captured.code!=0{return graph_match_error(captured);}
                     let mut marker:u64=sig_field(&sigs,authority,11);
-                    if second{marker=callable_count(&sigs);}
+                    if edge_index!=0{marker=callable_count(&sigs)+edge_index-1;}
                     if !byte(&mut code,16)||!uleb(&mut code,marker)||!byte(&mut code,15){return graph_match_bad(101,n.start,n.end);}
                     let frame:OwnerResult=snapshot(&locals,&mut states);
                     if frame.code!=0{return graph_match_error(owner_error(frame));}
@@ -3356,6 +3366,7 @@ fn prepare_codrive_terminal_match(s:&Input,symbols:&Block,layout:&Block,sigs:&Bl
     let mut pos:u64=n.body_start;let mut i:u64=0;let mut seen:u64=0;
     let mut pending:GraphMatchEdge=graph_match_cold();
     let mut second:GraphMatchEdge=graph_match_cold();
+    let mut third:GraphMatchEdge=graph_match_cold();let mut edge_count:u64=0;
     while i<n.count{
         let restored:OwnerResult=restore_snapshot(&mut locals,&states,entry.value);
         if restored.code!=0{return graph_body_error(owner_error(restored));}
@@ -3389,17 +3400,14 @@ fn prepare_codrive_terminal_match(s:&Input,symbols:&Block,layout:&Block,sigs:&Bl
         }
         match block(&s,token_span(after).end,n.body_end){
             Parsed::Ok(arm)=>{
-                let edge:GraphMatchEdge=graph_terminal_match_arm(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,authority,arm.start,arm.end,pending.frame!=missing());
+                let edge:GraphMatchEdge=graph_terminal_match_arm(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,authority,arm.start,arm.end,edge_count);
                 if edge.code!=0{return graph_bad(edge.code,edge.start,edge.end);}
                 if edge.frame!=missing(){
-                    if pending.frame==missing(){pending=edge;}
-                    else{
-                        // The existing exact two-edge writer supports
-                        // ordinary one-owner Pair waits only. Protected
-                        // and third edges remain deliberately unsupported.
-                        if authority_kind!=35||second.frame!=missing(){return graph_bad(2,arm.start,arm.end);}
-                        second=edge;
-                    }
+                    if edge_count==0{pending=edge;}
+                    else if authority_kind!=35||edge_count>=3{return graph_bad(2,arm.start,arm.end);}
+                    else if edge_count==1{second=edge;}
+                    else{third=edge;}
+                    edge_count=edge_count+1;
                 }
                 if !byte(&mut code,11){return graph_bad(101,arm.start,arm.end);}
                 let sep:Token=next(&s,arm.end);
@@ -3437,10 +3445,20 @@ fn prepare_codrive_terminal_match(s:&Input,symbols:&Block,layout:&Block,sigs:&Bl
         if restored_second.code!=0{return graph_body_error(owner_error(restored_second));}
         let resumed_second:CheckResult=graph_terminal_match_resume(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,authority,second,second_decl);
         if resumed_second.code!=0{return graph_body_error(resumed_second);}
+        let third_decl:u64=length(&decls);let third_code:u64=length(&code);
+        if third.frame!=missing(){
+            let restored_third:OwnerResult=restore_snapshot(&mut locals,&states,third.frame);
+            if restored_third.code!=0{return graph_body_error(owner_error(restored_third));}
+            let resumed_third:CheckResult=graph_terminal_match_resume(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,authority,third,third_decl);
+            if resumed_third.code!=0{return graph_body_error(resumed_third);}
+        }
         let released:OwnerResult=release_snapshot(&mut states,entry.value);
         if released.code!=0{return graph_body_error(owner_error(released));}
         match truncate(&mut states,0){Status::Ok=>{},Status::Err(e)=>{return graph_bad(11,n.start,n.end);},}
-        if !capture_word(&mut states,pending.width|(pending.mask<<8))||!capture_word(&mut states,second.width|(second.mask<<8))||!capture_word(&mut states,first_decl)||!capture_word(&mut states,first_code)||!capture_word(&mut states,second_decl)||!capture_word(&mut states,second_code){return graph_bad(11,n.start,n.end);}
+        if !capture_word(&mut states,pending.width|(pending.mask<<8))||!capture_word(&mut states,second.width|(second.mask<<8)){return graph_bad(11,n.start,n.end);}
+        if third.frame!=missing()&&!capture_word(&mut states,third.width|(third.mask<<8)){return graph_bad(11,n.start,n.end);}
+        if !capture_word(&mut states,first_decl)||!capture_word(&mut states,first_code)||!capture_word(&mut states,second_decl)||!capture_word(&mut states,second_code){return graph_bad(11,n.start,n.end);}
+        if third.frame!=missing()&&(!capture_word(&mut states,third_decl)||!capture_word(&mut states,third_code)){return graph_bad(11,n.start,n.end);}
     }
     return GraphBody{code:0,start:0,end:0,width:pending.width,mask:pending.mask,first_decl:first_decl,first_code:first_code,wrapper:missing()};
 }

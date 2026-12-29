@@ -1610,7 +1610,7 @@ fn graph_code(b:&Block,sec:Section,imp:GraphImports,exp:GraphExports,defined:u64
     return p==sec.end&&markers==1;
 }
 pub fn codrive_graph_wasm(out:&Block)->bool{
-    return codrive_single_graph_wasm(&out,false)||codrive_two_graph_wasm(&out)||scoped_graph_wasm(&out);
+    return codrive_single_graph_wasm(&out,false)||codrive_two_graph_wasm(&out)||codrive_three_graph_wasm(&out)||scoped_graph_wasm(&out);
 }
 pub fn scoped_graph_wasm(out:&Block)->bool{return codrive_single_graph_wasm(&out,true);}
 fn codrive_single_graph_wasm(out:&Block,scoped:bool)->bool{
@@ -1814,6 +1814,108 @@ pub fn codrive_two_graph_wasm(out:&Block)->bool{
     let exp:TwoExports=two_graph_exports(&out,t,e,imp,total);if exp.root==missing(){return false;}
     let c:Section=section(&out,e.end,end,10);
     return c.start!=missing()&&c.end==end&&two_graph_code(&out,c,imp,exp,defined,total);
+}
+
+// Exact independent three-edge root-only ordinary native profile. Distinct from the
+// single protected/deadline profile; all edges carry actual typed frames.
+#[copy]
+struct ThreeImports{count:u64,edge0:u64,shape0:u64,edge1:u64,shape1:u64,edge2:u64,shape2:u64}
+fn three_no_imports()->ThreeImports{return ThreeImports{count:missing(),edge0:missing(),shape0:missing(),edge1:missing(),shape1:missing(),edge2:missing(),shape2:missing()};}
+fn three_graph_imports(b:&Block,t:Section,sec:Section)->ThreeImports{
+    let count:Decoded=u32_leb(&b,sec.start,sec.end);
+    if count.next==missing()||(count.value!=21&&count.value!=22){return three_no_imports();}
+    let mut p:u64=count.next;let mut i:u64=0;let mut mask:u64=0;
+    let mut edge0:u64=missing();let mut edge1:u64=missing();let mut shape0:u64=missing();let mut shape1:u64=missing();let mut edge2:u64=missing();let mut shape2:u64=missing();
+    while i<count.value{
+        let ge:u64=codrive_name_parts(&b,p,sec.end,"natk.codrive.","test.graph.v1");
+        if ge!=missing(){
+            let mut field_end:u64=exact_name(&b,ge,sec.end,"edge_0");let mut ordinal:u64=0;
+            if field_end==missing(){field_end=exact_name(&b,ge,sec.end,"edge_1");ordinal=1;}
+            if field_end==missing(){field_end=exact_name(&b,ge,sec.end,"edge_2");ordinal=2;}
+            if field_end==missing()||byte(&b,field_end,sec.end)!=0{return three_no_imports();}
+            p=exact_u32(&b,field_end+1,sec.end,i);if p==missing(){return three_no_imports();}
+            let shape:u64=graph_marker_shape(&b,t,i,false,false);if shape==missing(){return three_no_imports();}
+            if ordinal==2{
+                if edge2!=missing(){return three_no_imports();}edge2=i;shape2=shape;
+            }else if ordinal==1{
+                if edge1!=missing(){return three_no_imports();}edge1=i;shape1=shape;
+            }else{
+                if edge0!=missing(){return three_no_imports();}edge0=i;shape0=shape;
+            }
+        }else{
+            p=codrive_name_parts(&b,p,sec.end,"natk.codrive.","test.v1");if p==missing(){return three_no_imports();}
+            let mut id:u64=0;let mut field_end:u64=missing();
+            while id<19{field_end=codrive_field(&b,p,sec.end,id);if field_end!=missing(){break;}id=id+1;}
+            if id==19||field_end==missing()||(mask&(1<<id))!=0||byte(&b,field_end,sec.end)!=0{return three_no_imports();}
+            p=exact_u32(&b,field_end+1,sec.end,i);
+            if p==missing()||!codrive_signature(&b,t,i,id){return three_no_imports();}
+            mask=mask|(1<<id);
+        }
+        i=i+1;
+    }
+    if p!=sec.end||edge0==missing()||edge1==missing()||edge2==missing()||(mask&262143)!=262143{return three_no_imports();}
+    return ThreeImports{count:count.value,edge0:edge0,shape0:shape0,edge1:edge1,shape1:shape1,edge2:edge2,shape2:shape2};
+}
+#[copy]
+struct ThreeExports{root:u64,resume0:u64,resume1:u64,resume2:u64}
+fn three_no_exports()->ThreeExports{return ThreeExports{root:missing(),resume0:missing(),resume1:missing(),resume2:missing()};}
+fn three_graph_exports(b:&Block,t:Section,sec:Section,imp:ThreeImports,total:u64)->ThreeExports{
+    let p:u64=exact_u32(&b,sec.start,sec.end,4);if p==missing(){return three_no_exports();}
+    let q:u64=exact_name(&b,p,sec.end,"_start");
+    if q==missing()||byte(&b,q,sec.end)!=0{return three_no_exports();}
+    let root:Decoded=u32_leb(&b,q+1,sec.end);
+    if root.next==missing()||root.value<imp.count||root.value>=total-3{return three_no_exports();}
+    let r0:u64=pending_export(&b,root.next,sec.end,"__natk_resume",total-3);
+    if r0==missing(){return three_no_exports();}
+    let r1:u64=pending_export(&b,r0,sec.end,"__natk_resume_1",total-2);
+    if r1==missing()||pending_export(&b,r1,sec.end,"__natk_resume_2",total-1)!=sec.end{return three_no_exports();}
+    if !graph_stage_type(&b,t,root.value,false,0)||!graph_stage_type(&b,t,total-3,true,imp.shape0)||!graph_stage_type(&b,t,total-2,true,imp.shape1)||!graph_stage_type(&b,t,total-1,true,imp.shape2){return three_no_exports();}
+    return ThreeExports{root:root.value,resume0:total-3,resume1:total-2,resume2:total-1};
+}
+fn three_graph_code(b:&Block,sec:Section,imp:ThreeImports,exp:ThreeExports,defined:u64,total:u64)->bool{
+    if !code(&b,sec,defined,total){return false;}
+    let count:Decoded=u32_leb(&b,sec.start,sec.end);let mut p:u64=count.next;
+    let mut body:u64=imp.count;let mut seen0:bool=false;let mut seen1:bool=false;let mut seen2:bool=false;
+    while body<total{
+        let size:Decoded=u32_leb(&b,p,sec.end);
+        if size.next==missing()||size.next>sec.end||size.value>sec.end-size.next{return false;}
+        let end:u64=size.next+size.value;let mut at:u64=body_declarations(&b,size.next,end);
+        if at==missing(){return false;}
+        while at<end{
+            let op:u64=byte(&b,at,end);let next:u64=check_op_end(&b,at,end,op);
+            if next==missing()||next<=at||next>end{return false;}
+            if op==16{
+                let idx:Decoded=u32_leb(&b,at+1,end);
+                if idx.next!=next||idx.value==exp.root||idx.value==exp.resume0||idx.value==exp.resume1||idx.value==exp.resume2{return false;}
+                if idx.value==imp.edge0{
+                    if body!=exp.root||seen0||byte(&b,next,end)!=15{return false;}seen0=true;
+                }
+                if idx.value==imp.edge1{
+                    if body!=exp.root||seen1||byte(&b,next,end)!=15{return false;}seen1=true;
+                }
+                if idx.value==imp.edge2{
+                    if body!=exp.root||seen2||byte(&b,next,end)!=15{return false;}seen2=true;
+                }
+            }
+            at=next;
+        }
+        p=end;body=body+1;
+    }
+    return p==sec.end&&seen0&&seen1&&seen2;
+}
+pub fn codrive_three_graph_wasm(out:&Block)->bool{
+    let end:u64=length(&out);
+    if end<8||byte(&out,0,end)!=0||byte(&out,1,end)!=97||byte(&out,2,end)!=115||byte(&out,3,end)!=109||byte(&out,4,end)!=1||byte(&out,5,end)!=0||byte(&out,6,end)!=0||byte(&out,7,end)!=0{return false;}
+    let t:Section=section(&out,8,end,1);if t.start==missing(){return false;}
+    let total:u64=types(&out,t);if total==missing(){return false;}
+    let i:Section=section(&out,t.end,end,2);if i.start==missing(){return false;}
+    let imp:ThreeImports=three_graph_imports(&out,t,i);if imp.count==missing(){return false;}
+    let f:Section=section(&out,i.end,end,3);if f.start==missing(){return false;}
+    let defined:u64=codrive_functions(&out,f,imp.count,total);if defined==missing()||defined<4{return false;}
+    let e:Section=section(&out,f.end,end,7);if e.start==missing(){return false;}
+    let exp:ThreeExports=three_graph_exports(&out,t,e,imp,total);if exp.root==missing(){return false;}
+    let c:Section=section(&out,e.end,end,10);
+    return c.start!=missing()&&c.end==end&&three_graph_code(&out,c,imp,exp,defined,total);
 }
 
 // Exact terminal explicit-output ABI verification over emitted bytes, not

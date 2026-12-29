@@ -13912,7 +13912,7 @@ async fn main()->u64{"#)
         base.replace("return settle_pair(returned)+finish_bucket(pool)+adjust(score,flag);","return finish_bucket(pool)+adjust(score,flag);"),
         base.replace("return settle_pair(returned)+finish_bucket(pool)+score;","return true;"),
         base.replace("return settle_pair(q)+finish_bucket(pool)+9;","return settle_pair(q)+9;"),
-        base.replace("Pick::ColdB(q)=>{return settle_pair(q)+finish_bucket(pool)+9;}","Pick::ColdB(q)=>{let resumed:TestPair=await wait_owned(q);return settle_pair(resumed)+finish_bucket(pool)+9;}"),
+        r53_terminal_three_source(0).replace("Pick::ColdA(q)=>{return settle_pair(q)+finish_bucket(pool)+5;}","Pick::ColdA(q)=>{let resumed:TestPair=await wait_owned(q);return settle_pair(resumed)+finish_bucket(pool)+5;}"),
     ]{
         assert_ne!(invalid,base);
         r35_reject(&c,&invalid,&modules,None);
@@ -13930,4 +13930,222 @@ async fn main()->u64{"#)
     wasmparser::Validator::new().validate_all(&bad).unwrap();
     assert!(!r31_prove(&verifier, &bad));
     assert!(natk_core::load_bootstrap_artifact(bad).is_err());
+}
+
+fn r53_terminal_three_source(which: u64) -> String {
+    let source = r52_terminal_nominal_multi_source(which).replace(
+        "Pick::ColdB(q)=>{return settle_pair(q)+finish_bucket(pool)+9;}",
+        "Pick::ColdB(q)=>{let mut score:u64=29;let mut flag:bool=false;let mut extra:u64=13;let returned:TestPair=await wait_owned(q);return settle_pair(returned)+finish_bucket(pool)+adjust(score,flag)+extra;}",
+    );
+    if which == 3 {
+        source.replace(
+            "create_owner(&mut pool,false,42)",
+            "create_owner(&mut pool,true,42)",
+        )
+    } else {
+        source
+    }
+}
+
+fn r53_three_root_shape(bytes: &[u8]) {
+    use wasmparser::{
+        Operator, Parser, Payload, TypeRef,
+        ValType::{I32, I64},
+    };
+    let mut types = Vec::new();
+    let mut edges = [None; 3];
+    let mut resumes = [None; 3];
+    let mut root = None;
+    let mut imported = 0u32;
+    let mut physical = 0u32;
+    let mut markers = Vec::new();
+    for payload in Parser::new(0).parse_all(bytes) {
+        match payload.unwrap() {
+            Payload::TypeSection(s) => {
+                types.extend(s.into_iter_err_on_gc_types().map(Result::unwrap))
+            }
+            Payload::ImportSection(s) => {
+                for i in s.into_imports() {
+                    let i = i.unwrap();
+                    let TypeRef::Func(t) = i.ty else {
+                        panic!("nonfunction import")
+                    };
+                    assert_eq!(t, imported);
+                    if i.module == "natk.codrive.test.graph.v1" {
+                        let n = match i.name {
+                            "edge_0" => 0,
+                            "edge_1" => 1,
+                            "edge_2" => 2,
+                            _ => panic!("extra graph edge"),
+                        };
+                        assert!(edges[n].replace(imported).is_none());
+                    } else {
+                        assert_eq!(i.module, "natk.codrive.test.v1");
+                    }
+                    imported += 1;
+                }
+            }
+            Payload::FunctionSection(s) => {
+                for f in s {
+                    assert_eq!(f.unwrap(), imported + physical);
+                    physical += 1;
+                }
+            }
+            Payload::ExportSection(s) => {
+                assert_eq!(s.count(), 4);
+                for e in s {
+                    let e = e.unwrap();
+                    match e.name {
+                        "_start" => assert!(root.replace(e.index).is_none()),
+                        "__natk_resume" => assert!(resumes[0].replace(e.index).is_none()),
+                        "__natk_resume_1" => assert!(resumes[1].replace(e.index).is_none()),
+                        "__natk_resume_2" => assert!(resumes[2].replace(e.index).is_none()),
+                        _ => panic!("extra export"),
+                    }
+                }
+                physical = 0;
+            }
+            Payload::CodeSectionEntry(b) => {
+                let idx = imported + physical;
+                physical += 1;
+                let ops = b
+                    .get_operators_reader()
+                    .unwrap()
+                    .into_iter()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap();
+                for (j, op) in ops.iter().enumerate() {
+                    if let Operator::Call { function_index } = op {
+                        assert_ne!(Some(*function_index), root);
+                        assert!(!resumes.contains(&Some(*function_index)));
+                        if edges.contains(&Some(*function_index)) {
+                            assert_eq!(Some(idx), root);
+                            assert!(matches!(ops[j + 1], Operator::Return));
+                            markers.push(*function_index);
+                        }
+                    }
+                }
+            }
+            Payload::Version { .. } | Payload::CodeSectionStart { .. } | Payload::End(_) => {}
+            _ => panic!("hidden state or unexpected section"),
+        }
+    }
+    assert_eq!(imported, 22);
+    assert_eq!(markers, edges.map(Option::unwrap));
+    let shapes = [
+        vec![I64, I64, I64],
+        vec![I64, I64, I64, I32],
+        vec![I64, I64, I64, I32, I64],
+    ];
+    for i in 0..3 {
+        for index in [edges[i].unwrap(), resumes[i].unwrap()] {
+            assert_eq!(types[index as usize].params(), shapes[i]);
+        }
+    }
+}
+
+#[test]
+fn native_terminal_nominal_three_direct_edges_actual_parity() {
+    use natk_core::codrive::TestWake::{Left, Right};
+    let c = compiler();
+    for which in 0..4 {
+        let source = r53_terminal_three_source(which);
+        let stage0 = natk_core::compile(&source)
+            .expect("Stage0 supports this three-edge nominal terminal dispatch");
+        let (status, bytes) = output(&c, framed(&source, &r32_modules(R32_ASYNC)));
+        assert_eq!(
+            status,
+            Value::U64(0),
+            "{which}: Stage0 accepted same source"
+        );
+        let bytes = bytes.unwrap();
+        r53_three_root_shape(&bytes);
+        let native = natk_core::load_bootstrap_artifact(bytes).unwrap();
+        for wake in [Left, Right] {
+            let (sv, sr) = natk_core::execute_with_codrive_wake(&stage0, 1_000_000, wake).unwrap();
+            let (nv, nr) = natk_core::execute_with_codrive_wake(&native, 1_000_000, wake).unwrap();
+            assert_eq!(nv, sv);
+            assert_eq!(
+                (
+                    nr.workers_started,
+                    nr.registrations,
+                    nr.guest_resume_calls,
+                    nr.stop_requests,
+                    nr.settled
+                ),
+                (
+                    sr.workers_started,
+                    sr.registrations,
+                    sr.guest_resume_calls,
+                    sr.stop_requests,
+                    sr.settled
+                )
+            );
+            if which == 2 {
+                assert_eq!(
+                    (nr.workers_started, nr.registrations, nr.guest_resume_calls),
+                    (0, 0, 0)
+                );
+            } else {
+                assert_eq!(
+                    (
+                        nr.workers_started,
+                        nr.registrations,
+                        nr.guest_resume_calls,
+                        nr.stop_requests,
+                        nr.settled
+                    ),
+                    (2, 1, 1, 1, 2)
+                );
+            }
+        }
+        if which == 3 {
+            let attr =
+                "#[expect(async_save,async_restore,async_state_transition,no_suspend,no_alloc)]";
+            let annotated = r35_annotate(&source, attr);
+            let modules = r32_modules(R32_ASYNC);
+            let (status, bytes, rows) = r35_diag(&c, &annotated, &modules);
+            assert_eq!(status, Value::U64(0));
+            assert_eq!(bytes.unwrap().as_slice(), native.wasm());
+            assert_eq!(
+                rows.unwrap(),
+                r35_rows(
+                    &annotated,
+                    &modules,
+                    &[(attr, &[(4, 107), (8, 106), (16, 106), (32, 106), (64, 106)])]
+                )
+            );
+            r35_reject(
+                &c,
+                &r35_annotate(&source, "#[require(async_state_transition)]"),
+                &modules,
+                Some(106),
+            );
+            r35_reject(
+                &c,
+                &r35_annotate(&source, "#[require(no_alloc)]"),
+                &modules,
+                Some(107),
+            );
+            let invalid = source.replace(
+                "return settle_pair(returned)+finish_bucket(pool)+adjust(score,flag)+extra;",
+                "return finish_bucket(pool)+adjust(score,flag)+extra;",
+            );
+            assert_ne!(invalid, source);
+            assert!(natk_core::compile(&invalid).is_err());
+            r35_reject(&c, &invalid, &modules, None);
+            let verifier = natk_pending_verifier(
+                &VERIFY_PENDING
+                    .replace("::pending_test_wasm;", "::codrive_graph_wasm;")
+                    .replace("pending_test_wasm(&b)", "codrive_graph_wasm(&b)"),
+            );
+            assert!(r31_prove(&verifier, native.wasm()));
+            let mut bad = native.wasm().to_vec();
+            let field = bad.windows(6).position(|w| w == b"edge_2").unwrap();
+            bad[field + 5] = b'1';
+            wasmparser::Validator::new().validate_all(&bad).unwrap();
+            assert!(!r31_prove(&verifier, &bad));
+            assert!(natk_core::load_bootstrap_artifact(bad).is_err());
+        }
+    }
 }
