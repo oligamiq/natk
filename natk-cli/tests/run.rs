@@ -356,7 +356,7 @@ fn build_without_running_or_authorizing_guest_io() {
     ok(&output, b"");
     let default = d.path().join("app with space.wasm");
     let pure = fs::read(&default).unwrap();
-    assert_eq!(pure.len(), 40);
+    assert_eq!(pure.len(), 39);
     assert!(
         Command::new("wasm-tools")
             .arg("validate")
@@ -1045,4 +1045,53 @@ fn expand_machine_matches_actual_typed_decision_partitions() {
     assert!(wat.status.success(), "{:?}", wat.stderr);
     assert!(String::from_utf8(wat.stdout).unwrap().contains("(module"));
     assert_eq!(fs::read_dir(d.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn optimized_terminal_tree_preserves_explicit_semantic_owner_edges() {
+    let d = tempfile::tempdir().unwrap();
+    let file = source(
+        d.path(),
+        r#"
+#[noncopy] enum Counter{Count(u64)}
+fn update(c:&mut Counter,b:bool)->u64 {
+    if b { c.payload=c.payload+1; return c.payload; }
+    else { c.payload=c.payload+2; return c.payload; }
+}
+fn take(c:Counter)->u64{match c{Counter::Count(n)=>{return n;},}}
+fn main()->u64{let mut c=Counter::Count(40);let n=update(&mut c,true);return n+take(c);}
+"#,
+    );
+    let out = command(d.path())
+        .arg("expand")
+        .arg(&file)
+        .args(["--stage", "lowered"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report = String::from_utf8(out.stdout).unwrap();
+    let function = report.split("function take").next().unwrap();
+    assert_eq!(function.matches("edge=Explicit").count(), 2, "{function}");
+    assert!(!function.contains("edge=Fallthrough"), "{function}");
+    let out = command(d.path())
+        .arg("expand")
+        .arg(&file)
+        .args(["--stage", "wasm"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let wat = String::from_utf8(out.stdout).unwrap();
+    assert!(!wat.lines().any(|line| line.trim() == "return"), "{wat}");
+    ok(
+        &command(d.path()).arg("run").arg(&file).output().unwrap(),
+        b"82\n",
+    );
 }

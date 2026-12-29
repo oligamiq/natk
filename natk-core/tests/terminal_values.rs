@@ -1,0 +1,186 @@
+// Actual ordinary pure structured result lowering, not textual WAT filtering.
+use natk_core::{Value, compile, execute};
+use wasmparser::{BlockType, Operator, Parser, Payload, ValType, Validator};
+
+const BORROWED_IF: &str = r#"
+#[noncopy] enum Counter { Count(u64) }
+fn update(c:&mut Counter,b:bool)->u64 {
+    if b { c.payload=c.payload+1; return c.payload; }
+    else { c.payload=c.payload+2; return c.payload; }
+}
+fn take(c:Counter)->u64{match c{Counter::Count(n)=>{return n;},}}
+fn main()->u64{let mut c=Counter::Count(40);let n=update(&mut c,true);return n+take(c);}
+"#;
+const NESTED_MATCH: &str = r#"
+#[noncopy] enum Choice{A(u64),B(u64)}
+fn take(c:Choice,b:bool)->u64 {
+    if b { match c { Choice::A(n)=>{return n;}, Choice::B(n)=>{return n+1;}, } }
+    else { match c { Choice::A(n)=>{return n+2;}, Choice::B(n)=>{return n+3;}, } }
+}
+fn main()->u64{let c=Choice::B(40);return take(c,true);}
+"#;
+fn bodies(bytes: &[u8]) -> Vec<Vec<Operator<'_>>> {
+    Validator::new().validate_all(bytes).unwrap();
+    Parser::new(0)
+        .parse_all(bytes)
+        .filter_map(|p| match p.unwrap() {
+            Payload::CodeSectionEntry(b) => Some(
+                b.get_operators_reader()
+                    .unwrap()
+                    .into_iter()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap(),
+            ),
+            _ => None,
+        })
+        .collect()
+}
+#[test]
+fn terminal_scalar_if_returns_borrowed_owner_lanes_once() {
+    let a = compile(BORROWED_IF).unwrap();
+    assert_eq!(execute(&a, 100_000).unwrap(), Value::U64(82));
+    let b = bodies(a.wasm());
+    let body = b
+        .iter()
+        .find(|ops| {
+            ops.iter().any(|op| {
+                matches!(
+                    op,
+                    Operator::If {
+                        blockty: BlockType::Type(ValType::I64)
+                    }
+                )
+            })
+        })
+        .expect("typed result if");
+    assert!(!body.iter().any(|op| matches!(op, Operator::Return)));
+    assert!(matches!(
+        body.as_slice(),
+        [
+            ..,
+            Operator::End,
+            Operator::LocalGet { local_index: 0 },
+            Operator::LocalGet { local_index: 1 },
+            Operator::End
+        ]
+    ));
+    assert!(
+        body.iter().any(|op| matches!(op, Operator::Unreachable)),
+        "checked overflow trap retained"
+    );
+    let other =
+        compile(&BORROWED_IF.replace("update(&mut c,true)", "update(&mut c,false)")).unwrap();
+    assert_eq!(execute(&other, 100_000).unwrap(), Value::U64(84));
+}
+#[test]
+fn terminal_nested_match_keeps_real_invalid_tag_trap_but_no_outer_sentinel() {
+    let a = compile(NESTED_MATCH).unwrap();
+    assert_eq!(execute(&a, 100_000).unwrap(), Value::U64(41));
+    let b = bodies(a.wasm());
+    let body = b
+        .iter()
+        .find(|ops| {
+            ops.iter().any(|op| {
+                matches!(
+                    op,
+                    Operator::If {
+                        blockty: BlockType::Type(ValType::I64)
+                    }
+                )
+            })
+        })
+        .expect("typed outer if");
+    assert!(
+        body.iter()
+            .filter(|op| matches!(
+                op,
+                Operator::If {
+                    blockty: BlockType::Type(ValType::I64)
+                }
+            ))
+            .count()
+            >= 3
+    );
+    assert!(!body.iter().any(|op| matches!(op, Operator::Return)));
+    assert!(matches!(
+        body.as_slice(),
+        [.., Operator::End, Operator::End]
+    ));
+    assert!(
+        body.iter().any(|op| matches!(op, Operator::Unreachable)),
+        "unknown-tag/checked trap remains"
+    );
+    let other = compile(&NESTED_MATCH.replace("take(c,true)", "take(c,false)")).unwrap();
+    assert_eq!(execute(&other, 100_000).unwrap(), Value::U64(43));
+}
+#[test]
+fn terminal_optimization_preserves_real_traps_and_early_returns() {
+    let src = "fn main()->u64{let mut n:u64=0;if n==0{return 1/n;}else{return 7;}}";
+    let a = compile(src).unwrap();
+    assert!(execute(&a, 100_000).is_err());
+    let src = "fn main()->u64{let mut b:bool=true;if b{return 7;}return 42;}";
+    let a = compile(src).unwrap();
+    assert_eq!(execute(&a, 100_000).unwrap(), Value::U64(7));
+    assert_eq!(
+        bodies(a.wasm())[0]
+            .iter()
+            .filter(|op| matches!(op, Operator::Return))
+            .count(),
+        1
+    );
+}
+#[test]
+fn terminal_unit_roundtrip_and_invalid_owner_or_proof_reject() {
+    let src = r#"
+#[noncopy] enum Counter{Count(u64)}
+fn step(c:&mut Counter,b:bool){
+    if b { c.payload=c.payload+1; return; }
+    else { c.payload=c.payload+2; return; }
+}
+fn take(c:Counter)->u64{match c{Counter::Count(n)=>{return n;},}}
+fn main()->u64{let mut c=Counter::Count(40);step(&mut c,false);return take(c);}
+"#;
+    let a = compile(src).unwrap();
+    assert_eq!(execute(&a, 100_000).unwrap(), Value::U64(42));
+    let b = bodies(a.wasm());
+    assert!(b.iter().any(|body| matches!(
+        body.as_slice(),
+        [
+            ..,
+            Operator::End,
+            Operator::LocalGet { local_index: 0 },
+            Operator::LocalGet { local_index: 1 },
+            Operator::End
+        ]
+    ) && !body.iter().any(|op| matches!(op, Operator::Return))));
+    let bad = r#"
+#[noncopy] enum Owner{Value(u64)}
+fn bad(o:Owner,b:bool)->u64{if b{return 0;}else{match o{Owner::Value(n)=>{return n;},}}}
+fn main()->u64{return 0;}
+"#;
+    assert!(
+        compile(bad)
+            .unwrap_err()
+            .iter()
+            .any(|d| d.message.contains("live nonCopy owner"))
+    );
+    let bad = BORROWED_IF.replace("fn update(", "#[require(overflow_check)] fn update(");
+    assert!(
+        compile(&bad)
+            .unwrap_err()
+            .iter()
+            .any(|d| d.message.contains("overflow_check"))
+    );
+}
+#[test]
+fn terminal_owner_epilogue_never_escapes_scoped_optimization_evidence() {
+    let src = BORROWED_IF.replace("if b {", "#[require(computation)] if b {");
+    let errors = compile(&src).unwrap_err();
+    assert!(errors.iter().any(|d| d.message.contains("computation")));
+    let advisory = BORROWED_IF.replace("if b {", "#[expect(computation)] if b {");
+    let a = compile(&advisory).unwrap();
+    assert_eq!(execute(&a, 100_000).unwrap(), Value::U64(82));
+    assert!(a.optimization_report().iter().any(
+        |e| e.property == "computation" && e.status == natk_core::OptimizationStatus::Retained
+    ));
+}

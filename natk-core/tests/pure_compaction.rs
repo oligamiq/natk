@@ -74,7 +74,7 @@ fn shape(a: &Artifact) -> Shape {
 #[test]
 fn folded_constant_helper_and_dead_leaf_reduce_to_same_final_bytes_as_direct_main() {
     let direct = compile("fn main()->u64{return 42;}").unwrap();
-    assert_eq!(direct.wasm().len(), 40);
+    assert_eq!(direct.wasm().len(), 39);
     for src in [
         "fn answer()->u64{return 42;}fn main()->u64{return answer();}",
         "fn main()->u64{return answer();}fn answer()->u64{return 42;}",

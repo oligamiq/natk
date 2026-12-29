@@ -756,6 +756,26 @@ fn pending_test_arguments<'a, 'src>(
     };
     (name.value == "pending_once").then_some(arguments)
 }
+/// How the final source statement yields a function result. Structured
+/// results use only the normal scalar/unit lanes; borrowed owners remain
+/// in their existing locals until the one common function epilogue.
+#[derive(Clone, Copy)]
+enum TerminalValue {
+    None,
+    Direct,
+    Structured(BlockType),
+}
+impl TerminalValue {
+    fn block_type(self) -> BlockType {
+        match self {
+            Self::Structured(ty) => ty,
+            _ => BlockType::Empty,
+        }
+    }
+    fn structured(self) -> bool {
+        matches!(self, Self::Structured(_))
+    }
+}
 struct Body<'src, 'sig> {
     profile: BuildProfile,
     signatures: &'sig HashMap<&'src str, Signature>,
@@ -1034,14 +1054,22 @@ impl<'src, 'sig> Body<'src, 'sig> {
             operations.push(operation);
         }
     }
-    fn append_owners(&mut self, edge: crate::semantic_lowering::ReturnEdge) {
+    fn record_return_owners(&mut self, edge: crate::semantic_lowering::ReturnEdge) {
         for (i, ty) in self.returned_owners.clone() {
             self.record(|this| crate::semantic_lowering::Operation::ReturnOwner {
                 owner: this.owner_lane(i, ty),
                 edge,
             });
+        }
+    }
+    fn load_return_owners(&mut self) {
+        for (i, ty) in self.returned_owners.clone() {
             self.load(i, ty);
         }
+    }
+    fn append_owners(&mut self, edge: crate::semantic_lowering::ReturnEdge) {
+        self.record_return_owners(edge);
+        self.load_return_owners();
     }
     fn transfer_owner(&mut self, owner: &OwnerRoundtrip<'src>) {
         let b = owner.binding;
@@ -2499,16 +2527,22 @@ impl<'src, 'sig> Body<'src, 'sig> {
     }
     // returns true only when every path through this statement terminates locally.
     fn stmt(&mut self, node: &Spanned<Statement<'src>>) -> CResult<bool> {
-        self.stmt_value(&node.value, node.span)
+        self.stmt_value(&node.value, node.span, TerminalValue::None)
     }
-    fn stmt_value(&mut self, statement: &Statement<'src>, span: Span) -> CResult<bool> {
+    // Only a proven final terminal tree may yield values instead of returning.
+    fn stmt_value(
+        &mut self,
+        statement: &Statement<'src>,
+        span: Span,
+        terminal: TerminalValue,
+    ) -> CResult<bool> {
         match statement {
             Statement::Attributed {
                 attributes,
                 statement,
             } => {
                 let start = self.next_origin;
-                let result = self.stmt(statement)?;
+                let result = self.stmt_value(&statement.value, statement.span, terminal)?;
                 self.assertions.extend(optimization::requests(
                     attributes,
                     start..self.next_origin,
@@ -2645,8 +2679,16 @@ impl<'src, 'sig> Body<'src, 'sig> {
                     require_type(span, ScalarType::Unit, expected)?;
                 }
                 self.no_live_owned(span)?;
-                self.append_owners(crate::semantic_lowering::ReturnEdge::Explicit);
-                self.push(I::Return);
+                if terminal.structured() {
+                    // Keep source semantic return edges even when optimized
+                    // physical loads move into the common epilogue.
+                    self.record_return_owners(crate::semantic_lowering::ReturnEdge::Explicit);
+                } else {
+                    self.append_owners(crate::semantic_lowering::ReturnEdge::Explicit);
+                }
+                if matches!(terminal, TerminalValue::None) {
+                    self.push(I::Return);
+                }
                 return Ok(true);
             }
             Statement::Break | Statement::Continue => {
@@ -2667,7 +2709,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 };
                 let entry = self.scopes.clone();
                 let mut reachable: Option<Vec<HashMap<&'src str, Binding>>> = None;
-                let mut terminal = None;
+                let mut terminal_state = None;
                 let count = self.enums[id as usize].variants.len();
                 let local = self.fresh_local(ty);
                 self.store(local, ty);
@@ -2694,7 +2736,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
                     self.push(I::LocalGet(local));
                     self.push(I::I64Const(tag as i64));
                     self.push(I::I64Eq);
-                    self.push(I::If(BlockType::Empty));
+                    self.push(I::If(terminal.block_type()));
                     let arm_start = self.code.len();
                     self.depth += 1;
                     self.scopes.push(HashMap::new());
@@ -2714,7 +2756,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
                             },
                         )?;
                     }
-                    let returned = self.block(&arm.body, None)?;
+                    let returned = self.block_mode(&arm.body, None, terminal)?;
                     terminates &= returned;
                     // Arm payload is a real owner in this scope, not a
                     // hidden discard when the arm falls through.
@@ -2725,7 +2767,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
                             Some((arm_start..self.code.len(), self.scopes.clone(), returned));
                     }
                     if returned {
-                        terminal = Some(self.scopes.clone());
+                        terminal_state = Some(self.scopes.clone());
                     } else {
                         if let Some(ref other) = reachable {
                             self.join_owners(other, &self.scopes, span)?;
@@ -2733,13 +2775,36 @@ impl<'src, 'sig> Body<'src, 'sig> {
                             reachable = Some(self.scopes.clone());
                         }
                     }
-                    self.depth -= 1;
-                    self.push(I::End);
+                    if terminal.structured() {
+                        // Each arm yields the normal result to its If. The
+                        // next discriminant test runs only in the other arm.
+                        // This avoids an extra multivalue block/br layer.
+                        if !returned {
+                            return fail(
+                                arm.body.span,
+                                "terminal match arm did not yield a result",
+                            );
+                        }
+                        self.push(I::Else);
+                    } else {
+                        self.depth -= 1;
+                        self.push(I::End);
+                    }
                 }
                 if seen.iter().any(|s| !s) {
                     return fail(span, "non-exhaustive match");
                 }
-                self.scopes = reachable.or(terminal).unwrap_or(entry);
+                self.scopes = reachable.or(terminal_state).unwrap_or(entry);
+                if terminal.structured() {
+                    // Real invalid discriminant trap, distinct from the
+                    // synthetic outer function-end sentinel. Each valid
+                    // typed If yields its value; close the nested else chain.
+                    self.push(I::Unreachable);
+                    for _ in arms {
+                        self.depth -= 1;
+                        self.push(I::End);
+                    }
+                }
                 if let Some((range, state, returned)) = selected_arm {
                     // Preserve scrutinee evaluation and its payload owner
                     // transfer, and keep one unconditional control block for
@@ -2752,7 +2817,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
                         let chosen_code: Vec<_> = self.code.drain(range).collect();
                         self.code.truncate(prefix_end);
                         self.origins.truncate(prefix_end);
-                        self.push(I::Block(BlockType::Empty));
+                        self.push(I::Block(terminal.block_type()));
                         self.code.extend(chosen_code);
                         self.origins.extend(chosen_origins);
                         self.push(I::End);
@@ -2762,7 +2827,12 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 }
                 return Ok(terminates);
             }
-            Statement::Block(block) => return self.block(block, None),
+            Statement::Block(block) => {
+                if terminal.structured() {
+                    return self.block_mode(block, None, terminal);
+                }
+                return self.block(block, None);
+            }
             Statement::While { condition, body } => {
                 self.no_live_owned(span)?;
                 self.push(I::Block(BlockType::Empty));
@@ -2788,10 +2858,10 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 self.expr(condition, Some(ScalarType::Bool))?;
                 let selected = self.constant_candidate(condition);
                 let entry = self.scopes.clone();
-                self.push(I::If(BlockType::Empty));
+                self.push(I::If(terminal.block_type()));
                 let then_start = self.code.len();
                 self.depth += 1;
-                let a = self.block(then_block, None)?;
+                let a = self.block_mode(then_block, None, terminal)?;
                 let true_state = self.scopes.clone();
                 self.scopes = entry;
                 let then_end = self.code.len();
@@ -2799,10 +2869,13 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 let b = if let Some(otherwise) = otherwise {
                     self.push(I::Else);
                     else_start = self.code.len();
-                    self.stmt(otherwise)?
+                    self.stmt_value(&otherwise.value, otherwise.span, terminal)?
                 } else {
                     false
                 };
+                if terminal.structured() && !(a && b) {
+                    return fail(span, "terminal conditional has a non-returning branch");
+                }
                 let false_state = self.scopes.clone();
                 let else_end = self.code.len();
                 self.depth -= 1;
@@ -2833,7 +2906,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
                     let selected_code: Vec<_> = self.code.drain(range).collect();
                     self.code.truncate(start);
                     self.origins.truncate(start);
-                    self.push(I::Block(BlockType::Empty));
+                    self.push(I::Block(terminal.block_type()));
                     self.code.extend(selected_code);
                     self.origins.extend(selected_origins);
                     self.push(I::End);
@@ -2844,10 +2917,24 @@ impl<'src, 'sig> Body<'src, 'sig> {
         Ok(false)
     }
     fn block(&mut self, block: &Spanned<Block<'src>>, result: Option<ScalarType>) -> CResult<bool> {
+        self.block_mode(block, result, TerminalValue::None)
+    }
+    fn block_mode(
+        &mut self,
+        block: &Spanned<Block<'src>>,
+        result: Option<ScalarType>,
+        terminal: TerminalValue,
+    ) -> CResult<bool> {
         self.scopes.push(HashMap::new());
         let mut terminates = false;
-        for stmt in &block.value.statements {
-            terminates |= self.stmt(stmt)?;
+        for (index, stmt) in block.value.statements.iter().enumerate() {
+            let final_mode =
+                if index + 1 == block.value.statements.len() && block.value.tail.is_none() {
+                    terminal
+                } else {
+                    TerminalValue::None
+                };
+            terminates |= self.stmt_value(&stmt.value, stmt.span, final_mode)?;
         }
         if let Some(expr) = &block.value.tail {
             let ty = self.expr(expr, result)?;
@@ -2876,7 +2963,9 @@ impl<'src, 'sig> Body<'src, 'sig> {
             // A direct return already puts Wasm validation in the unreachable
             // state. Structured branches may still need a typed terminal
             // sentinel; do not emit a redundant one after a direct return.
-            if !matches!(self.code.last(), Some(I::Return)) {
+            if matches!(terminal, TerminalValue::None)
+                && !matches!(self.code.last(), Some(I::Return))
+            {
                 self.push(I::Unreachable);
             }
         }
@@ -2938,6 +3027,64 @@ impl<'src, 'sig> Body<'src, 'sig> {
         )
     }
 }
+fn outer_direct_return(statement: &Statement<'_>) -> bool {
+    match statement {
+        Statement::Return(_) => true,
+        Statement::Attributed { statement, .. } => outer_direct_return(&statement.value),
+        _ => false,
+    }
+}
+/// Returning borrowed lanes at a common epilogue moves physical work.
+/// Until provenance supports a multiple-source-scope instruction, don't
+/// move that work out of a nested statement assertion's measured range.
+fn statement_has_scoped_proof(statement: &Statement<'_>) -> bool {
+    fn block_has_proof(block: &Block<'_>) -> bool {
+        block
+            .statements
+            .iter()
+            .any(|s| statement_has_scoped_proof(&s.value))
+    }
+    match statement {
+        Statement::Attributed { .. } => true,
+        Statement::Block(block) => block_has_proof(&block.value),
+        Statement::If {
+            then_block,
+            otherwise,
+            ..
+        } => {
+            block_has_proof(&then_block.value)
+                || otherwise
+                    .as_ref()
+                    .is_some_and(|s| statement_has_scoped_proof(&s.value))
+        }
+        Statement::Match { arms, .. } => arms.iter().any(|a| block_has_proof(&a.value.body.value)),
+        Statement::While { body, .. } => block_has_proof(&body.value),
+        _ => false,
+    }
+}
+fn terminal_block(block: &Block<'_>) -> bool {
+    block.tail.is_none()
+        && block
+            .statements
+            .last()
+            .is_some_and(|s| terminal_tree(&s.value))
+}
+fn terminal_tree(statement: &Statement<'_>) -> bool {
+    match statement {
+        Statement::Return(_) => true,
+        Statement::Attributed { statement, .. } => terminal_tree(&statement.value),
+        Statement::Block(block) => terminal_block(&block.value),
+        Statement::If {
+            then_block,
+            otherwise: Some(otherwise),
+            ..
+        } => terminal_block(&then_block.value) && terminal_tree(&otherwise.value),
+        Statement::Match { arms, .. } => {
+            !arms.is_empty() && arms.iter().all(|arm| terminal_block(&arm.value.body.value))
+        }
+        _ => false,
+    }
+}
 fn lower_function<'src, 'sig>(
     function: &Function<'src>,
     signatures: &'sig HashMap<&'src str, Signature>,
@@ -2997,7 +3144,25 @@ fn check_function_body<'src, 'sig>(
         }
         offset += sig.parameters[index].layout().len() as u32;
     }
-    body.block(&function.body, Some(sig.result))?;
+    let mut terminal = TerminalValue::None;
+    if allow_closed_sync_calls
+        && function.body.value.tail.is_none()
+        && let Some(last) = function.body.value.statements.last()
+    {
+        if outer_direct_return(&last.value) {
+            terminal = TerminalValue::Direct;
+        } else if terminal_tree(&last.value)
+            && (sig.refs.iter().all(Option::is_none) || !statement_has_scoped_proof(&last.value))
+        {
+            terminal = match sig.result.layout() {
+                [] => TerminalValue::Structured(BlockType::Empty),
+                [ty] => TerminalValue::Structured(BlockType::Result(*ty)),
+                // Current strict verifier forbids multi-result block type indices.
+                _ => TerminalValue::None,
+            };
+        }
+    }
+    body.block_mode(&function.body, Some(sig.result), terminal)?;
     if let Some((_, span)) = body
         .unresolved_pending
         .iter()
@@ -3009,7 +3174,13 @@ fn check_function_body<'src, 'sig>(
         );
     }
     body.no_live_owned(function.body.span)?;
-    body.append_owners(crate::semantic_lowering::ReturnEdge::Fallthrough);
+    match terminal {
+        TerminalValue::Direct => {}
+        TerminalValue::Structured(_) => body.load_return_owners(),
+        TerminalValue::None => {
+            body.append_owners(crate::semantic_lowering::ReturnEdge::Fallthrough)
+        }
+    }
     body.assertions.extend(optimization::requests(
         &function.attributes,
         0..body.next_origin,

@@ -12634,7 +12634,7 @@ fn r51_native_publish(
 fn native_pure_dce_folded_helper_exact_direct_main_bytes() {
     let c = compiler();
     let direct = r51_native_publish(&c, "fn main()->u64{return 42;}", &[], 42);
-    assert_eq!(direct.len(), 40);
+    assert_eq!(direct.len(), 39);
     for source in [
         "fn answer()->u64{return 42;}fn main()->u64{return answer();}",
         "fn main()->u64{return answer();}fn answer()->u64{return 42;}",
@@ -12822,14 +12822,10 @@ fn native_pure_dce_terminal_return_removes_only_redundant_sentinel() {
     }
     let c = compiler();
     let direct = r51_native_publish(&c, "fn main()->u64{return 42;}", &[], 42);
-    assert_eq!(direct.len(), 40);
+    assert_eq!(direct.len(), 39);
     assert!(matches!(
         root_ops(&direct).as_slice(),
-        [
-            Operator::I64Const { value: 42 },
-            Operator::Return,
-            Operator::End
-        ]
+        [Operator::I64Const { value: 42 }, Operator::End]
     ));
     for source in [
         "fn main()->u64{#[require(computation,overflow_check)]return 42;}",
@@ -12846,12 +12842,7 @@ fn native_pure_dce_terminal_return_removes_only_redundant_sentinel() {
         let bytes = r51_native_publish(&c, &source, &[], want);
         assert!(matches!(
             root_ops(&bytes).as_slice(),
-            [
-                ..,
-                Operator::I64Const { value: 42 },
-                Operator::Return,
-                Operator::End
-            ]
+            [.., Operator::I64Const { value: 42 }, Operator::End]
         ));
         let source = format!(
             "#[require(overflow_check)]fn main()->u64{{let mut flag:bool={flag};if flag{{return 7;}}else{{return 42;}}}}"
@@ -12859,7 +12850,7 @@ fn native_pure_dce_terminal_return_removes_only_redundant_sentinel() {
         let bytes = r51_native_publish(&c, &source, &[], want);
         assert!(matches!(
             root_ops(&bytes).as_slice(),
-            [.., Operator::Unreachable, Operator::End]
+            [.., Operator::End, Operator::End]
         ));
     }
     // Do not erase real checked arithmetic traps or source return obligations.
@@ -12893,4 +12884,319 @@ fn native_pure_dce_terminal_return_removes_only_redundant_sentinel() {
         &[],
         None,
     );
+}
+// Append bootstrap_bundle.rs. Stage0 and actual native Stage1 together.
+// Existing R51b exact40 assertions should be updated separately to 39 and
+// [I64Const42,End] (early/nested Return assertions remain).
+#[test]
+fn pure_final_return_dual_compiler_elides_only_final_direct_return() {
+    use wasmparser::{Operator, Parser, Payload};
+    let c = compiler();
+    let root_ops = |bytes: &[u8]| {
+        let shape = r51_native_shape(bytes);
+        Parser::new(0)
+            .parse_all(bytes)
+            .filter_map(|p| match p.unwrap() {
+                Payload::CodeSectionEntry(b) => Some(b),
+                _ => None,
+            })
+            .nth(shape.entry as usize)
+            .unwrap()
+            .get_operators_reader()
+            .unwrap()
+            .into_iter()
+            .map(|o| match o.unwrap() {
+                Operator::Return => 15,
+                Operator::End => 11,
+                Operator::Unreachable => 0,
+                Operator::I64Const { value: 42 } => 42,
+                _ => 99,
+            })
+            .collect::<Vec<_>>()
+    };
+    let both = |src: &str, want: u64| {
+        let native = r51_native_publish(&c, src, &[], want);
+        let stage0 = natk_core::compile(src).unwrap();
+        assert_eq!(
+            natk_core::execute(&stage0, 100_000).unwrap(),
+            Value::U64(want)
+        );
+        [native, stage0.wasm().to_vec()]
+    };
+    for source in [
+        "fn main()->u64{return 42;}",
+        "fn main()->u64{42}",
+        "fn main()->u64{#[require(computation,overflow_check)]return 42;}",
+        "fn main()->u64{#[expect(computation,overflow_check)]return 42;}",
+        "#[require(overflow_check)]fn main()->u64{return 42;}",
+        "fn answer()->u64{return 42;}fn main()->u64{return answer();}",
+    ] {
+        for bytes in both(source, 42) {
+            assert_eq!(bytes.len(), 39, "{source}");
+            assert_eq!(root_ops(&bytes), [42, 11]);
+        }
+    }
+    for (flag, want) in [("true", 7), ("false", 42)] {
+        let src =
+            format!("fn main()->u64{{let mut flag:bool={flag};if flag{{return 7;}}return 42;}}");
+        for bytes in both(&src, want) {
+            let ops = root_ops(&bytes);
+            assert_eq!(ops.iter().filter(|&&op| op == 15).count(), 1);
+            assert!(ops.ends_with(&[42, 11]));
+        }
+        let src = format!(
+            "#[require(overflow_check)]fn main()->u64{{let mut flag:bool={flag};if flag{{return 7;}}else{{return 42;}}}}"
+        );
+        for bytes in both(&src, want) {
+            let ops = root_ops(&bytes);
+            assert_eq!(ops.iter().filter(|&&op| op == 15).count(), 0);
+            assert!(ops.ends_with(&[11, 11]));
+        }
+    }
+}
+#[test]
+fn pure_final_return_dual_compiler_preserves_try_residual_and_owner_roundtrip() {
+    use wasmparser::{Operator, Parser, Payload};
+    let c = compiler();
+    let src = include_str!("../../examples/codes/result.nk");
+    for (flag, want) in [("true", 43), ("false", 7)] {
+        let src = src.replace("propagate(true)", &format!("propagate({flag})"));
+        let stage0 = natk_core::compile(&src).unwrap();
+        assert_eq!(
+            natk_core::execute(&stage0, 100_000).unwrap(),
+            Value::U64(want)
+        );
+        let native = r51_native_publish(&c, &src, &[], want);
+        for bytes in [native, stage0.wasm().to_vec()] {
+            // At least one helper has an actual early residual return; this check
+            // does not force a particular source-order function ordinal.
+            assert!(
+                Parser::new(0)
+                    .parse_all(&bytes)
+                    .filter_map(|p| match p.unwrap() {
+                        Payload::CodeSectionEntry(b) => Some(b),
+                        _ => None,
+                    })
+                    .any(|b| {
+                        let ops = b
+                            .get_operators_reader()
+                            .unwrap()
+                            .into_iter()
+                            .collect::<Result<Vec<_>, _>>()
+                            .unwrap();
+                        ops.windows(2)
+                            .any(|pair| matches!(pair, [Operator::Return, Operator::End]))
+                    })
+            );
+        }
+    }
+    let src = r#"
+ #[noncopy]enum E{Owned(u64)}
+ fn bump(e:&mut E)->u64{e.payload=e.payload+1;return e.payload;}
+ fn take(e:E)->u64{match e{E::Owned(n)=>{return n;},}}
+ fn main()->u64{let mut e:E=E::Owned(40);let n:u64=bump(&mut e);return n+take(e);}
+ "#;
+    let stage0 = natk_core::compile(src).unwrap();
+    assert_eq!(
+        natk_core::execute(&stage0, 100_000).unwrap(),
+        Value::U64(82)
+    );
+    let native = r51_native_publish(&c, src, &[], 82);
+    for bytes in [native, stage0.wasm().to_vec()] {
+        let shape = r51_native_shape(&bytes);
+        // Borrowed E returns the scalar result + exact two owner lanes.
+        let ordinal = shape
+            .funcs
+            .iter()
+            .position(|&ty| shape.types[ty as usize].results() == [wasmparser::ValType::I64; 3])
+            .unwrap();
+        let body = Parser::new(0)
+            .parse_all(&bytes)
+            .filter_map(|p| match p.unwrap() {
+                Payload::CodeSectionEntry(b) => Some(b),
+                _ => None,
+            })
+            .nth(ordinal)
+            .unwrap();
+        let ops = body
+            .get_operators_reader()
+            .unwrap()
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(
+            !ops.iter().any(|op| matches!(op, Operator::Return)),
+            "final direct Return has become function End"
+        );
+        assert!(
+            matches!(
+                ops.as_slice(),
+                [
+                    ..,
+                    Operator::LocalGet { local_index: 1 },
+                    Operator::LocalGet { local_index: 0 },
+                    Operator::LocalGet { local_index: 1 },
+                    Operator::End
+                ]
+            ),
+            "scalar payload + original tag/payload owner lanes exactly once: {ops:?}"
+        );
+        // With a single result lane and two owner roundtrip lanes, an
+        // accidental duplicate append after the elided Return would be
+        // rejected by the independently validated Core stack signature.
+    }
+}
+
+#[test]
+fn pure_final_return_empty_unit_statement_proof_has_no_fake_opcode() {
+    use wasmparser::{Operator, Parser, Payload};
+    let c = compiler();
+    let src = "fn noop(x:u64){#[require(call,computation)]return;}fn main()->u64{let mut n:u64=42;noop(n);return n;}";
+    let plain = src.replace("#[require(call,computation)]", "");
+    let native = r51_native_publish(&c, src, &[], 42);
+    assert_eq!(native, r51_native_publish(&c, &plain, &[], 42));
+    let stage0 = natk_core::compile(src).unwrap();
+    assert_eq!(stage0.wasm(), natk_core::compile(&plain).unwrap().wasm());
+    assert_eq!(natk_core::execute(&stage0, 100000).unwrap(), Value::U64(42));
+    for bytes in [native, stage0.wasm().to_vec()] {
+        let shape = r51_native_shape(&bytes);
+        let idx = shape
+            .funcs
+            .iter()
+            .position(|&ty| shape.types[ty as usize].results().is_empty())
+            .unwrap();
+        let body = Parser::new(0)
+            .parse_all(&bytes)
+            .filter_map(|p| match p.unwrap() {
+                Payload::CodeSectionEntry(b) => Some(b),
+                _ => None,
+            })
+            .nth(idx)
+            .unwrap();
+        let ops = body
+            .get_operators_reader()
+            .unwrap()
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(matches!(ops.as_slice(), [Operator::End]));
+    }
+}
+
+const R51_TERMINAL_IF: &str = r#"
+#[noncopy] enum Counter { Count(u64) }
+fn update(c:&mut Counter,b:bool)->u64 {
+    if b { c.payload=c.payload+1; return c.payload; }
+    else { c.payload=c.payload+2; return c.payload; }
+}
+fn take(c:Counter)->u64{match c{Counter::Count(n)=>{return n;},}}
+fn main()->u64{let mut c=Counter::Count(40);let n=update(&mut c,true);return n+take(c);}
+"#;
+const R51_TERMINAL_MATCH: &str = r#"
+#[noncopy] enum Choice{A(u64),B(u64)}
+fn take(c:Choice,b:bool)->u64 {
+    if b { match c { Choice::A(n)=>{return n;}, Choice::B(n)=>{return n+1;}, } }
+    else { match c { Choice::A(n)=>{return n+2;}, Choice::B(n)=>{return n+3;}, } }
+}
+fn main()->u64{let c=Choice::B(40);return take(c,true);}
+"#;
+
+#[test]
+fn terminal_structured_values_native_and_stage0_validate_owner_and_match() {
+    use wasmparser::{BlockType, Operator, Parser, Payload, ValType};
+    let c = compiler();
+    for (src, want, owner) in [(R51_TERMINAL_IF, 82, true), (R51_TERMINAL_MATCH, 41, false)] {
+        let native = r51_native_publish(&c, src, &[], want);
+        let stage0 = natk_core::compile(src).unwrap();
+        assert_eq!(
+            natk_core::execute(&stage0, 100_000).unwrap(),
+            Value::U64(want)
+        );
+        for bytes in [native, stage0.wasm().to_vec()] {
+            let ops = Parser::new(0)
+                .parse_all(&bytes)
+                .filter_map(|p| match p.unwrap() {
+                    Payload::CodeSectionEntry(b) => Some(
+                        b.get_operators_reader()
+                            .unwrap()
+                            .into_iter()
+                            .collect::<Result<Vec<_>, _>>()
+                            .unwrap(),
+                    ),
+                    _ => None,
+                })
+                .find(|ops| {
+                    ops.iter().any(|op| {
+                        matches!(
+                            op,
+                            Operator::If {
+                                blockty: BlockType::Type(ValType::I64)
+                            }
+                        )
+                    })
+                })
+                .expect("actual typed terminal if");
+            assert!(!ops.iter().any(|op| matches!(op, Operator::Return)));
+            assert!(
+                ops.iter().any(|op| matches!(op, Operator::Unreachable)),
+                "checked arithmetic or unknown tag trap retained"
+            );
+            if owner {
+                assert!(
+                    matches!(
+                        ops.as_slice(),
+                        [
+                            ..,
+                            Operator::End,
+                            Operator::LocalGet { local_index: 0 },
+                            Operator::LocalGet { local_index: 1 },
+                            Operator::End
+                        ]
+                    ),
+                    "owner lanes once: {ops:?}"
+                );
+            } else {
+                assert!(
+                    ops.iter()
+                        .filter(|op| matches!(
+                            op,
+                            Operator::If {
+                                blockty: BlockType::Type(ValType::I64)
+                            }
+                        ))
+                        .count()
+                        >= 3
+                );
+                assert!(matches!(ops.as_slice(), [.., Operator::End, Operator::End]));
+            }
+        }
+    }
+    for (src, want) in [
+        (
+            R51_TERMINAL_IF.replace("update(&mut c,true)", "update(&mut c,false)"),
+            84,
+        ),
+        (
+            R51_TERMINAL_MATCH.replace("take(c,true)", "take(c,false)"),
+            43,
+        ),
+    ] {
+        r51_native_publish(&c, &src, &[], want);
+    }
+    let scoped = R51_TERMINAL_IF.replace("if b {", "#[require(computation)] if b {");
+    r35_reject(&c, &scoped, &[], Some(106));
+    let advisory = R51_TERMINAL_IF.replace("if b {", "#[expect(computation)] if b {");
+    let (status, artifact, rows) = r35_diag(&c, &advisory, &[]);
+    assert_eq!(status, Value::U64(0));
+    assert!(rows.is_some_and(|rows| rows.iter().any(|row| row.status == 106)));
+    let artifact = natk_core::load_bootstrap_artifact(artifact.unwrap()).unwrap();
+    assert_eq!(
+        natk_core::execute(&artifact, 100_000).unwrap(),
+        Value::U64(82)
+    );
+    let trap = "fn main()->u64{let mut n:u64=0;if n==0{return 1/n;}else{return 7;}}";
+    let (status, bytes) = output(&c, framed(trap, &[]));
+    assert_eq!(status, Value::U64(0));
+    let artifact = natk_core::load_bootstrap_artifact(bytes.unwrap()).unwrap();
+    assert!(natk_core::execute(&artifact, 100_000).is_err());
 }

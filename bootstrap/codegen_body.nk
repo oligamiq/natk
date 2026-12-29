@@ -28,6 +28,7 @@ use bootstrap::syntax::attributes;
 use bootstrap::syntax::block;
 use bootstrap::syntax::type_parse;
 use bootstrap::syntax::empty;
+use bootstrap::syntax::terminal_tree;
 use bootstrap::semantic::CheckResult;
 use bootstrap::semantic::bundle_require_attributes;
 use bootstrap::semantic::OptimizationGroup;
@@ -149,12 +150,12 @@ fn expected_local_type(s:&Input,layout:&Block,sigs:&Block,owner:u64,n:SyntaxNode
 // Replace a fully emitted closed conditional by its selected already
 // checked instruction region under one empty Block label. Preserve all
 // relative branch depths and retain declaration slots conservatively.
-fn compact_if_arm(code:&mut Block,dest:u64,first:u64,last:u64)->bool{
+fn compact_if_arm(code:&mut Block,dest:u64,first:u64,last:u64,block_ty:u64)->bool{
     let end:u64=length(&code);
     if dest>end||end-dest<3||first<dest+2||first>last||last>=end{return false;}
     let size:u64=last-first;
     if size>end-dest-3{return false;}
-    if !sequence_set(&mut code,dest,2)||!sequence_set(&mut code,dest+1,64){return false;}
+    if !sequence_set(&mut code,dest,2)||!sequence_set(&mut code,dest+1,block_ty){return false;}
     // Source range cannot precede the destination. Forward copy therefore
     // reads every original byte before any overlapping destination write.
     let mut i:u64=0;
@@ -183,16 +184,19 @@ fn emit_block_node(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut
 fn finish_block(locals:&mut Block,code:&mut Block,start:u64,end:u64,scope:u64,root:bool,ret:u64,terminal:u64,tail:bool,ordinary:bool)->CheckResult{
     if root&&!tail&&ret!=3{
         if terminal==0{return bad(8,start,end);}
-        // An actual final outer Return already supplies Wasm's unreachable
-        // stack state. Nested/control terminal paths still need the sentinel.
-        if terminal!=3&&!marked_unreachable(&mut code,ordinary,3,start,end){return bad(101,start,end);}
+        // The final explicit source Return supplied its result lanes for
+        // function End. Nested/control terminal paths still need the sentinel.
+        if terminal!=3&&terminal!=4&&!marked_unreachable(&mut code,ordinary,3,start,end){return bad(101,start,end);}
     }
     let r:OwnerResult=leave_scope(&mut locals,scope);
     if r.code!=0{return owner_error(r);}
-    if terminal==3{return good(1);}
     return good(terminal);
 }
 pub fn emit_block(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,owner:u64,base:u64,decl_start:u64,start:u64,end:u64,scope:u64,depth:u64,loop_depth:u64,root:bool,ordinary:bool)->CheckResult{
+    return emit_block_mode(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,decl_start,start,end,scope,depth,loop_depth,root,ordinary,0);
+}
+pub fn emit_block_mode(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,owner:u64,base:u64,decl_start:u64,start:u64,end:u64,scope:u64,depth:u64,loop_depth:u64,root:bool,ordinary:bool,inherited:u64)->CheckResult{
+
     let t:Token=next(&s,start);
     if symbol(&s,t)!=123{return bad(1,start,end);}
     let mut pos:u64=token_span(t).end;
@@ -203,13 +207,19 @@ pub fn emit_block(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut 
         if symbol(&s,token)==125{return finish_block(&mut locals,&mut code,start,end,scope,root,ret,terminal,tail,ordinary);}
         match statement(&s,pos,end,true){
             Parsed::Ok(n)=>{
-                let r:CheckResult=emit_block_node(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,decl_start,n,scope,depth,loop_depth,root,ordinary);
-                if r.code!=0{return r;}
-                if r.value==1{terminal=1;}if r.value==2{tail=true;}
-                if root&&ordinary&&r.value==1&&n.kind==34&&host_count(&sigs)==0{
-                    let close:Token=next(&s,n.end);
-                    if symbol(&s,close)==125&&token_span(close).end==end{terminal=3;}
+                let mut r:CheckResult=good(0);
+                let mut mode:u64=0;
+                if final_statement(&s,n,end){
+                    if root{mode=end_mode(&s,&layout,&sigs,owner,n,end,ordinary);}
+                    else if inherited==2{mode=2;}
                 }
+                if mode!=0{
+                    r=emit_stmt_mode(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,decl_start,n,scope,depth,loop_depth,ordinary,mode);
+                }else{
+                    r=emit_block_node(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,decl_start,n,scope,depth,loop_depth,root,ordinary);
+                }
+                if r.code!=0{return r;}
+                if r.value==1||r.value==3||r.value==4{terminal=r.value;}if r.value==2{tail=true;}
                 if n.end<=pos{return bad(1,pos,pos);}
                 pos=n.end;
             },
@@ -224,7 +234,11 @@ pub fn emit_block(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut 
 // compacted if. A whole attributed if/block is recorded only after all its
 // ordinary lowering and byte compaction finish. No nested rows are moved.
 fn emit_proven_root_node(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,proofs:&mut Block,owner:u64,base:u64,decl_start:u64,code_start:u64,n:SyntaxNode,limit:u64,allow_expect:bool,ordinary:bool)->CheckResult{
-    if n.kind!=43{return emit_block_node(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,decl_start,n,1,0,missing(),true,ordinary);}
+    if n.kind!=43{
+        let mode:u64=end_mode(&s,&layout,&sigs,owner,n,limit,ordinary);
+        if mode!=0{return emit_stmt_mode(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,decl_start,n,1,0,missing(),ordinary,mode);}
+        return emit_block_node(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,decl_start,n,1,0,missing(),true,ordinary);
+    }
     let mut attrs:SyntaxNode=empty();
     match attributes(&s,n.start,n.body_start){
         Parsed::Ok(a)=>{
@@ -259,7 +273,12 @@ fn emit_proven_root_node(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,local
     }
     let first:u64=length(&code);
     if first<code_start||length(&proofs)%6!=0{return bad(11,attrs.start,attrs.end);}
-    let r:CheckResult=emit_stmt(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,decl_start,child,1,0,missing(),ordinary);
+    let mut r:CheckResult=good(0);
+    let mut mode:u64=end_mode(&s,&layout,&sigs,owner,child,limit,ordinary);
+    // A shared owner epilogue must not escape the actual original statement
+    // proof range. Nested proof provenance cannot express shared work yet.
+    if mode==2&&has_borrowed_params(&sigs,owner){mode=0;}
+    r=emit_stmt_mode(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,decl_start,child,1,0,missing(),ordinary,mode);
     if r.code!=0{return r;}
     let last:u64=length(&code);
     let index:u64=sig_field(&sigs,owner,11);
@@ -268,7 +287,6 @@ fn emit_proven_root_node(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,local
     // declarations. The final verifier independently relocates into the
     // serialized code body; previous rows survive scratch block reuse.
     if !capture_word(&mut proofs,index)||!capture_word(&mut proofs,attrs.start)||!capture_word(&mut proofs,attrs.end)||!capture_word(&mut proofs,first-code_start)||!capture_word(&mut proofs,last-code_start)||!capture_word(&mut proofs,operation_mask){return bad(11,attrs.start,attrs.end);}
-    if child.kind==34&&r.value==1{return good(3);}
     return r;
 }
 fn emit_proven_root(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,proofs:&mut Block,owner:u64,base:u64,decl_start:u64,code_start:u64,start:u64,end:u64,allow_expect:bool,ordinary:bool)->CheckResult{
@@ -283,11 +301,7 @@ fn emit_proven_root(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mu
             Parsed::Ok(n)=>{
                 let r:CheckResult=emit_proven_root_node(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut proofs,owner,base,decl_start,code_start,n,end,allow_expect,ordinary);
                 if r.code!=0{return r;}
-                if r.value==1||r.value==3{terminal=1;}if r.value==2{tail=true;}
-                if ordinary&&((r.value==1&&n.kind==34)||r.value==3)&&host_count(&sigs)==0{
-                    let close:Token=next(&s,n.end);
-                    if symbol(&s,close)==125&&token_span(close).end==end{terminal=3;}
-                }
+                if r.value==1||r.value==3||r.value==4{terminal=r.value;}if r.value==2{tail=true;}
                 if n.end<=pos{return bad(1,pos,pos);}
                 pos=n.end;
             },
@@ -297,7 +311,51 @@ fn emit_proven_root(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mu
     return bad(1,start,end);
 }
 
+// End-return lowering is admissible only at a checked final outer source
+// Return. It emits all real result and borrowed-owner lanes once, at the
+// same source range as the explicit Return would have produced.
+fn emit_return(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,decls:&mut Block,code:&mut Block,owner:u64,base:u64,decl_start:u64,n:SyntaxNode,ordinary:bool,mode:u64)->CheckResult{
+    let ret:u64=sig_field(&sigs,owner,5);
+    if n.aux!=0{
+        if !emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,decl_start,n.body_start,n.body_end,ret,ordinary){return emit_error(n);}
+    }else if ret!=3{return bad(5,n.start,n.end);}
+    let r:OwnerResult=no_live_owned(&locals);if r.code!=0{return owner_error(r);}
+    if mode==2{return good(4);}
+    if !return_owners(&layout,&sigs,&mut code,owner){return emit_error(n);}
+    if mode==1{return good(3);}
+    if !byte(&mut code,15){return emit_error(n);}return good(1);
+}
+fn final_statement(s:&Input,n:SyntaxNode,limit:u64)->bool{
+    let close:Token=next(&s,n.end);
+    return symbol(&s,close)==125&&token_span(close).end==limit;
+}
+// Result encoding for the normal value only; borrowed owners are returned
+// once, after the structured value, through the ordinary function epilogue.
+pub fn terminal_block_type(layout:&Block,sigs:&Block,owner:u64)->u64{
+    let ret:u64=sig_field(&sigs,owner,5);let count:u64=type_lanes(&layout,ret);
+    if count==0{return 64;}
+    if count==1{
+        let ty:u64=lane_type(&layout,ret,0);
+        if ty==126||ty==127{return ty;}
+    }
+    return missing();
+}
+fn has_borrowed_params(sigs:&Block,owner:u64)->bool{
+    let mut i:u64=0;while i<sig_field(&sigs,owner,7){
+        let p:u64=parameter_at(&sigs,owner,i);
+        if sig_field(&sigs,p,6)!=0{return true;}i=i+1;
+    }return false;
+}
+fn end_mode(s:&Input,layout:&Block,sigs:&Block,owner:u64,n:SyntaxNode,limit:u64,ordinary:bool)->u64{
+    if !ordinary||host_count(&sigs)!=0||!final_statement(&s,n,limit){return 0;}
+    if n.kind==34{return 1;}
+    if terminal_block_type(&layout,&sigs,owner)!=missing()&&terminal_tree(&s,n,0){return 2;}
+    return 0;
+}
 fn emit_stmt(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,owner:u64,base:u64,decl_start:u64,n:SyntaxNode,scope:u64,depth:u64,loop_depth:u64,ordinary:bool)->CheckResult{
+    return emit_stmt_mode(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,decl_start,n,scope,depth,loop_depth,ordinary,0);
+}
+fn emit_stmt_mode(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,owner:u64,base:u64,decl_start:u64,n:SyntaxNode,scope:u64,depth:u64,loop_depth:u64,ordinary:bool,mode:u64)->CheckResult{
     if n.kind==31{
         let expected:CheckResult=expected_local_type(&s,&layout,&sigs,owner,n);
         if expected.code!=0{return expected;}
@@ -364,14 +422,7 @@ fn emit_stmt(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block
         if !emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,decl_start,n.body_start,n.body_end,t.value,ordinary)||!discard(&layout,&mut code,t.value){return emit_error(n);}
         return good(0);
     }
-    if n.kind==34{
-        let ret:u64=sig_field(&sigs,owner,5);
-        if n.aux!=0{
-            if !emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,decl_start,n.body_start,n.body_end,ret,ordinary){return emit_error(n);}
-        }else if ret!=3{return bad(5,n.start,n.end);}
-        let r:OwnerResult=no_live_owned(&locals);if r.code!=0{return owner_error(r);}
-        if !return_owners(&layout,&sigs,&mut code,owner)||!byte(&mut code,15){return emit_error(n);}return good(1);
-    }
+    if n.kind==34{return emit_return(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,decl_start,n,ordinary,mode);}
     if n.kind==35||n.kind==36{
         let r:OwnerResult=no_live_owned(&locals);if r.code!=0{return owner_error(r);}
         if loop_depth==missing()||depth<loop_depth{return bad(9,n.start,n.end);}
@@ -379,14 +430,16 @@ fn emit_stmt(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block
         if !byte(&mut code,12)||!uleb(&mut code,label){return emit_error(n);}return good(1);
     }
     if n.kind==37{
-        if !byte(&mut code,2)||!byte(&mut code,64){return emit_error(n);}
-        let r:CheckResult=emit_block(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,decl_start,n.body_start,n.body_end,scope+1,depth+1,loop_depth,false,ordinary);
+        let mut bt:u64=64;if mode==2{bt=terminal_block_type(&layout,&sigs,owner);}
+        if !byte(&mut code,2)||!byte(&mut code,bt){return emit_error(n);}
+        let r:CheckResult=emit_block_mode(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,decl_start,n.body_start,n.body_end,scope+1,depth+1,loop_depth,false,ordinary,mode);
         if r.code!=0{return r;}
         if !byte(&mut code,11){return emit_error(n);}return r;
     }
     if n.kind==38{
         let code_start:u64=length(&code);
-        if !emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,decl_start,n.name_start,n.name_end,2,ordinary)||!byte(&mut code,4)||!byte(&mut code,64){return emit_error(n);}
+        let mut bt:u64=64;if mode==2{bt=terminal_block_type(&layout,&sigs,owner);}
+        if !emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,decl_start,n.name_start,n.name_end,2,ordinary)||!byte(&mut code,4)||!byte(&mut code,bt){return emit_error(n);}
         // Only the strict, typed scalar tree with a nontrapping boolean
         // result permits selecting an arm. Original expression lowering
         // has already checked the whole condition.
@@ -404,7 +457,7 @@ fn emit_stmt(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block
         let initial:OwnerResult=snapshot(&locals,&mut states);if initial.code!=0{return owner_error(initial);}
         let mut yes:SyntaxNode=empty();
         match block(&s,n.body_start,n.body_end){Parsed::Ok(b)=>{yes=b;},Parsed::Err(e)=>{return bad(1,e.start,e.end);},}
-        let a:CheckResult=emit_block(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,decl_start,yes.start,yes.end,scope+1,depth+1,loop_depth,false,ordinary);
+        let a:CheckResult=emit_block_mode(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,decl_start,yes.start,yes.end,scope+1,depth+1,loop_depth,false,ordinary,mode);
         if a.code!=0{return a;}
         let yes_end:u64=length(&code);
         let true_state:OwnerResult=snapshot(&locals,&mut states);if true_state.code!=0{return owner_error(true_state);}
@@ -416,7 +469,7 @@ fn emit_stmt(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block
             no_begin=length(&code);
             let keyword:Token=next(&s,yes.end);
             match statement(&s,token_span(keyword).end,n.end,false){
-                Parsed::Ok(no)=>{b=emit_stmt(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,decl_start,no,scope,depth+1,loop_depth,ordinary);},
+                Parsed::Ok(no)=>{b=emit_stmt_mode(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,decl_start,no,scope,depth+1,loop_depth,ordinary,mode);},
                 Parsed::Err(e)=>{return bad(1,e.start,e.end);},
             }
             if b.code!=0{return b;}
@@ -434,15 +487,16 @@ fn emit_stmt(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block
             // only the reachable arm's owner state and terminality survive.
             let released:OwnerResult=release_snapshot(&mut states,initial.value);
             if released.code!=0{return owner_error(released);}
-            if !compact_if_arm(&mut code,code_start,first,last){return emit_error(n);}
+            if !compact_if_arm(&mut code,code_start,first,last,bt){return emit_error(n);}
             return good(result);
         }
-        if b.value==1{
+        if b.value==1||b.value==4{
             let r:OwnerResult=restore_snapshot(&mut locals,&states,true_state.value);if r.code!=0{return owner_error(r);}
         }else if a.value==0{
             let r:OwnerResult=join_snapshot(&locals,&states,true_state.value);if r.code!=0{return owner_error(r);}
         }
         let released:OwnerResult=release_snapshot(&mut states,initial.value);if released.code!=0{return owner_error(released);}
+        if mode==2{if a.value!=4||b.value!=4{return emit_error(n);}return good(4);}
         return good(a.value&b.value);
     }
     if n.kind==39{
@@ -453,7 +507,7 @@ fn emit_stmt(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block
         if b.code!=0{return b;}
         if !byte(&mut code,12)||!uleb(&mut code,0)||!byte(&mut code,11)||!byte(&mut code,11){return emit_error(n);}return good(0);
     }
-    if n.kind==42{return emit_match(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,decl_start,n,scope,depth,loop_depth,ordinary);}
+    if n.kind==42{return emit_match(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,decl_start,n,scope,depth,loop_depth,ordinary,mode);}
     return bad(2,n.start,n.end);
 }
 
@@ -797,9 +851,10 @@ fn begin_function(s:&Input,layout:&Block,sigs:&Block,locals:&mut Block,states:&m
     }
     return good(param_lanes(&layout,&sigs,owner));
 }
-fn finish_function(layout:&Block,sigs:&Block,locals:&mut Block,decls:&Block,code:&mut Block,out:&mut Block,owner:u64,begin_decl:u64,begin_code:u64,start:u64,end:u64)->CheckResult{
+fn finish_function(layout:&Block,sigs:&Block,locals:&mut Block,decls:&Block,code:&mut Block,out:&mut Block,owner:u64,begin_decl:u64,begin_code:u64,start:u64,end:u64,end_return:bool)->CheckResult{
     let remaining:OwnerResult=no_live_owned(&locals);if remaining.code!=0{return owner_error(remaining);}
-    if !return_owners(&layout,&sigs,&mut code,owner)||!byte(&mut code,11){return bad(101,start,end);}
+    if !end_return&&!return_owners(&layout,&sigs,&mut code,owner){return bad(101,start,end);}
+    if !byte(&mut code,11){return bad(101,start,end);}
     let cleared:OwnerResult=reset(&mut locals);if cleared.code!=0{return owner_error(cleared);}
     if !serialize_body(&decls,&code,&mut out,begin_decl,begin_code){return bad(101,start,end);}return good(0);
 }
@@ -811,7 +866,7 @@ pub fn emit_function_result(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,lo
     let ordinary:bool=pure_callable_registry(&sigs);
     let r:CheckResult=emit_block(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,begun.value,begin_decl,start,end,1,0,missing(),true,ordinary);
     if r.code!=0{return r;}
-    return finish_function(&layout,&sigs,&mut locals,&decls,&mut code,&mut out,owner,begin_decl,begin_code,start,end);
+    return finish_function(&layout,&sigs,&mut locals,&decls,&mut code,&mut out,owner,begin_decl,begin_code,start,end,r.value==3);
 }
 // Explicit caller-owned proof backing. Existing emit_function_result
 // deliberately has no such authority and still rejects statement wrappers.
@@ -824,7 +879,7 @@ fn emit_function_result_proofs(s:&Input,symbols:&Block,layout:&Block,sigs:&Block
     let ordinary:bool=pure_callable_registry(&sigs);
     let r:CheckResult=emit_proven_root(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut proofs,owner,begun.value,begin_decl,begin_code,start,end,allow_expect,ordinary);
     if r.code!=0{return r;}
-    return finish_function(&layout,&sigs,&mut locals,&decls,&mut code,&mut out,owner,begin_decl,begin_code,start,end);
+    return finish_function(&layout,&sigs,&mut locals,&decls,&mut code,&mut out,owner,begin_decl,begin_code,start,end,r.value==3);
 }
 
 // Old callers cannot discard an advisory requirement by omitting the

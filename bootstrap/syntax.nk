@@ -323,3 +323,62 @@ pub fn statement(s:&Input,at:u64,limit:u64,allow_tail:bool)->Parsed{
         Parsed::Err(e)=>{return Parsed::Err(e);},
     }
 }
+
+// Conservative syntactic eligibility for yielding a final scalar/unit value.
+// Every original statement is still semantically checked by the emitter.
+// Loops, break, continue and implicit tail expressions are not promoted.
+fn terminal_block_tree(s:&Input,n:SyntaxNode,depth:u64)->bool{
+    if depth>=64||n.kind!=30||n.aux!=0||n.count==0{return false;}
+    let mut pos:u64=n.body_start;let mut last:SyntaxNode=empty();
+    while pos<n.end{
+        let close:Token=next(&s,pos);
+        if symbol(&s,close)==125&&token_span(close).start==n.body_end{return terminal_tree(&s,last,depth+1);}
+        match statement(&s,pos,n.end,true){
+            Parsed::Ok(st)=>{if st.end<=pos{return false;}last=st;pos=st.end;},
+            Parsed::Err(e)=>{return false;},
+        }
+    }
+    return false;
+}
+pub fn terminal_tree(s:&Input,n:SyntaxNode,depth:u64)->bool{
+    if depth>=64{return false;}
+    if n.kind==34{return true;}
+    if n.kind==43{
+        match statement(&s,n.body_start,n.end,false){Parsed::Ok(child)=>{return terminal_tree(&s,child,depth+1);},Parsed::Err(e)=>{return false;},}
+    }
+    if n.kind==37{
+        match block(&s,n.body_start,n.end){Parsed::Ok(body)=>{return terminal_block_tree(&s,body,depth+1);},Parsed::Err(e)=>{return false;},}
+    }
+    if n.kind==38&&n.aux!=0{
+        let mut yes:SyntaxNode=empty();
+        match block(&s,n.body_start,n.end){Parsed::Ok(body)=>{yes=body;},Parsed::Err(e)=>{return false;},}
+        if !terminal_block_tree(&s,yes,depth+1){return false;}
+        let keyword:Token=next(&s,yes.end);
+        match statement(&s,token_span(keyword).end,n.end,false){Parsed::Ok(no)=>{return terminal_tree(&s,no,depth+1);},Parsed::Err(e)=>{return false;},}
+    }
+    if n.kind==42&&n.count>0{
+        let mut pos:u64=n.body_start;let mut i:u64=0;
+        while i<n.count{
+            let ty:Token=next(&s,pos);let path:Token=next(&s,token_span(ty).end);let variant:Token=next(&s,token_span(path).end);
+            if !identity(ty)||symbol(&s,path)!=14906||!identity(variant){return false;}
+            let mut after:Token=next(&s,token_span(variant).end);
+            if symbol(&s,after)==40{
+                let name:Token=next(&s,token_span(after).end);let close:Token=next(&s,token_span(name).end);
+                if !identity(name)||symbol(&s,close)!=41{return false;}
+                after=next(&s,token_span(close).end);
+            }
+            if symbol(&s,after)!=15933{return false;}
+            let mut arm:SyntaxNode=empty();
+            match block(&s,token_span(after).end,n.end){Parsed::Ok(body)=>{arm=body;},Parsed::Err(e)=>{return false;},}
+            if !terminal_block_tree(&s,arm,depth+1){return false;}
+            let sep:Token=next(&s,arm.end);
+            if symbol(&s,sep)==44{pos=token_span(sep).end;}
+            else if symbol(&s,sep)==125{pos=token_span(sep).start;}
+            else{return false;}
+            i=i+1;
+        }
+        let close:Token=next(&s,pos);
+        return symbol(&s,close)==125&&token_span(close).start==n.body_end;
+    }
+    return false;
+}
