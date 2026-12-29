@@ -411,6 +411,25 @@ fn derive_task_obligations(
     }
     Ok(())
 }
+// New resource-bearing product payloads cannot escape via the raw
+// scalar executable result, even through another acyclic nominal sum.
+// Layout collection resolves dependencies first; mark each identity once
+// instead of recursively expanding repeated variant types.
+fn contains_owned_product(ty: ScalarType, enums: &[EnumDef<'_>]) -> bool {
+    let nominal = |ty: ScalarType| match ty {
+        ScalarType::Product { id, .. } => Some(id),
+        _ => ty.enum_id(),
+    };
+    let mut marked = vec![false; enums.len()];
+    for (id, def) in enums.iter().enumerate() {
+        marked[id] = (def.fields.is_some() && def.noncopy)
+            || def
+                .variants
+                .iter()
+                .any(|(_, p)| nominal(*p).is_some_and(|id| marked[id as usize]));
+    }
+    nominal(ty).is_some_and(|id| marked[id as usize])
+}
 fn enum_type(id: u32, def: &EnumDef<'_>) -> ScalarType {
     let n = def
         .variants
@@ -2369,7 +2388,7 @@ fn collect_nominal_layouts<'src>(module: &crate::Module<'src>) -> CResult<Vec<En
                 {
                     return fail(
                         v.span,
-                        "enum payload must be unit, u64, resource, explicit Copy scalar product, or acyclic nonCopy enum (<=15 payload lanes)",
+                        "enum payload must be unit, u64, resource, explicit scalar product, or acyclic nonCopy enum (<=15 payload lanes)",
                     );
                 }
                 variants.push((v.value.name.value, payload));
@@ -2407,17 +2426,12 @@ fn collect_nominal_layouts<'src>(module: &crate::Module<'src>) -> CResult<Vec<En
                 }
                 try_tags = Some((a, b));
             }
-            if variants
-                .iter()
-                .any(|(_, p)| matches!(p,ScalarType::Product{id,..} if enums[*id as usize].noncopy))
-            {
-                return fail(
-                    item.span,
-                    "owned product enum payload requires the next aggregate ownership slice",
-                );
-            }
+            // The already-validated one-lane resource/u64 product is
+            // an ordinary owned payload. Its active variant carries every
+            // original field; inactive payload padding is not an owner.
             if variants.iter().any(|(_, p)| {
                 matches!(p, ScalarType::Resource(_))
+                    || matches!(p,ScalarType::Product{id,..} if enums[*id as usize].noncopy)
                     || p.enum_id().is_some_and(|id| enums[id as usize].noncopy)
             }) && !noncopy
             {
@@ -2427,13 +2441,15 @@ fn collect_nominal_layouts<'src>(module: &crate::Module<'src>) -> CResult<Vec<En
                 );
             }
             if noncopy
-                && variants
-                    .iter()
-                    .any(|(_, p)| matches!(p, ScalarType::Product { .. }))
+                && variants.iter().any(
+                    |(_, p)| matches!(p,ScalarType::Product{id,..} if !enums[*id as usize].noncopy),
+                )
             {
+                // Do not silently broaden the older unrelated Copy-product
+                // payload contract in an explicit nonCopy enum.
                 return fail(
                     item.span,
-                    "nonCopy aggregate payload handling not yet supported",
+                    "nonCopy aggregate payload handling not yet supported for Copy product",
                 );
             }
             // A two-variant explicit Try sum may be nonCopy. The early
@@ -3179,7 +3195,7 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
         return fail(module_span, "missing main: executable requires fn main()");
     };
     let entry_type = main.result;
-    if matches!(entry_type,ScalarType::Product{id,..} if enums[id as usize].noncopy) {
+    if contains_owned_product(entry_type, &enums) {
         return fail(
             module_span,
             "resource-bearing product entry requires explicit owner settlement",

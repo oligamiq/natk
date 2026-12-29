@@ -783,3 +783,17 @@ and owned set source graph. No invented syntax or implicit packing/reap.
   backends reject, real 16-lane high-bit ownership and 17-field reject.
   Independent preaudit clean, strict focused Clippy prior 6 + fmt.
 - [x] Independent actual review/full regression/exact native fixedpoint/push.
+
+### R48c2a ordinary nonCopy sum product payload (Stage0)
+
+- [x] Tests-only RED5 old owned-product payload rejection, prior10 pass.
+- [x] Exact active tag+product lanes, zero inactive padding, actual
+  match/Try ownership transfer, transitive DAG root escape check.
+- [x] Actual GREEN18 total (8 new), real two-worker reaps, nested payload,
+  success/residual, imported forward case, heterogeneous same-width and
+  known dead-arm checks. Physical16 by-value sum success; initial
+  fixture revealed existing ordinary effect verifier result cap16
+  (CoDrive runtime verifier permits18). Keep original cap and add
+  explicit borrowed-roundtrip 17th result-lane negative, not relaxation.
+  Independent preaudit clean. No actual parent claim for synthetic sum.
+- [x] Independent actual review/full regression/exact native fixedpoint/push.

@@ -4059,3 +4059,21 @@ projection, owner entry result, owned product enum payload and
 async/specialized WASI/host routes fail closed for this initial slice.
 Native owner-product lowering and typed two-owner protected sum/graph
 remain separate; no raw pointer, implicit storage or implicit reap.
+
+### Stage0 ordinary owned product as nonCopy sum payload (R48c2a)
+
+Existing explicit nonCopy sum can carry an active bounded resource
+product; whole nominal transport is exact tag plus actual product lanes
+(and inactive zero padding). Match binds only active payload and preserves
+per-field ownership; Try returns full actual residual or transfers full
+success product. Imported/forward nested layout DAG tracks transitive
+owned-product entry escape, so raw executable root cannot expose those
+owners. Copy enum cannot contain owned product; the earlier nonCopy
+sum+Copy-product restriction remains. Actual three-lane two-owner
+transport, real independent worker reaps, nested sum/inactive padding,
+heterogeneous same-width field ordering, known-arm optimization preserves
+actual host payload and checks dead source, real success/residual Try.
+At most 15 payload lanes + tag; existing ordinary effect verifier still
+rejects a borrowed-roundtrip additional 17th result lane, with explicit
+negative test. This is ordinary synthetic sum disposition, not evidence
+of actual protected parent events; typed TaskSet2 graph follows separately.

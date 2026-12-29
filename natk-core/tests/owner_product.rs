@@ -137,10 +137,10 @@ fn ordinary_owner_product_rejects_lost_duplicate_and_unsupported_transfers() {
     assert!(compile(&make(&missing)).is_err());
     let duplicate = PRODUCT.replace("stamp:5,first:", "stamp:5,stamp:6,first:");
     assert!(compile(&make(&duplicate)).is_err());
-    let wrapped = format!("{PRODUCT}#[noncopy]enum Later{{Held(Bundle),Empty}}");
+    let wrapped = format!("{PRODUCT}enum Later{{Held(Bundle),Empty}}");
     assert!(
         compile(&make(&wrapped)).is_err(),
-        "owned enum payload is a separate unimplemented dependency"
+        "Copy enum cannot contain an owned product"
     );
     let unsupported = PRODUCT.replace("fn main()", "async fn main()");
     assert!(compile(&make(&unsupported)).is_err());
@@ -328,4 +328,292 @@ fn owner_product_exact_sixteen_lane_mask_and_high_field_must_settle() {
         &wide_product_source(true, false),
         "initial product needs 1..16 scalar fields",
     );
+}
+
+// R48c2a: ordinary owned sum of a real two-resource product, not TaskSet
+// async authority. Source match and Try transfer actual nominal tuples.
+const SUM_COMMON: &str = r#"
+#[noncopy]struct TwoOwners{left:TestOp,right:TestOp}
+#[noncopy]enum Decision{Observed(TwoOwners),ParentStopped(TwoOwners)}
+fn acquire_two(p:&mut TestPool)->TwoOwners{return TwoOwners{right:acquire(&mut p,22),left:acquire(&mut p,11)};}
+fn choose(p:&mut TestPool,flag:bool)->Decision{let b:TwoOwners=acquire_two(&mut p);if flag{return Decision::Observed(b);}return Decision::ParentStopped(b);}
+fn forward_decision(d:Decision)->Decision{return d;}
+fn consume_two(b:TwoOwners)->u64{let r:u64=consume(b.right);let l:u64=consume(b.left);return l*100+r;}
+fn settle(d:Decision)->u64{match d{Decision::Observed(b)=>{return consume_two(b);},Decision::ParentStopped(b)=>{return 10000+consume_two(b);},}}
+"#;
+#[test]
+fn ordinary_owner_sum_product_actual_two_workers_and_exact_three_lanes() {
+    for (flag, expected) in [("true", 1122), ("false", 11122)] {
+        let src = make(&format!(
+            "{SUM_COMMON}fn main()->u64{{let mut p:TestPool=pool();let d:Decision=forward_decision(choose(&mut p,{flag}));return settle(d)+close_pool(p);}}"
+        ));
+        let a = compile(&src).unwrap();
+        let mut three = false;
+        for payload in Parser::new(0).parse_all(a.wasm()) {
+            match payload.unwrap() {
+                Payload::TypeSection(s) => {
+                    for t in s.into_iter_err_on_gc_types() {
+                        let t = t.unwrap();
+                        if t.params() == [V::I64; 3] && t.results() == [V::I64; 3] {
+                            three = true;
+                        }
+                    }
+                }
+                Payload::MemorySection(_) | Payload::GlobalSection(_) => {
+                    panic!("hidden guest state")
+                }
+                _ => {}
+            }
+        }
+        assert!(three, "actual tag + two distinct owner lanes");
+        let raw = load_bootstrap_artifact(a.wasm().to_vec()).unwrap();
+        for a in [&a, &raw] {
+            let (v, r) = execute_with_codrive_report(a, 2_000_000).unwrap();
+            assert_eq!(v, Value::U64(expected));
+            assert_eq!(
+                (
+                    r.workers_started,
+                    r.resumes,
+                    r.settled,
+                    r.stop_requests,
+                    r.guest_resume_calls
+                ),
+                (2, 2, 2, 0, 0)
+            );
+        }
+    }
+}
+#[test]
+fn ordinary_owner_sum_product_nested_sum_and_inactive_padding_do_not_invent_owner() {
+    let extra = r#"#[noncopy]enum Outer{Carry(Decision),Empty}fn wrap(d:Decision)->Outer{return Outer::Carry(d);}fn decode(o:Outer)->u64{match o{Outer::Carry(d)=>{return settle(d);},Outer::Empty=>{return 7;},}}"#;
+    for (body, expected, workers) in [
+        (
+            "let d:Decision=choose(&mut p,true);return decode(wrap(d))+close_pool(p);",
+            1122,
+            2,
+        ),
+        ("return decode(Outer::Empty)+close_pool(p);", 7, 0),
+    ] {
+        let a = compile(&make(&format!(
+            "{SUM_COMMON}{extra}fn main()->u64{{let mut p:TestPool=pool();{body}}}"
+        )))
+        .unwrap();
+        let (v, r) = execute_with_codrive_report(&a, 2_000_000).unwrap();
+        assert_eq!(v, Value::U64(expected));
+        assert_eq!(
+            (r.workers_started, r.resumes, r.settled),
+            (workers, workers, workers)
+        );
+    }
+}
+#[test]
+fn ordinary_owner_sum_product_try_success_and_residual_transfer_both_actual_owners() {
+    let extra = r#"#[try(Ok,Err)]#[noncopy]enum Flow{Ok(TwoOwners),Err(TwoOwners)}fn relay(x:Flow)->Flow{let b:TwoOwners=x?;return Flow::Ok(b);}fn outcome(x:Flow)->u64{match x{Flow::Ok(b)=>{return consume_two(b);},Flow::Err(b)=>{return 10000+consume_two(b);},}}"#;
+    for (variant, expected) in [("Ok", 1122), ("Err", 11122)] {
+        let a=compile(&make(&format!("{SUM_COMMON}{extra}fn main()->u64{{let mut p:TestPool=pool();let b:TwoOwners=acquire_two(&mut p);return outcome(relay(Flow::{variant}(b)))+close_pool(p);}}"))).unwrap();
+        let raw = load_bootstrap_artifact(a.wasm().to_vec()).unwrap();
+        for a in [&a, &raw] {
+            let (v, r) = execute_with_codrive_report(a, 2_000_000).unwrap();
+            assert_eq!(v, Value::U64(expected));
+            assert_eq!((r.workers_started, r.resumes, r.settled), (2, 2, 2));
+        }
+    }
+    let extra = r#"#[try(Ok,Err)]#[noncopy]enum MaybeOwners{Ok(TwoOwners),Err(u64)}fn relay(x:MaybeOwners)->MaybeOwners{let b:TwoOwners=x?;return MaybeOwners::Ok(b);}fn outcome(x:MaybeOwners)->u64{match x{MaybeOwners::Ok(b)=>{return consume_two(b);},MaybeOwners::Err(n)=>{return n;},}}"#;
+    let a = compile(&make(&format!(
+        "{SUM_COMMON}{extra}fn main()->u64{{return outcome(relay(MaybeOwners::Err(7)));}}"
+    )))
+    .unwrap();
+    let (v, r) = execute_with_codrive_report(&a, 2_000_000).unwrap();
+    assert_eq!(v, Value::U64(7));
+    assert_eq!((r.workers_started, r.resumes, r.settled), (0, 0, 0));
+}
+#[test]
+fn ordinary_owner_sum_product_width_boundary_and_actual_mixed_metadata_lanes() {
+    fn source(n: usize) -> String {
+        let fields = (0..n).map(|i| format!(",m{i}:u64")).collect::<String>();
+        let initializers = (0..n)
+            .map(|i| format!(",m{i}:{}", i + 1))
+            .collect::<String>();
+        let last = n - 1;
+        make(&format!(
+            "#[noncopy]struct WideOwners{{left:TestOp,right:TestOp{fields}}}#[noncopy]enum Wide{{Held(WideOwners),Empty}}fn create_wide(a:TestOp,b:TestOp)->Wide{{return Wide::Held(WideOwners{{left:a,right:b{initializers}}});}}fn forward(x:Wide)->Wide{{return x;}}fn decode(x:Wide)->u64{{match x{{Wide::Held(b)=>{{return consume(b.left)*100+consume(b.right)+b.m{last};}},Wide::Empty=>{{return 0;}},}}}}fn main()->u64{{let mut p:TestPool=pool();let a:TestOp=acquire(&mut p,11);let b:TestOp=acquire(&mut p,22);return decode(forward(create_wide(a,b)))+close_pool(p);}}"
+        ))
+    }
+    let a = compile(&source(13)).unwrap();
+    let mut sixteen = false;
+    for p in Parser::new(0).parse_all(a.wasm()) {
+        if let Payload::TypeSection(s) = p.unwrap() {
+            for t in s.into_iter_err_on_gc_types() {
+                let t = t.unwrap();
+                if t.params() == [V::I64; 16] && t.results() == [V::I64; 16] {
+                    sixteen = true;
+                }
+            }
+        }
+    }
+    assert!(sixteen);
+    let (v, r) = execute_with_codrive_report(&a, 2_000_000).unwrap();
+    assert_eq!(v, Value::U64(1135));
+    assert_eq!(r.settled, 2);
+    // The existing independent ordinary effect verifier has a 16-result
+    // limit; do not relax it to accept a hidden borrow-roundtrip 17th lane.
+    let extra_borrow = source(13)
+        .replace(
+            "fn create_wide(a:TestOp,b:TestOp)",
+            "fn create_wide(p:&mut TestPool,a:TestOp,b:TestOp)",
+        )
+        .replace("create_wide(a,b)", "create_wide(&mut p,a,b)");
+    let above_physical = compile(&extra_borrow).unwrap_err();
+    assert!(
+        above_physical.iter().any(|e| e
+            .message
+            .contains("non-scalar Wasm signature is outside the verified subset")),
+        "{above_physical:?}"
+    );
+    let errors = compile(&source(14)).unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.message.contains("15 payload lanes")),
+        "{errors:?}"
+    );
+}
+#[test]
+fn ordinary_owner_sum_product_invalid_match_try_and_raw_root_loss_rejected() {
+    let good = "fn settle(d:Decision)->u64{match d{Decision::Observed(b)=>{return consume_two(b);},Decision::ParentStopped(b)=>{return 10000+consume_two(b);},}}";
+    for bad in [
+        "fn settle(d:Decision)->u64{match d{Decision::Observed(b)=>{return consume(b.left);},Decision::ParentStopped(b)=>{return consume_two(b);},}}",
+        "fn settle(d:Decision)->u64{match d{Decision::Observed(b)=>{consume(b.left);return consume(b.left);},Decision::ParentStopped(b)=>{return consume_two(b);},}}",
+        "fn settle(d:Decision)->u64{match d{Decision::Observed(b)=>{consume(b.left);return consume_two(b);},Decision::ParentStopped(b)=>{return consume_two(b);},}}",
+        "fn settle(d:Decision)->u64{d;return 0;}",
+        "fn settle(d:Decision)->u64{match d{Decision::Observed(b)=>{return consume_two(b);},}}",
+    ] {
+        let changed = SUM_COMMON.replace(good, bad);
+        assert_ne!(changed, SUM_COMMON);
+        assert!(
+            compile(&make(&format!("{changed}fn main()->u64{{return 0;}}"))).is_err(),
+            "{bad}"
+        );
+    }
+    let copy = SUM_COMMON.replace("#[noncopy]enum Decision", "enum Decision");
+    assert!(compile(&make(&format!("{copy}fn main()->u64{{return 0;}}"))).is_err());
+    let loss = r#"#[try(Ok,Err)]#[noncopy]enum Flow{Ok(TwoOwners),Err(TwoOwners)}fn bad(a:TwoOwners,x:Flow)->Flow{consume(a.left);let b:TwoOwners=x?;consume(a.right);return Flow::Ok(b);}"#;
+    let errors = compile(&make(&format!(
+        "{SUM_COMMON}{loss}fn main()->u64{{return 0;}}"
+    )))
+    .unwrap_err();
+    assert!(
+        errors.iter().any(|e| e
+            .message
+            .contains("live nonCopy owner with MustSettle task obligation")),
+        "{errors:?}"
+    );
+    let entry = make(&format!(
+        "{SUM_COMMON}#[noncopy]enum Returned{{Held(TwoOwners),Empty}}fn main()->Returned{{let mut p:TestPool=pool();let a:TestOp=acquire(&mut p,11);let b:TestOp=acquire(&mut p,22);return Returned::Held(TwoOwners{{left:a,right:b}});}}"
+    ));
+    assert!(compile(&entry).is_err());
+    // Pure root cannot expose a nested owned-product nominal as an ordinary
+    // raw scalar result even when the helper is recursively undecidable at runtime.
+    let pure = "resource R;#[noncopy]struct Pair{a:R,b:R}#[noncopy]enum Wrapped{Held(Pair),Empty}#[noncopy]enum Outer{Held(Wrapped),Empty}fn impossible()->Outer{return impossible();}fn main()->Outer{return impossible();}";
+    let errors = compile(pure).unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.message.contains("resource-bearing product entry")),
+        "{errors:?}"
+    );
+}
+// Optional R48c2a regressions; append after existing owner_product tests.
+#[test]
+fn ordinary_owner_sum_product_imported_forward_dependency_and_root_escape() {
+    let module = SourceModule {
+        path: "demo::nested_owned",
+        source: r#"
+use std::task::test::TestOp;
+#[noncopy]pub enum Imported{Held(ImportedProduct),Empty}
+#[noncopy]pub struct ImportedProduct{pub left:TestOp,pub right:TestOp}
+"#,
+    };
+    let mut registry = STANDARD_MODULES.to_vec();
+    registry.push(module);
+    let src = make(
+        r#"
+use demo::nested_owned::Imported as Inner;
+use demo::nested_owned::ImportedProduct as Product;
+#[noncopy]enum First{Held(Second),Empty}
+#[noncopy]enum Second{Held(Inner),Empty}
+fn decode_inner(x:Inner)->u64{match x{Inner::Held(b)=>{return consume(b.left)*100+consume(b.right);},Inner::Empty=>{return 7;},}}
+fn decode_second(x:Second)->u64{match x{Second::Held(i)=>{return decode_inner(i);},Second::Empty=>{return 8;},}}
+fn decode_first(x:First)->u64{match x{First::Held(s)=>{return decode_second(s);},First::Empty=>{return 9;},}}
+fn main()->u64{let mut p:TestPool=pool();let a:TestOp=acquire(&mut p,11);let b:TestOp=acquire(&mut p,22);let x:First=First::Held(Second::Held(Inner::Held(Product{right:b,left:a})));return decode_first(x)+close_pool(p);}
+"#,
+    );
+    let a = compile_with_modules(&src, &registry).unwrap();
+    let (v, r) = execute_with_codrive_report(&a, 2_000_000).unwrap();
+    assert_eq!(v, Value::U64(1122));
+    assert_eq!((r.workers_started, r.settled), (2, 2));
+    // Actual linked root precedes its imported enum and owned payload.
+    // No lexical owner is leaked; root escape checker must catch the
+    // nested imported product through an acyclic forward chain.
+    let module = SourceModule {
+        path: "demo::pure_owned",
+        source: "pub resource R;#[noncopy]pub enum Inner{Held(Product),Empty}#[noncopy]pub struct Product{pub item:R,pub stamp:u64}",
+    };
+    let src = "use demo::pure_owned::Inner;#[noncopy]enum First{Held(Second),Empty}#[noncopy]enum Second{Held(Inner),Empty}fn impossible()->First{return impossible();}fn main()->First{return impossible();}";
+    let errors = compile_with_modules(src, &[module]).unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.message.contains("resource-bearing product entry")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn ordinary_owned_product_known_nominal_arm_elision_preserves_payload_and_checks_dead_owner() {
+    use wasmparser::Operator;
+    let extra = "fn known(p:&mut TestPool)->u64{match Decision::Observed(acquire_two(&mut p)){Decision::Observed(b)=>{return consume_two(b);},Decision::ParentStopped(b)=>{return 991337+consume_two(b);},}}";
+    let main = "fn main()->u64{let mut p:TestPool=pool();return known(&mut p)+close_pool(p);}";
+    let a = compile(&make(&format!("{SUM_COMMON}{extra}{main}"))).unwrap();
+    let (v, r) = execute_with_codrive_report(&a, 2_000_000).unwrap();
+    assert_eq!(v, Value::U64(1122));
+    assert_eq!((r.workers_started, r.settled), (2, 2));
+    // The distinctive constant belongs exclusively to the actual dead arm.
+    for p in Parser::new(0).parse_all(a.wasm()) {
+        if let Payload::CodeSectionEntry(body) = p.unwrap() {
+            let mut ops = body.get_operators_reader().unwrap();
+            while !ops.eof() {
+                assert!(!matches!(
+                    ops.read().unwrap(),
+                    Operator::I64Const { value: 991337 }
+                ));
+            }
+        }
+    }
+    let bad = extra.replace("991337+consume_two(b)", "991337+consume(b.left)");
+    assert_ne!(bad, extra);
+    assert_product_error(
+        &make(&format!("{SUM_COMMON}{bad}{main}")),
+        "live nonCopy owner with MustSettle task obligation",
+    );
+}
+
+#[test]
+fn ordinary_owned_sum_heterogeneous_same_width_payloads_do_not_swap_token_and_metadata() {
+    let body = r#"
+#[noncopy]struct FirstLayout{op:TestOp,stamp:u64}
+#[noncopy]struct SecondLayout{stamp:u64,op:TestOp}
+#[noncopy]enum Choice{First(FirstLayout),Second(SecondLayout)}
+fn choose(p:&mut TestPool,flag:bool)->Choice{let o:TestOp=acquire(&mut p,42);if flag{return Choice::First(FirstLayout{stamp:700,op:o});}return Choice::Second(SecondLayout{op:o,stamp:900});}
+fn decode(x:Choice)->u64{match x{Choice::First(f)=>{return consume(f.op)+f.stamp;},Choice::Second(s)=>{return consume(s.op)+s.stamp;},}}
+"#;
+    for (flag, expected) in [("true", 742), ("false", 942)] {
+        let src = make(&format!(
+            "{body}fn main()->u64{{let mut p:TestPool=pool();return decode(choose(&mut p,{flag}))+close_pool(p);}}"
+        ));
+        let a = compile(&src).unwrap();
+        let (v, r) = execute_with_codrive_report(&a, 2_000_000).unwrap();
+        assert_eq!(v, Value::U64(expected));
+        assert_eq!((r.workers_started, r.resumes, r.settled), (1, 1, 1));
+    }
 }
