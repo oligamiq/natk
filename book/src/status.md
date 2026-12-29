@@ -43,4 +43,4 @@ mdbook build book
 
 `check-examples.sh` は source-level の正常結果・意図した失敗、標準 WASI 出力、明示ファイルの作成と既存物保持、固定二操作の実 wake と最適化の証拠を確認する。教材内の全演習の変更を網羅するわけではない。`cargo test` の typed scope 統合試験は [第13章](tasks.md) を参照。
 
-Git に追跡された workspace の不足を補う教材用 member は、独立コピーのみに存在する。検証のための補助であり、正式 Natk CLI、パッケージマネージャ、配布パッケージではない。Book の作成にあたりコンパイラのトラッキング対象コードは変更していない。
+再現用スクリプトの既定は固定 compiler baseline、書籍は実行元のコミット済み `book/` を独立して重ねる。別の compiler ref への明示 override は `SNAPSHOT.txt` の SHA と、その版で行った検証結果を併記して扱う。Git に追跡された workspace の不足を補う教材用 member は、独立コピーのみに存在する。検証のための補助であり、正式 Natk CLI、パッケージマネージャ、配布パッケージではない。Book の作成にあたりコンパイラのトラッキング対象コードは変更していない。
