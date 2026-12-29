@@ -1,0 +1,67 @@
+(component
+ (import "wasi:io/error@0.2.12" (instance $errors (export "error" (type (sub resource)))))
+ (alias export $errors "error" (type $error))
+ (import "wasi:io/streams@0.2.12" (instance $streams
+  (alias outer 1 $error (type $outer-error))
+  (export "error" (type $e (eq $outer-error)))
+  (type $oe (own $e)) (type $variant (variant (case "last-operation-failed" $oe) (case "closed")))
+  (export "stream-error" (type $se (eq $variant)))
+  (export "input-stream" (type $in (sub resource)))
+  (export "output-stream" (type $out (sub resource)))
+  (type $bi (borrow $in)) (type $bo (borrow $out)) (type $bytes (list u8))
+  (type $read-result (result $bytes (error $se))) (type $write-result (result (error $se)))
+  (export "[method]input-stream.blocking-read" (func (param "self" $bi) (param "len" u64) (result $read-result)))
+  (export "[method]output-stream.blocking-write-and-flush" (func (param "self" $bo) (param "contents" $bytes) (result $write-result)))))
+ (alias export $streams "input-stream" (type $in)) (alias export $streams "output-stream" (type $out))
+ (alias export $streams "[method]input-stream.blocking-read" (func $read))
+ (alias export $streams "[method]output-stream.blocking-write-and-flush" (func $write))
+ (import "wasi:cli/stdin@0.2.12" (instance $stdin
+  (alias outer 1 $in (type $outer-in)) (export "input-stream" (type $in (eq $outer-in))) (type $own (own $in)) (export "get-stdin" (func (result $own)))))
+ (import "wasi:cli/stdout@0.2.12" (instance $stdout
+  (alias outer 1 $out (type $outer-out)) (export "output-stream" (type $out (eq $outer-out))) (type $own (own $out)) (export "get-stdout" (func (result $own)))))
+ (import "wasi:cli/stderr@0.2.12" (instance $stderr
+  (alias outer 1 $out (type $outer-out)) (export "output-stream" (type $out (eq $outer-out))) (type $own (own $out)) (export "get-stderr" (func (result $own)))))
+ (alias export $stdin "get-stdin" (func $get-stdin)) (alias export $stdout "get-stdout" (func $get-stdout)) (alias export $stderr "get-stderr" (func $get-stderr))
+ (core module $memory
+  (memory (export "memory") {{PAGES}} {{PAGES}})
+  (data (i32.const 128) "input transport error\n")
+  (data (i32.const 192) "input capacity exceeded\n")
+  (data (i32.const 256) "unsettled compiler resources\n")
+  (data (i32.const 320) "missing artifact publication\n")
+  (data (i32.const 384) "artifact output transport error\n")
+  (data (i32.const 448) "diagnostic transport error\n")
+  (func (export "realloc") (param $old i32) (param $old_size i32) (param $align i32) (param $size i32) (result i32)
+   (if (i32.eqz (local.get $size)) (then (return (i32.const 0))))
+   (if (i32.or (i32.or (local.get $old) (local.get $old_size)) (i32.or (i32.ne (local.get $align) (i32.const 1)) (i32.gt_u (local.get $size) (i32.const 4096)))) (then unreachable))
+   (i32.const 4096)))
+ (core instance $mem-inst (instantiate $memory))
+ (alias core export $mem-inst "memory" (core memory $mem))
+ (alias core export $mem-inst "realloc" (core func $realloc))
+ (core func $read-lower (canon lower (func $read) (memory $mem) (realloc $realloc)))
+ (core func $write-lower (canon lower (func $write) (memory $mem)))
+ (core func $stdin-lower (canon lower (func $get-stdin))) (core func $stdout-lower (canon lower (func $get-stdout))) (core func $stderr-lower (canon lower (func $get-stderr)))
+ (core func $err-drop (canon resource.drop $error)) (core func $in-drop (canon resource.drop $in)) (core func $out-drop (canon resource.drop $out))
+ (core module $adapter
+  (import "" "memory" (memory {{PAGES}} {{PAGES}}))
+  (import "" "read" (func $read (param i32 i64 i32)))
+  (import "" "write" (func $write (param i32 i32 i32 i32)))
+  (import "" "stdin" (func $stdin (result i32))) (import "" "stdout" (func $stdout (result i32))) (import "" "stderr" (func $stderr (result i32)))
+  (import "" "err-drop" (func $err_drop (param i32))) (import "" "in-drop" (func $in_drop (param i32))) (import "" "out-drop" (func $out_drop (param i32)))
+  {{STORAGE}}
+  {{TRANSPORT}})
+ (core instance $adapter-inst (instantiate $adapter (with "" (instance
+  (export "memory" (memory $mem)) (export "read" (func $read-lower)) (export "write" (func $write-lower))
+  (export "stdin" (func $stdin-lower)) (export "stdout" (func $stdout-lower)) (export "stderr" (func $stderr-lower))
+  (export "err-drop" (func $err-drop)) (export "in-drop" (func $in-drop)) (export "out-drop" (func $out-drop))))))
+ (core module $compiler (func (export "_start") (result i64) (i64.const 0)))
+ (core instance $compiler-inst (instantiate $compiler
+  (with "natk.input.v1" (instance $adapter-inst)) (with "natk.storage.v1" (instance $adapter-inst))
+  (with "natk.output.v1" (instance $adapter-inst)) (with "natk.diag.v1" (instance $adapter-inst))))
+ (core module $command
+  (import "" "read_input" (func $read_input (result i32))) (import "" "compile" (func $compile (result i64))) (import "" "finish" (func $finish (param i64) (result i32)))
+  (func (export "run") (result i32)
+   (if (call $read_input) (then (return (i32.const 1)))) (call $finish (call $compile))))
+ (core instance $command-inst (instantiate $command (with "" (instance
+  (export "read_input" (func $adapter-inst "read_input")) (export "compile" (func $compiler-inst "_start")) (export "finish" (func $adapter-inst "finish"))))))
+ (type $run-result (result)) (func $run (result $run-result) (canon lift (core func $command-inst "run")))
+ (instance $run-instance (export "run" (func $run))) (export "wasi:cli/run@0.2.12" (instance $run-instance)))
