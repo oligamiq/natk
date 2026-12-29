@@ -3931,3 +3931,24 @@ scope signals, unrelated actual worker unaffected, previous Pair
 request-first precedence unchanged. Seven actual private driver tests
 and six legacy Pair raw tests pass. Protected Task raw/source authority
 and per-frame all-child generalized scope remain separate.
+
+### Actual raw protected single-Task ticket parent boundary (R47b)
+
+A separate explicit TaskParentEvent runner and strict task-parent raw
+graph namespace uses actual singleton protected scope after physical
+guest return (never fabricated Pair). Exactly one actual marker and
+full typed guest ticket/capture frame; resume appends actual host reason
+0 Observed or 1 ParentStopped. Actual protected stop waits real terminal
+acknowledgement and installs the singleton permit; source/WAT must
+explicitly reap, no acknowledgement-as-reap. Preconfirmed completion
+wins before accepting queued Stop and preserves queue; actual
+registration gates event reservation. Local explicit/lazy cancel stays
+distinct from external parent acceptance and no duplicate child stop.
+Watchdog abnormal error with live ticket private residual, no fake
+TaskExit. Actual separately captured cold owner must be explicitly
+settled afterwards; not automatically drained. Five raw integration
+and two private actual tests plus legacy task7 pass, including wrong
+mode/strict schema, actual reason, local race, real worker failure,
+ready and actual acknowledged Stop, independent residual owner.
+Typed source counterparts follow; generalized all-child scope remains
+unimplemented.

@@ -182,6 +182,12 @@ pub enum OpWake {
 pub enum TaskWake {
     Release,
 }
+/// Explicit protected single-task test event, not an ordinary TaskWake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskParentEvent {
+    Release,
+    Stop,
+}
 /// Explicit protected-wait controller schedule. Unlike ordinary TestWake,
 /// Stop can signal only the freshly opened parent scope of a real wait.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

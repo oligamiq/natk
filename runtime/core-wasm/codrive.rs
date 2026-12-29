@@ -5,7 +5,8 @@ use super::host_async::{MAX_PENDING_STAGES, RESUME_NAMES};
 use super::*;
 use crate::codrive::{
     ColdOp, Completion, DeadlinePolicy, DeadlineWait, DriveError, DriveReport, Driver, OpWake,
-    ParentEvent, ParentWait, ParkedOp, ResumePermit, Step, TaskWake, TestWake, WakeSet,
+    ParentEvent, ParentWait, ParkedOp, ResumePermit, Step, TaskParentEvent, TaskWake, TestWake,
+    WakeSet,
 };
 use std::{
     collections::VecDeque,
@@ -19,6 +20,7 @@ pub(super) const DEADLINE_GRAPH_ABI: &str = "natk.codrive.test.deadline_graph.v1
 pub(super) const OP_GRAPH_ABI: &str = "natk.codrive.test.op_graph.v1";
 pub(super) const TASK_ABI: &str = "natk.codrive.task.test.v1";
 pub(super) const TASK_GRAPH_ABI: &str = "natk.codrive.task.test.graph.v1";
+pub(super) const TASK_PARENT_GRAPH_ABI: &str = "natk.codrive.task.test.parent_graph.v1";
 pub(super) const TASK_NAMES: [&str; 6] = [
     "task_spawn",
     "task_request_cancel",
@@ -38,6 +40,7 @@ enum GraphMode {
     Ordinary,
     Op,
     TaskJoin,
+    TaskParentJoin,
     Parent,
     Deadline,
 }
@@ -47,6 +50,7 @@ impl GraphMode {
             GRAPH_ABI => Some(Self::Ordinary),
             OP_GRAPH_ABI => Some(Self::Op),
             TASK_GRAPH_ABI => Some(Self::TaskJoin),
+            TASK_PARENT_GRAPH_ABI => Some(Self::TaskParentJoin),
             PARENT_GRAPH_ABI => Some(Self::Parent),
             DEADLINE_GRAPH_ABI => Some(Self::Deadline),
             _ => None,
@@ -57,6 +61,7 @@ impl GraphMode {
             Self::Ordinary => GRAPH_ABI,
             Self::Op => OP_GRAPH_ABI,
             Self::TaskJoin => TASK_GRAPH_ABI,
+            Self::TaskParentJoin => TASK_PARENT_GRAPH_ABI,
             Self::Parent => PARENT_GRAPH_ABI,
             Self::Deadline => DEADLINE_GRAPH_ABI,
         }
@@ -65,7 +70,7 @@ impl GraphMode {
         if self == Self::Deadline { 3 } else { 1 }
     }
     fn reason(self) -> bool {
-        matches!(self, Self::Parent | Self::Deadline)
+        matches!(self, Self::Parent | Self::Deadline | Self::TaskParentJoin)
     }
     fn strict_marker(self) -> bool {
         self.reason() || matches!(self, Self::Op | Self::TaskJoin)
@@ -230,7 +235,10 @@ fn inspect_imports(bytes: &[u8]) -> Result<(EdgeSchemas, Option<GraphMode>), Str
             _ => {}
         }
     }
-    if graph_abi == Some(GraphMode::TaskJoin) {
+    if matches!(
+        graph_abi,
+        Some(GraphMode::TaskJoin | GraphMode::TaskParentJoin)
+    ) {
         if task_names.len() != TASK_NAMES.len() {
             return Err("incomplete task test ABI group".into());
         }
@@ -257,7 +265,10 @@ fn inspect_imports(bytes: &[u8]) -> Result<(EdgeSchemas, Option<GraphMode>), Str
     if graph_count != 0 {
         let mode = graph_abi.ok_or("missing graph mode")?;
         if asynchronous
-            || (matches!(mode, GraphMode::Op | GraphMode::TaskJoin) && graph_count != 1)
+            || (matches!(
+                mode,
+                GraphMode::Op | GraphMode::TaskJoin | GraphMode::TaskParentJoin
+            ) && graph_count != 1)
             || exports.len() != graph_count + 1
             || !entry.params().is_empty()
             || entry.results() != [V::I32, V::I64]
@@ -303,7 +314,11 @@ fn inspect_imports(bytes: &[u8]) -> Result<(EdgeSchemas, Option<GraphMode>), Str
                 if edge < producer {
                     return Err("Co-Drive graph edge must advance to a later stage".into());
                 }
-                if matches!(mode, GraphMode::Op | GraphMode::TaskJoin) && used[edge] {
+                if matches!(
+                    mode,
+                    GraphMode::Op | GraphMode::TaskJoin | GraphMode::TaskParentJoin
+                ) && used[edge]
+                {
                     return Err(if mode == GraphMode::Op {
                         "op-only graph requires exactly one marker call".into()
                     } else {
@@ -477,6 +492,64 @@ fn wait_with_task_wakes(
 // Parent controller signal is not child stop or terminal acknowledgement;
 // only Driver's protected decision can accept it. A late signal after the
 // atomic scope close is benign, never retargeted to another scope.
+fn wait_with_task_parent_events(
+    driver: &Driver,
+    child: &ParkedOp,
+    events: &mut VecDeque<TaskParentEvent>,
+    timeout: Duration,
+    cancel_on_drive: bool,
+) -> Result<ParentWait, DriveError> {
+    let scope = driver.open_task_parent_scope(child)?;
+    let Some(event) = events.front().copied() else {
+        let result = driver.wait_task_parent_timeout(child, &scope, timeout, cancel_on_drive);
+        if result.is_err() {
+            let _ = driver.close_parent_scope(&scope);
+        }
+        return result;
+    };
+    let key = child.interest_key();
+    let controller = driver.event_source();
+    let signal_key = scope.clone();
+    let mut registered = false;
+    let result = std::thread::scope(|s| {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let signal = s.spawn(move || {
+            if receiver.recv().is_ok() {
+                match event {
+                    TaskParentEvent::Release => match controller.release(&key) {
+                        Ok(()) | Err(DriveError::AlreadyReleased | DriveError::NotReady) => {}
+                        Err(e) => return Err(e),
+                    },
+                    TaskParentEvent::Stop => match controller.request_parent_stop(&signal_key) {
+                        Ok(_) | Err(DriveError::StaleParentScope) => {}
+                        Err(e) => return Err(e),
+                    },
+                }
+            }
+            Ok::<(), DriveError>(())
+        });
+        let did_register = &mut registered;
+        let result = driver.wait_task_parent_timeout_notify(
+            child,
+            &scope,
+            timeout,
+            cancel_on_drive,
+            move || {
+                *did_register = true;
+                let _ = sender.send(());
+            },
+        );
+        signal.join().map_err(|_| DriveError::HostFailure)??;
+        result
+    });
+    if registered {
+        let _ = events.pop_front();
+    }
+    if result.is_err() {
+        let _ = driver.close_parent_scope(&scope);
+    }
+    result
+}
 fn wait_with_parent_events(
     driver: &Driver,
     left: &ParkedOp,
@@ -696,6 +769,7 @@ enum GraphWait {
     Ordinary,
     Op,
     TaskJoin,
+    TaskParentJoin,
     Parent,
     Deadline {
         deadline: Instant,
@@ -720,6 +794,7 @@ struct State {
     deadline_wakes: VecDeque<TestWake>,
     op_wakes: VecDeque<OpWake>,
     task_wakes: VecDeque<TaskWake>,
+    task_parent_events: VecDeque<TaskParentEvent>,
     stage_active: bool,
     armed_owner: Option<i64>,
     graph_stage: Option<usize>,
@@ -740,6 +815,7 @@ impl State {
             deadline_wakes: VecDeque::new(),
             op_wakes: VecDeque::new(),
             task_wakes: VecDeque::new(),
+            task_parent_events: VecDeque::new(),
             stage_active: false,
             armed_owner: None,
             graph_stage: None,
@@ -980,6 +1056,7 @@ impl State {
             GraphMode::Ordinary => GraphWait::Ordinary,
             GraphMode::Op => GraphWait::Op,
             GraphMode::TaskJoin => GraphWait::TaskJoin,
+            GraphMode::TaskParentJoin => GraphWait::TaskParentJoin,
             GraphMode::Parent => GraphWait::Parent,
             GraphMode::Deadline => {
                 let [
@@ -1010,7 +1087,7 @@ impl State {
         resume_args.extend_from_slice(&args[mode.prefix()..]);
         match mode {
             GraphMode::Op => self.arm_op(*owner)?,
-            GraphMode::TaskJoin => self.arm_join_ticket(*owner)?,
+            GraphMode::TaskJoin | GraphMode::TaskParentJoin => self.arm_join_ticket(*owner)?,
             _ => {
                 self.pair_wait_async(*owner)?;
             }
@@ -1202,6 +1279,66 @@ impl State {
         }
         ticket.driven_ready = true;
         Ok(())
+    }
+    fn task_parent_drive_after_return(&mut self, t: i64, timeout: Duration) -> Result<i64, Error> {
+        if self.armed_owner.is_some()
+            || self.graph_frame.is_some()
+            || self.stage_active
+            || self.graph_stage.is_some()
+        {
+            return Err(invalid("task parent drive requires physical guest return"));
+        }
+        self.validate_join_ticket(t)?;
+        let i = self.index(t)?;
+        let Some((_, Owned::JoinTicket(ticket))) = &self.entries[i] else {
+            unreachable!()
+        };
+        let (reason, permit) = if ticket.operation.ready() {
+            (0, None)
+        } else {
+            let child = ticket
+                .operation
+                .parked()
+                .ok_or_else(|| invalid("join ticket missing parked worker"))?;
+            let decision = wait_with_task_parent_events(
+                &self.driver,
+                child,
+                &mut self.task_parent_events,
+                timeout,
+                ticket.policy == JoinPolicy::CancelOnDrive,
+            )
+            .map_err(host_error)?;
+            let (reason, mut wake) = match decision {
+                ParentWait::Observed(w) => (0, w),
+                ParentWait::ParentStopped(w) => (1, w),
+                ParentWait::TimedOut => {
+                    return Err(invalid(
+                        "task parent join watchdog expired with live ticket",
+                    ));
+                }
+            };
+            if wake.mask() != 1 {
+                return Err(invalid("task parent join invalid permit set"));
+            }
+            (
+                reason,
+                Some(
+                    wake.take_left()
+                        .ok_or_else(|| invalid("task parent join missing actual permit"))?,
+                ),
+            )
+        };
+        let Some((_, Owned::JoinTicket(ticket))) = &mut self.entries[i] else {
+            unreachable!()
+        };
+        if permit.is_some() {
+            ticket.operation.permit(permit);
+        }
+        if !ticket.operation.ready() {
+            return Err(invalid("task parent join not actually ready"));
+        }
+        ticket.driven_ready = true;
+        Ok(reason)
     }
     fn task_take_join(&mut self, t: i64) -> Result<(i64, i64), Error> {
         let (slot, Owned::JoinTicket(ticket)) = self.take_if(t, |owner|
@@ -1469,6 +1606,14 @@ pub(super) fn execute(
     execute_with_wakes(artifact, fuel, wake)
 }
 
+#[derive(Default)]
+struct GraphControllers {
+    parent_events: Option<VecDeque<ParentEvent>>,
+    deadline_wakes: Option<VecDeque<TestWake>>,
+    op_wakes: Option<VecDeque<OpWake>>,
+    task_wakes: Option<VecDeque<TaskWake>>,
+    task_parent_events: Option<VecDeque<TaskParentEvent>>,
+}
 pub(super) fn execute_with_wakes(
     artifact: &Artifact,
     fuel: u64,
@@ -1478,13 +1623,9 @@ pub(super) fn execute_with_wakes(
         artifact,
         fuel,
         wakes.into_iter().collect(),
-        None,
-        None,
-        None,
-        None,
+        GraphControllers::default(),
     )
 }
-
 pub(super) fn execute_with_parent_events(
     artifact: &Artifact,
     fuel: u64,
@@ -1494,10 +1635,10 @@ pub(super) fn execute_with_parent_events(
         artifact,
         fuel,
         VecDeque::new(),
-        Some(events.into_iter().collect()),
-        None,
-        None,
-        None,
+        GraphControllers {
+            parent_events: Some(events.into_iter().collect()),
+            ..Default::default()
+        },
     )
 }
 pub(super) fn execute_with_deadline_wakes(
@@ -1509,10 +1650,10 @@ pub(super) fn execute_with_deadline_wakes(
         artifact,
         fuel,
         VecDeque::new(),
-        None,
-        Some(wakes.into_iter().collect()),
-        None,
-        None,
+        GraphControllers {
+            deadline_wakes: Some(wakes.into_iter().collect()),
+            ..Default::default()
+        },
     )
 }
 pub(super) fn execute_with_op_wakes(
@@ -1524,10 +1665,10 @@ pub(super) fn execute_with_op_wakes(
         artifact,
         fuel,
         VecDeque::new(),
-        None,
-        None,
-        Some(wakes.into_iter().collect()),
-        None,
+        GraphControllers {
+            op_wakes: Some(wakes.into_iter().collect()),
+            ..Default::default()
+        },
     )
 }
 pub(super) fn execute_with_task_wakes(
@@ -1539,21 +1680,40 @@ pub(super) fn execute_with_task_wakes(
         artifact,
         fuel,
         VecDeque::new(),
-        None,
-        None,
-        None,
-        Some(wakes.into_iter().collect()),
+        GraphControllers {
+            task_wakes: Some(wakes.into_iter().collect()),
+            ..Default::default()
+        },
+    )
+}
+pub(super) fn execute_with_task_parent_events(
+    artifact: &Artifact,
+    fuel: u64,
+    events: impl IntoIterator<Item = TaskParentEvent>,
+) -> Result<(Value, DriveReport), String> {
+    execute_impl(
+        artifact,
+        fuel,
+        VecDeque::new(),
+        GraphControllers {
+            task_parent_events: Some(events.into_iter().collect()),
+            ..Default::default()
+        },
     )
 }
 fn execute_impl(
     artifact: &Artifact,
     fuel: u64,
     wakes: VecDeque<TestWake>,
-    parent_events: Option<VecDeque<ParentEvent>>,
-    deadline_wakes: Option<VecDeque<TestWake>>,
-    op_wakes: Option<VecDeque<OpWake>>,
-    task_wakes: Option<VecDeque<TaskWake>>,
+    controllers: GraphControllers,
 ) -> Result<(Value, DriveReport), String> {
+    let GraphControllers {
+        parent_events,
+        deadline_wakes,
+        op_wakes,
+        task_wakes,
+        task_parent_events,
+    } = controllers;
     if artifact.host != HostKind::CoDriveTest {
         return Err("explicit codrive test capability required".into());
     }
@@ -1562,6 +1722,7 @@ fn execute_impl(
         || (mode == Some(GraphMode::Deadline)) != deadline_wakes.is_some()
         || (mode == Some(GraphMode::Op)) != op_wakes.is_some()
         || (mode == Some(GraphMode::TaskJoin)) != task_wakes.is_some()
+        || (mode == Some(GraphMode::TaskParentJoin)) != task_parent_events.is_some()
     {
         return Err("explicit Co-Drive graph execution capability mismatch".into());
     }
@@ -1575,6 +1736,7 @@ fn execute_impl(
     state.deadline_wakes = deadline_wakes.unwrap_or_default();
     state.op_wakes = op_wakes.unwrap_or_default();
     state.task_wakes = task_wakes.unwrap_or_default();
+    state.task_parent_events = task_parent_events.unwrap_or_default();
     let mut store = Store::new(&engine, state);
     store.set_fuel(fuel).map_err(|e| e.to_string())?;
     let mut linker = Linker::<State>::new(&engine);
@@ -1656,7 +1818,7 @@ fn execute_impl(
     host!("test_op_terminal", |c: Caller<'_, State>, t: i64| c
         .data()
         .op_event(t, false));
-    if mode == Some(GraphMode::TaskJoin) {
+    if matches!(mode, Some(GraphMode::TaskJoin | GraphMode::TaskParentJoin)) {
         macro_rules! task_host {
             ($name:literal,$f:expr) => {
                 linker
@@ -1753,7 +1915,10 @@ fn execute_impl(
                         || frame.edge >= graph.len()
                     {
                         return Err(
-                            if matches!(&frame.wait, GraphWait::Op | GraphWait::TaskJoin) {
+                            if matches!(
+                                &frame.wait,
+                                GraphWait::Op | GraphWait::TaskJoin | GraphWait::TaskParentJoin
+                            ) {
                                 "Co-Drive graph pending marker/owner/edge mismatch".into()
                             } else {
                                 "Co-Drive graph pending marker/pair/edge mismatch".into()
@@ -1762,7 +1927,9 @@ fn execute_impl(
                     }
                     match &frame.wait {
                         GraphWait::Op => state.validate_parked_op(payload),
-                        GraphWait::TaskJoin => state.validate_join_ticket(payload),
+                        GraphWait::TaskJoin | GraphWait::TaskParentJoin => {
+                            state.validate_join_ticket(payload)
+                        }
                         _ => state.validate_parked_pair(payload),
                     }
                     .map_err(|e| e.to_string())?;
@@ -1786,6 +1953,11 @@ fn execute_impl(
                                 .map_err(|e| e.to_string())?;
                             None
                         }
+                        GraphWait::TaskParentJoin => Some(
+                            state
+                                .task_parent_drive_after_return(payload, WATCHDOG)
+                                .map_err(|e| e.to_string())?,
+                        ),
                         GraphWait::Parent => {
                             Some(state.pair_wait_parent(payload).map_err(|e| e.to_string())?)
                         }
@@ -2372,5 +2544,109 @@ mod tests {
         assert_eq!(report.resumes, 2);
         assert_eq!(report.settled, 2);
         assert_eq!(report.registrations, 0);
+    }
+}
+
+#[cfg(test)]
+mod task_parent_state_tests {
+    use super::*;
+    const POOL: i64 = 1;
+    #[test]
+    fn actual_task_parent_marker_freeze_ack_before_explicit_take() {
+        let mut s = State::new();
+        s.open();
+        let (_, op, _) = s.new_op(POOL, 1, 42).unwrap();
+        let (_, task) = s.task_spawn(op).unwrap();
+        let ticket = s.task_prepare(task, JoinPolicy::Ordinary).unwrap();
+        s.task_parent_events.push_back(TaskParentEvent::Stop);
+        s.stage_active = true;
+        s.graph_stage = Some(0);
+        let args = [wasmi::Val::I64(ticket), wasmi::Val::I32(123)];
+        assert_eq!(
+            s.graph_mark(0, GraphMode::TaskParentJoin, &args).unwrap(),
+            ticket
+        );
+        assert!(
+            s.task_parent_drive_after_return(ticket, Duration::ZERO)
+                .is_err()
+        );
+        assert!(s.task_take_join(ticket).is_err());
+        assert_eq!(s.driver.report().stop_requests, 0);
+        assert_eq!(s.task_parent_events.len(), 1);
+        let frame = s.graph_frame.take().unwrap();
+        assert_eq!(frame.owner, ticket);
+        assert!(matches!(frame.wait, GraphWait::TaskParentJoin));
+        assert!(
+            matches!(frame.args.as_slice(),[wasmi::Val::I64(token),wasmi::Val::I32(123)] if *token==ticket)
+        );
+        s.stage_active = false;
+        s.graph_stage = None;
+        s.armed_owner = None;
+        assert_eq!(
+            s.task_parent_drive_after_return(ticket, WATCHDOG).unwrap(),
+            1
+        );
+        let r = s.driver.report();
+        assert_eq!(
+            (
+                r.parent_stop_requests,
+                r.parent_terminal_acks,
+                r.stop_requests,
+                r.registrations,
+                r.resumes,
+                r.settled
+            ),
+            (1, 1, 1, 1, 0, 0)
+        );
+        assert_eq!(s.close(POOL).unwrap(), (1, POOL));
+        assert_eq!(s.task_take_join(ticket).unwrap(), (1, 0));
+        assert_eq!(s.close(POOL).unwrap(), (0, 0));
+        assert_eq!(s.finish().unwrap().settled, 1);
+    }
+    #[test]
+    fn task_parent_timeout_retains_ticket_and_preconfirmed_completion_keeps_queued_stop() {
+        let mut s = State::new();
+        s.open();
+        let (_, op, _) = s.new_op(POOL, 1, 73).unwrap();
+        let (_, task) = s.task_spawn(op).unwrap();
+        let ticket = s.task_prepare(task, JoinPolicy::Ordinary).unwrap();
+        assert!(
+            s.task_parent_drive_after_return(ticket, Duration::ZERO)
+                .is_err()
+        );
+        assert!(s.task_take_join(ticket).is_err());
+        let i = s.index(ticket).unwrap();
+        let Some((_, Owned::JoinTicket(ticket_value))) = &s.entries[i] else {
+            panic!("ticket")
+        };
+        assert!(!ticket_value.driven_ready && !ticket_value.operation.ready());
+        let key = ticket_value.operation.parked().unwrap().interest_key();
+        let e = s.driver.event_source();
+        e.release(&key).unwrap();
+        e.wait_terminal(&key, WATCHDOG).unwrap();
+        s.task_parent_events.push_back(TaskParentEvent::Stop);
+        assert_eq!(
+            s.task_parent_drive_after_return(ticket, Duration::ZERO)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            s.task_parent_events,
+            VecDeque::from([TaskParentEvent::Stop])
+        );
+        let r = s.driver.report();
+        assert_eq!(
+            (
+                r.parent_stop_requests,
+                r.parent_terminal_acks,
+                r.stop_requests,
+                r.registrations,
+                r.resumes
+            ),
+            (0, 0, 0, 0, 0)
+        );
+        assert_eq!(s.task_take_join(ticket).unwrap(), (0, 73));
+        assert_eq!(s.close(POOL).unwrap(), (0, 0));
+        assert_eq!(s.finish().unwrap().settled, 1);
     }
 }

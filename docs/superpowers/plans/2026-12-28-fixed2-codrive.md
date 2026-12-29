@@ -684,3 +684,16 @@ problem, not license to force extra frame/yield; design separate.
   actual parent acknowledgement and unrelated child unaffected.
   Legacy parent raw6 pass; independent actual audit and strict tools.
 - [x] Independent actual review/full regression/exact native fixedpoint/push.
+
+### R47b actual raw protected singleton Task ticket boundary
+
+- [x] RED new explicit TaskParentEvent/runner absent.
+- [x] Genuine separate task-parent authority, one actual protected driver
+  interest after physical guest return, exact injected actual reason and
+  permit/ack before explicit reaping. Queue/capability/owner strict.
+- [x] Actual GREEN5 raw +2 private and legacy task7; real Release/Stop
+  outcomes, actual failure/preconfirmed and local race, one actual
+  child stop; actual independent cold owner explicit settlement,
+  watchdog abnormal retains private ticket, strict schema/cross API.
+  Independent actual audit and strict workspace Clippy clean.
+- [x] Independent actual review/full regression/exact native fixedpoint/push.
