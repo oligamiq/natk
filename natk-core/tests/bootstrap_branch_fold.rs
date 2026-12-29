@@ -312,3 +312,146 @@ fn main()->u64{match acquire(){Open::Ok(s)=>{let r:u64=run(&s);release(s);return
         assert_eq!(got, Value::U64(expected), "{s}");
     }
 }
+
+fn native_profile_request(c: &Artifact, marker: &str, source: &str) -> (Value, Option<Vec<u8>>) {
+    let mut input = marker.as_bytes().to_vec();
+    input.extend(framed(source, &[]));
+    output(c, input)
+}
+#[test]
+fn native_debug_real_output_profile_retains_checked_operations_and_functions() {
+    let c = compiler();
+    let source = "fn dead()->u64{return 17;}fn answer()->u64{return 20+22;}fn main()->u64{if true{return answer();}else{return 1/0;}}";
+    let release = compile(&c, source);
+    let (s, b) = native_profile_request(&c, "@core-debug", source);
+    assert_eq!(s, Value::U64(0), "native debug profile must be accepted");
+    let debug = b.unwrap();
+    let (s, b) = native_profile_request(&c, "@core-release", source);
+    assert_eq!(s, Value::U64(0));
+    assert_eq!(b.unwrap(), release);
+    let shape = |bytes: &[u8]| {
+        let mut counts = (0, 0, 0, 0);
+        for p in Parser::new(0).parse_all(bytes) {
+            if let Payload::CodeSectionEntry(body) = p.unwrap() {
+                counts.0 += 1;
+                for op in body.get_operators_reader().unwrap() {
+                    match op.unwrap() {
+                        Operator::Call { .. } => counts.1 += 1,
+                        Operator::If { .. } => counts.2 += 1,
+                        Operator::I64Add => counts.3 += 1,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        counts
+    };
+    assert_eq!(shape(&release), (1, 0, 0, 0));
+    let d = shape(&debug);
+    assert_eq!(d.0, 3);
+    assert!(d.1 > 0 && d.2 > 0 && d.3 > 0, "{d:?}");
+    for b in [&release, &debug] {
+        assert_eq!(run(b).unwrap(), 42);
+    }
+}
+
+#[test]
+fn native_debug_proof_uses_actual_final_identity_and_scope() {
+    let c = compiler();
+    for source in [
+        "#[require(computation)]fn main()->u64{return 20+22;}",
+        "fn main()->u64{#[require(branch)]if true{return 42;}else{return 1/0;}}",
+        "fn dead()->u64{#[require(computation)]return 20+22;}fn main()->u64{return 42;}",
+    ] {
+        let release = compile(&c, source);
+        assert_eq!(run(&release).unwrap(), 42);
+        let (s, b) = native_profile_request(&c, "@core-debug", source);
+        let Value::U64(code) = s else {
+            panic!("unexpected status")
+        };
+        assert_eq!(code & 1023, 106, "{source}: {code}");
+        assert!(b.is_none());
+    }
+    let source = "#[expect(computation)]fn main()->u64{#[expect(branch)]if true{return 20+22;}else{return 0;}}";
+    for marker in ["@core-release", "@core-debug"] {
+        let mut bundle = marker.as_bytes().to_vec();
+        bundle.extend(framed(source, &[]));
+        let cap = bundle.len() * 32 + 32768;
+        let (s, b, d) =
+            natk_core::execute_with_artifact_and_diagnostics(&c, 2_000_000_000, Some(bundle), cap)
+                .unwrap();
+        assert_eq!(s, Value::U64(0));
+        let bytes = b.unwrap().into_bytes();
+        assert_eq!(run(&bytes).unwrap(), 42);
+        assert_eq!(count_conditional(&bytes) > 0, marker == "@core-debug");
+        let rows = d
+            .map(|r| r.rows().map(|x| (x.property, x.status)).collect::<Vec<_>>())
+            .unwrap_or_default();
+        if marker == "@core-debug" {
+            assert_eq!(rows, [(1, 106), (2, 106)]);
+        } else {
+            // Native whole-function computation evidence includes the retained
+            // terminal Unreachable sentinel; statement branch proof is verified.
+            assert_eq!(rows, [(1, 106)], "release rows {rows:?}");
+        }
+    }
+}
+
+#[test]
+fn native_debug_retains_semantic_owner_facts_and_checked_traps() {
+    let c = compiler();
+    for marker in ["@core-release", "@core-debug"] {
+        for source in [
+            "#[noncopy] enum E {Owned(u64)}fn take(e:E)->u64{match e{E::Owned(n)=>{return n;},}}fn main()->u64{let e:E=E::Owned(42);let mut n:u64=0;if true{n=take(e);}return n;}",
+            "#[noncopy] enum E {Owned(u64)}fn take(e:E)->u64{match e{E::Owned(n)=>{return n;},}}fn main()->u64{let e:E=E::Owned(42);let mut n:u64=0;if false{n=take(e);}return take(e);}",
+            "enum E{A(u64),B}fn main()->u64{match E::A(42){E::A(n)=>{return n;},E::B=>{return 1/0;},}}",
+        ] {
+            let (s, b) = native_profile_request(&c, marker, source);
+            assert_eq!(s, Value::U64(0), "{marker} {source}");
+            assert_eq!(run(&b.unwrap()).unwrap(), 42);
+        }
+        for source in [
+            "fn main()->u64{if false{return missing;}return 42;}",
+            "fn main()->u64{if false{let e:E=E::Owned(1);}return 42;}#[noncopy]enum E{Owned(u64)}",
+        ] {
+            let (s, b) = native_profile_request(&c, marker, source);
+            assert_ne!(s, Value::U64(0));
+            assert!(b.is_none());
+        }
+        let (s, b) =
+            native_profile_request(&c, marker, "fn main()->u64{return 18446744073709551615+1;}");
+        assert_eq!(s, Value::U64(0));
+        assert!(run(&b.unwrap()).is_err());
+    }
+}
+#[test]
+fn native_debug_unimplemented_target_and_effect_publish_no_artifact() {
+    let c = compiler();
+    for (marker, source) in [
+        ("@wasi-p1-debug", "fn main()->u64{return 42;}"),
+        ("@wasi-p2-debug", "fn main()->u64{return 42;}"),
+        ("@wasi-p3-debug", "fn main()->u64{return 42;}"),
+        (
+            "@core-debug",
+            "async fn main()->u64{return await test::pending_once(42);}",
+        ),
+    ] {
+        let (s, b) = native_profile_request(&c, marker, source);
+        assert_eq!(s, Value::U64(108));
+        assert!(b.is_none());
+    }
+}
+
+#[test]
+fn native_debug_unsupported_finite_machine_does_not_publish_release() {
+    let c = compiler();
+    for source in [
+        "fn main()->u64{return match 7{7=>42,_=>1/0};}",
+        "fn main()->u64{return 'parse: match 0{0=>{continue 'parse 1;},_=>{break 'parse 42;},};}",
+    ] {
+        assert_eq!(run(&compile(&c, source)).unwrap(), 42);
+        let (s, b) = native_profile_request(&c, "@core-debug", source);
+        assert_ne!(s, Value::U64(0));
+        assert!(b.is_none());
+    }
+}

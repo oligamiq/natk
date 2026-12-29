@@ -39,7 +39,9 @@ use bootstrap::ownership::release_snapshot;
 use bootstrap::codegen_body::emit_block_mode;
 use bootstrap::codegen_body::terminal_block_type;
 use bootstrap::codegen_body::compact_tail_code;
-use bootstrap::codegen_expr::emit_span;
+use bootstrap::codegen_expr::EmissionPolicy;
+use bootstrap::codegen_expr::release_policy;
+use bootstrap::codegen_expr::emit_span_profile;
 use bootstrap::codegen_expr::ordinary_known_nominal_tag;
 use bootstrap::codegen_expr::fresh;
 use bootstrap::codegen_expr::load;
@@ -97,6 +99,9 @@ fn compact_terminal_match(code:&mut Block,dest:u64,first:u64,last:u64,bt:u64)->b
     match truncate(&mut code,tail+1){Status::Ok=>{return true;},Status::Err(e)=>{return false;},}
 }
 pub fn emit_match(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,owner:u64,base:u64,decl_start:u64,n:SyntaxNode,scope:u64,depth:u64,loop_depth:u64,ordinary:bool,mode:u64)->CheckResult{
+    return emit_match_profile(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,decl_start,n,scope,depth,loop_depth,release_policy(ordinary),mode);
+}
+pub fn emit_match_profile(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,owner:u64,base:u64,decl_start:u64,n:SyntaxNode,scope:u64,depth:u64,loop_depth:u64,policy:EmissionPolicy,mode:u64)->CheckResult{
     let typed:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&locals,owner,n.name_start,n.name_end,0);
     if typed.code!=0{return typed;}
     let ty:u64=typed.value;
@@ -104,11 +109,11 @@ pub fn emit_match(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut 
     let count:u64=member_count(&layout,ty);
     if count==0||count>64{return err(2,n.start,n.end);}
     let mut selected:u64=missing();
-    if ordinary{selected=ordinary_known_nominal_tag(&s,&symbols,&layout,&sigs,&locals,owner,n.name_start,n.name_end,ty);}
+    if (policy.ordinary==1){selected=ordinary_known_nominal_tag(&s,&symbols,&layout,&sigs,&locals,owner,n.name_start,n.name_end,ty);}
     if selected>=count{selected=missing();}
     let target:u64=fresh(&layout,&mut decls,base,decl_start,ty);
     if target==missing(){return err(11,n.start,n.end);}
-    if !emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,decl_start,n.name_start,n.name_end,ty,ordinary)||!store(&layout,&mut code,target,ty){return err(100,n.name_start,n.name_end);}
+    if !emit_span_profile(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,decl_start,n.name_start,n.name_end,ty,policy)||!store(&layout,&mut code,target,ty){return err(100,n.name_start,n.name_end);}
     let entry:OwnerResult=snapshot(&locals,&mut states);
     if entry.code!=0{return owner_error(entry);}
     let sc:u64=function_scope(&sigs,owner);
@@ -155,7 +160,7 @@ pub fn emit_match(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut 
         let mut cmp:u64=81;if mode==3&&last{cmp=82;}
         if !local_get(&mut code,target)||!i64_const(&mut code,tag)||!byte(&mut code,cmp)||!byte(&mut code,4)||!byte(&mut code,bt){return err(100,vs.start,vs.end);}
         if mode==3&&last{
-            if !marked_unreachable(&mut code,ordinary,3,n.start,n.end)||!byte(&mut code,11){return err(100,vs.start,vs.end);}
+            if !marked_unreachable(&mut code,(policy.ordinary==1),3,n.start,n.end)||!byte(&mut code,11){return err(100,vs.start,vs.end);}
         }
         let arm_first:u64=length(&code);
         if bound{
@@ -174,7 +179,7 @@ pub fn emit_match(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut 
                 // scope only after the body's own scope and owner checks.
                 let mut arm_depth:u64=depth+2;if mode==2{arm_depth=depth+i+1;}
                 if mode==3{arm_depth=depth+1;if last{arm_depth=depth;}}
-                let result:CheckResult=emit_block_mode(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,decl_start,arm.start,arm.end,scope+2,arm_depth,loop_depth,false,ordinary,mode);
+                let result:CheckResult=emit_block_mode(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,decl_start,arm.start,arm.end,scope+2,arm_depth,loop_depth,false,policy,mode);
                 if result.code!=0{return result;}
                 let payload_exit:OwnerResult=leave_scope(&mut locals,scope+1);
                 if payload_exit.code!=0{return owner_error(payload_exit);}
@@ -220,7 +225,7 @@ pub fn emit_match(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut 
     if symbol(&s,close)!=125||token_span(close).start!=n.body_end{return err(1,pos,n.end);}
     // Every known tag either terminates or branches out. Unknown tags trap.
     if mode!=3{
-        if !marked_unreachable(&mut code,ordinary,3,n.start,n.end){return err(100,n.start,n.end);}
+        if !marked_unreachable(&mut code,(policy.ordinary==1),3,n.start,n.end){return err(100,n.start,n.end);}
         if mode==2{
             let mut closed:u64=0;
             while closed<n.count{if !byte(&mut code,11){return err(100,n.start,n.end);}closed=closed+1;}
@@ -231,12 +236,14 @@ pub fn emit_match(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut 
         if restored.code!=0{return owner_error(restored);}
         let released:OwnerResult=release_snapshot(&mut states,entry.value);
         if released.code!=0{return owner_error(released);}
-        if mode==2{
-            if !compact_terminal_match(&mut code,prefix,selected_first,selected_last,bt){return err(100,n.start,n.end);}
-        }else if mode==3{
-            if !compact_tail_code(&mut code,prefix,selected_first,selected_last){return err(100,n.start,n.end);}
-        }else if !compact_match(&mut code,prefix,selected_first,selected_last,bt){return err(100,n.start,n.end);}
-        if selected_terminal!=0&&mode!=2&&mode!=3&&!marked_unreachable(&mut code,ordinary,3,n.start,n.end){return err(100,n.start,n.end);}
+        if policy.optimize==1{
+            if mode==2{
+                if !compact_terminal_match(&mut code,prefix,selected_first,selected_last,bt){return err(100,n.start,n.end);}
+            }else if mode==3{
+                if !compact_tail_code(&mut code,prefix,selected_first,selected_last){return err(100,n.start,n.end);}
+            }else if !compact_match(&mut code,prefix,selected_first,selected_last,bt){return err(100,n.start,n.end);}
+        }
+        if selected_terminal!=0&&mode!=2&&mode!=3&&!marked_unreachable(&mut code,(policy.ordinary==1),3,n.start,n.end){return err(100,n.start,n.end);}
         return ok(selected_terminal);
     }
     if reachable!=missing(){
@@ -255,6 +262,6 @@ pub fn emit_match(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut 
     // The invalid tag trap remains inside it; no synthetic outer sentinel.
     if mode==2{return ok(4);}
     if mode==3{return ok(3);}
-    if !marked_unreachable(&mut code,ordinary,3,n.start,n.end){return err(100,n.start,n.end);}
+    if !marked_unreachable(&mut code,(policy.ordinary==1),3,n.start,n.end){return err(100,n.start,n.end);}
     return ok(1);
 }

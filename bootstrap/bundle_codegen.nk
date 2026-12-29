@@ -33,6 +33,7 @@ use bootstrap::module_parser::item;
 use bootstrap::resolve::Resolution;
 use bootstrap::resolve::build;
 use bootstrap::resolve::request_target;
+use bootstrap::resolve::request_optimize;
 use bootstrap::resolve::lookup;
 use bootstrap::resolve::record_field as symbol_field;
 use bootstrap::layout::LayoutResult;
@@ -73,8 +74,6 @@ use bootstrap::emitter::local_get;
 use bootstrap::emitter::local_set;
 use bootstrap::codegen_body::emit_function_result;
 use bootstrap::codegen_body::capture_check_trace;
-use bootstrap::codegen_body::emit_function_result_with_proofs;
-use bootstrap::codegen_body::emit_function_result_with_diagnostics_and_proofs;
 use bootstrap::codegen_body::emit_terminal_pending;
 use bootstrap::codegen_body::prepare_pending_slice;
 use bootstrap::codegen_body::serialize_slice_start;
@@ -97,6 +96,9 @@ use bootstrap::semantic::optimization_group;
 use bootstrap::semantic::optimization_attribute;
 use bootstrap::artifact_verify::pure_scalar_wasm;
 use bootstrap::artifact_verify::compact_pure;
+use bootstrap::artifact_verify::identity_pure;
+use bootstrap::codegen_body::emit_function_result_profile;
+use bootstrap::codegen_body::emit_function_result_proofs_profile;
 use bootstrap::artifact_verify::compact_index;
 use bootstrap::artifact_verify::scoped_scalar_wasm;
 use bootstrap::artifact_verify::codrive_scalar_wasm;
@@ -1055,6 +1057,14 @@ fn final_proven_requirements(s:&Input,symbols:&Block,sigs:&Block,out:&Block,proo
 #[copy]
 pub struct Prepared{pub code:u64,pub body_span:u64,pub proof_words:u64,pub diagnostic_words:u64}
 fn preparation(code:u64,span:u64)->Prepared{return Prepared{code:code,body_span:span,proof_words:0,diagnostic_words:0};}
+fn debug_ordinary(sigs:&Block,target:u64)->bool{
+    if target!=0||host_count(&sigs)!=0{return false;}
+    let mut i:u64=0;while i<record_count(&sigs){
+        if record_field(&sigs,i,0)==1&&(record_field(&sigs,i,6)&2)!=0{return false;}
+        i=i+1;
+    }
+    return true;
+}
 pub fn prepare_bundle(s:&Input,symbols:&mut Block,layout:&mut Block,sigs:&mut Block)->Prepared{
     if length(&symbols)!=0||length(&layout)!=0||length(&sigs)!=0{return preparation(100,0);}
     let r:Resolution=build(&s,&mut symbols);
@@ -1064,7 +1074,7 @@ pub fn prepare_bundle(s:&Input,symbols:&mut Block,layout:&mut Block,sigs:&mut Bl
     let sig:SignatureResult=collect(&s,&symbols,&layout,&mut sigs);
     if sig.code!=0{return preparation(pack_status(150+sig.code,sig.start,sig.end),0);}
     let target:u64=request_target(&s,&symbols);
-    if target>3||(target!=0&&!io_group(&sigs)){return preparation(108,0);}
+    if target>3||(target!=0&&!io_group(&sigs))||(!request_optimize(&s,&symbols)&&!debug_ordinary(&sigs,target)){return preparation(108,0);}
     let tasks:SignatureResult=classify_task_layout(&mut layout,&sigs);
     if tasks.code!=0{return preparation(pack_status(150+tasks.code,tasks.start,tasks.end),0);}
     let warnings:CheckResult=warning_catalog(&s,&symbols,&sigs);
@@ -1283,7 +1293,8 @@ pub fn compile_prepared_with_diagnostics(s:&Input,symbols:&Block,layout:&Block,s
 fn compile_prepared_inner(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block)->Compilation{
     if length(&symbols)==0||length(&sigs)==0||length(&locals)!=0||length(&states)!=0||length(&decls)!=0||length(&code)!=0||length(&out)!=0{return compiled(100,false);}
     let target:u64=request_target(&s,&symbols);
-    if target>3{return compiled(108,false);}
+    let optimize:bool=request_optimize(&s,&symbols);
+    if target>3||(!optimize&&!debug_ordinary(&sigs,target)){return compiled(108,false);}
     if io_group(&sigs){
         let plan:IoPlan=io_plan(&s,&symbols,&layout,&sigs);
         if plan.status!=0{return compiled(plan.status,false);}
@@ -1344,7 +1355,7 @@ fn compile_prepared_inner(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,loca
     let mut i:u64=0;
     while i<record_count(&sigs){
         if record_field(&sigs,i,0)==1&&record_field(&sigs,i,10)==0{
-            let emitted:CheckResult=emit_function_result(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,i);
+            let emitted:CheckResult=emit_function_result_profile(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,i,optimize);
             if emitted.code!=0{return compiled(pack_status(200+emitted.code,emitted.start,emitted.end),false);}
             // Body bytes are now in out; discard initialized scratch suffixes
             // while retaining the exact reserved owner/capacity for reuse.
@@ -1358,7 +1369,8 @@ fn compile_prepared_inner(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,loca
     // exact signature restrictions are checked separately by the caller.
     if imports==0{
         if !pure_scalar_wasm(&out){return compiled(104,false);}
-        let compact:u64=compact_pure(&mut out,&mut states);
+        let mut compact:u64=0;
+        if optimize{compact=compact_pure(&mut out,&mut states);}else{compact=identity_pure(&mut out,&mut states);}
         if compact==11{return compiled(211,false);}if compact!=0{return compiled(104,false);}
         return compiled(final_function_requirements(&s,&symbols,&sigs,&out,&states),false);
     }
@@ -1420,18 +1432,15 @@ fn compact_proof_rows(proofs:&mut Block,map:&Block)->u64{
 }
 fn emit_proven_bundle(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,proofs:&mut Block,proof_words:u64,trace_words:u64,advisory:bool)->u64{
     if length(&symbols)==0||length(&sigs)==0||length(&locals)!=0||length(&states)!=0||length(&decls)!=0||length(&code)!=0||length(&out)!=0||length(&proofs)!=0||host_count(&sigs)!=0{return 107;}
+    let optimize:bool=request_optimize(&s,&symbols);
+    if !optimize&&!debug_ordinary(&sigs,request_target(&s,&symbols)){return 108;}
     if !emit_header(&s,&layout,&sigs,&mut out){return 102;}
     let bodies:u64=begin_section(&mut out,10);let count:u64=callable_count(&sigs);
     if bodies==missing()||!uleb(&mut out,count){return 102;}
     let mut i:u64=0;
     while i<record_count(&sigs){
         if record_field(&sigs,i,0)==1&&record_field(&sigs,i,10)==0{
-            let mut emitted:CheckResult=CheckResult{code:0,start:0,end:0,value:0};
-            if advisory{
-                emitted=emit_function_result_with_diagnostics_and_proofs(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,&mut proofs,i);
-            }else{
-                emitted=emit_function_result_with_proofs(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,&mut proofs,i);
-            }
+            let emitted:CheckResult=emit_function_result_proofs_profile(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,&mut proofs,i,advisory,optimize);
             if emitted.code!=0{return pack_status(200+emitted.code,emitted.start,emitted.end);}
             if trace_words!=0{
                 let index:u64=record_field(&sigs,i,11);let end:u64=length(&code);
@@ -1447,7 +1456,8 @@ fn emit_proven_bundle(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&
     if !pure_scalar_wasm(&out){return 104;}
     let original:u64=final_proven_requirements(&s,&symbols,&sigs,&out,&proofs,&states,proof_words,trace_words!=0,false);
     if original!=0{return original;}
-    let compact:u64=compact_pure(&mut out,&mut states);
+    let mut compact:u64=0;
+    if optimize{compact=compact_pure(&mut out,&mut states);}else{compact=identity_pure(&mut out,&mut states);}
     if compact==11{return 211;}if compact!=0{return 104;}
     let kept:u64=compact_proof_rows(&mut proofs,&states);if kept==missing(){return 107;}
     return final_proven_requirements(&s,&symbols,&sigs,&out,&proofs,&states,kept,trace_words!=0,true);

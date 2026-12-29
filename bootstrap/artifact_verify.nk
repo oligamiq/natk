@@ -398,6 +398,12 @@ fn compact_emit(out:&mut Block,map:&Block,count:u64,live:u64,unique:u64,root:u64
 // interned. Return 11 for explicit metadata scratch saturation, 2 malformed
 // or failed compact proof, 0 complete. No partial output publication.
 pub fn compact_pure(out:&mut Block,map:&mut Block)->u64{
+    return map_pure(&mut out,&mut map,true);
+}
+pub fn identity_pure(out:&mut Block,map:&mut Block)->u64{
+    return map_pure(&mut out,&mut map,false);
+}
+fn map_pure(out:&mut Block,map:&mut Block,optimize:bool)->u64{
     if length(&map)!=0||!pure_scalar_wasm(&out){return 2;}
     let end:u64=length(&out);let t:Section=section(&out,8,end,1);
     let f:Section=section(&out,t.end,end,3);let e:Section=section(&out,f.end,end,7);
@@ -423,6 +429,13 @@ pub fn compact_pure(out:&mut Block,map:&mut Block)->u64{
     let ec:Decoded=u32_leb(&out,e.start,e.end);let nl:Decoded=u32_leb(&out,ec.next,e.end);
     let entry:Decoded=u32_leb(&out,nl.next+7,e.end);
     if entry.next!=e.end||entry.value>=count{return 2;}
+    if !optimize{
+        i=0;while i<count{
+            if !compact_set(&mut map,i*6+4,i+1)||!compact_set(&mut map,i*6+5,i){return 2;}
+            i=i+1;
+        }
+        return 0;
+    }
     if !compact_set(&mut map,entry.value*6+4,1){return 2;}
     let mut changed:u64=1;
     while changed!=0{

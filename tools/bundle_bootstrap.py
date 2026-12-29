@@ -5,16 +5,20 @@ From any cwd:
 
     python3 tools/bundle_bootstrap.py /tmp/natk-bootstrap.nkb
     python3 tools/bundle_bootstrap.py --decode-status STATUS --bundle /tmp/natk-bootstrap.nkb
+    python3 tools/bundle_bootstrap.py /tmp/program.nkb --source main.nk --debug
+    python3 tools/bundle_bootstrap.py /tmp/program.nkb --source main.nk --target wasi-p1 --profile release
 
 The first form writes a *new* file (refuses overwrite) containing a root
 executable followed by canonical source module paths in sorted order. All
 bootstrap/*.nk and the four explicit backing standard-library modules are
 included; no unrelated async stdout/file system modules are included.
 The format is path LF decimal byte length LF exact UTF-8 source LF @ LF.
-The compiler bootstrap request produced by this tool always has an empty
-root path (Core). Native user-program compilation may explicitly choose a
-standard output backend via root-only transport path @wasi-p1, @wasi-p2 or
-@wasi-p3. This is not Natk source syntax and not an inferred capability.
+The default compiler bootstrap request has the original empty root path
+(Core Release). Explicit user-program requests select a target and output
+profile through root-only transport metadata: @core-debug, @core-release,
+@wasi-p1, @wasi-p2, @wasi-p3 and their -debug variants. Unsupported native
+Debug targets are rejected by the compiler (status108), never substituted.
+This is not Natk source syntax and is not an inferred capability.
 CRLF/source bytes are preserved, not normalized.
 
 A nonzero compiler status encodes code in low 10 bits, source start in the
@@ -53,8 +57,17 @@ def frame(path: str, data: bytes) -> bytes:
     return path.encode("utf-8") + b"\n" + str(len(data)).encode("ascii") + b"\n" + data + b"\n@\n"
 
 
-def write_bundle(output: Path) -> None:
-    modules = source_modules()
+def root_marker(target: str, profile: str | None) -> str:
+    if target == "core-memoryless":
+        if profile is None:
+            return ""
+        return "@core-" + profile
+    return "@" + target + ("-debug" if profile == "debug" else "")
+
+
+def write_bundle(output: Path, modules: list[tuple[str, Path]] | None = None) -> None:
+    if modules is None:
+        modules = source_modules()
     data = b"".join(frame(name, path.read_bytes()) for name, path in modules)
     with output.open("xb") as destination:
         destination.write(data)
@@ -101,13 +114,29 @@ def main() -> None:
     parser.add_argument("output", nargs="?", type=Path)
     parser.add_argument("--decode-status", type=int)
     parser.add_argument("--bundle", type=Path)
+    parser.add_argument("--source", type=Path, help="pack an explicit user root source instead of bootstrap compiler sources")
+    parser.add_argument("--module", action="append", nargs=2, metavar=("PATH", "FILE"), default=[])
+    parser.add_argument("--target", choices=("core-memoryless", "wasi-p1", "wasi-p2", "wasi-p3"), default="core-memoryless")
+    profile = parser.add_mutually_exclusive_group()
+    profile.add_argument("--profile", choices=("release", "debug"))
+    profile.add_argument("--debug", dest="profile", action="store_const", const="debug")
+    profile.add_argument("--release", "-r", dest="profile", action="store_const", const="release")
     args = parser.parse_args()
     if args.decode_status is not None:
-        if args.output:
-            parser.error("output and --decode-status are mutually exclusive")
+        if args.output or args.source or args.module or args.profile or args.target != "core-memoryless":
+            parser.error("bundle creation options and --decode-status are mutually exclusive")
         decode_status(args.decode_status, args.bundle)
     elif args.output is not None and args.bundle is None:
-        write_bundle(args.output)
+        if args.source is None:
+            if args.module or args.profile is not None or args.target != "core-memoryless":
+                parser.error("target/profile and modules need --source")
+            write_bundle(args.output)
+        else:
+            modules = [(name, Path(path)) for name, path in args.module]
+            names = [name for name, _ in modules]
+            if len(set(names)) != len(names) or any(not n or n.startswith("@") or "\n" in n or "\r" in n for n in names):
+                parser.error("module paths must be unique canonical source names")
+            write_bundle(args.output, [(root_marker(args.target, args.profile), args.source), *sorted(modules)])
     else:
         parser.error("supply an output path or --decode-status STATUS [--bundle FILE]")
 

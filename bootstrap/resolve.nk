@@ -68,10 +68,10 @@ fn word(s:&Input,a:u64,b:u64,w:str16)->bool{
 // identity. The caller explicitly chooses the target; all source spans
 // remain absolute offsets in the same immutable request.
 fn target_path(s:&Input,a:u64,b:u64)->u64{
-    if a==b{return 0;}
-    if word(&s,a,b,"@wasi-p1"){return 1;}
-    if word(&s,a,b,"@wasi-p2"){return 2;}
-    if word(&s,a,b,"@wasi-p3"){return 3;}
+    if a==b||word(&s,a,b,"@core-release")||word(&s,a,b,"@core-debug"){return 0;}
+    if word(&s,a,b,"@wasi-p1")||word(&s,a,b,"@wasi-p1-debug"){return 1;}
+    if word(&s,a,b,"@wasi-p2")||word(&s,a,b,"@wasi-p2-debug"){return 2;}
+    if word(&s,a,b,"@wasi-p3")||word(&s,a,b,"@wasi-p3-debug"){return 3;}
     return missing();
 }
 pub fn request_target(s:&Input,t:&Block)->u64{
@@ -79,6 +79,11 @@ pub fn request_target(s:&Input,t:&Block)->u64{
     let a:u64=record_field(&t,0,2);let b:u64=record_field(&t,0,3);
     if a!=0||b==missing(){return missing();}
     return target_path(&s,a,b);
+}
+pub fn request_optimize(s:&Input,t:&Block)->bool{
+    let a:u64=record_field(&t,0,2);let b:u64=record_field(&t,0,3);
+    if a!=0||b==missing(){return false;}
+    return !word(&s,a,b,"@core-debug")&&!word(&s,a,b,"@wasi-p1-debug")&&!word(&s,a,b,"@wasi-p2-debug")&&!word(&s,a,b,"@wasi-p3-debug");
 }
 fn reserved(s:&Input,a:u64,b:u64)->bool{return word(&s,a,b,"u64")||word(&s,a,b,"bool")||word(&s,a,b,"str16");}
 pub fn find_module(s:&Input,t:&Block,a:u64,b:u64)->u64{

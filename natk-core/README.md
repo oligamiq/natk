@@ -969,9 +969,31 @@ strict loader independently check the resulting artifact.
 The input is a UTF-8 **source bundle**, not a flattened or precompiled
 artifact. Each entry contains a canonical module path, LF, decimal
 byte count, LF, exact source bytes, LF, `@`, LF. The first path is
-empty for the root entry. A source module receives no authority to
-discover or open other host paths. `tools/bundle_bootstrap.py` merely
-serializes the exact current source files in deterministic order.
+empty for the default Core Release root entry. A source module receives no
+authority to discover or open other host paths. `tools/bundle_bootstrap.py`
+merely serializes the exact current source files in deterministic order.
+
+The Natk-written compiler can also emit a genuine ordinary synchronous
+Core Debug artifact from explicit root transport metadata `@core-debug`.
+`@core-release` selects the existing optimized output; the original empty
+root remains byte-compatible. Debug retains actual functions, type rows,
+calls, typed local reads and arithmetic/branch/match code; known facts still
+govern ownership and checked semantics. The final validated identity map
+preserves every body/proof scope instead of applying Release DCE/type
+interning. Hard optimization assertions and advisory diagnostics use actual
+final bytes in both profiles. Native async/backed and WASI Debug targets
+are not implemented (status108, no artifact). Native finite expression/state
+machine Debug emission is also not implemented and fails closed, not silently
+Release. These are transport options, not `.nk` syntax. To pack a user source:
+
+```sh
+python3 tools/bundle_bootstrap.py /tmp/program.nkb --source main.nk --profile debug
+# Additional source modules: --module canonical::path module.nk
+# Explicit target: --target core-memoryless (default), wasi-p1, wasi-p2, wasi-p3
+```
+
+Then pass the resulting request to the native compiler artifact with the
+same explicit input, arena and output authority as the bootstrap request.
 
 ```sh
 python3 tools/bundle_bootstrap.py /tmp/compiler.nkb
@@ -4428,7 +4450,8 @@ values and the unchanged actual owner transfer and settle protocol. Debug
 retains proven-unreachable terminal alternatives physically; a Ready result
 does not register or resume the retained wait. Co-Drive graph, named
 composition and stdout/file lowerers reject unsupported debug emission.
-Native bootstrapped compiler and WASI command backends have no debug profile
-implementation yet. See
+The native bootstrapped compiler supports ordinary synchronous Core Debug
+output via explicit root transport metadata as described above; other
+native Debug backends and WASI remain unsupported. See
 `docs/superpowers/plans/2026-12-29-natk-output-build-profiles.md` for the explicit
 native integration path and proof requirements.
