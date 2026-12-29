@@ -1,0 +1,608 @@
+//! Typed-test ABI adaptation of the actual registered-scope provider.
+//! All reference lanes roundtrip explicitly in source parameter order.
+//! Issued offers have their own bounded one-shot custody, distinct from
+//! recipient reservations which can be revoked. No guest syntax/ABI claim
+//! for the separate older raw profiles.
+use super::*;
+
+struct TypedState {
+    account: AccountableTaskState,
+    issued: [Option<Offer>; 2],
+}
+
+impl TypedState {
+    fn new() -> Result<Self, ScopeError> {
+        Ok(Self {
+            account: AccountableTaskState::new()?,
+            issued: [None; 2],
+        })
+    }
+    fn finish(&self) -> Result<DriveReport, ScopeError> {
+        if self.issued.iter().any(Option::is_some) {
+            return Err(ScopeError::Busy);
+        }
+        self.account.finish()
+    }
+    fn pool_close(&mut self, pool: i64) -> Result<(i64, i64), Error> {
+        self.account.check_mutation().map_err(raw_error)?;
+        self.account.state.check_pool(pool)?;
+        if self.issued.iter().any(Option::is_some) {
+            return Ok((1, pool));
+        }
+        self.account.close_pool().map_err(raw_error)
+    }
+    fn scope_open(&mut self, pool: i64, capacity: i64) -> Result<(i64, i64, i64), Error> {
+        self.account.check_mutation().map_err(raw_error)?;
+        self.account.state.check_pool(pool)?;
+        let Ok(capacity) = usize::try_from(capacity) else {
+            return Ok((1, 1, pool));
+        };
+        if capacity == 0 || capacity > self.account.members.len() {
+            return Ok((1, 1, pool));
+        }
+        match self.account.open_scope(capacity) {
+            Ok(key) => Ok((0, self.account.scope(key).map_err(raw_error)?.raw, pool)),
+            Err(ScopeError::Full | ScopeError::Exhausted) => Ok((1, 1, pool)),
+            Err(e) => Err(raw_error(e)),
+        }
+    }
+    fn scope_key(&self, raw: i64) -> Result<ScopeKey, Error> {
+        self.account.key_for_raw(raw).map_err(raw_error)
+    }
+    // Validate global current role and real access authority before
+    // checking the requested scope association. A valid owner in a
+    // different scope is an ordinary refusal with its original token;
+    // stale/forged/hidden mailbox/wrong-role token is abnormal.
+    fn actual_owner(&self, token: i64, ticket: bool) -> Result<(usize, Member), Error> {
+        self.account.check_mutation().map_err(raw_error)?;
+        let index = self.account.state.index(token)?;
+        let member = self.account.members[index]
+            .filter(|m| m.token == token && m.mailbox.is_none())
+            .ok_or_else(|| raw_error(ScopeError::Invalid))?;
+        self.account.scope(member.scope).map_err(raw_error)?;
+        let valid = if ticket {
+            matches!(
+                &self.account.state.entries[index],
+                Some((_, Owned::JoinTicket(_)))
+            )
+        } else {
+            matches!(
+                &self.account.state.entries[index],
+                Some((_, Owned::Task(_)))
+            )
+        };
+        if !valid {
+            return Err(raw_error(ScopeError::Invalid));
+        }
+        Ok((index, member))
+    }
+    fn issued_index(&self, token: i64) -> Result<usize, Error> {
+        self.issued
+            .iter()
+            .position(|o| o.is_some_and(|o| o.nonce == token as u64))
+            .ok_or_else(|| raw_error(ScopeError::Invalid))
+    }
+    fn scope_accept(
+        &mut self,
+        dest_raw: i64,
+        source_raw: i64,
+        task: i64,
+    ) -> Result<(i64, i64, i64, i64, i64), Error> {
+        let dest = self.scope_key(dest_raw)?;
+        let source = self.scope_key(source_raw)?;
+        let (_, member) = self.actual_owner(task, false)?;
+        let refuse = || Ok((1, 1, dest_raw, source_raw, task));
+        if member.scope != source || source == dest {
+            return refuse();
+        }
+        // Preflight independent issued handle storage BEFORE mutating
+        // actual destination acceptance. No leaked reservation if full.
+        let Some(slot) = self.issued.iter().position(Option::is_none) else {
+            return refuse();
+        };
+        match self.account.accept(dest, source, task) {
+            Ok(offer) => {
+                self.issued[slot] = Some(offer);
+                Ok((0, offer.nonce as i64, dest_raw, source_raw, task))
+            }
+            Err(ScopeError::Full | ScopeError::Exhausted) => refuse(),
+            Err(e) => Err(raw_error(e)),
+        }
+    }
+    fn dispose_offer(&mut self, token: i64) -> Result<(), Error> {
+        self.account.check_mutation().map_err(raw_error)?;
+        let index = self.issued_index(token)?;
+        let offer = self.issued[index].expect("validated issued owner");
+        // A closed/replaced/cancelled destination may have no reservation.
+        // The independently issued Offer still exists until this explicit
+        // consuming call. Never touch a different generation's reservation.
+        if self
+            .account
+            .scope(offer.destination)
+            .is_ok_and(|s| s.accepted == Some(offer))
+        {
+            self.account
+                .revoke(offer.destination, offer)
+                .map_err(raw_error)?;
+        }
+        self.issued[index] = None;
+        Ok(())
+    }
+    fn task_transfer(
+        &mut self,
+        scope_raw: i64,
+        task: i64,
+        offer_raw: i64,
+    ) -> Result<(i64, i64, i64, i64), Error> {
+        let source = self.scope_key(scope_raw)?;
+        let (_, member) = self.actual_owner(task, false)?;
+        let index = self.issued_index(offer_raw)?;
+        let offer = self.issued[index].expect("validated issued owner");
+        if member.scope != source {
+            return Ok((1, task, offer_raw, scope_raw));
+        }
+        match self.account.transfer(source, task, offer) {
+            Ok(receipt) => {
+                self.issued[index] = None;
+                Ok((0, receipt.nonce as i64, 0, scope_raw))
+            }
+            Err(TransferFailure::Refused { original, .. }) => {
+                Ok((1, original, offer_raw, scope_raw))
+            }
+            Err(TransferFailure::InvalidSource) => Err(raw_error(ScopeError::Invalid)),
+        }
+    }
+    fn scope_claim(&mut self, scope_raw: i64, receipt_raw: i64) -> Result<(i64, i64, i64), Error> {
+        self.account.check_mutation().map_err(raw_error)?;
+        let destination = self.scope_key(scope_raw)?;
+        let entry = self
+            .account
+            .members
+            .iter()
+            .position(|m| m.is_some_and(|m| m.mailbox == Some(receipt_raw as u64)))
+            .ok_or_else(|| raw_error(ScopeError::Invalid))?;
+        let member = self.account.members[entry].expect("validated receipt");
+        self.account.scope(member.scope).map_err(raw_error)?;
+        if !matches!(&self.account.state.entries[entry],Some((token,Owned::Task(_))) if *token==member.token)
+        {
+            return Err(raw_error(ScopeError::Invalid));
+        }
+        if member.scope != destination {
+            return Ok((1, receipt_raw, scope_raw));
+        }
+        match self.account.claim(
+            destination,
+            Receipt {
+                destination,
+                entry,
+                nonce: receipt_raw as u64,
+            },
+        ) {
+            Ok(task) => Ok((0, task, scope_raw)),
+            Err(ScopeError::Exhausted) => Ok((1, receipt_raw, scope_raw)),
+            Err(e) => Err(raw_error(e)),
+        }
+    }
+    fn request_cancel(&self, scope_raw: i64, task: i64) -> Result<(i32, i64, i64), Error> {
+        let scope = self.scope_key(scope_raw)?;
+        let (_, member) = self.actual_owner(task, false)?;
+        if member.scope != scope {
+            return Ok((0, scope_raw, task));
+        }
+        self.account
+            .request_cancel(scope, task)
+            .map_err(raw_error)?;
+        Ok((1, scope_raw, task))
+    }
+    fn prepare_join(&mut self, scope_raw: i64, task: i64) -> Result<(i64, i64, i64), Error> {
+        let scope = self.scope_key(scope_raw)?;
+        let (_, member) = self.actual_owner(task, false)?;
+        if member.scope != scope {
+            return Ok((1, task, scope_raw));
+        }
+        let ticket = self
+            .account
+            .prepare(scope, task, JoinPolicy::Ordinary)
+            .map_err(raw_error)?;
+        Ok((0, ticket, scope_raw))
+    }
+    fn poll_join(&mut self, scope_raw: i64, ticket: i64) -> Result<(i64, i64, i64, i64), Error> {
+        let scope = self.scope_key(scope_raw)?;
+        let (_, member) = self.actual_owner(ticket, true)?;
+        if member.scope != scope {
+            return Ok((2, 0, scope_raw, ticket));
+        }
+        let (ready, same) = self.account.poll_join(scope, ticket).map_err(raw_error)?;
+        Ok((ready, 0, scope_raw, same))
+    }
+    fn take_join(&mut self, scope_raw: i64, ticket: i64) -> Result<(i64, i64, i64), Error> {
+        let scope = self.scope_key(scope_raw)?;
+        let (index, member) = self.actual_owner(ticket, true)?;
+        if member.scope != scope {
+            return Ok((3, ticket, scope_raw));
+        }
+        let Some((_, Owned::JoinTicket(t))) = &self.account.state.entries[index] else {
+            unreachable!()
+        };
+        if !t.driven_ready || !t.operation.ready() {
+            return Ok((3, ticket, scope_raw));
+        }
+        let (tag, value) = self.account.take_join(scope, ticket).map_err(raw_error)?;
+        Ok((tag, value, scope_raw))
+    }
+    fn op_take(&mut self, op: i64) -> Result<(i64, i64), Error> {
+        self.account.check_mutation().map_err(raw_error)?;
+        let index = self.account.state.index(op)?;
+        let Some((_, Owned::Op(operation))) = &self.account.state.entries[index] else {
+            return Err(raw_error(ScopeError::Invalid));
+        };
+        if !operation.ready() {
+            return Ok((3, op));
+        }
+        self.account.state.op_take(op)
+    }
+    fn test_event(
+        &self,
+        scope_raw: i64,
+        token: i64,
+        ticket: bool,
+        release: bool,
+    ) -> Result<(i32, i64, i64), Error> {
+        let scope = self.scope_key(scope_raw)?;
+        let (index, member) = self.actual_owner(token, ticket)?;
+        if member.scope != scope {
+            return Ok((0, scope_raw, token));
+        }
+        let op = match &self.account.state.entries[index] {
+            Some((_, Owned::Task(op))) => op,
+            Some((_, Owned::JoinTicket(t))) if !t.driven_ready => &t.operation,
+            _ => return Ok((0, scope_raw, token)),
+        };
+        op.test_event(&self.account.state.driver, release)?;
+        Ok((1, scope_raw, token))
+    }
+}
+
+pub(super) fn has_namespace(bytes: &[u8]) -> Result<bool, String> {
+    use wasmparser::{Parser, Payload};
+    for p in Parser::new(0).parse_all(bytes) {
+        if let Payload::ImportSection(s) = p.map_err(|e| e.to_string())? {
+            for i in s.into_imports() {
+                if i.map_err(|e| e.to_string())?.module == SCOPE_TYPED_ABI {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+pub(super) fn verify_imports(bytes: &[u8]) -> Result<(), String> {
+    use wasmparser::{ExternalKind, Parser, Payload, TypeRef, ValType as V};
+    let mut types = vec![];
+    let mut defs = vec![];
+    let mut names = std::collections::HashSet::new();
+    let mut entry = None;
+    for p in Parser::new(0).parse_all(bytes) {
+        match p.map_err(|e| e.to_string())? {
+            Payload::TypeSection(s) => {
+                for ty in s.into_iter_err_on_gc_types() {
+                    types.push(ty.map_err(|e| e.to_string())?);
+                }
+            }
+            Payload::ImportSection(s) => {
+                for i in s.into_imports() {
+                    let i = i.map_err(|e| e.to_string())?;
+                    if i.module != SCOPE_TYPED_ABI || !names.insert(i.name) {
+                        return Err("mixed or duplicate typed accountable scope capability".into());
+                    }
+                    let TypeRef::Func(index) = i.ty else {
+                        return Err("typed scope import must be function".into());
+                    };
+                    let (params, results) = match i.name {
+                        "scoped_pool_open" => (vec![], vec![V::I64; 2]),
+                        "scoped_pool_close" | "scoped_op_take" | "scoped_scope_close" => {
+                            (vec![V::I64], vec![V::I64; 2])
+                        }
+                        "scoped_op_new" => (vec![V::I64, V::I32, V::I64], vec![V::I64; 3]),
+                        "scoped_op_stop" => (vec![V::I64], vec![V::I64]),
+                        "scoped_offer_dispose" => (vec![V::I64], vec![]),
+                        "scoped_scope_open"
+                        | "scoped_task_spawn"
+                        | "scoped_scope_claim"
+                        | "scoped_task_prepare_join"
+                        | "scoped_task_take_join" => (vec![V::I64; 2], vec![V::I64; 3]),
+                        "scoped_scope_accept" => (vec![V::I64; 3], vec![V::I64; 5]),
+                        "scoped_task_transfer" => (vec![V::I64; 3], vec![V::I64; 4]),
+                        "scoped_task_poll_join" => (vec![V::I64; 2], vec![V::I64; 4]),
+                        "scoped_task_request_cancel"
+                        | "scoped_test_task_release"
+                        | "scoped_test_task_terminal"
+                        | "scoped_test_ticket_release"
+                        | "scoped_test_ticket_terminal" => {
+                            (vec![V::I64; 2], vec![V::I32, V::I64, V::I64])
+                        }
+                        _ => return Err("unknown typed accountable scope import".into()),
+                    };
+                    if !types
+                        .get(index as usize)
+                        .is_some_and(|ty| ty.params() == params && ty.results() == results)
+                    {
+                        return Err("typed accountable scope ABI signature mismatch".into());
+                    }
+                }
+            }
+            Payload::FunctionSection(s) => {
+                for f in s {
+                    defs.push(f.map_err(|e| e.to_string())?);
+                }
+            }
+            Payload::ExportSection(s) => {
+                for e in s {
+                    let e = e.map_err(|e| e.to_string())?;
+                    if e.kind != ExternalKind::Func
+                        || e.name != ENTRY
+                        || entry.replace(e.index).is_some()
+                    {
+                        return Err("typed scope requires sole defined scalar entry".into());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if names.len() != SCOPE_TYPED_NAMES.len() {
+        return Err("incomplete typed accountable scope import group".into());
+    }
+    let ty = entry
+        .and_then(|index| (index as usize).checked_sub(names.len()))
+        .and_then(|i| defs.get(i))
+        .and_then(|i| types.get(*i as usize))
+        .ok_or("typed scope defined entry required")?;
+    if !ty.params().is_empty() || ty.results() != [V::I64] {
+        return Err("typed scope scalar entry signature mismatch".into());
+    }
+    Ok(())
+}
+pub(super) fn execute(artifact: &Artifact, fuel: u64) -> Result<(Value, DriveReport), String> {
+    if artifact.host != HostKind::CoDriveTest {
+        return Err("explicit typed accountable scope test capability required".into());
+    }
+    verify_imports(artifact.wasm())?;
+    let mut config = Config::default();
+    config.consume_fuel(true);
+    let engine = Engine::new(&config);
+    let module = WasmiModule::new(&engine, artifact.wasm()).map_err(|e| e.to_string())?;
+    let mut store = Store::new(&engine, TypedState::new().map_err(|e| format!("{e:?}"))?);
+    store.set_fuel(fuel).map_err(|e| e.to_string())?;
+    let mut linker = Linker::<TypedState>::new(&engine);
+    macro_rules! host {
+        ($name:literal,$f:expr) => {
+            linker
+                .func_wrap(SCOPE_TYPED_ABI, $name, $f)
+                .map_err(|e| e.to_string())?;
+        };
+    }
+    host!("scoped_pool_open", |mut c: Caller<'_, TypedState>| c
+        .data_mut()
+        .account
+        .open_pool());
+    host!(
+        "scoped_pool_close",
+        |mut c: Caller<'_, TypedState>, p: i64| c.data_mut().pool_close(p)
+    );
+    host!("scoped_op_new", |mut c: Caller<'_, TypedState>,
+                            p: i64,
+                            pending: i32,
+                            v: i64|
+     -> Result<(i64, i64, i64), Error> {
+        c.data().account.check_mutation().map_err(raw_error)?;
+        c.data_mut().account.state.new_op(p, pending, v)
+    });
+    host!("scoped_op_stop", |mut c: Caller<'_, TypedState>,
+                             op: i64|
+     -> Result<i64, Error> {
+        c.data().account.check_mutation().map_err(raw_error)?;
+        c.data_mut().account.state.op_stop(op)
+    });
+    host!("scoped_op_take", |mut c: Caller<'_, TypedState>,
+                             op: i64| c
+        .data_mut()
+        .op_take(op));
+    host!(
+        "scoped_scope_open",
+        |mut c: Caller<'_, TypedState>, p: i64, n: i64| c.data_mut().scope_open(p, n)
+    );
+    host!(
+        "scoped_scope_close",
+        |mut c: Caller<'_, TypedState>, scope: i64| c.data_mut().account.raw_scope_close(scope)
+    );
+    host!("scoped_task_spawn", |mut c: Caller<'_, TypedState>,
+                                scope: i64,
+                                op: i64|
+     -> Result<(i64, i64, i64), Error> {
+        let key = c.data().scope_key(scope)?;
+        let (tag, owner) = c.data_mut().account.spawn(key, op).map_err(raw_error)?;
+        Ok((tag, owner, scope))
+    });
+    host!(
+        "scoped_scope_accept",
+        |mut c: Caller<'_, TypedState>, d: i64, s: i64, t: i64| c.data_mut().scope_accept(d, s, t)
+    );
+    host!(
+        "scoped_offer_dispose",
+        |mut c: Caller<'_, TypedState>, o: i64| c.data_mut().dispose_offer(o)
+    );
+    host!(
+        "scoped_task_transfer",
+        |mut c: Caller<'_, TypedState>, s: i64, t: i64, o: i64| c.data_mut().task_transfer(s, t, o)
+    );
+    host!(
+        "scoped_scope_claim",
+        |mut c: Caller<'_, TypedState>, d: i64, r: i64| c.data_mut().scope_claim(d, r)
+    );
+    host!(
+        "scoped_task_request_cancel",
+        |c: Caller<'_, TypedState>, s: i64, t: i64| c.data().request_cancel(s, t)
+    );
+    host!(
+        "scoped_task_prepare_join",
+        |mut c: Caller<'_, TypedState>, s: i64, t: i64| c.data_mut().prepare_join(s, t)
+    );
+    host!(
+        "scoped_task_poll_join",
+        |mut c: Caller<'_, TypedState>, s: i64, t: i64| c.data_mut().poll_join(s, t)
+    );
+    host!(
+        "scoped_task_take_join",
+        |mut c: Caller<'_, TypedState>, s: i64, t: i64| c.data_mut().take_join(s, t)
+    );
+    host!(
+        "scoped_test_task_release",
+        |c: Caller<'_, TypedState>, s: i64, t: i64| c.data().test_event(s, t, false, true)
+    );
+    host!(
+        "scoped_test_task_terminal",
+        |c: Caller<'_, TypedState>, s: i64, t: i64| c.data().test_event(s, t, false, false)
+    );
+    host!(
+        "scoped_test_ticket_release",
+        |c: Caller<'_, TypedState>, s: i64, t: i64| c.data().test_event(s, t, true, true)
+    );
+    host!(
+        "scoped_test_ticket_terminal",
+        |c: Caller<'_, TypedState>, s: i64, t: i64| c.data().test_event(s, t, true, false)
+    );
+    let instance = linker
+        .instantiate_and_start(&mut store, &module)
+        .map_err(|e| e.to_string())?;
+    let value = instance
+        .get_typed_func::<(), i64>(&store, ENTRY)
+        .map_err(|e| e.to_string())?
+        .call(&mut store, ())
+        .map_err(|e| e.to_string())?;
+    let report = store
+        .data()
+        .finish()
+        .map_err(|e| format!("typed accountable scope finish: {e:?}"))?;
+    Ok((Value::U64(value as u64), report))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn setup() -> (TypedState, i64, i64) {
+        let mut s = TypedState::new().unwrap();
+        assert_eq!(s.account.open_pool(), (0, POOL));
+        let (_, a, _) = s.scope_open(POOL, 2).unwrap();
+        let (_, b, _) = s.scope_open(POOL, 2).unwrap();
+        (s, a, b)
+    }
+    fn spawn(s: &mut TypedState, scope: i64, pending: i32, value: i64) -> i64 {
+        let (tag, op, _) = s.account.state.new_op(POOL, pending, value).unwrap();
+        assert_eq!(tag, 0);
+        let key = s.scope_key(scope).unwrap();
+        let (tag, t) = s.account.spawn(key, op).unwrap();
+        assert_eq!(tag, 0);
+        t
+    }
+    fn close(s: &mut TypedState, a: i64, b: i64) -> DriveReport {
+        assert_eq!(s.account.raw_scope_close(a).unwrap(), (0, 0));
+        assert_eq!(s.account.raw_scope_close(b).unwrap(), (0, 0));
+        assert_eq!(s.pool_close(POOL).unwrap(), (0, 0));
+        s.finish().unwrap()
+    }
+    fn prepare_and_take(s: &mut TypedState, scope: i64, task: i64) -> (i64, i64, i64) {
+        let (tag, j, roundtrip) = s.prepare_join(scope, task).unwrap();
+        assert_eq!((tag, roundtrip), (0, scope));
+        assert_eq!(s.poll_join(scope, j).unwrap(), (1, 0, scope, j));
+        s.take_join(scope, j).unwrap()
+    }
+    #[test]
+    fn typed_scope_issued_offer_preflight_before_actual_reservation() {
+        let (mut s, a, b) = setup();
+        let t = spawn(&mut s, a, 0, 11);
+        let (tag, o, _, _, _) = s.scope_accept(b, a, t).unwrap();
+        assert_eq!(tag, 0);
+        assert_eq!(s.account.raw_scope_close(b).unwrap(), (0, 0));
+        let (_, b2, _) = s.scope_open(POOL, 2).unwrap();
+        let (tag, o2, _, _, _) = s.scope_accept(b2, a, t).unwrap();
+        assert_eq!(tag, 0);
+        assert_eq!(s.account.raw_scope_close(b2).unwrap(), (0, 0));
+        let (_, b3, _) = s.scope_open(POOL, 2).unwrap();
+        assert_eq!(s.scope_accept(b3, a, t).unwrap(), (1, 1, b3, a, t));
+        assert_eq!(
+            s.account.scope(s.scope_key(b3).unwrap()).unwrap().accepted,
+            None
+        );
+        assert_eq!(s.issued.iter().flatten().count(), 2);
+        s.dispose_offer(o).unwrap();
+        s.dispose_offer(o2).unwrap();
+        let (tag, o3, _, _, _) = s.scope_accept(b3, a, t).unwrap();
+        assert_eq!(tag, 0);
+        let (tag, r, pad, scope) = s.task_transfer(a, t, o3).unwrap();
+        assert_eq!((tag, pad, scope), (0, 0, a));
+        assert!(s.issued.iter().all(Option::is_none));
+        let (tag, owned, scope) = s.scope_claim(b3, r).unwrap();
+        assert_eq!((tag, scope), (0, b3));
+        assert_eq!(prepare_and_take(&mut s, b3, owned), (0, 11, b3));
+        assert_eq!(close(&mut s, a, b3).workers_started, 0);
+    }
+    #[test]
+    fn typed_scope_wrong_scope_and_pending_refuse_real_owners_with_exact_roundtrips() {
+        let (mut s, a, b) = setup();
+        let task = spawn(&mut s, a, 1, 91);
+        assert_eq!(s.prepare_join(b, task).unwrap(), (1, task, b));
+        assert_eq!(s.request_cancel(b, task).unwrap(), (0, b, task));
+        let (tag, offer, rd, rs, rt) = s.scope_accept(b, a, task).unwrap();
+        assert_eq!((tag, rd, rs, rt), (0, b, a, task));
+        assert_eq!(
+            s.task_transfer(b, task, offer).unwrap(),
+            (1, task, offer, b)
+        );
+        let (tag, receipt, pad, scope) = s.task_transfer(a, task, offer).unwrap();
+        assert_eq!((tag, pad, scope), (0, 0, a));
+        assert!(s.task_transfer(a, task, offer).is_err());
+        assert_eq!(s.scope_claim(a, receipt).unwrap(), (1, receipt, a));
+        let (tag, t, scope) = s.scope_claim(b, receipt).unwrap();
+        assert_eq!((tag, scope), (0, b));
+        assert_ne!(t, task);
+        let (tag, j, scope) = s.prepare_join(b, t).unwrap();
+        assert_eq!((tag, scope), (0, b));
+        assert_eq!(s.poll_join(a, j).unwrap(), (2, 0, a, j));
+        assert_eq!(s.take_join(a, j).unwrap(), (3, j, a));
+        assert_eq!(s.poll_join(b, j).unwrap(), (0, 0, b, j));
+        assert_eq!(s.take_join(b, j).unwrap(), (3, j, b));
+        assert_eq!(s.test_event(a, j, true, true).unwrap(), (0, a, j));
+        assert_eq!(s.test_event(b, j, true, true).unwrap(), (1, b, j));
+        assert_eq!(s.poll_join(b, j).unwrap(), (1, 0, b, j));
+        assert_eq!(s.take_join(b, j).unwrap(), (0, 91, b));
+        let report = close(&mut s, a, b);
+        assert_eq!(
+            (report.workers_started, report.stop_requests, report.settled),
+            (1, 0, 1)
+        );
+    }
+    #[test]
+    fn typed_scope_revoked_offer_remains_explicitly_disposable_after_destination_close() {
+        let (mut s, a, b) = setup();
+        assert_eq!(s.scope_open(POOL, 0).unwrap(), (1, 1, POOL));
+        assert_eq!(s.scope_open(POOL, -1).unwrap(), (1, 1, POOL));
+        assert_eq!(s.scope_open(POOL, 3).unwrap(), (1, 1, POOL));
+        let task = spawn(&mut s, a, 0, 66);
+        let (tag, offer, _, _, _) = s.scope_accept(b, a, task).unwrap();
+        assert_eq!(tag, 0);
+        assert_eq!(s.account.raw_scope_close(b).unwrap(), (0, 0));
+        assert_eq!(
+            s.task_transfer(a, task, offer).unwrap(),
+            (1, task, offer, a)
+        );
+        assert_eq!(prepare_and_take(&mut s, a, task), (0, 66, a));
+        assert_eq!(s.account.raw_scope_close(a).unwrap(), (0, 0));
+        assert_eq!(s.pool_close(POOL).unwrap(), (1, POOL));
+        assert!(s.finish().is_err());
+        s.dispose_offer(offer).unwrap();
+        assert!(s.dispose_offer(offer).is_err());
+        assert_eq!(s.pool_close(POOL).unwrap(), (0, 0));
+        assert_eq!(s.finish().unwrap().settled, 0);
+    }
+}

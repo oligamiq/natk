@@ -4206,3 +4206,21 @@ explicit closure/reaps, distinct exact capability runners and physical
 capture tested separately; no verifier relaxation for narrowing casts.
 This is production raw runtime registered-scope protection, not typed
 source integration, arbitrary N or generic TaskHandle<T>.
+
+### Actual typed-source-compatible accountable raw ABI (R49c1)
+
+Separate exact typed20 capability and dedicated raw executor shares the
+actual accountable ledger. Borrowed resources return exact original
+lanes in source parameter order, not reconstructed/aliased tokens.
+Issued Offer custody tracked separately from live reservation; bounded
+capacity preflight before actual accept, actual transfer success consumes
+Offer and returns real Receipt; valid refusal preserves actual Task and
+Offer, invalid stale/forged role traps. Revoked reservation may leave
+issued Offer held by source: explicit disposal consumes it even after
+destination close, issued owner blocks pool/finish. Valid wrong-scope
+member or pending consuming request returns actual unchanged residual,
+invalid owner is abnormal; numeric invalid capacity ordinary refusal.
+Actual raw roundtrip/worker/reap, refusal/receipt/offer and stale-role
+cases verified. Existing raw18 and registered parent graph unchanged.
+This is production raw bootstrap for typed ordinary source roles, not
+source compiler availability or typed protected graph yet.

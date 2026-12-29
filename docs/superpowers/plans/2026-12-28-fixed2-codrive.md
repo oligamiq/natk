@@ -903,3 +903,24 @@ production WASI remain separate, no invented syntax.
 Next R49c requires typed source scope/offer/receipt/resource ownership and
 ordinary scoped API plus actual graph boundary; use canonical existing
 syntax only, verify real source/runtime and native parity as distinct.
+
+### R49c1 actual typed-source-compatible accountable raw provider
+
+- [x] Fresh source ABI inventory: existing raw18 cannot supply actual
+  borrowed-owner roundtrip and full Task+Offer refusal; revoked offer
+  needs explicit disposal. Separate new exact typed20 group, no syntax.
+- [x] Actual tests-only RED missing typed raw executor.
+- [x] Actual production typed executor/independent verifier, exact source
+  ordered borrowed lanes; issued offer custody preflight/real accept,
+  exact refusal preserves actual Task+Offer; revoked offer explicit
+  disposal and finish guard; valid wrong-scope/pending residual, stale
+  invalid abnormal. Legacy raw namespace and registered graph retained.
+- [x] Actual GREEN5 raw WAT + GREEN3 internal real provider, actual
+  borrowed roundtrip and worker settle, capacity/refusal/revocation,
+  wrong valid scope/pending exact owners vs stale role, capability
+  isolation. Independent audit clean, strict Clippy.
+- [x] Independent actual review/full regression/exact native fixedpoint/push.
+
+Next R49c2 exact ordinary Stage0 role/library source profile; R49c3 actual
+protected source scope boundary; native parity separately. Do not claim
+generic TaskHandle<T>, arbitrary ownership scopes/production WASI.

@@ -117,11 +117,42 @@ pub(super) fn graph_edge_index(name: &str) -> Option<usize> {
 }
 
 pub(super) fn verify_imports(bytes: &[u8]) -> Result<(), String> {
-    if accountable::has_namespace(bytes)? {
+    if accountable::typed_has_namespace(bytes)? {
+        accountable::typed_verify_imports(bytes)
+    } else if accountable::has_namespace(bytes)? {
         accountable::verify_imports(bytes)
     } else {
         inspect_imports(bytes).map(|_| ())
     }
+}
+pub(super) const SCOPE_TYPED_ABI: &str = "natk.codrive.task.scope.typed.test.v1";
+pub(super) const SCOPE_TYPED_NAMES: [&str; 20] = [
+    "scoped_pool_open",
+    "scoped_pool_close",
+    "scoped_op_new",
+    "scoped_op_stop",
+    "scoped_op_take",
+    "scoped_scope_open",
+    "scoped_scope_close",
+    "scoped_task_spawn",
+    "scoped_scope_accept",
+    "scoped_offer_dispose",
+    "scoped_task_transfer",
+    "scoped_scope_claim",
+    "scoped_task_request_cancel",
+    "scoped_task_prepare_join",
+    "scoped_task_poll_join",
+    "scoped_task_take_join",
+    "scoped_test_task_release",
+    "scoped_test_task_terminal",
+    "scoped_test_ticket_release",
+    "scoped_test_ticket_terminal",
+];
+pub(super) fn execute_with_typed_accountable_scope(
+    artifact: &Artifact,
+    fuel: u64,
+) -> Result<(Value, DriveReport), String> {
+    accountable::typed_execute(artifact, fuel)
 }
 pub(super) const SCOPE_ABI: &str = "natk.codrive.task.scope.test.v1";
 pub(super) const SCOPE_PARENT_GRAPH_ABI: &str = "natk.codrive.task.scope.test.parent_graph.v1";

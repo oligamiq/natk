@@ -3,6 +3,20 @@
 //! Separate explicit synchronous raw test ABI; no hidden cleanup,
 //! generic async join, or additional task capacity.
 use super::*;
+#[path = "codrive_accountable_typed.rs"]
+mod typed;
+pub(super) fn typed_has_namespace(bytes: &[u8]) -> Result<bool, String> {
+    typed::has_namespace(bytes)
+}
+pub(super) fn typed_verify_imports(bytes: &[u8]) -> Result<(), String> {
+    typed::verify_imports(bytes)
+}
+pub(super) fn typed_execute(
+    artifact: &Artifact,
+    fuel: u64,
+) -> Result<(Value, DriveReport), String> {
+    typed::execute(artifact, fuel)
+}
 use std::sync::atomic::{AtomicU64, Ordering};
 
 // Host identity only, not a guest default provider or cross-worker
