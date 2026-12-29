@@ -1,0 +1,44 @@
+use alloc::words::Provider;
+use alloc::words::Block;
+use alloc::words::ProviderResult;
+use alloc::words::BlockResult;
+use alloc::words::Closing;
+use alloc::words::Status;
+use alloc::words::open as provider_open;
+use alloc::words::allocate;
+use alloc::words::finish;
+use alloc::words::close as block_close;
+use alloc::words::length;
+use alloc::words::push;
+use alloc::publish::Publication;
+use alloc::publish::publish;
+use std::fs::source::SourceFile;
+use std::fs::source::Open;
+use std::fs::source::Read;
+use std::fs::source::open;
+use std::fs::source::read;
+use std::fs::source::close;
+fn read_prefix(file:&mut SourceFile,b:&mut Block)->u64 {
+    match push(&mut b,90){Status::Ok=>{},Status::Err(e)=>{return 100+e;},}
+    match read(&mut file,&mut b,0){Read::Err(e)=>{if e!=4{return 200+e;}},Read::Bytes(n)=>{return 300+n;},Read::End=>{return 400;},}
+    match read(&mut file,&mut b,4097){Read::Err(e)=>{if e!=4{return 500+e;}},Read::Bytes(n)=>{return 600+n;},Read::End=>{return 700;},}
+    match read(&mut file,&mut b,3){Read::Err(e)=>{if e!=2{return 800+e;}},Read::Bytes(n)=>{return 900+n;},Read::End=>{return 1000;},}
+    if length(&b)!=1{return 1100;}
+    match read(&mut file,&mut b,2){Read::Bytes(n)=>{if n!=2{return 1200+n;}},Read::Err(e)=>{return 1300+e;},Read::End=>{return 1400;},}
+    return 0;
+}
+fn selected(b:&mut Block)->u64 {
+    match open("main.nk"){
+        Open::Ok(f)=>{let mut file=f;let n=read_prefix(&mut file,&mut b);close(file);return n;},
+        Open::Err(e)=>{return 1500+e;},
+    }
+}
+fn work(p:&Provider)->u64 {
+    match allocate(&p,3){
+        BlockResult::Ok(b)=>{let mut block=b;let n=selected(&mut block);if n!=0{block_close(block);return n;}
+            match publish(block){Publication::Ok=>{return 0;},Publication::Err(owner)=>{block_close(owner);return 1600;},}},
+        BlockResult::Err(e)=>{return 1700+e;},
+    }
+}
+fn settle(p:Provider,n:u64)->u64{match finish(p){Closing::Closed=>{return n;},Closing::Busy(p2)=>{return settle(p2,n);},}}
+fn main()->u64{match provider_open(){ProviderResult::Ok(p)=>{let n=work(&p);return settle(p,n);},ProviderResult::Err(e)=>{return 1800+e;},}}

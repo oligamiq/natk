@@ -24,3 +24,12 @@ The native ordinary backing path still rejects explicit optimization
 annotations whose proof or advisory diagnostics are not supported; hard
 requests must not publish an unverified artifact. The existing Rust
 backend's advisory Unknown reporting remains available.
+
+### Standard P2 command packaging (separate adapter)
+See [runtime/native-source-p2/README.md](../../../runtime/native-source-p2/README.md)
+for the bounded outer component contract. Existing native-generated
+memoryless source-read Core artifacts can be packaged for stock Wasmtime
+with one caller-selected preopen mount, fixed basename and logical alias,
+explicit arena/slot bounds, and no guest-controlled path. This is not direct
+P2 language-target lowering or source-tree discovery. No change to the
+native compiler's existing 15-import P2 packaging contract.
