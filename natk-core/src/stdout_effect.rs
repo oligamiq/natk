@@ -32,6 +32,12 @@ pub(super) struct StdoutPlan {
 }
 
 pub(super) fn stdout_plan(module: &crate::Module<'_>) -> Option<CResult<StdoutPlan>> {
+    if let Some(span) = owned_product_declaration(module) {
+        return Some(fail(
+            span,
+            "owned product unsupported by this WASI effect subset",
+        ));
+    }
     plan(module)
 }
 
@@ -754,6 +760,7 @@ fn compile_policy(function: &Function<'_>) -> CResult<TransferPolicy> {
                 ty: ScalarType::U64,
                 mutable: false,
                 moved: false,
+                moved_fields: 0,
                 borrowed: None,
             },
         )?;

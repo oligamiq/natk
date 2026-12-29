@@ -715,6 +715,7 @@ fn emit_region<'src, 'sig>(
                 ty,
                 mutable: false,
                 moved: false,
+                moved_fields: 0,
                 borrowed: None,
             },
         )?;
@@ -842,6 +843,7 @@ fn emit_region<'src, 'sig>(
                         ty: payload,
                         mutable: false,
                         moved: false,
+                        moved_fields: 0,
                         borrowed: None,
                     },
                 )?;
@@ -1107,6 +1109,7 @@ fn emit_terminal_branch<'src, 'sig>(
                             ty: payload,
                             mutable: false,
                             moved: false,
+                            moved_fields: 0,
                             borrowed: None,
                         },
                     )?;
@@ -1173,6 +1176,7 @@ fn deliver_at<'src, 'sig>(
             ty: frame.ty,
             mutable: frame.mutable,
             moved: false,
+            moved_fields: 0,
             borrowed: None,
         },
     )?;
@@ -1338,6 +1342,7 @@ fn split_edge<'src, 'sig>(
             ty: awaited,
             mutable: *mutable,
             moved: false,
+            moved_fields: 0,
             borrowed: None,
         },
     )?;

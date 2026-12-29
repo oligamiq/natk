@@ -357,11 +357,12 @@ struct EnumDef<'src> {
     noncopy: bool,
     obligation: ObligationClass,
     fields: Option<Vec<&'src str>>,
+    product_types: Vec<ScalarType>,
     resource: bool,
 }
 fn task_obligation(ty: ScalarType, enums: &[EnumDef<'_>]) -> bool {
     let id = match ty {
-        ScalarType::Resource(id) => Some(id),
+        ScalarType::Resource(id) | ScalarType::Product { id, .. } => Some(id),
         _ => ty.enum_id(),
     };
     id.is_some_and(|id| enums[id as usize].obligation == ObligationClass::MayTaskSettle)
@@ -394,9 +395,16 @@ fn derive_task_obligations(
             .variants
             .iter()
             .any(|(_, p)| task_obligation(*p, enums))
+            || enums[id]
+                .product_types
+                .iter()
+                .any(|p| task_obligation(*p, enums))
         {
             if !enums[id].noncopy {
-                return fail(span, "MustSettle payload requires an explicit nonCopy sum");
+                return fail(
+                    span,
+                    "MustSettle payload requires an explicit nonCopy aggregate",
+                );
             }
             enums[id].obligation = ObligationClass::MayTaskSettle;
         }
@@ -555,6 +563,8 @@ struct Binding {
     ty: ScalarType,
     mutable: bool,
     moved: bool,
+    // Product resource-field moves are tracked independently of whole-value moves.
+    moved_fields: u16,
     borrowed: Option<bool>,
 }
 fn ungroup<'a, 'src>(mut expr: &'a Spanned<Expr<'src>>) -> &'a Spanned<Expr<'src>> {
@@ -748,18 +758,42 @@ impl<'src, 'sig> Body<'src, 'sig> {
     fn noncopy(&self, ty: ScalarType) -> bool {
         self.must_settle(ty)
             || matches!(ty, ScalarType::Resource(_))
+            || matches!(ty,ScalarType::Product{id,..} if self.enums[id as usize].noncopy)
             || ty
                 .enum_id()
                 .is_some_and(|id| self.enums[id as usize].noncopy)
     }
     fn live_owned(&self, b: &Binding) -> bool {
-        self.noncopy(b.ty) && !b.moved && b.borrowed.is_none()
+        if b.moved || b.borrowed.is_some() || !self.noncopy(b.ty) {
+            return false;
+        }
+        if let ScalarType::Product { id, .. } = b.ty {
+            return self.enums[id as usize]
+                .product_types
+                .iter()
+                .enumerate()
+                .any(|(i, ty)| self.noncopy(*ty) && (b.moved_fields & (1u16 << i)) == 0);
+        }
+        true
+    }
+    fn live_task_obligation(&self, b: &Binding) -> bool {
+        if !self.live_owned(b) {
+            return false;
+        }
+        if let ScalarType::Product { id, .. } = b.ty {
+            return self.enums[id as usize]
+                .product_types
+                .iter()
+                .enumerate()
+                .any(|(i, ty)| self.must_settle(*ty) && (b.moved_fields & (1u16 << i)) == 0);
+        }
+        self.must_settle(b.ty)
     }
     fn no_live_owned(&self, span: Span) -> CResult<()> {
         let mut live = false;
         for b in self.scopes.iter().flat_map(|s| s.values()) {
             if self.live_owned(b) {
-                if self.must_settle(b.ty) {
+                if self.live_task_obligation(b) {
                     return fail(
                         span,
                         "live nonCopy owner with MustSettle task obligation: settle or transfer explicitly",
@@ -784,7 +818,11 @@ impl<'src, 'sig> Body<'src, 'sig> {
     ) -> CResult<()> {
         for (a, b) in left.iter().zip(right) {
             for (name, old) in a {
-                if self.noncopy(old.ty) && b.get(name).is_none_or(|new| new.moved != old.moved) {
+                if self.noncopy(old.ty)
+                    && b.get(name).is_none_or(|new| {
+                        new.moved != old.moved || new.moved_fields != old.moved_fields
+                    })
+                {
                     return fail(
                         span,
                         if self.must_settle(old.ty) {
@@ -806,7 +844,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
         let mut live = false;
         for b in self.scopes.last().unwrap().values() {
             if self.live_owned(b) {
-                if self.must_settle(b.ty) {
+                if self.live_task_obligation(b) {
                     return fail(
                         span,
                         "unconsumed nonCopy owner at scope exit (MustSettle task obligation)",
@@ -834,6 +872,20 @@ impl<'src, 'sig> Body<'src, 'sig> {
             .moved = moved;
     }
     fn lookup(&self, name: &str, span: Span) -> CResult<Binding> {
+        let binding = self.lookup_live(name, span)?;
+        if binding.moved_fields != 0 {
+            return fail(
+                span,
+                if self.must_settle(binding.ty) {
+                    "whole use of partially moved owner (MustSettle task obligation)"
+                } else {
+                    "whole use of partially moved owner"
+                },
+            );
+        }
+        Ok(binding)
+    }
+    fn lookup_live(&self, name: &str, span: Span) -> CResult<Binding> {
         let binding = self
             .scopes
             .iter()
@@ -878,11 +930,22 @@ impl<'src, 'sig> Body<'src, 'sig> {
         &self,
         value: &Spanned<Expr<'src>>,
         field: &Spanned<&'src str>,
-    ) -> CResult<Option<(ScalarType, u32)>> {
-        let Some(ty @ ScalarType::Product { id, .. }) = self.known(value)? else {
+    ) -> CResult<Option<(ScalarType, u32, ScalarType)>> {
+        let named = if let Expr::Name(name) = value.value {
+            Some(self.lookup_live(name, value.span)?)
+        } else {
+            None
+        };
+        let known = if let Some(b) = named {
+            Some(b.ty)
+        } else {
+            self.known(value)?
+        };
+        let Some(ty @ ScalarType::Product { id, .. }) = known else {
             return Ok(None);
         };
-        let index = self.enums[id as usize]
+        let def = &self.enums[id as usize];
+        let index = def
             .fields
             .as_ref()
             .unwrap()
@@ -893,7 +956,37 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 span: field.span,
                 message: "unknown product field".into(),
             })?;
-        Ok(Some((ty, index as u32)))
+        let field_ty = def.product_types[index];
+        if def.noncopy {
+            let Some(b) = named else {
+                return fail(
+                    value.span,
+                    "nonCopy product field requires named owner; bind the whole value first",
+                );
+            };
+            if b.moved_fields & (1u16 << index) != 0 {
+                return fail(
+                    field.span,
+                    if self.must_settle(field_ty) {
+                        "use of moved product field (MustSettle task obligation)"
+                    } else {
+                        "use of moved product field"
+                    },
+                );
+            }
+            if self.noncopy(field_ty) && b.borrowed.is_some() {
+                return fail(field.span, "borrowed product owner cannot move a field");
+            }
+        }
+        Ok(Some((ty, index as u32, field_ty)))
+    }
+    fn mark_product_field_moved(&mut self, name: &str, index: u32) {
+        self.scopes
+            .iter_mut()
+            .rev()
+            .find_map(|s| s.get_mut(name))
+            .unwrap()
+            .moved_fields |= 1u16 << index;
     }
     fn projection(&self, value: &Spanned<Expr<'src>>, field: &str) -> CResult<Binding> {
         let Expr::Name(name) = value.value else {
@@ -953,8 +1046,8 @@ impl<'src, 'sig> Body<'src, 'sig> {
             }
             Expr::Try(operand) => Some(self.try_info(operand)?.3),
             Expr::Member { value, name } => {
-                if self.product_member(value, name)?.is_some() {
-                    Some(ScalarType::U64)
+                if let Some((_, _, field_ty)) = self.product_member(value, name)? {
+                    Some(field_ty)
                 } else {
                     if name.value == "byte_len" {
                         if let Some(ty) = self.known(value)? {
@@ -1228,6 +1321,11 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 };
                 let local = self.fresh_local(product);
                 let mut seen = 0u32;
+                // The already initialized fields are real transient owners
+                // until the entire product is transferred. An early ? in
+                // a later initializer must not abandon them.
+                let outer_owned = self.active_owned_args;
+                let outer_task = self.active_task_args;
                 // Initializers evaluate in written source order, then return
                 // the canonical declaration-order scalar ABI lanes.
                 for (field, value) in fields {
@@ -1246,18 +1344,30 @@ impl<'src, 'sig> Body<'src, 'sig> {
                         return fail(field.span, "duplicate product initializer");
                     }
                     seen |= 1 << index;
-                    self.expr(value, Some(ScalarType::U64))?;
+                    let field_ty = self.enums[id as usize].product_types[index as usize];
+                    self.expr(value, Some(field_ty))?;
+                    if self.noncopy(field_ty) {
+                        self.active_owned_args += 1;
+                        if self.must_settle(field_ty) {
+                            self.active_task_args += 1;
+                        }
+                    }
                     self.push(I::LocalSet(local + index));
                 }
                 if seen != (1u32 << count) - 1 {
                     return fail(node.span, "missing product initializer");
                 }
                 self.load(local, product);
+                self.active_owned_args = outer_owned;
+                self.active_task_args = outer_task;
             }
             Expr::Member { value, name } => {
-                if let Some((product, index)) = self.product_member(value, name)? {
+                if let Some((product, index, field_ty)) = self.product_member(value, name)? {
                     if let Expr::Name(binding) = value.value {
-                        let b = self.lookup(binding, value.span)?;
+                        let b = self.lookup_live(binding, value.span)?;
+                        if self.noncopy(field_ty) {
+                            self.mark_product_field_moved(binding, index);
+                        }
                         self.push(I::LocalGet(b.index + index));
                     } else {
                         self.expr(value, Some(product))?;
@@ -1689,6 +1799,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
                     ty: actual,
                     mutable: *mutable,
                     moved: false,
+                    moved_fields: 0,
                     borrowed: None,
                 };
                 self.store(binding.index, binding.ty);
@@ -1707,7 +1818,13 @@ impl<'src, 'sig> Body<'src, 'sig> {
             }
             Statement::Assign { target, value } => {
                 if let Expr::Member { value: owner, name } = &target.value {
-                    if let Some((_, index)) = self.product_member(owner, name)? {
+                    if let Some((product, index, _)) = self.product_member(owner, name)? {
+                        if self.noncopy(product) {
+                            return fail(
+                                target.span,
+                                "owned product mutation or field reinitialization is outside this verified subset",
+                            );
+                        }
                         let Expr::Name(binding) = owner.value else {
                             return fail(
                                 owner.span,
@@ -1840,6 +1957,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
                                 ty: payload,
                                 mutable: false,
                                 moved: false,
+                                moved_fields: 0,
                                 borrowed: None,
                             },
                         )?;
@@ -2084,6 +2202,7 @@ fn lower_function<'src, 'sig>(
                 ty: sig.parameters[index],
                 mutable: sig.refs[index] == Some(true),
                 moved: false,
+                moved_fields: 0,
                 borrowed: sig.refs[index],
             },
         )?;
@@ -2128,6 +2247,7 @@ fn collect_nominal_layouts<'src>(module: &crate::Module<'src>) -> CResult<Vec<En
                 noncopy: true,
                 obligation: ObligationClass::None,
                 fields: None,
+                product_types: vec![],
                 resource: true,
             });
         }
@@ -2140,18 +2260,20 @@ fn collect_nominal_layouts<'src>(module: &crate::Module<'src>) -> CResult<Vec<En
                 return fail(st.name.span, "duplicate/reserved type name");
             }
             if st.attributes.len() != 1
-                || st.attributes[0].value.name.value != "copy"
+                || !matches!(st.attributes[0].value.name.value, "copy" | "noncopy")
                 || !st.attributes[0].value.arguments.is_empty()
             {
                 return fail(
                     st.name.span,
-                    "initial product subset requires explicit #[copy]",
+                    "initial product subset requires explicit #[copy] or #[noncopy]",
                 );
             }
             if st.fields.is_empty() || st.fields.len() > 16 {
                 return fail(item.span, "initial product needs 1..16 scalar fields");
             }
+            let noncopy = st.attributes[0].value.name.value == "noncopy";
             let mut fields = Vec::new();
+            let mut product_types = Vec::new();
             for field in &st.fields {
                 if st.public && !field.value.public {
                     return fail(
@@ -2162,21 +2284,34 @@ fn collect_nominal_layouts<'src>(module: &crate::Module<'src>) -> CResult<Vec<En
                 if fields.contains(&field.value.name.value) {
                     return fail(field.span, "duplicate product field");
                 }
-                if scalar(&field.value.ty, &[])? != ScalarType::U64 {
+                let ty = scalar(&field.value.ty, &enums)?;
+                if ty != ScalarType::U64 && !(noncopy && matches!(ty, ScalarType::Resource(_))) {
                     return fail(
                         field.span,
-                        "initial product fields must be Copy u64 scalars",
+                        "initial product fields must be u64 or explicitly nonCopy opaque resource",
                     );
                 }
                 fields.push(field.value.name.value);
+                product_types.push(ty);
+            }
+            if noncopy
+                && !product_types
+                    .iter()
+                    .any(|ty| matches!(ty, ScalarType::Resource(_)))
+            {
+                return fail(
+                    item.span,
+                    "initial nonCopy product requires at least one opaque resource field",
+                );
             }
             enums.push(EnumDef {
                 name: st.name.value,
                 variants: vec![],
                 try_tags: None,
-                noncopy: false,
+                noncopy,
                 obligation: ObligationClass::None,
                 fields: Some(fields),
+                product_types,
                 resource: false,
             });
         }
@@ -2272,6 +2407,15 @@ fn collect_nominal_layouts<'src>(module: &crate::Module<'src>) -> CResult<Vec<En
                 }
                 try_tags = Some((a, b));
             }
+            if variants
+                .iter()
+                .any(|(_, p)| matches!(p,ScalarType::Product{id,..} if enums[*id as usize].noncopy))
+            {
+                return fail(
+                    item.span,
+                    "owned product enum payload requires the next aggregate ownership slice",
+                );
+            }
             if variants.iter().any(|(_, p)| {
                 matches!(p, ScalarType::Resource(_))
                     || p.enum_id().is_some_and(|id| enums[id as usize].noncopy)
@@ -2304,6 +2448,7 @@ fn collect_nominal_layouts<'src>(module: &crate::Module<'src>) -> CResult<Vec<En
                 noncopy,
                 obligation: ObligationClass::None,
                 fields: None,
+                product_types: vec![],
                 resource: false,
             });
         }
@@ -3034,6 +3179,12 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
         return fail(module_span, "missing main: executable requires fn main()");
     };
     let entry_type = main.result;
+    if matches!(entry_type,ScalarType::Product{id,..} if enums[id as usize].noncopy) {
+        return fail(
+            module_span,
+            "resource-bearing product entry requires explicit owner settlement",
+        );
+    }
     if imported > 0 && entry_type != ScalarType::U64 {
         return fail(
             module_span,
@@ -3079,6 +3230,19 @@ pub fn compile_with_modules(
         compile_module(module, source.len())
     })
 }
+fn owned_product_declaration(module: &crate::Module<'_>) -> Option<Span> {
+    module.items.iter().find_map(|item| match &item.value {
+        Item::Struct(st)
+            if st
+                .attributes
+                .iter()
+                .any(|a| a.value.name.value == "noncopy") =>
+        {
+            Some(item.span)
+        }
+        _ => None,
+    })
+}
 fn compile_module(
     module: &crate::Module<'_>,
     source_len: usize,
@@ -3089,12 +3253,36 @@ fn compile_module(
     let input_mode=module.items.iter().any(|i|matches!(&i.value,Item::Host(h) if h.attributes.iter().any(|a|a.value.name.value=="host"&&a.value.arguments.first().is_some_and(|p|host_input::primitive(p.value)||storage_primitive(p.value)||p.value=="block_publish"||p.value=="block_report"||codrive_primitive(p.value)))));
     let codrive_mode=module.items.iter().any(|i|matches!(&i.value,Item::Host(h) if h.attributes.iter().any(|a|a.value.name.value=="host"&&a.value.arguments.first().is_some_and(|p|codrive_primitive(p.value)))));
     let codrive_await_mode=module.items.iter().any(|i|matches!(&i.value,Item::Host(h) if h.attributes.iter().any(|a|a.value.name.value=="host"&&a.value.arguments.first().is_some_and(|p|HostGraphMode::from_source(p.value).is_some()))));
+    let owned_product = owned_product_declaration(module);
+    if let Some(span) = owned_product
+        && module.items.iter().any(|item| match &item.value {
+            Item::Function(f) => f.is_async,
+            Item::Host(h) => {
+                h.is_async
+                    || !h.attributes.iter().any(|a| {
+                        a.value.name.value == "host"
+                            && a.value
+                                .arguments
+                                .first()
+                                .is_some_and(|p| codrive_primitive(p.value))
+                    })
+            }
+            _ => false,
+        })
+    {
+        return Err(vec![Diagnostic {
+            phase: Phase::Type,
+            span,
+            message: "owned product initially supported in ordinary synchronous Core Wasm only"
+                .into(),
+        }]);
+    }
     let mut inline_trace = None;
-    let mut artifact = match (!codrive_mode)
+    let mut artifact = match (!codrive_mode && owned_product.is_none())
         .then(|| host_async::try_lower(&effect_module))
         .flatten()
         .or_else(|| {
-            (!codrive_mode)
+            (!codrive_mode && owned_product.is_none())
                 .then(|| host_async::try_lower_inline(&effect_module))
                 .flatten()
                 .map(|r| {
@@ -3105,12 +3293,12 @@ fn compile_module(
                 })
         })
         .or_else(|| {
-            (!codrive_mode)
+            (!codrive_mode && owned_product.is_none())
                 .then(|| host_async::try_lower_slice(&effect_module))
                 .flatten()
         })
         .or_else(|| {
-            if input_mode {
+            if input_mode || owned_product.is_some() {
                 None
             } else {
                 host_stdout::try_lower(&effect_module)
@@ -3956,6 +4144,7 @@ mod task_obligation_tests {
             noncopy: true,
             obligation: ObligationClass::None,
             fields: None,
+            product_types: vec![],
             resource: true,
         };
         let sum = |name, payload| EnumDef {
@@ -3965,6 +4154,7 @@ mod task_obligation_tests {
             noncopy: true,
             obligation: ObligationClass::None,
             fields: None,
+            product_types: vec![],
             resource: false,
         };
         let mut defs = vec![

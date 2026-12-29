@@ -4039,3 +4039,23 @@ occupied here, even by Done tickets, so a third owner is not admitted.
 This is raw-Wasm host verification/execution, not a source-language
 complete TaskSet implementation. The existing nonCopy product/per-field
 ownership and nonCopy sum-payload gaps are separate dependencies.
+
+### Stage0 ordinary explicit nonCopy owner product (R48c1)
+
+Existing #[noncopy] struct grammar now supports a bounded product with
+one-lane opaque resource and u64 fields (at least one owned resource,
+max16). Declaration-order flattened lanes, actual source initializer
+order, per-binding field move mask; named resource-field access moves
+only that field. Whole move/borrow after partial transfer rejects;
+remaining Copy stamp can be read, scope exits only after all explicit
+owned fields are moved/settled. Branch joins compare exact ownership
+state. Type-aware remaining field obligations distinguish actual task
+resources from ordinary resource duties. Transient initializer and
+argument owners are tracked across later `?`. Actual two independent
+TestOps execute with distinct ordered results and explicit settlement;
+16-lane boundary includes the high resource bit and real workers.
+Unproved borrowing ABI, member assignment/reinit, temporary residual
+projection, owner entry result, owned product enum payload and
+async/specialized WASI/host routes fail closed for this initial slice.
+Native owner-product lowering and typed two-owner protected sum/graph
+remain separate; no raw pointer, implicit storage or implicit reap.

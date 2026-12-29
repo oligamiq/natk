@@ -231,6 +231,7 @@ fn split<'src, 'sig>(
             ty: pair,
             mutable: *mutable,
             moved: false,
+            moved_fields: 0,
             borrowed: None,
         },
     )?;
@@ -459,6 +460,7 @@ pub(super) fn lower<'src, 'sig>(
                     ty: payload,
                     mutable: false,
                     moved: false,
+                    moved_fields: 0,
                     borrowed: None,
                 },
             )?;
@@ -654,6 +656,7 @@ fn finish_caller<'src>(
             ty: caller.ty,
             mutable: caller.mutable,
             moved: false,
+            moved_fields: 0,
             borrowed: None,
         },
     )?;
@@ -902,6 +905,7 @@ fn split_composed<'src, 'sig>(
             ty: pair,
             mutable: *mutable,
             moved: false,
+            moved_fields: 0,
             borrowed: None,
         },
     )?;
@@ -1206,6 +1210,7 @@ fn lower_composed<'src, 'sig>(
                     ty,
                     mutable: false,
                     moved: false,
+                    moved_fields: 0,
                     borrowed: None,
                 },
             )?;
@@ -1330,6 +1335,7 @@ fn lower_composed<'src, 'sig>(
                     ty: payload,
                     mutable: false,
                     moved: false,
+                    moved_fields: 0,
                     borrowed: None,
                 },
             )?;

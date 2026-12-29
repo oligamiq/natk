@@ -1171,6 +1171,7 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
                         ty,
                         mutable: false,
                         moved: false,
+                        moved_fields: 0,
                         borrowed: None,
                     },
                     proof,
@@ -1371,6 +1372,7 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
                         ty: ScalarType::U64,
                         mutable,
                         moved: false,
+                        moved_fields: 0,
                         borrowed: None,
                     },
                 )?;

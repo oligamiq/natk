@@ -768,3 +768,18 @@ and 20-1 structural MustSettle. Actual Stage0/native currently allow only
 Copy u64 product fields. First bounded nonCopy product and per-field
 moves with actual source/runtime checks; then exact nonCopy sum payload
 and owned set source graph. No invented syntax or implicit packing/reap.
+
+### R48c1 actual Stage0 bounded nonCopy product/per-field ownership
+
+- [x] Actual tests-only RED5 due old explicit Copy-only product, one
+  existing negative passes. Existing grammar reused (canonical A04).
+- [x] Exact resource/u64 single-lane fields, bounded 16-mask, actual
+  declaration/source order, partial-field moves and remaining structural
+  MustSettle; no inferred partial transfer/borrow or dynamic drop.
+- [x] GREEN10 actual compiler/runtime tests including independent
+  two-worker settlement, module alias/whole transfer, branch masks,
+  in-flight initializer and call `?`, remaining role diagnostics,
+  borrow/duplicate/partial whole/scope/lexical sibling/entry/other
+  backends reject, real 16-lane high-bit ownership and 17-field reject.
+  Independent preaudit clean, strict focused Clippy prior 6 + fmt.
+- [x] Independent actual review/full regression/exact native fixedpoint/push.

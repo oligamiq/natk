@@ -557,6 +557,7 @@ impl<'src, 'sig> Inline<'src, 'sig> {
                 ty,
                 mutable: false,
                 moved: false,
+                moved_fields: 0,
                 borrowed: None,
             };
             self.remember_scalar(binding, arg);
@@ -664,6 +665,7 @@ impl<'src, 'sig> Inline<'src, 'sig> {
                         ty: actual,
                         mutable: *mutable,
                         moved: false,
+                        moved_fields: 0,
                         borrowed: None,
                     },
                 )?;
