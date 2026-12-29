@@ -13471,3 +13471,119 @@ fn nominal_constant_tail_dispatch_removes_only_dead_control_and_checks_all_arms(
     assert!(natk_core::compile(&invalid).is_err());
     r35_reject(&c, &invalid, &[], None);
 }
+
+fn r50_native_variable_scope_main(n: usize) -> String {
+    let mut main = format!(
+        "async fn main()->u64{{let mut p:TestPool=get_pool();let mut s:TaskScope=get_scope(&mut p,{});",
+        n.max(1)
+    );
+    for i in 0..n {
+        main += &format!(
+            "let o{i}:TestOp=get_op(&mut p,true,{});let t{i}:TaskHandleU64=spawn_good(&mut s,o{i});",
+            i + 1
+        );
+    }
+    main += "let w:ScopeParentWait=await drive(s);let out:ReturnedScope=unpack(w);let mut returned:TaskScope=out.scope;";
+    for i in 0..n {
+        main += &format!("let v{i}:u64=finish_task(&mut returned,t{i},false,false);");
+    }
+    main += "return out.score+finish_scope(returned)+finish_pool(p)+7";
+    for i in 0..n {
+        main += &format!("+v{i}");
+    }
+    main += ";}";
+    main
+}
+#[test]
+fn native_r50_variable_scope_source_and_exact_frame() {
+    use natk_core::codrive::TaskSetParentEvent::{ReleaseAll, Stop};
+    use wasmparser::ValType as V;
+    let c = compiler();
+    for n in [0, 1, 3, 5] {
+        let a = r49d2_build(&c, &r50_native_variable_scope_main(n));
+        r49d2_shape(&a, &vec![V::I64; n + 1]);
+        // The old unconfigured provider only admits capacity <=2.
+        // Verify the actual larger artifacts before the configured host API lands.
+        if n <= 1 {
+            for event in [ReleaseAll, Stop] {
+                let stopped = event == Stop && n != 0;
+                let count = n as u64;
+                let expected = 7 + if stopped {
+                    10000 + 1110 * count
+                } else {
+                    1010 * count + count * (count + 1) / 2
+                };
+                let (v, r) = r49d2_run(&a, event);
+                assert_eq!(v, Value::U64(expected));
+                assert_eq!(
+                    (
+                        r.workers_started,
+                        r.registrations,
+                        r.parent_stop_requests,
+                        r.parent_terminal_acks,
+                        r.stop_requests,
+                        r.resumes,
+                        r.settled,
+                        r.guest_start_returns,
+                        r.guest_resume_calls
+                    ),
+                    (
+                        count,
+                        u64::from(n != 0),
+                        u64::from(stopped),
+                        u64::from(stopped),
+                        if stopped { count } else { 0 },
+                        count,
+                        count,
+                        1,
+                        1
+                    )
+                );
+            }
+        }
+    }
+}
+
+const R50_NATIVE_MAILBOX: &str = r#"
+async fn main()->u64{
+ let mut p:TestPool=get_pool();let mut origin:TaskScope=get_scope(&mut p,2);let mut selected:TaskScope=get_scope(&mut p,5);
+ let outside_op:TestOp=get_op(&mut p,true,77);let outside:TaskHandleU64=spawn_good(&mut origin,outside_op);
+ let moving:TestOp=get_op(&mut p,true,12);let moving_task:TaskHandleU64=spawn_good(&mut origin,moving);
+ let offer:TransferOffer=consent(&mut selected,&origin,&moving_task);let receipt:TransferReceipt=send_good(&mut origin,moving_task,offer);
+ let one:TestOp=get_op(&mut p,true,20);let t1:TaskHandleU64=spawn_good(&mut selected,one);
+ let two:TestOp=get_op(&mut p,true,30);let t2:TaskHandleU64=spawn_good(&mut selected,two);
+ let three:TestOp=get_op(&mut p,true,40);let t3:TaskHandleU64=spawn_good(&mut selected,three);let ticket:JoinTicketU64=prepare_good(&mut selected,t3);
+ let ready:TestOp=get_op(&mut p,false,50);let t4:TaskHandleU64=spawn_good(&mut selected,ready);
+ let w:ScopeParentWait=await drive(selected);let out:ReturnedScope=unpack(w);let mut returned:TaskScope=out.scope;
+ let claimed:TaskHandleU64=claim_good(&mut returned,receipt);
+ let v0:u64=finish_task(&mut returned,claimed,false,false);let v1:u64=finish_task(&mut returned,t1,false,false);
+ let v2:u64=finish_task(&mut returned,t2,false,false);let v3:u64=finish_join(&mut returned,ticket,false,false);
+ let v4:u64=finish_task(&mut returned,t4,false,false);let separate:u64=finish_task(&mut origin,outside,true,false);
+ return out.score+v0+v1+v2+v3+v4+separate+finish_scope(returned)+finish_scope(origin)+finish_pool(p);
+}
+"#;
+const R50_NATIVE_CAPACITY_CHECK: &str = r#"fn main()->u64{let mut p:TestPool=get_pool();match scope_open(&mut p,3){ScopeResult::Opened(s)=>{return finish_scope(s)+finish_pool(p)+42;},ScopeResult::Refused(e)=>{return finish_pool(p)+7;},}}"#;
+const R50_NATIVE_CAPACITY_RETRY: &str = r#"fn main()->u64{let mut p:TestPool=get_pool();let mut s:TaskScope=get_scope(&mut p,3);let a:TestOp=get_op(&mut p,true,41);let first:TaskHandleU64=spawn_good(&mut s,a);let b:TestOp=get_op(&mut p,true,52);match task_spawn(&mut s,b){SpawnResult::Spawned(unexpected)=>{let v:u64=finish_task(&mut s,first,true,false);let w:u64=finish_task(&mut s,unexpected,true,false);return 10000+v+w+finish_scope(s)+finish_pool(p);},SpawnResult::Refused(residual)=>{let v:u64=finish_task(&mut s,first,true,false);let second:TaskHandleU64=spawn_good(&mut s,residual);let w:u64=finish_task(&mut s,second,true,false);return v+w+finish_scope(s)+finish_pool(p);},}}"#;
+
+#[test]
+fn native_r50_variable_scope_mailbox_and_capacity_artifact_shapes() {
+    use wasmparser::ValType as V;
+    let c = compiler();
+    let parent = r49d2_build(&c, R50_NATIVE_MAILBOX);
+    r49d2_shape(&parent, &[V::I64; 8]);
+    let check = r49d1_publish(
+        &c,
+        &r49d1_source(R50_NATIVE_CAPACITY_CHECK),
+        &r49d1_modules(R49D1_SCOPE),
+    );
+    let (v, r) = r49d1_run(&check);
+    assert_eq!((v, r.workers_started), (Value::U64(7), 0));
+    // The configured-only path still compiles into the actual preexisting
+    // ordinary typed ABI; legacy capacity isn't an implicit default.
+    let retry = r49d1_publish(
+        &c,
+        &r49d1_source(R50_NATIVE_CAPACITY_RETRY),
+        &r49d1_modules(R49D1_SCOPE),
+    );
+    assert!(!retry.wasm().is_empty());
+}
