@@ -123,3 +123,30 @@ follow-up candidate, not claimed by this milestone.
 - Native target profile existing P1 Release transport remains @wasi-p1 even when selected explicitly by packer; @wasi-p1-debug accepted only for the verified I/O plan, no fallback. Actual RED108 PID3521974, GREEN PID3523020: P1 source policy receives the same independent emission profile, fixed standard adapter protocol and independent final body verifier unchanged. Debug policy actual I64Add and extra condition branch retained, Release absent; policy call-free. P1 opaque host/adapter proof remains Unknown (advisory warning with legal artifact, hard rejects).
 - Actual installed Wasmtime49 native runtime tests2/2 PID3523759, both profiles stdout correct bytes, file explicit directory required and create-new/no overwrite, prior release baseline also exercised. Native IO12 + branch14 + Rust P1 validation3 + runtime2 =31 tests, strict Clippy/fmt/diff PID3524883; other existing CLI tests ignored.
 - Fresh source1000020B SHA256 5bd0a74c00693007efe26b3758acc3cc3c5f9b107b995f7487cfa8fe28683427; native stage1/2/3 each511580B SHA256 96c84a1b16e72d09780935b5ef37c3f8f4c2db2101ddfc249dbdda3a4a31d952 validated/cmp PID3528116. Stage3 P1 stdout Release554B/Debug581B (SHA c47e6b55b654f249f4ec847c26de083785b005728bd5ff10491e76a59ad17472 / 40bc2f7aad9d31740c773be63f49fb2316e151b82bed637db9873382fa3df573), file Release759B/Debug786B (SHA 3a8c4d75d6d3b85c13e7fa03628791a71316d18cdfe409e010ac183e658a3af6 / 64e801ce16b5492cde4d9cd056f0fa11b83e474dcd3d0963c4f36dce01e07085). Actual P1 policy second body debug i64.add only, Wasmtime output byte equality and authority no overwrite, prior native P1 release exact byte cmp plus all previous Core/diagnostic fixture checks. FP_DONE /mnt/xubuntu-extra/natk-native-profile-fp.rrQDv4. P2/P3 Debug and additional async/backing still explicit unsupported.
+
+### Integrated P1 Debug on the combined native I/O diagnostics base
+
+Independently integrated the P1 source-policy profile into the combined
+native profile/terminal graph/compiler tooling branch. Preserved both the
+mixed I/O/CoDrive authority test and all P1 tests; extended the mixed
+registry negative to the actual `@wasi-p1-debug` target. No existing
+Release adapter or proof contract changed. Current root/opaque WASI
+advisories remain Unknown and hard requirements reject before publication.
+Actual 41 scoped Rust tests passed, zero failed; one preexisting Rust P1
+runtime test remains ignored, but all 16 native I/O tests ran including
+actual stock Wasmtime P1 Debug/Release stdout/file, native P2/P3 Release
+and explicit file authority/no overwrite. All four scoped regression,
+strict all-target Clippy and fmt commands exited zero (PID3557403).
+
+The actual 27-unit native bootstrap bundle is 1,028,552 bytes SHA-256
+`d4c0d8170da423ff15f37c89d7fd5f9bd0d6a8aa943ec9c2bf257521a654a6dc`.
+Stage1/Stage2/Stage3 are each 526,776 bytes SHA-256
+`aeacd37f7218250e26b225e9bc60a785323c9294bc1230d41840d376ae08fb7a`,
+validate and compare byte-identically; 222 successful sample checks and
+111 rejection checks passed (PID3557987). All 16 native I/O tests pass
+again using these exact Stage3 compiler bytes, not Stage0, with exact
+temporary helper source restoration (PID3584607). Evidence
+`/mnt/xubuntu-extra/natk-native-p1-debug-integrated-fixedpoint-20261230`
+and `/mnt/xubuntu-extra/natk-native-p1-stage3-tests.XHXCVC/stage3.log`.
+P2/P3 Debug are separate subsequent candidates; named/multi-stage async
+and other backed native Debug remain unsupported at this milestone.

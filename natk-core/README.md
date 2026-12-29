@@ -981,8 +981,10 @@ calls, typed local reads and arithmetic/branch/match code; known facts still
 govern ownership and checked semantics. The final validated identity map
 preserves every body/proof scope instead of applying Release DCE/type
 interning. Hard optimization assertions and advisory diagnostics use actual
-final bytes in both profiles. Native async/backed and WASI Debug targets
-are not implemented (status108, no artifact). Native finite expressions retain
+final bytes in both profiles. The exact verified terminal single Pending,
+Core terminal I/O and WASI Preview 1 terminal I/O also have native Debug
+output; unsupported named/multistage/backed async and WASI P2/P3 Debug
+routes reject (status108, no artifact). Native finite expressions retain
 real prioritized dispatch and source arms in Debug, independently of selected
 owner facts. Labeled state machines retain physical loops and transitions;
 terminal quotient and equal-result merging are Release-only. These are
@@ -4455,11 +4457,14 @@ composition and stdout/file lowerers reject unsupported debug emission.
 The native bootstrapped compiler supports ordinary synchronous Core Debug
 (including finite/state dispatch), exact direct terminal single Pending
 and verified terminal stdout/file routes via explicit root transport
-metadata. Native terminal I/O verifies root and resolved policy function
-requirements against its actual Core output and returns honest advisory
-diagnostics; unknown source scopes and nested WASI effects do not prove
-absence. Hard retained/unknown requirements fail before publication.
-Its named/multi-stage async, other backed and WASI Debug routes remain
+metadata. The native P1 I/O adapter also accepts `@wasi-p1-debug`,
+retaining its actual source policy operations while keeping the standard
+WASI adapter protocol, existing Release bytes and explicit file authority.
+Native terminal I/O verifies root and resolved policy function requirements
+against its actual Core output and returns honest advisory diagnostics;
+unknown source scopes and opaque WASI effects do not prove absence.
+Hard retained/unknown requirements fail before publication. Its
+named/multi-stage async, other backed and WASI P2/P3 Debug routes remain
 explicitly unsupported. Native Debug keeps physical terminal returns;
 Release can use checked structured terminal values, including nominal
 multi-lane results. See
