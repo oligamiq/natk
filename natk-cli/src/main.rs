@@ -3,7 +3,8 @@ use natk_core::{
     STANDARD_MODULES, SourceModule, Value, WasiLegacyArtifact, WasiP3Artifact,
     compile_wasi_p1_with_modules, compile_wasi_p2_with_modules, compile_wasi_p3_with_modules,
     compile_with_modules, execute, execute_with_artifact_and_diagnostics, execute_with_directory,
-    execute_with_input, execute_with_input_and_storage, execute_with_storage,
+    execute_with_input, execute_with_input_and_storage, execute_with_storage, verify_artifact,
+    verify_wasi_p1, verify_wasi_p2, verify_wasi_p3,
 };
 use std::{
     env,
@@ -22,12 +23,14 @@ Usage: natk <command> [options]
 Commands:
   run       Compile and execute a standalone Natk source file
   build     Compile a standalone Natk source file to Wasm
+  check     Check source and compiler diagnostics without output
+  verify    Validate the final artifact and show optimization proofs
 
 Options:
   -h, --help      Show this help
   -V, --version   Show the CLI version
 
-Use natk run --help or natk build --help for command options.";
+Use natk <command> --help for command options.";
 const RUN_HELP: &str = "Compile and execute a standalone Natk source file
 
 Usage: natk run <source.nk> [options]
@@ -61,10 +64,33 @@ Options:
 Existing output files are not overwritten. No runtime or guest permissions
 are required. A source file is mandatory; project manifests are not supported.";
 
+const CHECK_HELP: &str = "Compile and check a standalone Natk source file in memory
+Usage: natk check <source.nk> [options]
+
+Options:
+  --target <target>              core-memoryless (default), wasi-p1, wasi-p2, wasi-p3
+  --module <path> <file.nk>      Explicit source module (repeatable)
+  --optimization-report          Print verified optimization evidence and warnings
+  -h, --help                    Show this help
+
+No output artifact is written and no guest code is executed.";
+const VERIFY_HELP: &str = "Validate the compiled final artifact and show optimization evidence
+Usage: natk verify <source.nk> [options]
+
+Options:
+  --target <target>              core-memoryless (default), wasi-p1, wasi-p2, wasi-p3
+  --module <path> <file.nk>      Explicit source module (repeatable)
+  -h, --help                    Show this help
+
+Required proof failures are errors; expectation failures are warnings.
+No guest code is executed and no output artifact is written.";
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Run,
     Build,
+    Check,
+    Verify,
 }
 
 impl Mode {
@@ -72,12 +98,16 @@ impl Mode {
         match self {
             Self::Run => "run",
             Self::Build => "build",
+            Self::Check => "check",
+            Self::Verify => "verify",
         }
     }
     fn help(self) -> &'static str {
         match self {
             Self::Run => RUN_HELP,
             Self::Build => BUILD_HELP,
+            Self::Check => CHECK_HELP,
+            Self::Verify => VERIFY_HELP,
         }
     }
 }
@@ -156,10 +186,10 @@ fn parse(mut args: impl Iterator<Item = OsString>, mode: Mode) -> RunResult<Opti
                 return Err(usage("build uses -o/--output instead of --emit-wasm"));
             }
             "--dir" | "--input-file" | "--output-file" | "--arena-words" | "--fuel"
-                if mode == Mode::Build =>
+                if mode != Mode::Run =>
             {
                 return Err(usage(format!(
-                    "{f} is a run option; build does not execute guest code"
+                    "{f} is a run option; this command does not execute guest code"
                 )));
             }
             "--target" => {
@@ -173,6 +203,9 @@ fn parse(mut args: impl Iterator<Item = OsString>, mode: Mode) -> RunResult<Opti
                 set_once(&mut target, t, f)?;
             }
             "--dir" => set_once(&mut opts.dir, value(&mut args, f)?.into(), f)?,
+            "--emit-wasm" if mode != Mode::Run => {
+                return Err(usage("this command does not write an output artifact"));
+            }
             "--emit-wasm" => set_once(&mut opts.emit, value(&mut args, f)?.into(), f)?,
             "--input-file" => set_once(&mut opts.input, value(&mut args, f)?.into(), f)?,
             "--output-file" => set_once(&mut opts.output, value(&mut args, f)?.into(), f)?,
@@ -224,6 +257,12 @@ fn parse(mut args: impl Iterator<Item = OsString>, mode: Mode) -> RunResult<Opti
         return Ok(opts);
     }
 
+    if matches!(mode, Mode::Check | Mode::Verify) {
+        if mode == Mode::Verify {
+            opts.report = true;
+        }
+        return Ok(opts);
+    }
     if (opts.target != Target::Core || opts.dir.is_some())
         && (opts.input.is_some() || opts.arena.is_some() || opts.output.is_some())
     {
@@ -417,6 +456,30 @@ fn build(opts: Options) -> RunResult<i32> {
         .map_err(|error| failure(format!("Cannot write {path:?}: {error}")))?;
     Ok(0)
 }
+fn check(opts: Options) -> RunResult<i32> {
+    compile_artifact(&opts)?;
+    Ok(0)
+}
+fn verify(opts: Options) -> RunResult<i32> {
+    let compiled = compile_artifact(&opts)?;
+    match (&compiled, opts.target) {
+        (Compiled::Core(a), Target::Core) => verify_artifact(a),
+        (Compiled::Legacy(a), Target::P1) => verify_wasi_p1(a.wasm()),
+        (Compiled::Legacy(a), Target::P2) => verify_wasi_p2(a.wasm()),
+        (Compiled::P3(a), Target::P3) => verify_wasi_p3(a.wasm()),
+        _ => Err("artifact target mismatch".into()),
+    }
+    .map_err(|e| failure(format!("Artifact verification failed: {e}")))?;
+    if compiled
+        .optimization_report()
+        .iter()
+        .any(|e| e.required && e.status != OptimizationStatus::Verified)
+    {
+        return Err(failure("required optimization proof was not verified"));
+    }
+    println!("Artifact verified");
+    Ok(0)
+}
 fn run(opts: Options) -> RunResult<i32> {
     let compiled = compile_artifact(&opts)?;
     let a = match compiled {
@@ -555,6 +618,8 @@ fn main() {
     let mode = match command.as_deref().and_then(|s| s.to_str()) {
         Some("run") => Some(Mode::Run),
         Some("build") => Some(Mode::Build),
+        Some("check") => Some(Mode::Check),
+        Some("verify") => Some(Mode::Verify),
         _ => None,
     };
     let result = if let Some(mode) = mode {
@@ -571,6 +636,8 @@ fn main() {
                 parse(std::iter::once(arg).chain(args), mode).and_then(|opts| match mode {
                     Mode::Run => run(opts),
                     Mode::Build => build(opts),
+                    Mode::Check => check(opts),
+                    Mode::Verify => verify(opts),
                 })
             }
             None => Err(usage(format!(
@@ -601,6 +668,14 @@ fn main() {
                     println!("{BUILD_HELP}");
                     Ok(0)
                 }
+                Some(arg) if arg == "check" && args.next().is_none() => {
+                    println!("{CHECK_HELP}");
+                    Ok(0)
+                }
+                Some(arg) if arg == "verify" && args.next().is_none() => {
+                    println!("{VERIFY_HELP}");
+                    Ok(0)
+                }
                 _ => Err(usage("unknown help topic")),
             },
             Some("--version" | "-V") => {
@@ -611,7 +686,7 @@ fn main() {
                     Ok(0)
                 }
             }
-            _ => Err(usage("expected run or build subcommand")),
+            _ => Err(usage("expected a supported subcommand")),
         }
     };
     match result {

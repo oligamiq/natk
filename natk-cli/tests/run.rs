@@ -265,8 +265,8 @@ fn help_and_version_require_no_source_or_permissions() {
         let help = String::from_utf8(out.stdout).unwrap();
         assert!(help.contains("Usage: natk <command>"));
         assert!(help.contains("run"));
-        assert!(help.contains("build"));
-        assert!(!help.contains("check") && !help.contains("new"));
+        assert!(help.contains("build") && help.contains("check") && help.contains("verify"));
+        assert!(!help.contains("new"));
     }
     for args in [&["run", "-h"][..], &["run", "--help"], &["help", "run"]] {
         let out = command(d.path()).args(args).output().unwrap();
@@ -459,4 +459,77 @@ fn build_options_and_compiler_diagnostics() {
     );
     ok(&opt, b"");
     assert!(String::from_utf8_lossy(&opt.stderr).contains("Verified"));
+}
+
+#[test]
+fn check_compiles_without_execution_or_output() {
+    let d = tempfile::tempdir().unwrap();
+    let file = source(d.path(), FILE);
+    let out = command(d.path())
+        .env("PATH", d.path())
+        .arg("check")
+        .arg(&file)
+        .output()
+        .unwrap();
+    ok(&out, b"");
+    assert_eq!(fs::read_dir(d.path()).unwrap().count(), 1);
+    let type_error = source(d.path(), "fn main()->u64{return false;}");
+    fail(
+        &command(d.path())
+            .arg("check")
+            .arg(type_error)
+            .output()
+            .unwrap(),
+        "Type",
+    );
+    let requirement = source(
+        d.path(),
+        include_str!("../../book/examples/negative-require.nk"),
+    );
+    fail(
+        &command(d.path())
+            .arg("check")
+            .arg(requirement)
+            .output()
+            .unwrap(),
+        "optimization",
+    );
+    let denied = command(d.path())
+        .arg("check")
+        .arg(&file)
+        .args(["--dir", "."])
+        .output()
+        .unwrap();
+    assert_eq!(denied.status.code(), Some(2));
+    assert!(!d.path().join("output.txt").exists());
+}
+#[test]
+fn verify_reports_actual_proofs_and_nonfatal_expectations() {
+    let d = tempfile::tempdir().unwrap();
+    let file = source(d.path(), OPT);
+    let result = command(d.path()).arg("verify").arg(&file).output().unwrap();
+    ok(&result, b"Artifact verified\n");
+    let report = String::from_utf8_lossy(&result.stderr);
+    assert!(report.contains("Verified") && report.contains("Wasm function"));
+    assert!(report.contains("warning") && report.contains("Retained"));
+    for target in ["wasi-p1", "wasi-p2", "wasi-p3"] {
+        let file = source(d.path(), HELLO);
+        let result = command(d.path())
+            .env("PATH", d.path())
+            .arg("verify")
+            .arg(file)
+            .args(["--target", target])
+            .output()
+            .unwrap();
+        ok(&result, b"Artifact verified\n");
+    }
+    let file = source(
+        d.path(),
+        include_str!("../../book/examples/negative-require.nk"),
+    );
+    fail(
+        &command(d.path()).arg("verify").arg(file).output().unwrap(),
+        "optimization",
+    );
+    assert_eq!(fs::read_dir(d.path()).unwrap().count(), 1);
 }

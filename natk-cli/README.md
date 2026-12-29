@@ -53,3 +53,17 @@ Use `natk build <source.nk>` to compile without running the artifact. The defaul
 output is the source path with a `.wasm` extension; choose a new location with
 `-o/--output`. Existing files are not overwritten. Build mode never starts a
 runtime or authorizes guest I/O. Use `natk build --help` for supported options.
+
+## Check and verify
+
+```sh
+natk check hello.nk
+natk verify hello.nk
+```
+
+The current compiler has no separate frontend-only check entry point; check
+compiles and validates entirely in memory to catch lexer/parser/type/ownership
+and required-optimization diagnostics, without writing Wasm or executing it.
+Verify additionally runs the selected target's final artifact validator and
+prints the compiler's final-byte optimization evidence. A failed required
+proof is an error; failed expectations remain warnings.
