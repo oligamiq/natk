@@ -7,15 +7,24 @@ use super::*;
 
 struct TypedState {
     account: AccountableTaskState,
-    issued: [Option<Offer>; 2],
+    issued: Vec<Option<Offer>>,
 }
 
 impl TypedState {
     fn new() -> Result<Self, ScopeError> {
         Ok(Self {
             account: AccountableTaskState::new()?,
-            issued: [None; 2],
+            issued: vec![None; 2],
         })
+    }
+    fn new_configured(capacity: TypedScopeCapacity) -> Result<Self, ScopeError> {
+        let account = AccountableTaskState::new_configured(capacity)?;
+        let mut issued = Vec::new();
+        issued
+            .try_reserve_exact(capacity.offers)
+            .map_err(|_| ScopeError::Full)?;
+        issued.resize(capacity.offers, None);
+        Ok(Self { account, issued })
     }
     fn finish(&self) -> Result<DriveReport, ScopeError> {
         if self.issued.iter().any(Option::is_some) {
@@ -462,6 +471,7 @@ pub(super) fn execute(
     artifact: &Artifact,
     fuel: u64,
     events: Option<VecDeque<TaskSetParentEvent>>,
+    capacity: Option<TypedScopeCapacity>,
 ) -> Result<(Value, DriveReport), String> {
     if artifact.host != HostKind::CoDriveTest {
         return Err("explicit typed accountable scope test capability required".into());
@@ -474,7 +484,11 @@ pub(super) fn execute(
     config.consume_fuel(true);
     let engine = Engine::new(&config);
     let module = WasmiModule::new(&engine, artifact.wasm()).map_err(|e| e.to_string())?;
-    let mut state = TypedState::new().map_err(|e| format!("{e:?}"))?;
+    let mut state = match capacity {
+        Some(capacity) => TypedState::new_configured(capacity),
+        None => TypedState::new(),
+    }
+    .map_err(|e| format!("typed accountable scope configuration: {e:?}"))?;
     state.account.parent_events = events.unwrap_or_default();
     let mut store = Store::new(&engine, state);
     store.set_fuel(fuel).map_err(|e| e.to_string())?;
@@ -834,5 +848,314 @@ mod tests {
             ),
             (1, 1, 1, 1, 1)
         );
+    }
+    fn configured(owners: usize, workers: usize, scopes: usize, offers: usize) -> TypedState {
+        let mut s = TypedState::new_configured(TypedScopeCapacity {
+            owners,
+            workers,
+            scopes,
+            offers,
+        })
+        .unwrap();
+        assert_eq!(s.account.open_pool(), (0, POOL));
+        s
+    }
+    #[test]
+    fn configured_typed_scope_bounds_real_worker_capacity_and_refused_cold_owner() {
+        let invalid_configs = [
+            TypedScopeCapacity {
+                owners: 0,
+                workers: 1,
+                scopes: 1,
+                offers: 0,
+            },
+            TypedScopeCapacity {
+                owners: 1,
+                workers: 0,
+                scopes: 1,
+                offers: 0,
+            },
+            TypedScopeCapacity {
+                owners: 1,
+                workers: 2,
+                scopes: 1,
+                offers: 0,
+            },
+            TypedScopeCapacity {
+                owners: 1,
+                workers: 1,
+                scopes: 0,
+                offers: 0,
+            },
+            TypedScopeCapacity {
+                owners: 129,
+                workers: 1,
+                scopes: 1,
+                offers: 0,
+            },
+            TypedScopeCapacity {
+                owners: 1,
+                workers: 1,
+                scopes: 1,
+                offers: 129,
+            },
+        ];
+        for cap in invalid_configs {
+            assert!(matches!(
+                TypedState::new_configured(cap),
+                Err(ScopeError::Invalid)
+            ));
+        }
+        let mut s = configured(3, 1, 2, 0);
+        assert_eq!(s.scope_open(POOL, 0).unwrap(), (1, 1, POOL));
+        assert_eq!(s.scope_open(POOL, 4).unwrap(), (1, 1, POOL));
+        let (_, a, _) = s.scope_open(POOL, 3).unwrap();
+        let (_, b, _) = s.scope_open(POOL, 1).unwrap();
+        assert_eq!(s.scope_open(POOL, 1).unwrap(), (1, 1, POOL));
+        let task = spawn(&mut s, a, 1, 71);
+        assert_eq!(s.scope_accept(b, a, task).unwrap(), (1, 1, b, a, task));
+        assert!(
+            s.account
+                .scope(s.scope_key(b).unwrap())
+                .unwrap()
+                .accepted
+                .is_none()
+        );
+        let (_, cold, _) = s.account.state.new_op(POOL, 1, 72).unwrap();
+        let (_, extra, _) = s.account.state.new_op(POOL, 0, 73).unwrap();
+        assert_eq!(s.account.state.new_op(POOL, 0, 74).unwrap(), (1, 1, POOL));
+        let key = s.scope_key(a).unwrap();
+        assert_eq!(s.account.spawn(key, cold).unwrap(), (1, cold));
+        assert_eq!(s.account.state.driver.report().workers_started, 1);
+        assert_eq!(s.test_event(a, task, false, true).unwrap(), (1, a, task));
+        assert_eq!(prepare_and_take(&mut s, a, task), (0, 71, a));
+        let (tag, retried) = s.account.spawn(key, cold).unwrap();
+        assert_eq!(tag, 0);
+        assert_eq!(
+            s.test_event(a, retried, false, true).unwrap(),
+            (1, a, retried)
+        );
+        assert_eq!(prepare_and_take(&mut s, a, retried), (0, 72, a));
+        assert_eq!(s.account.state.op_stop(extra).unwrap(), extra);
+        assert_eq!(s.op_take(extra).unwrap(), (1, 0));
+        let report = close(&mut s, a, b);
+        assert_eq!(
+            (report.workers_started, report.stop_requests, report.settled),
+            (2, 0, 2)
+        );
+    }
+
+    #[test]
+    fn configured_typed_scope_complete_five_members_mailbox_and_revoked_issued_reservation() {
+        let mut s = configured(6, 6, 3, 4);
+        let (_, a, _) = s.scope_open(POOL, 2).unwrap();
+        let (_, b, _) = s.scope_open(POOL, 6).unwrap();
+        let (_, c, _) = s.scope_open(POOL, 1).unwrap();
+        let source = spawn(&mut s, a, 1, 200);
+        let (tag, accepted, _, _, _) = s.scope_accept(b, a, source).unwrap();
+        assert_eq!(tag, 0);
+        let (tag, receipt, pad, roundtrip) = s.task_transfer(a, source, accepted).unwrap();
+        assert_eq!((tag, pad, roundtrip), (0, 0, a));
+        let task = spawn(&mut s, b, 1, 201);
+        let task2 = spawn(&mut s, b, 1, 202);
+        let (tag, ticket, _) = s.prepare_join(b, task2).unwrap();
+        assert_eq!(tag, 0);
+        let ready = spawn(&mut s, b, 0, 203);
+        let task4 = spawn(&mut s, b, 1, 204);
+        let independent = spawn(&mut s, c, 1, 205);
+        let (tag, offer, _, _, _) = s.scope_accept(b, c, independent).unwrap();
+        assert_eq!(tag, 0);
+        let chosen = s.scope_key(b).unwrap();
+        assert_eq!(s.account.member_count(chosen), 5);
+        let before = s.account.members.clone();
+        let args = [
+            wasmi::Val::I64(b),
+            wasmi::Val::I64(receipt),
+            wasmi::Val::I64(offer),
+            wasmi::Val::I64(ticket),
+            wasmi::Val::I64(task),
+            wasmi::Val::I64(ready),
+            wasmi::Val::I64(task4),
+            wasmi::Val::I64(independent),
+        ];
+        s.account.graph_stage = Some(false);
+        assert_eq!(s.account.mark_scope(&args).unwrap(), b);
+        assert_eq!(
+            s.account
+                .scope_frame
+                .as_ref()
+                .unwrap()
+                .members
+                .iter()
+                .flatten()
+                .count(),
+            5
+        );
+        assert!(s.task_transfer(c, independent, offer).is_err());
+        s.account.graph_stage = None;
+        assert!(s.account.drive_scope_after_return(c, WATCHDOG).is_err());
+        s.account.parent_events.push_back(TaskSetParentEvent::Stop);
+        let (saved, reason) = s.account.drive_scope_after_return(b, WATCHDOG).unwrap();
+        assert_eq!(saved.len(), args.len());
+        assert_eq!(reason, 1);
+        assert_eq!(s.account.members, before);
+        assert_eq!(s.account.scope(chosen).unwrap().accepted, None);
+        assert!(s.account.scope(chosen).unwrap().closing);
+        assert!(s.issued[s.issued_index(offer).unwrap()].is_some());
+        assert_eq!(
+            s.task_transfer(c, independent, offer).unwrap(),
+            (1, independent, offer, c)
+        );
+        let report = s.account.state.driver.report();
+        assert_eq!(
+            (
+                report.workers_started,
+                report.parent_stop_requests,
+                report.parent_terminal_acks,
+                report.stop_requests,
+                report.settled
+            ),
+            (5, 1, 1, 4, 0)
+        );
+        assert_eq!(s.account.raw_scope_close(b).unwrap(), (1, b));
+        let (tag, claimed, _) = s.scope_claim(b, receipt).unwrap();
+        assert_eq!(tag, 0);
+        assert_eq!(prepare_and_take(&mut s, b, claimed), (1, 0, b));
+        assert_eq!(prepare_and_take(&mut s, b, task), (1, 0, b));
+        assert_eq!(s.poll_join(b, ticket).unwrap(), (1, 0, b, ticket));
+        assert_eq!(s.take_join(b, ticket).unwrap(), (1, 0, b));
+        assert_eq!(prepare_and_take(&mut s, b, ready), (0, 203, b));
+        assert_eq!(prepare_and_take(&mut s, b, task4), (1, 0, b));
+        assert_eq!(
+            s.test_event(c, independent, false, true).unwrap(),
+            (1, c, independent)
+        );
+        assert_eq!(prepare_and_take(&mut s, c, independent), (0, 205, c));
+        for scope in [a, b, c] {
+            assert_eq!(s.account.raw_scope_close(scope).unwrap(), (0, 0));
+        }
+        assert_eq!(s.pool_close(POOL).unwrap(), (1, POOL));
+        s.dispose_offer(offer).unwrap();
+        assert_eq!(s.pool_close(POOL).unwrap(), (0, 0));
+        let report = s.finish().unwrap();
+        assert_eq!((report.stop_requests, report.settled), (4, 5));
+    }
+
+    #[test]
+    fn configured_typed_scope_multiple_issued_revoked_offers_do_not_collapse() {
+        let mut s = configured(3, 3, 2, 4);
+        let (_, a, _) = s.scope_open(POOL, 1).unwrap();
+        let task = spawn(&mut s, a, 0, 33);
+        let mut prior = Vec::new();
+        for _ in 0..4 {
+            let (_, b, _) = s.scope_open(POOL, 1).unwrap();
+            let (tag, offer, _, _, _) = s.scope_accept(b, a, task).unwrap();
+            assert_eq!(tag, 0);
+            assert_eq!(s.account.raw_scope_close(b).unwrap(), (0, 0));
+            prior.push(offer);
+        }
+        assert_eq!(s.issued.iter().flatten().count(), 4);
+        let (_, b, _) = s.scope_open(POOL, 1).unwrap();
+        assert_eq!(s.scope_accept(b, a, task).unwrap(), (1, 1, b, a, task));
+        assert!(
+            s.account
+                .scope(s.scope_key(b).unwrap())
+                .unwrap()
+                .accepted
+                .is_none()
+        );
+        for o in prior {
+            s.dispose_offer(o).unwrap();
+        }
+        assert_eq!(prepare_and_take(&mut s, a, task), (0, 33, a));
+        assert_eq!(close(&mut s, a, b).workers_started, 0);
+    }
+
+    #[test]
+    fn configured_typed_scope_empty_and_ready_set_retain_unused_event() {
+        let mut s = configured(5, 5, 2, 1);
+        let (_, a, _) = s.scope_open(POOL, 5).unwrap();
+        s.account.parent_events.push_back(TaskSetParentEvent::Stop);
+        s.account.graph_stage = Some(false);
+        s.account.mark_scope(&[wasmi::Val::I64(a)]).unwrap();
+        s.account.graph_stage = None;
+        assert_eq!(
+            s.account.drive_scope_after_return(a, WATCHDOG).unwrap().1,
+            0
+        );
+        assert_eq!(s.account.parent_events.len(), 1);
+        let tasks: Vec<_> = (0..5).map(|i| spawn(&mut s, a, 0, 90 + i)).collect();
+        s.account.graph_stage = Some(false);
+        s.account.mark_scope(&[wasmi::Val::I64(a)]).unwrap();
+        s.account.graph_stage = None;
+        assert_eq!(
+            s.account.drive_scope_after_return(a, WATCHDOG).unwrap().1,
+            0
+        );
+        assert_eq!(s.account.parent_events.len(), 1);
+        for (i, t) in tasks.into_iter().enumerate() {
+            assert_eq!(prepare_and_take(&mut s, a, t), (0, 90 + i as i64, a));
+        }
+        assert_eq!(s.account.raw_scope_close(a).unwrap(), (0, 0));
+        assert_eq!(s.pool_close(POOL).unwrap(), (0, 0));
+        let report = s.finish().unwrap();
+        assert_eq!(
+            (
+                report.workers_started,
+                report.registrations,
+                report.parent_stop_requests,
+                report.parent_terminal_acks
+            ),
+            (0, 0, 0, 0)
+        );
+    }
+    #[test]
+    fn configured_typed_scope_complete_member_set_above_u64_mask() {
+        for event in [TaskSetParentEvent::ReleaseAll, TaskSetParentEvent::Stop] {
+            let mut s = configured(65, 65, 1, 0);
+            let (_, scope, _) = s.scope_open(POOL, 65).unwrap();
+            let tasks: Vec<_> = (0..65).map(|v| spawn(&mut s, scope, 1, 90 + v)).collect();
+            assert_eq!(s.account.member_count(s.scope_key(scope).unwrap()), 65);
+            s.account.graph_stage = Some(false);
+            s.account.mark_scope(&[wasmi::Val::I64(scope)]).unwrap();
+            s.account.graph_stage = None;
+            s.account.parent_events.push_back(event);
+            let (saved, reason) = s.account.drive_scope_after_return(scope, WATCHDOG).unwrap();
+            let stopped = event == TaskSetParentEvent::Stop;
+            assert_eq!((saved.len(), reason), (1, i64::from(stopped)));
+            for (i, task) in tasks.into_iter().enumerate() {
+                assert_eq!(
+                    prepare_and_take(&mut s, scope, task),
+                    if stopped {
+                        (1, 0, scope)
+                    } else {
+                        (0, 90 + i as i64, scope)
+                    }
+                );
+            }
+            assert_eq!(s.account.raw_scope_close(scope).unwrap(), (0, 0));
+            assert_eq!(s.pool_close(POOL).unwrap(), (0, 0));
+            let r = s.finish().unwrap();
+            assert_eq!(
+                (
+                    r.workers_started,
+                    r.registrations,
+                    r.parent_stop_requests,
+                    r.parent_terminal_acks,
+                    r.stop_requests,
+                    r.resumes,
+                    r.settled
+                ),
+                (
+                    65,
+                    1,
+                    u64::from(stopped),
+                    u64::from(stopped),
+                    if stopped { 65 } else { 0 },
+                    65,
+                    65
+                )
+            );
+        }
     }
 }

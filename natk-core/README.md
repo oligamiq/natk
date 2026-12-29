@@ -4368,9 +4368,44 @@ Actual 0/1/3/5/20/65 worker sets, registered partial release, explicit
 capacity refusal retains same cold owner, real independent worker,
 actual 65-worker registered release and Stop (not a u64 mask), explicit
 every reap. Old Pair/Single/TaskSet2/default modes remain bounded as
-before. This is host driver support, no guest implicit storage; actual
-configured typed scope provider integration via existing scope_open
-and same source/native artifact is next, not a fixed TaskSet3.
+before. Host Driver support uses no implicit guest storage.
+
+### Explicit configured typed accountable scope host provider (R50b)
+
+The existing `std::task::test_scope` and `test_scope_parent_async`
+source/ABI accept the same artifact under an explicit host-only
+`TypedScopeCapacity { owners, workers, scopes, offers }`, using
+`execute_with_codrive_typed_accountable_scope_configured` or
+`execute_with_codrive_typed_accountable_parent_events_configured`.
+Owners/workers/scopes are independently bounded 1..128, workers cannot
+exceed owners; offers may be zero to refuse reservations or at most 128.
+No new `.nk` syntax, guest storage, domain, default allocator or implicit
+provider selection. The old runner retains its fixed two-entry default.
+`scope_open(capacity)` validates the existing provider's actual bound;
+refused admission returns the same live ColdOp, which can be retried
+once a worker slot is released. Mailbox receipt, ticket and issued offer
+custody remain distinct from recipient reservation.
+
+The registered protected scope freezes the exact selected membership
+from the actual provider registry, independently of guest frame capture
+lanes, and revalidates it after physical guest return. Full ordered
+actual permit vectors are preflighted before install; already confirmed
+terminal members preserve their result, unrelated workers are neither
+stopped nor reaped, and accepted cancellation closes admission only
+after actual selected pending terminal acknowledgements. Every owner
+still remains accountable until explicit join/claim/reap/transfer.
+Actual Stage0 compiled and reloaded source tests use member sets 0/1/3/5,
+real ReleaseAll/Stop, mixed mailbox/ticket/ready and unrelated pending
+worker, exact capacity refusal/default compatibility and same ColdOp
+retry. Host tests cover 65 selected actual pending workers, complete
+ReleaseAll and accepted Stop beyond fixed mask, all settled/reaped.
+Existing native bootstrap typed scope registry/ownership/graph is present.
+Independent execution of seven actual native Stage3-produced artifacts
+under the same configured host gives the same results and exact ownership
+reports for these bounded fixtures; no new native registry code required.
+Durable native fixture tests are a separate follow-up. No generic
+declaration grammar, unbounded guest dynamic scope or universal executor
+claim.
 
 ### Stage0 final pure direct-call compaction (R51a)
 

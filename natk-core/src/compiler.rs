@@ -5245,6 +5245,42 @@ pub fn execute_with_codrive_typed_accountable_parent_events(
     verify_artifact(artifact)?;
     host_codrive::execute_with_typed_accountable_parent_events(artifact, fuel, events)
 }
+/// Explicit host-only configured test-provider capacity, never a guest
+/// memory allocation or implicit language-level domain. Owners, workers
+/// and scope slots must be 1..=MAX_CONFIGURED_DRIVER_CAPACITY, workers
+/// cannot exceed owners. Offers may be zero to deliberately refuse all
+/// incoming transfer reservations; otherwise the same safety ceiling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TypedScopeCapacity {
+    pub owners: usize,
+    pub workers: usize,
+    pub scopes: usize,
+    pub offers: usize,
+}
+/// Same verified typed ordinary capability with explicit configured
+/// host capacity. Existing default runner remains quota two.
+pub fn execute_with_codrive_typed_accountable_scope_configured(
+    artifact: &Artifact,
+    fuel: u64,
+    capacity: TypedScopeCapacity,
+) -> Result<(Value, crate::codrive::DriveReport), String> {
+    verify_artifact(artifact)?;
+    host_codrive::execute_with_typed_accountable_scope_configured(artifact, fuel, capacity)
+}
+/// Same verified typed protected registered scope graph with explicit
+/// configured host capacity. Actual member-set order is independent of
+/// guest capture width, and every returned owner still needs settlement.
+pub fn execute_with_codrive_typed_accountable_parent_events_configured(
+    artifact: &Artifact,
+    fuel: u64,
+    capacity: TypedScopeCapacity,
+    events: impl IntoIterator<Item = crate::codrive::TaskSetParentEvent>,
+) -> Result<(Value, crate::codrive::DriveReport), String> {
+    verify_artifact(artifact)?;
+    host_codrive::execute_with_typed_accountable_parent_events_configured(
+        artifact, fuel, capacity, events,
+    )
+}
 /// Execute with exactly one caller-provided owned input byte buffer.
 pub fn execute_with_input(artifact: &Artifact, fuel: u64, bytes: Vec<u8>) -> Result<Value, String> {
     execute_with_input_and_report(artifact, fuel, bytes).map(|(v, _)| v)

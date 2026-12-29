@@ -1092,3 +1092,60 @@ full independent compiler functional regression script EXIT0. Actual
 independent native direct and folded artifacts same 40B, SHA-256
 a7664bae15f18444b170496d5ccbd83809d3b44529b0d4e57701c7f9b6584253,
 wasm-tools validate and print one type/function, return42.
+
+### R50b explicit configured typed accountable host provider
+
+- Existing approved scope_open(capacity) and typed resource/graph ABI,
+  not a new StorageProvider language/type/Flavor/layout design. Explicit
+  host `TypedScopeCapacity{owners,workers,scopes,offers}`; separate actual
+  worker/owner limits and exact existing default two-slot behavior.
+- Source tests-only RED PID3586776 on latest official 37dfef1, expected
+  explicit configured execution API missing. Preserved original tested
+  host patch and merged public exports; no bootstrap `.nk` change.
+- Actual GREEN PID3591057: runtime5 and Stage0 source3 tests. Source
+  compiles, validates and reloads real Core Wasm with physical graph frame,
+  0/1/3/5 actual registered members, both ReleaseAll and accepted Stop;
+  true five-member set includes mailbox receipt, prepared ticket, Ready
+  member, and unrelated actual pending worker left driveable. Exact
+  capacity refusal and default legacy compatibility plus same ColdOp
+  retry; exact worker/start/register/resume/stop/parent-ack/settle reports.
+  Raw host65 complete membership beyond old u64 mask, actual ReleaseAll
+  and Stop, all results consumed with no leaked owners. Actual issued
+  multiple revoked offers retain independent one-shot custody, no collapse.
+- Independent read-only review found no blocking defect: complete frozen
+  selected registry after physical Return, all actual ordered permits
+  validated before install, known terminal results unchanged, no unrelated
+  stop/reap, exact ColdOp reinstatement, explicit bounded allocation and
+  immutable default path. Existing native typed-scope registry is present
+  (IDs48–68, truncated str16 names such as scoped_scope_ope; ScopedRoles,
+  derive_task_obligations_full, scoped_scalar_wasm and parent graph).
+  Existing R49d1/d2 native source tests remain; configured native source
+  parity is tested separately, not a missing registry or a new ABI.
+- Independent actual native configured parity: official prior Stage3
+  526,776B SHA-256 `aeacd37f7218250e26b225e9bc60a785323c9294bc1230d41840d376ae08fb7a`
+  emitted seven source artifacts; exact R50b already-built debug rlib
+  SHA-256 `728f2da41e326c06440f51b8c15687b003cc989420983faa86f1068933013ef1`
+  drove all under configured host. Actual PID3624114 log
+  `/tmp/native-r50-configured-actual.log` reports n0/1/3/5 ReleaseAll/Stop,
+  mixed mailbox/ticket/unrelated worker Stop15587/ReleaseAll5289, ordinary
+  configured42 vs legacy/smaller7, and same ColdOp retry113, exact reports.
+  Production source diff SHA-256
+  `73d870d60f7d26c5c3361a2234771398b7c7cb49737d0d77e5d421d70b22e5b9`
+  unchanged before/after, independently rechecked PID3625701. No new
+  native registry code necessary for this actual configured subset.
+  Durable native fixture integration follows separately; not arbitrary
+  native dynamic scope syntax, generic executor or complete async parity.
+- Actual combined full core/CLI/tooling: 1,040 passed, zero failed, eight
+  existing explicit ignored tests. All nine regression/strict Clippy/fmt
+  commands exit0 (PID3592582), including all167 actual bootstrap_bundle
+  tests. No production source modification after independent review and
+  provisional native host harness. Exact release Stage0 source bundle
+  1,028,552B SHA-256 `d4c0d8170da423ff15f37c89d7fd5f9bd0d6a8aa943ec9c2bf257521a654a6dc`
+  is byte-identical to official pre-host-change bundle. Actual freshly
+  compiled Stage0-built compiler 483,703B SHA-256
+  `44ec1b8fe398681dc0dc911bf437a1e36a70e98fbd5a01d2e745061beafcf8c6`
+  and actual generated Stage1 compiler 526,776B SHA-256
+  `aeacd37f7218250e26b225e9bc60a785323c9294bc1230d41840d376ae08fb7a`
+  validate and compare byte-identically to official pre-change artifacts,
+  no `.nk` production source change. Actual PID3592971 INVARIANCE_EXIT=0,
+  `/mnt/xubuntu-extra/natk-r50b-stage0-invariance-20261230` evidence.

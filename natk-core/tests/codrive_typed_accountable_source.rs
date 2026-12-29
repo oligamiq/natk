@@ -400,3 +400,40 @@ fn typed_accountable_source_exact_contract_and_alias_nominals() {
     exact(&a);
     assert_eq!(run(&a).0, Value::U64(84));
 }
+
+#[test]
+fn configured_typed_scope_source_capacity_refusal_and_same_cold_owner_retry() {
+    use natk_core::{TypedScopeCapacity, execute_with_codrive_typed_accountable_scope_configured};
+    let cap = TypedScopeCapacity {
+        owners: 3,
+        workers: 1,
+        scopes: 1,
+        offers: 0,
+    };
+    let check = r#"fn main()->u64{let mut p:TestPool=get_pool();match scope_open(&mut p,3){ScopeResult::Opened(s)=>{return finish_scope(s)+finish_pool(p)+42;},ScopeResult::Refused(e)=>{return finish_pool(p)+7;},}}"#;
+    let a = compile(&source(check)).unwrap();
+    let raw = load_bootstrap_artifact(a.wasm().to_vec()).unwrap();
+    for a in [&a, &raw] {
+        let (v, r) =
+            execute_with_codrive_typed_accountable_scope_configured(a, 2_000_000, cap).unwrap();
+        assert_eq!((v, r.workers_started), (Value::U64(42), 0));
+        let (v, r) = run(a);
+        assert_eq!((v, r.workers_started), (Value::U64(7), 0));
+        let smaller = TypedScopeCapacity { owners: 2, ..cap };
+        let (v, r) =
+            execute_with_codrive_typed_accountable_scope_configured(a, 2_000_000, smaller).unwrap();
+        assert_eq!((v, r.workers_started), (Value::U64(7), 0));
+    }
+    let retry = r#"fn main()->u64{let mut p:TestPool=get_pool();let mut s:TaskScope=get_scope(&mut p,3);let a:TestOp=get_op(&mut p,true,41);let first:TaskHandleU64=spawn_good(&mut s,a);let b:TestOp=get_op(&mut p,true,52);match task_spawn(&mut s,b){SpawnResult::Spawned(unexpected)=>{let v:u64=finish_task(&mut s,first,true,false);let w:u64=finish_task(&mut s,unexpected,true,false);return 10000+v+w+finish_scope(s)+finish_pool(p);},SpawnResult::Refused(residual)=>{let v:u64=finish_task(&mut s,first,true,false);let second:TaskHandleU64=spawn_good(&mut s,residual);let w:u64=finish_task(&mut s,second,true,false);return v+w+finish_scope(s)+finish_pool(p);},}}"#;
+    let a = compile(&source(retry)).unwrap();
+    let raw = load_bootstrap_artifact(a.wasm().to_vec()).unwrap();
+    for a in [&a, &raw] {
+        let (v, r) =
+            execute_with_codrive_typed_accountable_scope_configured(a, 3_000_000, cap).unwrap();
+        assert_eq!(v, Value::U64(113));
+        assert_eq!(
+            (r.workers_started, r.stop_requests, r.resumes, r.settled),
+            (2, 0, 2, 2)
+        );
+    }
+}

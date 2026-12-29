@@ -502,3 +502,142 @@ fn protected_typed_scope_source_exact_authority_role_owner_and_boundary_negative
         assert!(compile_with_modules(&source(MAIN), &registry).is_err());
     }
 }
+
+#[test]
+fn configured_typed_scope_source_actual_complete_members_and_parent_events() {
+    use natk_core::{
+        TypedScopeCapacity, execute_with_codrive_typed_accountable_parent_events_configured,
+    };
+    let capacity = TypedScopeCapacity {
+        owners: 6,
+        workers: 6,
+        scopes: 2,
+        offers: 1,
+    };
+    for n in [0, 1, 3, 5] {
+        let mut main = format!(
+            "async fn main()->u64{{let mut p:TestPool=get_pool();let mut s:TaskScope=get_scope(&mut p,{});",
+            n.max(1)
+        );
+        for i in 0..n {
+            main += &format!(
+                "let o{i}:TestOp=get_op(&mut p,true,{});let t{i}:TaskHandleU64=spawn_good(&mut s,o{i});",
+                i + 1
+            );
+        }
+        main += "let w:ScopeParentWait=await drive(s);let out:ReturnedScope=unpack(w);let mut returned:TaskScope=out.scope;";
+        for i in 0..n {
+            main += &format!("let v{i}:u64=finish_task(&mut returned,t{i},false,false);");
+        }
+        main += "return out.score+finish_scope(returned)+finish_pool(p)+7";
+        for i in 0..n {
+            main += &format!("+v{i}");
+        }
+        main += ";}";
+        let a = build(&main);
+        shape(&a, &vec![V::I64; n + 1]);
+        let raw = load_bootstrap_artifact(a.wasm().to_vec()).unwrap();
+        for a in [&a, &raw] {
+            for event in [ReleaseAll, Stop] {
+                let stopped = event == Stop && n != 0;
+                let count = n as u64;
+                let expected = 7 + if stopped {
+                    10000 + 1110 * count
+                } else {
+                    1010 * count + count * (count + 1) / 2
+                };
+                let (v, r) = execute_with_codrive_typed_accountable_parent_events_configured(
+                    a,
+                    5_000_000,
+                    capacity,
+                    [event],
+                )
+                .unwrap();
+                assert_eq!(v, Value::U64(expected), "n={n} event={event:?}");
+                assert_eq!(
+                    (
+                        r.workers_started,
+                        r.registrations,
+                        r.parent_stop_requests,
+                        r.parent_terminal_acks,
+                        r.stop_requests,
+                        r.resumes,
+                        r.settled,
+                        r.guest_start_returns,
+                        r.guest_resume_calls
+                    ),
+                    (
+                        count,
+                        u64::from(n != 0),
+                        u64::from(stopped),
+                        u64::from(stopped),
+                        if stopped { count } else { 0 },
+                        count,
+                        count,
+                        1,
+                        1
+                    ),
+                    "n={n} event={event:?}"
+                );
+            }
+            assert!(execute_with_codrive_typed_accountable_scope(a, 5_000_000).is_err());
+        }
+    }
+}
+
+#[test]
+fn configured_typed_scope_source_actual_mailbox_ticket_and_independent_worker() {
+    use natk_core::{
+        TypedScopeCapacity, execute_with_codrive_typed_accountable_parent_events_configured,
+    };
+    let main = r#"
+async fn main()->u64{
+ let mut p:TestPool=get_pool();let mut origin:TaskScope=get_scope(&mut p,2);let mut selected:TaskScope=get_scope(&mut p,5);
+ let outside_op:TestOp=get_op(&mut p,true,77);let outside:TaskHandleU64=spawn_good(&mut origin,outside_op);
+ let moving:TestOp=get_op(&mut p,true,12);let moving_task:TaskHandleU64=spawn_good(&mut origin,moving);
+ let offer:TransferOffer=consent(&mut selected,&origin,&moving_task);let receipt:TransferReceipt=send_good(&mut origin,moving_task,offer);
+ let one:TestOp=get_op(&mut p,true,20);let t1:TaskHandleU64=spawn_good(&mut selected,one);
+ let two:TestOp=get_op(&mut p,true,30);let t2:TaskHandleU64=spawn_good(&mut selected,two);
+ let three:TestOp=get_op(&mut p,true,40);let t3:TaskHandleU64=spawn_good(&mut selected,three);let ticket:JoinTicketU64=prepare_good(&mut selected,t3);
+ let ready:TestOp=get_op(&mut p,false,50);let t4:TaskHandleU64=spawn_good(&mut selected,ready);
+ let w:ScopeParentWait=await drive(selected);let out:ReturnedScope=unpack(w);let mut returned:TaskScope=out.scope;
+ let claimed:TaskHandleU64=claim_good(&mut returned,receipt);
+ let v0:u64=finish_task(&mut returned,claimed,false,false);let v1:u64=finish_task(&mut returned,t1,false,false);
+ let v2:u64=finish_task(&mut returned,t2,false,false);let v3:u64=finish_join(&mut returned,ticket,false,false);
+ let v4:u64=finish_task(&mut returned,t4,false,false);let separate:u64=finish_task(&mut origin,outside,true,false);
+ return out.score+v0+v1+v2+v3+v4+separate+finish_scope(returned)+finish_scope(origin)+finish_pool(p);
+}
+"#;
+    let a = build(main);
+    shape(&a, &[V::I64; 8]);
+    let raw = load_bootstrap_artifact(a.wasm().to_vec()).unwrap();
+    for a in [&a, &raw] {
+        for (event, expected, parent, stops) in [(Stop, 15587, 1, 4), (ReleaseAll, 5289, 0, 0)] {
+            let (v, r) = execute_with_codrive_typed_accountable_parent_events_configured(
+                a,
+                5_000_000,
+                TypedScopeCapacity {
+                    owners: 6,
+                    workers: 5,
+                    scopes: 2,
+                    offers: 1,
+                },
+                [event],
+            )
+            .unwrap();
+            assert_eq!(v, Value::U64(expected));
+            assert_eq!(
+                (
+                    r.workers_started,
+                    r.registrations,
+                    r.parent_stop_requests,
+                    r.parent_terminal_acks,
+                    r.stop_requests,
+                    r.resumes,
+                    r.settled
+                ),
+                (5, 1, parent, parent, stops, 5, 5)
+            );
+        }
+    }
+}

@@ -1,12 +1,12 @@
-//! Explicit fixed-two test capability. Scalar opaque handles, no guest
+//! Explicit bounded test capabilities. Scalar opaque handles, no guest
 //! linear memory, no ambient I/O. This adapter has no selection policy;
 //! ordinary source code chooses which actual completion to consume.
 use super::host_async::{MAX_PENDING_STAGES, RESUME_NAMES};
 use super::*;
 use crate::codrive::{
-    ColdOp, Completion, DeadlinePolicy, DeadlineWait, DriveError, DriveReport, Driver, OpWake,
-    ParentEvent, ParentWait, ParkedOp, ResumePermit, Step, TaskParentEvent, TaskSetParentEvent,
-    TaskWake, TestWake, WakeSet,
+    ColdOp, CompleteParentWait, Completion, DeadlinePolicy, DeadlineWait, DriveError, DriveReport,
+    Driver, OpWake, ParentEvent, ParentWait, ParkedOp, ResumePermit, Step, TaskParentEvent,
+    TaskSetParentEvent, TaskWake, TestWake, WakeSet,
 };
 use std::{
     collections::VecDeque,
@@ -41,12 +41,14 @@ const TASK_TEST_QUOTA: usize = 1;
 enum TaskAdmission {
     Single,
     CompleteSet2,
+    ConfiguredScope(usize),
 }
 impl TaskAdmission {
     fn quota(self) -> usize {
         match self {
             Self::Single => TASK_TEST_QUOTA,
             Self::CompleteSet2 => 2,
+            Self::ConfiguredScope(capacity) => capacity,
         }
     }
 }
@@ -162,6 +164,26 @@ pub(super) fn execute_with_typed_accountable_parent_events(
     events: impl IntoIterator<Item = TaskSetParentEvent>,
 ) -> Result<(Value, DriveReport), String> {
     accountable::typed_execute_parent(artifact, fuel, events.into_iter().collect())
+}
+pub(super) fn execute_with_typed_accountable_scope_configured(
+    artifact: &Artifact,
+    fuel: u64,
+    capacity: TypedScopeCapacity,
+) -> Result<(Value, DriveReport), String> {
+    accountable::typed_execute_configured(artifact, fuel, capacity, None)
+}
+pub(super) fn execute_with_typed_accountable_parent_events_configured(
+    artifact: &Artifact,
+    fuel: u64,
+    capacity: TypedScopeCapacity,
+    events: impl IntoIterator<Item = TaskSetParentEvent>,
+) -> Result<(Value, DriveReport), String> {
+    accountable::typed_execute_configured(
+        artifact,
+        fuel,
+        capacity,
+        Some(events.into_iter().collect()),
+    )
 }
 pub(super) const SCOPE_ABI: &str = "natk.codrive.task.scope.test.v1";
 pub(super) const SCOPE_PARENT_GRAPH_ABI: &str = "natk.codrive.task.scope.test.parent_graph.v1";
@@ -754,6 +776,68 @@ fn wait_with_task_set_parent_events(
     }
     result
 }
+// Explicit configured registered scope: no pair projection or bitmask.
+// The controller acts only on actual admitted members after registration.
+fn wait_with_complete_parent_events(
+    driver: &Driver,
+    children: &[&ParkedOp],
+    events: &mut VecDeque<TaskSetParentEvent>,
+    timeout: Duration,
+) -> Result<CompleteParentWait, DriveError> {
+    let mut keys = Vec::new();
+    keys.try_reserve_exact(children.len())
+        .map_err(|_| DriveError::Capacity)?;
+    keys.extend(children.iter().map(|op| op.interest_key()));
+    let scope = driver.open_complete_parent_scope(children)?;
+    let Some(event) = events.front().copied() else {
+        let result = driver.wait_complete_parent_timeout(children, &scope, timeout);
+        if result.is_err() {
+            let _ = driver.close_parent_scope(&scope);
+        }
+        return result;
+    };
+    let controller = driver.event_source();
+    let signal_key = scope.clone();
+    let mut registered = false;
+    let result = std::thread::scope(|s| {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let signal = s.spawn(move || {
+            if receiver.recv().is_ok() {
+                match event {
+                    TaskSetParentEvent::ReleaseAll => {
+                        for key in &keys {
+                            match controller.release(key) {
+                                Ok(())
+                                | Err(DriveError::AlreadyReleased | DriveError::NotReady) => {}
+                                Err(e) => return Err(e),
+                            }
+                        }
+                    }
+                    TaskSetParentEvent::Stop => match controller.request_parent_stop(&signal_key) {
+                        Ok(_) | Err(DriveError::StaleParentScope) => {}
+                        Err(e) => return Err(e),
+                    },
+                }
+            }
+            Ok::<(), DriveError>(())
+        });
+        let did_register = &mut registered;
+        let result =
+            driver.wait_complete_parent_timeout_notify(children, &scope, timeout, move || {
+                *did_register = true;
+                let _ = sender.send(());
+            });
+        signal.join().map_err(|_| DriveError::HostFailure)??;
+        result
+    });
+    if registered {
+        let _ = events.pop_front();
+    }
+    if result.is_err() {
+        let _ = driver.close_parent_scope(&scope);
+    }
+    result
+}
 fn wait_with_parent_events(
     driver: &Driver,
     left: &ParkedOp,
@@ -995,7 +1079,7 @@ struct State {
     opened: bool,
     live: bool,
     next: i64,
-    entries: [Option<(i64, Owned)>; 2],
+    entries: Vec<Option<(i64, Owned)>>,
     wakes: VecDeque<TestWake>,
     parent_events: VecDeque<ParentEvent>,
     deadline_wakes: VecDeque<TestWake>,
@@ -1013,12 +1097,19 @@ struct State {
 }
 impl State {
     fn new() -> Self {
+        Self::new_with_driver(Driver::new(), vec![None, None], TaskAdmission::Single)
+    }
+    fn new_with_driver(
+        driver: Driver,
+        entries: Vec<Option<(i64, Owned)>>,
+        task_admission: TaskAdmission,
+    ) -> Self {
         Self {
-            driver: Driver::new(),
+            driver,
             opened: false,
             live: false,
             next: 2,
-            entries: Default::default(),
+            entries,
             wakes: VecDeque::new(),
             parent_events: VecDeque::new(),
             deadline_wakes: VecDeque::new(),
@@ -1026,7 +1117,7 @@ impl State {
             task_wakes: VecDeque::new(),
             task_parent_events: VecDeque::new(),
             task_set_parent_events: VecDeque::new(),
-            task_admission: TaskAdmission::Single,
+            task_admission,
             stage_active: false,
             armed_owner: None,
             graph_stage: None,
@@ -1039,6 +1130,19 @@ impl State {
         let mut state = Self::new();
         state.task_admission = TaskAdmission::CompleteSet2;
         state
+    }
+    fn new_configured_scope(owners: usize, workers: usize) -> Result<Self, DriveError> {
+        let driver = Driver::with_capacity(workers)?;
+        let mut entries = Vec::new();
+        entries
+            .try_reserve_exact(owners)
+            .map_err(|_| DriveError::Capacity)?;
+        entries.resize_with(owners, || None);
+        Ok(Self::new_with_driver(
+            driver,
+            entries,
+            TaskAdmission::ConfiguredScope(owners),
+        ))
     }
     fn ensure_graph_frame_open(&self) -> Result<(), Error> {
         if self.graph_frame.is_some() {
@@ -1115,7 +1219,7 @@ impl State {
     }
     fn new_op(&mut self, p: i64, pending: i32, value: i64) -> Result<(i64, i64, i64), Error> {
         self.check_pool(p)?;
-        if self.logical_count() >= 2 {
+        if self.logical_count() >= self.entries.len() {
             return Ok((1, 1, p));
         }
         let op = match pending {
@@ -1438,7 +1542,7 @@ impl State {
     }
     fn task_test_create_failure(&mut self, p: i64) -> Result<(i64, i64, i64), Error> {
         self.check_pool(p)?;
-        if self.logical_count() >= 2 {
+        if self.logical_count() >= self.entries.len() {
             return Ok((1, 1, p));
         }
         Ok((

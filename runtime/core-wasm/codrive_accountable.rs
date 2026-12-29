@@ -1,7 +1,7 @@
 //! Private same-worker accountable provider fixture. Actual State owns
 //! every operation and Driver worker; this ledger owns its access policy.
-//! Separate explicit synchronous raw test ABI; no hidden cleanup,
-//! generic async join, or additional task capacity.
+//! Explicit bounded raw and typed test ABIs; no hidden guest memory or
+//! generic async join. Configured capacity is explicit typed-host authority.
 use super::*;
 #[path = "codrive_accountable_typed.rs"]
 mod typed;
@@ -15,14 +15,22 @@ pub(super) fn typed_execute(
     artifact: &Artifact,
     fuel: u64,
 ) -> Result<(Value, DriveReport), String> {
-    typed::execute(artifact, fuel, None)
+    typed::execute(artifact, fuel, None, None)
 }
 pub(super) fn typed_execute_parent(
     artifact: &Artifact,
     fuel: u64,
     events: VecDeque<TaskSetParentEvent>,
 ) -> Result<(Value, DriveReport), String> {
-    typed::execute(artifact, fuel, Some(events))
+    typed::execute(artifact, fuel, Some(events), None)
+}
+pub(super) fn typed_execute_configured(
+    artifact: &Artifact,
+    fuel: u64,
+    capacity: TypedScopeCapacity,
+    events: Option<VecDeque<TaskSetParentEvent>>,
+) -> Result<(Value, DriveReport), String> {
+    typed::execute(artifact, fuel, events, Some(capacity))
 }
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -88,17 +96,18 @@ struct FrozenMember {
 }
 struct ScopeFrame {
     scope: Scope,
-    members: [Option<FrozenMember>; 2],
+    members: Vec<Option<FrozenMember>>,
     args: Vec<wasmi::Val>,
 }
 
 struct AccountableTaskState {
     state: State,
     provider: u64,
-    scopes: [Option<Scope>; 2],
+    scopes: Vec<Option<Scope>>,
     // Membership is indexed by the actual stable entry slot. A member's
     // token tracks Task->Ticket and accepted transfer->claim transitions.
-    members: [Option<Member>; 2],
+    members: Vec<Option<Member>>,
+    configured: bool,
     next_scope: u64,
     graph_stage: Option<bool>, // false actual root, true actual resume
     scope_frame: Option<ScopeFrame>,
@@ -107,16 +116,48 @@ struct AccountableTaskState {
 
 impl AccountableTaskState {
     fn new() -> Result<Self, ScopeError> {
+        // Old raw and typed fixtures remain the fixed default2 provider.
+        Self::build(State::new_complete_task_set(), 2, 2, false)
+    }
+    fn new_configured(capacity: TypedScopeCapacity) -> Result<Self, ScopeError> {
+        let max = crate::codrive::MAX_CONFIGURED_DRIVER_CAPACITY;
+        if !(1..=max).contains(&capacity.owners)
+            || !(1..=max).contains(&capacity.workers)
+            || capacity.workers > capacity.owners
+            || !(1..=max).contains(&capacity.scopes)
+            || capacity.offers > max
+        {
+            return Err(ScopeError::Invalid);
+        }
+        let state = State::new_configured_scope(capacity.owners, capacity.workers)
+            .map_err(|_| ScopeError::Full)?;
+        Self::build(state, capacity.scopes, capacity.owners, true)
+    }
+    fn build(
+        state: State,
+        scope_slots: usize,
+        owner_slots: usize,
+        configured: bool,
+    ) -> Result<Self, ScopeError> {
+        let mut scopes = Vec::new();
+        scopes
+            .try_reserve_exact(scope_slots)
+            .map_err(|_| ScopeError::Full)?;
+        scopes.resize(scope_slots, None);
+        let mut members = Vec::new();
+        members
+            .try_reserve_exact(owner_slots)
+            .map_err(|_| ScopeError::Full)?;
+        members.resize(owner_slots, None);
         let provider = NEXT_PROVIDER
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| ScopeError::Exhausted)?;
         Ok(Self {
-            // Explicit existing quota-two test provider configuration.
-            // Legacy constructors and raw execution remain untouched.
-            state: State::new_complete_task_set(),
+            state,
             provider,
-            scopes: [None; 2],
-            members: [None; 2],
+            scopes,
+            members,
+            configured,
             next_scope: 1,
             graph_stage: None,
             scope_frame: None,
@@ -637,9 +678,13 @@ impl AccountableTaskState {
 impl AccountableTaskState {
     // Registry only: validate every actual task/ticket has its registered
     // unique membership, and freeze just the selected current scope.
-    fn frozen_members(&self, key: ScopeKey) -> Result<[Option<FrozenMember>; 2], ScopeError> {
+    fn frozen_members(&self, key: ScopeKey) -> Result<Vec<Option<FrozenMember>>, ScopeError> {
         let scope = self.scope(key)?;
-        let mut result = [None; 2];
+        let mut result = Vec::new();
+        result
+            .try_reserve_exact(self.members.len())
+            .map_err(|_| ScopeError::Full)?;
+        result.resize(self.members.len(), None);
         for (index, member) in self.members.iter().enumerate() {
             let actual = &self.state.entries[index];
             let Some(member) = member else {
@@ -735,78 +780,126 @@ impl AccountableTaskState {
         {
             return Err(invalid("scope frame/owner mismatch"));
         }
-        let members = frame.members;
-        // Stable actual registry-slot order. Only not-yet-confirmed actual
-        // parked operations enter the existing complete wait driver.
-        let mut unresolved = [None; 2];
-        let mut count = 0usize;
-        for (index, member) in members.iter().enumerate() {
+        // Stable actual registered member-slot order. Capture lanes do
+        // not define membership. Preallocate every transient host vector
+        // before waiting; no fallible allocation after a permit is issued.
+        let mut unresolved = Vec::new();
+        unresolved
+            .try_reserve_exact(frame.members.len())
+            .map_err(|_| raw_error(ScopeError::Full))?;
+        for (index, member) in frame.members.iter().enumerate() {
             if member.is_some() {
                 let op = self.member_operation(index);
                 if !op.ready() {
                     if op.parked().is_none() {
                         return Err(invalid("scope member missing actual parked worker"));
                     }
-                    unresolved[count] = Some(index);
-                    count += 1;
+                    unresolved.push(index);
                 }
             }
         }
-        let (reason, mut wake) = if let Some(first) = unresolved[0] {
-            // Split field borrows explicitly, never take/move a child
-            // out of the accountable ledger merely to wait for it.
+        let mut permits = Vec::new();
+        permits
+            .try_reserve_exact(unresolved.len())
+            .map_err(|_| raw_error(ScopeError::Full))?;
+        let mut reason = 0;
+        if !unresolved.is_empty() {
             let entries = &self.state.entries;
             let op_at = |index: usize| match &entries[index] {
                 Some((_, Owned::Task(op))) => op,
                 Some((_, Owned::JoinTicket(ticket))) => &ticket.operation,
                 _ => unreachable!("validated frozen member"),
             };
-            let left = op_at(first).parked().expect("validated pending member");
-            let right = unresolved[1].map(|i| op_at(i).parked().expect("validated pending member"));
-            match wait_with_task_set_parent_events(
-                &self.state.driver,
-                left,
-                right,
-                &mut self.parent_events,
-                timeout,
-                0,
-            )
-            .map_err(host_error)?
-            {
-                ParentWait::Observed(w) => (0, Some(w)),
-                ParentWait::ParentStopped(w) => (1, Some(w)),
-                ParentWait::TimedOut => {
-                    return Err(invalid(
-                        "accountable scope watchdog expired with live owners",
-                    ));
+            if self.configured {
+                let mut children = Vec::new();
+                children
+                    .try_reserve_exact(unresolved.len())
+                    .map_err(|_| raw_error(ScopeError::Full))?;
+                children.extend(
+                    unresolved
+                        .iter()
+                        .map(|&i| op_at(i).parked().expect("validated pending member")),
+                );
+                let mut wake = match wait_with_complete_parent_events(
+                    &self.state.driver,
+                    &children,
+                    &mut self.parent_events,
+                    timeout,
+                )
+                .map_err(host_error)?
+                {
+                    CompleteParentWait::Observed(w) => w,
+                    CompleteParentWait::ParentStopped(w) => {
+                        reason = 1;
+                        w
+                    }
+                    CompleteParentWait::TimedOut => {
+                        return Err(invalid(
+                            "accountable scope watchdog expired with live owners",
+                        ));
+                    }
+                };
+                if wake.len() != unresolved.len() {
+                    return Err(invalid("scope wait invalid full permit set"));
+                }
+                for ordinal in 0..unresolved.len() {
+                    permits.push(
+                        wake.take(ordinal)
+                            .ok_or_else(|| invalid("scope wait missing actual permit"))?,
+                    );
+                }
+            } else {
+                // The old default2 capability retains its actual legacy
+                // one/two-member driver protocols and report semantics.
+                if unresolved.len() > 2 {
+                    return Err(invalid("legacy scope member bound exceeded"));
+                }
+                let left = op_at(unresolved[0])
+                    .parked()
+                    .expect("validated pending member");
+                let right = unresolved
+                    .get(1)
+                    .map(|&i| op_at(i).parked().expect("validated pending member"));
+                let mut wake = match wait_with_task_set_parent_events(
+                    &self.state.driver,
+                    left,
+                    right,
+                    &mut self.parent_events,
+                    timeout,
+                    0,
+                )
+                .map_err(host_error)?
+                {
+                    ParentWait::Observed(w) => w,
+                    ParentWait::ParentStopped(w) => {
+                        reason = 1;
+                        w
+                    }
+                    ParentWait::TimedOut => {
+                        return Err(invalid(
+                            "accountable scope watchdog expired with live owners",
+                        ));
+                    }
+                };
+                if wake.mask() != if unresolved.len() == 1 { 1 } else { 3 } {
+                    return Err(invalid("scope wait invalid full permit set"));
+                }
+                permits.push(
+                    wake.take_left()
+                        .ok_or_else(|| invalid("scope wait missing first permit"))?,
+                );
+                if unresolved.len() == 2 {
+                    permits.push(
+                        wake.take_right()
+                            .ok_or_else(|| invalid("scope wait missing second permit"))?,
+                    );
                 }
             }
-        } else {
-            (0, None)
-        };
-        if let Some(wake) = wake.as_mut() {
-            if wake.mask() != if count == 1 { 1 } else { 3 } {
-                return Err(invalid("scope wait invalid full permit set"));
-            }
-            let first = wake
-                .take_left()
-                .ok_or_else(|| invalid("scope wait missing first permit"))?;
-            let second = if count == 2 {
-                Some(
-                    wake.take_right()
-                        .ok_or_else(|| invalid("scope wait missing second permit"))?,
-                )
-            } else {
-                None
-            };
-            // All actual permits now present; install together into the
-            // original owned operations. Task/receipt/ticket unchanged.
-            self.member_operation_mut(unresolved[0].expect("first real member"))
-                .permit(Some(first));
-            if let Some(second) = second {
-                self.member_operation_mut(unresolved[1].expect("second real member"))
-                    .permit(Some(second));
-            }
+        }
+        // Every actual owner remains in the registry. Install the entire
+        // validated permit vector together, not during partial observation.
+        for (index, permit) in unresolved.into_iter().zip(permits) {
+            self.member_operation_mut(index).permit(Some(permit));
         }
         // Accepted external parent cancellation closes *admission*,
         // not ownership. Revoked incoming offer is only a reservation.
@@ -1578,7 +1671,7 @@ mod tests {
         s.parent_events.push_back(TaskSetParentEvent::Stop);
         let raw = mark(&mut s, a, &[wasmi::Val::I64(77)]);
         assert_eq!(s.close_scope(a), Err(ScopeError::Frozen));
-        let before = s.members;
+        let before = s.members.clone();
         let (args, reason) = s.drive_scope_after_return(raw, WATCHDOG).unwrap();
         assert_eq!(reason, 1);
         assert!(
@@ -1662,7 +1755,7 @@ mod tests {
         assert_eq!(s.scope(a).unwrap().accepted, Some(inbound));
         assert!(!s.scope(a).unwrap().closing);
         assert_eq!(s.state.driver.report().stop_requests, 0);
-        let before = s.members;
+        let before = s.members.clone();
         // Only the private handoff may retry this abnormal timeout; the
         // raw production runner reports error, not normal continuation.
         s.parent_events.push_back(TaskSetParentEvent::Stop);
