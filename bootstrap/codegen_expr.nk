@@ -4,6 +4,9 @@
 use std::io::input::Input;
 use alloc::words::Block;
 use alloc::words::Status;
+use alloc::words::Word;
+use alloc::words::get;
+use alloc::words::set;
 use alloc::words::length;
 use alloc::words::push;
 use alloc::words::truncate;
@@ -13,6 +16,8 @@ use bootstrap::lexer_input::next;
 use bootstrap::parser::ExprNode;
 use bootstrap::parser::Parse;
 use bootstrap::parser::expression;
+use bootstrap::parser::finite_arm;
+use bootstrap::parser::finite_pattern;
 use bootstrap::parser::token_span;
 use bootstrap::parser::symbol;
 use bootstrap::syntax::Parsed;
@@ -31,6 +36,9 @@ use bootstrap::semantic::string_value;
 use bootstrap::type_checker::known_span;
 use bootstrap::type_checker::typed;
 use bootstrap::type_checker::typed_span;
+use bootstrap::type_checker::finite_input;
+use bootstrap::type_checker::FiniteBounds;
+use bootstrap::type_checker::finite_bounds;
 use bootstrap::type_checker::scope;
 use bootstrap::type_checker::comparison;
 use bootstrap::type_checker::short;
@@ -72,6 +80,10 @@ use bootstrap::ownership::use_product_field;
 use bootstrap::ownership::borrow_local;
 use bootstrap::ownership::restore_local;
 use bootstrap::ownership::no_live_owned;
+use bootstrap::ownership::append_frame;
+use bootstrap::ownership::restore_frame;
+use bootstrap::ownership::join_frame;
+use bootstrap::ownership::update_frame;
 use bootstrap::wasm_writer::byte;
 use bootstrap::wasm_writer::uleb;
 use bootstrap::emitter::local_get;
@@ -488,8 +500,247 @@ fn emit_expr_inflight(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&
     }
     return emit_expr_raw(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n,ty,ordinary,inflight);
 }
+// Temporary planning data is stored in the compiler caller's explicit
+// code Block. It is removed before the actual guest instructions leave
+// this function. No run-time lookup/emulated stack or Unicode opcode.
+#[copy]
+struct FinitePlan{code:u64,active:u64,constants:u64,segments:u64,count:u64}
+fn bad_plan()->FinitePlan{return FinitePlan{code:1,active:0,constants:0,segments:0,count:0};}
+fn fm_get(out:&Block,at:u64)->u64{match get(&out,at){Word::Ok(v)=>{return v;},Word::Err(e)=>{return missing();},}}
+fn fm_put(out:&mut Block,v:u64)->bool{match push(&mut out,v){Status::Ok=>{return true;},Status::Err(e)=>{return false;},}}
+fn fm_set(out:&mut Block,at:u64,v:u64)->bool{match set(&mut out,at,v){Status::Ok=>{return true;},Status::Err(e)=>{return false;},}}
+fn fm_cut(out:&mut Block,n:u64)->bool{match truncate(&mut out,n){Status::Ok=>{return true;},Status::Err(e)=>{return false;},}}
+fn fm_event_swap(out:&mut Block,base:u64,a:u64,b:u64)->bool{
+    let x:u64=base+a*2;let y:u64=base+b*2;
+    let av:u64=fm_get(&out,x);let ak:u64=fm_get(&out,x+1);
+    let bv:u64=fm_get(&out,y);let bk:u64=fm_get(&out,y+1);
+    return fm_set(&mut out,x,bv)&&fm_set(&mut out,x+1,bk)&&fm_set(&mut out,y,av)&&fm_set(&mut out,y+1,ak);
+}
+fn fm_event_sift(out:&mut Block,base:u64,root:u64,count:u64)->bool{
+    let mut row:u64=root;
+    while count>=2&&row<=(count-2)/2{
+        let mut child:u64=row*2+1;
+        if child+1<count&&fm_get(&out,base+child*2)<fm_get(&out,base+(child+1)*2){child=child+1;}
+        if fm_get(&out,base+row*2)>=fm_get(&out,base+child*2){return true;}
+        if !fm_event_swap(&mut out,base,row,child){return false;}
+        row=child;
+    }
+    return true;
+}
+fn fm_event_sort(out:&mut Block,base:u64,count:u64)->bool{
+    let mut i:u64=count/2;
+    while i>0{i=i-1;if !fm_event_sift(&mut out,base,i,count){return false;}}
+    let mut end:u64=count;
+    while end>1{
+        end=end-1;
+        if !fm_event_swap(&mut out,base,0,end)||!fm_event_sift(&mut out,base,0,end){return false;}
+    }
+    return true;
+}
+fn fm_plan(s:&Input,n:ExprNode,input:u64,out:&mut Block)->FinitePlan{
+    let base:u64=length(&out);let mut count:u64=0;
+    let mut maximum:u64=missing();if input==2{maximum=1;}
+    let mut at:u64=n.right_start;let mut i:u64=0;
+    while i<n.arity{
+        match finite_arm(&s,at,n.right_end){
+            Parse::Ok(arm)=>{
+                let mut p_at:u64=arm.left_start;let mut j:u64=0;
+                while j<arm.arity{
+                    match finite_pattern(&s,p_at,arm.left_end){
+                        Parse::Ok(p)=>{
+                            let bound:FiniteBounds=finite_bounds(&s,p);
+                            if bound.code!=0||bound.ty!=0&&bound.ty!=input{return bad_plan();}
+                            let first:u64=bound.first;let mut last:u64=bound.last;
+                            if bound.ty==0{last=maximum;}
+                            if first>last||last>maximum{return bad_plan();}
+                            if !fm_put(&mut out,first)||!fm_put(&mut out,i*2+1){return bad_plan();}
+                            count=count+1;
+                            // The full-domain end has no representable
+                            // successor for u64. No end event is needed.
+                            if last<maximum{
+                                if !fm_put(&mut out,last+1)||!fm_put(&mut out,i*2){return bad_plan();}
+                                count=count+1;
+                            }
+                            p_at=token_span(next(&s,p.end)).end;
+                        },
+                        Parse::Err(e)=>{return bad_plan();},
+                    }
+                    j=j+1;
+                }
+                at=token_span(next(&s,arm.end)).end;
+            },
+            Parse::Err(e)=>{return bad_plan();},
+        }
+        i=i+1;
+    }
+    if count==0||!fm_event_sort(&mut out,base,count)||fm_get(&out,base)!=0{return bad_plan();}
+    let active:u64=length(&out);
+    i=0;while i<n.arity{if !fm_put(&mut out,0){return bad_plan();}i=i+1;}
+    let constants:u64=length(&out);
+    at=n.right_start;i=0;
+    while i<n.arity{
+        match finite_arm(&s,at,n.right_end){
+            Parse::Ok(arm)=>{
+                match grouped_expression(&s,arm.right_start,arm.right_end){
+                    Parse::Ok(body)=>{
+                        let val:ScalarConstant=closed_scalar(&s,body);
+                        if !fm_put(&mut out,val.ty)||!fm_put(&mut out,val.value){return bad_plan();}
+                    },
+                    Parse::Err(e)=>{return bad_plan();},
+                }
+                at=token_span(next(&s,arm.end)).end;
+            },
+            Parse::Err(e)=>{return bad_plan();},
+        }
+        i=i+1;
+    }
+    let segments:u64=length(&out);let mut total:u64=0;let mut last_arm:u64=missing();i=0;
+    while i<count{
+        let boundary:u64=fm_get(&out,base+i*2);
+        // Every event at the boundary is applied before deciding the next
+        // output. Each alternative contributes its own count; the low bit
+        // records whether an arm is actually reachable anywhere.
+        while i<count&&fm_get(&out,base+i*2)==boundary{
+            let event:u64=fm_get(&out,base+i*2+1);let row:u64=active+(event>>1);
+            let old:u64=fm_get(&out,row);
+            if (event&1)==1{if !fm_set(&mut out,row,old+2){return bad_plan();}}
+            else {if old<2||!fm_set(&mut out,row,old-2){return bad_plan();}}
+            i=i+1;
+        }
+        let mut winner:u64=0;
+        while winner<n.arity&&fm_get(&out,active+winner)<2{winner=winner+1;}
+        if winner==n.arity{return bad_plan();}
+        let flags:u64=fm_get(&out,active+winner);
+        if !fm_set(&mut out,active+winner,flags|1){return bad_plan();}
+        if winner!=last_arm{
+            if !fm_put(&mut out,boundary)||!fm_put(&mut out,winner){return bad_plan();}
+            total=total+1;last_arm=winner;
+        }
+    }
+    return FinitePlan{code:0,active:active,constants:constants,segments:segments,count:total};
+}
+fn fm_direct_count(out:&mut Block,plan:FinitePlan,ty:u64)->u64{
+    if ty!=1&&ty!=2{return 0;}
+    let mut i:u64=0;
+    while i<plan.count{
+        let arm:u64=fm_get(&out,plan.segments+i*2+1);
+        if fm_get(&out,plan.constants+arm*2)!=ty{return 0;}
+        i=i+1;
+    }
+    // All reachable branch outcomes are closed scalar values. Quotient
+    // adjacent equal outcomes, not merely equal textual arm labels.
+    let mut count:u64=0;let mut last:u64=0;i=0;
+    while i<plan.count{
+        let at:u64=fm_get(&out,plan.segments+i*2);let arm:u64=fm_get(&out,plan.segments+i*2+1);
+        let value:u64=fm_get(&out,plan.constants+arm*2+1);
+        if count==0||value!=last{
+            if !fm_set(&mut out,plan.segments+count*2,at)||!fm_set(&mut out,plan.segments+count*2+1,arm){return missing();}
+            count=count+1;last=value;
+        }
+        i=i+1;
+    }
+    return count;
+}
+fn fm_dispatch(out:&mut Block,local:u64,input:u64,plan:FinitePlan,lo:u64,hi:u64,direct:u64)->bool{
+    if hi-lo==1{
+        let arm:u64=fm_get(&out,plan.segments+lo*2+1);
+        if direct==0{return i64_const(&mut out,arm);}
+        let value:u64=fm_get(&out,plan.constants+arm*2+1);
+        if direct==2{return i32_const(&mut out,value);}
+        return i64_const(&mut out,value);
+    }
+    let mid:u64=lo+(hi-lo)/2;let split:u64=fm_get(&out,plan.segments+mid*2);
+    if !local_get(&mut out,local){return false;}
+    if input==2{if split!=1||!byte(&mut out,69){return false;}}
+    else {if !i64_const(&mut out,split)||!byte(&mut out,84){return false;}}
+    let mut wasm_ty:u64=126;if direct==2{wasm_ty=127;}
+    if !byte(&mut out,4)||!byte(&mut out,wasm_ty){return false;}
+    return fm_dispatch(&mut out,local,input,plan,lo,mid,direct)&&byte(&mut out,5)&&fm_dispatch(&mut out,local,input,plan,mid,hi,direct)&&byte(&mut out,11);
+}
+fn fm_compact(out:&mut Block,scratch:u64,first:u64)->bool{
+    let end:u64=length(&out);let mut i:u64=0;
+    while first+i<end{
+        let value:u64=fm_get(&out,first+i);if !fm_set(&mut out,scratch+i,value){return false;}i=i+1;
+    }
+    return fm_cut(&mut out,scratch+i);
+}
+fn emit_finite(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,decls:&mut Block,out:&mut Block,owner:u64,base:u64,start:u64,n:ExprNode,ty:u64,ordinary:bool,inflight:bool)->bool{
+    let check:CheckResult=finite_input(&s,&symbols,&layout,&sigs,&locals,owner,n);
+    if check.code!=0{return false;}
+    let input:u64=check.value;
+    let mut known:ScalarConstant=constant_unknown();
+    if ordinary{known=ordinary_known_scalar_span(&s,&symbols,&layout,&sigs,&locals,owner,n.left_start,n.left_end);}
+    else{
+        match grouped_expression(&s,n.left_start,n.left_end){
+            Parse::Ok(value)=>{known=known_scalar(&s,&locals,value);},
+            Parse::Err(e)=>{return false;},
+        }
+    }
+    if !emit_span_inflight(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n.left_start,n.left_end,input,ordinary,inflight){return false;}
+    let local:u64=fresh(&layout,&mut decls,base,start,input);
+    if local==missing()||!store(&layout,&mut out,local,input){return false;}
+    let scratch:u64=length(&out);
+    let plan:FinitePlan=fm_plan(&s,n,input,&mut out);
+    if plan.code!=0{return false;}
+    let mut chosen:u64=missing();
+    if known.ty==input{
+        let mut i:u64=0;
+        while i<plan.count&&fm_get(&out,plan.segments+i*2)<=known.value{
+            chosen=fm_get(&out,plan.segments+i*2+1);i=i+1;
+        }
+    }
+    let mut direct:u64=0;
+    let mut count:u64=plan.count;
+    if chosen==missing(){
+        let merged:u64=fm_direct_count(&mut out,plan,ty);
+        if merged==missing(){return false;}
+        if merged!=0{direct=ty;count=merged;}
+    }
+    let entry:OwnerResult=append_frame(&locals,&mut out);if entry.code!=0{return false;}
+    let joined:OwnerResult=append_frame(&locals,&mut out);if joined.code!=0{return false;}
+    let first:u64=length(&out);
+    let mut at:u64=n.right_start;let mut i:u64=0;let mut has_join:bool=false;
+    let mut decision:u64=missing();let mut result:u64=missing();
+    let general:bool=chosen==missing()&&direct==0;
+    if general{
+        decision=fresh(&layout,&mut decls,base,start,1);result=fresh(&layout,&mut decls,base,start,ty);
+        if decision==missing()||result==missing()||!fm_dispatch(&mut out,local,input,plan,0,count,0)||!local_set(&mut out,decision)||!byte(&mut out,2)||!byte(&mut out,64){return false;}
+    }
+    while i<n.arity{
+        if restore_frame(&mut locals,&out,entry.value).code!=0{return false;}
+        match finite_arm(&s,at,n.right_end){
+            Parse::Ok(arm)=>{
+                let before:u64=length(&out);
+                if general{
+                    if !local_get(&mut out,decision)||!i64_const(&mut out,i)||!byte(&mut out,81)||!byte(&mut out,4)||!byte(&mut out,64){return false;}
+                }
+                if !emit_span_inflight(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,arm.right_start,arm.right_end,ty,ordinary,inflight){return false;}
+                if general{
+                    if !store(&layout,&mut out,result,ty)||!byte(&mut out,12)||!uleb(&mut out,1)||!byte(&mut out,11){return false;}
+                }
+                let reachable:bool=i==chosen||(general&&(fm_get(&out,plan.active+i)&1)==1);
+                if reachable{
+                    if has_join{if join_frame(&locals,&out,joined.value).code!=0{return false;}}
+                    else{if update_frame(&locals,&mut out,joined.value).code!=0{return false;}has_join=true;}
+                }else{if !fm_cut(&mut out,before){return false;}}
+                at=token_span(next(&s,arm.end)).end;
+            },
+            Parse::Err(e)=>{return false;},
+        }
+        i=i+1;
+    }
+    if direct!=0{
+        if restore_frame(&mut locals,&out,entry.value).code!=0||!fm_dispatch(&mut out,local,input,plan,0,count,direct){return false;}
+    }else{
+        if !has_join||restore_frame(&mut locals,&out,joined.value).code!=0{return false;}
+        if general&&(!byte(&mut out,11)||!load(&layout,&mut out,result,ty)){return false;}
+    }
+    return fm_compact(&mut out,scratch,first);
+}
+
 fn emit_expr_raw(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,decls:&mut Block,out:&mut Block,owner:u64,base:u64,start:u64,n:ExprNode,ty:u64,ordinary:bool,inflight:bool)->bool{
     let sc:u64=scope(&sigs,owner);
+    if n.kind==14{return emit_finite(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n,ty,ordinary,inflight);}
     if n.kind==1{return i64_const(&mut out,number_value(&s,n.start,n.end).value);}
     if n.kind==2{
         let v:TextValue=string_value(&s,n.start,n.end);

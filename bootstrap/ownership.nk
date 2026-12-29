@@ -368,8 +368,7 @@ pub fn reset_snapshots(state:&mut Block)->OwnerResult{
     if !write(&mut state,0,1){return bad(11,0,0);}
     return ok(0);
 }
-pub fn restore_snapshot(b:&mut Block,state:&Block,offset:u64)->OwnerResult{
-    let count:u64=snapshot_count(&state,offset);
+fn restore_rows(b:&mut Block,state:&Block,offset:u64,count:u64)->OwnerResult{
     if count==missing()||count>local_count(&b){return bad(9,0,0);}
     let mut check:u64=0;
     while check<count{
@@ -391,8 +390,10 @@ pub fn restore_snapshot(b:&mut Block,state:&Block,offset:u64)->OwnerResult{
     }
     return ok(0);
 }
-pub fn join_snapshot(b:&Block,state:&Block,offset:u64)->OwnerResult{
-    let count:u64=snapshot_count(&state,offset);
+pub fn restore_snapshot(b:&mut Block,state:&Block,offset:u64)->OwnerResult{
+    let count:u64=snapshot_count(&state,offset);return restore_rows(&mut b,&state,offset,count);
+}
+fn join_rows(b:&Block,state:&Block,offset:u64,count:u64)->OwnerResult{
     if count==missing()||count>local_count(&b){return bad(9,0,0);}
     let mut row:u64=0;
     while row<local_count(&b){
@@ -413,6 +414,53 @@ pub fn join_snapshot(b:&Block,state:&Block,offset:u64)->OwnerResult{
         row=row+1;
     }
     return ok(0);
+}
+
+pub fn join_snapshot(b:&Block,state:&Block,offset:u64)->OwnerResult{
+    let count:u64=snapshot_count(&state,offset);return join_rows(&b,&state,offset,count);
+}
+// Isolated expression lowering embeds two checked owner frames in its
+// explicit temporary scratch range. These share the same row validation
+// and join rules as ordinary statement snapshots, not a guest stack.
+fn frame_rows(state:&Block,offset:u64)->u64{
+    let len:u64=length(&state);
+    if offset>=len{return missing();}
+    let n:u64=read(&state,offset);
+    if n>(len-offset-1)/11{return missing();}
+    return n;
+}
+pub fn append_frame(b:&Block,state:&mut Block)->OwnerResult{
+    if length(&b)%11!=0{return bad(1,0,0);}
+    let count:u64=local_count(&b);let offset:u64=length(&state);
+    let mut row:u64=0;
+    while row<count{
+        let st:u64=local_state(&b,row);
+        if st!=0&&!valid_owner_row(local_owner_flags(&b,row),st,local_mode(&b,row)){return row_error(&b,row,1);}
+        row=row+1;
+    }
+    if !put(&mut state,count){return bad(11,0,0);}
+    let mut i:u64=0;
+    while i<count*11{if !put(&mut state,read(&b,i)){return bad(11,0,0);}i=i+1;}
+    return ok(offset);
+}
+pub fn restore_frame(b:&mut Block,state:&Block,offset:u64)->OwnerResult{
+    let count:u64=frame_rows(&state,offset);return restore_rows(&mut b,&state,offset,count);
+}
+pub fn join_frame(b:&Block,state:&Block,offset:u64)->OwnerResult{
+    let count:u64=frame_rows(&state,offset);return join_rows(&b,&state,offset,count);
+}
+pub fn update_frame(b:&Block,state:&mut Block,offset:u64)->OwnerResult{
+    let count:u64=frame_rows(&state,offset);
+    if count==missing()||count!=local_count(&b){return bad(9,0,0);}
+    let mut row:u64=0;
+    while row<count{
+        let st:u64=local_state(&b,row);
+        if st!=0&&!valid_owner_row(local_owner_flags(&b,row),st,local_mode(&b,row)){return row_error(&b,row,1);}
+        row=row+1;
+    }
+    let mut i:u64=0;
+    while i<count*11{if !write(&mut state,offset+1+i,read(&b,i)){return bad(11,0,0);}i=i+1;}
+    return ok(offset);
 }
 
 // Compiler-only detached lexical caller frame. The snapshot explicitly

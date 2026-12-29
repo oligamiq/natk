@@ -51,6 +51,7 @@ fn natk_file_lexer_matches_actual_stage0_on_entire_independent_sources() {
         "let one=12.34e-2;let two=0x1.fp+3;let s=\"竹\\n\"; // more\nstruct S {x:u64}\n".repeat(12),
         include_str!("../../bootstrap/lexer.nk").to_owned(),
         "let 日本語=1;　let αβ=日本語;let café=αβ;".to_owned(),
+        "return match c{0x41..=0x5a|0x5f=>1,_=>0};".to_owned(),
         String::new(),
     ]{
         let expected=oracle(&source);

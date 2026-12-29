@@ -117,6 +117,7 @@ pub fn next(s:str16,offset:u64)->Token {
         }
         return Token::Error(span(start,len));
     }
+    if at+2<len&&b==46&&s[at+1]==46&&s[at+2]==61{return Token::Symbol(span(start,at+3));}
     if at+1<len && pair(b,s[at+1]) {return Token::Symbol(span(start,at+2));}
     if single(b) {return Token::Symbol(span(start,at+1));}
     return Token::Error(span(start,at+1));

@@ -52,6 +52,8 @@ fn natk_pratt_parser_matches_stage0_expression_ast_shapes() {
         "日本語+αβ",
         "\"竹\"",
         "f()",
+        "match c { 0x41..=0x5a | 0x5f => 1, _ => 0 }",
+        "match c { true => 42, false => 0, }",
     ] {
         let text = format!("{source};");
         let parsed = parse(&text).unwrap();
@@ -70,7 +72,16 @@ fn natk_pratt_parser_matches_stage0_expression_ast_shapes() {
 fn malformed_expression_returns_source_error_not_success() {
     let art = artifact();
     for source in [
-        "1+", "(2*3", "f(1,,2)", "x[ ]", "Pair{x:}", "a b", "x.", "R::",
+        "1+",
+        "(2*3",
+        "f(1,,2)",
+        "x[ ]",
+        "Pair{x:}",
+        "a b",
+        "x.",
+        "R::",
+        "match c { 1..=> 0, _=>1 }",
+        "match c { 1 | => 0 }",
     ] {
         assert_eq!(
             execute_with_input(&art, 1_000_000, source.as_bytes().to_vec()).unwrap(),

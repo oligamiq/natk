@@ -42,6 +42,7 @@ pub fn symbol(s:&Input,t:Token)->u64{
         Token::Symbol(p)=>{
             let a:u64=byte(&s,p.start);
             if p.end-p.start==2{return a|(byte(&s,p.start+1)<<8);}
+            if p.end-p.start==3{return a|(byte(&s,p.start+1)<<8)|(byte(&s,p.start+2)<<16);}
             return a;
         },
         Token::End(p)=>{return 0;},
@@ -130,6 +131,79 @@ fn struct_literal(s:&Input,name:Span,open:Span,limit:u64)->Parse{
     }
     return Parse::Err(span(at,at));
 }
+// Ordinary finite pattern/arm nodes use borrowed child spans just like
+// the existing expression AST. No Unicode interpretation occurs here.
+pub fn finite_pattern(s:&Input,at:u64,limit:u64)->Parse{
+    let t:Token=next(&s,at);let p:Span=token_span(t);
+    if p.start>=limit||p.end>limit{return Parse::Err(p);}
+    if keyword(&s,t,"true"){return Parse::Ok(leaf(17,1,p));}
+    if keyword(&s,t,"false"){return Parse::Ok(leaf(17,0,p));}
+    if identity(t)&&same(&s,p,"_"){return Parse::Ok(leaf(18,0,p));}
+    match t{
+        Token::Number(q)=>{
+            let op:Token=next(&s,q.end);let k:Span=token_span(op);
+            if symbol(&s,op)!=4009518{return Parse::Ok(node(16,0,q.start,q.end,q.start,q.end,q.start,q.end,1,0,0));}
+            let upper:Token=next(&s,k.end);let r:Span=token_span(upper);
+            if r.end>limit{return Parse::Err(r);}
+            match upper{
+                Token::Number(z)=>{return Parse::Ok(node(16,0,q.start,z.end,q.start,q.end,z.start,z.end,2,0,0));},
+                Token::End(z)=>{return Parse::Err(z);},Token::Identifier(z)=>{return Parse::Err(z);},
+                Token::Keyword(z)=>{return Parse::Err(z);},Token::String(z)=>{return Parse::Err(z);},
+                Token::Symbol(z)=>{return Parse::Err(z);},Token::Error(z)=>{return Parse::Err(z);},
+            }
+        },
+        Token::End(q)=>{return Parse::Err(q);},Token::Identifier(q)=>{return Parse::Err(q);},
+        Token::Keyword(q)=>{return Parse::Err(q);},Token::String(q)=>{return Parse::Err(q);},
+        Token::Symbol(q)=>{return Parse::Err(q);},Token::Error(q)=>{return Parse::Err(q);},
+    }
+}
+pub fn finite_arm(s:&Input,at:u64,limit:u64)->Parse{
+    let mut cur:u64=at;let mut first:u64=at;let mut count:u64=0;let mut hash:u64=0;
+    while cur<limit{
+        match finite_pattern(&s,cur,limit){
+            Parse::Ok(p)=>{
+                if count==0{first=p.start;}
+                count=count+1;hash=rot(hash,7)^p.hash;
+                let sep:Token=next(&s,p.end);let sp:Span=token_span(sep);
+                if sp.end>limit{return Parse::Err(sp);}
+                if symbol(&s,sep)==124{cur=sp.end;continue;}
+                if symbol(&s,sep)!=15933{return Parse::Err(sp);}
+                match expression(&s,sp.end,1,limit){
+                    Parse::Ok(body)=>{return Parse::Ok(node(15,0,first,body.end,first,p.end,body.start,body.end,count,hash,body.hash));},
+                    Parse::Err(e)=>{return Parse::Err(e);},
+                }
+            },
+            Parse::Err(e)=>{return Parse::Err(e);},
+        }
+    }
+    return Parse::Err(span(cur,cur));
+}
+fn finite_match(s:&Input,start:Span,limit:u64)->Parse{
+    let mut value:ExprNode=empty();
+    match expression(&s,start.end,1,limit){
+        Parse::Ok(n)=>{value=n;},Parse::Err(e)=>{return Parse::Err(e);},
+    }
+    let open:Token=next(&s,value.end);let o:Span=token_span(open);
+    if symbol(&s,open)!=123||o.end>limit{return Parse::Err(o);}
+    let mut at:u64=o.end;let mut count:u64=0;let mut hash:u64=0;
+    while at<limit{
+        let t:Token=next(&s,at);let p:Span=token_span(t);
+        if p.end>limit{return Parse::Err(p);}
+        if symbol(&s,t)==125&&count>0{return Parse::Ok(node(14,0,start.start,p.end,value.start,value.end,o.end,p.start,count,value.hash,hash));}
+        match finite_arm(&s,at,limit){
+            Parse::Ok(arm)=>{
+                count=count+1;hash=rot(hash,7)^arm.hash;
+                let sep:Token=next(&s,arm.end);let q:Span=token_span(sep);
+                if q.end>limit{return Parse::Err(q);}
+                if symbol(&s,sep)==125{return Parse::Ok(node(14,0,start.start,q.end,value.start,value.end,o.end,q.start,count,value.hash,hash));}
+                if symbol(&s,sep)!=44{return Parse::Err(q);}
+                at=q.end;
+            },
+            Parse::Err(e)=>{return Parse::Err(e);},
+        }
+    }
+    return Parse::Err(span(at,at));
+}
 fn atom(s:&Input,t:Token,limit:u64)->Parse{
     let p:Span=token_span(t);
     if p.start>=limit||p.end>limit{return Parse::Err(p);}
@@ -160,6 +234,7 @@ fn atom(s:&Input,t:Token,limit:u64)->Parse{
             return Parse::Ok(leaf(3,0,q));
         },
         Token::Keyword(q)=>{
+            if same(&s,q,"match"){return finite_match(&s,q,limit);}
             if same(&s,q,"true"){return Parse::Ok(leaf(4,1,q));}
             if same(&s,q,"false"){return Parse::Ok(leaf(4,0,q));}
             return Parse::Err(q);
