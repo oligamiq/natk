@@ -83,7 +83,7 @@ pub(super) fn relocate(
                         return Err("graph import must be function".into());
                     };
                     if count == removed {
-                        if i.module != CODRIVE_ABI || i.name != source_marker {
+                        if i.module != mode.source_abi() || i.name != source_marker {
                             return Err("graph removal is not legacy marker".into());
                         }
                     } else {
