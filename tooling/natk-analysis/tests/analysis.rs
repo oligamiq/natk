@@ -1,0 +1,138 @@
+use natk_analysis::{Change, Document, Encoding, LineIndex, Position, Snapshot, SymbolKind};
+fn pos(line: u32, character: u32) -> Position {
+    Position { line, character }
+}
+#[test]
+fn unicode_crlf_and_invalid_boundaries() {
+    let text = "a😀日\r\nβ";
+    let idx = LineIndex::new(text);
+    assert_eq!(idx.offset(text, pos(0, 3), Encoding::Utf16), Some(5));
+    assert_eq!(idx.offset(text, pos(0, 2), Encoding::Utf16), None);
+    assert_eq!(idx.offset(text, pos(0, 3), Encoding::Utf8), None);
+    assert_eq!(idx.position(text, 8, Encoding::Utf16), Some(pos(0, 4)));
+    assert_eq!(idx.position(text, 9, Encoding::Utf16), Some(pos(0, 4)));
+    assert_eq!(idx.position(text, 10, Encoding::Utf16), Some(pos(1, 0)));
+    assert_eq!(idx.offset(text, pos(1, 1), Encoding::Utf16), Some(12));
+}
+#[test]
+fn incremental_edits_atomic_and_versioned() {
+    let mut doc = Document::new(1, "a😀b\n".into());
+    assert!(!doc.apply(
+        1,
+        &[Change {
+            range: None,
+            text: "stale".into()
+        }],
+        Encoding::Utf16
+    ));
+    assert!(!doc.apply(
+        2,
+        &[Change {
+            range: Some((pos(0, 2), pos(0, 3))),
+            text: "x".into()
+        }],
+        Encoding::Utf16
+    ));
+    assert_eq!(doc.text(), "a😀b\n");
+    assert!(doc.apply(
+        2,
+        &[Change {
+            range: Some((pos(0, 1), pos(0, 3))),
+            text: "日".into()
+        }],
+        Encoding::Utf16
+    ));
+    assert_eq!(doc.text(), "a日b\n");
+    assert_eq!(doc.version(), 2);
+}
+#[test]
+fn parsed_symbols_and_diagnostics() {
+    let source = "fn helper(x:u64)->u64 {let v:u64=x;return v;} fn main()->u64{return helper(1);}";
+    let snapshot = Snapshot::new(source);
+    assert!(snapshot.diagnostics.is_empty());
+    let names: Vec<_> = snapshot
+        .symbols
+        .iter()
+        .map(|s| (&source[s.name.clone()], s.kind))
+        .collect();
+    assert!(names.contains(&("helper", SymbolKind::Function)));
+    assert!(names.contains(&("v", SymbolKind::Local)));
+    let partial = "fn helper()->u64{return 1;} fn unfinished(";
+    let snapshot = Snapshot::new(partial);
+    assert!(!snapshot.diagnostics.is_empty());
+    assert!(
+        snapshot
+            .symbols
+            .iter()
+            .any(|s| &partial[s.name.clone()] == "helper")
+    );
+}
+#[test]
+fn real_scope_binding_and_shadowing() {
+    let source = "fn main(x:u64)->u64{let y:u64=x; {let x:u64=2;y=x;} return x;}";
+    let s = Snapshot::new(source);
+    let original = source.find("x:u64").unwrap();
+    let inner = source.rfind("x:u64").unwrap();
+    let use_inner = source.find("y=x").unwrap() + 2;
+    let use_outer = source.rfind("return x").unwrap() + 7;
+    assert_eq!(
+        s.symbol_at(use_inner).map(|i| s.symbols[i].name.start),
+        Some(inner)
+    );
+    assert_eq!(
+        s.symbol_at(use_outer).map(|i| s.symbols[i].name.start),
+        Some(original)
+    );
+}
+#[test]
+fn editor_runs_real_ordinary_type_and_owner_checks_without_main_or_artifact() {
+    use natk_analysis::Phase;
+    let lib = Snapshot::new("pub fn answer()->u64{return 42;}");
+    assert!(lib.diagnostics.is_empty());
+    let wrong = Snapshot::new("fn f()->u64{return true;}");
+    assert!(wrong.diagnostics.iter().any(|d| d.phase == Phase::Type));
+    let ownership = Snapshot::new(
+        "#[noncopy] enum X { V(u64) } fn main() { let x=X::V(1); let y=x; let z=x; }",
+    );
+    assert!(ownership.diagnostics.iter().any(|d| d.phase == Phase::Type));
+    let unavailable = Snapshot::new("use absent::thing; fn main()->u64{return thing();}");
+    assert!(
+        unavailable
+            .diagnostics
+            .iter()
+            .any(|d| d.phase == Phase::Resolve)
+    );
+}
+#[test]
+fn conservative_local_rename_identifiers_and_capture() {
+    let src = "fn f(x:u64)->u64{let y:u64=x;return y;} fn main()->u64{return f(1);}";
+    let s = Snapshot::new(src);
+    let offset = src.find("y:u64").unwrap();
+    let edits = s.rename_local(src, offset, "value").unwrap();
+    assert_eq!(edits.len(), 2);
+    assert!(edits.iter().all(|r| &src[r.clone()] == "y"));
+    assert!(s.rename_local(src, offset, "x").is_err());
+    assert!(s.rename_local(src, offset, "return").is_err());
+    assert!(
+        s.rename_local(src, src.find("f(").unwrap(), "other")
+            .is_err()
+    );
+}
+#[test]
+fn indentation_only_preserves_tokens_and_comments() {
+    let src = "fn main()->u64 {\nreturn 42; // keep here\n}\n";
+    let result = natk_analysis::indent_edits(src, 4, false).unwrap();
+    assert_eq!(result.len(), 1);
+    assert_eq!(result[0].range, 17..17);
+    assert_eq!(result[0].text, "    ");
+    let invalid = "fn main(";
+    assert!(natk_analysis::indent_edits(invalid, 4, false).is_none());
+}
+
+#[test]
+fn lone_cr_line_end_is_supported() {
+    let src = "a\rb\r\nc";
+    let idx = LineIndex::new(src);
+    assert_eq!(idx.offset(src, pos(1, 0), Encoding::Utf16), Some(2));
+    assert_eq!(idx.offset(src, pos(2, 0), Encoding::Utf16), Some(5));
+}

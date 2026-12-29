@@ -1,0 +1,579 @@
+use natk_core::*;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SymbolKind {
+    Function,
+    Parameter,
+    Local,
+    Struct,
+    Enum,
+    Resource,
+    Field,
+    Variant,
+    Import,
+}
+
+#[derive(Clone, Debug)]
+pub struct Symbol {
+    pub kind: SymbolKind,
+    pub name: Range<usize>,
+    pub extent: Range<usize>,
+    pub detail: Option<Range<usize>>,
+    pub scope: Range<usize>,
+    pub visible_from: usize,
+    pub depth: usize,
+    pub parent: Option<usize>,
+    pub public: bool,
+}
+#[derive(Clone, Debug)]
+pub struct Reference {
+    pub span: Range<usize>,
+    pub symbol: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Snapshot {
+    pub diagnostics: Vec<Diagnostic>,
+    pub symbols: Vec<Symbol>,
+    pub references: Vec<Reference>,
+    pub partial: bool,
+    pub coverage: Option<EditorCheckCoverage>,
+}
+fn range(s: Span) -> Range<usize> {
+    s.start..s.end
+}
+fn range_has(r: &Range<usize>, offset: usize) -> bool {
+    r.start <= offset && offset < r.end
+}
+impl Snapshot {
+    pub fn new(source: &str) -> Self {
+        Self::with_modules(source, STANDARD_MODULES)
+    }
+    pub fn with_modules(source: &str, modules: &[SourceModule<'_>]) -> Self {
+        match parse(source) {
+            Ok(module) => {
+                let mut snapshot = Index::build(&module, source.len()).snapshot;
+                match check_editor_parsed(module, modules) {
+                    Ok(coverage) => snapshot.coverage = Some(coverage),
+                    Err(errors) => snapshot.diagnostics = errors,
+                }
+                snapshot
+            }
+            Err(diagnostics) => {
+                // Reparse only complete prefixes with the official frontend.
+                // No repaired/synthetic source is used for semantic features.
+                let prefix = complete_prefix(source, &diagnostics);
+                let mut result = prefix
+                    .and_then(|m| parse(m).ok())
+                    .map(|m| Index::build(&m, source.len()).snapshot)
+                    .unwrap_or_default();
+                result.diagnostics = diagnostics;
+                result.partial = true;
+                result
+            }
+        }
+    }
+    pub fn symbol_at(&self, offset: usize) -> Option<usize> {
+        self.references
+            .iter()
+            .find(|r| range_has(&r.span, offset))
+            .map(|r| r.symbol)
+            .or_else(|| self.symbols.iter().position(|s| range_has(&s.name, offset)))
+            .or_else(|| {
+                self.references
+                    .iter()
+                    .find(|r| r.span.end == offset)
+                    .map(|r| r.symbol)
+            })
+            .or_else(|| self.symbols.iter().position(|s| s.name.end == offset))
+    }
+    pub fn occurrence_at(&self, offset: usize) -> Option<Range<usize>> {
+        if let Some(r) = self.references.iter().find(|r| range_has(&r.span, offset)) {
+            return Some(r.span.clone());
+        }
+        if let Some(s) = self.symbols.iter().find(|s| range_has(&s.name, offset)) {
+            return Some(s.name.clone());
+        }
+        self.references
+            .iter()
+            .find(|r| r.span.end == offset)
+            .map(|r| r.span.clone())
+            .or_else(|| {
+                self.symbols
+                    .iter()
+                    .find(|s| s.name.end == offset)
+                    .map(|s| s.name.clone())
+            })
+    }
+    pub fn occurrences(&self, symbol: usize, include_decl: bool) -> Vec<Range<usize>> {
+        let mut out = Vec::new();
+        if include_decl && let Some(s) = self.symbols.get(symbol) {
+            out.push(s.name.clone())
+        }
+        out.extend(
+            self.references
+                .iter()
+                .filter(|r| r.symbol == symbol)
+                .map(|r| r.span.clone()),
+        );
+        out.sort_unstable_by_key(|r| (r.start, r.end));
+        out.dedup();
+        out
+    }
+    pub fn visible(&self, source: &str, offset: usize) -> Vec<usize> {
+        let mut available: Vec<_> = self
+            .symbols
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| {
+                s.kind != SymbolKind::Field
+                    && s.kind != SymbolKind::Variant
+                    && s.scope.start <= offset
+                    && offset <= s.scope.end
+                    && s.visible_from <= offset
+            })
+            .collect();
+        available.sort_by_key(|(_, s)| std::cmp::Reverse((s.depth, s.visible_from)));
+        let mut names = HashSet::new();
+        available
+            .into_iter()
+            .filter_map(|(i, s)| {
+                let name = source.get(s.name.clone())?;
+                names.insert(name).then_some(i)
+            })
+            .collect()
+    }
+}
+/// Resolve the textual alias to its declared module and exported spelling.
+/// Requires the actual parsed import; does not infer package conventions.
+pub fn import_target<'src>(
+    source: &'src str,
+    name_span: &Range<usize>,
+) -> Option<(String, &'src str)> {
+    let module = parse(source).ok()?;
+    for i in module.items {
+        if let Item::Use(u) = i.value {
+            let local = u.alias.as_ref().or_else(|| u.path.last())?;
+            if range(local.span) == *name_span {
+                let (name, prefix) = u.path.split_last()?;
+                return Some((
+                    prefix
+                        .iter()
+                        .map(|s| s.value)
+                        .collect::<Vec<_>>()
+                        .join("::"),
+                    name.value,
+                ));
+            }
+        }
+    }
+    None
+}
+fn complete_prefix<'a>(source: &'a str, diagnostics: &[Diagnostic]) -> Option<&'a str> {
+    let max = diagnostics
+        .iter()
+        .map(|d| d.span.start)
+        .min()
+        .unwrap_or(source.len())
+        .min(source.len());
+    let limit = (0..=max).rev().find(|&i| source.is_char_boundary(i))?;
+    let tokens = lex(&source[..limit]).ok().or_else(|| lex(source).ok())?;
+    let mut depth = 0i32;
+    let mut cuts = vec![];
+    for t in tokens {
+        if t.span.end > limit {
+            break;
+        }
+        if let Token::Symbol(sym) = t.value {
+            match sym {
+                "{" | "(" | "[" => depth += 1,
+                "}" | ")" | "]" => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 && matches!(sym, "}" | ";") {
+                cuts.push(t.span.end)
+            }
+            if depth < 0 {
+                break;
+            }
+        }
+    }
+    cuts.into_iter().rev().take(32).find_map(|end| {
+        let text = &source[..end];
+        parse(text).is_ok().then_some(text)
+    })
+}
+
+struct Frame<'a> {
+    names: HashMap<&'a str, usize>,
+    range: Range<usize>,
+}
+struct Index<'a> {
+    snapshot: Snapshot,
+    scopes: Vec<Frame<'a>>,
+    globals: HashMap<&'a str, usize>,
+    members: HashMap<(usize, &'a str), usize>,
+    parent: Option<usize>,
+}
+impl<'a> Index<'a> {
+    fn build(module: &Module<'a>, len: usize) -> Self {
+        let mut this = Self {
+            snapshot: Snapshot::default(),
+            scopes: vec![Frame {
+                names: HashMap::new(),
+                range: 0..len,
+            }],
+            globals: HashMap::new(),
+            members: HashMap::new(),
+            parent: None,
+        };
+        for item in &module.items {
+            match &item.value {
+                Item::Function(f) => {
+                    this.global(
+                        &f.name,
+                        item.span,
+                        SymbolKind::Function,
+                        Some(item.span.start..f.body.span.start),
+                        f.public,
+                    );
+                }
+                Item::Host(f) => {
+                    this.global(
+                        &f.name,
+                        item.span,
+                        SymbolKind::Function,
+                        Some(range(item.span)),
+                        f.public,
+                    );
+                }
+                Item::Resource(r) => {
+                    this.global(
+                        &r.name,
+                        item.span,
+                        SymbolKind::Resource,
+                        Some(range(item.span)),
+                        r.public,
+                    );
+                }
+                Item::Struct(s) => {
+                    this.global(&s.name, item.span, SymbolKind::Struct, None, s.public);
+                }
+                Item::Enum(e) => {
+                    this.global(&e.name, item.span, SymbolKind::Enum, None, e.public);
+                }
+                Item::Use(u) => {
+                    if let Some(name) = u.alias.as_ref().or_else(|| u.path.last()) {
+                        this.global(
+                            name,
+                            item.span,
+                            SymbolKind::Import,
+                            Some(range(item.span)),
+                            false,
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        for item in &module.items {
+            match &item.value {
+                Item::Struct(s) => {
+                    let parent = this.globals.get(s.name.value).copied();
+                    for f in &s.fields {
+                        this.parent = parent;
+                        let id = this.add(
+                            &f.value.name,
+                            f.span,
+                            SymbolKind::Field,
+                            Some(range(f.value.ty.span)),
+                            0,
+                            f.value.public,
+                        );
+                        if let Some(parent) = parent {
+                            this.members.insert((parent, f.value.name.value), id);
+                        }
+                    }
+                }
+                Item::Enum(e) => {
+                    let parent = this.globals.get(e.name.value).copied();
+                    for v in &e.variants {
+                        this.parent = parent;
+                        let id = this.add(
+                            &v.value.name,
+                            v.span,
+                            SymbolKind::Variant,
+                            v.value.payload.as_ref().map(|p| range(p.span)),
+                            0,
+                            e.public,
+                        );
+                        if let Some(parent) = parent {
+                            this.members.insert((parent, v.value.name.value), id);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        this.parent = None;
+        for item in &module.items {
+            match &item.value {
+                Item::Function(f) => {
+                    this.parent = this.globals.get(f.name.value).copied();
+                    for p in &f.parameters {
+                        this.ty(&p.value.ty)
+                    }
+                    if let Some(t) = &f.result {
+                        this.ty(t)
+                    }
+                    this.push(range(f.body.span));
+                    for p in &f.parameters {
+                        this.local(
+                            &p.value.name,
+                            p.span,
+                            SymbolKind::Parameter,
+                            Some(range(p.value.ty.span)),
+                            f.body.span.start,
+                        );
+                    }
+                    this.block_contents(&f.body.value);
+                    this.pop();
+                    this.parent = None;
+                }
+                Item::Host(f) => {
+                    for p in &f.parameters {
+                        this.ty(&p.value.ty)
+                    }
+                    if let Some(t) = &f.result {
+                        this.ty(t)
+                    }
+                }
+                Item::Struct(s) => {
+                    for f in &s.fields {
+                        this.ty(&f.value.ty)
+                    }
+                }
+                Item::Enum(e) => {
+                    for v in &e.variants {
+                        if let Some(t) = &v.value.payload {
+                            this.ty(t)
+                        }
+                    }
+                }
+                Item::Statement(s) => this.stmt(s, item.span),
+                _ => {}
+            }
+        }
+        this
+    }
+    fn add(
+        &mut self,
+        name: &Spanned<&'a str>,
+        extent: Span,
+        kind: SymbolKind,
+        detail: Option<Range<usize>>,
+        visible_from: usize,
+        public: bool,
+    ) -> usize {
+        let id = self.snapshot.symbols.len();
+        self.snapshot.symbols.push(Symbol {
+            kind,
+            name: range(name.span),
+            extent: range(extent),
+            detail,
+            scope: self.scopes.last().unwrap().range.clone(),
+            visible_from,
+            depth: self.scopes.len() - 1,
+            parent: self.parent,
+            public,
+        });
+        id
+    }
+    fn global(
+        &mut self,
+        n: &Spanned<&'a str>,
+        extent: Span,
+        k: SymbolKind,
+        d: Option<Range<usize>>,
+        public: bool,
+    ) {
+        let id = self.add(n, extent, k, d, 0, public);
+        self.globals.entry(n.value).or_insert(id);
+        self.scopes[0].names.entry(n.value).or_insert(id);
+    }
+    fn local(
+        &mut self,
+        n: &Spanned<&'a str>,
+        extent: Span,
+        k: SymbolKind,
+        d: Option<Range<usize>>,
+        from: usize,
+    ) {
+        let id = self.add(n, extent, k, d, from, false);
+        self.scopes.last_mut().unwrap().names.insert(n.value, id);
+    }
+    fn push(&mut self, range: Range<usize>) {
+        self.scopes.push(Frame {
+            names: HashMap::new(),
+            range,
+        });
+    }
+    fn pop(&mut self) {
+        self.scopes.pop();
+    }
+    fn lookup(&self, name: &str) -> Option<usize> {
+        self.scopes
+            .iter()
+            .rev()
+            .find_map(|s| s.names.get(name).copied())
+    }
+    fn reference(&mut self, n: &str, span: Span) {
+        if let Some(id) = self.lookup(n) {
+            self.snapshot.references.push(Reference {
+                span: range(span),
+                symbol: id,
+            })
+        }
+    }
+    fn global_ref(&mut self, n: &str, span: Span) -> Option<usize> {
+        let id = self.globals.get(n).copied()?;
+        self.snapshot.references.push(Reference {
+            span: range(span),
+            symbol: id,
+        });
+        Some(id)
+    }
+    fn member_ref(&mut self, parent: usize, n: &str, span: Span) {
+        if let Some(&id) = self.members.get(&(parent, n)) {
+            self.snapshot.references.push(Reference {
+                span: range(span),
+                symbol: id,
+            })
+        }
+    }
+    fn ty(&mut self, t: &Spanned<Type<'a>>) {
+        match &t.value {
+            Type::Named(n) => {
+                self.global_ref(n, t.span);
+            }
+            Type::Frozen(inner) | Type::Reference { inner, .. } => self.ty(inner),
+        }
+    }
+    fn block(&mut self, b: &Spanned<Block<'a>>) {
+        self.push(range(b.span));
+        self.block_contents(&b.value);
+        self.pop();
+    }
+    fn block_contents(&mut self, b: &Block<'a>) {
+        for s in &b.statements {
+            self.stmt(&s.value, s.span)
+        }
+        if let Some(e) = &b.tail {
+            self.expr(e)
+        }
+    }
+    fn stmt(&mut self, s: &Statement<'a>, span: Span) {
+        match s {
+            Statement::Attributed { statement, .. } => self.stmt(&statement.value, statement.span),
+            Statement::Let {
+                name, ty, value, ..
+            } => {
+                if let Some(t) = ty {
+                    self.ty(t)
+                }
+                self.expr(value);
+                self.local(
+                    name,
+                    span,
+                    SymbolKind::Local,
+                    ty.as_ref().map(|t| range(t.span)),
+                    span.end,
+                );
+            }
+            Statement::Assign { target, value } => {
+                self.expr(target);
+                self.expr(value);
+            }
+            Statement::Expr(e) => self.expr(e),
+            Statement::While { condition, body } => {
+                self.expr(condition);
+                self.block(body)
+            }
+            Statement::If {
+                condition,
+                then_block,
+                otherwise,
+            } => {
+                self.expr(condition);
+                self.block(then_block);
+                if let Some(other) = otherwise {
+                    self.stmt(&other.value, other.span)
+                }
+            }
+            Statement::Match { value, arms } => {
+                self.expr(value);
+                for a in arms {
+                    let a = &a.value;
+                    if let Some(parent) = self.global_ref(a.enum_name.value, a.enum_name.span) {
+                        self.member_ref(parent, a.variant.value, a.variant.span)
+                    }
+                    self.push(range(a.body.span));
+                    if let Some(b) = &a.binding {
+                        self.local(b, b.span, SymbolKind::Local, None, a.body.span.start)
+                    }
+                    self.block_contents(&a.body.value);
+                    self.pop();
+                }
+            }
+            Statement::Block(b) => self.block(b),
+            Statement::Return(e) => {
+                if let Some(e) = e {
+                    self.expr(e)
+                }
+            }
+            Statement::Break | Statement::Continue => {}
+        }
+    }
+    fn expr(&mut self, e: &Spanned<Expr<'a>>) {
+        match &e.value {
+            Expr::Name(n) => self.reference(n, e.span),
+            Expr::StructLiteral { name, fields } => {
+                let parent = self.global_ref(name.value, name.span);
+                for (field, v) in fields {
+                    if let Some(parent) = parent {
+                        self.member_ref(parent, field.value, field.span)
+                    }
+                    self.expr(v)
+                }
+            }
+            Expr::Path { namespace, name } => {
+                // Namespace has no separate span; derive it from the actual token spelling.
+                let ns: Span = (e.span.start..e.span.start + namespace.len()).into();
+                if let Some(parent) = self.global_ref(namespace, ns) {
+                    self.member_ref(parent, name.value, name.span)
+                }
+            }
+            Expr::Try(inner) | Expr::Group(inner) | Expr::Unary { operand: inner, .. } => {
+                self.expr(inner)
+            }
+            Expr::Binary { lhs, rhs, .. } => {
+                self.expr(lhs);
+                self.expr(rhs)
+            }
+            Expr::Call { callee, arguments } => {
+                self.expr(callee);
+                for a in arguments {
+                    self.expr(a)
+                }
+            }
+            Expr::Index { value, index } => {
+                self.expr(value);
+                self.expr(index)
+            }
+            Expr::Member { value, .. } => self.expr(value), // No inferred field identity without type evidence.
+            Expr::Number(_) | Expr::Bool(_) | Expr::StringLiteral(_) => {}
+        }
+    }
+}

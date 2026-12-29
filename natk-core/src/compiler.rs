@@ -2257,6 +2257,25 @@ fn lower_function<'src, 'sig>(
     allow_closed_sync_calls: bool,
     fold_nominal_matches: bool,
 ) -> CResult<(wasm_encoder::Function, optimization::Trace<'src>)> {
+    let body = check_function_body(
+        function,
+        signatures,
+        enums,
+        ready_functions,
+        allow_closed_sync_calls,
+        fold_nominal_matches,
+    )?;
+    Ok(body.finish_traced())
+}
+/// Shared typed body traversal. Editor checks never finish/serialize the body or verify an artifact.
+fn check_function_body<'src, 'sig>(
+    function: &Function<'src>,
+    signatures: &'sig HashMap<&'src str, Signature>,
+    enums: &'sig [EnumDef<'src>],
+    ready_functions: &'sig HashMap<&'src str, &'sig Function<'src>>,
+    allow_closed_sync_calls: bool,
+    fold_nominal_matches: bool,
+) -> CResult<Body<'src, 'sig>> {
     let sig = &signatures[function.name.value];
     let mut body = Body::new(signatures, enums, Some(sig.result));
     body.folded_scalars = Some(HashMap::new());
@@ -2301,7 +2320,7 @@ fn lower_function<'src, 'sig>(
         0..body.next_origin,
         function.body.span,
     )?);
-    Ok(body.finish_traced())
+    Ok(body)
 }
 fn collect_nominal_layouts<'src>(module: &crate::Module<'src>) -> CResult<Vec<EnumDef<'src>>> {
     let mut enums: Vec<EnumDef<'_>> = Vec::new();
@@ -2530,6 +2549,128 @@ fn collect_nominal_layouts<'src>(module: &crate::Module<'src>) -> CResult<Vec<En
         remaining = deferred;
     }
     Ok(enums)
+}
+fn ordinary_signature<'src>(
+    f: &Function<'src>,
+    enums: &[EnumDef<'src>],
+    index: u32,
+) -> CResult<Signature> {
+    let mut refs = Vec::new();
+    let mut parameters = Vec::new();
+    for p in &f.parameters {
+        let (ty, mode) = match &p.value.ty.value {
+            Type::Reference { mutable, inner } => (scalar(inner, enums)?, Some(*mutable)),
+            _ => (scalar(&p.value.ty, enums)?, None),
+        };
+        if mode.is_some()
+            && !matches!(ty, ScalarType::Resource(_))
+            && !matches!(ty,ScalarType::Enum(id) if enums[id as usize].noncopy)
+        {
+            return fail(
+                p.span,
+                "owner roundtrip limited to explicit nonCopy enum or resource",
+            );
+        }
+        refs.push(mode);
+        parameters.push(ty);
+    }
+    let result = f
+        .result
+        .as_ref()
+        .map(|t| scalar(t, enums))
+        .transpose()?
+        .unwrap_or(ScalarType::Unit);
+    Ok(Signature {
+        index,
+        is_async: f.is_async,
+        parameters,
+        refs,
+        result,
+    })
+}
+
+/// Coverage of the source-only compiler checks. Host/async lowerers still mix
+/// semantic analysis with continuation generation and are not run by editors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditorCheckCoverage {
+    Ordinary,
+    ResolutionOnly,
+}
+
+/// Checks actual source rules without emitting Wasm, running a program, or
+/// making final-artifact optimization claims. Library modules need no main.
+pub fn check_editor(
+    source: &str,
+    registry: &[crate::SourceModule<'_>],
+) -> Result<EditorCheckCoverage, Vec<Diagnostic>> {
+    check_editor_parsed(crate::parse(source)?, registry)
+}
+
+/// Checks a parsed editor snapshot without reparsing its source.
+pub fn check_editor_parsed<'src>(
+    root: crate::Module<'src>,
+    registry: &[crate::SourceModule<'src>],
+) -> Result<EditorCheckCoverage, Vec<Diagnostic>> {
+    let has_imports = root.items.iter().any(|i| matches!(i.value, Item::Use(_)));
+    let result = crate::modules::with_linked_root(root, registry, |module| {
+        if module.items.iter().any(|i| match &i.value {
+            Item::Host(_) => true,
+            Item::Function(f) => f.is_async,
+            _ => false,
+        }) {
+            return Ok(EditorCheckCoverage::ResolutionOnly);
+        }
+        let check = || -> CResult<()> {
+            let enums = collect_nominal_layouts(module)?;
+            let mut signatures = HashMap::new();
+            let mut functions = HashMap::new();
+            for item in &module.items {
+                match &item.value {
+                    Item::Function(f) => {
+                        let sig = ordinary_signature(f, &enums, signatures.len() as u32)?;
+                        if f.name.value == "main" && !sig.parameters.is_empty() {
+                            return fail(f.name.span, "main must have no parameters");
+                        }
+                        if signatures.insert(f.name.value, sig).is_some() {
+                            return fail(f.name.span, "duplicate function");
+                        }
+                        functions.insert(f.name.value, f);
+                    }
+                    Item::Statement(_) => {
+                        return fail(
+                            item.span,
+                            "top-level executable statements are unsupported; put them in fn main",
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            for item in &module.items {
+                if let Item::Function(f) = &item.value {
+                    check_function_body(f, &signatures, &enums, &functions, true, true)?;
+                }
+            }
+            Ok(())
+        };
+        check().map_err(|e| vec![e])?;
+        Ok(EditorCheckCoverage::Ordinary)
+    });
+    // Existing linker spans are module-local, not file-qualified. Until that
+    // provenance is added, do not underline an arbitrary root byte for a
+    // potentially imported diagnostic. Root-only documents retain exact spans.
+    if has_imports {
+        result.map_err(|mut errors| {
+            for e in &mut errors {
+                if !e.message.starts_with("module <entry>:") {
+                    e.span = (0..0).into();
+                    e.message = format!("linked module (source span unavailable): {}", e.message);
+                }
+            }
+            errors
+        })
+    } else {
+        result
+    }
 }
 fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
     let mut enums = collect_nominal_layouts(module)?;
@@ -3041,39 +3182,8 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
             }
             continue;
         }
-        let mut refs = Vec::new();
-        let mut parameters = Vec::new();
-        for p in &f.parameters {
-            let (ty, mode) = match &p.value.ty.value {
-                Type::Reference { mutable, inner } => (scalar(inner, &enums)?, Some(*mutable)),
-                _ => (scalar(&p.value.ty, &enums)?, None),
-            };
-            if mode.is_some()
-                && !matches!(ty, ScalarType::Resource(_))
-                && !matches!(ty,ScalarType::Enum(id) if enums[id as usize].noncopy)
-            {
-                return fail(
-                    p.span,
-                    "owner roundtrip limited to explicit nonCopy enum or resource",
-                );
-            }
-            refs.push(mode);
-            parameters.push(ty);
-        }
-        let result = f
-            .result
-            .as_ref()
-            .map(|t| scalar(t, &enums))
-            .transpose()?
-            .unwrap_or(ScalarType::Unit);
         let index = sigs.len() as u32;
-        let sig = Signature {
-            index,
-            is_async: f.is_async,
-            parameters,
-            refs,
-            result,
-        };
+        let sig = ordinary_signature(f, &enums, index)?;
         if sigs.contains_key(f.name.value) || skipped_async.contains(f.name.value) {
             return fail(f.name.span, "duplicate function");
         }

@@ -167,7 +167,16 @@ pub(crate) fn with_linked<R>(
     registry: &[SourceModule<'_>],
     run: impl FnOnce(&Module<'_>) -> Result<R, Vec<Diagnostic>>,
 ) -> Result<R, Vec<Diagnostic>> {
-    let root = parse(source)?;
+    with_linked_root(parse(source)?, registry, run)
+}
+
+/// Reuse a frontend AST that has already been obtained from this source
+/// snapshot rather than repeating the same lex/parse pass.
+pub(crate) fn with_linked_root<'src, R>(
+    root: Module<'src>,
+    registry: &[SourceModule<'src>],
+    run: impl FnOnce(&Module<'_>) -> Result<R, Vec<Diagnostic>>,
+) -> Result<R, Vec<Diagnostic>> {
     if !root.items.iter().any(|i| matches!(i.value, Item::Use(_))) {
         return run(&root);
     }

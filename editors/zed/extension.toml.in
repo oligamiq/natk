@@ -1,0 +1,20 @@
+id = "natk-local"
+name = "Natk"
+version = "0.1.0"
+schema_version = 1
+authors = ["Natk contributors"]
+description = "Natk language and local LSP support"
+repository = "https://github.com/oligamiq/natk"
+
+[grammars.natk]
+repository = "@GRAMMAR_REPOSITORY@"
+rev = "@GRAMMAR_REV@"
+
+[language_servers.natk-lsp]
+name = "Natk Language Server"
+languages = ["Natk"]
+[language_servers.natk-lsp.language_ids]
+Natk = "natk"
+
+[lib]
+kind = "Rust"

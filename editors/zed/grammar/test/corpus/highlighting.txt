@@ -1,0 +1,45 @@
+===================
+Lexical keyword boundaries
+===================
+
+fn frozenX()->u64{return truevalue;} // fn
+
+---
+
+(source_file
+  (keyword)
+  (identifier)
+  (parenthesized)
+  (operator)
+  (identifier)
+  (block
+    (keyword)
+    (identifier)
+    (punctuation))
+  (comment))
+
+===================
+Unicode and balanced groups
+===================
+
+let 数値 = 42; /* [comment] */ fn f(x: u64) { return "hi"; }
+
+---
+
+(source_file
+  (keyword)
+  (identifier)
+  (operator)
+  (number)
+  (punctuation)
+  (comment)
+  (keyword)
+  (identifier)
+  (parenthesized
+    (identifier)
+    (punctuation)
+    (identifier))
+  (block
+    (keyword)
+    (string)
+    (punctuation)))

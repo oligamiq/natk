@@ -1,0 +1,5 @@
+{
+  "grammars":[{"name":"natk","camelcase":"Natk","scope":"source.natk","path":".","file-types":["nk"]}],
+  "metadata":{"version":"0.1.0","license":"UNLICENSED","description":"Natk editor-only highlighting grammar","authors":[{"name":"Natk contributors"}],"links":{"repository":"https://github.com/oligamiq/natk"}},
+  "bindings":{"c":false,"go":false,"node":false,"python":false,"rust":false,"swift":false,"zig":false}
+}

@@ -1,0 +1,12 @@
+name = "Natk"
+grammar = "natk"
+path_suffixes = ["nk"]
+line_comments = ["// "]
+block_comment = ["/*", "*/"]
+tab_size = 4
+brackets = [
+  { start = "{", end = "}", close = true, newline = true },
+  { start = "(", end = ")", close = true, newline = false },
+  { start = "[", end = "]", close = true, newline = false },
+  { start = '"', end = '"', close = true, newline = false, not_in = ["string"] },
+]
