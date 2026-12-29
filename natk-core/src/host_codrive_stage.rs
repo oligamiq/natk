@@ -145,7 +145,8 @@ fn split<'src, 'sig>(
         if wanted.is_empty() {
             continue;
         }
-        if !start.noncopy(b.ty)
+        if start.profile.optimize()
+            && !start.noncopy(b.ty)
             && !b.mutable
             && let Some(value) = start
                 .folded_scalars
@@ -170,6 +171,7 @@ fn split<'src, 'sig>(
     let return_origin = start.next_origin;
     start.push(I::Return);
     let mut resume = Body::new(sigs, enums, Some(result));
+    resume.profile = start.profile;
     resume.params = 1 + lanes.len() as u32;
     resume.scopes = vec![HashMap::new(); start.scopes.len()];
     resume.folded_scalars = Some(HashMap::new());
@@ -182,6 +184,15 @@ fn split<'src, 'sig>(
             (0..width).all(|lane| captures.get(&(old + lane)) == Some(&(first + lane)))
         }) {
             b.index = first;
+            if !start.profile.optimize()
+                && let Some(&proof) = start.folded_scalars.as_ref().unwrap().get(&old)
+            {
+                resume
+                    .folded_scalars
+                    .as_mut()
+                    .unwrap()
+                    .insert(b.index, proof);
+            }
         } else {
             // An owned tuple may never be synthesized from partial lanes or
             // zero/default locals. This also enforces derived task sums.
@@ -327,6 +338,7 @@ pub(super) fn lower<'src, 'sig>(
     ready_functions: &'sig HashMap<&'src str, &'sig Function<'src>>,
     authority: &'src str,
     host_contracts: &HashMap<&'src str, &'src str>,
+    profile: BuildProfile,
 ) -> CResult<Stages> {
     if !f.is_async || !f.parameters.is_empty() || !f.attributes.is_empty() {
         return fail(
@@ -353,6 +365,12 @@ pub(super) fn lower<'src, 'sig>(
         );
     }
     if let Some(at) = named {
+        if !profile.optimize() {
+            return Err(unsupported_debug_profile(
+                f.body.span,
+                "Co-Drive named composition",
+            ));
+        }
         return lower_composed(
             f,
             sigs,
@@ -364,6 +382,7 @@ pub(super) fn lower<'src, 'sig>(
         );
     }
     let mut start = Body::new(sigs, enums, Some(result));
+    start.profile = profile;
     start.folded_scalars = Some(HashMap::new());
     start.folded_nominals = Some(HashMap::new());
     start.ready_functions = Some(ready_functions);
@@ -375,6 +394,12 @@ pub(super) fn lower<'src, 'sig>(
             lanes: split.lanes,
             following: split.following,
         });
+    }
+    if !profile.optimize() {
+        return Err(unsupported_debug_profile(
+            f.body.span,
+            "Co-Drive terminal match lowering",
+        ));
     }
     let (last, initial) = f
         .body

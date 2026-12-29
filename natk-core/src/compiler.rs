@@ -3958,12 +3958,6 @@ fn lower(
         if let Some(report) = report {
             report.specialized_backend = true;
         }
-        if !profile.optimize() {
-            return Err(unsupported_debug_profile(
-                module_span,
-                "specialized Co-Drive continuation lowering",
-            ));
-        }
         let mut mains = module.items.iter().filter_map(|i| match &i.value {
             Item::Function(f) if f.name.value == "main" => Some(f),
             _ => None,
@@ -3989,6 +3983,12 @@ fn lower(
             || graph_mode == HostGraphMode::TaskJoin
             || host_codrive_stage::graph_stage::graph_needed(main, authority, &ready_functions)
         {
+            if !profile.optimize() {
+                return Err(unsupported_debug_profile(
+                    module_span,
+                    "Co-Drive graph continuation lowering",
+                ));
+            }
             let graph = host_codrive_stage::graph_stage::lower(
                 main,
                 &sigs,
@@ -4075,6 +4075,7 @@ fn lower(
             &ready_functions,
             authority,
             &host_contracts,
+            profile,
         )?;
         let first = sigs.len() as u32;
         let start_ty = types.len();

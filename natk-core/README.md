@@ -4422,8 +4422,11 @@ liveness, bounded ABI, owner checks and named-await frame fusion remain in
 both modes. Conditional Pending selects the same owner state and only the
 actual runtime arm; debug keeps typed branch alternatives and actual optional
 continuation traffic rather than release constant routing. Existing bounded
-optional-frame restrictions still apply. Specialized Co-Drive and stdout/file
-lowerers reject unsupported debug emission. Native bootstrapped compiler
-and WASI command backends have no debug profile implementation yet. See
+optional-frame restrictions still apply. Direct Co-Drive owned-pair stage
+lowering supports debug, preserving live typed Copy values and the unchanged
+actual owner transfer and settle protocol. Co-Drive graph, named composition,
+terminal match and stdout/file lowerers reject unsupported debug emission.
+Native bootstrapped compiler and WASI command backends have no debug profile
+implementation yet. See
 `docs/superpowers/plans/2026-12-29-natk-output-build-profiles.md` for the explicit
 native integration path and proof requirements.

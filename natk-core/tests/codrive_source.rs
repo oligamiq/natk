@@ -5780,3 +5780,112 @@ fn noncopy_try_preserves_every_lane_at_exact_sixteen_width() {
         assert_eq!(width, 16);
     }
 }
+
+#[test]
+fn direct_codrive_debug_preserves_real_copy_lane_and_owned_pair_protocol() {
+    use natk_core::{BuildProfile, codrive::TestWake, compile_with_profile};
+    let source = standard_async_select_match(true, true);
+    let (prefix, _) = source.split_once("async fn main()->u64{").unwrap();
+    let source = format!(
+        "{prefix}{}",
+        r#"
+async fn main()->u64{
+    let mut pool:TestPool=acquire_pool();
+    let a:TestOp=acquire_op(&mut pool,true,42);
+    let b:TestOp=acquire_op(&mut pool,true,99);
+    let mut p:TestPair=pair(a,b);
+    advance_pair(&mut p,false);advance_pair(&mut p,true);
+    let keep:u64=6*7;
+    let settled:TestPair=await wait_owned_pair(p);
+    return select_observed(settled,pool)+keep;
+}
+"#
+    );
+    for (profile, width) in [(BuildProfile::Release, 2), (BuildProfile::Debug, 3)] {
+        let a = compile_with_profile(&source, profile).unwrap();
+        natk_core::verify_artifact(&a).unwrap();
+        if profile == BuildProfile::Release {
+            assert_eq!(a.wasm(), compile(&source).unwrap().wasm());
+        }
+        let mut types = Vec::new();
+        let mut imports = 0;
+        let mut funcs = Vec::new();
+        let mut resume = None;
+        for item in Parser::new(0).parse_all(a.wasm()) {
+            match item.unwrap() {
+                Payload::TypeSection(s) => {
+                    types.extend(s.into_iter_err_on_gc_types().map(Result::unwrap))
+                }
+                Payload::ImportSection(s) => imports = s.count(),
+                Payload::FunctionSection(s) => funcs.extend(s.into_iter().map(Result::unwrap)),
+                Payload::ExportSection(s) => {
+                    for e in s {
+                        let e = e.unwrap();
+                        if e.name == "__natk_resume" {
+                            resume = Some(e.index);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        assert_eq!(
+            types[funcs[(resume.unwrap() - imports) as usize] as usize]
+                .params()
+                .len(),
+            width
+        );
+        for (wake, value) in [(TestWake::Left, 1084), (TestWake::Right, 1141)] {
+            let (v, r) = natk_core::execute_with_codrive_wake(&a, 1_000_000, wake).unwrap();
+            assert_eq!(v, Value::U64(value));
+            assert_eq!(
+                (
+                    r.guest_start_returns,
+                    r.guest_resume_calls,
+                    r.registrations,
+                    r.stop_requests,
+                    r.settled
+                ),
+                (1, 1, 1, 1, 2)
+            );
+        }
+        let (_, r) = natk_core::execute_with_codrive_report(&a, 1_000_000).unwrap();
+        assert_eq!(
+            (
+                r.guest_start_returns,
+                r.guest_resume_calls,
+                r.registrations,
+                r.settled
+            ),
+            (1, 1, 1, 2)
+        );
+        assert!(
+            compile_with_profile(
+                &source.replace("return select_observed(settled,pool)+keep;", "return 0;"),
+                profile
+            )
+            .is_err()
+        );
+        assert!(
+            compile_with_profile(
+                &source.replace("async fn main", "#[require(no_suspend)]async fn main"),
+                profile
+            )
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn unresolved_codrive_debug_graph_or_terminal_match_is_explicit() {
+    let src = standard_async_select_match(true, true);
+    assert!(compile(&src).is_ok());
+    let errors = natk_core::compile_with_profile(&src, natk_core::BuildProfile::Debug).unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.message.contains("debug profile") && e.message.contains("unsupported")),
+        "{errors:?}"
+    );
+}
