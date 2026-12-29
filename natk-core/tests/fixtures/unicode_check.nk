@@ -1,0 +1,27 @@
+use std::io::input::Input;
+use std::io::input::Open;
+use std::io::input::acquire;
+use std::io::input::release;
+use std::io::input::length;
+use std::io::input::byte;
+use bootstrap::unicode::xid_start;
+use bootstrap::unicode::xid_continue;
+use bootstrap::unicode::unicode_space;
+fn code(c:u64)->u64{
+    let mut result:u64=0;
+    if xid_start(c){result=result|1;}
+    if xid_continue(c){result=result|2;}
+    if unicode_space(c){result=result|4;}
+    return result;
+}
+fn check(input:&Input)->u64{
+    if length(&input)!=1114112{return 18446744073709551615;}
+    let mut cp:u64=0;
+    while cp<1114112{
+        if code(cp)!=byte(&input,cp){return cp+1;}
+        cp=cp+1;
+    }
+    if code(1114112)!=0||code(4294967295)!=0||code(18446744073709551615)!=0{return 1114113;}
+    return 0;
+}
+fn main()->u64{match acquire(){Open::Ok(input)=>{let r:u64=check(&input);release(input);return r;},Open::Err(e)=>{return 18446744073709551615;},}}

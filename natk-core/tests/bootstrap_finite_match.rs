@@ -224,3 +224,36 @@ fn native_labeled_match_rejects_wrong_scope_types_and_owner_loss() {
         assert!(bytes.is_none(), "{source}");
     }
 }
+
+#[path = "fixtures/unicode_oracle.rs"]
+mod unicode_oracle;
+
+#[test]
+fn native_unicode_classifier_matches_independent_oracle_exhaustively() {
+    let c = compiler();
+    let (status, bytes) = output(
+        &c,
+        framed(
+            include_str!("fixtures/unicode_check.nk"),
+            &[
+                (
+                    "bootstrap::unicode",
+                    include_str!("../../bootstrap/unicode.nk"),
+                ),
+                (
+                    "std::io::input",
+                    include_str!("../../library/std/io/input.nk"),
+                ),
+            ],
+        ),
+    );
+    assert_eq!(status, Value::U64(0));
+    let artifact = natk_core::load_bootstrap_artifact(bytes.unwrap()).unwrap();
+    let result =
+        natk_core::execute_with_input(&artifact, 2_000_000_000, unicode_oracle::oracle()).unwrap();
+    assert_eq!(
+        result,
+        Value::U64(0),
+        "first mismatched codepoint is result - 1"
+    );
+}

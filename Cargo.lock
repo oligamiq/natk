@@ -171,6 +171,7 @@ name = "natk-core"
 version = "0.1.0"
 dependencies = [
  "chumsky",
+ "unicode-ident",
  "wasm-encoder 0.254.0",
  "wasmi",
  "wasmparser 0.254.0",

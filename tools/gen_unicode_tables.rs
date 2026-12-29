@@ -1,7 +1,8 @@
-// Generate ordinary natk range decision trees from the exact pinned
-// unicode-ident data used by Rust stage0 and Rust char whitespace.
-// No Rust lookup is performed by the natk-generated scanner at runtime.
+// Generate ordinary Natk finite-pattern declarations from the exact pinned
+// Unicode data. The language compiler chooses the decision representation;
+// there is no compiler-only Unicode intrinsic or target memory table.
 use std::fmt::Write as _;
+
 fn ranges(test: impl Fn(char) -> bool) -> Vec<(u32, u32)> {
     let mut out: Vec<(u32, u32)> = Vec::new();
     for c in 0..=0x10ffff {
@@ -15,22 +16,38 @@ fn ranges(test: impl Fn(char) -> bool) -> Vec<(u32, u32)> {
     }
     out
 }
-fn tree(out: &mut String, rs: &[(u32, u32)], depth: usize) {
-    let pad = "    ".repeat(depth);
-    match rs {
-        [] => writeln!(out, "{pad}return false;").unwrap(),
-        [(a, b)] => writeln!(out, "{pad}return c>={a} && c<={b};").unwrap(),
-        _ => {
-            let split = rs.len() / 2;
-            writeln!(out, "{pad}if c<{} {{", rs[split].0).unwrap();
-            tree(out, &rs[..split], depth + 1);
-            writeln!(out, "{pad}}}else{{").unwrap();
-            tree(out, &rs[split..], depth + 1);
-            writeln!(out, "{pad}}}").unwrap();
+fn start(c: char) -> bool {
+    c == '_' || unicode_ident::is_xid_start(c)
+}
+fn arm(out: &mut String, intervals: &[(u32, u32)], result: &str) {
+    assert!(!intervals.is_empty());
+    for (i, &(first, last)) in intervals.iter().enumerate() {
+        if i == 0 {
+            write!(out, "        ").unwrap();
+        } else {
+            write!(out, "        | ").unwrap();
+        }
+        if first == last {
+            write!(out, "0x{first:x}").unwrap();
+        } else {
+            write!(out, "0x{first:x}..=0x{last:x}").unwrap();
+        }
+        if i + 1 == intervals.len() {
+            writeln!(out, " => {result},").unwrap();
+        } else {
+            writeln!(out).unwrap();
         }
     }
 }
-fn main() {
+
+pub fn generate() -> String {
+    assert_eq!(unicode_ident::UNICODE_VERSION, (18, 0, 0));
+    let starts = ranges(|c| {
+        assert!(!start(c) || unicode_ident::is_xid_continue(c));
+        start(c)
+    });
+    let continues = ranges(|c| unicode_ident::is_xid_continue(c) && !start(c));
+    let spaces = ranges(char::is_whitespace);
     let mut out = String::new();
     writeln!(
         out,
@@ -43,17 +60,33 @@ fn main() {
         "// Unicode data license: bootstrap/unicode-LICENSE.txt"
     )
     .unwrap();
-    for (name, rs) in [
-        (
-            "xid_start",
-            ranges(|c| c == '_' || unicode_ident::is_xid_start(c)),
-        ),
-        ("xid_continue", ranges(unicode_ident::is_xid_continue)),
-        ("unicode_space", ranges(char::is_whitespace)),
-    ] {
-        writeln!(out, "pub fn {name}(c:u64)->bool {{").unwrap();
-        tree(&mut out, &rs, 1);
-        writeln!(out, "}}").unwrap();
-    }
-    print!("{out}");
+    writeln!(
+        out,
+        "// 2 = XID_Start (and thus XID_Continue), 1 = Continue-only, 0 = neither."
+    )
+    .unwrap();
+    writeln!(out, "fn xid_class(c:u64)->u64 {{").unwrap();
+    writeln!(out, "    return 'classify: match c {{").unwrap();
+    arm(&mut out, &starts, "2");
+    arm(&mut out, &continues, "1");
+    writeln!(out, "        _ => 0,\n    }};\n}}").unwrap();
+    writeln!(
+        out,
+        "pub fn xid_start(c:u64)->bool {{return xid_class(c)==2;}}"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "pub fn xid_continue(c:u64)->bool {{return xid_class(c)!=0;}}"
+    )
+    .unwrap();
+    writeln!(out, "pub fn unicode_space(c:u64)->bool {{").unwrap();
+    writeln!(out, "    return 'space: match c {{").unwrap();
+    arm(&mut out, &spaces, "true");
+    writeln!(out, "        _ => false,\n    }};\n}}").unwrap();
+    out
+}
+
+fn main() {
+    print!("{}", generate());
 }
