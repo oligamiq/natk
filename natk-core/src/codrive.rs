@@ -1,4 +1,4 @@
-//! Experimental fixed-two-interest host runtime foundation.
+//! Experimental explicitly bounded host runtime foundation.
 //!
 //! This is a bounded test-operation driver, not a source-level Future API,
 //! executor, or select implementation. A cold operation never runs its work.
@@ -15,7 +15,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-const CAPACITY: usize = 2;
+const DEFAULT_CAPACITY: usize = 2;
+/// Safety ceiling of this explicit host test driver, not a source
+/// language arity, guest memory policy or production scheduler limit.
+pub const MAX_CONFIGURED_DRIVER_CAPACITY: usize = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Completion {
@@ -56,7 +59,7 @@ pub struct DriveReport {
     /// controller notifications or explicit per-worker guest stop calls.
     pub parent_stop_requests: u64,
     /// Accepted parent decisions for which every actual scoped interest
-    /// acknowledged terminal, one or two; reaping remains separate.
+    /// acknowledged terminal; reaping remains separate.
     pub parent_terminal_acks: u64,
     /// Explicit user-duration fast deadlines selected after a same-lock
     /// readiness check. No child stop or permit is issued on this path.
@@ -106,8 +109,8 @@ pub struct InterestKey {
     generation: u64,
 }
 
-/// Opaque signal identity for one protected wait on one or two admitted
-/// parked interests. A fresh nonce distinguishes retries on the same set;
+/// Opaque signal identity for one protected wait on admitted parked
+/// interests. A fresh nonce distinguishes retries on the same set;
 /// clones authorize only requesting parent stop, never consuming an owner.
 #[derive(Debug, Clone)]
 pub struct ParentStopKey {
@@ -121,6 +124,15 @@ pub enum ParentWait {
     Observed(WakeSet),
     TimedOut,
     ParentStopped(WakeSet),
+}
+/// Complete ordered set decision. No bitmask or cardinality-specific
+/// result: each actual owner still requires its own explicit reap.
+#[must_use]
+#[derive(Debug)]
+pub enum CompleteParentWait {
+    Observed(CompleteWakeSet),
+    TimedOut,
+    ParentStopped(CompleteWakeSet),
 }
 /// Explicit deadline policy of the fixed-two interest test provider.
 /// Neither policy changes ordinary waits or scoped parent-stop semantics.
@@ -141,17 +153,21 @@ pub enum DeadlineWait {
     SettledExpired(WakeSet),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum ParentInterests {
     One((usize, u64)),
     Pair([(usize, u64); 2]),
     TaskSet2([(usize, u64); 2]),
+    // Immutable ordered actual host identities. A controller key clone
+    // shares this already allocated identity list, not task ownership.
+    CompleteSet(Arc<Vec<(usize, u64)>>),
 }
 impl ParentInterests {
     fn as_slice(&self) -> &[(usize, u64)] {
         match self {
             Self::One(identity) => std::slice::from_ref(identity),
             Self::Pair(identities) | Self::TaskSet2(identities) => identities,
+            Self::CompleteSet(identities) => identities.as_slice(),
         }
     }
 }
@@ -290,6 +306,25 @@ impl WakeSet {
     }
 }
 
+/// One atomic all-terminal observation in original scope order. Taking
+/// a permit does not reap the matching parked owner or another member.
+#[must_use]
+#[derive(Debug)]
+pub struct CompleteWakeSet {
+    permits: Vec<Option<ResumePermit>>,
+}
+impl CompleteWakeSet {
+    pub fn len(&self) -> usize {
+        self.permits.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.permits.is_empty()
+    }
+    pub fn take(&mut self, ordinal: usize) -> Option<ResumePermit> {
+        self.permits.get_mut(ordinal).and_then(Option::take)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Pending,
@@ -316,8 +351,8 @@ struct ParentScope {
 }
 #[derive(Debug, Default)]
 struct State {
-    slots: [Option<Slot>; CAPACITY],
-    generations: [u64; CAPACITY],
+    slots: Vec<Option<Slot>>,
+    generations: Vec<u64>,
     report: DriveReport,
     parent_nonce: u64,
     parent_scope: Option<ParentScope>,
@@ -510,7 +545,7 @@ fn worker(hub: &Hub, key: &InterestKey, work: Work) {
     }
 }
 
-/// Single responsible driver for a fixed two-slot operation domain.
+/// Single responsible driver for an explicitly bounded operation domain.
 ///
 /// Only the host event source is independently shareable. The driver
 /// itself has one responsibility owner; it may move, but not be shared
@@ -533,7 +568,7 @@ fn worker(hub: &Hub, key: &InterestKey, work: Work) {
 #[derive(Debug)]
 pub struct Driver {
     hub: Arc<Hub>,
-    workers: [Option<JoinHandle<()>>; CAPACITY],
+    workers: Vec<Option<JoinHandle<()>>>,
     // One responsible runner: Send remains possible, Sync is prohibited.
     runner: PhantomData<Cell<()>>,
 }
@@ -544,11 +579,47 @@ impl Default for Driver {
 }
 impl Driver {
     pub fn new() -> Self {
-        Self {
-            hub: Arc::new(Hub::default()),
-            workers: Default::default(),
-            runner: PhantomData,
+        Self::with_capacity(DEFAULT_CAPACITY).expect("default test driver capacity")
+    }
+    /// Select explicit host test-worker capacity before admission. The
+    /// legacy constructor remains exactly two slots. No guest heap or
+    /// hidden language-level capacity is conferred by this host allocation.
+    pub fn with_capacity(capacity: usize) -> Result<Self, DriveError> {
+        if !(1..=MAX_CONFIGURED_DRIVER_CAPACITY).contains(&capacity) {
+            return Err(DriveError::Capacity);
         }
+        let mut slots = Vec::new();
+        let mut generations = Vec::new();
+        let mut workers = Vec::new();
+        slots
+            .try_reserve_exact(capacity)
+            .map_err(|_| DriveError::Capacity)?;
+        generations
+            .try_reserve_exact(capacity)
+            .map_err(|_| DriveError::Capacity)?;
+        workers
+            .try_reserve_exact(capacity)
+            .map_err(|_| DriveError::Capacity)?;
+        slots.resize_with(capacity, || None);
+        generations.resize(capacity, 0);
+        workers.resize_with(capacity, || None);
+        let state = State {
+            slots,
+            generations,
+            ..State::default()
+        };
+        Ok(Self {
+            hub: Arc::new(Hub {
+                state: Mutex::new(state),
+                wake: Condvar::new(),
+                observe: Condvar::new(),
+            }),
+            workers,
+            runner: PhantomData,
+        })
+    }
+    pub fn capacity(&self) -> usize {
+        self.workers.len()
     }
     pub fn event_source(&self) -> EventSource {
         EventSource {
@@ -622,6 +693,28 @@ impl Driver {
         }
         Ok(())
     }
+    // A complete-set boundary cannot be partially observed by another
+    // wait policy while its membership identity is outstanding. Existing
+    // legacy Pair/Single/TaskSet2 behavior is unchanged; independent
+    // unrelated interests can still be driven.
+    fn check_complete_overlap(
+        state: &State,
+        left: &ParkedOp,
+        right: Option<&ParkedOp>,
+    ) -> Result<(), DriveError> {
+        if let Some(ParentScope {
+            interests: ParentInterests::CompleteSet(members),
+            ..
+        }) = &state.parent_scope
+        {
+            for child in std::iter::once(left).chain(right) {
+                if members.contains(&(child.key.slot, child.key.generation)) {
+                    return Err(DriveError::ParentScopeActive);
+                }
+            }
+        }
+        Ok(())
+    }
     // One atomic inspection and issuance under the publication mutex.
     // No wait policy, registration or winner choice belongs here.
     fn ready_snapshot(
@@ -629,6 +722,7 @@ impl Driver {
         left: &ParkedOp,
         right: Option<&ParkedOp>,
     ) -> Result<Option<WakeSet>, DriveError> {
+        Self::check_complete_overlap(state, left, right)?;
         let ls = state.slot(&left.key)?;
         let l = if matches!(ls.phase, Phase::Terminal(_)) {
             Some(ls.epoch.checked_add(1).ok_or(DriveError::Exhausted)?)
@@ -696,6 +790,7 @@ impl Driver {
         if let Some(right) = right {
             state.slot(&right.key)?;
         }
+        Self::check_complete_overlap(&state, left, right)?;
         // Registration and both actual readiness predicates are protected by
         // the same mutex as publication. Condvar::wait atomically releases it,
         // so an event cannot disappear between recheck and sleeping.
@@ -766,7 +861,7 @@ impl Driver {
     }
     /// Open a unique logical parent scope, independently of interest
     /// generations. Only one such explicit scope is admitted by this
-    /// fixed-two driver. A caller may signal it before actual registration.
+    /// driver. A caller may signal it before actual registration.
     pub fn open_parent_scope(
         &self,
         left: &ParkedOp,
@@ -810,7 +905,7 @@ impl Driver {
         let interests = parent_identity(left, right, task_set);
         state.parent_scope = Some(ParentScope {
             nonce,
-            interests,
+            interests: interests.clone(),
             requested: false,
             accepted: false,
         });
@@ -819,6 +914,236 @@ impl Driver {
             nonce,
             interests,
         })
+    }
+    // Validate actual borrowed owners, not caller-provided raw identities.
+    // Order is significant even when the all-terminal policy is symmetric.
+    fn validate_complete_members(&self, children: &[&ParkedOp]) -> Result<(), DriveError> {
+        if children.len() > self.capacity() {
+            return Err(DriveError::Capacity);
+        }
+        for (i, child) in children.iter().enumerate() {
+            Hub::check_key(&self.hub, &child.key)?;
+            if children[..i].iter().any(|other| {
+                other.key.slot == child.key.slot && other.key.generation == child.key.generation
+            }) {
+                return Err(DriveError::DuplicateInterest);
+            }
+        }
+        Ok(())
+    }
+    /// Open a protected scope for the exact ordered complete set of real
+    /// admitted interest owners. An empty set is valid and cannot create
+    /// a dummy worker. Old Pair/Single/TaskSet2 identity modes stay distinct.
+    pub fn open_complete_parent_scope(
+        &self,
+        children: &[&ParkedOp],
+    ) -> Result<ParentStopKey, DriveError> {
+        self.validate_complete_members(children)?;
+        let mut identities = Vec::new();
+        identities
+            .try_reserve_exact(children.len())
+            .map_err(|_| DriveError::Capacity)?;
+        identities.extend(
+            children
+                .iter()
+                .map(|child| (child.key.slot, child.key.generation)),
+        );
+        let interests = ParentInterests::CompleteSet(Arc::new(identities));
+        let mut state = self.hub.state.lock().map_err(|_| DriveError::HostFailure)?;
+        for child in children {
+            state.slot(&child.key)?;
+        }
+        if state.parent_scope.is_some() {
+            return Err(DriveError::ParentScopeActive);
+        }
+        let nonce = state
+            .parent_nonce
+            .checked_add(1)
+            .ok_or(DriveError::Exhausted)?;
+        state.parent_nonce = nonce;
+        state.parent_scope = Some(ParentScope {
+            nonce,
+            interests: interests.clone(),
+            requested: false,
+            accepted: false,
+        });
+        Ok(ParentStopKey {
+            hub: Arc::downgrade(&self.hub),
+            nonce,
+            interests,
+        })
+    }
+    /// Wait for the complete registered actual scope. Completion before
+    /// accepted parent stop wins, including an empty set. After accepted
+    /// stop there is no success or timeout before every member has really
+    /// published its terminal acknowledgement.
+    pub fn wait_complete_parent_timeout(
+        &self,
+        children: &[&ParkedOp],
+        key: &ParentStopKey,
+        timeout: Duration,
+    ) -> Result<CompleteParentWait, DriveError> {
+        self.wait_complete_parent_timeout_notify(children, key, timeout, || {})
+    }
+    pub(crate) fn wait_complete_parent_timeout_notify(
+        &self,
+        children: &[&ParkedOp],
+        key: &ParentStopKey,
+        timeout: Duration,
+        registered: impl FnOnce(),
+    ) -> Result<CompleteParentWait, DriveError> {
+        if !key.hub.ptr_eq(&Arc::downgrade(&self.hub)) {
+            return Err(DriveError::WrongDriver);
+        }
+        self.validate_complete_members(children)?;
+        let ParentInterests::CompleteSet(identities) = &key.interests else {
+            return Err(DriveError::WrongOwner);
+        };
+        if !identities.iter().copied().eq(children
+            .iter()
+            .map(|child| (child.key.slot, child.key.generation)))
+        {
+            return Err(DriveError::WrongOwner);
+        }
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or(DriveError::Timeout)?;
+        {
+            let state = self.hub.state.lock().map_err(|_| DriveError::HostFailure)?;
+            state.parent_scope(key)?;
+            for child in children {
+                state.slot(&child.key)?;
+            }
+        }
+        // Only correctly admitted invocation may close its own scope on
+        // abnormal failure. Wrong member set or orientation cannot discard
+        // an earlier accepted/requested signal.
+        let mut cleanup = ParentScopeCleanup {
+            hub: &self.hub,
+            key,
+            active: true,
+        };
+        let result = self.wait_complete_parent_inner(children, key, deadline, registered);
+        cleanup.active = result.is_err();
+        result
+    }
+    // Under one unchanged publication mutex, reserve all result capacity,
+    // validate actual terminal phases and every epoch increment, and only
+    // then advance all epochs. No partial issuance even on exhaustion.
+    fn complete_snapshot(
+        state: &mut State,
+        children: &[&ParkedOp],
+    ) -> Result<CompleteWakeSet, DriveError> {
+        let mut permits = Vec::new();
+        permits
+            .try_reserve_exact(children.len())
+            .map_err(|_| DriveError::Capacity)?;
+        for child in children {
+            let slot = state.slot(&child.key)?;
+            if !matches!(slot.phase, Phase::Terminal(_)) {
+                return Err(DriveError::NotReady);
+            }
+            let epoch = slot.epoch.checked_add(1).ok_or(DriveError::Exhausted)?;
+            permits.push(Some(ResumePermit {
+                key: child.key.clone(),
+                epoch,
+            }));
+        }
+        // All lookup/generations and arithmetic were preflighted under
+        // exactly this lock, no further fallible operations.
+        for permit in permits.iter().flatten() {
+            state.slots[permit.key.slot]
+                .as_mut()
+                .expect("validated complete slot")
+                .epoch = permit.epoch;
+        }
+        Ok(CompleteWakeSet { permits })
+    }
+    fn wait_complete_parent_inner(
+        &self,
+        children: &[&ParkedOp],
+        key: &ParentStopKey,
+        deadline: Instant,
+        registered: impl FnOnce(),
+    ) -> Result<CompleteParentWait, DriveError> {
+        let mut state = self.hub.state.lock().map_err(|_| DriveError::HostFailure)?;
+        state.parent_scope(key)?;
+        let mut registered = Some(registered);
+        let mut did_register = false;
+        loop {
+            if did_register {
+                state.report.rechecks = state.report.rechecks.saturating_add(1);
+                self.hub.observe.notify_all();
+            }
+            // Validate every actual member even if an earlier member is
+            // Pending. No probe may issue a partial permit.
+            let mut all_terminal = true;
+            for child in children {
+                if !matches!(state.slot(&child.key)?.phase, Phase::Terminal(_)) {
+                    all_terminal = false;
+                }
+            }
+            if all_terminal && !state.parent_scope(key)?.accepted {
+                let wake = Self::complete_snapshot(&mut state, children)?;
+                state.parent_scope = None;
+                return Ok(CompleteParentWait::Observed(wake));
+            }
+            let scope = state.parent_scope(key)?;
+            if scope.requested && !scope.accepted {
+                // All actual slots validated above, under the same mutex.
+                // Accept one genuine decision, stop only its Pending
+                // members; previously confirmed completion is immutable.
+                state.parent_scope_mut(key)?.accepted = true;
+                state.report.parent_stop_requests =
+                    state.report.parent_stop_requests.saturating_add(1);
+                for child in children {
+                    let slot = state.slots[child.key.slot]
+                        .as_mut()
+                        .expect("validated complete member");
+                    if slot.phase == Phase::Pending && !slot.stop {
+                        slot.stop = true;
+                        state.report.stop_requests = state.report.stop_requests.saturating_add(1);
+                    }
+                }
+                self.hub.wake.notify_all();
+            }
+            if state.parent_scope(key)?.accepted {
+                if all_terminal {
+                    let wake = Self::complete_snapshot(&mut state, children)?;
+                    state.report.parent_terminal_acks =
+                        state.report.parent_terminal_acks.saturating_add(1);
+                    state.parent_scope = None;
+                    return Ok(CompleteParentWait::ParentStopped(wake));
+                }
+                state = self
+                    .hub
+                    .wake
+                    .wait(state)
+                    .map_err(|_| DriveError::HostFailure)?;
+                continue;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                state.parent_scope = None;
+                return Ok(CompleteParentWait::TimedOut);
+            }
+            if !did_register {
+                did_register = true;
+                state.report.registrations = state.report.registrations.saturating_add(1);
+                self.hub.observe.notify_all();
+                if let Some(notify) = registered.take() {
+                    notify();
+                }
+                // Atomic arm/recheck, same lock before real sleep.
+                continue;
+            }
+            let (next, _) = self
+                .hub
+                .wake
+                .wait_timeout(state, remaining)
+                .map_err(|_| DriveError::HostFailure)?;
+            state = next;
+        }
     }
     /// Explicitly abandon an unused, unsignalled scope before waiting.
     /// A signalled scope must run its protected wait rather than discard
@@ -1328,7 +1653,9 @@ impl Drop for Driver {
             let _ = worker.join();
         }
         let mut state = self.hub.state.lock().unwrap_or_else(|p| p.into_inner());
-        state.slots = Default::default();
+        for slot in &mut state.slots {
+            *slot = None;
+        }
         state.parent_scope = None;
         self.hub.observe.notify_all();
     }
@@ -1742,7 +2069,7 @@ mod complete_task_set_scope_tests {
         e.wait_terminal(&lk, WATCHDOG).unwrap();
         assert_eq!(epoch(&e, &lk), 0);
         let scope = d.open_task_set_parent_scope(&left, &right).unwrap();
-        assert!(matches!(scope.interests, ParentInterests::TaskSet2(_)));
+        assert!(matches!(&scope.interests, ParentInterests::TaskSet2(_)));
         assert!(e.request_parent_stop(&scope).unwrap());
         assert!(!e.request_parent_stop(&scope).unwrap());
         assert_eq!(
@@ -2038,5 +2365,634 @@ mod complete_task_set_scope_tests {
             Completion::Value(102)
         );
         assert_eq!(d.finish().unwrap().settled, 2);
+    }
+}
+
+#[cfg(test)]
+mod configurable_complete_scope_tests {
+    use super::*;
+    const WATCHDOG: Duration = Duration::from_secs(5);
+    fn park(d: &mut Driver, value: u64) -> ParkedOp {
+        match d.advance(ColdOp::pending(value)) {
+            Step::Parked(owner) => owner,
+            other => panic!("expected actual parked worker: {other:?}"),
+        }
+    }
+    fn epoch(e: &EventSource, key: &InterestKey) -> u64 {
+        e.hub.state.lock().unwrap().slot(key).unwrap().epoch
+    }
+    fn observed(out: CompleteParentWait) -> CompleteWakeSet {
+        match out {
+            CompleteParentWait::Observed(wake) => wake,
+            other => panic!("expected actual complete observation: {other:?}"),
+        }
+    }
+    fn stopped(out: CompleteParentWait) -> CompleteWakeSet {
+        match out {
+            CompleteParentWait::ParentStopped(wake) => wake,
+            other => panic!("expected acknowledged parent stop: {other:?}"),
+        }
+    }
+    fn reap_ordered(
+        d: &mut Driver,
+        owners: Vec<ParkedOp>,
+        mut wake: CompleteWakeSet,
+        expected: &[Completion],
+    ) {
+        assert_eq!(wake.len(), owners.len());
+        assert_eq!(owners.len(), expected.len());
+        assert!(wake.take(owners.len()).is_none());
+        for (ordinal, owner) in owners.into_iter().enumerate() {
+            assert_eq!(
+                d.resume(owner, wake.take(ordinal).expect("actual member permit"))
+                    .unwrap(),
+                expected[ordinal]
+            );
+            assert!(wake.take(ordinal).is_none());
+        }
+    }
+    #[test]
+    fn configured_capacity_refusal_preserves_cold_owner_and_default_two() {
+        assert_eq!(Driver::new().capacity(), 2);
+        assert_eq!(Driver::with_capacity(0).unwrap_err(), DriveError::Capacity);
+        assert_eq!(
+            Driver::with_capacity(MAX_CONFIGURED_DRIVER_CAPACITY + 1).unwrap_err(),
+            DriveError::Capacity
+        );
+        let mut d = Driver::with_capacity(3).unwrap();
+        let mut owners: Vec<_> = (0..3).map(|n| park(&mut d, 10 + n)).collect();
+        let cold = match d.advance(ColdOp::pending(99)) {
+            Step::Refused {
+                operation,
+                error: DriveError::Capacity,
+            } => operation,
+            other => panic!("expected exact capacity refusal: {other:?}"),
+        };
+        assert_eq!(d.report().workers_started, 3);
+        let e = d.event_source();
+        let first = owners.remove(0);
+        e.release(&first.interest_key()).unwrap();
+        let mut wake = d.wait_any_timeout(&first, None, WATCHDOG).unwrap().unwrap();
+        assert_eq!(
+            d.resume(first, wake.take_left().unwrap()).unwrap(),
+            Completion::Value(10)
+        );
+        let retry = match d.advance(cold) {
+            Step::Parked(owner) => owner,
+            other => panic!("cold owner lost: {other:?}"),
+        };
+        owners.push(retry);
+        let refs: Vec<_> = owners.iter().collect();
+        let scope = d.open_complete_parent_scope(&refs).unwrap();
+        for owner in &owners {
+            e.release(&owner.interest_key()).unwrap();
+        }
+        let wake = observed(
+            d.wait_complete_parent_timeout(&refs, &scope, WATCHDOG)
+                .unwrap(),
+        );
+        reap_ordered(
+            &mut d,
+            owners,
+            wake,
+            &[
+                Completion::Value(11),
+                Completion::Value(12),
+                Completion::Value(99),
+            ],
+        );
+        let report = d.finish().unwrap();
+        assert_eq!((report.workers_started, report.settled), (4, 4));
+    }
+    #[test]
+    fn complete_set_zero_one_three_five_twenty_and_beyond_mask_actual_completion_first() {
+        for count in [0usize, 1, 3, 5, 20, 65] {
+            let mut d = Driver::with_capacity(count.max(1)).unwrap();
+            let owners: Vec<_> = (0..count).map(|n| park(&mut d, 100 + n as u64)).collect();
+            let e = d.event_source();
+            for owner in &owners {
+                let k = owner.interest_key();
+                e.release(&k).unwrap();
+                e.wait_terminal(&k, WATCHDOG).unwrap();
+                assert_eq!(epoch(&e, &k), 0);
+            }
+            let refs: Vec<_> = owners.iter().collect();
+            let scope = d.open_complete_parent_scope(&refs).unwrap();
+            assert!(e.request_parent_stop(&scope).unwrap());
+            let wake = observed(
+                d.wait_complete_parent_timeout_notify(&refs, &scope, Duration::ZERO, || {
+                    panic!("complete set must not register")
+                })
+                .unwrap(),
+            );
+            assert_eq!(wake.is_empty(), count == 0);
+            for owner in &owners {
+                assert_eq!(epoch(&e, &owner.interest_key()), 1);
+            }
+            assert_eq!(
+                e.request_parent_stop(&scope),
+                Err(DriveError::StaleParentScope)
+            );
+            let before = d.report();
+            assert_eq!(
+                (
+                    before.registrations,
+                    before.parent_stop_requests,
+                    before.parent_terminal_acks,
+                    before.stop_requests,
+                    before.settled
+                ),
+                (0, 0, 0, 0, 0)
+            );
+            let expected: Vec<_> = (0..count)
+                .map(|n| Completion::Value(100 + n as u64))
+                .collect();
+            reap_ordered(&mut d, owners, wake, &expected);
+            let report = d.finish().unwrap();
+            assert_eq!(
+                (report.workers_started, report.settled),
+                (count as u64, count as u64)
+            );
+        }
+    }
+    #[test]
+    fn complete_registered_partial_release_does_not_issue_or_advance_any_permit() {
+        let mut d = Driver::with_capacity(5).unwrap();
+        let owners: Vec<_> = (0..5).map(|n| park(&mut d, 20 + n)).collect();
+        let refs: Vec<_> = owners.iter().collect();
+        let scope = d.open_complete_parent_scope(&refs).unwrap();
+        let e = d.event_source();
+        let controller = e.clone();
+        let keys: Vec<_> = owners.iter().map(ParkedOp::interest_key).collect();
+        let signal = scope.clone();
+        let thread = thread::spawn(move || {
+            controller.wait_registrations(1, WATCHDOG).unwrap();
+            for key in &keys[..2] {
+                controller.release(key).unwrap();
+                controller.wait_terminal(key, WATCHDOG).unwrap();
+            }
+            controller.notify_spurious();
+            controller.wait_rechecks(2, WATCHDOG).unwrap();
+            {
+                let state = controller.hub.state.lock().unwrap();
+                assert!(state.parent_scope(&signal).is_ok());
+                for key in &keys {
+                    assert_eq!(state.slot(key).unwrap().epoch, 0);
+                }
+            }
+            for key in &keys[2..] {
+                controller.release(key).unwrap();
+            }
+        });
+        let wake = observed(
+            d.wait_complete_parent_timeout(&refs, &scope, WATCHDOG)
+                .unwrap(),
+        );
+        thread.join().unwrap();
+        assert_eq!(d.report().registrations, 1);
+        assert_eq!(d.report().resumes, 0);
+        reap_ordered(
+            &mut d,
+            owners,
+            wake,
+            &[
+                Completion::Value(20),
+                Completion::Value(21),
+                Completion::Value(22),
+                Completion::Value(23),
+                Completion::Value(24),
+            ],
+        );
+        assert_eq!(d.finish().unwrap().settled, 5);
+    }
+    #[test]
+    fn complete_registered_stop_acks_every_pending_member_preserves_independent_worker() {
+        let mut d = Driver::with_capacity(6).unwrap();
+        let owners: Vec<_> = (0..5).map(|n| park(&mut d, 30 + n)).collect();
+        let independent = park(&mut d, 88);
+        let e = d.event_source();
+        let prior = owners[2].interest_key();
+        e.release(&prior).unwrap();
+        e.wait_terminal(&prior, WATCHDOG).unwrap();
+        let refs: Vec<_> = owners.iter().collect();
+        let scope = d.open_complete_parent_scope(&refs).unwrap();
+        let controller = e.clone();
+        let signal = scope.clone();
+        let thread = thread::spawn(move || {
+            controller.wait_registrations(1, WATCHDOG).unwrap();
+            assert!(controller.request_parent_stop(&signal).unwrap());
+        });
+        let wake = stopped(
+            d.wait_complete_parent_timeout(&refs, &scope, WATCHDOG)
+                .unwrap(),
+        );
+        thread.join().unwrap();
+        let before = d.report();
+        assert_eq!(
+            (
+                before.registrations,
+                before.parent_stop_requests,
+                before.parent_terminal_acks,
+                before.stop_requests,
+                before.settled
+            ),
+            (1, 1, 1, 4, 0)
+        );
+        {
+            let state = e.hub.state.lock().unwrap();
+            let slot = state.slot(&independent.key).unwrap();
+            assert_eq!(slot.phase, Phase::Pending);
+            assert!(!slot.stop);
+            assert_eq!(slot.epoch, 0);
+        }
+        reap_ordered(
+            &mut d,
+            owners,
+            wake,
+            &[
+                Completion::Cancelled,
+                Completion::Cancelled,
+                Completion::Value(32),
+                Completion::Cancelled,
+                Completion::Cancelled,
+            ],
+        );
+        e.release(&independent.interest_key()).unwrap();
+        let mut wake = d
+            .wait_any_timeout(&independent, None, WATCHDOG)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            d.resume(independent, wake.take_left().unwrap()).unwrap(),
+            Completion::Value(88)
+        );
+        assert_eq!(d.finish().unwrap().settled, 6);
+    }
+    #[test]
+    fn complete_timeout_and_wrong_order_leave_real_owners_no_partial_epochs() {
+        let mut d = Driver::with_capacity(3).unwrap();
+        let owners: Vec<_> = (0..3).map(|n| park(&mut d, 40 + n)).collect();
+        let e = d.event_source();
+        e.release(&owners[0].key).unwrap();
+        e.wait_terminal(&owners[0].key, WATCHDOG).unwrap();
+        let refs: Vec<_> = owners.iter().collect();
+        let scope = d.open_complete_parent_scope(&refs).unwrap();
+        assert!(matches!(
+            d.wait_complete_parent_timeout(&refs, &scope, Duration::ZERO)
+                .unwrap(),
+            CompleteParentWait::TimedOut
+        ));
+        assert_eq!(epoch(&e, &owners[0].key), 0);
+        assert_eq!(
+            e.request_parent_stop(&scope),
+            Err(DriveError::StaleParentScope)
+        );
+        assert_eq!(
+            d.open_complete_parent_scope(&[&owners[0], &owners[0]])
+                .unwrap_err(),
+            DriveError::DuplicateInterest
+        );
+        let mut foreign = Driver::new();
+        let foreign_owner = park(&mut foreign, 99);
+        assert_eq!(
+            d.open_complete_parent_scope(&[&owners[0], &foreign_owner])
+                .unwrap_err(),
+            DriveError::WrongDriver
+        );
+        let scope = d.open_complete_parent_scope(&refs).unwrap();
+        assert!(e.request_parent_stop(&scope).unwrap());
+        assert_eq!(
+            d.wait_complete_parent_timeout(
+                &[&owners[1], &owners[0], &owners[2]],
+                &scope,
+                Duration::ZERO
+            )
+            .unwrap_err(),
+            DriveError::WrongOwner
+        );
+        assert_eq!(
+            d.wait_parent_timeout(&owners[0], &owners[1], &scope, Duration::ZERO)
+                .unwrap_err(),
+            DriveError::WrongOwner
+        );
+        assert_eq!(d.close_parent_scope(&scope), Err(DriveError::Unresolved));
+        let wake = stopped(
+            d.wait_complete_parent_timeout(&refs, &scope, Duration::ZERO)
+                .unwrap(),
+        );
+        let old = owners[0].interest_key();
+        reap_ordered(
+            &mut d,
+            owners,
+            wake,
+            &[
+                Completion::Value(40),
+                Completion::Cancelled,
+                Completion::Cancelled,
+            ],
+        );
+        let replacement = park(&mut d, 77);
+        assert_eq!(e.release(&old), Err(DriveError::StaleInterest));
+        e.release(&replacement.key).unwrap();
+        let mut wake = d
+            .wait_any_timeout(&replacement, None, WATCHDOG)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            d.resume(replacement, wake.take_left().unwrap()).unwrap(),
+            Completion::Value(77)
+        );
+        assert_eq!(d.finish().unwrap().settled, 4);
+        let fe = foreign.event_source();
+        fe.release(&foreign_owner.key).unwrap();
+        let mut w = foreign
+            .wait_any_timeout(&foreign_owner, None, WATCHDOG)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            foreign
+                .resume(foreign_owner, w.take_left().unwrap())
+                .unwrap(),
+            Completion::Value(99)
+        );
+        foreign.finish().unwrap();
+    }
+    #[test]
+    fn complete_scope_prevents_partial_legacy_snapshot_and_preserves_preexisting_permit() {
+        let mut d = Driver::with_capacity(3).unwrap();
+        let left = park(&mut d, 55);
+        let right = park(&mut d, 56);
+        let independent = park(&mut d, 57);
+        let e = d.event_source();
+        e.release(&left.key).unwrap();
+        e.wait_terminal(&left.key, WATCHDOG).unwrap();
+        e.release(&independent.key).unwrap();
+        e.wait_terminal(&independent.key, WATCHDOG).unwrap();
+        let mut before = d.try_ready_any(&left, None).unwrap().unwrap();
+        let scope = d.open_complete_parent_scope(&[&left, &right]).unwrap();
+        assert_eq!(
+            d.try_ready_any(&left, None).unwrap_err(),
+            DriveError::ParentScopeActive
+        );
+        assert_eq!(
+            d.wait_any(&right, None).unwrap_err(),
+            DriveError::ParentScopeActive
+        );
+        assert_eq!(
+            d.wait_any_timeout(&left, Some(&independent), WATCHDOG)
+                .unwrap_err(),
+            DriveError::ParentScopeActive
+        );
+        assert_eq!(epoch(&e, &left.key), 1);
+        assert_eq!(epoch(&e, &independent.key), 0);
+        assert_eq!(d.report().registrations, 0);
+        let refused = d.resume(left, before.take_left().unwrap()).unwrap_err();
+        assert_eq!(refused.error, DriveError::ParentScopeActive);
+        let mut independent_wake = d.try_ready_any(&independent, None).unwrap().unwrap();
+        assert_eq!(
+            d.resume(independent, independent_wake.take_left().unwrap())
+                .unwrap(),
+            Completion::Value(57)
+        );
+        d.close_parent_scope(&scope).unwrap();
+        assert_eq!(
+            d.resume(refused.operation, refused.permit).unwrap(),
+            Completion::Value(55)
+        );
+        e.release(&right.key).unwrap();
+        let mut w = d.wait_any_timeout(&right, None, WATCHDOG).unwrap().unwrap();
+        assert_eq!(
+            d.resume(right, w.take_left().unwrap()).unwrap(),
+            Completion::Value(56)
+        );
+        assert_eq!(d.finish().unwrap().settled, 3);
+    }
+    #[test]
+    fn complete_epoch_exhaustion_preflights_entire_permit_set_before_any_mutation() {
+        let mut d = Driver::with_capacity(3).unwrap();
+        let owners: Vec<_> = (0..3).map(|n| park(&mut d, 70 + n)).collect();
+        let e = d.event_source();
+        for o in &owners {
+            e.release(&o.key).unwrap();
+            e.wait_terminal(&o.key, WATCHDOG).unwrap();
+        }
+        // Simulate generation-independent permit epoch exhaustion, not a
+        // fabricated terminal result. All actual workers published.
+        e.hub
+            .state
+            .lock()
+            .unwrap()
+            .slot_mut(&owners[2].key)
+            .unwrap()
+            .epoch = u64::MAX;
+        let refs: Vec<_> = owners.iter().collect();
+        let key = d.open_complete_parent_scope(&refs).unwrap();
+        assert_eq!(
+            d.wait_complete_parent_timeout(&refs, &key, Duration::ZERO)
+                .unwrap_err(),
+            DriveError::Exhausted
+        );
+        assert_eq!(epoch(&e, &owners[0].key), 0);
+        assert_eq!(epoch(&e, &owners[1].key), 0);
+        assert_eq!(epoch(&e, &owners[2].key), u64::MAX);
+        assert_eq!(
+            e.request_parent_stop(&key),
+            Err(DriveError::StaleParentScope)
+        );
+        e.hub
+            .state
+            .lock()
+            .unwrap()
+            .slot_mut(&owners[2].key)
+            .unwrap()
+            .epoch = 0;
+        let key = d.open_complete_parent_scope(&refs).unwrap();
+        let wake = observed(
+            d.wait_complete_parent_timeout(&refs, &key, Duration::ZERO)
+                .unwrap(),
+        );
+        reap_ordered(
+            &mut d,
+            owners,
+            wake,
+            &[
+                Completion::Value(70),
+                Completion::Value(71),
+                Completion::Value(72),
+            ],
+        );
+        assert_eq!(d.finish().unwrap().settled, 3);
+    }
+    // Append inside configurable_complete_scope_tests in natk-core/src/codrive.rs.
+    #[test]
+    fn complete_positive_timeout_after_partial_publication_keeps_all_epochs() {
+        let mut d = Driver::with_capacity(3).unwrap();
+        let owners: Vec<_> = (0..3).map(|n| park(&mut d, 120 + n)).collect();
+        let e = d.event_source();
+        let first = owners[0].interest_key();
+        e.release(&first).unwrap();
+        e.wait_terminal(&first, WATCHDOG).unwrap();
+        let refs: Vec<_> = owners.iter().collect();
+        let scope = d.open_complete_parent_scope(&refs).unwrap();
+        let start = Instant::now();
+        let delay = Duration::from_millis(20);
+        assert!(matches!(
+            d.wait_complete_parent_timeout(&refs, &scope, delay)
+                .unwrap(),
+            CompleteParentWait::TimedOut
+        ));
+        assert!(start.elapsed() >= delay);
+        for owner in &owners {
+            assert_eq!(epoch(&e, &owner.key), 0);
+        }
+        assert_eq!(
+            e.request_parent_stop(&scope),
+            Err(DriveError::StaleParentScope)
+        );
+        let report = d.report();
+        assert_eq!(
+            (
+                report.registrations,
+                report.stop_requests,
+                report.parent_stop_requests,
+                report.settled
+            ),
+            (1, 0, 0, 0)
+        );
+        let retry = d.open_complete_parent_scope(&refs).unwrap();
+        assert!(e.request_parent_stop(&retry).unwrap());
+        let wake = stopped(
+            d.wait_complete_parent_timeout(&refs, &retry, WATCHDOG)
+                .unwrap(),
+        );
+        reap_ordered(
+            &mut d,
+            owners,
+            wake,
+            &[
+                Completion::Value(120),
+                Completion::Cancelled,
+                Completion::Cancelled,
+            ],
+        );
+        let report = d.finish().unwrap();
+        assert_eq!(
+            (
+                report.parent_stop_requests,
+                report.parent_terminal_acks,
+                report.stop_requests,
+                report.settled
+            ),
+            (1, 1, 2, 3)
+        );
+    }
+
+    #[test]
+    fn successful_complete_snapshot_supersedes_old_member_permit() {
+        let mut d = Driver::with_capacity(3).unwrap();
+        let left = park(&mut d, 201);
+        let right = park(&mut d, 202);
+        let independent = park(&mut d, 203);
+        let e = d.event_source();
+        for owner in [&left, &right, &independent] {
+            e.release(&owner.key).unwrap();
+            e.wait_terminal(&owner.key, WATCHDOG).unwrap();
+        }
+        let mut old = d.try_ready_any(&left, Some(&independent)).unwrap().unwrap();
+        let scope = d.open_complete_parent_scope(&[&left, &right]).unwrap();
+        let mut complete = observed(
+            d.wait_complete_parent_timeout(&[&left, &right], &scope, Duration::ZERO)
+                .unwrap(),
+        );
+        assert_eq!(epoch(&e, &left.key), 2);
+        assert_eq!(epoch(&e, &right.key), 1);
+        assert_eq!(epoch(&e, &independent.key), 1);
+        let stale = d.resume(left, old.take_left().unwrap()).unwrap_err();
+        assert_eq!(stale.error, DriveError::StalePermit);
+        // The rejected old permission returns the real owner. The latest full
+        // snapshot permission and independent old permission remain valid.
+        assert_eq!(
+            d.resume(stale.operation, complete.take(0).unwrap())
+                .unwrap(),
+            Completion::Value(201)
+        );
+        assert_eq!(
+            d.resume(right, complete.take(1).unwrap()).unwrap(),
+            Completion::Value(202)
+        );
+        assert_eq!(
+            d.resume(independent, old.take_right().unwrap()).unwrap(),
+            Completion::Value(203)
+        );
+        assert_eq!(d.finish().unwrap().settled, 3);
+    }
+
+    #[test]
+    fn complete_registered_stop_and_release_beyond_sixty_four_actual_workers() {
+        // Exercise actual registration and publication on both sides of the
+        // former bitmask boundary; no fake terminal state or dummy members.
+        for stop in [false, true] {
+            let count = 65usize;
+            let mut d = Driver::with_capacity(count).unwrap();
+            let owners: Vec<_> = (0..count).map(|n| park(&mut d, 300 + n as u64)).collect();
+            let refs: Vec<_> = owners.iter().collect();
+            let scope = d.open_complete_parent_scope(&refs).unwrap();
+            let e = d.event_source();
+            let controller = e.clone();
+            let signal = scope.clone();
+            let keys: Vec<_> = owners.iter().map(ParkedOp::interest_key).collect();
+            let controller_thread = thread::spawn(move || {
+                controller.wait_registrations(1, WATCHDOG).unwrap();
+                if stop {
+                    assert!(controller.request_parent_stop(&signal).unwrap());
+                } else {
+                    for key in &keys {
+                        controller.release(key).unwrap();
+                    }
+                }
+            });
+            let decision = d
+                .wait_complete_parent_timeout(&refs, &scope, WATCHDOG)
+                .unwrap();
+            controller_thread.join().unwrap();
+            let wake = if stop {
+                stopped(decision)
+            } else {
+                observed(decision)
+            };
+            let before = d.report();
+            assert_eq!(
+                (
+                    before.workers_started,
+                    before.registrations,
+                    before.parent_stop_requests,
+                    before.parent_terminal_acks,
+                    before.stop_requests,
+                    before.settled
+                ),
+                (
+                    count as u64,
+                    1,
+                    u64::from(stop),
+                    u64::from(stop),
+                    if stop { count as u64 } else { 0 },
+                    0
+                )
+            );
+            for owner in &owners {
+                assert_eq!(epoch(&e, &owner.key), 1);
+            }
+            let expected: Vec<_> = (0..count)
+                .map(|n| {
+                    if stop {
+                        Completion::Cancelled
+                    } else {
+                        Completion::Value(300 + n as u64)
+                    }
+                })
+                .collect();
+            reap_ordered(&mut d, owners, wake, &expected);
+            assert_eq!(d.finish().unwrap().settled, count as u64);
+        }
     }
 }

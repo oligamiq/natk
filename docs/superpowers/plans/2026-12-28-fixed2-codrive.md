@@ -1008,3 +1008,26 @@ Post-R49 bounded native and Stage0 accountable typed source graph complete
 only after full verification. General user-authored finite generic
 TaskHandle<T> instantiation, arbitrary task owner groups/live scope graph,
 production async I/O and open language syntax stay separate.
+
+### R50a actual configurable host Driver complete-member vector
+
+- [x] Root approved general finite member capacity via existing source
+  scope_open(capacity), not fixed TaskSet3 or invented syntax.
+- [x] Actual tests-only RED missing configurable complete APIs.
+- [x] Actual explicit variable capacity1..128 host bound, old default2;
+  ordered actual unique member identities/empty, full terminal epoch
+  preflight before mutation, no partial snapshot/reap, complete permit
+  vector, actual accepted cancellation all terminal ack; unrelated
+  legacy operations preserved.
+- [x] Actual GREEN10 real worker tests 0/1/3/5/20/65, registered
+  ReleaseAll and accepted Stop at65 (beyond mask), exact ordered reaps,
+  actual partial release/no epoch, positive watchdog/retry, selective
+  overlap and prior permit supersession, independent worker/permit,
+  capacity refusal preserves same ColdOp, epoch exhaustion atomic,
+  mismatch/foreign/stale negatives. Independent preaudit clean, strict
+  Clippy. Existing modes unchanged.
+- [x] Independent actual review/full regression/exact native fixedpoint/push.
+
+Next R50b actual configurable provider capacity and variable registry
+using same typed source/native artifact and scope_open(capacity), legacy
+fixed defaults intact. No generic declaration syntax decision inferred.

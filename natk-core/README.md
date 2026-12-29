@@ -4323,3 +4323,25 @@ proof/hard failure. This completes bounded ordinary + protected typed
 scope parity in Stage0 and native, not arbitrary N/generic TaskHandle<T>,
 open source syntax or production WASI. Normal scope exit unresolved
 still rejects; accepted protective stop retains explicit owners.
+
+### Actual configurable host Driver complete member set (R50a)
+
+Explicit `Driver::with_capacity` host test-provider bound1..128;
+`Driver::new` retains previous default2. Variable ordered exact unique
+(slot,generation,hub) complete-set identity, true empty set, actual full
+terminal permit vector, no fixed-N sibling dummy or bitmask ceiling.
+Completion-first before external cancellation acceptance; complete
+snapshot checks all actual terminal states and preflights every epoch
+and vector allocation before any mutation. Accepted stop waits actual
+all pending member acknowledgments and preserves already terminal
+results; ordinary positive watchdog retains owners and no partial epoch.
+Selected active members reject overlapping old ordinary snapshot/wait
+and reap, existing unrelated owners remain driveable; successful complete
+snapshot supersedes old selected permit, unrelated permit remains valid.
+Actual 0/1/3/5/20/65 worker sets, registered partial release, explicit
+capacity refusal retains same cold owner, real independent worker,
+actual 65-worker registered release and Stop (not a u64 mask), explicit
+every reap. Old Pair/Single/TaskSet2/default modes remain bounded as
+before. This is host driver support, no guest implicit storage; actual
+configured typed scope provider integration via existing scope_open
+and same source/native artifact is next, not a fixed TaskSet3.
