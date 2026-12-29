@@ -228,6 +228,15 @@ fn codrive_primitive(name: &str) -> bool {
         || HostGraphMode::from_source(name).is_some()
 }
 
+#[path = "host_scope_contract.rs"]
+mod host_scope_contract;
+fn typed_scope_primitive(name: &str) -> bool {
+    host_codrive::SCOPE_TYPED_NAMES.contains(&name)
+}
+fn any_codrive_primitive(name: &str) -> bool {
+    codrive_primitive(name) || typed_scope_primitive(name)
+}
+
 fn storage_primitive(name: &str) -> bool {
     matches!(
         name,
@@ -389,11 +398,21 @@ fn derive_task_obligations(
     roles: &[Option<ScalarType>; 9],
     span: Span,
 ) -> CResult<()> {
-    for root in roles[4..7]
+    let roots = roles[4..7]
         .iter()
         .chain(roles[7..].iter().filter(|r| r.is_some()))
-    {
-        let Some(ScalarType::Resource(id)) = *root else {
+        .copied()
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| Diagnostic {
+            phase: Phase::Type,
+            span,
+            message: "invalid task obligation host role".into(),
+        })?;
+    derive_task_roots(enums, &roots, span)
+}
+fn derive_task_roots(enums: &mut [EnumDef<'_>], roots: &[ScalarType], span: Span) -> CResult<()> {
+    for &root in roots {
+        let ScalarType::Resource(id) = root else {
             return fail(span, "invalid task obligation host role");
         };
         let def = &mut enums[id as usize];
@@ -2513,6 +2532,8 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
         .collect();
     let mut roles: [Option<ScalarType>; 9] = [None; 9]; // input, provider, block, pool, op, pair, winner, task, join ticket
     let mut has_codrive = false;
+    let mut has_typed_scope = false;
+    let mut scope_roles = host_scope_contract::Roles::default();
     let mut has_task = false;
     let mut async_codrive_authority = None;
     let mut graph_mode = HostGraphMode::Ordinary;
@@ -2534,11 +2555,12 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
                 && !storage_primitive(kind.value)
                 && kind.value != "block_publish"
                 && kind.value != "block_report"
-                && !codrive_primitive(kind.value))
+                && !any_codrive_primitive(kind.value))
         {
             return fail(attr.span, "unsupported host backing primitive");
         }
         has_codrive |= codrive_primitive(kind.value);
+        has_typed_scope |= typed_scope_primitive(kind.value);
         has_task |= host_codrive::TASK_NAMES.contains(&kind.value);
         if let Some(mode) = HostGraphMode::from_source(kind.value) {
             if async_codrive_authority.replace(h.name.value).is_some() {
@@ -2555,6 +2577,15 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
         has_diagnostics |= kind.value == "block_report";
         if !names.insert(kind.value) {
             return fail(h.name.span, "duplicate host backing primitive");
+        }
+        if typed_scope_primitive(kind.value) {
+            let result = h
+                .result
+                .as_ref()
+                .map(|t| scalar(t, &enums))
+                .transpose()?
+                .unwrap_or(ScalarType::Unit);
+            scope_roles.discover(kind.value, result, &enums, h.name.span)?;
         }
         let role = match kind.value {
             "input_open" => Some(0),
@@ -2616,7 +2647,27 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
             roles[role] = Some(resource);
         }
     }
-    if names.len()
+    if has_typed_scope {
+        if names.len() != host_codrive::SCOPE_TYPED_NAMES.len()
+            || !names.iter().all(|name| typed_scope_primitive(name))
+            || has_codrive
+            || has_task
+            || has_input
+            || has_storage
+            || has_output
+            || has_diagnostics
+            || module
+                .items
+                .iter()
+                .any(|item| matches!(&item.value, Item::Function(f) if f.is_async))
+        {
+            return fail(
+                module_span,
+                "incomplete/mixed typed accountable scope capability; synchronous source only",
+            );
+        }
+        scope_roles.complete(module_span)?;
+    } else if names.len()
         != 4 * usize::from(has_input)
             + 8 * usize::from(has_storage)
             + usize::from(names.contains("block_truncate"))
@@ -2719,127 +2770,137 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
                     && d.variants[1].1 == b
             })
         };
-        let valid = match primitive {
-            "input_open" | "provider_open" | "pool_open" => parameters.is_empty(),
-            "op_new" => {
-                parameters == [pool, boolean, word]
-                    && refs == [Some(true), None, None]
-                    && variant_pair(op, word, true)
+        let valid = if has_typed_scope {
+            scope_roles.valid(primitive, &parameters, &refs, result, &enums)
+        } else {
+            match primitive {
+                "input_open" | "provider_open" | "pool_open" => parameters.is_empty(),
+                "op_new" => {
+                    parameters == [pool, boolean, word]
+                        && refs == [Some(true), None, None]
+                        && variant_pair(op, word, true)
+                }
+                "task_spawn" => {
+                    parameters == [op]
+                        && refs == [None]
+                        && matches!(result,ScalarType::Enum(id) if {let d=&enums[id as usize]; d.noncopy && d.try_tags.is_none() && d.variants.iter().copied().eq([("Spawned",task),("Refused",op)])})
+                }
+                "task_request_cancel" => {
+                    parameters == [task] && refs == [Some(true)] && result == unit
+                }
+                "task_prepare_join" | "task_prepare_cancel_join" => {
+                    parameters == [task] && refs == [None] && result == ticket
+                }
+                "task_take_join" => {
+                    parameters == [ticket]
+                        && refs == [None]
+                        && matches!(result,ScalarType::Enum(id) if {let d=&enums[id as usize]; !d.noncopy && d.try_tags.is_none() && d.variants.iter().copied().eq([("Completed",word),("Cancelled",unit),("HostFailure",unit)])})
+                }
+                "task_test_create_failure" => {
+                    parameters == [pool] && refs == [Some(true)] && variant_pair(op, word, true)
+                }
+                "task_wait_join_async" => {
+                    parameters == [ticket] && refs == [None] && result == ticket
+                }
+                "task_wait_join_parent_async" => {
+                    parameters == [ticket]
+                        && refs == [None]
+                        && matches!(result, ScalarType::Enum(id) if { let d=&enums[id as usize]; d.noncopy && d.try_tags.is_none() && d.variants.iter().copied().eq([("Observed",ticket),("ParentStopped",ticket)]) })
+                }
+                "task_wait_set_parent_async" => {
+                    parameters == [ticket, ticket]
+                        && refs == [None, None]
+                        && matches!(result, ScalarType::EnumWide { id, .. } if {
+                            let d = &enums[id as usize];
+                            d.noncopy && d.try_tags.is_none() && d.variants.len() == 2
+                                && d.variants[0].0 == "Observed" && d.variants[1].0 == "ParentStopped"
+                                && d.variants[0].1 == d.variants[1].1
+                                && matches!(d.variants[0].1, ScalarType::Product { id, fields: 2 } if {
+                                    let p = &enums[id as usize];
+                                    p.noncopy && p.product_types == [ticket, ticket]
+                                })
+                        })
+                }
+                "pair_make" => parameters == [op, op] && refs == [None, None] && result == pair,
+                "pair_advance" | "test_pair_release" | "test_pair_terminal" => {
+                    parameters == [pair, boolean] && refs == [Some(true), None] && result == word
+                }
+                "pair_wait_async" => parameters == [pair] && refs == [None] && result == pair,
+                "pair_wait_parent_async" => {
+                    parameters == [pair]
+                        && refs == [None]
+                        && matches!(result, ScalarType::Enum(id) if {
+                            let d=&enums[id as usize];
+                            d.noncopy && d.try_tags.is_none() &&
+                            d.variants.iter().copied().eq([("Observed",pair),("TimedOut",pair),("ParentStopped",pair)])
+                        })
+                }
+                "pair_wait_deadline_async" => {
+                    parameters == [pair, word, boolean]
+                        && refs == [None, None, None]
+                        && matches!(result, ScalarType::Enum(id) if {
+                            let d=&enums[id as usize];
+                            d.noncopy && d.try_tags.is_none() &&
+                            d.variants.iter().copied().eq([("Observed",pair),("FastExpired",pair),("SettledExpired",pair)])
+                        })
+                }
+                "pair_observe" | "pair_wait" => {
+                    parameters == [pair] && refs == [Some(true)] && result == word
+                }
+                "pair_finish" => {
+                    parameters == [pair, boolean] && refs == [None, None] && result == winner
+                }
+                "winner_completion" => {
+                    parameters == [winner] && refs == [Some(false)] && completion()
+                }
+                "winner_take_loser" => parameters == [winner] && refs == [None] && result == op,
+                "op_advance" | "test_op_release" | "test_op_terminal" => {
+                    parameters == [op] && refs == [Some(true)] && result == word
+                }
+                "op_observe" => parameters == [op] && refs == [Some(true)] && result == boolean,
+                "op_take" => parameters == [op] && refs == [None] && completion(),
+                "op_stop" => parameters == [op] && refs == [Some(true)] && result == unit,
+                "pool_close" => {
+                    parameters == [pool] && refs == [None] && variant_pair(unit, pool, true)
+                }
+                "pair_stop" => {
+                    parameters == [pair, boolean] && refs == [Some(true), None] && result == unit
+                }
+                "input_len" => parameters == [input] && refs == [Some(false)] && result == word,
+                "input_byte" => {
+                    parameters == [input, word] && refs == [Some(false), None] && result == word
+                }
+                "input_close" => parameters == [input] && refs == [None] && result == unit,
+                "block_alloc" => {
+                    parameters == [provider, word]
+                        && refs == [Some(false), None]
+                        && variant_pair(block, word, true)
+                }
+                "block_len" => parameters == [block] && refs == [Some(false)] && result == word,
+                "block_get" => {
+                    parameters == [block, word]
+                        && refs == [Some(false), None]
+                        && variant_pair(word, word, false)
+                }
+                "block_push" | "block_truncate" => {
+                    parameters == [block, word]
+                        && refs == [Some(true), None]
+                        && variant_pair(unit, word, false)
+                }
+                "block_set" => {
+                    parameters == [block, word, word]
+                        && refs == [Some(true), None, None]
+                        && variant_pair(unit, word, false)
+                }
+                "block_close" => parameters == [block] && refs == [None] && result == unit,
+                "block_publish" | "block_report" => {
+                    parameters == [block] && refs == [None] && variant_pair(unit, block, true)
+                }
+                "provider_close" => {
+                    parameters == [provider] && refs == [None] && variant_pair(unit, provider, true)
+                }
+                _ => false,
             }
-            "task_spawn" => {
-                parameters == [op]
-                    && refs == [None]
-                    && matches!(result,ScalarType::Enum(id) if {let d=&enums[id as usize]; d.noncopy && d.try_tags.is_none() && d.variants.iter().copied().eq([("Spawned",task),("Refused",op)])})
-            }
-            "task_request_cancel" => parameters == [task] && refs == [Some(true)] && result == unit,
-            "task_prepare_join" | "task_prepare_cancel_join" => {
-                parameters == [task] && refs == [None] && result == ticket
-            }
-            "task_take_join" => {
-                parameters == [ticket]
-                    && refs == [None]
-                    && matches!(result,ScalarType::Enum(id) if {let d=&enums[id as usize]; !d.noncopy && d.try_tags.is_none() && d.variants.iter().copied().eq([("Completed",word),("Cancelled",unit),("HostFailure",unit)])})
-            }
-            "task_test_create_failure" => {
-                parameters == [pool] && refs == [Some(true)] && variant_pair(op, word, true)
-            }
-            "task_wait_join_async" => parameters == [ticket] && refs == [None] && result == ticket,
-            "task_wait_join_parent_async" => {
-                parameters == [ticket]
-                    && refs == [None]
-                    && matches!(result, ScalarType::Enum(id) if { let d=&enums[id as usize]; d.noncopy && d.try_tags.is_none() && d.variants.iter().copied().eq([("Observed",ticket),("ParentStopped",ticket)]) })
-            }
-            "task_wait_set_parent_async" => {
-                parameters == [ticket, ticket]
-                    && refs == [None, None]
-                    && matches!(result, ScalarType::EnumWide { id, .. } if {
-                        let d = &enums[id as usize];
-                        d.noncopy && d.try_tags.is_none() && d.variants.len() == 2
-                            && d.variants[0].0 == "Observed" && d.variants[1].0 == "ParentStopped"
-                            && d.variants[0].1 == d.variants[1].1
-                            && matches!(d.variants[0].1, ScalarType::Product { id, fields: 2 } if {
-                                let p = &enums[id as usize];
-                                p.noncopy && p.product_types == [ticket, ticket]
-                            })
-                    })
-            }
-            "pair_make" => parameters == [op, op] && refs == [None, None] && result == pair,
-            "pair_advance" | "test_pair_release" | "test_pair_terminal" => {
-                parameters == [pair, boolean] && refs == [Some(true), None] && result == word
-            }
-            "pair_wait_async" => parameters == [pair] && refs == [None] && result == pair,
-            "pair_wait_parent_async" => {
-                parameters == [pair]
-                    && refs == [None]
-                    && matches!(result, ScalarType::Enum(id) if {
-                        let d=&enums[id as usize];
-                        d.noncopy && d.try_tags.is_none() &&
-                        d.variants.iter().copied().eq([("Observed",pair),("TimedOut",pair),("ParentStopped",pair)])
-                    })
-            }
-            "pair_wait_deadline_async" => {
-                parameters == [pair, word, boolean]
-                    && refs == [None, None, None]
-                    && matches!(result, ScalarType::Enum(id) if {
-                        let d=&enums[id as usize];
-                        d.noncopy && d.try_tags.is_none() &&
-                        d.variants.iter().copied().eq([("Observed",pair),("FastExpired",pair),("SettledExpired",pair)])
-                    })
-            }
-            "pair_observe" | "pair_wait" => {
-                parameters == [pair] && refs == [Some(true)] && result == word
-            }
-            "pair_finish" => {
-                parameters == [pair, boolean] && refs == [None, None] && result == winner
-            }
-            "winner_completion" => parameters == [winner] && refs == [Some(false)] && completion(),
-            "winner_take_loser" => parameters == [winner] && refs == [None] && result == op,
-            "op_advance" | "test_op_release" | "test_op_terminal" => {
-                parameters == [op] && refs == [Some(true)] && result == word
-            }
-            "op_observe" => parameters == [op] && refs == [Some(true)] && result == boolean,
-            "op_take" => parameters == [op] && refs == [None] && completion(),
-            "op_stop" => parameters == [op] && refs == [Some(true)] && result == unit,
-            "pool_close" => {
-                parameters == [pool] && refs == [None] && variant_pair(unit, pool, true)
-            }
-            "pair_stop" => {
-                parameters == [pair, boolean] && refs == [Some(true), None] && result == unit
-            }
-            "input_len" => parameters == [input] && refs == [Some(false)] && result == word,
-            "input_byte" => {
-                parameters == [input, word] && refs == [Some(false), None] && result == word
-            }
-            "input_close" => parameters == [input] && refs == [None] && result == unit,
-            "block_alloc" => {
-                parameters == [provider, word]
-                    && refs == [Some(false), None]
-                    && variant_pair(block, word, true)
-            }
-            "block_len" => parameters == [block] && refs == [Some(false)] && result == word,
-            "block_get" => {
-                parameters == [block, word]
-                    && refs == [Some(false), None]
-                    && variant_pair(word, word, false)
-            }
-            "block_push" | "block_truncate" => {
-                parameters == [block, word]
-                    && refs == [Some(true), None]
-                    && variant_pair(unit, word, false)
-            }
-            "block_set" => {
-                parameters == [block, word, word]
-                    && refs == [Some(true), None, None]
-                    && variant_pair(unit, word, false)
-            }
-            "block_close" => parameters == [block] && refs == [None] && result == unit,
-            "block_publish" | "block_report" => {
-                parameters == [block] && refs == [None] && variant_pair(unit, block, true)
-            }
-            "provider_close" => {
-                parameters == [provider] && refs == [None] && variant_pair(unit, provider, true)
-            }
-            _ => false,
         };
         if !valid || sigs.contains_key(h.name.value) {
             return fail(
@@ -2901,7 +2962,9 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
                 )
                 .collect::<Vec<_>>(),
         );
-        let abi = if host_codrive::TASK_NAMES.contains(&primitive) {
+        let abi = if typed_scope_primitive(primitive) {
+            host_codrive::SCOPE_TYPED_ABI
+        } else if host_codrive::TASK_NAMES.contains(&primitive) {
             host_codrive::TASK_ABI
         } else if codrive_primitive(primitive) {
             CODRIVE_ABI
@@ -2922,6 +2985,9 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
     }
     if has_codrive {
         derive_task_obligations(&mut enums, &roles, module_span)?;
+    }
+    if has_typed_scope {
+        derive_task_roots(&mut enums, &scope_roles.task_roots(), module_span)?;
     }
     if has_diagnostics && report_type != publication_type {
         return fail(
@@ -3035,7 +3101,7 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
                 &enums,
                 &ready_functions,
                 imported == 0,
-                imported == 0 || has_codrive,
+                imported == 0 || has_codrive || has_typed_scope,
             )?;
             code.function(&body);
             traces.push((function.name.value, trace));
@@ -3255,7 +3321,7 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
         (true, true, false) => HostKind::InputStorage,
         (true, false, false) => HostKind::Input,
         (false, true, false) => HostKind::Storage,
-        (false, false, false) if has_codrive => HostKind::CoDriveTest,
+        (false, false, false) if has_codrive || has_typed_scope => HostKind::CoDriveTest,
         (false, false, false) => HostKind::Pure,
         _ => return fail(module_span, "artifact publication requires storage"),
     };
@@ -3298,8 +3364,8 @@ fn compile_module(
     // Only the bounded effect lowerers lack scope provenance; their
     // annotations must become explicit Unknown reports, never disappear.
     let (effect_module, opaque) = optimization::effect_source(module).map_err(|e| vec![e])?;
-    let input_mode=module.items.iter().any(|i|matches!(&i.value,Item::Host(h) if h.attributes.iter().any(|a|a.value.name.value=="host"&&a.value.arguments.first().is_some_and(|p|host_input::primitive(p.value)||storage_primitive(p.value)||p.value=="block_publish"||p.value=="block_report"||codrive_primitive(p.value)))));
-    let codrive_mode=module.items.iter().any(|i|matches!(&i.value,Item::Host(h) if h.attributes.iter().any(|a|a.value.name.value=="host"&&a.value.arguments.first().is_some_and(|p|codrive_primitive(p.value)))));
+    let input_mode=module.items.iter().any(|i|matches!(&i.value,Item::Host(h) if h.attributes.iter().any(|a|a.value.name.value=="host"&&a.value.arguments.first().is_some_and(|p|host_input::primitive(p.value)||storage_primitive(p.value)||p.value=="block_publish"||p.value=="block_report"||any_codrive_primitive(p.value)))));
+    let codrive_mode=module.items.iter().any(|i|matches!(&i.value,Item::Host(h) if h.attributes.iter().any(|a|a.value.name.value=="host"&&a.value.arguments.first().is_some_and(|p|any_codrive_primitive(p.value)))));
     let codrive_await_mode=module.items.iter().any(|i|matches!(&i.value,Item::Host(h) if h.attributes.iter().any(|a|a.value.name.value=="host"&&a.value.arguments.first().is_some_and(|p|HostGraphMode::from_source(p.value).is_some()))));
     let owned_product = owned_product_declaration(module);
     let task_set_mode = module.items.iter().any(|i|matches!(&i.value,Item::Host(h) if h.attributes.iter().any(|a|a.value.name.value=="host"&&a.value.arguments.first().is_some_and(|p|HostGraphMode::from_source(p.value)==Some(HostGraphMode::TaskSetParent)))));
@@ -3314,7 +3380,7 @@ fn compile_module(
                             && a.value
                                 .arguments
                                 .first()
-                                .is_some_and(|p| codrive_primitive(p.value))
+                                .is_some_and(|p| any_codrive_primitive(p.value))
                     })
             }
             _ => false,

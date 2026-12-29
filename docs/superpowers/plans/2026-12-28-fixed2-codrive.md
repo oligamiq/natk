@@ -924,3 +924,22 @@ syntax only, verify real source/runtime and native parity as distinct.
 Next R49c2 exact ordinary Stage0 role/library source profile; R49c3 actual
 protected source scope boundary; native parity separately. Do not claim
 generic TaskHandle<T>, arbitrary ownership scopes/production WASI.
+
+### R49c2 actual ordinary typed accountable Stage0 source profile
+
+- [x] Actual tests-only RED missing exact standard library module.
+- [x] Exact new ordinary module, resolved seven distinct role IDs and
+  complete typed20 group, existing source borrow-roundtrip physical
+  order; structural five MustSettle roots, Pool/Offer nonCopy, no new
+  syntax, no mixed old group or async acceptance.
+- [x] Actual GREEN6 source integration: real explicit transfer and
+  Ready/Pending borrowed roundtrips, cancellation, valid wrong-scope
+  and pending residuals, revoked Offer refusal both actual fields then
+  explicit disposal/new consent, structurally equivalent renamed role
+  actual execution, owner/loan/contract/legacy/async negatives.
+  Independent preaudit clean, strict Clippy.
+- [x] Independent actual review/full regression/exact native fixedpoint/push.
+
+Next R49c3 actual typed same-scope protected graph, preserving explicit
+issued offers and exact current membership after physical Return;
+native ordinary and graph parity remain separate.

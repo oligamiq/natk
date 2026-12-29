@@ -1,0 +1,65 @@
+// Explicit bounded accountable-scope ordinary typed test provider.
+// Distinct from the old unscoped task fixture; no source async authority here.
+// Refusals preserve actual owners; every Offer, Receipt, Scope and Task
+// must be disposed, transferred or settled explicitly.
+pub resource TestPool;
+pub resource TestOp;
+pub resource TaskScope;
+pub resource TransferOffer;
+pub resource TransferReceipt;
+pub resource TaskHandleU64;
+pub resource JoinTicketU64;
+#[noncopy]pub enum PoolResult{Ok(TestPool),Err(u64)}
+#[noncopy]pub enum OpResult{Ok(TestOp),Err(u64)}
+#[noncopy]pub enum OpTakeResult{Value(u64),Cancelled,HostFailure,Refused(TestOp)}
+#[noncopy]pub enum PoolClosing{Closed,Busy(TestPool)}
+#[noncopy]pub enum ScopeResult{Opened(TaskScope),Refused(u64)}
+#[noncopy]pub enum ScopeClosing{Closed,Busy(TaskScope)}
+#[noncopy]pub enum SpawnResult{Spawned(TaskHandleU64),Refused(TestOp)}
+#[noncopy]pub enum OfferResult{Accepted(TransferOffer),Refused(u64)}
+#[noncopy]pub struct TransferResidual{pub task:TaskHandleU64,pub offer:TransferOffer}
+#[noncopy]pub enum TransferResult{Transferred(TransferReceipt),Refused(TransferResidual)}
+#[noncopy]pub enum ClaimResult{Claimed(TaskHandleU64),Refused(TransferReceipt)}
+#[noncopy]pub enum PrepareResult{Prepared(JoinTicketU64),Refused(TaskHandleU64)}
+pub enum PollResult{Pending,Ready,Refused}
+#[noncopy]pub enum TakeResult{Completed(u64),Cancelled,HostFailure,Refused(JoinTicketU64)}
+#[host(scoped_pool_open)]extern fn pool_open_host()->PoolResult;
+#[host(scoped_pool_close)]extern fn pool_close_host(p:TestPool)->PoolClosing;
+#[host(scoped_op_new)]extern fn op_new_host(p:&mut TestPool,pending:bool,value:u64)->OpResult;
+#[host(scoped_op_stop)]extern fn op_stop_host(o:&mut TestOp);
+#[host(scoped_op_take)]extern fn op_take_host(o:TestOp)->OpTakeResult;
+#[host(scoped_scope_open)]extern fn scope_open_host(p:&mut TestPool,capacity:u64)->ScopeResult;
+#[host(scoped_scope_close)]extern fn scope_close_host(s:TaskScope)->ScopeClosing;
+#[host(scoped_task_spawn)]extern fn task_spawn_host(s:&mut TaskScope,o:TestOp)->SpawnResult;
+#[host(scoped_scope_accept)]extern fn scope_accept_host(d:&mut TaskScope,s:&TaskScope,t:&TaskHandleU64)->OfferResult;
+#[host(scoped_offer_dispose)]extern fn offer_dispose_host(o:TransferOffer);
+#[host(scoped_task_transfer)]extern fn task_transfer_host(s:&mut TaskScope,t:TaskHandleU64,o:TransferOffer)->TransferResult;
+#[host(scoped_scope_claim)]extern fn scope_claim_host(d:&mut TaskScope,r:TransferReceipt)->ClaimResult;
+#[host(scoped_task_request_cancel)]extern fn task_request_cancel_host(s:&TaskScope,t:&mut TaskHandleU64)->bool;
+#[host(scoped_task_prepare_join)]extern fn task_prepare_join_host(s:&mut TaskScope,t:TaskHandleU64)->PrepareResult;
+#[host(scoped_task_poll_join)]extern fn task_poll_join_host(s:&TaskScope,t:&mut JoinTicketU64)->PollResult;
+#[host(scoped_task_take_join)]extern fn task_take_join_host(s:&mut TaskScope,t:JoinTicketU64)->TakeResult;
+#[host(scoped_test_task_release)]extern fn test_task_release_host(s:&TaskScope,t:&mut TaskHandleU64)->bool;
+#[host(scoped_test_task_terminal)]extern fn test_task_terminal_host(s:&TaskScope,t:&mut TaskHandleU64)->bool;
+#[host(scoped_test_ticket_release)]extern fn test_ticket_release_host(s:&TaskScope,t:&mut JoinTicketU64)->bool;
+#[host(scoped_test_ticket_terminal)]extern fn test_ticket_terminal_host(s:&TaskScope,t:&mut JoinTicketU64)->bool;
+pub fn pool_open()->PoolResult{return pool_open_host();}
+pub fn pool_close(p:TestPool)->PoolClosing{return pool_close_host(p);}
+pub fn op_new(p:&mut TestPool,pending:bool,value:u64)->OpResult{return op_new_host(&mut p,pending,value);}
+pub fn op_stop(o:&mut TestOp){op_stop_host(&mut o);}
+pub fn op_take(o:TestOp)->OpTakeResult{return op_take_host(o);}
+pub fn scope_open(p:&mut TestPool,capacity:u64)->ScopeResult{return scope_open_host(&mut p,capacity);}
+pub fn scope_close(s:TaskScope)->ScopeClosing{return scope_close_host(s);}
+pub fn task_spawn(s:&mut TaskScope,o:TestOp)->SpawnResult{return task_spawn_host(&mut s,o);}
+pub fn scope_accept(d:&mut TaskScope,s:&TaskScope,t:&TaskHandleU64)->OfferResult{return scope_accept_host(&mut d,&s,&t);}
+pub fn offer_dispose(o:TransferOffer){offer_dispose_host(o);}
+pub fn task_transfer(s:&mut TaskScope,t:TaskHandleU64,o:TransferOffer)->TransferResult{return task_transfer_host(&mut s,t,o);}
+pub fn scope_claim(d:&mut TaskScope,r:TransferReceipt)->ClaimResult{return scope_claim_host(&mut d,r);}
+pub fn task_request_cancel(s:&TaskScope,t:&mut TaskHandleU64)->bool{return task_request_cancel_host(&s,&mut t);}
+pub fn task_prepare_join(s:&mut TaskScope,t:TaskHandleU64)->PrepareResult{return task_prepare_join_host(&mut s,t);}
+pub fn task_poll_join(s:&TaskScope,t:&mut JoinTicketU64)->PollResult{return task_poll_join_host(&s,&mut t);}
+pub fn task_take_join(s:&mut TaskScope,t:JoinTicketU64)->TakeResult{return task_take_join_host(&mut s,t);}
+pub fn test_task_release(s:&TaskScope,t:&mut TaskHandleU64)->bool{return test_task_release_host(&s,&mut t);}
+pub fn test_task_terminal(s:&TaskScope,t:&mut TaskHandleU64)->bool{return test_task_terminal_host(&s,&mut t);}
+pub fn test_ticket_release(s:&TaskScope,t:&mut JoinTicketU64)->bool{return test_ticket_release_host(&s,&mut t);}
+pub fn test_ticket_terminal(s:&TaskScope,t:&mut JoinTicketU64)->bool{return test_ticket_terminal_host(&s,&mut t);}

@@ -4224,3 +4224,21 @@ Actual raw roundtrip/worker/reap, refusal/receipt/offer and stale-role
 cases verified. Existing raw18 and registered parent graph unchanged.
 This is production raw bootstrap for typed ordinary source roles, not
 source compiler availability or typed protected graph yet.
+
+### Stage0 ordinary typed accountable source scope API (R49c2)
+
+Existing source grammar and ordinary library `std::task::test_scope`.
+Exact complete 20 typed host roles, seven distinct resource identities
+resolved structurally from actual acquisition/result types rather than
+nominal spelling; exact tag/field/parameter/borrow types and order.
+Validated Scope/Receipt/Task/Ticket/Op MustSettle roots propagate through
+actual aggregates, Pool/Offer ordinary nonCopy obligations. Existing
+Signature physical reference lane roundtrip in source order, no special
+implicit allocator or host ownership magic. Scope/offer/receipt transfer
+and claim, exact refusal product Task+Offer, wrong valid scope and pending
+residual, revoked offer explicit disposal; actual ordinary typed source
+executes through dedicated typed raw provider and explicit reaps. Aliased
+fully renamed equivalent roles validate, malformed contracts/owner
+loss/overlapping loans/in-flight Try/partial whole/Copy/legacy-mixed/async
+reject. This is ordinary Stage0 source use, not actual typed protected
+scope source graph or native compiler parity yet.
