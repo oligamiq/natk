@@ -1,6 +1,7 @@
 // Explicit caller-supplied UTF-8 module bundle:
 // path LF decimal-byte-count LF source-bytes LF @ LF, repeated.
-// Root path is empty; other paths are exact canonical identifier::identifier.
+// Root request path is empty for Core or an exact reserved target marker.
+// Other paths are exact canonical identifier::identifier; markers are not modules.
 // The delimiter is checked at the supplied length, not searched within source.
 // No filesystem lookup or source copies. All supplied modules are validated.
 // Each table record has ten words. Module records (kind=1) use field1=self,
@@ -62,6 +63,20 @@ fn word(s:&Input,a:u64,b:u64,w:str16)->bool{
     let mut i:u64=0;
     while i<w.byte_len{if byte(&s,a+i)!=w[i]{return false;}i=i+1;}
     return true;
+}
+// The root frame path is transport metadata, not language source or module
+// identity. The caller explicitly chooses the target; all source spans
+// remain absolute offsets in the same immutable request.
+fn target_path(s:&Input,a:u64,b:u64)->u64{
+    if a==b{return 0;}
+    if word(&s,a,b,"@wasi-p1"){return 1;}
+    return missing();
+}
+pub fn request_target(s:&Input,t:&Block)->u64{
+    if record_field(&t,0,0)!=1{return missing();}
+    let a:u64=record_field(&t,0,2);let b:u64=record_field(&t,0,3);
+    if a!=0||b==missing(){return missing();}
+    return target_path(&s,a,b);
 }
 fn reserved(s:&Input,a:u64,b:u64)->bool{return word(&s,a,b,"u64")||word(&s,a,b,"bool")||word(&s,a,b,"str16");}
 pub fn find_module(s:&Input,t:&Block,a:u64,b:u64)->u64{
@@ -198,7 +213,7 @@ pub fn build(s:&Input,t:&mut Block)->Resolution{
         if p>=len{return err(1,path_start,len);}
         let path_end:u64=p;
         if path_start==0{
-            if path_end!=0{return err(4,path_start,path_end);}
+            if target_path(&s,path_start,path_end)==missing(){return err(4,path_start,path_end);}
         }else{
             if !canonical_path(&s,path_start,path_end){return err(4,path_start,path_end);}
             if find_module(&s,&t,path_start,path_end)!=missing(){return err(3,path_start,path_end);}

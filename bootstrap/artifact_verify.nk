@@ -1940,3 +1940,12 @@ pub fn io_stdout_wasm(out:&Block,file:bool,ready:bool,ok:u64,err:u64)->bool{
     let c:Section=section(&out,e.end,end,10);
     return c.start!=missing()&&c.end==end&&io_code(&out,c,file,ready,ok,err);
 }
+
+// The WASI wrapper adapter contains the actual separately emitted ordinary
+// scalar policy body. No imported or ordinary call is authorized within it.
+pub fn verify_terminal_policy_body(out:&Block,start:u64,end:u64)->bool{
+    if start>=end||end>length(&out){return false;}
+    let op:u64=body_declarations(&out,start,end);if op==missing(){return false;}
+    let flow:Flow=instructions(&out,op,end,0,1,false,0);
+    return flow.next==end&&flow.term==1;
+}

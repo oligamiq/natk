@@ -11,6 +11,19 @@ use std::{
     path::Path,
     sync::{Arc, Mutex, OnceLock, atomic::AtomicBool},
 };
+const CUSTOM: &str = r#"
+pub resource Cap;
+#[noncopy] #[try(Good,Bad)] pub enum Open {Bad(u64), Good(Cap)}
+#[try(Good,Bad)] pub enum Result {Bad(u64), Good}
+#[host(stdout_open)] extern fn get()->Open;
+pub fn acquire()->Open { return get(); }
+fn portion(offset:u64,total:u64)->u64 {
+    if offset>=5 {return 0;} if offset>=4{return 1;} return 2;
+}
+#[host(stdout_transfer,portion)] extern async fn transfer(out:Cap,text:str16)->Result;
+pub async fn send(text:str16,out:Cap)->Result {return await transfer(out,text);}
+"#;
+const CUSTOM_ROOT: &str = r#"use custom::Result;use custom::acquire;use custom::send;async fn main()->Result{let cap=acquire()?;return await send("abcdefghi",cap);}"#;
 const HELLO: &str = include_str!("../../examples/codes/hello-world.nk");
 const FILE: &str = include_str!("../../examples/codes/hello-file.nk");
 fn native_compiler() -> &'static Artifact {
@@ -44,8 +57,8 @@ fn build_native_compiler() -> Artifact {
     )
     .unwrap()
 }
-fn pack(root: &str, modules: &[SourceModule<'_>]) -> Vec<u8> {
-    let mut out = format!("\n{}\n{}\n@\n", root.len(), root);
+fn pack(root: &str, modules: &[SourceModule<'_>], target: &str) -> Vec<u8> {
+    let mut out = format!("{target}\n{}\n{}\n@\n", root.len(), root);
     let mut list = modules.to_vec();
     list.sort_by(|a, b| a.path.cmp(b.path));
     for m in list {
@@ -80,7 +93,15 @@ fn compile_native(
     source: &str,
     modules: &[SourceModule<'_>],
 ) -> (Value, Option<Vec<u8>>) {
-    let input = pack(source, modules);
+    compile_native_target(compiler, source, modules, "")
+}
+fn compile_native_target(
+    compiler: &Artifact,
+    source: &str,
+    modules: &[SourceModule<'_>],
+    target: &str,
+) -> (Value, Option<Vec<u8>>) {
+    let input = pack(source, modules, target);
     let budget = input.len() * 32 + 32768;
     let (status, publication) =
         execute_with_artifact_output(compiler, 2_000_000_000, Some(input), budget).unwrap();
@@ -231,20 +252,8 @@ fn load_actual_stage0_terminal_output_and_reject_mismatched_early_tag() {
 fn native_custom_source_policy_and_ownership_rejection() {
     // Names, order, and the transfer policy deliberately differ from the std
     // library. A guessed library spelling or canned hello output cannot pass.
-    const CUSTOM: &str = r#"
-pub resource Cap;
-#[noncopy] #[try(Good,Bad)] pub enum Open {Bad(u64), Good(Cap)}
-#[try(Good,Bad)] pub enum Result {Bad(u64), Good}
-#[host(stdout_open)] extern fn get()->Open;
-pub fn acquire()->Open { return get(); }
-fn portion(offset:u64,total:u64)->u64 {
-    if offset>=5 {return 0;} if offset>=4{return 1;} return 2;
-}
-#[host(stdout_transfer,portion)] extern async fn transfer(out:Cap,text:str16)->Result;
-pub async fn send(text:str16,out:Cap)->Result {return await transfer(out,text);}
-"#;
     let compiler = native_compiler();
-    let source = r#"use custom::Result;use custom::acquire;use custom::send;async fn main()->Result{let cap=acquire()?;return await send("abcdefghi",cap);}"#;
+    let source = CUSTOM_ROOT;
     let registry = [SourceModule {
         path: "custom",
         source: CUSTOM,
@@ -299,5 +308,209 @@ pub async fn send(text:str16,out:Cap)->Result {return await transfer(out,text);}
         let (status, publication) = compile_native(compiler, &source, &registry);
         assert_ne!(status, Value::U64(0), "{source}");
         assert!(publication.is_none(), "{source}");
+    }
+}
+
+fn p1(compiler: &Artifact, source: &str, modules: &[SourceModule<'_>]) -> Vec<u8> {
+    let (status, publication) = compile_native_target(compiler, source, modules, "@wasi-p1");
+    assert_eq!(status, Value::U64(0), "{source}");
+    let bytes = publication.expect("native P1 publication");
+    natk_core::verify_wasi_p1(&bytes).unwrap();
+    wasmparser::Validator::new().validate_all(&bytes).unwrap();
+    bytes
+}
+#[test]
+fn native_p1_explicit_target_verifies_actual_binary() {
+    let compiler = native_compiler();
+    let core = native_artifact(compiler, HELLO, &stdio_modules(false));
+    let stdout = p1(compiler, HELLO, &stdio_modules(false));
+    let file = p1(compiler, FILE, &stdio_modules(true));
+    assert_ne!(core.wasm(), stdout);
+    assert_ne!(stdout, file);
+    assert!(load_bootstrap_artifact(stdout).is_err());
+    for (source, target) in [
+        ("fn main()->u64{42}", "@wasi-p1"),
+        (HELLO, "@unknown"),
+        (HELLO, "wasi-p1"),
+    ] {
+        let (status, publication) =
+            compile_native_target(compiler, source, &stdio_modules(false), target);
+        assert_ne!(status, Value::U64(0), "{source} {target}");
+        assert!(publication.is_none());
+    }
+    for pure in [
+        "fn main()->u64{42}",
+        "#[require(no_alloc)]fn main()->u64{42}",
+        "fn main()->u64{#[require(branch)]return 42;}",
+    ] {
+        let (status, publication) = compile_native_target(compiler, pure, &[], "@wasi-p1");
+        assert_ne!(status, Value::U64(0), "{pure}");
+        assert!(publication.is_none());
+    }
+    let invalid = FILE.replace("output.txt", "../x");
+    let (status, publication) =
+        compile_native_target(compiler, &invalid, &stdio_modules(true), "@wasi-p1");
+    assert_ne!(status, Value::U64(0));
+    assert!(publication.is_none());
+}
+#[test]
+#[ignore = "requires installed Wasmtime CLI"]
+fn native_p1_runs_source_defined_stdout_file_and_policy() {
+    use std::process::Command;
+    let compiler = native_compiler();
+    let dir = std::env::temp_dir().join(format!(
+        "natk-native-p1-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&dir).unwrap();
+    let program = dir.join("program.wasm");
+    let allowed = dir.join("allowed");
+    fs::create_dir(&allowed).unwrap();
+    let run = |bytes: &[u8], authorize: bool| {
+        fs::write(&program, bytes).unwrap();
+        let mut command = Command::new("wasmtime");
+        command.arg("run");
+        if authorize {
+            command
+                .arg("--dir")
+                .arg(format!("{}::.", allowed.display()));
+        }
+        command.arg(&program).output().unwrap()
+    };
+    for (src, wanted) in [
+        (HELLO.to_owned(), b"Hello, world!\n".as_slice()),
+        (HELLO.replace("Hello, world!", "竹"), "竹\n".as_bytes()),
+        (HELLO.replace("Hello, world!\\n", ""), b"".as_slice()),
+    ] {
+        let result = run(&p1(compiler, &src, &stdio_modules(false)), false);
+        assert!(result.status.success(), "{result:?}");
+        assert_eq!(result.stdout, wanted);
+    }
+    let bytes = p1(compiler, FILE, &stdio_modules(true));
+    assert!(!run(&bytes, false).status.success());
+    assert!(!allowed.join("output.txt").exists());
+    let result = run(&bytes, true);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(
+        fs::read(allowed.join("output.txt")).unwrap(),
+        b"Hello, world!\n"
+    );
+    assert!(!run(&bytes, true).status.success());
+    assert_eq!(
+        fs::read(allowed.join("output.txt")).unwrap(),
+        b"Hello, world!\n"
+    );
+    let changed = FILE
+        .replace("output.txt", "changed.txt")
+        .replace("Hello, world!", "Natk");
+    assert!(
+        run(&p1(compiler, &changed, &stdio_modules(true)), true)
+            .status
+            .success()
+    );
+    assert_eq!(fs::read(allowed.join("changed.txt")).unwrap(), b"Natk\n");
+    for (policy, expected, success) in [
+        (CUSTOM.to_owned(), b"abcde".as_slice(), true),
+        (
+            CUSTOM.replace("return 2;", "return total+1;"),
+            b"".as_slice(),
+            false,
+        ),
+    ] {
+        let bytes = p1(
+            compiler,
+            CUSTOM_ROOT,
+            &[SourceModule {
+                path: "custom",
+                source: &policy,
+            }],
+        );
+        let result = run(&bytes, false);
+        assert_eq!(result.status.success(), success, "{result:?}");
+        assert_eq!(result.stdout, expected);
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn native_p1_final_adapter_verifier_rejects_tampered_valid_wasm() {
+    use natk_core::execute_with_input_and_storage;
+    let bytes = p1(native_compiler(), HELLO, &stdio_modules(false));
+    // Build the independent native read-only verifier from the actual
+    // generated adapter source, and feed it final bytes via explicit backing.
+    let lo = u64::from_le_bytes(*b"Hello, w");
+    let mut high = [0u8; 8];
+    high[..6].copy_from_slice(b"orld!\n");
+    let hi = u64::from_le_bytes(high);
+    let driver = format!(
+        r#"
+use std::io::input::Input;
+use std::io::input::Open;
+use std::io::input::acquire;
+use std::io::input::release;
+use std::io::input::byte;
+use std::io::input::length;
+use alloc::words::Provider;
+use alloc::words::Block;
+use alloc::words::ProviderResult;
+use alloc::words::BlockResult;
+use alloc::words::Closing;
+use alloc::words::Status;
+use alloc::words::open;
+use alloc::words::allocate;
+use alloc::words::push;
+use alloc::words::close;
+use alloc::words::finish;
+use bootstrap::wasi_adapter_p1::p1_stdout_verify;
+fn settle(p:Provider)->u64{{match finish(p){{Closing::Closed=>{{return 0;}},Closing::Busy(p)=>{{return settle(p);}},}}}}
+fn fill(s:&Input,b:&mut Block)->bool{{
+    let len:u64=length(&s);let mut i:u64=0;
+    while i<len{{let v:u64=byte(&s,i);match push(&mut b,v){{Status::Ok=>{{}},Status::Err(e)=>{{return false;}},}}i=i+1;}}
+    return p1_stdout_verify(&b,14,{lo},{hi},0,1);
+}}
+fn verify(s:&Input,p:&Provider)->u64{{let len:u64=length(&s);match allocate(&p,len){{BlockResult::Ok(b)=>{{let mut x:Block=b;let ok:bool=fill(&s,&mut x);close(x);if ok{{return 1;}}return 0;}},BlockResult::Err(e)=>{{return 990+e;}},}}}}
+fn run_input(s:&Input)->u64{{match open(){{ProviderResult::Ok(p)=>{{let result:u64=verify(&s,&p);return result+settle(p);}},ProviderResult::Err(e)=>{{return 980+e;}},}}}}
+fn main()->u64{{match acquire(){{Open::Ok(s)=>{{let result:u64=run_input(&s);release(s);return result;}},Open::Err(e)=>{{return 970+e;}},}}}}
+"#
+    );
+    let mut registry = STANDARD_MODULES.to_vec();
+    registry.extend([
+        SourceModule {
+            path: "bootstrap::wasi_adapter_p1",
+            source: include_str!("../../bootstrap/wasi_adapter_p1.nk"),
+        },
+        SourceModule {
+            path: "bootstrap::artifact_verify",
+            source: include_str!("../../bootstrap/artifact_verify.nk"),
+        },
+        SourceModule {
+            path: "bootstrap::wasm_writer",
+            source: include_str!("../../bootstrap/wasm_writer.nk"),
+        },
+    ]);
+    let verifier = compile_with_modules(&driver, &registry).unwrap();
+    let check = |bytes: Vec<u8>| {
+        let len = bytes.len();
+        execute_with_input_and_storage(&verifier, 20_000_000, bytes, len + 1).unwrap()
+    };
+    assert_eq!(check(bytes.clone()), Value::U64(1));
+    for (needle, replacement) in [
+        (b"Hello, world!\n".as_slice(), b'J'),
+        (b"fd_write".as_slice(), b'g'),
+    ] {
+        let mut tampered = bytes.clone();
+        let at = tampered
+            .windows(needle.len())
+            .position(|s| s == needle)
+            .unwrap();
+        tampered[at] = replacement;
+        wasmparser::Validator::new()
+            .validate_all(&tampered)
+            .unwrap();
+        assert_eq!(check(tampered), Value::U64(0));
     }
 }

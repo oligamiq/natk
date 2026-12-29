@@ -217,6 +217,7 @@ fn bundle_compiler_generated_host_backed_module_loads_and_executes() {
     registry.extend([
         module!("artifact_verify"),
         module!("bundle_codegen"),
+        module!("wasi_adapter_p1"),
         module!("codegen_body"),
         module!("codegen_expr"),
         module!("codegen_match"),

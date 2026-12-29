@@ -145,6 +145,10 @@ const MODULES: &[SourceModule<'static>] = &[
         source: include_str!("../../bootstrap/bundle_codegen.nk"),
     },
     SourceModule {
+        path: "bootstrap::wasi_adapter_p1",
+        source: include_str!("../../bootstrap/wasi_adapter_p1.nk"),
+    },
+    SourceModule {
         path: "bootstrap::codegen_body",
         source: include_str!("../../bootstrap/codegen_body.nk"),
     },

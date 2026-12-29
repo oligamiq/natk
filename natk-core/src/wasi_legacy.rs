@@ -120,9 +120,7 @@ pub(super) fn emit_template(
             )?,
             "P1_FILE_IMPORTS" => {
                 if plan.destination.is_file() {
-                    assembly.push_str(r#"(import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
-(import "wasi_snapshot_preview1" "fd_sync" (func $sync (param i32) (result i32)))
-(import "wasi_snapshot_preview1" "fd_close" (func $close (param i32) (result i32)))"#);
+                    assembly.push_str(include_str!("../../runtime/wasi/p1/file_imports.wat"));
                 }
             }
             "P1_FILE_DATA" => {
@@ -135,11 +133,8 @@ pub(super) fn emit_template(
                 }
             }
             "P1_ENTRY" => {
-                if let stdout_effect::Destination::File { len, .. } = plan.destination {
-                    assembly
-                        .push_str("(local $fd i32) (local $failed i32) (local $close-error i32)");
-                    write!(assembly, "(if (call $open (i32.const 3) (i32.const 0) (i32.const 128) (i32.const {len}) (i32.const 5) (i64.const 134217808) (i64.const 0) (i32.const 0) (i32.const 144)) (then (call $exit (i32.const 1)) unreachable))").expect("String write");
-                    assembly.push_str("(local.set $fd (i32.load (i32.const 144))) (local.set $failed (call $write-all (local.get $fd))) (if (i32.eqz (local.get $failed)) (then (local.set $failed (call $sync (local.get $fd))))) (local.set $close-error (call $close (local.get $fd))) (local.set $failed (i32.or (local.get $failed) (local.get $close-error)))");
+                if plan.destination.is_file() {
+                    emit_template(assembly, include_str!("../../runtime/wasi/p1/file_entry.wat"), plan)?;
                 }
             }
             "P1_RESULT" => assembly.push_str(if plan.destination.is_file() {
@@ -149,25 +144,16 @@ pub(super) fn emit_template(
             }),
             "POLICY" => assembly.push_str(&plan.policy.wat),
             "P1_LOCALS" | "P2_LOCALS" => assembly.push_str("(local $requested i64)"),
-            "P1_NEXT" | "P2_NEXT" => {
-                emit_template(
-                    assembly,
+            "P1_NEXT" => emit_template(assembly, include_str!("../../runtime/wasi/p1/write_next.wat"), plan)?,
+            "P2_NEXT" => {
+                emit_template(assembly,
                     "(local.set $requested (call $policy (i64.extend_i32_u (local.get $sent)) (i64.const {{LEN}}))) (br_if $done (i64.eqz (local.get $requested)))",
                     plan,
                 )?;
-                if key == "P2_NEXT" {
-                    emit_template(
-                        assembly,
-                        "(if (i64.gt_u (local.get $requested) (i64.extend_i32_u (i32.sub (i32.const {{LEN}}) (local.get $sent)))) (then (call $flush (local.get $out) (i32.const 16)) (drop (call $failed-unit)) (return (i32.const 1))))",
-                        plan,
-                    )?;
-                } else {
-                    emit_template(
-                        assembly,
-                        "(if (i64.gt_u (local.get $requested) (i64.extend_i32_u (i32.sub (i32.const {{LEN}}) (local.get $sent)))) (then (return (i32.const 1))))",
-                        plan,
-                    )?;
-                }
+                emit_template(assembly,
+                    "(if (i64.gt_u (local.get $requested) (i64.extend_i32_u (i32.sub (i32.const {{LEN}}) (local.get $sent)))) (then (call $flush (local.get $out) (i32.const 16)) (drop (call $failed-unit)) (return (i32.const 1))))",
+                    plan,
+                )?;
             }
             "P1_COUNT" | "P2_COUNT" => assembly.push_str("(i32.wrap_i64 (local.get $requested))"),
             "P2_END" => {
