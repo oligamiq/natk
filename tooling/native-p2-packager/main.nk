@@ -1,0 +1,65 @@
+// Three decimal LF-terminated caller capacities then exact trusted native
+// Core compiler bytes. No ambient arguments or filesystem capability.
+use std::io::input::Input;
+use std::io::input::Open;
+use std::io::input::acquire;
+use std::io::input::release;
+use std::io::input::length;
+use std::io::input::byte;
+use alloc::words::Provider;
+use alloc::words::Block;
+use alloc::words::ProviderResult;
+use alloc::words::BlockResult;
+use alloc::words::Closing;
+use alloc::words::open;
+use alloc::words::allocate;
+use alloc::words::close;
+use alloc::words::finish;
+use alloc::publish::Publication;
+use alloc::publish::publish;
+use bootstrap::wasm_writer::byte as put;
+use bootstrap::wasm_writer::uleb;
+use native_p2::template::Caps;
+use native_p2::template::before;
+use native_p2::template::after;
+use native_p2::template::wrapper_bytes;
+use native_p2::verify::verify;
+#[copy]
+struct Read{value:u64,next:u64}
+fn missing()->u64{return 18446744073709551615;}
+fn number(s:&Input,start:u64,maximum:u64)->Read{
+    let end:u64=length(&s);let mut p:u64=start;let mut v:u64=0;
+    while p<end{
+        let b:u64=byte(&s,p);if b==10{if p>start&&v>0{return Read{value:v,next:p+1};}break;}
+        if b<48||b>57{break;}let digit:u64=b-48;if digit>maximum||v>(maximum-digit)/10{break;}
+        v=v*10+digit;p=p+1;
+    }
+    return Read{value:0,next:missing()};
+}
+fn emit(s:&Input,start:u64,c:Caps,out:&mut Block)->bool{
+    let end:u64=length(&s);if !before(&mut out,c)||!put(&mut out,1)||!uleb(&mut out,end-start){return false;}
+    let mut p:u64=start;while p<end{if !put(&mut out,byte(&s,p)){return false;}p=p+1;}
+    return after(&mut out,c);
+}
+fn reserve(s:&Input,p:&Provider,start:u64,c:Caps)->u64{
+    // Exactly the serialized capacity, including minimal dynamic LEB
+    // lengths. Explicitly reserve once; the backing never grows.
+    let size:u64=wrapper_bytes(c,length(&s)-start);
+    match allocate(&p,size){
+        BlockResult::Ok(b)=>{let mut out:Block=b;if !emit(&s,start,c,&mut out){close(out);return 30;}
+            match publish(out){Publication::Ok=>{return 0;},Publication::Err(owner)=>{close(owner);return 31;},}},
+        BlockResult::Err(e)=>{return 40+e;},
+    }
+}
+fn settle(p:Provider)->u64{match finish(p){Closing::Closed=>{return 0;},Closing::Busy(p)=>{return settle(p);},}}
+fn package(s:&Input)->u64{
+    let a:Read=number(&s,0,67108864);if a.next==missing(){return 10;}
+    let b:Read=number(&s,a.next,8388608);if b.next==missing(){return 10;}
+    let d:Read=number(&s,b.next,65536);if d.next==missing(){return 10;}
+    let verified:u64=verify(&s,d.next);if verified!=0{return verified;}
+    let meta:u64=(8192+a.value+31)&18446744073709551584;
+    let arena:u64=meta+d.value*32;let pages:u64=(arena+b.value*8+65535)/65536;
+    let c:Caps=Caps{input:a.value,words:b.value,slots:d.value,meta:meta,arena:arena,pages:pages};
+    match open(){ProviderResult::Ok(p)=>{let result:u64=reserve(&s,&p,d.next,c);return result+settle(p);},ProviderResult::Err(e)=>{return 50+e;},}
+}
+fn main()->u64{match acquire(){Open::Ok(s)=>{let result:u64=package(&s);release(s);return result;},Open::Err(e)=>{return 60+e;},}}

@@ -1,0 +1,130 @@
+// Structural verification for a trusted, independently validated native Core
+// compiler. This is not a general WebAssembly instruction validator.
+use std::io::input::Input;
+use std::io::input::byte;
+use std::io::input::length;
+#[copy]
+struct Read{value:u64,next:u64}
+#[copy]
+struct Slice{start:u64,end:u64}
+#[copy]
+struct Shape{params:u64,results:u64,all64:u64,next:u64}
+fn missing()->u64{return 18446744073709551615;}
+fn bad_read()->Read{return Read{value:missing(),next:missing()};}
+fn bad_slice()->Slice{return Slice{start:missing(),end:missing()};}
+fn bad_shape()->Shape{return Shape{params:0,results:0,all64:0,next:missing()};}
+fn read_u32(s:&Input,p:u64,limit:u64)->Read{
+    if p>=limit{return bad_read();}let mut i:u64=0;let mut value:u64=0;
+    while i<5{
+        if i>=limit-p{return bad_read();}
+        let b:u64=byte(&s,p+i);if i==4&&(b&127)>15{return bad_read();}
+        value=value|((b&127)<<(7*i));i=i+1;
+        if b<128{return Read{value:value,next:p+i};}
+    }
+    return bad_read();
+}
+fn slice(s:&Input,p:u64,limit:u64)->Slice{
+    let n:Read=read_u32(&s,p,limit);
+    if n.next==missing()||n.value>limit-n.next{return bad_slice();}
+    return Slice{start:n.next,end:n.next+n.value};
+}
+fn name(s:&Input,r:Slice,w:str16)->bool{
+    if r.start==missing()||r.end-r.start!=w.byte_len{return false;}
+    let mut i:u64=0;while i<w.byte_len{if byte(&s,r.start+i)!=w[i]{return false;}i=i+1;}return true;
+}
+fn scalar(s:&Input,p:u64)->bool{let b:u64=byte(&s,p);return b==126||b==127;}
+fn shape(s:&Input,p:u64,limit:u64)->Shape{
+    if p>=limit||byte(&s,p)!=96{return bad_shape();}
+    let a:Read=read_u32(&s,p+1,limit);
+    if a.next==missing()||a.value>limit-a.next{return bad_shape();}
+    let mut all:u64=1;let mut i:u64=0;
+    while i<a.value{let at:u64=a.next+i;if !scalar(&s,at){return bad_shape();}if byte(&s,at)!=126{all=0;}i=i+1;}
+    let b:Read=read_u32(&s,a.next+a.value,limit);
+    if b.next==missing()||b.value>limit-b.next{return bad_shape();}
+    i=0;while i<b.value{let at:u64=b.next+i;if !scalar(&s,at){return bad_shape();}if byte(&s,at)!=126{all=0;}i=i+1;}
+    return Shape{params:a.value,results:b.value,all64:all,next:b.next+b.value};
+}
+fn types(s:&Input,r:Slice)->u64{
+    let q:Read=read_u32(&s,r.start,r.end);if q.next==missing()||q.value==0{return missing();}
+    let mut p:u64=q.next;let mut i:u64=0;
+    while i<q.value{let a:Shape=shape(&s,p,r.end);if a.next==missing(){return missing();}p=a.next;i=i+1;}
+    if p!=r.end{return missing();}return q.value;
+}
+fn type_at(s:&Input,r:Slice,index:u64)->Shape{
+    let q:Read=read_u32(&s,r.start,r.end);if q.next==missing()||index>=q.value{return bad_shape();}
+    let mut p:u64=q.next;let mut i:u64=0;
+    while i<index{let a:Shape=shape(&s,p,r.end);if a.next==missing(){return bad_shape();}p=a.next;i=i+1;}
+    return shape(&s,p,r.end);
+}
+fn primitive(s:&Input,m:Slice,n:Slice)->u64{
+    if name(&s,m,"natk.input.v1"){
+        if name(&s,n,"input_open"){return 1;}if name(&s,n,"input_len"){return 2;}if name(&s,n,"input_byte"){return 3;}if name(&s,n,"input_close"){return 4;}
+    }
+    if name(&s,m,"natk.storage.v1"){
+        if name(&s,n,"provider_open"){return 5;}if name(&s,n,"block_alloc"){return 6;}if name(&s,n,"block_len"){return 7;}if name(&s,n,"block_get"){return 8;}
+        if name(&s,n,"block_push"){return 9;}if name(&s,n,"block_set"){return 10;}if name(&s,n,"block_truncate"){return 11;}if name(&s,n,"block_close"){return 12;}if name(&s,n,"provider_close"){return 13;}
+    }
+    if name(&s,m,"natk.output.v1")&&name(&s,n,"block_publish"){return 14;}
+    if name(&s,m,"natk.diag.v1")&&name(&s,n,"block_report"){return 15;}
+    return 0;
+}
+fn expected(id:u64,a:Shape)->bool{
+    if a.all64==0||a.next==missing(){return false;}
+    if id==1||id==5{return a.params==0&&a.results==2;}
+    if id==4||id==12{return a.params==1&&a.results==0;}
+    if id==2||id==7||id==13||id==14||id==15{return a.params==1&&a.results==2;}
+    if id==3{return a.params==2&&a.results==2;}
+    if id==6||id==8||id==9||id==11{return a.params==2&&a.results==3;}
+    if id==10{return a.params==3&&a.results==3;}
+    return false;
+}
+fn imports(s:&Input,r:Slice,t:Slice)->bool{
+    let q:Read=read_u32(&s,r.start,r.end);if q.next==missing()||q.value!=15{return false;}
+    let mut i:u64=0;let mut p:u64=q.next;let mut seen:u64=0;
+    while i<15{
+        let m:Slice=slice(&s,p,r.end);if m.end==missing(){return false;}
+        let n:Slice=slice(&s,m.end,r.end);if n.end==missing()||n.end>=r.end||byte(&s,n.end)!=0{return false;}
+        let id:u64=primitive(&s,m,n);if id==0{return false;}let bit:u64=1<<id;if (seen&bit)!=0{return false;}
+        let k:Read=read_u32(&s,n.end+1,r.end);if k.next==missing()||!expected(id,type_at(&s,t,k.value)){return false;}
+        seen=seen|bit;p=k.next;i=i+1;
+    }
+    return p==r.end&&seen==65534;
+}
+fn functions(s:&Input,r:Slice,type_count:u64)->u64{
+    let q:Read=read_u32(&s,r.start,r.end);if q.next==missing()||q.value==0{return missing();}
+    let mut p:u64=q.next;let mut i:u64=0;
+    while i<q.value{let k:Read=read_u32(&s,p,r.end);if k.next==missing()||k.value>=type_count{return missing();}p=k.next;i=i+1;}
+    if p!=r.end{return missing();}return q.value;
+}
+fn entry(s:&Input,r:Slice,f:Slice,t:Slice,defined:u64)->bool{
+    let q:Read=read_u32(&s,r.start,r.end);if q.next==missing()||q.value!=1{return false;}
+    let n:Slice=slice(&s,q.next,r.end);if n.end==missing()||n.end>=r.end||!name(&s,n,"_start")||byte(&s,n.end)!=0{return false;}
+    let idx:Read=read_u32(&s,n.end+1,r.end);if idx.next!=r.end||idx.value<15||idx.value-15>=defined{return false;}
+    let a:Read=read_u32(&s,f.start,f.end);let mut p:u64=a.next;let mut i:u64=15;
+    while i<idx.value{let k:Read=read_u32(&s,p,f.end);if k.next==missing(){return false;}p=k.next;i=i+1;}
+    let k:Read=read_u32(&s,p,f.end);if k.next==missing(){return false;}let sh:Shape=type_at(&s,t,k.value);
+    return sh.next!=missing()&&sh.all64==1&&sh.params==0&&sh.results==1;
+}
+fn code(s:&Input,r:Slice,defined:u64)->bool{
+    let q:Read=read_u32(&s,r.start,r.end);if q.next==missing()||q.value!=defined{return false;}
+    let mut p:u64=q.next;let mut i:u64=0;
+    while i<defined{
+        let b:Slice=slice(&s,p,r.end);if b.end==missing()||b.end-b.start<2||byte(&s,b.end-1)!=11{return false;}
+        let locals:Read=read_u32(&s,b.start,b.end-1);if locals.next==missing(){return false;}
+        let mut j:u64=0;let mut at:u64=locals.next;let mut total:u64=0;
+        while j<locals.value{let k:Read=read_u32(&s,at,b.end-1);if k.next==missing()||k.next>=b.end-1||!scalar(&s,k.next)||k.value>4294967295-total{return false;}total=total+k.value;at=k.next+1;j=j+1;}
+        p=b.end;i=i+1;
+    }
+    return p==r.end;
+}
+pub fn verify(s:&Input,start:u64)->u64{
+    let n:u64=length(&s);if start>n||n-start<8{return 20;}
+    if byte(&s,start)!=0||byte(&s,start+1)!=97||byte(&s,start+2)!=115||byte(&s,start+3)!=109||byte(&s,start+4)!=1||byte(&s,start+5)!=0||byte(&s,start+6)!=0||byte(&s,start+7)!=0{return 20;}
+    let mut p:u64=start+8;
+    if p>=n||byte(&s,p)!=1{return 20;}let t:Slice=slice(&s,p+1,n);if t.end==missing(){return 20;}let count:u64=types(&s,t);if count==missing(){return 21;}p=t.end;
+    if p>=n||byte(&s,p)!=2{return 20;}let im:Slice=slice(&s,p+1,n);if im.end==missing()||!imports(&s,im,t){return 22;}p=im.end;
+    if p>=n||byte(&s,p)!=3{return 20;}let f:Slice=slice(&s,p+1,n);if f.end==missing(){return 23;}let defined:u64=functions(&s,f,count);if defined==missing(){return 23;}p=f.end;
+    if p>=n||byte(&s,p)!=7{return 20;}let ex:Slice=slice(&s,p+1,n);if ex.end==missing()||!entry(&s,ex,f,t,defined){return 24;}p=ex.end;
+    if p>=n||byte(&s,p)!=10{return 20;}let co:Slice=slice(&s,p+1,n);if co.end!=n||!code(&s,co,defined){return 25;}
+    return 0;
+}
