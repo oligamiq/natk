@@ -212,12 +212,13 @@ values in debug instead of release rematerialization (the test host is not
 exposed by this CLI). Conditional Pending also retains actual branch code and
 bounded optional continuation traffic under debug. Direct Co-Drive owned-pair
 stages and bounded terminal nominal matches also support debug (explicit
-authorized test runtime). Bounded terminal I/O on WASI P1, P2 and P3
-also supports real Debug and Release artifacts, including actual typed
-source policy arithmetic/control/local retention in Debug, with unchanged
-mandatory ownership and standard adapter protocol. Unsupported specialized
-Core async/terminal I/O and other WASI source shapes still fail explicitly
-rather than silently compiling Release.
+authorized test runtime). Bounded terminal I/O on Core memoryless and
+WASI P1, P2 and P3 supports real Debug and Release artifacts, including
+typed source policy arithmetic/control/local retention in Debug, with
+unchanged mandatory ownership, memoryless Core capability protocol and
+standard WASI adapters. Unsupported specialized async/backing modes and
+other WASI source shapes still fail explicitly rather than silently
+compiling Release.
 
 A local project's `[build] profile = "debug"` (or `"release"`) sets the default.
 CLI profile flags override the project value; conflicting or duplicate flags

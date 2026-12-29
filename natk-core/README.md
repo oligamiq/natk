@@ -4489,9 +4489,13 @@ bounded nominal terminal match support debug, preserving live typed Copy
 values and the unchanged actual owner transfer and settle protocol. Debug
 retains proven-unreachable terminal alternatives physically; a Ready result
 does not register or resume the retained wait. Co-Drive graph, named
-composition and Core terminal stdout/file lowerers still reject unsupported
-Rust Stage0 Debug emission. Rust Stage0's separate bounded WASI terminal
-I/O P1/P2/P3 backends now accept explicit profiles via
+composition and other unimplemented specialized lowerers still reject unsupported
+Rust Stage0 Debug emission. The bounded Core terminal stdout/file lowerer
+now supports true Debug and Release, retaining actual ordinary source policy
+operations while preserving exact explicit capability start/resume or
+Ready-only consume protocol, strict guest-memoryless output, owner checks
+and caller-authorized file I/O. Rust Stage0's separate bounded WASI terminal
+I/O P1/P2/P3 backends also accept explicit profiles via
 compile_wasi_p1_with_profile, compile_wasi_p2_with_profile,
 compile_wasi_p3_with_profile, their _with_modules_and_profile and
 _with_modules_profile_and_lowering forms. Existing default Release
@@ -4499,7 +4503,8 @@ wrappers retain their exact artifact bytes. Debug preserves actual typed
 source transfer-policy computation/control/locals; mandatory symbolic
 owner/effect and adapter lowering, opaque final-artifact Unknown proofs,
 file authorization and runtime protocol are unchanged. This does not
-claim general WASI program/async or Core terminal I/O Debug support.
+claim general WASI programs, arbitrary async or unimplemented backed Core
+profiles.
 The native bootstrapped compiler supports ordinary synchronous Core Debug
 (including finite/state dispatch), exact direct terminal single Pending
 and verified terminal stdout/file routes via explicit root transport
