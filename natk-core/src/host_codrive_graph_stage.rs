@@ -443,11 +443,13 @@ pub(in crate::compiler) fn lower<'src, 'sig>(
         validate_only: false,
         expansions: 0,
     };
-    if graph.mode == HostGraphMode::TaskJoin
-        && (total != 1
-            || functions
-                .values()
-                .any(|h| h.is_async && h.name.value != root.name.value))
+    if matches!(
+        graph.mode,
+        HostGraphMode::TaskJoin | HostGraphMode::TaskParentJoin
+    ) && (total != 1
+        || functions
+            .values()
+            .any(|h| h.is_async && h.name.value != root.name.value))
     {
         return fail(
             root.body.span,
@@ -481,7 +483,11 @@ pub(in crate::compiler) fn lower<'src, 'sig>(
             "graph requires every declared async helper to be used",
         );
     }
-    if graph.mode == HostGraphMode::TaskJoin && graph.edges.len() != 1 {
+    if matches!(
+        graph.mode,
+        HostGraphMode::TaskJoin | HostGraphMode::TaskParentJoin
+    ) && graph.edges.len() != 1
+    {
         return fail(
             root.body.span,
             "task join requires exactly one retained physical boundary",

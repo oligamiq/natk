@@ -152,6 +152,7 @@ enum HostGraphMode {
     Parent,
     Deadline,
     TaskJoin,
+    TaskParentJoin,
 }
 impl HostGraphMode {
     fn from_source(marker: &str) -> Option<Self> {
@@ -160,6 +161,7 @@ impl HostGraphMode {
             "pair_wait_parent_async" => Some(Self::Parent),
             "pair_wait_deadline_async" => Some(Self::Deadline),
             "task_wait_join_async" => Some(Self::TaskJoin),
+            "task_wait_join_parent_async" => Some(Self::TaskParentJoin),
             _ => None,
         }
     }
@@ -169,6 +171,7 @@ impl HostGraphMode {
             host_codrive::PARENT_GRAPH_ABI => Some(Self::Parent),
             host_codrive::DEADLINE_GRAPH_ABI => Some(Self::Deadline),
             host_codrive::TASK_GRAPH_ABI => Some(Self::TaskJoin),
+            host_codrive::TASK_PARENT_GRAPH_ABI => Some(Self::TaskParentJoin),
             _ => None,
         }
     }
@@ -178,6 +181,7 @@ impl HostGraphMode {
             Self::Parent => "pair_wait_parent_async",
             Self::Deadline => "pair_wait_deadline_async",
             Self::TaskJoin => "task_wait_join_async",
+            Self::TaskParentJoin => "task_wait_join_parent_async",
         }
     }
     fn abi(self) -> &'static str {
@@ -186,10 +190,11 @@ impl HostGraphMode {
             Self::Parent => host_codrive::PARENT_GRAPH_ABI,
             Self::Deadline => host_codrive::DEADLINE_GRAPH_ABI,
             Self::TaskJoin => host_codrive::TASK_GRAPH_ABI,
+            Self::TaskParentJoin => host_codrive::TASK_PARENT_GRAPH_ABI,
         }
     }
     fn reason(self) -> bool {
-        matches!(self, Self::Parent | Self::Deadline)
+        matches!(self, Self::Parent | Self::Deadline | Self::TaskParentJoin)
     }
     fn prefix(self) -> usize {
         if self == Self::Deadline { 3 } else { 1 }
@@ -2447,6 +2452,7 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
             + usize::from(names.contains("pair_wait_parent_async"))
             + usize::from(names.contains("pair_wait_deadline_async"))
             + usize::from(names.contains("task_wait_join_async"))
+            + usize::from(names.contains("task_wait_join_parent_async"))
             + host_codrive::TASK_NAMES.len() * usize::from(has_task)
         || has_codrive
             && (has_input
@@ -2454,7 +2460,11 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
                 || has_output
                 || has_diagnostics
                 || roles[3..7].iter().any(Option::is_none))
-        || has_task != (graph_mode == HostGraphMode::TaskJoin)
+        || has_task
+            != matches!(
+                graph_mode,
+                HostGraphMode::TaskJoin | HostGraphMode::TaskParentJoin
+            )
         || has_task && roles[7..].iter().any(Option::is_none)
         || has_diagnostics && !(has_input && has_storage && has_output)
         || has_output && !has_storage
@@ -2555,6 +2565,11 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
                 parameters == [pool] && refs == [Some(true)] && variant_pair(op, word, true)
             }
             "task_wait_join_async" => parameters == [ticket] && refs == [None] && result == ticket,
+            "task_wait_join_parent_async" => {
+                parameters == [ticket]
+                    && refs == [None]
+                    && matches!(result, ScalarType::Enum(id) if { let d=&enums[id as usize]; d.noncopy && d.try_tags.is_none() && d.variants.iter().copied().eq([("Observed",ticket),("ParentStopped",ticket)]) })
+            }
             "pair_make" => parameters == [op, op] && refs == [None, None] && result == pair,
             "pair_advance" | "test_pair_release" | "test_pair_terminal" => {
                 parameters == [pair, boolean] && refs == [Some(true), None] && result == word

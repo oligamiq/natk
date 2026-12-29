@@ -697,3 +697,17 @@ problem, not license to force extra frame/yield; design separate.
   watchdog abnormal retains private ticket, strict schema/cross API.
   Independent actual audit and strict workspace Clippy clean.
 - [x] Independent actual review/full regression/exact native fixedpoint/push.
+
+### R47c actual Stage0 typed protected task outcome
+
+- [x] Actual module/registry/test baseline RED4 unsupported authority,
+  source scope/shape negatives already pass.
+- [x] Exact shared typed sync roles and exclusive ordinary/protected
+  authority, real one lexical source boundary and actual appended host
+  reason, full owned result and explicit source reap, no fake timeout.
+- [x] Actual GREEN6 source + legacy task3. Real Release42/Stop1100,
+  preconfirmed42/failure200, independent residual1200, local actual
+  cancel/external acceptance distinguished, actual reconstruction/final
+  proof bytes and invalid roles/extra/dead source negatives. Independent
+  actual audit, strict workspace Clippy scanner-only style fix.
+- [x] Independent actual review/full regression/exact native fixedpoint/push.

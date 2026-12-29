@@ -1,0 +1,8 @@
+// Explicit parent-protected single task boundary. ParentStopped means the
+// actual parent decision was accepted and this child acknowledged terminal;
+// the original owned ticket still requires explicit take_join/reaping.
+// Ordinary completion (including a local cancellation) is Observed.
+// The runner watchdog is abnormal and not a third normal variant.
+use std::task::test_task::JoinTicketU64;
+#[noncopy]pub enum TaskParentWaitU64{Observed(JoinTicketU64),ParentStopped(JoinTicketU64)}
+#[host(task_wait_join_parent_async)]pub extern async fn drive_join_parent(j:JoinTicketU64)->TaskParentWaitU64;

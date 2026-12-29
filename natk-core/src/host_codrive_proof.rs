@@ -22,6 +22,7 @@ struct Boundary {
     graph: bool,
     parent_graph: bool,
     deadline_graph: bool,
+    task_parent_graph: bool,
 }
 struct EntryLocal {
     read: bool,
@@ -215,7 +216,8 @@ fn inspect(bytes: &[u8]) -> Result<Facts, String> {
     let graph = !graph_markers.is_empty();
     let parent_graph = graph_mode == Some(HostGraphMode::Parent);
     let deadline_graph = graph_mode == Some(HostGraphMode::Deadline);
-    let reason_graph = parent_graph || deadline_graph;
+    let task_parent_graph = graph_mode == Some(HostGraphMode::TaskParentJoin);
+    let reason_graph = parent_graph || deadline_graph || task_parent_graph;
     let command_prefix = if deadline_graph { 3 } else { 1 };
     let stripped = marker_index.is_none() && !graph;
     if stripped {
@@ -345,6 +347,7 @@ fn inspect(bytes: &[u8]) -> Result<Facts, String> {
                 graph: true,
                 parent_graph,
                 deadline_graph,
+                task_parent_graph,
             });
         }
     } else {
@@ -429,6 +432,7 @@ fn inspect(bytes: &[u8]) -> Result<Facts, String> {
                 graph: false,
                 parent_graph: false,
                 deadline_graph: false,
+                task_parent_graph: false,
             });
             producer = consumer;
             producer_name = consumer_name;
@@ -535,6 +539,17 @@ pub(super) fn verify(
                 let detail = if boundary.deadline_graph {
                     format!(
                         "actual explicit deadline graph edge marker call at Wasm bytes {}..{} in {} (function {}); pair plus duration/policy command operands; exact typed host frame with {} saved lane(s); defined {} (function {}) accepts original token plus same guest lanes plus host-provided reason; actual nominal reason/token reconstruction",
+                        boundary.marker.start,
+                        boundary.marker.end,
+                        boundary.producer_name,
+                        boundary.producer,
+                        boundary.frame_lanes,
+                        boundary.consumer_name,
+                        boundary.consumer
+                    )
+                } else if boundary.task_parent_graph {
+                    format!(
+                        "actual protected single-task graph edge marker call at Wasm bytes {}..{} in {} (function {}); exact typed host frame with {} saved lane(s); defined {} (function {}) accepts original join ticket plus same lanes plus host-provided reason; actual nominal reason/ticket reconstruction",
                         boundary.marker.start,
                         boundary.marker.end,
                         boundary.producer_name,

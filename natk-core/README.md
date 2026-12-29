@@ -3952,3 +3952,26 @@ mode/strict schema, actual reason, local race, real worker failure,
 ready and actual acknowledged Stop, independent residual owner.
 Typed source counterparts follow; generalized all-child scope remains
 unimplemented.
+
+### Actual typed Stage0 protected singleton task outcome (R47c)
+
+The shared test_task module defines the actual six sync roles, with
+separate exclusive ordinary test_task_join_async and protected
+test_task_parent_async authorities. Existing complete legacy
+test_task_async stays unchanged (legacy nominal identities remain
+separate; no implied re-export). Stage0 validates actual by-value
+ticket -> nonCopy exact TaskParentWaitU64 {Observed(Ticket),
+ParentStopped(Ticket)}. Exactly one direct lexical boundary forces
+the real protected Task graph and appends actual host reason into
+full owned nominal result. Actual Stage0 Release42/Stop1100 (one
+accepted parent request/ack/child stop and explicit reap), preconfirmed
+42 over queued Stop, worker HostFailure200, independent captured cold
+owner explicitly settled1200 and owner loss rejected. Local explicit/
+lazy cancel100 versus actual accepted parent reason1100 depending on
+real race, one actual child stop/reap; cold completion wins. Actual
+physical first reason reconstruction and exact final-byte proof
+Retained/Unknown, hard failure, wrong tag/order/role/authority,
+second/named/static-all-dead boundaries reject. Shared ordinary thin
+profile executes and mixed authority rejects; legacy task source
+regression passes. Generalized all-child scope and native counterpart
+are separate.

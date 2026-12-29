@@ -1,0 +1,3 @@
+// Ordinary driver authority for the shared test_task roles; not a parent scope.
+use std::task::test_task::JoinTicketU64;
+#[host(task_wait_join_async)]pub extern async fn drive_join(j:JoinTicketU64)->JoinTicketU64;
