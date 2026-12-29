@@ -428,15 +428,15 @@ fn actual_source_emission_trace_matches_final_wasm_and_compaction() {
     for (source, wants) in [
         (
             "fn main()->u64{let mut x:u64=6;let y:u64=x+7;let z:u64=y-x;let q:u64=z*x;return q;}",
-            vec![(1, "x+7"), (1, "y-x"), (1, "z*x"), (3, "")],
+            vec![(1, "x+7"), (1, "y-x"), (1, "z*x")],
         ),
         (
             "fn main()->u64{let mut x:u64=0;let y:u64=-x;return y;}",
-            vec![(1, "-x"), (3, "")],
+            vec![(1, "-x")],
         ),
         (
             "fn main()->u64{let s:str16=\"abc\";let mut i:u64=1;return s[i];}",
-            vec![(2, "s[i]"), (3, "")],
+            vec![(2, "s[i]")],
         ),
         (
             "fn main()->u64{let mut x:u64=6;let y:u64=2*3;if true{return x*7;}else{return x+1;}}",

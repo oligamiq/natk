@@ -9,6 +9,10 @@ use alloc::words::Block;
 use alloc::words::Word;
 use alloc::words::get;
 use alloc::words::length;
+use alloc::words::Status;
+use alloc::words::push;
+use alloc::words::set;
+use alloc::words::truncate;
 
 #[copy]
 struct Decoded {next:u64,value:u64}
@@ -239,6 +243,211 @@ pub fn pure_scalar_wasm(out:&Block)->bool{
     return code(&out,c,func_count,func_count);
 }
 
+
+// Closed native compiler's final reachability map: six host scratch
+// words per original defined function: exact original type interval,
+// actual original body interval, retained ordinal+1 (0 dead), interned
+// final physical type ordinal. No source/annotation roots or guest memory.
+fn compact_word(map:&Block,at:u64)->u64{
+    match get(&map,at){Word::Ok(v)=>{return v;},Word::Err(e)=>{return missing();},}
+}
+fn compact_put(map:&mut Block,v:u64)->bool{
+    match push(&mut map,v){Status::Ok=>{return true;},Status::Err(e)=>{return false;},}
+}
+fn compact_set(map:&mut Block,at:u64,v:u64)->bool{
+    match set(&mut map,at,v){Status::Ok=>{return true;},Status::Err(e)=>{return false;},}
+}
+pub fn compact_index(map:&Block,old:u64)->u64{
+    if old>=length(&map)/6{return missing();}
+    let mark:u64=compact_word(&map,old*6+4);
+    if mark==0||mark==missing(){return missing();}return mark-1;
+}
+fn compact_width(v:u64)->u64{
+    let mut n:u64=v;let mut width:u64=1;
+    while n>=128{n=n>>7;width=width+1;}return width;
+}
+// Write only initialized caller-owned bytes, at or behind the consumed
+// original interval. Section and body length LEBs are canonicalized.
+fn compact_write(out:&mut Block,at:u64,v:u64)->u64{
+    if v>255||at>=length(&out)||!compact_set(&mut out,at,v){return missing();}
+    return at+1;
+}
+fn compact_uleb(out:&mut Block,at:u64,v:u64,width:u64)->u64{
+    if width==0||width>5||v>4294967295||compact_width(v)>width{return missing();}
+    let mut p:u64=at;let mut n:u64=v;let mut i:u64=0;
+    while i<width{
+        let mut digit:u64=n&127;n=n>>7;i=i+1;
+        if i<width{digit=digit|128;}
+        p=compact_write(&mut out,p,digit);if p==missing(){return missing();}
+    }
+    if n!=0{return missing();}return p;
+}
+fn compact_nat(out:&mut Block,at:u64,v:u64)->u64{return compact_uleb(&mut out,at,v,compact_width(v));}
+fn compact_section(out:&mut Block,at:u64,id:u64,size:u64)->u64{
+    let p:u64=compact_write(&mut out,at,id);if p==missing(){return missing();}
+    return compact_nat(&mut out,p,size);
+}
+fn compact_copy(out:&mut Block,dest:u64,start:u64,end:u64)->u64{
+    if start>end||dest>start||end>length(&out){return missing();}
+    let mut p:u64=dest;let mut src:u64=start;
+    while src<end{
+        let value:u64=byte(&out,src,end);
+        p=compact_write(&mut out,p,value);if p==missing(){return missing();}src=src+1;
+    }
+    return p;
+}
+fn compact_same_type(out:&Block,map:&Block,a:u64,b:u64)->bool{
+    let aa:u64=compact_word(&map,a*6);let az:u64=compact_word(&map,a*6+1);
+    let ba:u64=compact_word(&map,b*6);let bz:u64=compact_word(&map,b*6+1);
+    if aa>az||ba>bz||az-aa!=bz-ba{return false;}
+    let mut i:u64=0;
+    while i<az-aa{if byte(&out,aa+i,az)!=byte(&out,ba+i,bz){return false;}i=i+1;}
+    return true;
+}
+fn compact_scan_calls(out:&Block,map:&mut Block,row:u64,count:u64)->u64{
+    let start:u64=compact_word(&map,row*6+2);let end:u64=compact_word(&map,row*6+3);
+    let mut p:u64=body_declarations(&out,start,end);let mut changed:u64=0;
+    if p==missing(){return missing();}
+    while p<end{
+        let op:u64=byte(&out,p,end);let z:u64=check_op_end(&out,p,end,op);
+        if z==missing()||z<=p||z>end{return missing();}
+        if op==16{
+            let callee:Decoded=u32_leb(&out,p+1,end);
+            if callee.next!=z||callee.value>=count{return missing();}
+            let slot:u64=callee.value*6+4;
+            if compact_word(&map,slot)==0{if !compact_set(&mut map,slot,1){return missing();}changed=1;}
+        }
+        p=z;
+    }
+    return changed;
+}
+fn compact_body(out:&mut Block,map:&Block,dest:u64,start:u64,end:u64)->u64{
+    let first:u64=body_declarations(&out,start,end);
+    if first==missing(){return missing();}
+    let mut w:u64=compact_copy(&mut out,dest,start,first);let mut p:u64=first;
+    if w==missing(){return missing();}
+    while p<end{
+        let op:u64=byte(&out,p,end);let z:u64=check_op_end(&out,p,end,op);
+        if z==missing()||z<=p||z>end||w>p{return missing();}
+        if op==16{
+            let called:Decoded=u32_leb(&out,p+1,end);if called.next!=z{return missing();}
+            let mapped:u64=compact_index(&map,called.value);if mapped==missing(){return missing();}
+            w=compact_write(&mut out,w,16);if w==missing(){return missing();}
+            // Keep original Call immediate width in EVERY function
+            // (annotation independent). Body-relative source proof
+            // offsets are therefore unchanged even if old index >127.
+            w=compact_uleb(&mut out,w,mapped,z-p-1);
+        }else{w=compact_copy(&mut out,w,p,z);}
+        if w==missing(){return missing();}p=z;
+    }
+    if w-dest!=end-start{return missing();}return w;
+}
+fn compact_emit(out:&mut Block,map:&Block,count:u64,live:u64,unique:u64,root:u64)->bool{
+    let mut type_size:u64=compact_width(unique);let mut function_size:u64=compact_width(live);
+    let mut code_size:u64=compact_width(live);let mut seen:u64=0;let mut i:u64=0;
+    while i<count{
+        if compact_index(&map,i)!=missing(){
+            let ty:u64=compact_word(&map,i*6+5);
+            if ty==seen{type_size=type_size+compact_word(&map,i*6+1)-compact_word(&map,i*6);seen=seen+1;}
+            if ty>=seen{return false;}
+            function_size=function_size+compact_width(ty);
+            let body_start:u64=compact_word(&map,i*6+2);let body_end:u64=compact_word(&map,i*6+3);
+            code_size=code_size+compact_width(body_end-body_start)+body_end-body_start;
+        }i=i+1;
+    }
+    if seen!=unique{return false;}
+    let entry:u64=compact_index(&map,root);if entry==missing(){return false;}
+    let mut w:u64=compact_section(&mut out,8,1,type_size);
+    if w==missing(){return false;}w=compact_nat(&mut out,w,unique);if w==missing(){return false;}
+    i=0;seen=0;
+    while i<count{
+        if compact_index(&map,i)!=missing()&&compact_word(&map,i*6+5)==seen{
+            let a:u64=compact_word(&map,i*6);let z:u64=compact_word(&map,i*6+1);
+            w=compact_copy(&mut out,w,a,z);if w==missing(){return false;}seen=seen+1;
+        }i=i+1;
+    }
+    w=compact_section(&mut out,w,3,function_size);if w==missing(){return false;}
+    w=compact_nat(&mut out,w,live);if w==missing(){return false;}
+    i=0;
+    while i<count{
+        if compact_index(&map,i)!=missing(){
+            let ty:u64=compact_word(&map,i*6+5);w=compact_nat(&mut out,w,ty);if w==missing(){return false;}
+        }i=i+1;
+    }
+    w=compact_section(&mut out,w,7,9+compact_width(entry));if w==missing(){return false;}
+    w=compact_nat(&mut out,w,1);if w==missing(){return false;}
+    w=compact_nat(&mut out,w,6);if w==missing(){return false;}
+    let name:str16="_start";i=0;
+    while i<name.byte_len{w=compact_write(&mut out,w,name[i]);if w==missing(){return false;}i=i+1;}
+    w=compact_write(&mut out,w,0);if w==missing(){return false;}
+    w=compact_nat(&mut out,w,entry);if w==missing(){return false;}
+    w=compact_section(&mut out,w,10,code_size);if w==missing(){return false;}
+    w=compact_nat(&mut out,w,live);if w==missing(){return false;}
+    i=0;
+    while i<count{
+        if compact_index(&map,i)!=missing(){
+            let a:u64=compact_word(&map,i*6+2);let z:u64=compact_word(&map,i*6+3);
+            w=compact_nat(&mut out,w,z-a);if w==missing()||w>a{return false;}
+            w=compact_body(&mut out,&map,w,a,z);if w==missing(){return false;}
+        }i=i+1;
+    }
+    match truncate(&mut out,w){Status::Ok=>{return pure_scalar_wasm(&out);},Status::Err(e)=>{return false;},}
+}
+// Native input has one original type per defined function in index order
+// (the exact compiler emission convention). Final types are independently
+// interned. Return 11 for explicit metadata scratch saturation, 2 malformed
+// or failed compact proof, 0 complete. No partial output publication.
+pub fn compact_pure(out:&mut Block,map:&mut Block)->u64{
+    if length(&map)!=0||!pure_scalar_wasm(&out){return 2;}
+    let end:u64=length(&out);let t:Section=section(&out,8,end,1);
+    let f:Section=section(&out,t.end,end,3);let e:Section=section(&out,f.end,end,7);
+    let c:Section=section(&out,e.end,end,10);
+    let tc:Decoded=u32_leb(&out,t.start,t.end);
+    let fc:Decoded=u32_leb(&out,f.start,f.end);
+    let bc:Decoded=u32_leb(&out,c.start,c.end);
+    if tc.value!=fc.value||bc.value!=fc.value||fc.value==0{return 2;}
+    let count:u64=fc.value;let mut tp:u64=tc.next;let mut fp:u64=fc.next;let mut cp:u64=bc.next;
+    let mut i:u64=0;
+    while i<count{
+        let a:u64=tp;
+        if byte(&out,tp,t.end)!=96{return 2;}
+        tp=typevec(&out,tp+1,t.end);if tp==missing(){return 2;}
+        tp=typevec(&out,tp,t.end);if tp==missing(){return 2;}
+        let dtype:Decoded=u32_leb(&out,fp,f.end);if dtype.next==missing()||dtype.value!=i{return 2;}fp=dtype.next;
+        let body_size:Decoded=u32_leb(&out,cp,c.end);if body_size.next==missing()||body_size.next>c.end||body_size.value>c.end-body_size.next{return 2;}
+        cp=body_size.next+body_size.value;
+        if !compact_put(&mut map,a)||!compact_put(&mut map,tp)||!compact_put(&mut map,body_size.next)||!compact_put(&mut map,cp)||!compact_put(&mut map,0)||!compact_put(&mut map,0){return 11;}
+        i=i+1;
+    }
+    if tp!=t.end||fp!=f.end||cp!=c.end{return 2;}
+    let ec:Decoded=u32_leb(&out,e.start,e.end);let nl:Decoded=u32_leb(&out,ec.next,e.end);
+    let entry:Decoded=u32_leb(&out,nl.next+7,e.end);
+    if entry.next!=e.end||entry.value>=count{return 2;}
+    if !compact_set(&mut map,entry.value*6+4,1){return 2;}
+    let mut changed:u64=1;
+    while changed!=0{
+        changed=0;i=0;
+        while i<count{
+            if compact_word(&map,i*6+4)!=0{
+                let next:u64=compact_scan_calls(&out,&mut map,i,count);if next==missing(){return 2;}changed=changed|next;
+            }i=i+1;
+        }
+    }
+    let mut live:u64=0;let mut unique:u64=0;i=0;
+    while i<count{
+        if compact_word(&map,i*6+4)!=0{
+            if !compact_set(&mut map,i*6+4,live+1){return 2;}live=live+1;
+            let mut ty:u64=missing();let mut j:u64=0;
+            while j<i{
+                if compact_index(&map,j)!=missing()&&compact_same_type(&out,&map,i,j){ty=compact_word(&map,j*6+5);break;}j=j+1;
+            }
+            if ty==missing(){ty=unique;unique=unique+1;}
+            if !compact_set(&mut map,i*6+5,ty){return 2;}
+        }i=i+1;
+    }
+    if !compact_emit(&mut out,&map,count,live,unique,entry.value){return 2;}
+    return 0;
+}
 
 // Actual defined-function ordinal (pure modules have no imports). This is
 // retained-operator evidence, not a source mapping or Wasm stack validator.

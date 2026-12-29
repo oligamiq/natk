@@ -1881,7 +1881,7 @@ fn selfhost_named_leaf_sequence_preserves_traps_and_rejects_unsupported_mixed_sc
 fn selfhost_function_operation_requirements_inspect_final_body_not_siblings() {
     use wasmparser::{Operator, Parser, Payload};
     let compiler = compiler();
-    let source = "#[require(computation,branch)]fn folded()->u64{(2+3)*4}fn dynamic(x:u64)->u64{x+1}fn main()->u64{return dynamic(folded());}";
+    let source = "#[require(computation,branch)]fn folded(x:u64)->u64{(2+3)*4}fn dynamic(x:u64)->u64{x+1}fn main()->u64{let mut n:u64=0;return dynamic(folded(n));}";
     let (status, bytes) = output(&compiler, framed(source, &[]));
     assert_eq!(status, Value::U64(0), "{source}");
     let bytes = bytes.unwrap();
@@ -1964,7 +1964,7 @@ fn selfhost_closed_fold_preserves_checked_traps_and_nonclosed_operands() {
             "{source}"
         );
     }
-    let source = "fn flag()->bool{(true&&false)||!false} fn main()->u64{if flag(){return 42;}else{return 0;}}";
+    let source = "fn flag(x:u64)->bool{(true&&false)||!false} fn main()->u64{let mut n:u64=0;if flag(n){return 42;}else{return 0;}}";
     let (status, bytes) = output(&c, framed(source, &[]));
     assert_eq!(status, Value::U64(0));
     let bytes = bytes.unwrap();
@@ -2020,12 +2020,12 @@ fn selfhost_hard_operation_requirements_reject_retained_or_unsupported_evidence(
     // All supported operation failures must identify the original annotation
     // extent and leave no published artifact.
     for source in [
-        "#[require(computation)]fn f(x:u64)->u64{x+1}fn main()->u64{f(41)}",
-        "#[require(branch)]fn f(x:u64)->u64{x+1}fn main()->u64{f(41)}",
-        "#[require(branch)]fn f(b:bool)->u64{if b{return 42;}else{return 0;}}fn main()->u64{f(true)}",
-        "#[require(computation)]fn main()->u64{return 42;}",
+        "#[require(computation)]fn f(x:u64)->u64{x+1}fn main()->u64{let mut x:u64=41;return f(x);}",
+        "#[require(branch)]fn f(x:u64)->u64{x+1}fn main()->u64{let mut x:u64=41;return f(x);}",
+        "#[require(branch)]fn f(b:bool)->u64{if b{return 42;}else{return 0;}}fn main()->u64{let mut b:bool=true;return f(b);}",
+        "#[require(computation)]fn main()->u64{let mut x:u64=41;return x+1;}",
         "#[require(computation)]fn main()->u64{18446744073709551615+1}",
-        "#[require(computation)]fn f()->u64{let x:u64=4;x}#[require(computation)]fn main()->u64{f()}",
+        "#[require(computation)]fn f(x:u64)->u64{let y:u64=x;y}#[require(computation)]fn main()->u64{let mut x:u64=4;return f(x);}",
     ] {
         let bundle = framed(source, &[]);
         let (status, bytes) = output(&compiler, bundle.clone());
@@ -2041,7 +2041,7 @@ fn selfhost_hard_operation_requirements_reject_retained_or_unsupported_evidence(
         );
         assert!(bytes.is_none(), "{source}");
     }
-    let opaque = "#[require(branch)]fn f()->u64{g()}fn g()->u64{if true{return 1;}else{return 2;}}fn main()->u64{f()}";
+    let opaque = "#[require(branch)]fn f(x:u64)->u64{g(x)}fn g(x:u64)->u64{if x>0{return 1;}else{return 2;}}fn main()->u64{let mut x:u64=1;return f(x);}";
     let (status, bytes) = output(&compiler, framed(opaque, &[]));
     let Value::U64(code) = status else {
         panic!("invalid status")
@@ -2049,7 +2049,7 @@ fn selfhost_hard_operation_requirements_reject_retained_or_unsupported_evidence(
     assert_eq!(code & 1023, 107, "{opaque}");
     assert!(bytes.is_none());
     for source in [
-        "fn f(x:u64)->u64{x+1}#[require(call)]fn main()->u64{f(41)}",
+        "fn f(x:u64)->u64{x+1}#[require(call)]fn main()->u64{let mut x:u64=41;return f(x);}",
         "#[expect(computation)]async fn helper()->u64{return await test::pending_once(42);}async fn main()->u64{return await helper();}",
         "#[require(unrecognized)]fn main()->u64{42}",
         "fn main()->u64{if true{#[require(computation)]let x:u64=42;}return 42;}",
@@ -12528,4 +12528,357 @@ fn native_typed_scope_parent_independent_final_byte_shape() {
     bad[physical.marker.end] = 1;
     assert!(!r31_prove(&verifier, &bad));
     assert!(physical.resume > 20);
+}
+// Append bootstrap_bundle.rs. Actual native Stage1 compiler and artifact inspection.
+#[derive(Debug)]
+struct R51NativeShape {
+    types: Vec<wasmparser::FuncType>,
+    funcs: Vec<u32>,
+    calls: Vec<Vec<u32>>,
+    entry: u32,
+}
+fn r51_native_shape(bytes: &[u8]) -> R51NativeShape {
+    use wasmparser::{Operator, Parser, Payload, Validator};
+    let mut out = R51NativeShape {
+        types: vec![],
+        funcs: vec![],
+        calls: vec![],
+        entry: u32::MAX,
+    };
+    Validator::new().validate_all(bytes).unwrap();
+    for p in Parser::new(0).parse_all(bytes) {
+        match p.unwrap() {
+            Payload::TypeSection(r) => out
+                .types
+                .extend(r.into_iter_err_on_gc_types().map(Result::unwrap)),
+            Payload::FunctionSection(r) => out.funcs.extend(r.into_iter().map(Result::unwrap)),
+            Payload::ExportSection(r) => {
+                for x in r {
+                    let x = x.unwrap();
+                    assert_eq!(x.name, "_start");
+                    assert_eq!(out.entry, u32::MAX);
+                    out.entry = x.index;
+                }
+            }
+            Payload::CodeSectionEntry(body) => out.calls.push(
+                body.get_operators_reader()
+                    .unwrap()
+                    .into_iter()
+                    .filter_map(|o| match o.unwrap() {
+                        Operator::Call { function_index } => Some(function_index),
+                        _ => None,
+                    })
+                    .collect(),
+            ),
+            Payload::ImportSection(_)
+            | Payload::MemorySection(_)
+            | Payload::TableSection(_)
+            | Payload::GlobalSection(_) => panic!("not pure scalar layout"),
+            _ => {}
+        }
+    }
+    assert_eq!(out.funcs.len(), out.calls.len());
+    let mut reachable = std::collections::BTreeSet::new();
+    let mut stack = vec![out.entry];
+    while let Some(i) = stack.pop() {
+        if reachable.insert(i) {
+            stack.extend(out.calls[i as usize].iter().copied());
+        }
+    }
+    assert_eq!(
+        reachable.len(),
+        out.funcs.len(),
+        "every physical body reachable from _start"
+    );
+    for (i, ty) in out.types.iter().enumerate() {
+        assert!(
+            !out.types[..i].contains(ty),
+            "duplicate exact physical type"
+        );
+        assert!(out.funcs.contains(&(i as u32)), "unused physical type");
+    }
+    out
+}
+
+fn r51_native_publish(
+    c: &Artifact,
+    source: &str,
+    modules: &[(&str, &str)],
+    expected: u64,
+) -> Vec<u8> {
+    let (status, bytes, rows) = r35_diag(c, source, modules);
+    assert_eq!(status, Value::U64(0), "{source}");
+    assert!(rows.is_none());
+    let bytes = bytes.unwrap();
+    r51_native_shape(&bytes);
+    let artifact = natk_core::load_bootstrap_artifact(bytes.clone()).unwrap();
+    assert_eq!(
+        natk_core::execute(&artifact, 100_000).unwrap(),
+        Value::U64(expected)
+    );
+    bytes
+}
+#[test]
+fn native_pure_dce_folded_helper_exact_direct_main_bytes() {
+    let c = compiler();
+    let direct = r51_native_publish(&c, "fn main()->u64{return 42;}", &[], 42);
+    assert_eq!(direct.len(), 40);
+    for source in [
+        "fn answer()->u64{return 42;}fn main()->u64{return answer();}",
+        "fn main()->u64{return answer();}fn answer()->u64{return 42;}",
+        "fn extra()->u64{return 1/0;}fn answer()->u64{return 42;}fn main()->u64{return answer();}",
+        "async fn main()->u64{return await answer();}async fn answer()->u64{return 42;}",
+    ] {
+        let bytes = r51_native_publish(&c, source, &[], 42);
+        let s = r51_native_shape(&bytes);
+        assert_eq!((s.funcs.len(), s.types.len(), s.entry), (1, 1, 0));
+        assert_eq!(bytes, direct);
+    }
+    let bytes = r51_native_publish(
+        &c,
+        "use dep::answer as a;fn main()->u64{return a();}",
+        &[(
+            "dep",
+            "pub fn answer()->u64{return 42;}pub fn unused()->bool{return false;}",
+        )],
+        42,
+    );
+    assert_eq!(bytes, direct);
+}
+#[test]
+fn native_pure_dce_actual_recursive_reachability_and_exact_signature_interning() {
+    use wasmparser::ValType::{I32, I64};
+    let c = compiler();
+    let source = r#"
+ fn dead_a(x:u64)->u64{return dead_b(x);}
+ fn odd(n:u64)->u64{if n==0{return 0;}else{return even(n-1);}}
+ fn dead_b(x:u64)->u64{return dead_a(x);}
+ fn main()->u64{let mut n:u64=7;return odd(n);}
+ fn even(n:u64)->u64{if n==0{return 1;}else{return odd(n-1);}}
+ "#;
+    let bytes = r51_native_publish(&c, source, &[], 1);
+    let s = r51_native_shape(&bytes);
+    assert_eq!((s.funcs.len(), s.types.len()), (3, 2));
+    assert_eq!(
+        s.funcs
+            .iter()
+            .filter(|&&ty| s.types[ty as usize].params() == [I64])
+            .count(),
+        2
+    );
+    // Native source may assign stable callable order separately from declaration
+    // order. Follow actual entry target and mutual recursion, not source indices.
+    let root = s.entry as usize;
+    assert_eq!(s.calls[root].len(), 1);
+    let a = s.calls[root][0] as usize;
+    assert_eq!(s.calls[a].len(), 1);
+    let b = s.calls[a][0] as usize;
+    assert_ne!(a, b);
+    assert_eq!(s.calls[b], [a as u32]);
+    let source = r#"
+ #[copy]struct Left{x:u64,flag:u64}
+ #[copy]struct Right{value:u64,flag:u64}
+ #[copy]struct Other{flag:u64,x:u64}
+ fn a(x:u64,flag:bool)->Left{if flag{return Left{x:x,flag:1};}else{return Left{x:x,flag:0};}}
+ fn dead()->bool{return false;}
+ fn b(x:u64,flag:bool)->Right{if flag{return Right{value:x,flag:1};}else{return Right{value:x,flag:0};}}
+ fn c(flag:bool,x:u64)->Other{if flag{return Other{flag:1,x:x};}else{return Other{flag:0,x:x};}}
+ fn main()->u64{
+   let mut n:u64=20;let aa:Left=a(n,true);let bb:Right=b(n,false);let cc:Other=c(false,n);
+   if aa.flag==1&&bb.flag==0&&cc.flag==0{return aa.x+bb.value+cc.x;}else{return 0;}
+ }
+ "#;
+    let bytes = r51_native_publish(&c, source, &[], 60);
+    let s = r51_native_shape(&bytes);
+    assert_eq!((s.funcs.len(), s.types.len()), (4, 3));
+    let shared = s
+        .types
+        .iter()
+        .position(|ty| ty.params() == [I64, I32] && ty.results() == [I64, I64])
+        .unwrap() as u32;
+    assert_eq!(s.funcs.iter().filter(|&&ty| ty == shared).count(), 2);
+    assert!(
+        s.types
+            .iter()
+            .any(|ty| ty.params() == [I32, I64] && ty.results() == [I64, I64])
+    );
+    assert_eq!(s.calls[s.entry as usize].len(), 3);
+}
+#[test]
+fn native_pure_dce_high_original_indices_and_diagnostics_after_relocation() {
+    let c = compiler();
+    let mut source = String::new();
+    for n in 0..130 {
+        source += &format!("fn unused{n}()->u64{{return {n};}}");
+    }
+    source += "fn live(x:u64)->u64{#[expect(computation)]let v:u64=x+1;return v;}#[expect(call)]fn main()->u64{let mut n:u64=41;return live(n);}";
+    let (status, bytes, rows) = r35_diag(&c, &source, &[]);
+    assert_eq!(status, Value::U64(0));
+    let bytes = bytes.unwrap();
+    let sha = r51_native_shape(&bytes);
+    assert_eq!((sha.funcs.len(), sha.types.len()), (2, 2));
+    assert_eq!(sha.calls[sha.entry as usize].len(), 1);
+    assert_ne!(sha.calls[sha.entry as usize][0], sha.entry);
+    assert_eq!(
+        rows.unwrap(),
+        r35_rows(
+            &source,
+            &[],
+            &[
+                ("#[expect(computation)]", &[(1, 106)]),
+                ("#[expect(call)]", &[(262144, 106)])
+            ]
+        )
+    );
+    let plain = source
+        .replace("#[expect(computation)]", "")
+        .replace("#[expect(call)]", "");
+    assert_eq!(r51_native_publish(&c, &plain, &[], 42), bytes);
+}
+#[test]
+fn native_pure_dce_dead_known_hard_scope_and_source_checks() {
+    let c = compiler();
+    let source = "fn callee(x:u64)->u64{return x;}#[require(call)]fn discarded(x:u64)->u64{return callee(x);}fn main()->u64{return 42;}";
+    let bytes = r51_native_publish(&c, source, &[], 42);
+    assert_eq!(
+        bytes,
+        r51_native_publish(&c, &source.replace("#[require(call)]", ""), &[], 42)
+    );
+    assert_eq!(r51_native_shape(&bytes).funcs.len(), 1);
+    let adv = source.replace("#[require(call)]", "#[expect(call)]");
+    assert_eq!(r51_native_publish(&c, &adv, &[], 42), bytes);
+    let live = source.replace("return 42;", "let mut x:u64=42;return discarded(x);");
+    r35_reject(&c, &live, &[], Some(106));
+    r35_reject(
+        &c,
+        &source.replace("#[require(call)]", "#[require(copy)]"),
+        &[],
+        None,
+    );
+    r35_reject(
+        &c,
+        &source.replace("#[require(call)]", "#[require()]"),
+        &[],
+        None,
+    );
+    r35_reject(
+        &c,
+        &source.replace("return callee(x);", "return true;"),
+        &[],
+        None,
+    );
+    r35_reject(
+        &c,
+        "resource R;#[require(call)]fn discarded(x:R)->u64{return 0;}fn main()->u64{return 42;}",
+        &[],
+        None,
+    );
+    // Actual checked trap in a retained function still occurs.
+    let (status, trap) = output(
+        &c,
+        framed(
+            "fn trap(x:u64)->u64{return 1/x;}fn main()->u64{let mut z:u64=0;return trap(z);}",
+            &[],
+        ),
+    );
+    assert_eq!(status, Value::U64(0));
+    let bytes = trap.unwrap();
+    assert_eq!(r51_native_shape(&bytes).funcs.len(), 2);
+    assert!(
+        natk_core::execute(&natk_core::load_bootstrap_artifact(bytes).unwrap(), 100000).is_err()
+    );
+}
+// Append bootstrap_bundle.rs. Direct terminal return no synthetic root sentinel.
+#[test]
+fn native_pure_dce_terminal_return_removes_only_redundant_sentinel() {
+    use wasmparser::{Operator, Parser, Payload};
+    fn root_ops(bytes: &[u8]) -> Vec<Operator<'_>> {
+        let shape = r51_native_shape(bytes);
+        Parser::new(0)
+            .parse_all(bytes)
+            .filter_map(|p| match p.unwrap() {
+                Payload::CodeSectionEntry(b) => Some(b),
+                _ => None,
+            })
+            .nth(shape.entry as usize)
+            .unwrap()
+            .get_operators_reader()
+            .unwrap()
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    }
+    let c = compiler();
+    let direct = r51_native_publish(&c, "fn main()->u64{return 42;}", &[], 42);
+    assert_eq!(direct.len(), 40);
+    assert!(matches!(
+        root_ops(&direct).as_slice(),
+        [
+            Operator::I64Const { value: 42 },
+            Operator::Return,
+            Operator::End
+        ]
+    ));
+    for source in [
+        "fn main()->u64{#[require(computation,overflow_check)]return 42;}",
+        "fn main()->u64{#[expect(computation,overflow_check)]return 42;}",
+        "#[require(overflow_check)]fn main()->u64{return 42;}",
+    ] {
+        assert_eq!(r51_native_publish(&c, source, &[], 42), direct);
+    }
+    // An early Return in a nested branch is not an unconditional physical
+    // function exit. Only the actual last direct Return permits zero sentinel.
+    for (flag, want) in [("true", 7), ("false", 42)] {
+        let source =
+            format!("fn main()->u64{{let mut flag:bool={flag};if flag{{return 7;}}return 42;}}");
+        let bytes = r51_native_publish(&c, &source, &[], want);
+        assert!(matches!(
+            root_ops(&bytes).as_slice(),
+            [
+                ..,
+                Operator::I64Const { value: 42 },
+                Operator::Return,
+                Operator::End
+            ]
+        ));
+        let source = format!(
+            "#[require(overflow_check)]fn main()->u64{{let mut flag:bool={flag};if flag{{return 7;}}else{{return 42;}}}}"
+        );
+        let bytes = r51_native_publish(&c, &source, &[], want);
+        assert!(matches!(
+            root_ops(&bytes).as_slice(),
+            [.., Operator::Unreachable, Operator::End]
+        ));
+    }
+    // Do not erase real checked arithmetic traps or source return obligations.
+    let source = "fn main()->u64{let mut x:u64=18446744073709551615;return x+1;}";
+    let (status, bytes) = output(&c, framed(source, &[]));
+    assert_eq!(status, Value::U64(0));
+    let bytes = bytes.unwrap();
+    assert!(
+        root_ops(&bytes)
+            .iter()
+            .any(|o| matches!(o, Operator::Unreachable))
+    );
+    let a = natk_core::load_bootstrap_artifact(bytes).unwrap();
+    assert!(natk_core::execute(&a, 100_000).is_err());
+    r35_reject(
+        &c,
+        &source.replace("return x+1;", "#[require(overflow_check)]return x+1;"),
+        &[],
+        Some(106),
+    );
+    r35_reject(
+        &c,
+        "fn main()->u64{let mut flag:bool=true;if flag{return 7;}}",
+        &[],
+        None,
+    );
+    r35_reject(&c, "fn main()->u64{return false;}", &[], None);
+    r35_reject(
+        &c,
+        "fn main()->u64{if true{return 42;}else{return false;}}",
+        &[],
+        None,
+    );
 }

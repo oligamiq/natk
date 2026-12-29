@@ -219,8 +219,12 @@ fn root_statement_ranges_distinguish_let_assign_expr_and_return() {
             .any(|op| matches!(op, Operator::I64Mul))
     );
     let source = "#[expect(computation)]fn main()->u64{#[expect(computation)]return 42;}";
-    // Whole-body includes the synthetic root unreachable. Exact Return
-    // statement interval does not, and proves absence of computation.
+    // The redundant synthetic root trap disappeared; both actual scopes
+    // prove absence. Introduce a real outside operation for the same original
+    // whole-body versus exact Return statement distinction.
+    compile_case(&c, source, &[], 42, 0, &[]);
+    let source =
+        "#[expect(computation)]fn main()->u64{let mut x:u64=1;x;#[expect(computation)]return 42;}";
     compile_case(
         &c,
         source,

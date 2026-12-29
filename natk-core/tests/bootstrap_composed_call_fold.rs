@@ -207,8 +207,9 @@ fn body_ops<'a>(bytes: &'a [u8], export: &str) -> Vec<Operator<'a>> {
             _ => {}
         }
     }
-    assert!(bodies.len() >= 2);
-    bodies.swap_remove(idx.unwrap())
+    let index = idx.expect("entry export");
+    assert!(index < bodies.len());
+    bodies.swap_remove(index)
 }
 
 fn require_no_calc(bytes: &[u8]) {

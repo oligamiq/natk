@@ -1049,3 +1049,46 @@ fixed defaults intact. No generic declaration syntax decision inferred.
   wasm-tools print one type/body. Independent audit clean, strict
   focused Clippy. Native parity/terminal return separate.
 - [x] Independent actual review/full regression/exact native fixedpoint/push.
+
+### R51b native final pure direct-call compaction
+
+- [x] Actual source tests-only RED4, known Stage0 user fold 51→40B.
+- [x] Native all-source ordinary lowering and strict original byte/trace
+  validation, actual final `_start` executable Call closure and stable
+  live type interning, checked call/export relocation, final byte proof
+  for live scopes and known physically absent dead scopes; no annotation
+  roots or changed bytes, Unknown hard rejects, host profiles unchanged.
+- [x] Focused exact direct/closed-fold 40B parity and native terminal
+  synthetic sentinel safety (not general redundant return removal).
+- [x] Independent actual review/full regression/exact native fixedpoint/push.
+
+R50b configured typed provider remains queued next to actual async scope
+completion; no workspace reset or user untracked changes.
+
+First full run: 879 passing, 8 stale-shape failures, 5 previously
+ignored. Updated tests preserve each original semantic requirement:
+folded helper proof remains physically inspectable by passing mutable
+runtime argument; all hard violation/opaque-call fixtures use genuinely
+reachable dynamic operations; a real unrelated computation preserves
+whole-function vs exact Return proof-range isolation; actual checked-trap
+rows still match physical opcode offsets and source ranges; bare final
+Return has no synthetic marker; trace capacity refuses 0/5 words and
+exactly 6 words succeeds with identical bytes and warning; dynamic
+terminal control still preserves structural trap; actual 65-function
+scratch reuse uses a runtime call chain of all 65 bodies, with original
+small per-body declaration/code capacities and exact output64. The dead
+helper no longer emits a warning; separate actual live helper and clean
+function verify distinct diagnostic outcomes. Every changed fixture's
+focused regression is GREEN; no production changes after full run/fixed
+point. Fresh whole regression rerun required before publication.
+
+Fresh full workspace regression after all fixture changes: 887 ordinary
+plus 5 explicitly run ignored = 892 passed, zero failures. Format, all
+workspace targets check, strict Clippy, diff check EXIT0. Existing user
+untracked natk/Cargo.toml unused_dependency Cargo manifest warning not
+changed. Native exact stage1/2/3: 402641 B SHA-256
+3eb73110a51bf69ff808b45d5bdd92da67c02d77c3fc50d5e5d30a86aada6617,
+full independent compiler functional regression script EXIT0. Actual
+independent native direct and folded artifacts same 40B, SHA-256
+a7664bae15f18444b170496d5ccbd83809d3b44529b0d4e57701c7f9b6584253,
+wasm-tools validate and print one type/function, return42.

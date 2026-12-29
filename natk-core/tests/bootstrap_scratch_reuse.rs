@@ -290,9 +290,14 @@ fn compiler() -> Artifact {
 #[test]
 fn actual_natkwritten_compiler_reuses_scratch_per_body_and_emits_same_ordinary_semantics() {
     let a = compiler();
-    let mut root = String::from("fn main()->u64{return f63(41);}");
-    for i in 0..64 {
-        root += &format!("fn f{i}(n:u64)->u64{{let k:u64=n+1;return k;}}");
+    // Ensure all 65 functions remain in the actual executable closure after
+    // DCE. A runtime scalar traverses every body, still requiring declaration
+    // and code scratch reuse rather than aggregate storage.
+    let mut root = String::from("fn main()->u64{let mut n:u64=0;return f63(n);}");
+    root += "fn f0(n:u64)->u64{let k:u64=n+1;return k;}";
+    for i in 1..64 {
+        let previous = i - 1;
+        root += &format!("fn f{i}(n:u64)->u64{{let k:u64=n+1;return f{previous}(k);}}");
     }
     let framed = format!("\n{}\n{}\n@\n", root.len(), root).into_bytes();
     // Explicit independent low-capacity driver; no allocation growth or
@@ -329,6 +334,6 @@ fn actual_natkwritten_compiler_reuses_scratch_per_body_and_emits_same_ordinary_s
     }
     assert_eq!(
         execute(&load_bootstrap_artifact(bytes).unwrap(), 100_000).unwrap(),
-        Value::U64(42)
+        Value::U64(64)
     );
 }

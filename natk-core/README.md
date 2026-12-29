@@ -4367,3 +4367,24 @@ actual Stage0 51→40B, single type/function `_start` only, same bytes as
 direct main. Actual high-index relocation, recursive closure, ordered
 multilane signatures, reload and final proof checks. Native parity and
 terminal redundant Return removal are separate stages.
+
+### Native final pure direct-call compaction (R51b)
+
+Native ordinary import-free bundle publication uses caller-owned existing
+scratch for actual physical direct-call closure and stable exact signature
+interning. All original source bodies are checked and original structural
+proof ranges/check provenance validated first, without evaluating hard
+optimization success before final elimination. Actual Code bytes and entry
+are rewritten; function/statement expectations apply to the final live
+body or known physically absent dead source scope. Unknown hard remains
+rejected. Retained Call operand widths remain unchanged in this native
+slice, even for relocated original high indexes, to preserve exact
+body-relative source evidence; section/body lengths and new type/export
+indexes use canonical encoding. Rows of eliminated functions are removed,
+live rows relocated and independently rechecked against the final artifact.
+No annotation roots; backing/host/graph paths unchanged. Direct final outer
+return in the pure ordinary emitter no longer appends the redundant
+synthetic structural trap, including attributed returns. Nested/control
+terminal paths still append structural traps where required; actual
+arithmetic traps and early returns remain intact. General redundant Return
+elimination remains a separate stage.

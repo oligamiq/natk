@@ -196,7 +196,7 @@ fn ops(bytes: &[u8]) -> Vec<Vec<Operator<'_>>> {
 #[test]
 fn nonroot_proven_absence_is_isolated_from_dynamic_siblings() {
     let c = compiler();
-    let source = "#[expect(computation,branch,no_alloc,no_suspend)]fn folded()->u64{6*7}fn dynamic(x:u64)->u64{x+1}fn main()->u64{dynamic(folded())}";
+    let source = "#[expect(computation,branch,no_alloc,no_suspend)]fn folded(x:u64)->u64{6*7}fn dynamic(x:u64)->u64{x+1}fn main()->u64{let mut n:u64=0;return dynamic(folded(n));}";
     let bytes = compile_case(&c, source, &[], 43, 0, &[]);
     let bodies = ops(&bytes);
     assert!(bodies.iter().any(|b| matches!(
@@ -285,10 +285,10 @@ fn warning_records_follow_original_module_frame_order_not_lookup_order() {
 #[test]
 fn hard_sibling_failure_never_leaks_an_earlier_warning() {
     let c = compiler();
-    let source = "#[expect(computation)]fn f(x:u64)->u64{x+1}fn main()->u64{f(41)}#[require(computation)]fn bad(x:u64)->u64{x+1}";
+    let source = "#[expect(computation)]fn f(x:u64)->u64{x+1}fn main()->u64{let mut x:u64=41;return f(x)+bad(x);}#[require(computation)]fn bad(x:u64)->u64{x+1}";
     reject(&c, source, &[], 106);
-    let root = "use f::f;#[expect(computation)]fn main()->u64{f(41)}";
-    let module = "#[expect(computation)]pub fn f(x:u64)->u64{x+1}#[require(computation)]fn bad(x:u64)->u64{x+1}";
+    let root = "use f::f;use f::bad;#[expect(computation)]fn main()->u64{let mut x:u64=41;return f(x)+bad(x);}";
+    let module = "#[expect(computation)]pub fn f(x:u64)->u64{x+1}#[require(computation)]pub fn bad(x:u64)->u64{x+1}";
     reject(&c, root, &[("f", module)], 106);
 }
 #[test]

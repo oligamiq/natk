@@ -290,8 +290,13 @@ fn checks_are_scoped_to_exact_statement_and_actual_function() {
         &[(a, &[(OVERFLOW, 106)]), (a, &[(BOUNDS, 106)]), (a, &[])],
     );
     let b = "#[expect(overflow_check,bounds_check)]";
-    let src = format!("{b}fn helper(x:u64)->u64{{x+1}}{b}fn main()->u64{{42}}");
+    let src = format!(
+        "{b}fn helper(x:u64)->u64{{x+1}}{b}fn clean(x:u64)->u64{{42}}fn main()->u64{{let mut n:u64=40;let v:u64=helper(n);return clean(n);}}"
+    );
     compile_case(&c, &src, &[], 42, 0, &[(b, &[(OVERFLOW, 106)]), (b, &[])]);
+    // A dead helper has no retained overflow in the final artifact.
+    let src = format!("{b}fn helper(x:u64)->u64{{x+1}}{b}fn main()->u64{{42}}");
+    compile_case(&c, &src, &[], 42, 0, &[]);
     let src =
         "fn sibling(x:u64)->u64{x+1}#[require(overflow_check,bounds_check)]fn main()->u64{42}";
     compile_case(&c, src, &[], 42, 0, &[]);
@@ -458,9 +463,10 @@ fn explicit_trace_capacity_refusal_never_publishes() {
     let Value::U64(words) = v else {
         panic!("unexpected preparation words")
     };
-    // One dynamic checked arithmetic marker and root explicit-return
-    // structural marker require at least two complete six-word rows.
-    assert!(words >= 12, "prepared trace reservation {words}");
+    // The conservative source reservation still covers at least one complete
+    // real dynamic arithmetic marker. The final direct Return no longer
+    // needs its synthetic structural marker.
+    assert!(words >= 6, "prepared trace reservation {words}");
     let body = source.len() - source.find('{').unwrap();
     let full = 6 * bundle.len() + 7 * body + body / 2 + 8192 + words as usize + 4;
     let compact = full - bundle.len();
@@ -489,12 +495,25 @@ fn explicit_trace_capacity_refusal_never_publishes() {
             .unwrap();
     assert_ne!(v, Value::U64(0));
     assert!(a.is_none() && d.is_none());
-    for limit in ["0", "11"] {
+    for limit in ["0", "5"] {
         let changed = driver.replace("prepared.proof_words", limit);
         assert_ne!(changed, driver);
         let c = compile_with_modules(&changed, &registry).unwrap();
         no_publication(&c, source, &[]);
     }
+    // Exactly one complete trace row suffices; final output and diagnostic
+    // must match the ordinary larger reservation, not merely succeed.
+    let changed = driver.replace("prepared.proof_words", "6");
+    let c = compile_with_modules(&changed, &registry).unwrap();
+    let bytes = compile_case(
+        &c,
+        source,
+        &[],
+        42,
+        0,
+        &[("#[expect(overflow_check)]", &[(OVERFLOW, 106)])],
+    );
+    assert_eq!(bytes, prior.unwrap());
 }
 
 #[test]

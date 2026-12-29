@@ -78,6 +78,8 @@ use bootstrap::semantic::OptimizationAttr;
 use bootstrap::semantic::optimization_group;
 use bootstrap::semantic::optimization_attribute;
 use bootstrap::artifact_verify::pure_scalar_wasm;
+use bootstrap::artifact_verify::compact_pure;
+use bootstrap::artifact_verify::compact_index;
 use bootstrap::artifact_verify::scoped_scalar_wasm;
 use bootstrap::artifact_verify::codrive_scalar_wasm;
 use bootstrap::artifact_verify::codrive_graph_wasm;
@@ -261,7 +263,7 @@ fn supported(s:&Input,symbols:&Block,sigs:&Block)->bool{
 // Proofs use only the actual final validated Wasm body of the source
 // function's stable signature index. No source/IR guess or sibling result
 // is evidence. In the closed target there are no imported function indices.
-fn final_function_requirements(s:&Input,symbols:&Block,sigs:&Block,out:&Block)->u64{
+fn final_function_requirements(s:&Input,symbols:&Block,sigs:&Block,out:&Block,map:&Block)->u64{
     if host_count(&sigs)!=0{return 107;}
     let mut i:u64=0;
     while i<record_count(&sigs){
@@ -278,8 +280,8 @@ fn final_function_requirements(s:&Input,symbols:&Block,sigs:&Block,out:&Block)->
                         if check_property_mask(group.hard|group.expected)!=0{return pack_status(107,a.start,a.end);}
                         let hard:u64=operation_mask(group.hard);
                         if hard!=0||group.warning_words!=0{
-                            let index:u64=record_field(&sigs,i,11);
-                            let retained:u64=function_operations(&out,index);
+                            let old:u64=record_field(&sigs,i,11);let index:u64=compact_index(&map,old);
+                            let mut retained:u64=0;if index!=missing(){retained=function_operations(&out,index);}
                             if retained==missing(){return pack_status(107,a.start,a.end);}
                             if (hard&retained)!=0{return pack_status(106,a.start,a.end);}
                             // A direct call is definite computation, but its
@@ -946,12 +948,13 @@ fn statement_row_operations(out:&Block,proofs:&Block,group:OptimizationGroup,ind
 // before any expectation row can be emitted. Trace reservation is an
 // upper bound; exact actual statement count and trace coverage are checked
 // independently against the final already structurally verified Wasm.
-fn final_proven_requirements(s:&Input,symbols:&Block,sigs:&Block,out:&Block,proofs:&Block,proof_words:u64,checks:bool)->u64{
+fn final_proven_requirements(s:&Input,symbols:&Block,sigs:&Block,out:&Block,proofs:&Block,map:&Block,proof_words:u64,checks:bool,enforce:bool)->u64{
     if host_count(&sigs)!=0||length(&proofs)%6!=0{return 107;}
     let mut i:u64=0;let mut row:u64=0;let mut statements:u64=0;
     while i<record_count(&sigs){
         if record_field(&sigs,i,0)==1&&record_field(&sigs,i,10)==0{
-            let index:u64=record_field(&sigs,i,11);
+            let mut index:u64=record_field(&sigs,i,11);
+            if enforce{index=compact_index(&map,index);if index==missing(){i=i+1;continue;}}
             let start:u64=record_field(&sigs,i,8);let end:u64=record_field(&sigs,i,9);
             let trace:CheckResult=function_trace_slice(&proofs,index,row);
             if trace.code!=0{return pack_status(107,start,end);}
@@ -967,8 +970,7 @@ fn final_proven_requirements(s:&Input,symbols:&Block,sigs:&Block,out:&Block,proo
             if operation_mask(fun.hard)!=0||check_property_mask(fun.hard)!=0||fun.warning_words!=0{
                 let retained:u64=function_operations(&out,index);
                 if retained==missing(){return pack_status(107,fun.start,fun.end);}
-                let status:u64=hard_scope_status(fun,retained|fact);
-                if status!=0{return status;}
+                if enforce{let status:u64=hard_scope_status(fun,retained|fact);if status!=0{return status;}}
             }
             let mut pos:u64=token_span(next(&s,start)).end;
             let mut previous:u64=0;
@@ -984,8 +986,7 @@ fn final_proven_requirements(s:&Input,symbols:&Block,sigs:&Block,out:&Block,proo
                                     if group.code!=0||a.count==0||a.count!=n.count||a.start!=n.start||a.end>n.body_start{return pack_status(107,a.start,a.end);}
                                     let ops:CheckResult=statement_row_operations(&out,&proofs,group,index,row,previous,trace,checks,n.body_start,n.end);
                                     if ops.code!=0{return pack_status(107,a.start,a.end);}
-                                    let status:u64=hard_scope_status(group,ops.value);
-                                    if status!=0{return status;}
+                                    if enforce{let status:u64=hard_scope_status(group,ops.value);if status!=0{return status;}}
                                     previous=ops.end;row=row+6;
                                     if statements>missing()-6{return 107;}statements=statements+6;
                                 },
@@ -1120,7 +1121,7 @@ fn collect_expectations(s:&Input,root:OptimizationGroup,retained:u64,closed_effe
 // Ordinary pure functions retain their stable actual Wasm ordinal. Walk
 // advisory groups in the same absolute source order as cataloging; the
 // runtime also independently validates the published row ordering.
-fn collect_function_expectations(s:&Input,symbols:&Block,sigs:&Block,out:&Block,diagnostics:&mut Block,warnings:CheckResult)->u64{
+fn collect_function_expectations(s:&Input,symbols:&Block,sigs:&Block,out:&Block,map:&Block,diagnostics:&mut Block,warnings:CheckResult)->u64{
     if host_count(&sigs)!=0{return pack_status(107,warnings.start,warnings.end);}
     let mut planned:u64=0;let mut previous:u64=0;let mut i:u64=0;
     while i<record_count(&sigs){
@@ -1130,8 +1131,8 @@ fn collect_function_expectations(s:&Input,symbols:&Block,sigs:&Block,out:&Block,
             if group.warning_words!=0{
                 if group.start<previous||group.end<=group.start||planned>warnings.value||group.warning_words>warnings.value-planned{return pack_status(107,group.start,group.end);}
                 previous=group.end;
-                let index:u64=record_field(&sigs,i,11);
-                let retained:u64=function_operations(&out,index);
+                let old:u64=record_field(&sigs,i,11);let index:u64=compact_index(&map,old);
+                let mut retained:u64=0;if index!=missing(){retained=function_operations(&out,index);}
                 if retained==missing(){return pack_status(107,group.start,group.end);}
                 let status:u64=collect_expectations(&s,group,retained,false,&mut diagnostics);
                 if status!=0{return status;}
@@ -1143,21 +1144,22 @@ fn collect_function_expectations(s:&Input,symbols:&Block,sigs:&Block,out:&Block,
     if planned!=warnings.value||length(&diagnostics)>planned{return pack_status(107,warnings.start,warnings.end);}
     return 0;
 }
-fn collect_combined_expectations(s:&Input,symbols:&Block,sigs:&Block,out:&Block,proofs:&Block,diagnostics:&mut Block,warnings:CheckResult,checks:bool)->u64{
+fn collect_combined_expectations(s:&Input,symbols:&Block,sigs:&Block,out:&Block,proofs:&Block,map:&Block,diagnostics:&mut Block,warnings:CheckResult,checks:bool)->u64{
     if host_count(&sigs)!=0||length(&proofs)%6!=0{return pack_status(107,warnings.start,warnings.end);}
     let mut planned:u64=0;let mut previous:u64=0;let mut i:u64=0;let mut row:u64=0;
     while i<record_count(&sigs){
         if record_field(&sigs,i,0)==1&&record_field(&sigs,i,10)==0{
-            let index:u64=record_field(&sigs,i,11);
-            let trace:CheckResult=function_trace_slice(&proofs,index,row);
+            let old:u64=record_field(&sigs,i,11);let index:u64=compact_index(&map,old);
+            let mut trace:CheckResult=CheckResult{code:0,start:row,end:row,value:0};
+            if index!=missing(){trace=function_trace_slice(&proofs,index,row);}
             if trace.code!=0{return 107;}
             let group:OptimizationGroup=function_optimization(&s,&symbols,&sigs,i);
             if group.code!=0{return pack_status(107,group.start,group.end);}
             if group.warning_words!=0{
                 if group.start<previous||group.end<=group.start||planned>warnings.value||group.warning_words>warnings.value-planned{return pack_status(107,group.start,group.end);}
-                let mut retained:u64=function_operations(&out,index);
+                let mut retained:u64=0;if index!=missing(){retained=function_operations(&out,index);}
                 if retained==missing(){return pack_status(107,group.start,group.end);}
-                if check_property_mask(group.expected)!=0{
+                if index!=missing()&&check_property_mask(group.expected)!=0{
                     if !checks{return pack_status(107,group.start,group.end);}
                     let fact:u64=function_check_body_operations(&out,index,&proofs,trace.start,trace.end);
                     if fact==missing(){return pack_status(107,group.start,group.end);}
@@ -1179,9 +1181,12 @@ fn collect_combined_expectations(s:&Input,symbols:&Block,sigs:&Block,out:&Block,
                                 Parsed::Ok(a)=>{
                                     let stmt:OptimizationGroup=optimization_group(&s,a);
                                     if stmt.code!=0||a.count==0||a.count!=n.count||a.start!=n.start||a.end>n.body_start{return pack_status(107,a.start,a.end);}
-                                    let ops:CheckResult=statement_row_operations(&out,&proofs,stmt,index,row,prev_code,trace,checks,n.body_start,n.end);
-                                    if ops.code!=0{return pack_status(107,a.start,a.end);}
-                                    prev_code=ops.end;row=row+6;
+                                    let mut ops:CheckResult=CheckResult{code:0,start:prev_code,end:prev_code,value:0};
+                                    if index!=missing(){
+                                        ops=statement_row_operations(&out,&proofs,stmt,index,row,prev_code,trace,checks,n.body_start,n.end);
+                                        if ops.code!=0{return pack_status(107,a.start,a.end);}
+                                        prev_code=ops.end;row=row+6;
+                                    }
                                     if stmt.warning_words!=0{
                                         if stmt.start<previous||stmt.end<=stmt.start||planned>warnings.value||stmt.warning_words>warnings.value-planned{return pack_status(107,a.start,a.end);}
                                         let status:u64=collect_expectations(&s,stmt,ops.value,false,&mut diagnostics);
@@ -1229,7 +1234,7 @@ pub fn compile_prepared_with_diagnostics(s:&Input,symbols:&Block,layout:&Block,s
         let retained:u64=closed_effect_operations(&out,&states);
         return collect_expectations(&s,root,retained,true,&mut diagnostics);
     }
-    return collect_function_expectations(&s,&symbols,&sigs,&out,&mut diagnostics,warnings);
+    return collect_function_expectations(&s,&symbols,&sigs,&out,&states,&mut diagnostics,warnings);
 }
 fn compile_prepared_inner(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block)->Compilation{
     if length(&symbols)==0||length(&sigs)==0||length(&locals)!=0||length(&states)!=0||length(&decls)!=0||length(&code)!=0||length(&out)!=0{return compiled(100,false);}
@@ -1297,7 +1302,9 @@ fn compile_prepared_inner(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,loca
     // exact signature restrictions are checked separately by the caller.
     if imports==0{
         if !pure_scalar_wasm(&out){return compiled(104,false);}
-        return compiled(final_function_requirements(&s,&symbols,&sigs,&out),false);
+        let compact:u64=compact_pure(&mut out,&mut states);
+        if compact==11{return compiled(211,false);}if compact!=0{return compiled(104,false);}
+        return compiled(final_function_requirements(&s,&symbols,&sigs,&out,&states),false);
     }
     // Existing bootstrap backing ABI stays on its established path.
     // For the distinct Co-Drive capability, verify actual final bytes
@@ -1333,7 +1340,27 @@ pub fn compile_prepared_with_proofs_and_diagnostics(s:&Input,symbols:&Block,layo
     if evidence.proof_words==0&&evidence.trace_words==0{return pack_status(107,evidence.start,evidence.end);}
     let emitted:u64=emit_proven_bundle(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,&mut proofs,evidence.proof_words,evidence.trace_words,true);
     if emitted!=0{return emitted;}
-    return collect_combined_expectations(&s,&symbols,&sigs,&out,&proofs,&mut diagnostics,combined,evidence.trace_words!=0);
+    return collect_combined_expectations(&s,&symbols,&sigs,&out,&proofs,&states,&mut diagnostics,combined,evidence.trace_words!=0);
+}
+// Original trace rows validated before compaction; filter dead rows and
+// rewrite the physical function ordinal of every retained row. Body
+// relative byte offsets stay exact because all Call widths are preserved.
+fn compact_proof_rows(proofs:&mut Block,map:&Block)->u64{
+    let end:u64=length(&proofs);if end%6!=0{return missing();}
+    let mut src:u64=0;let mut dest:u64=0;let mut statements:u64=0;
+    while src<end{
+        let tag:u64=seq_word(&proofs,src);let old:u64=tag&9223372036854775807;
+        if old>=length(&map)/6{return missing();}
+        let index:u64=compact_index(&map,old);
+        if index!=missing(){
+            if !choice_store(&mut proofs,dest,index|(tag&9223372036854775808)){return missing();}
+            let mut i:u64=1;
+            while i<6{let v:u64=seq_word(&proofs,src+i);if !choice_store(&mut proofs,dest+i,v){return missing();}i=i+1;}
+            if (tag&9223372036854775808)==0{statements=statements+6;}
+            dest=dest+6;
+        }src=src+6;
+    }
+    match truncate(&mut proofs,dest){Status::Ok=>{return statements;},Status::Err(e)=>{return missing();},}
 }
 fn emit_proven_bundle(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,proofs:&mut Block,proof_words:u64,trace_words:u64,advisory:bool)->u64{
     if length(&symbols)==0||length(&sigs)==0||length(&locals)!=0||length(&states)!=0||length(&decls)!=0||length(&code)!=0||length(&out)!=0||length(&proofs)!=0||host_count(&sigs)!=0{return 107;}
@@ -1362,7 +1389,12 @@ fn emit_proven_bundle(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&
     if length(&proofs)<proof_words||length(&proofs)>proof_words+trace_words{return 107;}
     if !end_section(&mut out,bodies){return 102;}
     if !pure_scalar_wasm(&out){return 104;}
-    return final_proven_requirements(&s,&symbols,&sigs,&out,&proofs,proof_words,trace_words!=0);
+    let original:u64=final_proven_requirements(&s,&symbols,&sigs,&out,&proofs,&states,proof_words,trace_words!=0,false);
+    if original!=0{return original;}
+    let compact:u64=compact_pure(&mut out,&mut states);
+    if compact==11{return 211;}if compact!=0{return 104;}
+    let kept:u64=compact_proof_rows(&mut proofs,&states);if kept==missing(){return 107;}
+    return final_proven_requirements(&s,&symbols,&sigs,&out,&proofs,&states,kept,trace_words!=0,true);
 }
 
 // Enumerate source-planned direct interests without changing ordinary
