@@ -4157,3 +4157,27 @@ native parity with Stage0 exact complete-two owner set, not arbitrary
 TaskHandle<T>, dynamic task group/drain/transfer, generic named graph or
 production async WASI. Current test provider admits at most two logical
 owner records, including Done; no third unrelated live worker claim.
+
+### Actual accountable scope/transfer raw provider (R49a)
+
+Distinct explicit `natk.codrive.task.scope.test.v1` exact capability
+namespace (18 imports), dedicated verified raw executor and actual
+State/Driver-backed scope ledger. Existing legacy test modes do not
+admit the new group or bypass scoped operations. Scope identities are
+provider/generation-specific; explicit recipient accepts one source
+member, reserves capacity and issues one-shot offer. Transfer validates
+all identities/roles before atomic actual token rekey: source stale,
+actual same task/worker/result under recipient mailbox, explicit receipt
+and recipient claim rekeys again. Valid refusal returns original owner
+unchanged, invalid/stale source traps rather than inventing a residual.
+Unresolved claimed/mailbox member prevents scope close; pool/finish need
+explicit all-owner settlement. Scoped spawn/prepare/cancel/poll/take
+actually route through ledger; poll is nonblocking and obtains an actual
+terminal permit, never fabricates a worker result or auto-reaps. Explicit
+test release/terminal remains a fixture handshake, not hidden join/wait.
+Actual dedicated raw artifacts exercise transfer/reap, refusal/revoke,
+reservation/second real worker, stale token/receipt and exact group
+rejections; private tests additionally exercise provider identity,
+frozen actual frame and onward transfer. Current bounded test provider
+capacity2. This is raw runtime accountability, not typed source API,
+whole-frame registered membership protection or general TaskHandle<T>.

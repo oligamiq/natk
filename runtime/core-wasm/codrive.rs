@@ -117,7 +117,38 @@ pub(super) fn graph_edge_index(name: &str) -> Option<usize> {
 }
 
 pub(super) fn verify_imports(bytes: &[u8]) -> Result<(), String> {
-    inspect_imports(bytes).map(|_| ())
+    if accountable::has_namespace(bytes)? {
+        accountable::verify_imports(bytes)
+    } else {
+        inspect_imports(bytes).map(|_| ())
+    }
+}
+pub(super) const SCOPE_ABI: &str = "natk.codrive.task.scope.test.v1";
+pub(super) const SCOPE_NAMES: [&str; 18] = [
+    "pool_open",
+    "pool_close",
+    "op_new",
+    "op_stop",
+    "op_take",
+    "scope_open",
+    "scope_close",
+    "task_spawn",
+    "scope_accept",
+    "scope_revoke",
+    "task_transfer",
+    "scope_claim",
+    "task_request_cancel",
+    "task_prepare_join",
+    "task_poll_join",
+    "task_take_join",
+    "test_task_release",
+    "test_task_terminal",
+];
+pub(super) fn execute_with_accountable_scope(
+    artifact: &Artifact,
+    fuel: u64,
+) -> Result<(Value, DriveReport), String> {
+    accountable::execute(artifact, fuel)
 }
 
 // Exact graph edge parameter schema derived from the actual module. Empty
@@ -3184,3 +3215,8 @@ mod complete_task_owner_set_state_tests {
         }
     }
 }
+
+// Separate explicit accountable-scope test provider; never register
+// legacy unscoped task imports in its actual raw execution path.
+#[path = "codrive_accountable.rs"]
+mod accountable;

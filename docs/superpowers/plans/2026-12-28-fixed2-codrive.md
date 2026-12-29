@@ -860,3 +860,26 @@ and owned set source graph. No invented syntax or implicit packing/reap.
   negatives and actual native verifier mutation tests. Independent
   preaudit clean. No raw-only or generic task completion claim.
 - [x] Independent actual review/full regression/exact native fixedpoint/push.
+
+### R49a accountable persistent scope ledger and actual raw transfer
+
+- [x] Fresh A09 audit: complete-two R48 is not persistent scope ownership;
+  actual accountable transfer is next dependency, not TaskSet3.
+- [x] Actual tests-only RED missing distinct raw executor.
+- [x] Explicit production exact group (18 imports), actual separate
+  scoped ledger/provider identities and acceptance capacity reservation,
+  in-place actual worker/token custody transfer/receipt/claim, exact
+  refusal preserves original, no legacy bypass or implicit settlement.
+- [x] Actual GREEN5 raw WAT + GREEN5 private same-worker tests. Real
+  transfer and explicit nonblocking terminal poll/reap, close busy,
+  actual pending/Done/cancel, reservation and independent worker,
+  stale/duplicate/role/foreign scope, onward/frozen frame and verifier
+  capability isolation. Independent preaudit clean, strict Clippy
+  passed after replacing deprecated atomic update spelling.
+- [x] Independent actual review/full regression/exact native fixedpoint/push.
+
+Next R49b freeze exact persistent registered scope membership and protect
+actual local children (variable 0/1/2 within bound, exclude accepted
+transfers) rather than scanning capture lanes. Typed source API follows
+real membership/protection; generic TaskHandle<T>/arbitrary scope and
+production WASI remain separate, no invented syntax.
