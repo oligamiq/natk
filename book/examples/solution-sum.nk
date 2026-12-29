@@ -1,0 +1,10 @@
+fn sum_odd(limit: u64) -> u64 {
+    let mut i: u64 = 0;
+    let mut result: u64 = 0;
+    while i < limit {
+        i = i + 1;
+        if i % 2 == 1 { result = result + i; }
+    }
+    return result;
+}
+fn main() -> u64 { return sum_odd(11); }

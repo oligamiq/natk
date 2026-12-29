@@ -1,0 +1,15 @@
+use core::result::U64Result;
+fn read(good: bool) -> U64Result {
+    if good { return U64Result::Ok(10); }
+    return U64Result::Err(7);
+}
+fn double(good: bool) -> U64Result {
+    let n: u64 = read(good)?;
+    return U64Result::Ok(n * 2);
+}
+fn main() -> u64 {
+    match double(false) {
+        U64Result::Ok(n) => { return n; },
+        U64Result::Err(e) => { return e; },
+    }
+}

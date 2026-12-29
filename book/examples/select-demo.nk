@@ -1,0 +1,90 @@
+// Deliberately bounded experimental test-provider tutorial, not real I/O.
+use std::task::test::TestPool;
+use std::task::test::TestOp;
+use std::task::test::TestPair;
+use std::task::test::TestWinner;
+use std::task::test::PoolResult;
+use std::task::test::OpResult;
+use std::task::test::Completion;
+use std::task::test::Closing;
+use std::task::test::open;
+use std::task::test::create;
+use std::task::test::pair;
+use std::task::test::winner;
+use std::task::test::residual;
+use std::task::test::stop;
+use std::task::test::test_terminal;
+use std::task::test::observe;
+use std::task::test::take;
+use std::task::test::close;
+use std::task::test::stop_side;
+use std::task::test::test_terminal_pair;
+use std::task::test::observe_pair;
+use std::task::test::finish_pair;
+use std::task::select2::SelectStep;
+use std::task::select2_async::select2;
+
+// Helpers use the finite fixture; recursive retry is not a production policy.
+fn pool()->TestPool {
+    match open(){
+        PoolResult::Ok(p)=>{return p;},
+        PoolResult::Err(e)=>{return pool();},
+    }
+}
+fn op(p:&mut TestPool, wait:bool, value:u64)->TestOp {
+    match create(&mut p,wait,value){
+        OpResult::Ok(x)=>{return x;},
+        OpResult::Err(e)=>{return op(&mut p,wait,value);},
+    }
+}
+fn code(c:Completion)->u64 {
+    match c {
+        Completion::Value(n)=>{return n;},
+        Completion::Cancelled=>{return 1000;},
+        Completion::HostFailure=>{return 2000;},
+    }
+}
+fn settle_op(o:TestOp)->u64 {
+    let mut held:TestOp=o;
+    stop(&mut held);
+    test_terminal(&mut held);
+    observe(&mut held);
+    return code(take(held));
+}
+fn settle_winner(w:TestWinner)->u64 {
+    let selected:u64=code(winner(&w));
+    let loser:TestOp=residual(w);
+    return selected+settle_op(loser);
+}
+fn settle_pair(p:TestPair)->u64 {
+    let mut held:TestPair=p;
+    stop_side(&mut held,false);
+    stop_side(&mut held,true);
+    test_terminal_pair(&mut held,false);
+    test_terminal_pair(&mut held,true);
+    let mask:u64=observe_pair(&mut held);
+    if (mask&1)==1 {return settle_winner(finish_pair(held,false));}
+    return settle_winner(finish_pair(held,true));
+}
+fn finish(p:TestPool)->u64 {
+    match close(p){
+        Closing::Closed=>{return 0;},
+        Closing::Busy(p)=>{return finish(p);},
+    }
+}
+fn settle(s:SelectStep,p:TestPool)->u64 {
+    match s {
+        SelectStep::Left(w)=>{return settle_winner(w)+finish(p);},
+        SelectStep::Right(w)=>{return settle_winner(w)+finish(p);},
+        SelectStep::NeedWait(q)=>{return settle_pair(q)+finish(p);},
+        SelectStep::Refused(q)=>{return settle_pair(q)+finish(p);},
+    }
+}
+async fn main()->u64 {
+    let mut p:TestPool=pool();
+    let left:TestOp=op(&mut p,true,42);
+    let right:TestOp=op(&mut p,true,99);
+    let q:TestPair=pair(left,right);
+    let selected:SelectStep=await select2(q);
+    return settle(selected,p);
+}

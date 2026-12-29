@@ -1,0 +1,4 @@
+#[require(no_suspend)]
+async fn main() -> u64 {
+    return await test::pending_once(7);
+}

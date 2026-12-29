@@ -1,0 +1,13 @@
+[book]
+title = "The Natk Tutorial Book"
+authors = ["Natk project"]
+language = "ja"
+src = "src"
+
+[build]
+build-dir = "../target/tutorial-book"
+
+[output.html]
+default-theme = "light"
+preferred-dark-theme = "navy"
+git-repository-url = "https://github.com/oligamiq/natk"

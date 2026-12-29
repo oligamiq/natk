@@ -1,0 +1,4 @@
+fn main() -> u64 {
+    let enabled: bool = true;
+    return enabled;
+}

@@ -1,0 +1,4 @@
+use tutorial::math::square;
+fn main() -> u64 {
+    return square(6);
+}

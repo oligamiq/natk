@@ -1,0 +1,10 @@
+#[noncopy]
+enum Ticket { Valid(u64) }
+fn redeem(t: Ticket) -> u64 {
+    match t { Ticket::Valid(n) => { return n; }, }
+}
+fn main() -> u64 {
+    let t: Ticket = Ticket::Valid(12);
+    let first: u64 = redeem(t);
+    return first + redeem(t);
+}
