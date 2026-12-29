@@ -1,0 +1,9 @@
+// Explicit complete two-task test scope; only the separate quota-two
+// provider admits two tasks. Source passes both original tickets by value.
+// ParentStopped denotes actual accepted stop and both terminal acks;
+// Observed denotes actual completion of both. Either branch still owns
+// both tickets and must explicitly take_join each. Watchdog is abnormal.
+use std::task::test_task::JoinTicketU64;
+#[noncopy]pub struct TaskTicketsU64{pub left:JoinTicketU64,pub right:JoinTicketU64}
+#[noncopy]pub enum TaskSetParentWaitU64{Observed(TaskTicketsU64),ParentStopped(TaskTicketsU64)}
+#[host(task_wait_set_parent_async)]pub extern async fn drive_set_parent(left:JoinTicketU64,right:JoinTicketU64)->TaskSetParentWaitU64;

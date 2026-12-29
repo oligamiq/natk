@@ -797,3 +797,19 @@ and owned set source graph. No invented syntax or implicit packing/reap.
   explicit borrowed-roundtrip 17th result-lane negative, not relaxation.
   Independent preaudit clean. No actual parent claim for synthetic sum.
 - [x] Independent actual review/full regression/exact native fixedpoint/push.
+
+### R48c2b actual Stage0 typed protected two-task source owner set
+
+- [x] Tests-only RED missing exact standard module/source authority.
+- [x] Separate library, by-value two exact named ticket operands,
+  actual quota2 provider validation, exact owned product/tag result,
+  explicit per-field takes. Exact physical two-owner prefix and six
+  actual reconstruction ops independently checked.
+- [x] Actual GREEN5 source integration, real Stop/ReleaseAll/Ready
+  permutations, host failure/lazy cancellation, exact real structural
+  independent Pool/u64 capture and partial rejection, final evidence
+  and valid-Core duplicate-right mutation, wrong roles and owner loss,
+  mixed unsupported graph negatives. Independent audit and correction
+  of structural producer transfer predicate + zero-width guard; strict
+  Clippy clean after frame-boundary context argument grouping.
+- [x] Independent actual review/full regression/exact native fixedpoint/push.

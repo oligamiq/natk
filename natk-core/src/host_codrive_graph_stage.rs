@@ -445,7 +445,7 @@ pub(in crate::compiler) fn lower<'src, 'sig>(
     };
     if matches!(
         graph.mode,
-        HostGraphMode::TaskJoin | HostGraphMode::TaskParentJoin
+        HostGraphMode::TaskJoin | HostGraphMode::TaskParentJoin | HostGraphMode::TaskSetParent
     ) && (total != 1
         || functions
             .values()
@@ -485,7 +485,7 @@ pub(in crate::compiler) fn lower<'src, 'sig>(
     }
     if matches!(
         graph.mode,
-        HostGraphMode::TaskJoin | HostGraphMode::TaskParentJoin
+        HostGraphMode::TaskJoin | HostGraphMode::TaskParentJoin | HostGraphMode::TaskSetParent
     ) && graph.edges.len() != 1
     {
         return fail(
@@ -1205,6 +1205,14 @@ fn split_edge<'src, 'sig>(
     if args.len() != wait.parameters.len() || args.len() != graph.mode.prefix() {
         return fail(region.span, "graph await authority argument count mismatch");
     }
+    if graph.mode == HostGraphMode::TaskSetParent
+        && !args.iter().all(|a| matches!(a.value, Expr::Name(_)))
+    {
+        return fail(
+            region.span,
+            "TaskSet requires two explicit named owned tickets",
+        );
+    }
     let arg = &args[0];
     let Statement::Let {
         mutable, name, ty, ..
@@ -1269,7 +1277,10 @@ fn split_edge<'src, 'sig>(
             &mut lanes,
             &mut captures,
             &mut remat,
-            arg.span,
+            FrameBoundary {
+                owner_prefix: graph.mode.owner_prefix() as u32,
+                span: arg.span,
+            },
         )?;
     }
     capture_frame(
@@ -1279,7 +1290,10 @@ fn split_edge<'src, 'sig>(
         &mut lanes,
         &mut captures,
         &mut remat,
-        arg.span,
+        FrameBoundary {
+            owner_prefix: graph.mode.owner_prefix() as u32,
+            span: arg.span,
+        },
     )?;
     let edge = graph.edges.len();
     if !graph.validate_only && edge >= host_async::MAX_PENDING_STAGES {
@@ -1294,7 +1308,7 @@ fn split_edge<'src, 'sig>(
     start.push(I::Call(edge_sentinel(edge)));
     start.push(I::Return);
     let mut resume = Body::new(start.signatures, start.enums, Some(region.result));
-    let reason_index = 1 + lanes.len() as u32;
+    let reason_index = graph.mode.owner_prefix() as u32 + lanes.len() as u32;
     // Set complete parameter width BEFORE any fresh local or restoration.
     // Parent graph's final i64 is injected after real host wait, not saved.
     resume.params = reason_index + u32::from(graph.mode.reason());
@@ -1306,7 +1320,9 @@ fn split_edge<'src, 'sig>(
         // Exact nominal tag/pair layout, actual host reason and actual
         // original owned pair. No synthetic result or old hidden state.
         resume.push(I::LocalGet(reason_index));
-        resume.push(I::LocalGet(0));
+        for owner in 0..graph.mode.owner_prefix() as u32 {
+            resume.push(I::LocalGet(owner));
+        }
         resume.store(local, awaited);
         local
     } else {
@@ -1360,14 +1376,19 @@ fn split_edge<'src, 'sig>(
         graph,
     )?;
     graph.edges[edge].body = Some(resume.finish());
-    let enums = start.enums;
+    // Mark only actual still-live owners transferred into the checked frame.
+    // Use the same structural ownership predicate as capture and restore;
+    // ordinary resource products need not carry a task obligation.
+    let transferred: std::collections::HashSet<u32> = start
+        .scopes
+        .iter()
+        .flat_map(|scope| scope.values())
+        .filter(|b| start.live_owned(b))
+        .map(|b| b.index)
+        .collect();
     for scope in &mut start.scopes {
         for b in scope.values_mut() {
-            if b.borrowed.is_none()
-                && (task_obligation(b.ty, enums)
-                    || matches!(b.ty, ScalarType::Resource(_))
-                    || b.ty.enum_id().is_some_and(|id| enums[id as usize].noncopy))
-            {
+            if transferred.contains(&b.index) && b.borrowed.is_none() && !b.ty.layout().is_empty() {
                 b.moved = true;
             }
         }

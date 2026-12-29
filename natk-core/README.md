@@ -4077,3 +4077,26 @@ At most 15 payload lanes + tag; existing ordinary effect verifier still
 rejects a borrowed-roundtrip additional 17th result lane, with explicit
 negative test. This is ordinary synthetic sum disposition, not evidence
 of actual protected parent events; typed TaskSet2 graph follows separately.
+
+### Stage0 typed exact two-task protected complete owner set (R48c2b)
+
+Separate ordinary library std::task::test_task_set_parent_async names
+both original owned JoinTicketU64 operands; exact nonCopy product
+TaskTicketsU64 and owned two-tag TaskSetParentWaitU64. Direct lexical
+one-edge source boundary, no generic graph or implicit cleanup. The raw
+quota2 provider validates both actual members/accounting. Actual physical
+marker/Return uses two distinct explicit ticket operands; resume restores
+actual reason plus both original tickets through six independently checked
+instructions and exact capture offsets. Source Match moves complete
+owned product; each field independently moved into explicit take_join.
+Actual ReleaseAll/Stop/Done permutations, host failure/local cancel,
+external parent acknowledgement, complete independent Pool/u64 product
+capture and explicit closure, no partial frame ownership. Old profile
+exclusive capability and wrong roles/duplicates/forgotten fields/dead
+unsupported source boundary reject; physical duplicate-right mutation
+fails at actual runtime, final proof remains Retained rather than fake
+absence. Complete product owner transfer now uses same structural
+predicate as capture/restore, excludes zero-width locals. This is the
+Stage0 bounded concrete path, not native parity, general task groups,
+full generic TaskHandle<T>, arbitrary graph/drain/transfer, or production
+WASI async integration.

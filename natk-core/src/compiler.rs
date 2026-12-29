@@ -153,6 +153,7 @@ enum HostGraphMode {
     Deadline,
     TaskJoin,
     TaskParentJoin,
+    TaskSetParent,
 }
 impl HostGraphMode {
     fn from_source(marker: &str) -> Option<Self> {
@@ -162,6 +163,7 @@ impl HostGraphMode {
             "pair_wait_deadline_async" => Some(Self::Deadline),
             "task_wait_join_async" => Some(Self::TaskJoin),
             "task_wait_join_parent_async" => Some(Self::TaskParentJoin),
+            "task_wait_set_parent_async" => Some(Self::TaskSetParent),
             _ => None,
         }
     }
@@ -172,6 +174,7 @@ impl HostGraphMode {
             host_codrive::DEADLINE_GRAPH_ABI => Some(Self::Deadline),
             host_codrive::TASK_GRAPH_ABI => Some(Self::TaskJoin),
             host_codrive::TASK_PARENT_GRAPH_ABI => Some(Self::TaskParentJoin),
+            host_codrive::TASK_SET_PARENT_GRAPH_ABI => Some(Self::TaskSetParent),
             _ => None,
         }
     }
@@ -182,6 +185,7 @@ impl HostGraphMode {
             Self::Deadline => "pair_wait_deadline_async",
             Self::TaskJoin => "task_wait_join_async",
             Self::TaskParentJoin => "task_wait_join_parent_async",
+            Self::TaskSetParent => "task_wait_set_parent_async",
         }
     }
     fn abi(self) -> &'static str {
@@ -191,19 +195,30 @@ impl HostGraphMode {
             Self::Deadline => host_codrive::DEADLINE_GRAPH_ABI,
             Self::TaskJoin => host_codrive::TASK_GRAPH_ABI,
             Self::TaskParentJoin => host_codrive::TASK_PARENT_GRAPH_ABI,
+            Self::TaskSetParent => host_codrive::TASK_SET_PARENT_GRAPH_ABI,
         }
     }
     fn reason(self) -> bool {
-        matches!(self, Self::Parent | Self::Deadline | Self::TaskParentJoin)
+        matches!(
+            self,
+            Self::Parent | Self::Deadline | Self::TaskParentJoin | Self::TaskSetParent
+        )
     }
     fn prefix(self) -> usize {
-        if self == Self::Deadline { 3 } else { 1 }
+        if self == Self::Deadline {
+            3
+        } else {
+            self.owner_prefix()
+        }
+    }
+    fn owner_prefix(self) -> usize {
+        if self == Self::TaskSetParent { 2 } else { 1 }
     }
     fn marker_prefix(self) -> Vec<ValType> {
         if self == Self::Deadline {
             vec![ValType::I64, ValType::I64, ValType::I32]
         } else {
-            vec![ValType::I64]
+            vec![ValType::I64; self.owner_prefix()]
         }
     }
 }
@@ -2614,6 +2629,7 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
             + usize::from(names.contains("pair_wait_deadline_async"))
             + usize::from(names.contains("task_wait_join_async"))
             + usize::from(names.contains("task_wait_join_parent_async"))
+            + usize::from(names.contains("task_wait_set_parent_async"))
             + host_codrive::TASK_NAMES.len() * usize::from(has_task)
         || has_codrive
             && (has_input
@@ -2624,7 +2640,9 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
         || has_task
             != matches!(
                 graph_mode,
-                HostGraphMode::TaskJoin | HostGraphMode::TaskParentJoin
+                HostGraphMode::TaskJoin
+                    | HostGraphMode::TaskParentJoin
+                    | HostGraphMode::TaskSetParent
             )
         || has_task && roles[7..].iter().any(Option::is_none)
         || has_diagnostics && !(has_input && has_storage && has_output)
@@ -2730,6 +2748,20 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
                 parameters == [ticket]
                     && refs == [None]
                     && matches!(result, ScalarType::Enum(id) if { let d=&enums[id as usize]; d.noncopy && d.try_tags.is_none() && d.variants.iter().copied().eq([("Observed",ticket),("ParentStopped",ticket)]) })
+            }
+            "task_wait_set_parent_async" => {
+                parameters == [ticket, ticket]
+                    && refs == [None, None]
+                    && matches!(result, ScalarType::EnumWide { id, .. } if {
+                        let d = &enums[id as usize];
+                        d.noncopy && d.try_tags.is_none() && d.variants.len() == 2
+                            && d.variants[0].0 == "Observed" && d.variants[1].0 == "ParentStopped"
+                            && d.variants[0].1 == d.variants[1].1
+                            && matches!(d.variants[0].1, ScalarType::Product { id, fields: 2 } if {
+                                let p = &enums[id as usize];
+                                p.noncopy && p.product_types == [ticket, ticket]
+                            })
+                    })
             }
             "pair_make" => parameters == [op, op] && refs == [None, None] && result == pair,
             "pair_advance" | "test_pair_release" | "test_pair_terminal" => {
@@ -3072,7 +3104,7 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
             code.function(&graph.start);
             for (i, (lanes, body)) in graph.edges.into_iter().enumerate() {
                 let ty = types.len();
-                let mut params = vec![ValType::I64];
+                let mut params = vec![ValType::I64; graph_mode.owner_prefix()];
                 params.extend(lanes);
                 // Parent decision is injected by the host after waiting;
                 // it is never an input to a guest edge marker/capture.
@@ -3270,7 +3302,9 @@ fn compile_module(
     let codrive_mode=module.items.iter().any(|i|matches!(&i.value,Item::Host(h) if h.attributes.iter().any(|a|a.value.name.value=="host"&&a.value.arguments.first().is_some_and(|p|codrive_primitive(p.value)))));
     let codrive_await_mode=module.items.iter().any(|i|matches!(&i.value,Item::Host(h) if h.attributes.iter().any(|a|a.value.name.value=="host"&&a.value.arguments.first().is_some_and(|p|HostGraphMode::from_source(p.value).is_some()))));
     let owned_product = owned_product_declaration(module);
+    let task_set_mode = module.items.iter().any(|i|matches!(&i.value,Item::Host(h) if h.attributes.iter().any(|a|a.value.name.value=="host"&&a.value.arguments.first().is_some_and(|p|HostGraphMode::from_source(p.value)==Some(HostGraphMode::TaskSetParent)))));
     if let Some(span) = owned_product
+        && !task_set_mode
         && module.items.iter().any(|item| match &item.value {
             Item::Function(f) => f.is_async,
             Item::Host(h) => {

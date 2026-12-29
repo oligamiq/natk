@@ -23,6 +23,7 @@ struct Boundary {
     parent_graph: bool,
     deadline_graph: bool,
     task_parent_graph: bool,
+    task_set_graph: bool,
 }
 struct EntryLocal {
     read: bool,
@@ -126,7 +127,13 @@ fn inspect(bytes: &[u8]) -> Result<Facts, String> {
                     let begin = reader.original_position();
                     let op = reader.read().map_err(|e| e.to_string())?;
                     let end = reader.original_position();
-                    if op_index < 4 {
+                    if op_index
+                        < if graph_mode == Some(HostGraphMode::TaskSetParent) {
+                            6
+                        } else {
+                            4
+                        }
+                    {
                         let local = match op {
                             Operator::LocalGet { local_index } => Some((true, local_index)),
                             Operator::LocalSet { local_index } => Some((false, local_index)),
@@ -217,8 +224,10 @@ fn inspect(bytes: &[u8]) -> Result<Facts, String> {
     let parent_graph = graph_mode == Some(HostGraphMode::Parent);
     let deadline_graph = graph_mode == Some(HostGraphMode::Deadline);
     let task_parent_graph = graph_mode == Some(HostGraphMode::TaskParentJoin);
-    let reason_graph = parent_graph || deadline_graph || task_parent_graph;
-    let command_prefix = if deadline_graph { 3 } else { 1 };
+    let task_set_graph = graph_mode == Some(HostGraphMode::TaskSetParent);
+    let reason_graph = parent_graph || deadline_graph || task_parent_graph || task_set_graph;
+    let owner_prefix = if task_set_graph { 2 } else { 1 };
+    let command_prefix = if deadline_graph { 3 } else { owner_prefix };
     let stripped = marker_index.is_none() && !graph;
     if stripped {
         if exports.len() != 1
@@ -252,13 +261,14 @@ fn inspect(bytes: &[u8]) -> Result<Facts, String> {
             let sig = &types[*marker_ty as usize];
             if !(command_prefix..=command_prefix + 16).contains(&sig.params().len())
                 || deadline_graph && sig.params()[1..3] != [V::I64, V::I32]
+                || task_set_graph && sig.params()[1] != V::I64
                 || !sig.params()[command_prefix..]
                     .iter()
                     .all(|v| matches!(v, V::I32 | V::I64))
             {
                 return Err("Co-Drive graph proof invalid exact command/capture schema".into());
             }
-            let mut expected = vec![V::I64];
+            let mut expected = vec![V::I64; owner_prefix];
             expected.extend_from_slice(&sig.params()[command_prefix..]);
             if reason_graph {
                 expected.push(V::I64);
@@ -309,27 +319,56 @@ fn inspect(bytes: &[u8]) -> Result<Facts, String> {
                 let ops = entry_locals
                     .get(&consumer)
                     .ok_or("protected graph proof missing reason/token reconstruction")?;
-                let [reason, token, payload, tag] = ops.as_slice() else {
-                    return Err(
-                        "protected graph proof requires four actual entry reconstruction ops"
-                            .into(),
-                    );
-                };
-                if !reason.read
-                    || reason.index as usize != 1 + marker_ty.params().len() - command_prefix
-                    || !token.read
-                    || token.index != 0
-                    || payload.read
-                    || tag.read
-                    || (tag.index as usize) < consumer_ty.params().len()
-                    || tag.index.checked_add(1) != Some(payload.index)
-                {
-                    return Err(
+                if task_set_graph {
+                    let [reason, left, right, right_payload, left_payload, tag] = ops.as_slice()
+                    else {
+                        return Err(
+                            "TaskSet proof requires six actual entry reconstruction ops".into()
+                        );
+                    };
+                    if !reason.read
+                        || reason.index as usize
+                            != owner_prefix + marker_ty.params().len() - command_prefix
+                        || !left.read
+                        || left.index != 0
+                        || !right.read
+                        || right.index != 1
+                        || right_payload.read
+                        || left_payload.read
+                        || tag.read
+                        || (tag.index as usize) < consumer_ty.params().len()
+                        || tag.index.checked_add(1) != Some(left_payload.index)
+                        || left_payload.index.checked_add(1) != Some(right_payload.index)
+                    {
+                        return Err(
+                            "TaskSet proof invalid actual reason/two-ticket tuple reconstruction"
+                                .into(),
+                        );
+                    }
+                    reason.range.start..tag.range.end
+                } else {
+                    let [reason, token, payload, tag] = ops.as_slice() else {
+                        return Err(
+                            "protected graph proof requires four actual entry reconstruction ops"
+                                .into(),
+                        );
+                    };
+                    if !reason.read
+                        || reason.index as usize != 1 + marker_ty.params().len() - command_prefix
+                        || !token.read
+                        || token.index != 0
+                        || payload.read
+                        || tag.read
+                        || (tag.index as usize) < consumer_ty.params().len()
+                        || tag.index.checked_add(1) != Some(payload.index)
+                    {
+                        return Err(
                         "protected graph proof invalid reason/token nominal tuple reconstruction"
                             .into(),
                     );
+                    }
+                    reason.range.start..tag.range.end
                 }
-                reason.range.start..tag.range.end
             } else {
                 restore.clone()
             };
@@ -348,6 +387,7 @@ fn inspect(bytes: &[u8]) -> Result<Facts, String> {
                 parent_graph,
                 deadline_graph,
                 task_parent_graph,
+                task_set_graph,
             });
         }
     } else {
@@ -433,6 +473,7 @@ fn inspect(bytes: &[u8]) -> Result<Facts, String> {
                 parent_graph: false,
                 deadline_graph: false,
                 task_parent_graph: false,
+                task_set_graph: false,
             });
             producer = consumer;
             producer_name = consumer_name;
@@ -539,6 +580,17 @@ pub(super) fn verify(
                 let detail = if boundary.deadline_graph {
                     format!(
                         "actual explicit deadline graph edge marker call at Wasm bytes {}..{} in {} (function {}); pair plus duration/policy command operands; exact typed host frame with {} saved lane(s); defined {} (function {}) accepts original token plus same guest lanes plus host-provided reason; actual nominal reason/token reconstruction",
+                        boundary.marker.start,
+                        boundary.marker.end,
+                        boundary.producer_name,
+                        boundary.producer,
+                        boundary.frame_lanes,
+                        boundary.consumer_name,
+                        boundary.consumer
+                    )
+                } else if boundary.task_set_graph {
+                    format!(
+                        "actual protected complete two-task graph edge marker call at Wasm bytes {}..{} in {} (function {}); two explicit original ticket operands and {} independently saved lanes; defined {} (function {}) accepts both original tickets plus same lanes plus actual host-provided reason; exact nominal reason/left/right reconstruction",
                         boundary.marker.start,
                         boundary.marker.end,
                         boundary.producer_name,

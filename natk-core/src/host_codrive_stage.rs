@@ -681,6 +681,11 @@ fn frame_bindings<'src>(scopes: &Scopes<'src>) -> Vec<FrameBinding<'src>> {
     out.sort_unstable_by_key(|(level, n, b, _)| (b.index, *level, *n));
     out
 }
+#[derive(Clone, Copy)]
+struct FrameBoundary {
+    owner_prefix: u32,
+    span: Span,
+}
 fn capture_frame<'src>(
     start: &mut Body<'src, '_>,
     bindings: &[FrameBinding<'src>],
@@ -688,14 +693,21 @@ fn capture_frame<'src>(
     lanes: &mut Vec<ValType>,
     captures: &mut HashMap<u32, u32>,
     remat: &mut HashMap<u32, optimization::Constant>,
-    span: Span,
+    boundary: FrameBoundary,
 ) -> CResult<()> {
+    let FrameBoundary { owner_prefix, span } = boundary;
     for &(_, n, b, visible) in bindings {
         if b.borrowed.is_some() {
             return fail(span, "borrowed authority crossing composed Co-Drive await");
         }
         if b.moved {
             continue;
+        }
+        if b.moved_fields != 0 {
+            return fail(
+                span,
+                "partially moved product cannot cross this bounded Co-Drive await",
+            );
         }
         let wanted = if start.noncopy(b.ty) {
             (0..b.ty.layout().len() as u32).collect()
@@ -723,7 +735,7 @@ fn capture_frame<'src>(
                 return fail(span, "composed Co-Drive await exceeds 16 live lanes");
             }
             let index = b.index + lane;
-            let param = 1 + lanes.len() as u32;
+            let param = owner_prefix + lanes.len() as u32;
             if captures.insert(index, param).is_some() {
                 return fail(span, "duplicate captured lane");
             }
@@ -861,7 +873,10 @@ fn split_composed<'src, 'sig>(
         &mut lanes,
         &mut captures,
         &mut remat,
-        arg.span,
+        FrameBoundary {
+            owner_prefix: 1,
+            span: arg.span,
+        },
     )?;
     capture_frame(
         start,
@@ -870,7 +885,10 @@ fn split_composed<'src, 'sig>(
         &mut lanes,
         &mut captures,
         &mut remat,
-        arg.span,
+        FrameBoundary {
+            owner_prefix: 1,
+            span: arg.span,
+        },
     )?;
     let return_origin = start.next_origin;
     start.push(I::Return);
@@ -951,13 +969,19 @@ fn split_composed<'src, 'sig>(
     };
     // Ownership moved into the actual continuation, only after that
     // continuation has independently checked every callee and caller owner.
-    let enums = start.enums;
+    // Mark only actual still-live owners transferred into the checked frame.
+    // Use the same structural ownership predicate as capture and restore;
+    // ordinary resource products need not carry a task obligation.
+    let transferred: std::collections::HashSet<u32> = start
+        .scopes
+        .iter()
+        .flat_map(|scope| scope.values())
+        .filter(|b| start.live_owned(b))
+        .map(|b| b.index)
+        .collect();
     for scope in &mut start.scopes {
         for b in scope.values_mut() {
-            if b.borrowed.is_none()
-                && (matches!(b.ty, ScalarType::Resource(_))
-                    || b.ty.enum_id().is_some_and(|id| enums[id as usize].noncopy))
-            {
+            if transferred.contains(&b.index) && b.borrowed.is_none() && !b.ty.layout().is_empty() {
                 b.moved = true;
             }
         }
