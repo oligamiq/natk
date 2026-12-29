@@ -1,0 +1,93 @@
+
+use std::task::test::TestPool;
+use std::task::test::TestWinner;
+use std::task::test::TestOp;
+use std::task::test::PoolResult;
+use std::task::test::OpResult;
+use std::task::test::Closing;
+use std::task::test::Completion;
+use std::task::test::open;
+use std::task::test::create;
+use std::task::test::pair;
+use std::task::test::winner;
+use std::task::test::residual;
+use std::task::test::stop;
+use std::task::test::take;
+use std::task::test::close;
+use std::task::select2::select2_step;
+use std::task::select2::SelectStep;
+use std::task::test::TestPair;
+use std::task::test::test_terminal;
+use std::task::test::observe;
+use std::task::test::stop_side;
+use std::task::test::test_terminal_pair;
+use std::task::test::observe_pair;
+use std::task::test::finish_pair;
+
+fn code(c:Completion)->u64{match c{Completion::Value(n)=>{return n;},Completion::Cancelled=>{return 1000;},Completion::HostFailure=>{return 2000;},}}
+fn settle_op(op:TestOp)->u64{let mut op:TestOp=op;stop(&mut op);test_terminal(&mut op);observe(&mut op);return code(take(op));}
+fn settle_winner(w:TestWinner)->u64{let n:u64=code(winner(&w));let tail:u64=settle_op(residual(w));return n+tail;}
+fn pending(p:TestPair)->u64{
+    // Should never be reached by these Ready-left fixtures. Preserve both
+    // owners on all type-checked arms; returning requires real settlement.
+    let mut p:TestPair=p;
+    stop_side(&mut p,false);
+    stop_side(&mut p,true);
+    test_terminal_pair(&mut p,false);
+    test_terminal_pair(&mut p,true);
+    let m:u64=observe_pair(&mut p);
+    if (m&1)==1{return settle_winner(finish_pair(p,false));}
+    return settle_winner(finish_pair(p,true));
+}
+fn choose(p:TestPair)->u64{match select2_step(p){
+    SelectStep::Left(w)=>{return settle_winner(w);},
+    SelectStep::Right(w)=>{return settle_winner(w);},
+    SelectStep::NeedWait(p)=>{return pending(p);},
+    SelectStep::Refused(p)=>{return pending(p);},
+}}
+fn work(p:&mut TestPool)->u64{match create(&mut p,false,42){
+    OpResult::Ok(a)=>{match create(&mut p,true,99){
+        OpResult::Ok(b)=>{return choose(pair(a,b));},
+        OpResult::Err(e)=>{return settle_op(a)+e;},
+    }},
+    OpResult::Err(e)=>{return e;},
+}}
+fn finish(p:TestPool)->u64{match close(p){Closing::Closed=>{return 0;},Closing::Busy(p)=>{return finish(p);},}}
+
+use std::task::test::advance_pair;
+use std::task::test_async::wait_owned_pair;
+fn acquire_pool()->TestPool{match open(){PoolResult::Ok(p)=>{return p;},PoolResult::Err(e)=>{return acquire_pool();},}}
+fn acquire_op(p:&mut TestPool,pending:bool,n:u64)->TestOp{match create(&mut p,pending,n){OpResult::Ok(o)=>{return o;},OpResult::Err(e)=>{return acquire_op(&mut p,pending,n);},}}
+fn select_observed(p:TestPair,pool:TestPool)->u64{
+    let mut p:TestPair=p;
+    let mask:u64=observe_pair(&mut p);
+    if (mask&1)==1{return settle_winner(finish_pair(p,false))+finish(pool);}
+    if (mask&2)==2{return settle_winner(finish_pair(p,true))+finish(pool);}
+    return pending(p)+finish(pool);
+}
+fn known_left(w:TestWinner)->SelectStep{return SelectStep::Left(w);}
+
+use std::task::select2_async::select2 as select_owned;
+fn settle_selected(s:SelectStep)->u64{
+    match s{
+        SelectStep::Left(w)=>{return settle_winner(w);},
+        SelectStep::Right(w)=>{return settle_winner(w);},
+        SelectStep::NeedWait(p)=>{return pending(p);},
+        SelectStep::Refused(p)=>{return pending(p);},
+    }
+}
+async fn main()->u64{
+    let mut pool:TestPool=acquire_pool();
+    let mut flag1:bool=true;
+    let a:TestOp=acquire_op(&mut pool,flag1,42);
+    let b:TestOp=acquire_op(&mut pool,true,99);
+    let p:TestPair=pair(a,b);
+    let selected:SelectStep=await select_owned(p);
+    let first:u64=settle_selected(selected);
+    let mut flag2:bool=true;
+    let c:TestOp=acquire_op(&mut pool,flag2,66);
+    let d:TestOp=acquire_op(&mut pool,true,77);
+    let q:TestPair=pair(c,d);
+    let selected2:SelectStep=await select_owned(q);
+    return first+settle_selected(selected2)+finish(pool);
+}

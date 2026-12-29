@@ -1907,7 +1907,12 @@ fn multi_graph_code(b:&Block,sec:Section,imp:MultiImports,root:u64,defined:u64,t
                 if idx.value==imp.edge0{marker=0;}
                 else if idx.value>=imp.count-imp.edges+1&&idx.value<imp.count{marker=idx.value-(imp.count-imp.edges);}
                 if marker!=missing(){
-                    if marker>=imp.edges||body!=root||(seen&(1<<marker))!=0||byte(&b,next,end)!=15{return false;}
+                    // A root or exported resume may produce an actual later edge.
+                    // Stage ordinals: root=0, resume k=k+1. Ordinary helper
+                    // bodies never own a marker, and backward/self edges fail.
+                    let mut producer:u64=0;
+                    if body!=root{if body<total-imp.edges{return false;}producer=body-(total-imp.edges)+1;}
+                    if marker>=imp.edges||marker<producer||(seen&(1<<marker))!=0||byte(&b,next,end)!=15{return false;}
                     seen=seen|(1<<marker);
                 }
             }

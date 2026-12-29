@@ -4529,7 +4529,18 @@ checks ordered distinct exact marker types/exports, root-only terminal
 calls and selected resume identity; previous one/two/three-edge Release
 artifacts remain byte-identical. The bounded writer reuses explicit caller
 scratch, which is discarded before final output. Nine or more physical
-edges reject rather than truncate. These graph routes remain Release-only;
-protected multi-edge and named generalized graphs are separate bounds. See
+edges reject rather than truncate. Native ordinary root code now also
+supports two sequential source-resolved calls to the same bounded named
+nominal select helper. Actual independently checked caller/callee frames
+and forward marker ownership support real Ready joins and two Pending
+boundaries. A narrow structural cold-left normal-return witness resolves
+validated owner-acquisition retry, pair construction and pair advance,
+checks both possible Ready/Refused return tags, and preserves real source
+evaluation before omitting impossible physical markers. Full conservative
+source checking precedes re-emission: the two known Ready sites produce
+zero markers/resumes; mixed Ready/Pending one, dynamic both three.
+Unknown source shapes retain conservative graph edges or fail closed.
+These graph routes remain Release-only; protected multi-edge and more
+general named graphs are separate bounds. See
 `docs/superpowers/plans/2026-12-29-natk-output-build-profiles.md` for the explicit
 native integration path and proof requirements.
