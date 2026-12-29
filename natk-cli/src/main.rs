@@ -121,13 +121,16 @@ enum Target {
     P3,
 }
 
-type Failure = (i32, String);
+type Failure = (i32, String, bool);
 type RunResult<T> = Result<T, Failure>;
 fn usage(message: impl Into<String>) -> Failure {
-    (2, message.into())
+    (2, message.into(), true)
+}
+fn authorization(message: impl Into<String>) -> Failure {
+    (2, message.into(), false)
 }
 fn failure(message: impl Into<String>) -> Failure {
-    (1, message.into())
+    (1, message.into(), false)
 }
 
 struct Options {
@@ -278,9 +281,9 @@ fn parse(mut args: impl Iterator<Item = OsString>, mode: Mode) -> RunResult<Opti
     if let Some(dir) = &mut opts.dir {
         *dir = dir
             .canonicalize()
-            .map_err(|e| usage(format!("Cannot authorize directory {dir:?}: {e}")))?;
+            .map_err(|e| authorization(format!("Cannot authorize directory {dir:?}: {e}")))?;
         if !dir.is_dir() {
-            return Err(usage(format!("Not a directory: {dir:?}")));
+            return Err(authorization(format!("Not a directory: {dir:?}")));
         }
         if opts.target != Target::Core && dir.to_string_lossy().contains("::") {
             return Err(usage(
@@ -487,24 +490,26 @@ fn run(opts: Options) -> RunResult<i32> {
         other => return run_wasi(other.wasm(), &opts),
     };
     if a.requires_codrive_test() || imports_test_host(a.wasm())? {
-        return Err(usage("test host imports are not supported by natk run"));
+        return Err(authorization(
+            "test host imports are not supported by natk run",
+        ));
     }
     if a.requires_input() != opts.input.is_some()
         || a.requires_storage() != opts.arena.is_some()
         || a.requires_artifact_output() != opts.output.is_some()
     {
-        return Err(usage(
+        return Err(authorization(
             "explicit input/storage/output authorizations must match the artifact",
         ));
     }
     match (a.is_file_output(), opts.dir.is_some()) {
         (true, false) => {
-            return Err(usage(
+            return Err(authorization(
                 "this program uses filesystem I/O; provide --dir <authorized-directory>",
             ));
         }
         (false, true) => {
-            return Err(usage(
+            return Err(authorization(
                 "this program does not use filesystem I/O; remove --dir",
             ));
         }
@@ -691,10 +696,16 @@ fn main() {
     };
     match result {
         Ok(code) => std::process::exit(code),
-        Err((code, message)) => {
+        Err((code, message, show_usage)) => {
             eprintln!("{message}");
-            if code == 2 {
-                eprintln!("{}", mode.map_or(TOP_HELP, Mode::help));
+            if show_usage {
+                if let Some(mode) = mode {
+                    eprintln!("Usage: natk {} <source.nk> [options]", mode.name());
+                    eprintln!("For more information, try 'natk {} --help'.", mode.name());
+                } else {
+                    eprintln!("Usage: natk <command> [options]");
+                    eprintln!("For more information, try 'natk --help'.");
+                }
             }
             std::process::exit(code);
         }

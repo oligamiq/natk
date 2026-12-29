@@ -533,3 +533,26 @@ fn verify_reports_actual_proofs_and_nonfatal_expectations() {
     );
     assert_eq!(fs::read_dir(d.path()).unwrap().count(), 1);
 }
+
+#[test]
+fn runtime_and_compile_diagnostics_do_not_dump_help() {
+    let d = tempfile::tempdir().unwrap();
+    for out in [
+        run(d.path(), FILE, &[]),
+        run(d.path(), HELLO, &["--dir", "not-present"]),
+        run(d.path(), "fn main(){", &[]),
+        run(d.path(), FILE, &["--target", "wasi-p3"]),
+        run(d.path(), INPUT, &[]),
+    ] {
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stderr.contains("Usage: natk"), "{stderr}");
+        assert!(!stderr.contains("--optimization-report"), "{stderr}");
+    }
+    let unknown = run(d.path(), HELLO, &["--not-an-option"]);
+    assert_eq!(unknown.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&unknown.stderr);
+    assert!(stderr.contains("Usage: natk run <source.nk> [options]"));
+    assert!(stderr.contains("natk run --help"));
+    assert!(!stderr.contains("--optimization-report"));
+}
