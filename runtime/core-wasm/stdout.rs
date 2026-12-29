@@ -677,3 +677,199 @@ mod file_tests {
         std::fs::remove_dir(dir).unwrap();
     }
 }
+
+// A source-less native artifact has no Rust Artifact metadata. Derive only
+// authority and the two actual nominal variant tags from the exact verified
+// emitted terminal-output protocol, never from caller-supplied metadata.
+// Ordinary compiled policy code remains independently verified and is run in
+// the same import-free policy engine as source-compiled artifacts.
+pub(super) fn infer_loaded_kind(
+    bytes: &[u8],
+    imports: &[(&str, &str)],
+) -> Result<HostKind, String> {
+    use wasmparser::{Operator as O, Payload, ValType as V};
+    let (file, ready_only) = match imports {
+        [(ABI, "open"), (ABI, "finish_empty")] => (false, true),
+        [(ABI, "open"), (ABI, "begin_write"), (ABI, "resume_write")] => (false, false),
+        [
+            (FILE_ABI, "open"),
+            (FILE_ABI, "begin_write"),
+            (FILE_ABI, "resume_write"),
+        ] => (true, false),
+        _ => return Err("unexpected terminal output capability imports".into()),
+    };
+    let mut bodies = Vec::new();
+    for payload in wasmparser::Parser::new(0).parse_all(bytes) {
+        if let Payload::CodeSectionEntry(body) = payload.map_err(|e| e.to_string())? {
+            bodies.push(body);
+        }
+    }
+    let (start, resume) = match (ready_only, bodies.as_slice()) {
+        (true, [start, _]) => (start, None),
+        (false, [start, resume, _]) => (start, Some(resume)),
+        _ => return Err("unexpected terminal output body count".into()),
+    };
+
+    fn protocol_locals(body: &wasmparser::FunctionBody<'_>, expected: u32) -> Result<(), String> {
+        let mut count = 0u32;
+        for group in body.get_locals_reader().map_err(|e| e.to_string())? {
+            let (n, ty) = group.map_err(|e| e.to_string())?;
+            if ty != V::I64 {
+                return Err("invalid terminal output local types".into());
+            }
+            count = count
+                .checked_add(n)
+                .ok_or("invalid terminal output local count")?;
+        }
+        if count != expected {
+            return Err("invalid terminal output local count".into());
+        }
+        Ok(())
+    }
+    fn ops<'a>(body: &wasmparser::FunctionBody<'a>) -> Result<Vec<O<'a>>, String> {
+        body.get_operators_reader()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|op| op.map_err(|e| e.to_string()))
+            .collect()
+    }
+    fn tail(ops: &[O<'_>], value: u32) -> Result<(u64, u64), String> {
+        use wasmparser::BlockType;
+        match ops {
+            [
+                O::LocalGet { local_index: a },
+                O::I64Eqz,
+                O::If {
+                    blockty: BlockType::Type(V::I64),
+                },
+                O::I64Const { value: ok },
+                O::Else,
+                O::I64Const { value: err },
+                O::End,
+                O::LocalGet { local_index: b },
+                O::End,
+            ] if *a == value
+                && *b == value
+                && (0..=1).contains(ok)
+                && (0..=1).contains(err)
+                && ok != err =>
+            {
+                Ok((*ok as u64, *err as u64))
+            }
+            _ => Err("invalid terminal output result discriminator protocol".into()),
+        }
+    }
+    fn literal<'a>(ops: &mut std::slice::Iter<'_, O<'a>>) -> Result<([u8; 16], usize), String> {
+        let (
+            Some(O::I64Const { value: len }),
+            Some(O::I64Const { value: lo }),
+            Some(O::I64Const { value: hi }),
+        ) = (ops.next(), ops.next(), ops.next())
+        else {
+            return Err("missing terminal output literal lanes".into());
+        };
+        let len = usize::try_from(*len).map_err(|_| "invalid terminal output literal length")?;
+        if len > 16 {
+            return Err("invalid terminal output literal length".into());
+        }
+        let mut value = [0u8; 16];
+        value[..8].copy_from_slice(&lo.to_le_bytes());
+        value[8..].copy_from_slice(&hi.to_le_bytes());
+        if value[len..].iter().any(|&b| b != 0) || std::str::from_utf8(&value[..len]).is_err() {
+            return Err("invalid terminal output literal representation".into());
+        }
+        Ok((value, len))
+    }
+    macro_rules! expect {
+        ($it:expr, $pattern:pat) => {
+            if !matches!($it.next(), Some($pattern)) {
+                return Err("unexpected terminal output protocol instruction".into());
+            }
+        };
+    }
+
+    protocol_locals(start, 2)?;
+    let start_ops = ops(start)?;
+    let mut it = start_ops.iter();
+    if file {
+        let (path, len) = literal(&mut it)?;
+        let path = std::str::from_utf8(&path[..len]).map_err(|_| "invalid filename")?;
+        if !stdout_effect::valid_filename(path) {
+            return Err("invalid terminal output filename".into());
+        }
+    }
+    expect!(it, O::Call { function_index: 0 });
+    expect!(it, O::LocalSet { local_index: 0 });
+    expect!(it, O::LocalSet { local_index: 1 });
+    expect!(it, O::LocalGet { local_index: 1 });
+    expect!(it, O::I64Eqz);
+    expect!(it, O::I32Eqz);
+    expect!(
+        it,
+        O::If {
+            blockty: wasmparser::BlockType::Empty
+        }
+    );
+    if !ready_only {
+        expect!(it, O::I64Const { value: 0 });
+    }
+    let Some(O::I64Const { value: early_tag }) = it.next() else {
+        return Err("missing early terminal output residual discriminator".into());
+    };
+    let early_tag = *early_tag as u64;
+    expect!(it, O::LocalGet { local_index: 0 });
+    expect!(it, O::Return);
+    expect!(it, O::End);
+    expect!(it, O::LocalGet { local_index: 0 });
+    if ready_only {
+        expect!(it, O::Call { function_index: 1 });
+        expect!(it, O::LocalSet { local_index: 0 });
+    } else {
+        let (_, len) = literal(&mut it)?;
+        if !file && len == 0 {
+            return Err("empty stdout must use the verified Ready-only protocol".into());
+        }
+        expect!(it, O::Call { function_index: 1 });
+        expect!(it, O::LocalSet { local_index: 0 });
+        expect!(it, O::LocalSet { local_index: 1 });
+        expect!(it, O::LocalGet { local_index: 1 });
+        expect!(it, O::I64Const { value: 1 });
+        expect!(it, O::I64Eq);
+        expect!(
+            it,
+            O::If {
+                blockty: wasmparser::BlockType::Empty
+            }
+        );
+        expect!(it, O::I64Const { value: 1 });
+        expect!(it, O::LocalGet { local_index: 0 });
+        expect!(it, O::I64Const { value: 0 });
+        expect!(it, O::Return);
+        expect!(it, O::End);
+        expect!(it, O::I64Const { value: 0 });
+    }
+    let (success, residual) = tail(it.as_slice(), 0)?;
+    if residual != early_tag {
+        return Err("terminal output residual discriminator mismatch".into());
+    }
+    if let Some(resume) = resume {
+        protocol_locals(resume, 1)?;
+        let resume_ops = ops(resume)?;
+        let mut it = resume_ops.iter();
+        expect!(it, O::LocalGet { local_index: 0 });
+        expect!(it, O::Call { function_index: 2 });
+        expect!(it, O::LocalSet { local_index: 1 });
+        if tail(it.as_slice(), 1)? != (success, residual) {
+            return Err("terminal output resume discriminator mismatch".into());
+        }
+    }
+
+    // No surviving imported or ordinary call is permitted in the policy.
+    extract_policy(bytes, ready_only)?;
+    Ok(HostKind::Stdout {
+        success,
+        residual,
+        file,
+        ready_only,
+    })
+}

@@ -4449,7 +4449,7 @@ fn infer_pending_kind(
 
 /// Load already-compiled Core Wasm, without a source file or source metadata.
 /// Admit a defined scalar entry, complete explicit synchronous backing
-/// protocols, or an exact bounded terminal/finite test-Pending continuation
+/// protocols, an exact terminal output protocol, or an exact bounded terminal/finite test-Pending continuation
 /// ABI (only the complete authorized Input protocol may accompany it).
 /// Derive runtime authority and typed continuation shape from actual import,
 /// function/type and ordered export declarations and protected arm shape.
@@ -4462,6 +4462,7 @@ pub fn load_bootstrap_artifact(bytes: Vec<u8>) -> Result<Artifact, String> {
     let mut exports = Vec::new();
     let mut pending = false;
     let mut codrive = false;
+    let mut stdout = false;
     let (mut input, mut storage, mut output, mut diagnostics) = (false, false, false, false);
     for payload in Parser::new(0).parse_all(&bytes) {
         match payload.map_err(|e| e.to_string())? {
@@ -4482,6 +4483,10 @@ pub fn load_bootstrap_artifact(bytes: Vec<u8>) -> Result<Artifact, String> {
                         (host_storage::OUTPUT_ABI, "block_publish") => output = true,
                         (host_storage::DIAG_ABI, "block_report") => diagnostics = true,
                         (host_async::ABI, "begin" | "resume" | "begin_final") => pending = true,
+                        (
+                            host_stdout::ABI | host_stdout::FILE_ABI,
+                            "open" | "begin_write" | "resume_write" | "finish_empty",
+                        ) => stdout = true,
                         (CODRIVE_ABI, name) if CODRIVE_NAMES.contains(&name) => codrive = true,
                         (host_codrive::SCOPE_TYPED_ABI, name)
                             if host_codrive::SCOPE_TYPED_NAMES.contains(&name) =>
@@ -4564,15 +4569,21 @@ pub fn load_bootstrap_artifact(bytes: Vec<u8>) -> Result<Artifact, String> {
             _ => {}
         }
     }
-    if codrive && (pending || input || storage || output || diagnostics) {
+    if codrive && (pending || input || storage || output || diagnostics || stdout) {
         return Err("mixed Co-Drive capability groups".into());
+    }
+    if stdout && (pending || input || storage || output || diagnostics) {
+        return Err("mixed terminal output capability groups".into());
     }
     if diagnostics && (pending || !input || !storage || !output) {
         return Err(
             "diagnostic publication requires the complete input/storage/artifact protocol".into(),
         );
     }
-    let host = if pending {
+    let host = if stdout {
+        verify_inner(&bytes, true, 16)?;
+        host_stdout::infer_loaded_kind(&bytes, &imports)?
+    } else if pending {
         infer_pending_kind(&bytes, &imports, &exports, &types, &functions)?
     } else if codrive {
         HostKind::CoDriveTest
@@ -4606,7 +4617,11 @@ pub fn load_bootstrap_artifact(bytes: Vec<u8>) -> Result<Artifact, String> {
     };
     let artifact = Artifact {
         wasm: bytes,
-        entry_type: ScalarType::U64,
+        entry_type: if stdout {
+            ScalarType::Enum(0)
+        } else {
+            ScalarType::U64
+        },
         host,
         optimization: Vec::new(),
     };

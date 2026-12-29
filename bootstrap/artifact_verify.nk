@@ -1802,3 +1802,141 @@ pub fn codrive_two_graph_wasm(out:&Block)->bool{
     let c:Section=section(&out,e.end,end,10);
     return c.start!=missing()&&c.end==end&&two_graph_code(&out,c,imp,exp,defined,total);
 }
+
+// Exact terminal explicit-output ABI verification over emitted bytes, not
+// reconstructed source. All start/resume host operations and result tags
+// have fixed proven placement; actual pure policy instructions may vary.
+// Independent Wasm stack/type validation is still required by the loader.
+fn io_sig(b:&Block,p:u64,limit:u64,params:u64,results:u64)->u64{
+    if p==missing()||byte(&b,p,limit)!=96{return missing();}
+    let q:u64=i64_vec(&b,p+1,limit,params);if q==missing(){return missing();}
+    return i64_vec(&b,q,limit,results);
+}
+fn io_types(b:&Block,sec:Section,file:bool,ready:bool)->bool{
+    let mut n:u64=6;if ready{n=4;}
+    let mut p:u64=exact_u32(&b,sec.start,sec.end,n);if p==missing(){return false;}
+    let mut nargs:u64=0;if file{nargs=3;}
+    p=io_sig(&b,p,sec.end,nargs,2);
+    if ready{
+        p=io_sig(&b,p,sec.end,1,1);p=io_sig(&b,p,sec.end,0,2);p=io_sig(&b,p,sec.end,2,1);return p==sec.end;
+    }
+    p=io_sig(&b,p,sec.end,4,2);p=io_sig(&b,p,sec.end,1,1);p=io_sig(&b,p,sec.end,0,3);p=io_sig(&b,p,sec.end,1,2);p=io_sig(&b,p,sec.end,2,1);return p==sec.end;
+}
+fn io_imp(b:&Block,p:u64,limit:u64,abi:str16,name:str16,index:u64)->u64{
+    if p==missing(){return missing();}
+    let q:u64=exact_name(&b,p,limit,abi);if q==missing(){return missing();}
+    let r:u64=exact_name(&b,q,limit,name);if r==missing()||byte(&b,r,limit)!=0{return missing();}
+    return exact_u32(&b,r+1,limit,index);
+}
+fn io_imports(b:&Block,sec:Section,file:bool,ready:bool)->bool{
+    let mut abi:str16="natk.stdout.v1";if file{abi="natk.file.v1";}
+    let mut n:u64=3;if ready{n=2;}
+    let mut p:u64=exact_u32(&b,sec.start,sec.end,n);
+    p=io_imp(&b,p,sec.end,abi,"open",0);
+    if ready{return io_imp(&b,p,sec.end,abi,"finish_empty",1)==sec.end;}
+    p=io_imp(&b,p,sec.end,abi,"begin_write",1);
+    return io_imp(&b,p,sec.end,abi,"resume_write",2)==sec.end;
+}
+fn io_functions(b:&Block,sec:Section,ready:bool)->bool{
+    let mut n:u64=3;if ready{n=2;}
+    let mut p:u64=exact_u32(&b,sec.start,sec.end,n);
+    let mut i:u64=0;while i<n{
+        if p==missing(){return false;}p=exact_u32(&b,p,sec.end,n+i);i=i+1;
+    }
+    return p==sec.end;
+}
+fn io_exports(b:&Block,sec:Section,ready:bool)->bool{
+    let mut n:u64=3;if ready{n=2;}
+    let mut p:u64=exact_u32(&b,sec.start,sec.end,n);
+    if p==missing(){return false;}p=pending_export(&b,p,sec.end,"_start",n);
+    if ready{if p==missing(){return false;}return pending_export(&b,p,sec.end,"__natk_policy",3)==sec.end;}
+    if p==missing(){return false;}p=pending_export(&b,p,sec.end,"__natk_resume",4);
+    if p==missing(){return false;}return pending_export(&b,p,sec.end,"__natk_policy",5)==sec.end;
+}
+fn io_op(b:&Block,p:u64,limit:u64,op:u64)->u64{
+    if p==missing()||byte(&b,p,limit)!=op{return missing();}return p+1;
+}
+fn io_index(b:&Block,p:u64,limit:u64,op:u64,index:u64)->u64{
+    let q:u64=io_op(&b,p,limit,op);if q==missing(){return missing();}
+    return exact_u32(&b,q,limit,index);
+}
+fn io_constant(b:&Block,p:u64,limit:u64)->u64{
+    let q:u64=io_op(&b,p,limit,66);if q==missing(){return missing();}
+    return sleb_end(&b,q,limit,64);
+}
+fn io_small(b:&Block,p:u64,limit:u64,v:u64)->u64{
+    let q:u64=io_op(&b,p,limit,66);if q==missing(){return missing();}
+    return io_op(&b,q,limit,v);
+}
+fn io_decl(b:&Block,p:u64,limit:u64,n:u64)->u64{
+    let mut q:u64=exact_u32(&b,p,limit,n);let mut i:u64=0;
+    while i<n{
+        if q==missing(){return missing();}
+        q=exact_u32(&b,q,limit,1);
+        q=io_op(&b,q,limit,126);i=i+1;
+    }
+    return q;
+}
+fn io_tail(b:&Block,p:u64,limit:u64,v:u64,ok:u64,err:u64)->bool{
+    let mut q:u64=io_index(&b,p,limit,32,v);
+    q=io_op(&b,q,limit,80);q=io_op(&b,q,limit,4);q=io_op(&b,q,limit,126);
+    q=io_small(&b,q,limit,ok);q=io_op(&b,q,limit,5);q=io_small(&b,q,limit,err);q=io_op(&b,q,limit,11);
+    q=io_index(&b,q,limit,32,v);q=io_op(&b,q,limit,11);return q==limit;
+}
+fn io_start_exact(b:&Block,p:u64,limit:u64,file:bool,ready:bool,ok:u64,err:u64)->bool{
+    let mut q:u64=io_decl(&b,p,limit,2);
+    if file{q=io_constant(&b,q,limit);q=io_constant(&b,q,limit);q=io_constant(&b,q,limit);}
+    q=io_index(&b,q,limit,16,0);q=io_index(&b,q,limit,33,0);q=io_index(&b,q,limit,33,1);
+    q=io_index(&b,q,limit,32,1);q=io_op(&b,q,limit,80);q=io_op(&b,q,limit,69);q=io_op(&b,q,limit,4);q=io_op(&b,q,limit,64);
+    if !ready{q=io_small(&b,q,limit,0);}
+    q=io_small(&b,q,limit,err);q=io_index(&b,q,limit,32,0);q=io_op(&b,q,limit,15);q=io_op(&b,q,limit,11);q=io_index(&b,q,limit,32,0);
+    if ready{
+        q=io_index(&b,q,limit,16,1);q=io_index(&b,q,limit,33,0);return io_tail(&b,q,limit,0,ok,err);
+    }
+    q=io_constant(&b,q,limit);q=io_constant(&b,q,limit);q=io_constant(&b,q,limit);
+    q=io_index(&b,q,limit,16,1);q=io_index(&b,q,limit,33,0);q=io_index(&b,q,limit,33,1);
+    q=io_index(&b,q,limit,32,1);q=io_small(&b,q,limit,1);q=io_op(&b,q,limit,81);q=io_op(&b,q,limit,4);q=io_op(&b,q,limit,64);
+    q=io_small(&b,q,limit,1);q=io_index(&b,q,limit,32,0);q=io_small(&b,q,limit,0);q=io_op(&b,q,limit,15);q=io_op(&b,q,limit,11);q=io_small(&b,q,limit,0);
+    return io_tail(&b,q,limit,0,ok,err);
+}
+fn io_resume_exact(b:&Block,p:u64,limit:u64,ok:u64,err:u64)->bool{
+    let mut q:u64=io_decl(&b,p,limit,1);
+    q=io_index(&b,q,limit,32,0);q=io_index(&b,q,limit,16,2);q=io_index(&b,q,limit,33,1);
+    return io_tail(&b,q,limit,1,ok,err);
+}
+fn io_body(b:&Block,p:u64,limit:u64)->Section{
+    if p==missing(){return no_section();}
+    let n:Decoded=u32_leb(&b,p,limit);
+    if n.next==missing()||n.next>limit||n.value>limit-n.next{return no_section();}
+    return Section{start:n.next,end:n.next+n.value};
+}
+fn io_code(b:&Block,sec:Section,file:bool,ready:bool,ok:u64,err:u64)->bool{
+    let mut n:u64=3;if ready{n=2;}
+    let p:u64=exact_u32(&b,sec.start,sec.end,n);
+    let first:Section=io_body(&b,p,sec.end);
+    if first.start==missing()||!io_start_exact(&b,first.start,first.end,file,ready,ok,err){return false;}
+    let mut next_at:u64=first.end;
+    if !ready{
+        let resume:Section=io_body(&b,next_at,sec.end);
+        if resume.start==missing()||!io_resume_exact(&b,resume.start,resume.end,ok,err){return false;}next_at=resume.end;
+    }
+    let policy:Section=io_body(&b,next_at,sec.end);
+    if policy.start==missing()||policy.end!=sec.end{return false;}
+    let op:u64=body_declarations(&b,policy.start,policy.end);
+    if op==missing(){return false;}
+    // Zero callable functions allowed: no host or ordinary Call survives in
+    // the isolated transfer policy that the runtime executes per request.
+    let flow:Flow=instructions(&b,op,policy.end,0,1,false,0);
+    return flow.next==policy.end&&flow.term==1;
+}
+pub fn io_stdout_wasm(out:&Block,file:bool,ready:bool,ok:u64,err:u64)->bool{
+    let end:u64=length(&out);
+    if end<8||file&&ready||ok>1||err>1||ok==err{return false;}
+    if byte(&out,0,end)!=0||byte(&out,1,end)!=97||byte(&out,2,end)!=115||byte(&out,3,end)!=109||byte(&out,4,end)!=1||byte(&out,5,end)!=0||byte(&out,6,end)!=0||byte(&out,7,end)!=0{return false;}
+    let t:Section=section(&out,8,end,1);if t.start==missing()||!io_types(&out,t,file,ready){return false;}
+    let i:Section=section(&out,t.end,end,2);if i.start==missing()||!io_imports(&out,i,file,ready){return false;}
+    let f:Section=section(&out,i.end,end,3);if f.start==missing()||!io_functions(&out,f,ready){return false;}
+    let e:Section=section(&out,f.end,end,7);if e.start==missing()||!io_exports(&out,e,ready){return false;}
+    let c:Section=section(&out,e.end,end,10);
+    return c.start!=missing()&&c.end==end&&io_code(&out,c,file,ready,ok,err);
+}

@@ -273,3 +273,39 @@ pub async fn emit(cap:Output, text:str16)->IoResult {return await primitive(cap,
 fn historical_direct_stdout_shape_no_longer_has_privileged_lowering() {
     assert!(compile(include_str!("../../examples/codes/hello-world-legacy.nk")).is_err());
 }
+
+#[test]
+fn explicit_noncopy_resource_try_is_accepted_by_stage0_effect_path() {
+    let source = r#"
+resource Cap;
+#[noncopy] #[try(Ok, Err)]
+enum Open { Ok(Cap), Err(u64) }
+#[try(Ok,Err)]
+enum Outcome { Ok, Err(u64) }
+#[host(stdout_open)] extern fn grab()->Open;
+fn remaining(offset:u64,total:u64)->u64 {
+    if offset >= total {return 0;}
+    return total-offset;
+}
+#[host(stdout_transfer, remaining)] extern async fn send(out:Cap,text:str16)->Outcome;
+async fn main()->Outcome {let out=grab()?;return await send(out,"Hello, world!\n");}
+"#;
+    let art = compile(source).unwrap();
+    let sink = Sink::default();
+    let (result, _) = execute_with_output(
+        &art,
+        100_000,
+        Some(Box::new(sink.clone())),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    assert_eq!(result, Value::Enum { tag: 0, payload: 0 });
+    assert_eq!(*sink.0.lock().unwrap(), b"Hello, world!\n");
+    for bad in [
+        source.replace("#[noncopy] #[try", "#[noncopy] #[noncopy] #[try"),
+        source.replace("#[noncopy] #[try", "#[copy] #[try"),
+        source.replace("#[try(Ok,Err)]", "#[noncopy] #[try(Ok,Err)]"),
+    ] {
+        assert!(compile(&bad).is_err(), "{bad}");
+    }
+}

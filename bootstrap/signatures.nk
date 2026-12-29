@@ -31,6 +31,7 @@ use bootstrap::syntax::type_parse;
 use bootstrap::module_parser::item;
 use bootstrap::resolve::record_count as symbol_count;
 use bootstrap::resolve::record_field as symbol_field;
+use bootstrap::resolve::lookup;
 use bootstrap::layout::type_lookup;
 use bootstrap::layout::type_kind;
 use bootstrap::layout::type_noncopy;
@@ -188,7 +189,7 @@ fn word_parts(s:&Input,a:u64,b:u64,head:str16,tail:str16)->bool{
     let mid:u64=a+head.byte_len;
     return word(&s,a,mid,head)&&word(&s,mid,b,tail);
 }
-pub fn primitive_async(id:u64)->bool{return (id>=35&&id<=39)||id==46||id==47||id==68;}
+pub fn primitive_async(id:u64)->bool{return (id>=35&&id<=39)||id==46||id==47||id==68||id==71;}
 fn host_id(s:&Input,n:SyntaxNode)->u64{
     let hash:Token=next(&s,n.start);if symbol(&s,hash)!=35{return 0;}
     let lb:Token=next(&s,token_span(hash).end);if symbol(&s,lb)!=91{return 0;}
@@ -196,9 +197,22 @@ fn host_id(s:&Input,n:SyntaxNode)->u64{
     if !word(&s,ap.start,ap.end,"host"){return 0;}
     let lp:Token=next(&s,ap.end);if symbol(&s,lp)!=40{return 0;}
     let arg:Token=next(&s,token_span(lp).end);let p:Span=token_span(arg);
-    let rp:Token=next(&s,p.end);if symbol(&s,rp)!=41{return 0;}
+    let mut io:u64=0;
+    if word(&s,p.start,p.end,"stdout_open"){io=69;}
+    if word(&s,p.start,p.end,"file_create"){io=70;}
+    if word(&s,p.start,p.end,"stdout_transfer"){io=71;}
+    let mut rp:Token=next(&s,p.end);
+    if io==71{
+        if symbol(&s,rp)!=44{return 0;}
+        let policy:Token=next(&s,token_span(rp).end);
+        if !identity(policy){return 0;}
+        rp=next(&s,token_span(policy).end);
+        if symbol(&s,rp)==44{rp=next(&s,token_span(rp).end);}
+    }
+    if symbol(&s,rp)!=41{return 0;}
     let rb:Token=next(&s,token_span(rp).end);if symbol(&s,rb)!=93{return 0;}
     let after:Token=next(&s,token_span(rb).end);if symbol(&s,after)==35{return 0;}
+    if io!=0{if ((n.aux&2)!=0)!=primitive_async(io){return 0;}return io;}
     let mut id:u64=1;
     while id<=68{if word_parts(&s,p.start,p.end,primitive_name_head(id),primitive_name_tail(id)){if ((n.aux&2)!=0)!=primitive_async(id){return 0;}return id;}id=id+1;}
     return 0;
@@ -508,7 +522,90 @@ fn check_scoped_hosts(s:&Input,types:&Block,t:&mut Block)->SignatureResult{
     }
     return ok(count);
 }
+// Ordinary terminal output contracts are a distinct registry group. No
+// authority derives from the name of a std module or nominal declaration.
+// The transfer policy is a real resolved synchronous source callable.
+pub fn io_group(t:&Block)->bool{
+    let mut i:u64=0;
+    while i<record_count(&t){
+        if record_field(&t,i,0)==1{
+            let p:u64=record_field(&t,i,10);
+            if p>=69&&p<=71{return true;}
+        }
+        i=i+1;
+    }
+    return false;
+}
+pub fn io_open_role(types:&Block,ty:u64)->u64{
+    if type_kind(&types,ty)!=4||member_count(&types,ty)!=2||!type_noncopy(&types,ty){return 0;}
+    let a:u64=try_success(&types,ty);let b:u64=try_residual(&types,ty);
+    if a>=2||b>=2||a==b{return 0;}
+    let arow:u64=member_at(&types,ty,a);let brow:u64=member_at(&types,ty,b);
+    let ok:u64=member_type(&types,arow);
+    let err:u64=member_type(&types,brow);
+    if type_kind(&types,ok)!=2||!type_noncopy(&types,ok)||err!=1{return 0;}
+    return ok;
+}
+pub fn io_result_valid(types:&Block,ty:u64)->bool{
+    if type_kind(&types,ty)!=4||member_count(&types,ty)!=2||type_noncopy(&types,ty){return false;}
+    let a:u64=try_success(&types,ty);let b:u64=try_residual(&types,ty);
+    if a>=2||b>=2||a==b{return false;}
+    let arow:u64=member_at(&types,ty,a);let brow:u64=member_at(&types,ty,b);
+    return member_type(&types,arow)==3&&member_type(&types,brow)==1;
+}
+pub fn io_policy(s:&Input,symbols:&Block,t:&Block,id:u64)->u64{
+    if record_field(&t,id,10)!=71{return missing();}
+    let sym:u64=record_field(&t,id,1);let st:u64=symbol_field(&symbols,sym,4);
+    let hash:Token=next(&s,st);let lb:Token=next(&s,token_span(hash).end);
+    let attr:Token=next(&s,token_span(lb).end);let lp:Token=next(&s,token_span(attr).end);
+    let kind:Token=next(&s,token_span(lp).end);let comma:Token=next(&s,token_span(kind).end);
+    let policy:Token=next(&s,token_span(comma).end);let p:Span=token_span(policy);
+    if !identity(policy){return missing();}
+    let resolved:u64=lookup(&s,&symbols,record_field(&t,id,2),p.start,p.end);
+    if resolved==missing(){return missing();}
+    let f:u64=find_callable(&t,resolved);
+    if f==missing()||record_field(&t,f,10)!=0||(record_field(&t,f,6)&2)!=0||record_field(&t,f,7)!=2||record_field(&t,f,5)!=1||!param(&t,f,0,1,0)||!param(&t,f,1,1,0){return missing();}
+    return f;
+}
+fn check_io_hosts(types:&Block,t:&mut Block)->SignatureResult{
+    let mut stdout:u64=missing();let mut file:u64=missing();let mut transfer:u64=missing();
+    let mut role:u64=0;let mut count:u64=0;let mut i:u64=0;
+    while i<record_count(&t){
+        if record_field(&t,i,0)==1{
+            let prim:u64=record_field(&t,i,10);
+            let a:u64=record_field(&t,i,3);let b:u64=record_field(&t,i,4);
+            if prim!=0{
+                if prim==69||prim==70{
+                    if (prim==69&&stdout!=missing())||(prim==70&&file!=missing()){return bad(5,a,b);}
+                    let owned:u64=io_open_role(&types,record_field(&t,i,5));
+                    if owned==0||(role!=0&&role!=owned){return bad(6,a,b);}
+                    role=owned;
+                    let n:u64=record_field(&t,i,7);
+                    if (prim==69&&n!=0)||(prim==70&&(n!=1||!param(&t,i,0,4,0))){return bad(6,a,b);}
+                    if prim==69{stdout=i;}else{file=i;}
+                }else if prim==71{
+                    if transfer!=missing(){return bad(5,a,b);}
+                    transfer=i;
+                }else{return bad(5,a,b);}
+                if !change(&mut t,i,11,count){return bad(7,a,b);}count=count+1;
+            }
+        }
+        i=i+1;
+    }
+    if (stdout==missing()&&file==missing())||transfer==missing()||role==0{return bad(5,0,0);}
+    let a:u64=record_field(&t,transfer,3);let b:u64=record_field(&t,transfer,4);
+    if record_field(&t,transfer,7)!=2||!param(&t,transfer,0,role,0)||!param(&t,transfer,1,4,0)||!io_result_valid(&types,record_field(&t,transfer,5)){return bad(6,a,b);}
+    i=0;
+    while i<record_count(&t){
+        if record_field(&t,i,0)==1&&record_field(&t,i,10)==0{
+            if !change(&mut t,i,11,count){return bad(7,record_field(&t,i,3),record_field(&t,i,4));}count=count+1;
+        }
+        i=i+1;
+    }
+    return ok(count);
+}
 fn check_hosts(s:&Input,types:&Block,t:&mut Block)->SignatureResult{
+    if io_group(&t){return check_io_hosts(&types,&mut t);}
     if scoped_group(&t){return check_scoped_hosts(&s,&types,&mut t);}
     let mut mask:u64=0;let mut inp:u64=0;let mut provider:u64=0;let mut block:u64=0;let mut publication:u64=0;
     let mut pool:u64=0;let mut op:u64=0;let mut pair_role:u64=0;let mut winner:u64=0;let mut completion:u64=0;let mut task:u64=0;let mut ticket:u64=0;let mut acquisition:u64=0;
@@ -591,6 +688,7 @@ fn check_hosts(s:&Input,types:&Block,t:&mut Block)->SignatureResult{
 // Run only on the compiler's complete validated registry from collect.
 // Validated actual opaque role identities, never source type spellings.
 pub fn classify_task_layout(types:&mut Block,t:&Block)->SignatureResult{
+    if io_group(&t){return ok(0);}
     if scoped_group(&t){
         let r:ScopedRoles=scoped_roles(&types,&t);
         if !scoped_distinct(r){return bad(6,0,0);}
@@ -645,7 +743,14 @@ pub fn collect(s:&Input,symbols:&Block,types:&Block,t:&mut Block)->SignatureResu
     if main==missing(){return bad(3,0,0);}
     let h:SignatureResult=check_hosts(&s,&types,&mut t);
     if h.code!=0{return h;}
-    if host_count(&t)>0&&record_field(&t,main,5)!=1{return bad(6,record_field(&t,main,3),record_field(&t,main,4));}
+    if io_group(&t){
+        if (record_field(&t,main,6)&2)==0||!io_result_valid(&types,record_field(&t,main,5)){return bad(6,record_field(&t,main,3),record_field(&t,main,4));}
+        let mut io:u64=0;
+        while io<record_count(&t){
+            if record_field(&t,io,0)==1&&record_field(&t,io,10)==71&&io_policy(&s,&symbols,&t,io)==missing(){return bad(6,record_field(&t,io,3),record_field(&t,io,4));}
+            io=io+1;
+        }
+    }else if host_count(&t)>0&&record_field(&t,main,5)!=1{return bad(6,record_field(&t,main,3),record_field(&t,main,4));}
     let entry_ty:u64=record_field(&t,main,5);
     if contains_owned_product(&types,entry_ty){return bad(6,record_field(&t,main,3),record_field(&t,main,4));}
     if has_owned_product(&types){

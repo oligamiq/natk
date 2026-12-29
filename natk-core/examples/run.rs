@@ -70,7 +70,7 @@ fn main() -> ExitCode {
             "Usage: cargo run -p natk-core --example run -- <source.nk> [--target core-memoryless|wasi-p1|wasi-p2|wasi-p3] [--emit-wasm <file.wasm>] [--file-dir <authorized-directory>] [--optimization-report] [--module <path> <file.nk>]... [--input-file <authorized-file>] [--arena-words <budget>] [--fuel <limit>] [--codrive-test [--codrive-wake left|right]... | --codrive-parent-test [--codrive-parent-event left|right|stop]... | --codrive-deadline-test [--codrive-deadline-wake left|right]...] [--output-file <authorized-new-artifact>]"
         );
         eprintln!(
-            "       cargo run -p natk-core --example run -- --run-wasm <artifact.wasm> [--input-file <authorized-file>] [--arena-words <budget>] [--fuel <limit>] [--codrive-test [--codrive-wake left|right]... | --codrive-parent-test [--codrive-parent-event left|right|stop]... | --codrive-deadline-test [--codrive-deadline-wake left|right]...] [--output-file <authorized-new-artifact>]"
+            "       cargo run -p natk-core --example run -- --run-wasm <artifact.wasm> [--file-dir <authorized-directory>] [--input-file <authorized-file>] [--arena-words <budget>] [--fuel <limit>] [--codrive-test [--codrive-wake left|right]... | --codrive-parent-test [--codrive-parent-event left|right|stop]... | --codrive-deadline-test [--codrive-deadline-wake left|right]...] [--output-file <authorized-new-artifact>]"
         );
         return ExitCode::from(2);
     };
@@ -193,7 +193,7 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             };
             input_file = Some(std::path::PathBuf::from(path));
-        } else if flag == "--file-dir" && !run_wasm && file_dir.is_none() {
+        } else if flag == "--file-dir" && file_dir.is_none() {
             let Some(path) = args.next() else {
                 eprintln!("--file-dir requires explicit directory");
                 return ExitCode::from(2);
@@ -352,6 +352,10 @@ fn main() -> ExitCode {
         || compiled.requires_artifact_output() != output_file.is_some()
     {
         eprintln!("explicit input/storage authorizations must match the artifact");
+        return ExitCode::from(2);
+    }
+    if compiled.is_file_output() != file_dir.is_some() {
+        eprintln!("explicit --file-dir authorization must match the artifact");
         return ExitCode::from(2);
     }
     if compiled.requires_codrive_test()
