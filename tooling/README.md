@@ -96,3 +96,13 @@ navigation, completion, formatting, semantic tokens, local rename, live module
 replacement and explicit artifact proof. `tooling/natk-analysis/tests/analysis.rs`
 checks source positions, transactional edits, actual ownership/type errors,
 shadowing, rename collision rejection and indentation preservation.
+
+## Rust compiler Wasm host tooling
+
+[`natk-compiler-wasm`](natk-compiler-wasm/README.md) exposes the existing
+Rust compiler as an import-free browser compiler library and a standard
+WASI command, independently of the Natk-written memoryless self-host
+compiler. It compiles explicit bounded source bundles, returns owned Wasm
+bytes and typed diagnostics/optimization evidence, and never executes the
+generated program. The separate `wasm-release` Cargo profile builds the
+Rust compiler artifact itself; it is not a Natk output profile.

@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><title>Natk compiler wasm browser test</title><body>
+<pre id="result">pending</pre>
+<script type="module">
+import {runCases} from './runtime-cases.mjs';
+const node=document.querySelector('#result');
+try {
+ const compilerBytes=new Uint8Array(await(await fetch('../compiler.wasm')).arrayBuffer());
+ const result=await runCases(compilerBytes);
+ const worker=new Worker('../web/worker.mjs',{type:'module'});
+ const workerResult=await new Promise((resolve,reject)=>{
+    const deadline=setTimeout(()=>{worker.terminate();reject(Error('worker timeout'));},10000);
+    worker.onerror=e=>{clearTimeout(deadline);worker.terminate();reject(Error(e.message));};
+    worker.onmessage=e=>{clearTimeout(deadline);worker.terminate();resolve(e.data);};
+    worker.postMessage({id:1,compiler:compilerBytes,request:{source:'fn main()->u64{17}'}});
+ });
+ if(workerResult.id!==1||workerResult.error||workerResult.result.metadata.status!=='ok')throw Error('worker compile did not succeed '+JSON.stringify(workerResult));
+ const value=(await WebAssembly.instantiate(await WebAssembly.compile(workerResult.result.artifact))).exports._start();
+ if(value!==17n)throw Error('worker output failed');
+ node.dataset.status='pass';node.textContent=JSON.stringify({...result,workerValue:17});
+}catch(e){node.dataset.status='fail';node.textContent=String(e.stack||e);}
+</script></body></html>

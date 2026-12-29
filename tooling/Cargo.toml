@@ -1,3 +1,11 @@
 [workspace]
 resolver = "3"
-members = ["natk-analysis", "natk-lsp"]
+members = ["natk-analysis", "natk-lsp", "natk-compiler-wasm"]
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

@@ -365,6 +365,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "natk-compiler-wasm"
+version = "0.1.0"
+dependencies = [
+ "natk-core",
+ "serde",
+ "serde_json",
+ "wasmi",
+ "wasmparser 0.254.0",
+]
+
+[[package]]
 name = "natk-core"
 version = "0.1.0"
 dependencies = [

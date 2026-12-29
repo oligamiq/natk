@@ -1,0 +1,16 @@
+[package]
+name = "natk-compiler-wasm"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+natk-core = { path = "../../natk-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+wasmi = { version = "1.1.0", default-features = false, features = ["std"] }
+wasmparser = "0.254.0"
