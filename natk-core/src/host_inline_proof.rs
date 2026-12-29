@@ -235,7 +235,9 @@ mod tests {
         let src = "async fn leaf(x:u64)->u64{return await test::pending_once(x);}
                  async fn main()->u64{let n=await leaf(1);return n+1;}";
         let module = crate::parse(src).unwrap();
-        let (artifact, trace) = try_lower(&module).unwrap().unwrap();
+        let (artifact, trace) = try_lower(&module, crate::BuildProfile::Release)
+            .unwrap()
+            .unwrap();
         crate::verify_artifact(&artifact).unwrap();
         let scope = trace
             .scopes

@@ -262,10 +262,13 @@ fn visible_captures(
                 Vec::new()
             };
             if !lanes.is_empty() {
-                let rematerialize = known
-                    .get(&b.index)
-                    .copied()
-                    .filter(|&value| compatible_constant(b, value));
+                let rematerialize = if body.profile.optimize() {
+                    known.get(&b.index)
+                } else {
+                    None
+                }
+                .copied()
+                .filter(|&value| compatible_constant(b, value));
                 let lanes = if rematerialize.is_some() {
                     Vec::new()
                 } else {
@@ -483,6 +486,7 @@ impl<'src, 'sig> Inline<'src, 'sig> {
         }
         let mut current = std::mem::take(&mut self.body.scopes);
         let mut resumed = Body::new(self.body.signatures, self.body.enums, self.body.result);
+        resumed.profile = self.body.profile;
         resumed.is_async = true;
         resumed.params = 1 + self.widths[stage] as u32;
         let mut restores = Vec::new();
@@ -756,6 +760,7 @@ impl<'src, 'sig> Inline<'src, 'sig> {
 
 pub(super) fn try_lower<'src>(
     module: &crate::Module<'src>,
+    profile: BuildProfile,
 ) -> Option<CResult<(Artifact, InlineTrace<'src>)>> {
     // Leave the existing Ready/tail and direct Pending paths responsible for
     // their prior source subsets. Select only a named let-await plus actual
@@ -820,7 +825,7 @@ pub(super) fn try_lower<'src>(
             }
         }
         let enums = collect_nominal_layouts(module)?;
-        let mut prepared = input_support::prepare(module, &enums)?;
+        let mut prepared = input_support::prepare(module, &enums, profile)?;
         require_type(
             root.body.span,
             result_type(root, &enums, prepared.input_owner)?,
@@ -833,6 +838,7 @@ pub(super) fn try_lower<'src>(
             message: "too many synchronous helpers".into(),
         })?;
         let mut body = Body::new(&prepared.sigs, &enums, Some(ScalarType::U64));
+        body.profile = profile;
         body.is_async = true;
         body.scopes.push(HashMap::new());
         let mut inline = Inline {
@@ -1305,7 +1311,7 @@ mod trace_tests {
              async fn main()->u64{let n:u64=await leaf(chain(1));return n+1;}",
         )
         .unwrap();
-        let (artifact, trace) = try_lower(&module).unwrap().unwrap();
+        let (artifact, trace) = try_lower(&module, BuildProfile::Release).unwrap().unwrap();
         verify_artifact(&artifact).unwrap();
         assert_eq!(trace.helpers, 2);
         let scope = trace
@@ -1389,7 +1395,7 @@ mod trace_tests {
              async fn main()->u64{let n:u64=await leaf(1);return n+1;}",
         )
         .unwrap();
-        let (artifact, mut trace) = try_lower(&module).unwrap().unwrap();
+        let (artifact, mut trace) = try_lower(&module, BuildProfile::Release).unwrap().unwrap();
         verify_artifact(&artifact).unwrap();
         let scope = trace
             .scopes

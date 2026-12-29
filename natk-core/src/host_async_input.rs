@@ -101,6 +101,7 @@ fn input_role(sig: &Signature, enums: &[EnumDef<'_>], span: Span) -> CResult<Sca
 pub(super) fn prepare<'src>(
     module: &crate::Module<'src>,
     enums: &[EnumDef<'src>],
+    profile: BuildProfile,
 ) -> CResult<Prepared<'src>> {
     const PRIMITIVES: [&str; 4] = ["input_open", "input_len", "input_byte", "input_close"];
     let module_span = module
@@ -230,7 +231,7 @@ pub(super) fn prepare<'src>(
             false,
             false,
             false,
-            BuildProfile::Release,
+            profile,
         )?;
         // Pending stage bodies have a separate final-byte verifier. Until
         // helper traces are carried through that verifier, do not silently
@@ -278,7 +279,7 @@ async fn main()->u64{return await test::pending_once(1);}
         )
         .unwrap();
         let enums = collect_nominal_layouts(&module).unwrap();
-        let p = prepare(&module, &enums).unwrap();
+        let p = prepare(&module, &enums, BuildProfile::Release).unwrap();
         assert!(p.input);
         assert_eq!(p.imports.len(), 6);
         assert_eq!(p.functions.len(), 2);
@@ -304,7 +305,10 @@ async fn main()->u64{return await test::pending_once(1);}
         ] {
             let module = crate::parse(source).unwrap();
             let enums = collect_nominal_layouts(&module).unwrap();
-            assert!(prepare(&module, &enums).is_err(), "{source}");
+            assert!(
+                prepare(&module, &enums, BuildProfile::Release).is_err(),
+                "{source}"
+            );
         }
         let module = crate::parse(
             r#"
@@ -318,6 +322,6 @@ resource A; resource B;
         )
         .unwrap();
         let enums = collect_nominal_layouts(&module).unwrap();
-        assert!(prepare(&module, &enums).is_err());
+        assert!(prepare(&module, &enums, BuildProfile::Release).is_err());
     }
 }

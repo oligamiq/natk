@@ -74,7 +74,11 @@ fn rematerialized_live<'src>(
     live: &Live<'src>,
     known: &KnownScalars<'src>,
     enums: &[EnumDef<'src>],
+    profile: BuildProfile,
 ) -> Rematerialized<'src> {
+    if !profile.optimize() {
+        return Vec::new();
+    }
     bindings
         .iter()
         .filter_map(|&(name, binding)| {
@@ -100,7 +104,7 @@ fn capture_lanes<'src>(
         Vec::new()
     } else if body.noncopy(binding.ty) {
         (0..binding.ty.layout().len() as u32).collect()
-    } else if known_scalar(known, name, binding).is_some() {
+    } else if body.profile.optimize() && known_scalar(known, name, binding).is_some() {
         Vec::new()
     } else {
         live.lanes(name, binding.ty, body.enums)
@@ -626,7 +630,7 @@ fn emit_optional_branch<'src>(
             "optional branch contains unsupported reachable Pending",
         );
     }
-    let rematerialized = rematerialized_live(&bindings, &live, known, body.enums);
+    let rematerialized = rematerialized_live(&bindings, &live, known, body.enums, body.profile);
     Ok(OptionalBindings {
         bindings,
         rematerialized,
@@ -948,7 +952,10 @@ pub(super) fn fused_tail_scopes<'src>(module: &crate::Module<'src>) -> Vec<(&'sr
         })
         .collect()
 }
-pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>> {
+pub(super) fn try_lower(
+    module: &crate::Module<'_>,
+    profile: BuildProfile,
+) -> Option<CResult<Artifact>> {
     // Resolve ordinary source functions in an acyclic terminal-await chain.
     // The caller frame is dead at a tail await; only evaluated Copy arguments
     // enter the callee. Reject other definitions rather than ignoring their
@@ -996,6 +1003,24 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
         })
         .collect();
     let mut branch = tail_branch(f);
+    // Specialized conditional routing currently assumes optimization-time
+    // pruning or a bounded optional frame. Do not publish such a release
+    // topology under a debug profile until its physical alternatives are retained.
+    if !profile.optimize()
+        && (branch.is_some()
+            || !optional_assignments.is_empty()
+            || splits.iter().any(|&i| {
+                matches!(
+                    pending_split(&statements[i].value),
+                    Some(PendingSplit::Branch(_))
+                )
+            }))
+    {
+        return Some(Err(unsupported_debug_profile(
+            item_span,
+            "conditional Pending continuation",
+        )));
+    }
     if chain.is_empty()
         && let Some(b) = &mut branch
         && b.selected.is_none()
@@ -1103,9 +1128,10 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
             .transpose()?
             .unwrap_or(ScalarType::Unit);
         require_type(item_span, result, ScalarType::U64)?;
-        let mut prep = input_support::prepare(module, &enums)?;
+        let mut prep = input_support::prepare(module, &enums, profile)?;
         let sigs = &prep.sigs;
         let mut body = Body::new(sigs, &enums, Some(ScalarType::U64));
+        body.profile = profile;
         body.is_async = true;
         let mut known = KnownScalars::new();
         for (caller, callee, prefix, args) in &chain {
@@ -1273,6 +1299,7 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
                 region_live.as_ref().unwrap_or(&live),
                 &known,
                 body.enums,
+                profile,
             );
             let captures: Vec<_> = bindings
                 .iter()
@@ -1327,6 +1354,7 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
             }
             bodies.push(body.finish());
             body = Body::new(sigs, &enums, Some(ScalarType::U64));
+            body.profile = profile;
             body.is_async = true;
             body.params = 1 + widths[stage] as u32;
             // Dead declarations survive for type checking. A complete
@@ -1434,6 +1462,7 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
             widths[stage] = (offset - 1) as u8;
             bodies.push(body.finish());
             let mut terminal = Body::new(sigs, &enums, Some(ScalarType::U64));
+            terminal.profile = profile;
             terminal.is_async = true;
             terminal.params = offset;
             let mut restores = Vec::new();
@@ -1545,6 +1574,7 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
             }
             bodies.push(body.finish());
             let mut terminal = Body::new(sigs, &enums, Some(ScalarType::U64));
+            terminal.profile = profile;
             terminal.params = 1;
             terminal.push(I::LocalGet(0));
             terminal.push(I::Call(1));
@@ -1572,6 +1602,7 @@ pub(super) fn try_lower(module: &crate::Module<'_>) -> Option<CResult<Artifact>>
             }
             bodies.push(body.finish());
             let mut terminal = Body::new(sigs, &enums, Some(ScalarType::U64));
+            terminal.profile = profile;
             terminal.params = 1;
             terminal.push(I::LocalGet(0));
             terminal.push(I::Call(1));

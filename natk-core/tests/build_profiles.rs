@@ -158,3 +158,59 @@ fn ordinary_host_backing_keeps_explicit_authority_in_both_profiles() {
         );
     }
 }
+
+#[test]
+fn sequenced_pending_debug_preserves_live_immutable_value() {
+    let source = "async fn main()->u64{let keep:u64=6*7;let a=await test::pending_once(1);let b=await test::pending_once(a);return keep+b;}";
+    for (profile, lanes) in [(BuildProfile::Release, 0), (BuildProfile::Debug, 2)] {
+        let artifact = compile_with_profile(source, profile).unwrap();
+        verify_artifact(&artifact).unwrap();
+        let (value, report) = natk_core::execute_with_report(&artifact, 100_000).unwrap();
+        assert_eq!(value, Value::U64(43));
+        assert_eq!((report.wakes, report.resumes), (2, 2));
+        assert_eq!(
+            (report.saved_scalar_lanes, report.restored_scalar_lanes),
+            (lanes, lanes)
+        );
+    }
+}
+
+#[test]
+fn inline_pending_debug_preserves_frozen_caller_value() {
+    let source = "async fn wait()->u64{let a=await test::pending_once(1);let b=await test::pending_once(a);return b;}async fn main()->u64{let keep:u64=6*7;let n=await wait();return keep+n;}";
+    for (profile, lanes) in [(BuildProfile::Release, 0), (BuildProfile::Debug, 2)] {
+        let artifact = compile_with_profile(source, profile).unwrap();
+        verify_artifact(&artifact).unwrap();
+        let (value, report) = natk_core::execute_with_report(&artifact, 100_000).unwrap();
+        assert_eq!(value, Value::U64(43));
+        assert_eq!((report.wakes, report.resumes), (2, 2));
+        assert_eq!(
+            (report.saved_scalar_lanes, report.restored_scalar_lanes),
+            (lanes, lanes)
+        );
+    }
+}
+
+#[test]
+fn pending_debug_preserves_traps_and_ownership_validation() {
+    let trapped = "async fn main()->u64{let base:u64=0;let keep:u64=1/base;let n=await test::pending_once(1);return keep+n;}";
+    let owner = "#[noncopy] enum E{Owned(u64)}async fn main()->u64{let e:E=E::Owned(42);let n=await test::pending_once(1);return n;}";
+    for profile in [BuildProfile::Release, BuildProfile::Debug] {
+        let artifact = compile_with_profile(trapped, profile).unwrap();
+        assert!(natk_core::execute_with_report(&artifact, 100_000).is_err());
+        assert!(compile_with_profile(owner, profile).is_err());
+    }
+}
+
+#[test]
+fn pending_debug_checks_actual_optimization_requirements() {
+    let src = "#[expect(async_save,async_restore,no_suspend)] async fn leaf()->u64{let keep:u64=6*7;let n=await test::pending_once(1);return keep+n;}async fn main()->u64{let x=await leaf();return x;}";
+    for profile in [BuildProfile::Release, BuildProfile::Debug] {
+        let artifact = compile_with_profile(src, profile).unwrap();
+        assert_eq!(artifact.optimization_report().len(), 3);
+        for report in artifact.optimization_report() {
+            assert_eq!(report.status, OptimizationStatus::Retained);
+        }
+        assert!(compile_with_profile(&src.replace("expect(", "require("), profile).is_err());
+    }
+}

@@ -4299,7 +4299,7 @@ fn compile_module(
         .flatten()
         .or_else(|| {
             (!codrive_mode && owned_product.is_none())
-                .then(|| host_async::try_lower_inline(&effect_module))
+                .then(|| host_async::try_lower_inline(&effect_module, profile))
                 .flatten()
                 .map(|r| {
                     r.map(|(artifact, trace)| {
@@ -4310,7 +4310,7 @@ fn compile_module(
         })
         .or_else(|| {
             (!codrive_mode && owned_product.is_none())
-                .then(|| host_async::try_lower_slice(&effect_module))
+                .then(|| host_async::try_lower_slice(&effect_module, profile))
                 .flatten()
         })
         .or_else(|| {
@@ -4326,9 +4326,12 @@ fn compile_module(
                 report.specialized_backend = true;
             }
             x.and_then(|artifact| {
-                if artifact.host == HostKind::PendingTest {
-                    // This exact direct interest shares the ordinary expression
-                    // emitter; its actual start argument has a debug policy.
+                if matches!(
+                    artifact.host,
+                    HostKind::PendingTest
+                        | HostKind::PendingSlice { .. }
+                        | HostKind::PendingSequence { .. }
+                ) {
                     Ok(artifact)
                 } else {
                     Err(unsupported_debug_profile(

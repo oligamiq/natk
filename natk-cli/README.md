@@ -199,11 +199,12 @@ compact. It does not relax overflow, bounds, ownership, or effect checks, nor
 grant runtime capabilities. Both modes verify their actual final artifact.
 An explicit required optimization can therefore fail under debug; expectations
 remain warnings. Debug does not currently emit names/DWARF or imply debugger
-breakpoint support. The exact direct Core `pending_once` argument emitter
-also follows the profile (the test host is not exposed by this CLI).
-Other specialized Core async/IO continuation lowering and WASI P1/P2/P3 debug
-artifacts are not yet supported and report an explicit error
-rather than silently compiling release.
+breakpoint support. Direct Core `pending_once`, straight-line sequential and
+named inline Pending emission also follows the profile, keeping real live
+values in debug instead of release rematerialization (the test host is not
+exposed by this CLI). Conditional Pending routing, other specialized Core
+async/IO and WASI P1/P2/P3 debug artifacts are not yet supported and report
+an explicit error rather than silently compiling release.
 
 A local project's `[build] profile = "debug"` (or `"release"`) sets the default.
 CLI profile flags override the project value; conflicting or duplicate flags

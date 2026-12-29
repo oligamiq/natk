@@ -94,8 +94,9 @@ mod pending;
 pub(super) use inline::InlineTrace;
 pub(super) fn try_lower_inline<'src>(
     module: &crate::Module<'src>,
+    profile: BuildProfile,
 ) -> Option<CResult<(Artifact, InlineTrace<'src>)>> {
-    inline::try_lower(module)
+    inline::try_lower(module, profile)
 }
 pub(super) fn verify_inline_trace(
     bytes: &[u8],
@@ -105,8 +106,11 @@ pub(super) fn verify_inline_trace(
 ) -> CResult<Vec<Option<OptimizationEvidence>>> {
     inline::verify_trace(bytes, trace, requests, target)
 }
-pub(super) fn try_lower_slice(module: &crate::Module<'_>) -> Option<CResult<Artifact>> {
-    pending::try_lower(module)
+pub(super) fn try_lower_slice(
+    module: &crate::Module<'_>,
+    profile: BuildProfile,
+) -> Option<CResult<Artifact>> {
+    pending::try_lower(module, profile)
 }
 pub(super) fn fused_tail_scopes<'src>(module: &crate::Module<'src>) -> Vec<(&'src str, Span)> {
     pending::fused_tail_scopes(module)

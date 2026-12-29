@@ -94,3 +94,26 @@ Verification for Tasks A/B, Xubuntu candidate on 56dae0d:
 - Native bootstrap and specialized debug follow-up are still open. No
   full native selfhost suite or newly built CLI Cargo-release executable
   claimed here; parent integration and subsequent profile work coordinated.
+
+### Task D: Core sequential and inline continuation profiles
+
+- [ ] RED: tests in natk-core/tests/build_profiles.rs exercise typed immutable capture across two Pending stages and named inline Pending. Both profiles must execute same value, same wake/resume count; release saves no rematerializable lanes, debug transfers real lanes.
+- [ ] RED: cover typed overflow and nonCopy owner rejection in debug and release; compare actual post-lowering proof report for async_save/async_restore.
+- [ ] GREEN: thread BuildProfile through host_async::{try_lower_inline,try_lower_slice}, host_async_input::prepare, host_pending::try_lower and host_inline::try_lower. Apply to every fresh/resumed Body; keep semantic validation and ownership checks.
+- [ ] Keep mandatory liveness/ABI layout and named-await flattening: restricted scheduler requires these. Disable optional rematerialization and branch selection based on constant prefix in debug. For unsupported static Ready/Pending mixed choices, reject debug rather than misrepresent state topology; extend dynamic optional handling independently.
+- [ ] Validate original and new tests using isolated target jobs=1. Record actual artifact shape, runtime counts and final proof under profile. Commit only scoped tracked changes.
+- [ ] Stdout/WASI template plan: inspect source StdoutPlan evaluator, transfer-policy bytecode/WAT emitter and emitted templates. Policy-only change cannot advertise general debug until effect source control is faithfully retained; implement explicit supported subset and reject the remainder.
+
+### Task E: Native profile dispatch on machine-integrated base a7d6e05 or successor
+
+Source audit: bootstrap/codegen_expr.nk emit_expr_inflight checks typed(), then applies constant replacement for kind 7/8/9 even when ordinary=false; emit_expr_raw currently substitutes binding_constant after owner use; therefore ordinary=false is not a debug mode. The ordinary flag also controls checked-trap marker origins and must remain unchanged. bootstrap/codegen_body.nk emit_function_result_proofs and emit_function_result each derive ordinary from pure_callable_registry; both must receive explicit output policy. bootstrap/artifact_verify.nk compact_pure strips unreachable functions and interns type rows; compact_index depends on 6-word map rows. bootstrap/bundle_codegen.nk compile_prepared_with_proofs_and_diagnostics uses the resulting map for physical proof verification.
+
+- [ ] RED native pure fixture: identical source as Rust proof (dead helper, answer 20+22, constant true branch with unreachable division by zero); debug has three functions, call/if/add; release one const42. Both native outputs validate and execute42. No Cargo build profile substitution.
+- [ ] Introduce explicit Copy EmissionPolicy { ordinary:bool, optimize:bool }; preserve existing exported entry wrappers as release; new profile-aware native compile API passes policy to ordinary emit_function_result[_proofs], emit_block, emit_stmt, emit_span_inflight and emit_expr_inflight recursively. No new implicit host primitive or caller-owned memory.
+- [ ] Separate emission predicates from owner facts: guard replacement of typed constants and pruned instruction ranges, never suppress typed(), use_value, must-settle, no_live_owned or check marker emission. Keep machine/finite quotient guard owned by integration lane.
+- [ ] Add artifact_verify identity mapping using already validated pure type/body table scan (six-word map, final function ordinal i+1, final type ordinal i); no deletion/rewriting. Pass same map into proof and diagnostics, inspect actual byte body ranges under debug. Both modes independently validate actual final Wasm.
+- [ ] RED hard require-eliminated(computation) retained debug must fail, release passes; caller diagnostics show retained advisory. Verify real checked underflow/overflow traps, dead invalid body and ownership error same across profiles.
+- [ ] Preserve explicit old runtime/native ABI; select profile through agreed native compiler API or separate profile-specific driver, not new unratified primitive or global default. Unsupported target/subset must fail before artifact publication.
+- [ ] Run native selfhost fixed-point and Rust/native cross-profile shape tests on integration-approved base; do not use this isolated Rust candidate to edit the native machine lane.
+
+Task D evidence: RED tests failed on the previous bb32a158 explicit unsupported diagnostic (PID 3286939). Focused GREEN 10 tests (3288468). Expanded regression PID 3291090 verified 76 lib + 1 grouping + 6 inline fields + 7 pending fields + 6 rematerialization + 12 profile tests, all 108 passed, with actual debug lane traffic 2 versus release 0, two real wakes/resumes and result43. Trap/ownership and retained require/expect assertions passed. Clippy -D warnings PID 3293792 exit0 and fmt/diff checks clean. Conditional pending profile, stdout/WASI and native remain explicitly unfinished.

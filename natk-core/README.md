@@ -4407,11 +4407,13 @@ in debug, and retained/unknown expectations are reported honestly. No guest
 allocation, implicit capability, debug runtime, names or DWARF section is
 introduced. Debug can use more instructions/fuel than release.
 
-The exact direct `pending_once` Core lowering also accepts debug: the real
-ordinary argument evaluation obeys the selected profile, while its validated
-begin/resume contract remains unchanged. Broader specialized async/Co-Drive
-continuation and stdout/file lowerers cannot yet supply equivalent distinct
-debug emission; they explicitly reject debug. Native bootstrapped compiler
+Direct `pending_once`, sequential straight-line Pending continuations and
+named inline Pending continuations accept debug. Actual synchronous helper
+and stage code follows the selected profile. Debug transfers demanded typed
+immutable values instead of release-only rematerialization. Mandatory
+liveness, bounded ABI, owner checks and named-await frame fusion remain in
+both modes. Conditional Pending routing, specialized Co-Drive and stdout/file
+lowerers still reject unsupported debug emission. Native bootstrapped compiler
 and WASI command backends have no debug profile implementation yet. See
 `docs/superpowers/plans/2026-12-29-natk-output-build-profiles.md` for the explicit
 native integration path and proof requirements.
