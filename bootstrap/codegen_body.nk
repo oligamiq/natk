@@ -592,7 +592,8 @@ pub fn serialize_body_range(decls:&Block,code:&Block,out:&mut Block,begin_decl:u
 // actual argument. The effect planner supplies exact source spans; this pass
 // still performs normal expression/type/owner checks. No locals survive the
 // terminal suspension, and there is no guest continuation storage.
-pub fn emit_terminal_pending(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,owner:u64,terminal:u64,arg_start:u64,arg_end:u64,test_start:u64,test_end:u64)->CheckResult{
+pub fn emit_terminal_pending(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,owner:u64,terminal:u64,arg_start:u64,arg_end:u64,test_start:u64,test_end:u64,optimize:bool)->CheckResult{
+    let policy:EmissionPolicy=emission_policy(false,optimize);
     let started:OwnerResult=reset_snapshots(&mut states);if started.code!=0{return owner_error(started);}
     let start:u64=sig_field(&sigs,owner,8);let end:u64=sig_field(&sigs,owner,9);
     let begin_decl:u64=length(&decls);let begin_code:u64=length(&code);
@@ -612,7 +613,7 @@ pub fn emit_terminal_pending(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,l
             Parsed::Ok(n)=>{
                 if n.kind!=31&&n.kind!=32&&n.kind!=33{return bad(2,n.start,n.end);}
                 if n.end<=pos||n.end>terminal{return bad(1,pos,terminal);}
-                let r:CheckResult=emit_stmt(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,0,begin_decl,n,1,0,missing(),false);
+                let r:CheckResult=emit_stmt_profile(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,0,begin_decl,n,1,0,missing(),policy);
                 if r.code!=0{return r;}
                 if r.value!=0{return bad(2,n.start,n.end);}
                 pos=n.end;
@@ -623,7 +624,7 @@ pub fn emit_terminal_pending(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,l
     if find_local(&s,&locals,test_start,test_end)!=missing(){return bad(2,test_start,test_end);}
     let actual:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&locals,owner,arg_start,arg_end,1);
     if actual.code!=0{return actual;}
-    if !emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,0,begin_decl,arg_start,arg_end,1,false){return bad(101,arg_start,arg_end);}
+    if !emit_span_profile(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,0,begin_decl,arg_start,arg_end,1,policy){return bad(101,arg_start,arg_end);}
     let remaining:OwnerResult=no_live_owned(&locals);if remaining.code!=0{return owner_error(remaining);}
     let cleared:OwnerResult=reset(&mut locals);if cleared.code!=0{return owner_error(cleared);}
     // The only host call in this source region starts exactly one interest.

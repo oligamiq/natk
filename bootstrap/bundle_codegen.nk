@@ -735,11 +735,11 @@ fn emit_named_pending(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&
     if !pending_test_wasm(&out){return 104;}
     return 0;
 }
-fn emit_pending(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,plan:PendingPlan)->u64{
+fn emit_pending(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,plan:PendingPlan,optimize:bool)->u64{
     if !emit_pending_header(&mut out,false,0,0){return 102;}
     let bodies:u64=begin_section(&mut out,10);
     if bodies==missing()||!uleb(&mut out,2){return 102;}
-    let emitted:CheckResult=emit_terminal_pending(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,plan.owner,plan.terminal,plan.arg_start,plan.arg_end,plan.test_start,plan.test_end);
+    let emitted:CheckResult=emit_terminal_pending(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,plan.owner,plan.terminal,plan.arg_start,plan.arg_end,plan.test_start,plan.test_end,optimize);
     if emitted.code!=0{return pack_status(200+emitted.code,emitted.start,emitted.end);}
     // The only resumed work is consuming the real host's generation token.
     // No source local is live after this terminal await.
@@ -1065,6 +1065,14 @@ fn debug_ordinary(sigs:&Block,target:u64)->bool{
     }
     return true;
 }
+// Debug supports only ordinary Core and the exact terminal, single
+// host interest planner. Other effects must not silently use release policy.
+fn debug_output_supported(s:&Input,symbols:&Block,sigs:&Block,target:u64)->bool{
+    if debug_ordinary(&sigs,target){return true;}
+    if target!=0||host_count(&sigs)!=0||callable_count(&sigs)!=1{return false;}
+    let p:PendingPlan=pending_plan(&s,&symbols,&sigs);
+    return p.code==1;
+}
 pub fn prepare_bundle(s:&Input,symbols:&mut Block,layout:&mut Block,sigs:&mut Block)->Prepared{
     if length(&symbols)!=0||length(&layout)!=0||length(&sigs)!=0{return preparation(100,0);}
     let r:Resolution=build(&s,&mut symbols);
@@ -1074,7 +1082,7 @@ pub fn prepare_bundle(s:&Input,symbols:&mut Block,layout:&mut Block,sigs:&mut Bl
     let sig:SignatureResult=collect(&s,&symbols,&layout,&mut sigs);
     if sig.code!=0{return preparation(pack_status(150+sig.code,sig.start,sig.end),0);}
     let target:u64=request_target(&s,&symbols);
-    if target>3||(target!=0&&!io_group(&sigs))||(!request_optimize(&s,&symbols)&&!debug_ordinary(&sigs,target)){return preparation(108,0);}
+    if target>3||(target!=0&&!io_group(&sigs))||(!request_optimize(&s,&symbols)&&!debug_output_supported(&s,&symbols,&sigs,target)){return preparation(108,0);}
     let tasks:SignatureResult=classify_task_layout(&mut layout,&sigs);
     if tasks.code!=0{return preparation(pack_status(150+tasks.code,tasks.start,tasks.end),0);}
     let warnings:CheckResult=warning_catalog(&s,&symbols,&sigs);
@@ -1294,7 +1302,7 @@ fn compile_prepared_inner(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,loca
     if length(&symbols)==0||length(&sigs)==0||length(&locals)!=0||length(&states)!=0||length(&decls)!=0||length(&code)!=0||length(&out)!=0{return compiled(100,false);}
     let target:u64=request_target(&s,&symbols);
     let optimize:bool=request_optimize(&s,&symbols);
-    if target>3||(!optimize&&!debug_ordinary(&sigs,target)){return compiled(108,false);}
+    if target>3||(!optimize&&!debug_output_supported(&s,&symbols,&sigs,target)){return compiled(108,false);}
     if io_group(&sigs){
         let plan:IoPlan=io_plan(&s,&symbols,&layout,&sigs);
         if plan.status!=0{return compiled(plan.status,false);}
@@ -1336,7 +1344,7 @@ fn compile_prepared_inner(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,loca
         if required.code!=0{return compiled(pack_status(107,required.start,required.end),false);}
         let mut emitted:u64=0;
         if plan.code==1{
-            emitted=emit_pending(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,plan);
+            emitted=emit_pending(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,plan,optimize);
         }else if plan.code>=4&&plan.code<=6{
             emitted=emit_sequence(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,plan.owner,1);
         }else{

@@ -433,7 +433,7 @@ fn native_debug_unimplemented_target_and_effect_publish_no_artifact() {
         ("@wasi-p3-debug", "fn main()->u64{return 42;}"),
         (
             "@core-debug",
-            "async fn main()->u64{return await test::pending_once(42);}",
+            "async fn main()->u64{let n=await test::pending_once(42);return n;}",
         ),
     ] {
         let (s, b) = native_profile_request(&c, marker, source);
@@ -527,5 +527,105 @@ fn native_debug_finite_and_state_preserve_priority_errors_and_real_transition() 
             native_profile_request(&c, marker, "fn main()->u64{return match 7{7=>1/0,_=>42};}");
         assert_eq!(s, Value::U64(0));
         assert!(run(&b.unwrap()).is_err());
+    }
+}
+
+#[test]
+fn native_debug_terminal_interest_preserves_actual_computation_and_protocol() {
+    use natk_core::{execute_with_report, load_bootstrap_artifact};
+    use wasmparser::{Operator, Parser, Payload};
+    let c = compiler();
+    let source = "async fn main()->u64{return await test::pending_once(20+22);}";
+    for marker in ["@core-release", "@core-debug"] {
+        let (status, bytes) = native_profile_request(&c, marker, source);
+        assert_eq!(status, Value::U64(0), "{marker}");
+        let bytes = bytes.unwrap();
+        wasmparser::Validator::new().validate_all(&bytes).unwrap();
+        let mut additions = 0;
+        let mut calls = Vec::new();
+        for payload in Parser::new(0).parse_all(&bytes) {
+            match payload.unwrap() {
+                Payload::CodeSectionEntry(body) => {
+                    for op in body.get_operators_reader().unwrap() {
+                        match op.unwrap() {
+                            Operator::I64Add => additions += 1,
+                            Operator::Call { function_index } => calls.push(function_index),
+                            _ => {}
+                        }
+                    }
+                }
+                Payload::MemorySection(_)
+                | Payload::GlobalSection(_)
+                | Payload::TableSection(_)
+                | Payload::DataSection(_) => panic!("hidden guest backing"),
+                _ => {}
+            }
+        }
+        assert_eq!(additions > 0, marker == "@core-debug");
+        assert_eq!(calls, [0, 1]);
+        let (v, report) =
+            execute_with_report(&load_bootstrap_artifact(bytes).unwrap(), 100_000).unwrap();
+        assert_eq!(v, Value::U64(42));
+        assert_eq!(
+            (report.pending, report.registrations, report.resumes),
+            (1, 1, 1)
+        );
+        assert_eq!(
+            (report.saved_scalar_lanes, report.restored_scalar_lanes),
+            (0, 0)
+        );
+        let (status, bytes) =
+            native_profile_request(&c, marker, &format!("#[require(no_suspend)]{source}"));
+        assert_ne!(status, Value::U64(0));
+        assert!(bytes.is_none());
+    }
+}
+
+#[test]
+fn native_debug_terminal_interest_retains_branch_and_rejects_invalid_owners() {
+    use natk_core::{execute_with_report, load_bootstrap_artifact};
+    use wasmparser::{Operator, Parser, Payload};
+    let c = compiler();
+    let source =
+        "async fn main()->u64{let b:bool=false&&true;return await test::pending_once(42);}";
+    for marker in ["@core-release", "@core-debug"] {
+        let (status, bytes) = native_profile_request(&c, marker, source);
+        assert_eq!(status, Value::U64(0));
+        let bytes = bytes.unwrap();
+        let mut branches = 0;
+        for payload in Parser::new(0).parse_all(&bytes) {
+            if let Payload::CodeSectionEntry(body) = payload.unwrap() {
+                for op in body.get_operators_reader().unwrap() {
+                    if matches!(op.unwrap(), Operator::If { .. }) {
+                        branches += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(branches > 0, marker == "@core-debug");
+        let (v, report) =
+            execute_with_report(&load_bootstrap_artifact(bytes).unwrap(), 100_000).unwrap();
+        assert_eq!(v, Value::U64(42));
+        assert_eq!(
+            (report.pending, report.registrations, report.resumes),
+            (1, 1, 1)
+        );
+        let trap = "async fn main()->u64{return await test::pending_once(18446744073709551615+1);}";
+        let (status, bytes) = native_profile_request(&c, marker, trap);
+        assert_eq!(status, Value::U64(0));
+        assert!(
+            execute_with_report(&load_bootstrap_artifact(bytes.unwrap()).unwrap(), 100_000)
+                .is_err()
+        );
+        for invalid in [
+            "async fn main()->u64{let test:u64=3;return await test::pending_once(42);}",
+            "#[noncopy] enum E{V(u64)}async fn main()->u64{let e:E=E::V(1);return await test::pending_once(42);}",
+            "async fn main()->u64{return await test::pending_once(true);}",
+            "async fn main()->u64{let b:bool=false&&(unknown>0);return await test::pending_once(42);}",
+        ] {
+            let (status, bytes) = native_profile_request(&c, marker, invalid);
+            assert_ne!(status, Value::U64(0), "{invalid}");
+            assert!(bytes.is_none());
+        }
     }
 }
