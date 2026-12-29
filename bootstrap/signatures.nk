@@ -123,11 +123,11 @@ pub fn primitive_name_head(id:u64)->str16{
     if id==29{return "test_pair_";}if id==30{return "test_op_release";}
     if id==31{return "test_pair_";}if id==32{return "pair_stop";}if id==33{return "test_op_terminal";}
     if id==34{return "pair_wait";}if id==35{return "pair_wait_async";}if id==36{return "pair_wait_parent";}if id==37{return "pair_wait_";}if id==38{return "op_wait_async";}if id==39{return "task_wait_join_";}
-    if id==40{return "task_spawn";}if id==41{return "task_request_";}if id==42{return "task_prepare_";}if id==43{return "task_prepare_";}if id==44{return "task_take_join";}if id==45{return "task_test_create";}return "";
+    if id==40{return "task_spawn";}if id==41{return "task_request_";}if id==42{return "task_prepare_";}if id==43{return "task_prepare_";}if id==44{return "task_take_join";}if id==45{return "task_test_create";}if id==46{return "task_wait_join_";}return "";
 }
 pub fn primitive_name_tail(id:u64)->str16{
     if id==22{return "completion";}if id==23{return "loser";}
-    if id==29{return "release";}if id==31{return "terminal";}if id==36{return "_async";}if id==37{return "deadline_async";}if id==39{return "async";}if id==41{return "cancel";}if id==42{return "join";}if id==43{return "cancel_join";}if id==45{return "_failure";}return "";
+    if id==29{return "release";}if id==31{return "terminal";}if id==36{return "_async";}if id==37{return "deadline_async";}if id==39{return "async";}if id==41{return "cancel";}if id==42{return "join";}if id==43{return "cancel_join";}if id==45{return "_failure";}if id==46{return "parent_async";}return "";
 }
 pub fn primitive_abi_head(id:u64)->str16{
     if (id>=16&&id<=34)||(id>=40&&id<=45){return "natk.codrive.";}
@@ -142,7 +142,7 @@ fn word_parts(s:&Input,a:u64,b:u64,head:str16,tail:str16)->bool{
     let mid:u64=a+head.byte_len;
     return word(&s,a,mid,head)&&word(&s,mid,b,tail);
 }
-pub fn primitive_async(id:u64)->bool{return id>=35&&id<=39;}
+pub fn primitive_async(id:u64)->bool{return (id>=35&&id<=39)||id==46;}
 fn host_id(s:&Input,n:SyntaxNode)->u64{
     let hash:Token=next(&s,n.start);if symbol(&s,hash)!=35{return 0;}
     let lb:Token=next(&s,token_span(hash).end);if symbol(&s,lb)!=91{return 0;}
@@ -154,7 +154,7 @@ fn host_id(s:&Input,n:SyntaxNode)->u64{
     let rb:Token=next(&s,token_span(rp).end);if symbol(&s,rb)!=93{return 0;}
     let after:Token=next(&s,token_span(rb).end);if symbol(&s,after)==35{return 0;}
     let mut id:u64=1;
-    while id<=45{if word_parts(&s,p.start,p.end,primitive_name_head(id),primitive_name_tail(id)){if ((n.aux&2)!=0)!=primitive_async(id){return 0;}return id;}id=id+1;}
+    while id<=46{if word_parts(&s,p.start,p.end,primitive_name_head(id),primitive_name_tail(id)){if ((n.aux&2)!=0)!=primitive_async(id){return 0;}return id;}id=id+1;}
     return 0;
 }
 fn ty_at(s:&Input,types:&Block,scope:u64,at:u64,limit:u64,reference:bool)->ParsedType{
@@ -321,6 +321,11 @@ fn task_exit_shape(s:&Input,types:&Block,ty:u64)->bool{
     let a:u64=member_at(&types,ty,0);let b:u64=member_at(&types,ty,1);let c:u64=member_at(&types,ty,2);
     return member_word(&s,&types,a,"Completed")&&member_word(&s,&types,b,"Cancelled")&&member_word(&s,&types,c,"HostFailure");
 }
+fn task_parent_shape(s:&Input,types:&Block,ty:u64,ticket:u64)->bool{
+    if !pair(&types,ty,ticket,ticket,true)||try_success(&types,ty)!=missing()||try_residual(&types,ty)!=missing(){return false;}
+    let a:u64=member_at(&types,ty,0);let b:u64=member_at(&types,ty,1);
+    return member_word(&s,&types,a,"Observed")&&member_word(&s,&types,b,"ParentStopped");
+}
 fn task_valid(s:&Input,types:&Block,t:&Block,id:u64,pool:u64,op:u64,task:u64,ticket:u64,acquisition:u64,completion:u64)->bool{
     let prim:u64=record_field(&t,id,10);let r:u64=record_field(&t,id,5);let count:u64=record_field(&t,id,7);
     if prim==39{return count==1&&param(&t,id,0,ticket,0)&&r==ticket;}
@@ -329,6 +334,7 @@ fn task_valid(s:&Input,types:&Block,t:&Block,id:u64,pool:u64,op:u64,task:u64,tic
     if prim==42||prim==43{return count==1&&param(&t,id,0,task,0)&&r==ticket;}
     if prim==44{return count==1&&param(&t,id,0,ticket,0)&&r!=completion&&task_exit_shape(&s,&types,r);}
     if prim==45{return count==1&&param(&t,id,0,pool,2)&&r==acquisition;}
+    if prim==46{return count==1&&param(&t,id,0,ticket,0)&&task_parent_shape(&s,&types,r,ticket);}
     return false;
 }
 fn check_hosts(s:&Input,types:&Block,t:&mut Block)->SignatureResult{
@@ -340,7 +346,7 @@ fn check_hosts(s:&Input,types:&Block,t:&mut Block)->SignatureResult{
             let prim:u64=record_field(&t,i,10);
             if prim!=0{
                 let a:u64=record_field(&t,i,3);let b:u64=record_field(&t,i,4);
-                if prim>45{return bad(5,a,b);}
+                if prim>46{return bad(5,a,b);}
                 let bit:u64=1<<(prim-1);
                 if (mask&bit)!=0{return bad(5,a,b);}
                 mask=mask|bit;
@@ -377,10 +383,11 @@ fn check_hosts(s:&Input,types:&Block,t:&mut Block)->SignatureResult{
     if codrive{
         // IDs 16..33 all required; optional synchronous pair_wait at 34.
         // Never mix the actual test capability with any previous backing.
-        let async_modes:u64=(mask>>34)&31;let task_mask:u64=(mask>>39)&63;
-        if (mask&32767)!=0||((mask>>15)&262143)!=262143||(async_modes!=0&&async_modes!=1&&async_modes!=2&&async_modes!=4&&async_modes!=8&&async_modes!=16){return bad(5,0,0);}
-        if (async_modes==16&&task_mask!=63)||(async_modes!=16&&task_mask!=0){return bad(5,0,0);}
-        if async_modes==16&&(task==0||ticket==0||task==ticket||task==pool||task==op||task==pair_role||task==winner||ticket==pool||ticket==op||ticket==pair_role||ticket==winner){return bad(6,0,0);}
+        let async_modes:u64=((mask>>34)&31)|(((mask>>45)&1)<<5);let task_mask:u64=(mask>>39)&63;
+        let task_mode:bool=async_modes==16||async_modes==32;
+        if (mask&32767)!=0||((mask>>15)&262143)!=262143||(async_modes!=0&&async_modes!=1&&async_modes!=2&&async_modes!=4&&async_modes!=8&&async_modes!=16&&async_modes!=32){return bad(5,0,0);}
+        if (task_mode&&task_mask!=63)||(!task_mode&&task_mask!=0){return bad(5,0,0);}
+        if task_mode&&(task==0||ticket==0||task==ticket||task==pool||task==op||task==pair_role||task==winner||ticket==pool||ticket==op||ticket==pair_role||ticket==winner){return bad(6,0,0);}
         if pool==0||op==0||pair_role==0||winner==0||completion==0{return bad(6,0,0);}
         if pool==op||pool==pair_role||pool==winner||op==pair_role||op==winner||pair_role==winner{return bad(6,0,0);}
     }

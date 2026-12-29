@@ -130,9 +130,9 @@ fn emit_name_parts(out:&mut Block,head:str16,tail:str16)->bool{
     while i<tail.byte_len{if !byte(&mut out,tail[i]){return false;}i=i+1;}
     return true;
 }
-fn emit_protected_graph_name(out:&mut Block,mid:str16)->bool{
+fn emit_protected_graph_name(out:&mut Block,mid:str16)->bool{return emit_graph_name_tail(&mut out,mid,"graph.v1");}
+fn emit_graph_name_tail(out:&mut Block,mid:str16,tail:str16)->bool{
     let head:str16="natk.codrive.";
-    let tail:str16="graph.v1";
     if !uleb(&mut out,head.byte_len+mid.byte_len+tail.byte_len){return false;}
     let mut i:u64=0;while i<head.byte_len{if !byte(&mut out,head[i]){return false;}i=i+1;}
     i=0;while i<mid.byte_len{if !byte(&mut out,mid[i]){return false;}i=i+1;}
@@ -299,9 +299,9 @@ fn emit_header_mode(s:&Input,layout:&Block,sigs:&Block,out:&mut Block,graph:bool
     let mut extra:u64=0;if graph{extra=1;}
     let authority:u64=codrive_graph_authority(&sigs);
     let mode:u64=record_field(&sigs,authority,10);
-    let protected:bool=graph&&(mode==36||mode==37);
+    let protected:bool=graph&&(mode==36||mode==37||mode==46);
     let deadline:bool=graph&&mode==37;
-    let singular:bool=graph&&(mode==38||mode==39);
+    let singular:bool=graph&&(mode==38||mode==39||mode==46);
     if (protected||singular)&&(wrapper!=missing()||shared){return false;}
     if shared{if !graph||wrapper==missing(){return false;}extra=2;}
     let count:u64=callable_count(&sigs);
@@ -362,7 +362,8 @@ fn emit_header_mode(s:&Input,layout:&Block,sigs:&Block,out:&mut Block,graph:bool
                 let primitive:u64=record_field(&sigs,i,10);
                 if primitive!=0{
                     if graph&&primitive_async(primitive){
-                        if primitive==39{if !emit_protected_graph_name(&mut out,"task.test."){return false;}}
+                        if primitive==46{if !emit_graph_name_tail(&mut out,"task.test.","parent_graph.v1"){return false;}}
+                        else if primitive==39{if !emit_protected_graph_name(&mut out,"task.test."){return false;}}
                         else if primitive==38{if !emit_name_parts(&mut out,"natk.codrive.","test.op_graph.v1"){return false;}}
                         else if primitive==37{if !emit_protected_graph_name(&mut out,"test.deadline_"){return false;}}
                         else if primitive==36{if !emit_protected_graph_name(&mut out,"test.parent_"){return false;}}
@@ -1608,7 +1609,8 @@ fn emit_codrive_graph(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&
     if graph.wrapper!=missing()&&length(&states)==4{return emit_codrive_nominal_two(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,owner,authority,graph);}
     let last_decl:u64=length(&decls);let last_code:u64=length(&code);
     let static_ready:bool=graph.end!=0;
-    if static_ready&&record_field(&sigs,authority,10)==39{return 102;}
+    let authority_kind:u64=record_field(&sigs,authority,10);
+    if static_ready&&(authority_kind==39||authority_kind==46){return 102;}
     // The nominal match preparation always source-checks its complete
     // shared caller suffix, even when a strict earlier root terminal guard
     // removes that suffix and every graph stage from the physical artifact.

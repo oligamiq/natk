@@ -3975,3 +3975,31 @@ second/named/static-all-dead boundaries reject. Shared ordinary thin
 profile executes and mixed authority rejects; legacy task source
 regression passes. Generalized all-child scope and native counterpart
 are separate.
+
+### Actual native typed protected singleton Task outcome (R47d)
+
+Native selfhost accepts the actual shared ordinary test-task roles and
+separate protected authority ID46, not sync40..45 or Pair. Exact
+by-value Ticket -> actual nonCopy two-tag TaskParentWaitU64, complete
+structural owner capture, explicit source takes after real protected
+driver acknowledgement. Native final independent verifier checks
+separate full six-task capability, exact one marker/return, appended
+actual reason and first four reconstruction instructions; valid-Core
+wrong reason mutation rejected. Actual native Stop1109/Release51/
+preconfirmed51/failure209, actual parent stop/ack and explicit reap,
+local explicit/lazy109 vs actual accepted parent1109, one actual stop.
+A second independently parked Op99 is captured as complete three-lane
+nested owner, remains unaffected by the singleton external parent,
+then source explicitly observes/releases/reaps (1208; two workers/
+reaps, only one child stop, one protected resume). Actual final proof
+rows, hard retained and owner212 negatives, shared thin ordinary mode
+works and mixed/wrong roles/named/extra/static task graph rejects.
+
+This is bounded concrete TaskHandleU64/JoinTicket and singleton
+protected semantics with actual Stage0 and native source execution.
+It is not the full language specification: generic TaskHandle<T>,
+arbitrary multi-edge/named graph topology, generalized per-frame
+all-child protected drain/transfer, general Drop/closure lifetimes,
+provider/domain and production WASI integration are still separate.
+The native bootstrap fixed point is a compiler subset property, not a
+claim that all valid language programs self-compile.

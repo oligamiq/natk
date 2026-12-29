@@ -946,10 +946,10 @@ fn codrive_name_parts(b:&Block,p:u64,limit:u64,head:str16,tail:str16)->u64{
     while j<tail.byte_len{if byte(&b,d.next+i+j,limit)!=tail[j]{return missing();}j=j+1;}
     return d.next+d.value;
 }
-fn protected_graph_name(b:&Block,p:u64,limit:u64,mid:str16)->u64{
+fn protected_graph_name(b:&Block,p:u64,limit:u64,mid:str16)->u64{return protected_graph_name_tail(&b,p,limit,mid,"graph.v1");}
+fn protected_graph_name_tail(b:&Block,p:u64,limit:u64,mid:str16,tail:str16)->u64{
     let d:Decoded=u32_leb(&b,p,limit);
     let head:str16="natk.codrive.";
-    let tail:str16="graph.v1";
     if d.next==missing()||d.next>limit||d.value!=head.byte_len+mid.byte_len+tail.byte_len||d.value>limit-d.next{return missing();}
     let mut i:u64=0;while i<head.byte_len{if byte(&b,d.next+i,limit)!=head[i]{return missing();}i=i+1;}
     let mut j:u64=0;while j<mid.byte_len{if byte(&b,d.next+i+j,limit)!=mid[j]{return missing();}j=j+1;}
@@ -1132,6 +1132,7 @@ fn graph_imports(b:&Block,t:Section,sec:Section)->GraphImports{
         // as ordinary graph, but no appended reason and no Pair authority.
         if graph_end==missing(){graph_end=codrive_name_parts(&b,p,sec.end,"natk.codrive.","test.op_graph.v1");}
         if graph_end==missing(){graph_end=protected_graph_name(&b,p,sec.end,"task.test.");if graph_end!=missing(){task_graph=true;}}
+        if graph_end==missing(){graph_end=protected_graph_name_tail(&b,p,sec.end,"task.test.","parent_graph.v1");if graph_end!=missing(){task_graph=true;protected=true;}}
         if graph_end==missing(){
             graph_end=protected_graph_name(&b,p,sec.end,"test.parent_");protected=graph_end!=missing();
         }
@@ -1217,7 +1218,7 @@ fn graph_code(b:&Block,sec:Section,imp:GraphImports,exp:GraphExports,defined:u64
         let end:u64=size.next+size.value;
         let mut op_at:u64=body_declarations(&b,size.next,end);
         if op_at==missing(){return false;}
-        // Native protected resume reconstructs tag and exact pair in the
+        // Native protected resume reconstructs tag and exact owner in the
         // first two fresh locals; do not accidentally count reason as capture.
         if body_index==exp.resume&&(imp.shape&(1<<24))!=0{
             let reason:u64=1+(imp.shape&255);

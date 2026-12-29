@@ -711,3 +711,29 @@ problem, not license to force extra frame/yield; design separate.
   proof bytes and invalid roles/extra/dead source negatives. Independent
   actual audit, strict workspace Clippy scanner-only style fix.
 - [x] Independent actual review/full regression/exact native fixedpoint/push.
+
+### R47d actual native typed protected singleton Task outcome
+
+- [x] Actual RED3 native source/runtime/verifier positives fail, source
+  invalid role/ownership negative group passes.
+- [x] Exact distinct validated ID46 and owned two-tag result, complete
+  typed owner capture, actual physical reason and explicit source reap,
+  strict independent final native graph namespace/schema/reconstruction.
+- [x] Actual GREEN4 Stop1109/Release51/cold51/failure209, local109 vs
+  actual external1109 one stop/reap; independent separately parked
+  Op99 full nested frame and explicit source reap1208, two workers/
+  reaps but one protected child stop. Exact proof/owner212 and valid-Core
+  wrong reason mutation, exclusive ordinary/protected source. Independent
+  actual audit and strict focused Clippy clean.
+- [x] Independent actual review/full regression/exact native fixedpoint/push.
+
+### Post-R47 bounded status
+
+The R42–44 native Pair parent/deadline/sequential/alternative/fair and
+R45–47 singular Op, structural task obligations, concrete opaque task
+join and protected singleton actual host/source slices are bounded.
+Generalized TaskHandle<T>, whole-frame all-child parent scope/drain,
+general nonCopy Drop/closure/provider semantics, arbitrary graph/named
+call continuations, production WASI async I/O, and native/Stage0 parity
+outside these exact source profiles are not complete. Exact compiler
+bootstrap fixed point does not establish those broader features.
