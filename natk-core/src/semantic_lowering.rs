@@ -24,6 +24,13 @@ pub struct Parameter {
     pub local: u32,
     pub loan: Option<bool>,
 }
+/// Exact normalized typed decision partition, before subsequent optimization.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecisionSegment {
+    pub first: u64,
+    pub last: u64,
+    pub arm: usize,
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Operation {
     Loan {
@@ -51,6 +58,18 @@ pub enum Operation {
     },
     ReturnResidual(ValueShape),
     SuccessPayload(ValueShape),
+    FiniteDispatch {
+        input: ValueShape,
+        result: ValueShape,
+        segments: Vec<DecisionSegment>,
+    },
+    StateDispatch {
+        label: String,
+        input: ValueShape,
+        result: ValueShape,
+        segments: Vec<DecisionSegment>,
+        redispatch: Vec<bool>,
+    },
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReturnEdge {
@@ -209,9 +228,41 @@ impl fmt::Display for Report {
                     )?,
                     Operation::ReturnResidual(value) => writeln!(f, "    return_residual {value}")?,
                     Operation::SuccessPayload(value) => writeln!(f, "    success_payload {value}")?,
+                    Operation::FiniteDispatch {
+                        input,
+                        result,
+                        segments,
+                    } => {
+                        writeln!(f, "  finite_dispatch {input} -> {result}")?;
+                        write_partition(f, segments)?;
+                    }
+                    Operation::StateDispatch {
+                        label,
+                        input,
+                        result,
+                        segments,
+                        redispatch,
+                    } => {
+                        writeln!(f, "  state_dispatch '{label} {input} -> {result}")?;
+                        write_partition(f, segments)?;
+                        for (arm, again) in redispatch.iter().enumerate() {
+                            writeln!(
+                                f,
+                                "    transition arm={arm} {}",
+                                if *again { "redispatch" } else { "break" }
+                            )?;
+                        }
+                    }
                 }
             }
         }
         Ok(())
     }
+}
+
+fn write_partition(f: &mut fmt::Formatter<'_>, segments: &[DecisionSegment]) -> fmt::Result {
+    for s in segments {
+        writeln!(f, "    partition {}..={} => arm={}", s.first, s.last, s.arm)?;
+    }
+    Ok(())
 }

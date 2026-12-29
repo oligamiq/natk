@@ -992,3 +992,57 @@ fn main()->u64 {return 0;}
         "live nonCopy owner",
     );
 }
+// Append natk-cli/tests/run.rs after finite/state match integration.
+#[test]
+fn expand_machine_matches_actual_typed_decision_partitions() {
+    let d = tempfile::tempdir().unwrap();
+    let src = r#"
+    enum State{Start,Done,Other}
+    fn classify(c:u64)->u64{return match c{0..=4|6=>42,_=>7};}
+    fn route(state:State,amount:u64)->u64{return 'dispatch: match state{
+      State::Start=>{continue 'dispatch State::Done;},
+      State::Done=>{break 'dispatch amount;},
+      State::Other=>{break 'dispatch 2;},
+    };}
+    fn main()->u64{let mut c:u64=6;return route(State::Start,classify(c));}
+    "#;
+    let file = source(d.path(), src);
+    let ast = command(d.path()).arg("expand").arg(&file).output().unwrap();
+    assert!(ast.status.success(), "{:?}", ast.stderr);
+    let ast = String::from_utf8(ast.stdout).unwrap();
+    assert!(ast.contains("FiniteMatch") && ast.contains("StateMatch"));
+    let typed = command(d.path())
+        .arg("expand")
+        .arg(&file)
+        .args(["--stage", "lowered"])
+        .output()
+        .unwrap();
+    assert!(typed.status.success(), "{:?}", typed.stderr);
+    let typed = String::from_utf8(typed.stdout).unwrap();
+    for evidence in [
+        "finite_dispatch u64 [i64] -> u64 [i64]",
+        "partition 0..=4 => arm=0",
+        "partition 5..=5 => arm=1",
+        "partition 6..=6 => arm=0",
+        "partition 7..=18446744073709551615 => arm=1",
+        "state_dispatch 'dispatch State [i64, i64] -> u64 [i64]",
+        "transition arm=0 redispatch",
+        "transition arm=1 break",
+        "transition arm=2 break",
+    ] {
+        assert!(typed.contains(evidence), "{evidence}: {typed}");
+    }
+    ok(
+        &command(d.path()).arg("run").arg(&file).output().unwrap(),
+        b"42\n",
+    );
+    let wat = command(d.path())
+        .arg("expand")
+        .arg(&file)
+        .arg("--wat")
+        .output()
+        .unwrap();
+    assert!(wat.status.success(), "{:?}", wat.stderr);
+    assert!(String::from_utf8(wat.stdout).unwrap().contains("(module"));
+    assert_eq!(fs::read_dir(d.path()).unwrap().count(), 1);
+}

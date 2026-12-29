@@ -136,3 +136,95 @@ fn lone_cr_line_end_is_supported() {
     assert_eq!(idx.offset(src, pos(1, 0), Encoding::Utf16), Some(2));
     assert_eq!(idx.offset(src, pos(2, 0), Encoding::Utf16), Some(5));
 }
+// Append tooling/natk-analysis/tests/analysis.rs after machine AST integration.
+#[test]
+fn finite_match_scrutinee_and_arm_expressions_keep_local_identity() {
+    let src = "fn classify(c:u64,value:u64)->u64{return match c{0..=4|6=>value,_=>c};}";
+    let snap = Snapshot::new(src);
+    assert!(snap.diagnostics.is_empty(), "{:?}", snap.diagnostics);
+    let decl_value = src.find("value:u64").unwrap();
+    let arm_value = src.find("=>value").unwrap() + 2;
+    let decl_c = src.find("c:u64").unwrap();
+    let scrutinee = src.find("match c").unwrap() + 6;
+    let arm_c = src.find("_=>c").unwrap() + 3;
+    for (at, decl) in [
+        (arm_value, decl_value),
+        (scrutinee, decl_c),
+        (arm_c, decl_c),
+    ] {
+        let symbol = snap.symbol_at(at).unwrap();
+        assert_eq!(snap.symbols[symbol].name.start, decl);
+        assert_eq!(snap.symbols[symbol].kind, SymbolKind::Parameter);
+    }
+    let edits = snap.rename_local(src, arm_value, "answer").unwrap();
+    assert_eq!(edits.len(), 2);
+    assert!(edits.iter().all(|r| &src[r.clone()] == "value"));
+}
+#[test]
+fn state_match_nominal_patterns_and_transition_values_keep_identity_without_label_claim() {
+    let src = "enum State{Start,Done,Other} fn route(state:State,next_state:State,amount:u64)->u64{return 'dispatch: match state{State::Start=>{continue 'dispatch next_state;},State::Done=>{break 'dispatch amount;},State::Other=>{continue 'dispatch State::Done;},};}";
+    let snap = Snapshot::new(src);
+    assert!(snap.diagnostics.is_empty(), "{:?}", snap.diagnostics);
+    let lookup = |at| snap.symbol_at(at).map(|i| &snap.symbols[i]);
+    let state = src.find("enum State").unwrap() + 5;
+    let start = src.find("Start,").unwrap();
+    let done = src.find("Done,").unwrap();
+    let other = src.find("Other}").unwrap();
+    for (spelling, decl) in [
+        ("State::Start", start),
+        ("State::Done", done),
+        ("State::Other", other),
+    ] {
+        let at = src.find(spelling).unwrap();
+        let ns = lookup(at + 1).unwrap();
+        assert_eq!(ns.kind, SymbolKind::Enum);
+        assert_eq!(ns.name.start, state);
+        let v = lookup(at + 8).unwrap();
+        assert_eq!(v.kind, SymbolKind::Variant);
+        assert_eq!(v.name.start, decl);
+    }
+    let transition = src.rfind("State::Done").unwrap();
+    assert_eq!(lookup(transition + 8).unwrap().name.start, done);
+    assert_eq!(
+        lookup(src.find("match state").unwrap() + 7)
+            .unwrap()
+            .name
+            .start,
+        src.find("state:State").unwrap()
+    );
+    assert_eq!(
+        lookup(src.find("dispatch next_state").unwrap() + 10)
+            .unwrap()
+            .name
+            .start,
+        src.find("next_state:State").unwrap()
+    );
+    assert_eq!(
+        lookup(src.find("dispatch amount").unwrap() + 10)
+            .unwrap()
+            .name
+            .start,
+        src.find("amount:u64").unwrap()
+    );
+    for (at, _) in src.match_indices("'dispatch") {
+        assert!(
+            lookup(at + 3).is_none(),
+            "no fabricated symbol for machine label"
+        );
+        assert!(snap.rename_local(src, at + 3, "renamed").is_err());
+    }
+    let invalid = src.replace(
+        "continue 'dispatch next_state",
+        "continue 'unknown next_state",
+    );
+    let wrong = Snapshot::new(&invalid);
+    assert!(
+        wrong
+            .diagnostics
+            .iter()
+            .any(|d| d.phase == natk_analysis::Phase::Type
+                && d.message.contains("state match label")),
+        "{:?}",
+        wrong.diagnostics
+    );
+}

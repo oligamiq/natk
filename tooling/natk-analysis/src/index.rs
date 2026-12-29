@@ -536,8 +536,46 @@ impl<'a> Index<'a> {
             Statement::Break | Statement::Continue => {}
         }
     }
+    // Finite patterns do not bind a lexical local. Only a resolved nominal
+    // pattern contributes enum/variant references. Labels are a separate
+    // source namespace and intentionally not indexed as identifiers yet.
+    fn finite_pattern(&mut self, pattern: &FinitePattern<'a>) {
+        if let FinitePattern::Nominal { enum_name, variant } = pattern {
+            let Some(parent) = self.globals.get(enum_name.value).copied() else {
+                return;
+            };
+            if !matches!(
+                self.snapshot.symbols[parent].kind,
+                SymbolKind::Enum | SymbolKind::Import
+            ) {
+                return;
+            }
+            self.global_ref(enum_name.value, enum_name.span);
+            self.member_ref(parent, variant.value, variant.span);
+        }
+    }
     fn expr(&mut self, e: &Spanned<Expr<'a>>) {
         match &e.value {
+            Expr::FiniteMatch { value, arms, .. } => {
+                self.expr(value);
+                for arm in arms {
+                    for pattern in &arm.value.patterns {
+                        self.finite_pattern(&pattern.value);
+                    }
+                    self.expr(&arm.value.body);
+                }
+            }
+            Expr::StateMatch { value, arms, .. } => {
+                self.expr(value);
+                for arm in arms {
+                    for pattern in &arm.value.patterns {
+                        self.finite_pattern(&pattern.value);
+                    }
+                    // Both continue replacement and break result operands
+                    // participate in ordinary expression identity.
+                    self.expr(&arm.value.value);
+                }
+            }
             Expr::Name(n) => self.reference(n, e.span),
             Expr::StructLiteral { name, fields } => {
                 let parent = self.global_ref(name.value, name.span);

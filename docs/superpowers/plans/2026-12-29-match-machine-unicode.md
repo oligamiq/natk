@@ -73,3 +73,26 @@ Actual lexer digest was identical in each paired run (ASCII 2948070034794741189,
 Integration gate: update downstream AST visitors (LSP analysis, expand tooling) and validate the complete workspace including concurrent changes; isolated lane did not mutate main or push.
 
 Final D targeted regression: 17 passed (native finite match 5, lexer input 3, module 2, parser 3, syntax 2, Rust Unicode 2), exit 0. Scoped strict Clippy (library, finite_match, bootstrap_finite_match, unicode_finite_match) exit 0; formatting and git diff checks exit 0.
+
+## Integrated compiler/CLI/LSP verification
+
+The actual production normalized finite partition and state transition arm
+modes are available in the optional typed semantic report, before final
+compaction. Core report/no-report bytes are identical for the tested
+priority-overlap, dynamic state transition and invalid-state cases. The
+CLI tests actual linked AST, typed decision report, final WAT, and value42.
+LSP traverses actual scrutinee and arm/transition values and resolves local
+nominal pattern identity; it does not fabricate labels as lexical bindings.
+The packaged Zed generated lexical parser's new apostrophe/range highlighting
+remains unupdated (generator not available), explicitly documented.
+
+Fresh complete integrated regression: Core 905 ordinary +5 originally
+ignored explicitly run =910 passing; standalone CLI26; tooling16; total952,
+zero failures. Float-free deterministic full Unicode oracle covers all
+1,114,112 codepoints; source/owner/type negatives preserved. All format,
+workspace all-target checks and strict Clippy for core/CLI/tooling EXIT0.
+Native exact fixedpoint script EXIT0 (full functional and rejection cases):
+stage1=2=3 each 398503 B, SHA-256
+8140f74ec505deafeea2152edd39b27e4dccf92fc3cac581b99343e349d532d8.
+This integrated native artifact includes R51b DCE, so differs from the
+worker's earlier isolated compiler; both measured, not substituted.

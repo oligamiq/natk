@@ -1976,6 +1976,18 @@ impl<'src, 'sig> Body<'src, 'sig> {
 
         // The input is evaluated once before any pattern test or arm.
         self.expr(value, Some(input))?;
+        self.record(|this| crate::semantic_lowering::Operation::FiniteDispatch {
+            input: value_shape(input, this.enums),
+            result: value_shape(result, this.enums),
+            segments: segments
+                .iter()
+                .map(|p| crate::semantic_lowering::DecisionSegment {
+                    first: p.first,
+                    last: p.last,
+                    arm: p.arm,
+                })
+                .collect(),
+        });
         let local = self.fresh_local(input);
         self.store(local, input);
         let entry = self.scopes.clone();
@@ -2227,6 +2239,20 @@ impl<'src, 'sig> Body<'src, 'sig> {
 
         self.expr(value, Some(input))?;
         self.no_live_owned(span)?;
+        self.record(|this| crate::semantic_lowering::Operation::StateDispatch {
+            label: label.value.to_owned(),
+            input: value_shape(input, this.enums),
+            result: value_shape(result, this.enums),
+            segments: segments
+                .iter()
+                .map(|p| crate::semantic_lowering::DecisionSegment {
+                    first: p.first,
+                    last: p.last,
+                    arm: p.arm,
+                })
+                .collect(),
+            redispatch: arms.iter().map(|arm| arm.value.redispatch).collect(),
+        });
         let state = self.fresh_local(input);
         self.store(state, input);
         let entry = self.scopes.clone();

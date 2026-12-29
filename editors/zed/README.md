@@ -66,3 +66,10 @@ loading/remote extension propagation needs an actual Zed UI session; do not
 equate successful Wasm build or stdio tests with end-to-end GUI verification.
 
 For an explicitly registered local module, use `lsp.natk-lsp.initialization_options.modules` as described in [tooling/README.md](../../tooling/README.md).
+
+The packaged Tree-sitter grammar is a tolerant lexical editor grammar, not the
+Natk compiler. Its generated parser does not yet recognize the new apostrophe
+state-label syntax or inclusive range token as a single lexical item. The
+compiler-based LSP supports the new ordinary expressions and diagnostics;
+static Zed highlighting of these new tokens remains a separate generator
+update rather than a claim that the generated parser was regenerated.

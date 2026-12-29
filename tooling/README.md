@@ -33,6 +33,10 @@ frontend are used, not a fork of the language.
 - Indentation-only formatter on syntax-valid input: keeps existing line breaks,
   token spacing, and comment text. Not a new normative formatting specification.
 - Semantic highlighting from the compiler lexer and known symbol identities.
+  Finite/state match scrutinees and arm/transition value expressions retain
+  ordinary lexical references; local nominal patterns resolve existing enum
+  and variant identities. State labels themselves are not indexed or renamed
+  as ordinary identifiers. The compiler remains the semantic authority.
 - Parsed complete-prefix recovery on incomplete input; does not invent AST
   recovery nodes or pretend incomplete scopes have been fully resolved.
 - Snapshot cache per open version; explicitly requested proof work runs off the
