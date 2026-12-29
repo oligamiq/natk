@@ -151,6 +151,7 @@ enum HostGraphMode {
     Ordinary,
     Parent,
     Deadline,
+    TaskJoin,
 }
 impl HostGraphMode {
     fn from_source(marker: &str) -> Option<Self> {
@@ -158,6 +159,7 @@ impl HostGraphMode {
             "pair_wait_async" => Some(Self::Ordinary),
             "pair_wait_parent_async" => Some(Self::Parent),
             "pair_wait_deadline_async" => Some(Self::Deadline),
+            "task_wait_join_async" => Some(Self::TaskJoin),
             _ => None,
         }
     }
@@ -166,6 +168,7 @@ impl HostGraphMode {
             host_codrive::GRAPH_ABI => Some(Self::Ordinary),
             host_codrive::PARENT_GRAPH_ABI => Some(Self::Parent),
             host_codrive::DEADLINE_GRAPH_ABI => Some(Self::Deadline),
+            host_codrive::TASK_GRAPH_ABI => Some(Self::TaskJoin),
             _ => None,
         }
     }
@@ -174,6 +177,7 @@ impl HostGraphMode {
             Self::Ordinary => "pair_wait_async",
             Self::Parent => "pair_wait_parent_async",
             Self::Deadline => "pair_wait_deadline_async",
+            Self::TaskJoin => "task_wait_join_async",
         }
     }
     fn abi(self) -> &'static str {
@@ -181,10 +185,11 @@ impl HostGraphMode {
             Self::Ordinary => host_codrive::GRAPH_ABI,
             Self::Parent => host_codrive::PARENT_GRAPH_ABI,
             Self::Deadline => host_codrive::DEADLINE_GRAPH_ABI,
+            Self::TaskJoin => host_codrive::TASK_GRAPH_ABI,
         }
     }
     fn reason(self) -> bool {
-        self != Self::Ordinary
+        matches!(self, Self::Parent | Self::Deadline)
     }
     fn prefix(self) -> usize {
         if self == Self::Deadline { 3 } else { 1 }
@@ -198,7 +203,9 @@ impl HostGraphMode {
     }
 }
 fn codrive_primitive(name: &str) -> bool {
-    CODRIVE_NAMES.contains(&name) || HostGraphMode::from_source(name).is_some()
+    CODRIVE_NAMES.contains(&name)
+        || host_codrive::TASK_NAMES.contains(&name)
+        || HostGraphMode::from_source(name).is_some()
 }
 
 fn storage_primitive(name: &str) -> bool {
@@ -358,10 +365,13 @@ fn task_obligation(ty: ScalarType, enums: &[EnumDef<'_>]) -> bool {
 /// from earlier nominal declarations. This is not a source-name privilege.
 fn derive_task_obligations(
     enums: &mut [EnumDef<'_>],
-    roles: &[Option<ScalarType>; 7],
+    roles: &[Option<ScalarType>; 9],
     span: Span,
 ) -> CResult<()> {
-    for root in &roles[4..7] {
+    for root in roles[4..7]
+        .iter()
+        .chain(roles[7..].iter().filter(|r| r.is_some()))
+    {
         let Some(ScalarType::Resource(id)) = *root else {
             return fail(span, "invalid task obligation host role");
         };
@@ -2320,8 +2330,9 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
             }
         })
         .collect();
-    let mut roles: [Option<ScalarType>; 7] = [None; 7]; // input, provider, block, pool, op, pair, winner
+    let mut roles: [Option<ScalarType>; 9] = [None; 9]; // input, provider, block, pool, op, pair, winner, task, join ticket
     let mut has_codrive = false;
+    let mut has_task = false;
     let mut async_codrive_authority = None;
     let mut graph_mode = HostGraphMode::Ordinary;
     let mut has_input = false;
@@ -2347,6 +2358,7 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
             return fail(attr.span, "unsupported host backing primitive");
         }
         has_codrive |= codrive_primitive(kind.value);
+        has_task |= host_codrive::TASK_NAMES.contains(&kind.value);
         if let Some(mode) = HostGraphMode::from_source(kind.value) {
             if async_codrive_authority.replace(h.name.value).is_some() {
                 return fail(
@@ -2371,6 +2383,8 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
             "op_new" => Some(4),
             "pair_make" => Some(5),
             "pair_finish" => Some(6),
+            "task_spawn" => Some(7),
+            "task_prepare_join" => Some(8),
             _ => None,
         };
         if let Some(role) = role {
@@ -2380,6 +2394,18 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
                 .map(|t| scalar(t, &enums))
                 .transpose()?
                 .unwrap_or(ScalarType::Unit);
+            if role == 7 {
+                let Some(id) = result.enum_id() else {
+                    return fail(h.name.span, "spawn must return owned sum");
+                };
+                let def = &enums[id as usize];
+                let Some((_, resource @ ScalarType::Resource(_))) = def.variants.first().copied()
+                else {
+                    return fail(h.name.span, "spawn success must own opaque task resource");
+                };
+                roles[role] = Some(resource);
+                continue;
+            }
             if role >= 5 {
                 if !matches!(result, ScalarType::Resource(_)) {
                     return fail(
@@ -2420,12 +2446,16 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
             + usize::from(names.contains("pair_wait_async"))
             + usize::from(names.contains("pair_wait_parent_async"))
             + usize::from(names.contains("pair_wait_deadline_async"))
+            + usize::from(names.contains("task_wait_join_async"))
+            + host_codrive::TASK_NAMES.len() * usize::from(has_task)
         || has_codrive
             && (has_input
                 || has_storage
                 || has_output
                 || has_diagnostics
-                || roles[3..].iter().any(Option::is_none))
+                || roles[3..7].iter().any(Option::is_none))
+        || has_task != (graph_mode == HostGraphMode::TaskJoin)
+        || has_task && roles[7..].iter().any(Option::is_none)
         || has_diagnostics && !(has_input && has_storage && has_output)
         || has_output && !has_storage
         || has_input && roles[0].is_none()
@@ -2450,6 +2480,8 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
     let mut publication_type = None;
     let mut report_type = None;
     let mut completion_type = None;
+    let mut task_exit_type = None;
+    let mut acquisition_type = None;
     let mut host_contracts = HashMap::new();
     for h in host_decls {
         let primitive = h.attributes[0].value.arguments[0].value;
@@ -2479,6 +2511,8 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
         let op = roles[4].unwrap_or(unit);
         let pair = roles[5].unwrap_or(unit);
         let winner = roles[6].unwrap_or(unit);
+        let task = roles[7].unwrap_or(unit);
+        let ticket = roles[8].unwrap_or(unit);
         let completion = || {
             result.enum_id().is_some_and(|id| {
                 let d = &enums[id as usize];
@@ -2503,6 +2537,24 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
                     && refs == [Some(true), None, None]
                     && variant_pair(op, word, true)
             }
+            "task_spawn" => {
+                parameters == [op]
+                    && refs == [None]
+                    && matches!(result,ScalarType::Enum(id) if {let d=&enums[id as usize]; d.noncopy && d.try_tags.is_none() && d.variants.iter().copied().eq([("Spawned",task),("Refused",op)])})
+            }
+            "task_request_cancel" => parameters == [task] && refs == [Some(true)] && result == unit,
+            "task_prepare_join" | "task_prepare_cancel_join" => {
+                parameters == [task] && refs == [None] && result == ticket
+            }
+            "task_take_join" => {
+                parameters == [ticket]
+                    && refs == [None]
+                    && matches!(result,ScalarType::Enum(id) if {let d=&enums[id as usize]; !d.noncopy && d.try_tags.is_none() && d.variants.iter().copied().eq([("Completed",word),("Cancelled",unit),("HostFailure",unit)])})
+            }
+            "task_test_create_failure" => {
+                parameters == [pool] && refs == [Some(true)] && variant_pair(op, word, true)
+            }
+            "task_wait_join_async" => parameters == [ticket] && refs == [None] && result == ticket,
             "pair_make" => parameters == [op, op] && refs == [None, None] && result == pair,
             "pair_advance" | "test_pair_release" | "test_pair_terminal" => {
                 parameters == [pair, boolean] && refs == [Some(true), None] && result == word
@@ -2588,6 +2640,18 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
             );
         }
         host_contracts.insert(h.name.value, primitive);
+        if matches!(primitive, "op_new" | "task_test_create_failure") {
+            if acquisition_type.is_some_and(|old| old != result) {
+                return fail(
+                    h.name.span,
+                    "task test acquisition requires base OpResult nominal identity",
+                );
+            }
+            acquisition_type = Some(result);
+        }
+        if primitive == "task_take_join" {
+            task_exit_type = Some(result);
+        }
         if matches!(primitive, "op_take" | "winner_completion") {
             if completion_type.is_some_and(|t| t != result) {
                 return fail(
@@ -2629,7 +2693,9 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
                 )
                 .collect::<Vec<_>>(),
         );
-        let abi = if codrive_primitive(primitive) {
+        let abi = if host_codrive::TASK_NAMES.contains(&primitive) {
+            host_codrive::TASK_ABI
+        } else if codrive_primitive(primitive) {
             CODRIVE_ABI
         } else if host_input::primitive(primitive) {
             host_input::ABI
@@ -2642,6 +2708,9 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
         };
         imports.import(abi, primitive, wasm_encoder::EntityType::Function(index));
         sigs.insert(h.name.value, sig);
+    }
+    if task_exit_type.is_some() && task_exit_type == completion_type {
+        return fail(module_span, "TaskExit must be a distinct nominal result");
     }
     if has_codrive {
         derive_task_obligations(&mut enums, &roles, module_span)?;
@@ -2787,6 +2856,7 @@ fn lower(module: &crate::Module<'_>, module_span: Span) -> CResult<Artifact> {
         // (Ready does not manufacture a sequential yield); retain legacy
         // direct-only and ordinary tail-only sequential profiles.
         if graph_mode.reason()
+            || graph_mode == HostGraphMode::TaskJoin
             || host_codrive_stage::graph_stage::graph_needed(main, authority, &ready_functions)
         {
             let graph = host_codrive_stage::graph_stage::lower(
@@ -3875,7 +3945,7 @@ mod task_obligation_tests {
         ];
         let inner = enum_type(10, &defs[10]);
         defs.push(sum("Outer", inner));
-        let roles = std::array::from_fn(|i| Some(ScalarType::Resource(i as u32)));
+        let roles = std::array::from_fn(|i| (i < 7).then_some(ScalarType::Resource(i as u32)));
         derive_task_obligations(&mut defs, &roles, (0..0).into()).unwrap();
         for id in [0, 1, 2, 3, 7] {
             assert!(!task_obligation(ScalarType::Resource(id), &defs));

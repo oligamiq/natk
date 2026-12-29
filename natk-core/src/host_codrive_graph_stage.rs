@@ -443,6 +443,17 @@ pub(in crate::compiler) fn lower<'src, 'sig>(
         validate_only: false,
         expansions: 0,
     };
+    if graph.mode == HostGraphMode::TaskJoin
+        && (total != 1
+            || functions
+                .values()
+                .any(|h| h.is_async && h.name.value != root.name.value))
+    {
+        return fail(
+            root.body.span,
+            "task join source requires one direct root lexical await, no named async helpers",
+        );
+    }
     let mut start = Body::new(sigs, enums, Some(result));
     start.ready_functions = Some(functions);
     start.folded_scalars = Some(HashMap::new());
@@ -468,6 +479,12 @@ pub(in crate::compiler) fn lower<'src, 'sig>(
         return fail(
             root.body.span,
             "graph requires every declared async helper to be used",
+        );
+    }
+    if graph.mode == HostGraphMode::TaskJoin && graph.edges.len() != 1 {
+        return fail(
+            root.body.span,
+            "task join requires exactly one retained physical boundary",
         );
     }
     if graph.edges.is_empty() {

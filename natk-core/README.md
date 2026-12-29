@@ -3873,3 +3873,23 @@ tests and four private lifecycle tests include quota/actual capacity,
 lazy versus explicit cancel, completion-first and stale permit rollback.
 This is bounded raw test-provider behavior, not generic TaskHandle<T>
 or a source-language task claim.
+
+### Actual typed Stage0 opaque task/ticket source (R46b)
+
+The ordinary test_task_async module exposes distinct concrete
+TaskHandleU64, JoinTicketU64, owned Spawned/Refused and Copy TaskExitU64.
+Stage0 validates the exact complete six task imports and one actual
+TaskJoin authority against existing actual Op/Pool/Pair/Winner nominal
+roles. Task/Ticket are structural settlement roots. Actual source
+terminal match handles both owned Spawned/Refused paths; exactly one
+direct lexical await drives the genuine ticket graph, no named helper
+await or source-only fake call. Normal and cancel preparation remain
+lazy, source explicitly calls take_join, runtime driven_ready gate
+enforces actual reap eligibility (same nominal ticket before/after
+drive, not separate static typestate). Actual Stage0 source result42
+with one real worker/registration and cold Ready42 zero workers/
+registration but one actual physical resume, genuine failure200, explicit
+and lazy cancel100, preconfirmed completion42 over lazy cancellation.
+Independent exact typed raw marker/resume ABI, loader rerun and
+ownership/moved/wrong role/extra/no-await negative tests pass. Native
+source counterpart follows; not generic TaskHandle<T>.

@@ -643,3 +643,17 @@ problem, not license to force extra frame/yield; design separate.
   timeout abnormal, stale/undriven/wrong mode rejects. Independent actual
   audit/strict workspace Clippy clean. Generic task/source not claimed.
 - [x] Independent actual review/full regression/exact native fixedpoint/push.
+
+### R46b actual typed Stage0 opaque task source
+
+- [x] Actual source module/registry/tests baseline RED2 unsupported
+  host primitive; invalid source group passes.
+- [x] Exact actual six task contracts and typed by-value ticket authority,
+  structural Task/Ticket roots, one physical lexical source boundary,
+  actual explicit source spawn/refusal branch and reap.
+- [x] Actual GREEN3 ready/pending/failing worker42/42/200, explicit and
+  lazy cancel100 and completed42, actual physical marker/resume/raw loader,
+  wrong/moved/lost owner/extra/no-await reject. Independent actual audit,
+  strict workspace Clippy clean. Same ticket nominal, runtime authoritative
+  driven_ready; native counterpart next.
+- [x] Independent actual review/full regression/exact native fixedpoint/push.

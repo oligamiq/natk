@@ -1,0 +1,22 @@
+// Explicit bounded task fixture: one admitted Task or JoinTicket at a time.
+// Join preparation is lazy. The actual drive is one physical host boundary.
+use std::task::test::TestPool;
+use std::task::test::TestOp;
+use std::task::test::OpResult;
+pub resource TaskHandleU64;
+pub resource JoinTicketU64;
+#[noncopy]pub enum TaskSpawnU64{Spawned(TaskHandleU64),Refused(TestOp)}
+pub enum TaskExitU64{Completed(u64),Cancelled,HostFailure}
+#[host(task_spawn)]extern fn spawn_host(o:TestOp)->TaskSpawnU64;
+#[host(task_request_cancel)]extern fn request_cancel_host(t:&mut TaskHandleU64);
+#[host(task_prepare_join)]extern fn prepare_join_host(t:TaskHandleU64)->JoinTicketU64;
+#[host(task_prepare_cancel_join)]extern fn prepare_cancel_join_host(t:TaskHandleU64)->JoinTicketU64;
+#[host(task_take_join)]extern fn take_join_host(j:JoinTicketU64)->TaskExitU64;
+#[host(task_test_create_failure)]extern fn failure_host(p:&mut TestPool)->OpResult;
+#[host(task_wait_join_async)]pub extern async fn drive_join(j:JoinTicketU64)->JoinTicketU64;
+pub fn spawn(o:TestOp)->TaskSpawnU64{return spawn_host(o);}
+pub fn request_cancel(t:&mut TaskHandleU64){request_cancel_host(&mut t);}
+pub fn prepare_join(t:TaskHandleU64)->JoinTicketU64{return prepare_join_host(t);}
+pub fn prepare_cancel_join(t:TaskHandleU64)->JoinTicketU64{return prepare_cancel_join_host(t);}
+pub fn take_join(j:JoinTicketU64)->TaskExitU64{return take_join_host(j);}
+pub fn test_create_failure(p:&mut TestPool)->OpResult{return failure_host(&mut p);}

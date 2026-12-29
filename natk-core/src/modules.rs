@@ -18,6 +18,10 @@ pub const STANDARD_MODULES: &[SourceModule<'static>] = &[
         source: include_str!("../../library/std/task/test_deadline_async.nk"),
     },
     SourceModule {
+        path: "std::task::test_task_async",
+        source: include_str!("../../library/std/task/test_task_async.nk"),
+    },
+    SourceModule {
         path: "std::task::deadline",
         source: include_str!("../../library/std/task/deadline.nk"),
     },
