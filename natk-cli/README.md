@@ -99,3 +99,29 @@ including workspace or dependency tables, are errors. The manifest target
 can be explicitly overridden with `--target`. No registry, dependency
 resolution, lockfile, automatic target directory or persistent compilation
 cache is implemented; WASI run uses a temporary artifact.
+
+### Filesystem permission policy
+
+By default, run uses `warn` policy: missing filesystem authorization is
+reported as a warning, then the program executes without any implicit
+directory access. A guest file operation without authorization returns its
+I/O error; a failed guest command can still exit unsuccessfully. Unused
+directory authorization is warned about and withheld. Use strict mode to
+reject either mismatch before execution:
+
+```sh
+natk run hello-file.nk --permission-policy strict
+natk run hello-file.nk --dir ./authorized
+```
+
+For a local project, set:
+
+```toml
+[run]
+permission-policy = "strict"
+```
+
+The explicit CLI option overrides the project setting. Required optimization
+proofs still fail compilation; this setting controls only filesystem
+permission mismatches. Core input/storage/publication authority remains
+explicit and must match the artifact.

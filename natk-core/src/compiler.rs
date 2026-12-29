@@ -4223,6 +4223,24 @@ pub fn execute_with_directory(
     );
     host_stdout::execute(artifact, fuel, None, Some(opener), cancel)
 }
+/// Execute a file-output program with an explicitly present or absent directory.
+/// With no permission, file acquisition returns the guest's typed I/O error.
+/// This grants no implicit filesystem access and leaves the strict APIs unchanged.
+pub fn execute_with_filesystem_permission(
+    artifact: &Artifact,
+    fuel: u64,
+    directory: Option<&std::path::Path>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Result<(Value, AsyncReport), String> {
+    if let Some(directory) = directory {
+        return execute_with_directory(artifact, fuel, directory, cancel);
+    }
+    verify_artifact(artifact)?;
+    if !artifact.is_file_output() {
+        return Err("artifact does not request a file capability".into());
+    }
+    host_stdout::execute(artifact, fuel, None, None, cancel)
+}
 pub fn execute(artifact: &Artifact, fuel: u64) -> Result<Value, String> {
     execute_with_report(artifact, fuel).map(|(v, _)| v)
 }

@@ -9,6 +9,7 @@ use std::{
 pub struct Project {
     pub source: PathBuf,
     pub target: Target,
+    pub permission_strict: bool,
 }
 
 fn table<'a>(
@@ -82,7 +83,7 @@ pub fn discover() -> RunResult<Option<Project>> {
         document
             .as_table()
             .ok_or_else(|| failure("Invalid manifest root"))?,
-        &["package", "build"],
+        &["package", "build", "run"],
     )?;
     let package = table(&document, "package")?;
     keys(package, &["name", "version"])?;
@@ -96,8 +97,27 @@ pub fn discover() -> RunResult<Option<Project>> {
     let build = table(&document, "build")?;
     keys(build, &["target"])?;
     let target = Target::parse(string(build, "target")?)?;
+    let permission_strict = if document.get("run").is_some() {
+        let run = table(&document, "run")?;
+        keys(run, &["permission-policy"])?;
+        match string(run, "permission-policy")? {
+            "warn" => false,
+            "strict" => true,
+            _ => {
+                return Err(failure(
+                    "Invalid manifest: permission-policy must be warn or strict",
+                ));
+            }
+        }
+    } else {
+        false
+    };
     let source = local_file(&root, &root.join("src/main.nk"))?;
-    Ok(Some(Project { source, target }))
+    Ok(Some(Project {
+        source,
+        target,
+        permission_strict,
+    }))
 }
 fn absent(path: &Path) -> RunResult<()> {
     match fs::symlink_metadata(path) {

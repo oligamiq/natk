@@ -23,10 +23,10 @@ pub use compiler::{
     execute_with_codrive_task_parent_events, execute_with_codrive_task_set_parent_events,
     execute_with_codrive_task_wakes, execute_with_codrive_typed_accountable_parent_events,
     execute_with_codrive_typed_accountable_scope, execute_with_codrive_wake,
-    execute_with_codrive_wakes, execute_with_directory, execute_with_input,
-    execute_with_input_and_report, execute_with_input_and_storage, execute_with_output,
-    execute_with_report, execute_with_storage, load_bootstrap_artifact, verify_artifact,
-    verify_memoryless, verify_wasi_p1, verify_wasi_p2, verify_wasi_p3,
+    execute_with_codrive_wakes, execute_with_directory, execute_with_filesystem_permission,
+    execute_with_input, execute_with_input_and_report, execute_with_input_and_storage,
+    execute_with_output, execute_with_report, execute_with_storage, load_bootstrap_artifact,
+    verify_artifact, verify_memoryless, verify_wasi_p1, verify_wasi_p2, verify_wasi_p3,
 };
 pub use lexer::{Token, lex};
 pub use parser::parse;

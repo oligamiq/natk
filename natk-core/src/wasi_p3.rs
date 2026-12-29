@@ -6,10 +6,14 @@ use super::*;
 pub struct WasiP3Artifact {
     wasm: Vec<u8>,
     optimization: Vec<OptimizationEvidence>,
+    file_output: bool,
 }
 impl WasiP3Artifact {
     pub fn optimization_report(&self) -> &[OptimizationEvidence] {
         &self.optimization
+    }
+    pub fn is_file_output(&self) -> bool {
+        self.file_output
     }
     pub fn wasm(&self) -> &[u8] {
         &self.wasm
@@ -52,7 +56,11 @@ pub fn compile_wasi_p3_with_modules(
     let optimization =
         optimization::verify_effect_backend(opaque, &wasm, "WASI P3", None, &[], &[], &[])
             .map_err(|e| vec![e])?;
-    Ok(WasiP3Artifact { wasm, optimization })
+    Ok(WasiP3Artifact {
+        wasm,
+        optimization,
+        file_output: plan.destination.is_file(),
+    })
 }
 
 /// Validate this restricted emitted command ABI, including the one fixed

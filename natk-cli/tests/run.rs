@@ -75,23 +75,63 @@ fn file_permission_is_explicit_and_preserves_existing_files() {
             "{target} granted ambient file access"
         );
         assert!(!d.path().join("output.txt").exists());
+        let denied_stderr = String::from_utf8_lossy(&denied.stderr);
+        assert!(
+            denied_stderr.contains("warning: this program uses filesystem I/O"),
+            "{target}: {denied_stderr}"
+        );
+        let strict = run(
+            d.path(),
+            FILE,
+            &["--target", target, "--permission-policy", "strict"],
+        );
+        assert_eq!(strict.status.code(), Some(2));
+        fail(
+            &strict,
+            "this program uses filesystem I/O; provide --dir <authorized-directory>",
+        );
+        assert!(!d.path().join("output.txt").exists());
         if target == "core-memoryless" {
-            assert_eq!(denied.status.code(), Some(2));
-            fail(
-                &denied,
-                "this program uses filesystem I/O; provide --dir <authorized-directory>",
-            );
-            let unused = run(
-                d.path(),
-                "fn main()->u64{return 42;}",
-                &["--dir", allowed.to_str().unwrap()],
-            );
-            assert_eq!(unused.status.code(), Some(2));
-            fail(
-                &unused,
-                "this program does not use filesystem I/O; remove --dir",
-            );
+            assert_eq!(denied.status.code(), Some(1));
+            fail(&denied, "I/O error kind=1, written=0");
         }
+        let unused_src = if target == "core-memoryless" {
+            "fn main()->u64{return 42;}"
+        } else {
+            HELLO
+        };
+        let unused = run(
+            d.path(),
+            unused_src,
+            &["--target", target, "--dir", allowed.to_str().unwrap()],
+        );
+        let unused_stdout: &[u8] = if target == "core-memoryless" {
+            b"42\n"
+        } else {
+            b"Hello, world!\n"
+        };
+        ok(&unused, unused_stdout);
+        assert!(
+            String::from_utf8_lossy(&unused.stderr)
+                .contains("warning: this program does not use filesystem I/O")
+        );
+        let strict_unused = run(
+            d.path(),
+            unused_src,
+            &[
+                "--target",
+                target,
+                "--dir",
+                allowed.to_str().unwrap(),
+                "--permission-policy",
+                "strict",
+            ],
+        );
+        assert_eq!(strict_unused.status.code(), Some(2));
+        fail(
+            &strict_unused,
+            "this program does not use filesystem I/O; remove --dir",
+        );
         let args = ["--target", target, "--dir", allowed.to_str().unwrap()];
         ok(&run(d.path(), FILE, &args), b"");
         assert_eq!(
@@ -681,5 +721,40 @@ fn manifest_is_explicitly_validated_and_standalone_ignores_it() {
     fail(
         &command(d.path()).arg("check").output().unwrap(),
         "Invalid manifest",
+    );
+}
+
+#[test]
+fn manifest_permission_policy_is_configurable_without_grants() {
+    let d = tempfile::tempdir().unwrap();
+    fs::create_dir(d.path().join("src")).unwrap();
+    fs::write(d.path().join("src/main.nk"), FILE).unwrap();
+    let base =
+        "[package]\nname = \"test\"\nversion = \"0.1.0\"\n[build]\ntarget = \"core-memoryless\"\n";
+    let manifest = d.path().join("natk.toml");
+    fs::write(
+        &manifest,
+        format!("{base}[run]\npermission-policy = \"strict\"\n"),
+    )
+    .unwrap();
+    let out = command(d.path()).arg("run").output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("warning:"));
+    let warn = command(d.path())
+        .args(["run", "--permission-policy", "warn"])
+        .output()
+        .unwrap();
+    assert_eq!(warn.status.code(), Some(1));
+    fail(&warn, "I/O error kind=1, written=0");
+    assert!(String::from_utf8_lossy(&warn.stderr).contains("warning:"));
+    assert!(!d.path().join("output.txt").exists());
+    fs::write(
+        &manifest,
+        format!("{base}[run]\npermission-policy = \"bogus\"\n"),
+    )
+    .unwrap();
+    fail(
+        &command(d.path()).arg("run").output().unwrap(),
+        "permission-policy must be warn or strict",
     );
 }

@@ -4,9 +4,9 @@ use natk_core::{
     Artifact, MAX_INPUT_BYTES, MAX_STORAGE_WORDS, OptimizationEvidence, OptimizationStatus,
     STANDARD_MODULES, SourceModule, Value, WasiLegacyArtifact, WasiP3Artifact,
     compile_wasi_p1_with_modules, compile_wasi_p2_with_modules, compile_wasi_p3_with_modules,
-    compile_with_modules, execute, execute_with_artifact_and_diagnostics, execute_with_directory,
-    execute_with_input, execute_with_input_and_storage, execute_with_storage, verify_artifact,
-    verify_wasi_p1, verify_wasi_p2, verify_wasi_p3,
+    compile_with_modules, execute, execute_with_artifact_and_diagnostics,
+    execute_with_filesystem_permission, execute_with_input, execute_with_input_and_storage,
+    execute_with_storage, verify_artifact, verify_wasi_p1, verify_wasi_p2, verify_wasi_p3,
 };
 use std::{
     env,
@@ -42,6 +42,7 @@ Usage: natk run <source.nk> [options]
 Options:
   --target <target>              core-memoryless (default), wasi-p1, wasi-p2, wasi-p3
   --dir <directory>              Explicit filesystem directory authorization
+  --permission-policy <policy>   warn (default) or strict
   --module <path> <file.nk>      Explicit source module (repeatable)
   --optimization-report          Print verified optimization evidence and warnings
   --fuel <limit>                 Positive execution fuel limit
@@ -186,6 +187,7 @@ struct Options {
     source: PathBuf,
     target: Target,
     dir: Option<PathBuf>,
+    permission_strict: bool,
     modules: Vec<(String, PathBuf)>,
     report: bool,
     fuel: Option<u64>,
@@ -215,8 +217,8 @@ fn parse(args: impl Iterator<Item = OsString>, mode: Mode) -> RunResult<Options>
     } else {
         None
     };
-    let (source, default_target) = if let Some(project) = project {
-        (project.source, project.target)
+    let (source, default_target, permission_strict) = if let Some(project) = project {
+        (project.source, project.target, project.permission_strict)
     } else {
         let source = args.next().ok_or_else(|| {
             usage(format!(
@@ -230,12 +232,13 @@ fn parse(args: impl Iterator<Item = OsString>, mode: Mode) -> RunResult<Options>
                 mode.name()
             )));
         }
-        (PathBuf::from(source), Target::Core)
+        (PathBuf::from(source), Target::Core, false)
     };
     let mut opts = Options {
         source,
         target: Target::Core,
         dir: None,
+        permission_strict,
         modules: Vec::new(),
         report: false,
         fuel: None,
@@ -245,6 +248,7 @@ fn parse(args: impl Iterator<Item = OsString>, mode: Mode) -> RunResult<Options>
         output: None,
     };
     let mut target = None;
+    let mut policy = None;
     while let Some(flag) = args.next() {
         let f = flag.to_str().ok_or_else(|| usage("option must be UTF-8"))?;
         match f {
@@ -254,7 +258,12 @@ fn parse(args: impl Iterator<Item = OsString>, mode: Mode) -> RunResult<Options>
             "--emit-wasm" if mode == Mode::Build => {
                 return Err(usage("build uses -o/--output instead of --emit-wasm"));
             }
-            "--dir" | "--input-file" | "--output-file" | "--arena-words" | "--fuel"
+            "--dir"
+            | "--input-file"
+            | "--output-file"
+            | "--arena-words"
+            | "--fuel"
+            | "--permission-policy"
                 if mode != Mode::Run =>
             {
                 return Err(usage(format!(
@@ -268,6 +277,14 @@ fn parse(args: impl Iterator<Item = OsString>, mode: Mode) -> RunResult<Options>
                         .ok_or_else(|| usage("target must be UTF-8"))?,
                 )?;
                 set_once(&mut target, t, f)?;
+            }
+            "--permission-policy" => {
+                let strict = match value(&mut args, f)?.to_str() {
+                    Some("warn") => false,
+                    Some("strict") => true,
+                    _ => return Err(usage("permission-policy must be warn or strict")),
+                };
+                set_once(&mut policy, strict, f)?;
             }
             "--dir" => set_once(&mut opts.dir, value(&mut args, f)?.into(), f)?,
             "--emit-wasm" if mode != Mode::Run => {
@@ -314,6 +331,7 @@ fn parse(args: impl Iterator<Item = OsString>, mode: Mode) -> RunResult<Options>
         }
     }
     opts.target = target.unwrap_or(default_target);
+    opts.permission_strict = policy.unwrap_or(opts.permission_strict);
     if mode == Mode::Build {
         let output = opts
             .emit
@@ -468,6 +486,13 @@ impl Compiled {
             Self::P3(a) => a.wasm(),
         }
     }
+    fn is_file_output(&self) -> bool {
+        match self {
+            Self::Core(a) => a.is_file_output(),
+            Self::Legacy(a) => a.is_file_output(),
+            Self::P3(a) => a.is_file_output(),
+        }
+    }
     fn optimization_report(&self) -> &[OptimizationEvidence] {
         match self {
             Self::Core(a) => a.optimization_report(),
@@ -547,8 +572,27 @@ fn verify(opts: Options) -> RunResult<i32> {
     println!("Artifact verified");
     Ok(0)
 }
-fn run(opts: Options) -> RunResult<i32> {
+fn run(mut opts: Options) -> RunResult<i32> {
     let compiled = compile_artifact(&opts)?;
+    match (compiled.is_file_output(), opts.dir.is_some()) {
+        (true, false) => {
+            const MESSAGE: &str =
+                "this program uses filesystem I/O; provide --dir <authorized-directory>";
+            if opts.permission_strict {
+                return Err(authorization(MESSAGE));
+            }
+            eprintln!("warning: {MESSAGE}");
+        }
+        (false, true) => {
+            const MESSAGE: &str = "this program does not use filesystem I/O; remove --dir";
+            if opts.permission_strict {
+                return Err(authorization(MESSAGE));
+            }
+            eprintln!("warning: {MESSAGE}");
+            opts.dir = None;
+        }
+        _ => {}
+    }
     let a = match compiled {
         Compiled::Core(a) => a,
         other => return run_wasi(other.wasm(), &opts),
@@ -565,19 +609,6 @@ fn run(opts: Options) -> RunResult<i32> {
         return Err(authorization(
             "explicit input/storage/output authorizations must match the artifact",
         ));
-    }
-    match (a.is_file_output(), opts.dir.is_some()) {
-        (true, false) => {
-            return Err(authorization(
-                "this program uses filesystem I/O; provide --dir <authorized-directory>",
-            ));
-        }
-        (false, true) => {
-            return Err(authorization(
-                "this program does not use filesystem I/O; remove --dir",
-            ));
-        }
-        _ => {}
     }
     let authorized_bytes = if let Some(p) = &opts.input {
         let mut bytes = Vec::new();
@@ -643,10 +674,13 @@ fn run(opts: Options) -> RunResult<i32> {
             }
             (Some(bytes), None, None) => execute_with_input(&a, budget, bytes),
             (None, Some(words), None) => execute_with_storage(&a, budget, words),
-            (None, None, Some(dir)) => {
-                execute_with_directory(&a, budget, dir, Arc::new(AtomicBool::new(false)))
-                    .map(|(v, _)| v)
-            }
+            (None, None, directory) if a.is_file_output() => execute_with_filesystem_permission(
+                &a,
+                budget,
+                directory.as_deref(),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .map(|(v, _)| v),
             (None, None, None) => execute(&a, budget),
             _ => Err("unsupported combined backing/output target".into()),
         }
