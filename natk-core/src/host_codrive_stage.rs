@@ -395,12 +395,6 @@ pub(super) fn lower<'src, 'sig>(
             following: split.following,
         });
     }
-    if !profile.optimize() {
-        return Err(unsupported_debug_profile(
-            f.body.span,
-            "Co-Drive terminal match lowering",
-        ));
-    }
     let (last, initial) = f
         .body
         .value
@@ -529,7 +523,11 @@ pub(super) fn lower<'src, 'sig>(
             "terminal Co-Drive match lacks explicit await arm",
         );
     }
-    if let Some(range) = selected_arm {
+    // Keep the typed proof for all profiles. Only Release uses it to
+    // remove actual dispatch arms and the corresponding continuation.
+    if profile.optimize()
+        && let Some(range) = selected_arm
+    {
         let chosen_origins: Vec<_> = start.origins.drain(range.clone()).collect();
         let chosen_code: Vec<_> = start.code.drain(range).collect();
         start.code.truncate(prefix_end);
@@ -541,7 +539,9 @@ pub(super) fn lower<'src, 'sig>(
         if selected != pending_arm {
             continuation = None;
         }
-    } else if let Some(tags) = &possible {
+    } else if profile.optimize()
+        && let Some(tags) = &possible
+    {
         keep_arm_subset(&mut start, prefix_end, tags, &arm_ranges);
         if !pending_arm.is_some_and(|p| tags.contains(&p)) {
             continuation = None;

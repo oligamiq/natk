@@ -5878,14 +5878,174 @@ async fn main()->u64{
 }
 
 #[test]
-fn unresolved_codrive_debug_graph_or_terminal_match_is_explicit() {
-    let src = standard_async_select_match(true, true);
-    assert!(compile(&src).is_ok());
-    let errors = natk_core::compile_with_profile(&src, natk_core::BuildProfile::Debug).unwrap_err();
-    assert!(
-        errors
-            .iter()
-            .any(|e| e.message.contains("debug profile") && e.message.contains("unsupported")),
-        "{errors:?}"
+fn codrive_debug_preserves_proven_ready_nominal_alternative_without_waiting() {
+    use natk_core::{BuildProfile, compile_with_profile};
+    let source = standard_async_select_match(false, true).replace(
+        "    match select2_step(p){",
+        "    advance_pair(&mut p,false);let w:TestWinner=finish_pair(p,false);match known_left(w){",
     );
+    for profile in [BuildProfile::Release, BuildProfile::Debug] {
+        let a = compile_with_profile(&source, profile).unwrap();
+        let mut marker = false;
+        let mut resume = false;
+        for p in Parser::new(0).parse_all(a.wasm()) {
+            match p.unwrap() {
+                Payload::ImportSection(s) => {
+                    marker |= s
+                        .into_imports()
+                        .any(|i| i.unwrap().name == "pair_wait_async")
+                }
+                Payload::ExportSection(s) => {
+                    resume |= s.into_iter().any(|e| e.unwrap().name == "__natk_resume")
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            (marker, resume),
+            (
+                profile == BuildProfile::Debug,
+                profile == BuildProfile::Debug
+            )
+        );
+        let (v, r) = execute_with_codrive_report(&a, 1_000_000).unwrap();
+        assert_eq!(v, Value::U64(1042));
+        assert_eq!(
+            (
+                r.guest_resume_calls,
+                r.registrations,
+                r.pending,
+                r.workers_started
+            ),
+            (0, 0, 0, 0)
+        );
+        for invalid in ["return 0;", "return false;"] {
+            assert!(
+                compile_with_profile(
+                    &source.replace("return select_observed(resumed,pool);", invalid),
+                    profile
+                )
+                .is_err()
+            );
+        }
+        let required = source.replace(
+            "async fn main",
+            "#[require(async_state_transition)]async fn main",
+        );
+        assert_eq!(
+            compile_with_profile(&required, profile).is_ok(),
+            profile == BuildProfile::Release
+        );
+        // Host no_suspend is not proven by absence of guest transition alone.
+        let no_suspend = source.replace("async fn main", "#[require(no_suspend)]async fn main");
+        assert!(compile_with_profile(&no_suspend, profile).is_err());
+    }
+}
+
+#[test]
+fn codrive_debug_nominal_pending_match_preserves_copy_lane_and_actual_dispatch() {
+    use natk_core::{BuildProfile, codrive::TestWake, compile_with_profile};
+    let source = standard_async_select_match(true, true)
+        .replace(
+            "    match select2_step(p){",
+            "    let k:u64=6*7;match select2_step(p){",
+        )
+        .replace(
+            "return select_observed(resumed,pool);",
+            "return select_observed(resumed,pool)+k;",
+        );
+    for (profile, width) in [(BuildProfile::Release, 2), (BuildProfile::Debug, 3)] {
+        let a = compile_with_profile(&source, profile).unwrap();
+        let mut types = Vec::new();
+        let mut imports = 0;
+        let mut funcs = Vec::new();
+        let mut resume = None;
+        for item in Parser::new(0).parse_all(a.wasm()) {
+            match item.unwrap() {
+                Payload::TypeSection(s) => {
+                    types.extend(s.into_iter_err_on_gc_types().map(Result::unwrap))
+                }
+                Payload::ImportSection(s) => imports = s.count(),
+                Payload::FunctionSection(s) => funcs.extend(s.into_iter().map(Result::unwrap)),
+                Payload::ExportSection(s) => {
+                    for e in s {
+                        let e = e.unwrap();
+                        if e.name == "__natk_resume" {
+                            resume = Some(e.index);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            types[funcs[(resume.unwrap() - imports) as usize] as usize]
+                .params()
+                .len(),
+            width
+        );
+        for (wake, value) in [(TestWake::Left, 1084), (TestWake::Right, 1141)] {
+            let (v, r) = natk_core::execute_with_codrive_wake(&a, 1_000_000, wake).unwrap();
+            assert_eq!(v, Value::U64(value));
+            assert_eq!(
+                (
+                    r.guest_resume_calls,
+                    r.registrations,
+                    r.stop_requests,
+                    r.settled
+                ),
+                (1, 1, 1, 2)
+            );
+        }
+        let (_, r) = execute_with_codrive_report(&a, 1_000_000).unwrap();
+        assert_eq!(
+            (r.guest_resume_calls, r.registrations, r.settled),
+            (1, 1, 2)
+        );
+    }
+}
+
+#[test]
+fn remaining_codrive_graph_and_named_debug_are_explicitly_unsupported() {
+    for source in [
+        r17_branch_source(true, true, true, true),
+        r9_composed_source(false),
+    ] {
+        assert!(compile(&source).is_ok());
+        let error =
+            natk_core::compile_with_profile(&source, natk_core::BuildProfile::Debug).unwrap_err();
+        assert!(
+            error
+                .iter()
+                .any(|e| e.message.contains("debug profile") && e.message.contains("unsupported")),
+            "{error:?}"
+        );
+    }
+}
+
+#[test]
+fn codrive_debug_terminal_match_ready_side_never_runs_unselected_wait() {
+    use natk_core::{BuildProfile, codrive::TestWake, compile_with_profile};
+    for (left, right, expected, counts) in [
+        (false, true, 1042, (0, 0, 0, 0)),
+        (true, false, 1099, (1, 1, 1, 0)),
+    ] {
+        let source = standard_async_select_match(left, right);
+        for profile in [BuildProfile::Release, BuildProfile::Debug] {
+            let a = compile_with_profile(&source, profile).unwrap();
+            let (v, r) =
+                natk_core::execute_with_codrive_wake(&a, 1_000_000, TestWake::Right).unwrap();
+            assert_eq!(v, Value::U64(expected));
+            assert_eq!(
+                (
+                    r.pending,
+                    r.workers_started,
+                    r.stop_requests,
+                    r.guest_resume_calls
+                ),
+                counts
+            );
+            assert_eq!(r.registrations, 0);
+        }
+    }
 }

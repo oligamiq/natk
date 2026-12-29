@@ -207,8 +207,9 @@ named inline Pending emission also follows the profile, keeping real live
 values in debug instead of release rematerialization (the test host is not
 exposed by this CLI). Conditional Pending also retains actual branch code and
 bounded optional continuation traffic under debug. Direct Co-Drive owned-pair
-stages also support debug (explicit authorized test runtime). Other specialized
-Core async/IO and WASI P1/P2/P3 debug artifacts are not yet supported and report
+stages and bounded terminal nominal matches also support debug (explicit
+authorized test runtime). Other specialized Core async/IO and WASI P1/P2/P3
+debug artifacts are not yet supported and report
 an explicit error rather than silently compiling release.
 
 A local project's `[build] profile = "debug"` (or `"release"`) sets the default.
