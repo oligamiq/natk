@@ -95,3 +95,32 @@ recompiled this framer and the complete existing native compiler source
 bundle, reproducing reference NKB and raw compiler bytes. The original
 Python framer is used only as a development oracle/seed; there is no Python
 interpreter dependency during the resulting runtime framing or compilation.
+
+### Repeated native builds (Xubuntu/Linux)
+
+With an already prepared native framer component, explicit manifest, and
+native compiler component, this launcher replaces the two runtime commands:
+
+```sh
+tools/native_build.sh --framer framer.p2.wasm \
+  --compiler verified-native-compiler-p2.wasm --output project-next.wasm \
+  --dir /caller/metadata::/metadata --dir /caller/entry::/entry \
+  --dir /caller/modules::/modules
+```
+
+Pass exactly the grants used when packaging the framer. The launcher does
+not enumerate files, parse a project manifest, infer modules, repackage the
+framer, or grant directories to the compiler. It uses stock Wasmtime and
+Bash/GNU core utilities only. It stages NKB and artifact in a private
+directory beside the explicitly chosen output; successful compilation
+publishes a new hardlink atomically with no overwrite (GNU `ln -T`).
+A failed framer/compiler never publishes an artifact. This is not a
+power-loss durability guarantee or a race protection against a hostile
+concurrent host directory. The output parent must support hardlinks.
+
+For an unchanged selected source set, the prepared framer is reusable.
+After editing a source file, refresh its exact decimal byte count in the
+manifest (for a selected file, `wc -c < file.nk`), preserving canonical
+path order and alias assignment. Profile/target changes are existing root
+manifest markers. Repackage only when the alias/mount/basename mapping or
+explicit backing limit changes; choose caller-approved headroom for edits.
