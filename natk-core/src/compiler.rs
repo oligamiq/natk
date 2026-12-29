@@ -3367,7 +3367,8 @@ pub fn load_bootstrap_artifact(bytes: Vec<u8>) -> Result<Artifact, String> {
                             | host_codrive::DEADLINE_GRAPH_ABI
                             | host_codrive::OP_GRAPH_ABI
                             | host_codrive::TASK_GRAPH_ABI
-                            | host_codrive::TASK_PARENT_GRAPH_ABI,
+                            | host_codrive::TASK_PARENT_GRAPH_ABI
+                            | host_codrive::TASK_SET_PARENT_GRAPH_ABI,
                             name,
                         ) if host_codrive::graph_edge_index(name).is_some() => codrive = true,
                         _ => return Err("unrecognized bootstrap backing capability import".into()),
@@ -3712,6 +3713,16 @@ pub fn execute_with_codrive_task_parent_events(
 ) -> Result<(Value, crate::codrive::DriveReport), String> {
     verify_artifact(artifact)?;
     host_codrive::execute_with_task_parent_events(artifact, fuel, events)
+}
+/// Explicit complete-two-task parent graph test provider, quota two only
+/// for this raw capability. Ordinary single-task profiles are unchanged.
+pub fn execute_with_codrive_task_set_parent_events(
+    artifact: &Artifact,
+    fuel: u64,
+    events: impl IntoIterator<Item = crate::codrive::TaskSetParentEvent>,
+) -> Result<(Value, crate::codrive::DriveReport), String> {
+    verify_artifact(artifact)?;
+    host_codrive::execute_with_task_set_parent_events(artifact, fuel, events)
 }
 /// Execute with exactly one caller-provided owned input byte buffer.
 pub fn execute_with_input(artifact: &Artifact, fuel: u64, bytes: Vec<u8>) -> Result<Value, String> {

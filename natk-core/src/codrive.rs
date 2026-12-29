@@ -215,6 +215,14 @@ pub enum TaskParentEvent {
     Release,
     Stop,
 }
+/// Explicit complete-two-task provider controller, separate from single
+/// Task and legacy pair events. ReleaseAll signals every actual parked
+/// scoped child after a real registration, not an invented second child.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskSetParentEvent {
+    ReleaseAll,
+    Stop,
+}
 /// Explicit protected-wait controller schedule. Unlike ordinary TestWake,
 /// Stop can signal only the freshly opened parent scope of a real wait.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

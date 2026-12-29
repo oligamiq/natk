@@ -749,3 +749,22 @@ bootstrap fixed point does not establish those broader features.
   or stop, timeout/retry, local left-only, active reap refusal. Independent
   preaudit no blocking issue in bounded single-dispatch profile.
 - [x] Independent actual review/full regression/exact native fixedpoint/push.
+
+### R48b actual explicit quota-two raw owner set
+
+- [x] Actual independent raw tests-only RED missing distinct event/type API.
+- [x] Explicit separate quota2, exact two distinct prepared members and
+  full count, frozen originals, actual physical return, complete actual
+  permit set (two, one or zero true workers), reason0/1, explicit reaps.
+- [x] Actual GREEN7 raw WAT + GREEN3 private real runtime State tests,
+  strict Clippy, independent exact source/ABI audit. Actual partial
+  watchdog retains tickets, mixed Done and pending outcomes preserve
+  immutable result, local cancel and external stop distinguished.
+  Third logical owner correctly refused, default quota1 unchanged.
+- [x] Independent actual review/full regression/exact native fixedpoint/push.
+
+Next dependency R48c: canonical A04 existing partial-field move syntax
+and 20-1 structural MustSettle. Actual Stage0/native currently allow only
+Copy u64 product fields. First bounded nonCopy product and per-field
+moves with actual source/runtime checks; then exact nonCopy sum payload
+and owned set source graph. No invented syntax or implicit packing/reap.

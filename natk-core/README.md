@@ -4019,3 +4019,23 @@ policies are retained. Wrong kind/orientation/mask and stale identities
 reject without erasing the legitimate scope. This is a single-dispatch
 driver slice; the raw two-task provider and source owner-set integration
 are separate, as is general concurrent scope-waiter admission.
+
+### Actual bounded two-task raw provider (R48b)
+
+Separate explicitly selected set2_parent_graph.v1 role and event driver,
+not default quota1. Exactly two genuine prepared JoinTicket tokens and
+provider task-count membership, never a scan of captured scalars. Marker
+returns the original left token after freezing both; actual physical
+return precedes host drive. Resume receives both tokens, same up-to-16
+captures and actual reason0/1. Two parked children use TaskSet2, one
+parked and one concrete Done use true single interest, both Done need no
+scope/event. No partial driven-ready before all terminal permits. Actual
+Stop preserves immutable completion and requests only pending children;
+ordinary ReleaseAll/local selected cancel/HostFailure preserve distinct
+outcomes; each ticket is explicitly reaped. Watchdog is abnormal and
+preserves owners, never invents a normal outcome. Existing quota1 and
+other driver routes remain distinct. All two logical owner slots are
+occupied here, even by Done tickets, so a third owner is not admitted.
+This is raw-Wasm host verification/execution, not a source-language
+complete TaskSet implementation. The existing nonCopy product/per-field
+ownership and nonCopy sum-payload gaps are separate dependencies.
