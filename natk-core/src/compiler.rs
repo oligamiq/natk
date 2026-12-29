@@ -998,12 +998,12 @@ impl<'src, 'sig> Body<'src, 'sig> {
         }
     }
     fn record(&mut self, op: impl FnOnce(&Self) -> crate::semantic_lowering::Operation) {
-        if self.semantic_operations.is_some() {
-            let op = op(self);
-            self.semantic_operations
-                .as_mut()
-                .expect("report enabled")
-                .push(op);
+        if self.semantic_operations.is_none() {
+            return;
+        }
+        let operation = op(self);
+        if let Some(operations) = &mut self.semantic_operations {
+            operations.push(operation);
         }
     }
     fn append_owners(&mut self, edge: crate::semantic_lowering::ReturnEdge) {
@@ -3375,7 +3375,7 @@ fn lower(
         }
     }
     if let Some(authority) = async_codrive_authority {
-        if let Some(report) = report.as_deref_mut() {
+        if let Some(report) = report {
             report.specialized_backend = true;
         }
         let mut mains = module.items.iter().filter_map(|i| match &i.value {
