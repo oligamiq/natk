@@ -42,3 +42,47 @@
 - Stage0 final focused tests 11/11; core and CLI all-target Clippy `-D warnings`, format checks, and diff check passed.
 - Native focused tests 4/4; fixed point separately generated stage1/2/3, each 407905 bytes, SHA-256 `ebfbf371118c0aec7ab31fcbaf823b05b21e89924445e98a9fc935cfc39d5ebc`, independent Wasm validation and exact cmp. Each stage independently compiles the direct (39 B, 42), borrowed-if (231 B, 82), and nested-match (254 B, 41) fixtures to byte-identical native outputs; each validated and Stage1 output executed. Native and Stage0 backend artifact sizes need not match, but observed values do. This was the core fixed-point and three fixtures, not a claim that every unrelated bootstrap verification script passed.
 - Main/remote/PATH integration and broader concurrent feature integration remain separate. Existing user project files untouched.
+
+## Integrated final-proof compatibility
+
+The terminal-value optimization changes one former negative computation
+fixture for a legitimate reason. For
+`fn main()->u64{if true{return 42;}else{return 0;}}`, the previous verified
+Native compiler emitted a 44-byte body with an empty block, constant,
+explicit return and synthetic unreachable sentinel. The integrated Native
+compiler emits a 42-byte artifact with a typed i64 block, constant and end
+only; both execute to 42. The previous native hard computation request
+returned rejection status 3710851747946; the integrated request succeeds and
+its bytes equal the unannotated source. Actual Stage0 final-byte computation
+evidence is also Verified. The final computation property excludes constants,
+local sets, block/end, return and drop, but does not exclude Unreachable.
+
+The old negative is therefore now an actual positive, not an exemption. An
+independent mutable value addition is the retained-computation negative:
+both compilers reject its hard request, both unannotated artifacts execute
+to 42 and contain real I64Add and checked trap instructions. The existing
+branch-label, early-return, owner and selected trap checks remain unchanged.
+Debug policy now preserves explicit terminal returns and the prior sentinel
+and does not take optional structured/multi-lane terminal optimizations.
+Source reachability and ownership checks remain identical.
+
+The native source-emission trace regression also measured these exact
+previous/current trap offsets (old verified compiler vs integrated
+compiler, actual Wasm validation and trace-to-Unreachable bijection):
+
+- Checked arithmetic `x+7`, `y-x`, `z*x`: 22/46/79 unchanged, kind 1
+  with each source span exact.
+- Checked unary `-x`: 10 unchanged, kind 1; indexed `s[i]`: 42
+  unchanged, kind 2.
+- Closed terminal if: old 34/44, new 34 (checked `x*7` kind 1);
+  only the synthetic outer sentinel disappeared.
+- Dynamic nominal match: old 44/46/47, new 40 (the actual invalid-tag
+  structural kind 3, exact full match span). The two outer sentinels
+  disappeared.
+- Known constructor match: old 21/22, new no traps; both were structural
+  sentinels.
+
+The assertions still require a one-to-one correspondence between emitted
+trace rows and actual Unreachable offsets, exact kinds/source spans, and
+the independent final classifier result. Only verified obsolete synthetic
+sentinel expectations were removed.

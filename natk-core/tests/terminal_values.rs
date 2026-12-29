@@ -281,3 +281,47 @@ fn nominal_product_lanes_and_borrowed_owner_keep_scope() {
     ));
     assert_eq!(execute(&a, 100_000).unwrap(), Value::U64(84));
 }
+
+#[test]
+fn debug_retains_explicit_terminal_returns_and_valid_owner_edges() {
+    use natk_core::{
+        BuildProfile, STANDARD_MODULES, compile_with_modules_profile_and_lowering,
+        compile_with_profile,
+    };
+    let source = "fn main()->u64{return 42;}";
+    let debug = compile_with_profile(source, BuildProfile::Debug).unwrap();
+    let release = compile_with_profile(source, BuildProfile::Release).unwrap();
+    let d = bodies(debug.wasm());
+    let r = bodies(release.wasm());
+    assert!(d[0].iter().any(|op| matches!(op, Operator::Return)));
+    assert!(d[0].iter().any(|op| matches!(op, Operator::Unreachable)));
+    assert!(
+        !r[0]
+            .iter()
+            .any(|op| matches!(op, Operator::Return | Operator::Unreachable))
+    );
+    for (source, wanted) in [(BORROWED_IF, 82), (NOMINAL_IF, 42), (NOMINAL_MATCH, 42)] {
+        let d = compile_with_profile(source, BuildProfile::Debug).unwrap();
+        let r = compile_with_profile(source, BuildProfile::Release).unwrap();
+        let dops = bodies(d.wasm());
+        let rops = bodies(r.wasm());
+        assert!(
+            dops[0]
+                .iter()
+                .filter(|op| matches!(op, Operator::Return))
+                .count()
+                > rops[0]
+                    .iter()
+                    .filter(|op| matches!(op, Operator::Return))
+                    .count()
+        );
+        for profile in [BuildProfile::Debug, BuildProfile::Release] {
+            let normal = compile_with_profile(source, profile).unwrap();
+            let (reported, _) =
+                compile_with_modules_profile_and_lowering(source, STANDARD_MODULES, profile)
+                    .unwrap();
+            assert_eq!(normal.wasm(), reported.wasm());
+            assert_eq!(execute(&normal, 100_000).unwrap(), Value::U64(wanted));
+        }
+    }
+}

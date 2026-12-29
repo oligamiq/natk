@@ -2136,6 +2136,12 @@ fn selfhost_literal_statement_if_preserves_labels_terminators_and_traps() {
     let compiler = compiler();
     for (source, value) in [
         ("#[require(branch)]fn main()->u64{if true{return 42;}}", 42),
+        // The terminal-value optimization removes the former synthetic
+        // Unreachable. Actual final computation is now absent.
+        (
+            "#[require(computation)]fn main()->u64{if true{return 42;}else{return 0;}}",
+            42,
+        ),
         (
             "#[require(branch)]fn main()->u64{if false{return 1;}else if !false{return 42;}else{return 3;}}",
             42,
@@ -2178,6 +2184,45 @@ fn selfhost_literal_statement_if_preserves_labels_terminators_and_traps() {
             }
         }
     }
+    // The required assertion is observational: final bytes agree with
+    // the unannotated program, and contain just a typed block and constant.
+    let plain = "fn main()->u64{if true{return 42;}else{return 0;}}";
+    let required = "#[require(computation)]fn main()->u64{if true{return 42;}else{return 0;}}";
+    let (status, plain_bytes) = output(&compiler, framed(plain, &[]));
+    assert_eq!(status, Value::U64(0));
+    let (status, required_bytes) = output(&compiler, framed(required, &[]));
+    assert_eq!(status, Value::U64(0));
+    assert_eq!(plain_bytes, required_bytes);
+    let bytes = required_bytes.unwrap();
+    assert_eq!(run(&bytes), 42);
+    for p in Parser::new(0).parse_all(&bytes) {
+        if let Payload::CodeSectionEntry(body) = p.unwrap() {
+            assert!(
+                body.get_operators_reader()
+                    .unwrap()
+                    .into_iter()
+                    .all(|op| matches!(
+                        op.unwrap(),
+                        Operator::Block { .. } | Operator::I64Const { .. } | Operator::End
+                    ))
+            );
+        }
+    }
+    let dynamic = "fn main()->u64{let mut n:u64=40;return n+2;}";
+    let (status, bytes) = output(&compiler, framed(dynamic, &[]));
+    assert_eq!(status, Value::U64(0));
+    let bytes = bytes.unwrap();
+    assert_eq!(run(&bytes), 42);
+    assert!(Parser::new(0).parse_all(&bytes).any(|p| {
+        match p.unwrap() {
+            Payload::CodeSectionEntry(body) => body
+                .get_operators_reader()
+                .unwrap()
+                .into_iter()
+                .any(|op| matches!(op.unwrap(), Operator::I64Add)),
+            _ => false,
+        }
+    }));
     for source in [
         "fn main()->u64{let x:u64=18446744073709551615;if true{return x+1;}else{return 42;}}",
         "fn main()->u64{let x:u64=1;if x/0>0{return 4;}else{return 42;}}",
@@ -2193,7 +2238,7 @@ fn selfhost_literal_statement_if_preserves_labels_terminators_and_traps() {
         "fn main()->u64{if true{return 42;}else{break;}}",
         "fn main()->u64{if false{return 42;}}",
         "#[require(branch)]fn f(b:bool)->u64{if b{return 42;}else{return 0;}}fn main()->u64{f(true)}",
-        "#[require(computation)]fn main()->u64{if true{return 42;}else{return 0;}}",
+        "#[require(computation)]fn main()->u64{let mut n:u64=40;return n+2;}",
     ] {
         let (status, bytes) = output(&compiler, framed(source, &[]));
         assert_ne!(status, Value::U64(0), "{source}");

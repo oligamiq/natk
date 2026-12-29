@@ -3007,7 +3007,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
             // state. Structured branches may still need a typed terminal
             // sentinel; do not emit a redundant one after a direct return.
             if matches!(terminal, TerminalValue::None)
-                && !matches!(self.code.last(), Some(I::Return))
+                && (!self.profile.optimize() || !matches!(self.code.last(), Some(I::Return)))
             {
                 self.push(I::Unreachable);
             }
@@ -3188,7 +3188,8 @@ fn check_function_body<'src, 'sig>(
         offset += sig.parameters[index].layout().len() as u32;
     }
     let mut terminal = TerminalValue::None;
-    if allow_closed_sync_calls
+    if profile.optimize()
+        && allow_closed_sync_calls
         && function.body.value.tail.is_none()
         && let Some(last) = function.body.value.statements.last()
     {

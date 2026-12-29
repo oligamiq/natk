@@ -437,6 +437,8 @@ fn actual_source_emission_trace_matches_final_wasm_and_compaction() {
         "../../examples/codes/bootstrap-compile-bundle.nk"
     ));
     let classifier = verifier();
+    // Structured terminal results remove outer synthetic sentinels. The
+    // actual checked traps and dynamic invalid-tag trap remain exact.
     for (source, wants) in [
         (
             "fn main()->u64{let mut x:u64=6;let y:u64=x+7;let z:u64=y-x;let q:u64=z*x;return q;}",
@@ -452,15 +454,15 @@ fn actual_source_emission_trace_matches_final_wasm_and_compaction() {
         ),
         (
             "fn main()->u64{let mut x:u64=6;let y:u64=2*3;if true{return x*7;}else{return x+1;}}",
-            vec![(1, "x*7"), (3, "")],
+            vec![(1, "x*7")],
         ),
         (
             "enum E{A(u64),B}fn main()->u64{let mut v:E=E::A(42);match v{E::A(n)=>{return n;},E::B=>{return 0;},}}",
-            vec![(3, ""), (3, ""), (3, "")],
+            vec![(3, "match v{E::A(n)=>{return n;},E::B=>{return 0;},}")],
         ),
         (
             "enum E{A(u64),B}fn main()->u64{match E::A(42){E::A(n)=>{return n;},E::B=>{return 0;},}}",
-            vec![(3, ""), (3, "")],
+            vec![],
         ),
     ] {
         let (input, raw) = artifact_output(&producer, source);
