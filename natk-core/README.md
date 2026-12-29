@@ -4412,8 +4412,11 @@ named inline Pending continuations accept debug. Actual synchronous helper
 and stage code follows the selected profile. Debug transfers demanded typed
 immutable values instead of release-only rematerialization. Mandatory
 liveness, bounded ABI, owner checks and named-await frame fusion remain in
-both modes. Conditional Pending routing, specialized Co-Drive and stdout/file
-lowerers still reject unsupported debug emission. Native bootstrapped compiler
+both modes. Conditional Pending selects the same owner state and only the
+actual runtime arm; debug keeps typed branch alternatives and actual optional
+continuation traffic rather than release constant routing. Existing bounded
+optional-frame restrictions still apply. Specialized Co-Drive and stdout/file
+lowerers reject unsupported debug emission. Native bootstrapped compiler
 and WASI command backends have no debug profile implementation yet. See
 `docs/superpowers/plans/2026-12-29-natk-output-build-profiles.md` for the explicit
 native integration path and proof requirements.

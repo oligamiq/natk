@@ -289,17 +289,19 @@ fn emit_branch_argument<'src>(
         if selected {
             body.scopes = true_state;
         }
-        let range = if selected {
-            then_start..then_end
-        } else {
-            else_start..else_end
-        };
-        let selected_origins: Vec<_> = body.origins.drain(range.clone()).collect();
-        let selected_code: Vec<_> = body.code.drain(range).collect();
-        body.code.truncate(start);
-        body.origins.truncate(start);
-        body.code.extend(selected_code);
-        body.origins.extend(selected_origins);
+        if body.profile.optimize() {
+            let range = if selected {
+                then_start..then_end
+            } else {
+                else_start..else_end
+            };
+            let selected_origins: Vec<_> = body.origins.drain(range.clone()).collect();
+            let selected_code: Vec<_> = body.code.drain(range).collect();
+            body.code.truncate(start);
+            body.origins.truncate(start);
+            body.code.extend(selected_code);
+            body.origins.extend(selected_origins);
+        }
     } else {
         body.join_owners(&true_state, &body.scopes, branch.condition.span)?;
         body.scopes = true_state;
@@ -574,7 +576,7 @@ fn emit_optional_branch<'src>(
     }
     if width > 0
         && (!allow_frame
-            || branch.selects_pending().is_some()
+            || (body.profile.optimize() && branch.selects_pending().is_some())
             || !pure_suffix_expr(&branch.ready.value)
             || !pure_suffix_expr(&branch.condition.value))
     {
@@ -597,7 +599,7 @@ fn emit_optional_branch<'src>(
     body.push(I::End);
     // The selected constant Pending arm is the only reachable code. The
     // unselected Ready arm and its suffix are still typechecked.
-    if branch.selects_pending() == Some(true) {
+    if body.profile.optimize() && branch.selects_pending() == Some(true) {
         let range = if branch.pending_when_true {
             then_start..then_end
         } else {
@@ -846,7 +848,10 @@ fn immutable_prefix_bool<'src>(
     }
 }
 
-fn tail_branch<'a, 'src>(f: &'a Function<'src>) -> Option<TailBranch<'a, 'src>> {
+fn tail_branch<'a, 'src>(
+    f: &'a Function<'src>,
+    profile: BuildProfile,
+) -> Option<TailBranch<'a, 'src>> {
     if f.body.value.tail.is_some() {
         return None;
     }
@@ -869,7 +874,11 @@ fn tail_branch<'a, 'src>(f: &'a Function<'src>) -> Option<TailBranch<'a, 'src>> 
     if !a && !b {
         return None;
     }
-    let selected = match optimization::constant(condition) {
+    let selected = match if profile.optimize() {
+        optimization::constant(condition)
+    } else {
+        None
+    } {
         Some(optimization::Constant::Bool(value)) => {
             // A proven Ready arm belongs to ordinary lowering; a proven
             // Pending arm still needs its actual host interest and token.
@@ -999,29 +1008,12 @@ pub(super) fn try_lower(
         .enumerate()
         .filter_map(|(i, s)| {
             let branch = optional_branch_assignment(&s.value)?;
-            (branch.selects_pending() != Some(false)).then_some((i, branch))
+            (!profile.optimize() || branch.selects_pending() != Some(false)).then_some((i, branch))
         })
         .collect();
-    let mut branch = tail_branch(f);
-    // Specialized conditional routing currently assumes optimization-time
-    // pruning or a bounded optional frame. Do not publish such a release
-    // topology under a debug profile until its physical alternatives are retained.
-    if !profile.optimize()
-        && (branch.is_some()
-            || !optional_assignments.is_empty()
-            || splits.iter().any(|&i| {
-                matches!(
-                    pending_split(&statements[i].value),
-                    Some(PendingSplit::Branch(_))
-                )
-            }))
-    {
-        return Some(Err(unsupported_debug_profile(
-            item_span,
-            "conditional Pending continuation",
-        )));
-    }
-    if chain.is_empty()
+    let mut branch = tail_branch(f, profile);
+    if profile.optimize()
+        && chain.is_empty()
         && let Some(b) = &mut branch
         && b.selected.is_none()
         && let Some(taken) = immutable_prefix_bool(&statements[..statements.len() - 1], b.condition)
@@ -1032,7 +1024,7 @@ pub(super) fn try_lower(
     }
     let direct = tail_expr(f).filter(|(_, e)| awaited_test(e).is_some());
     let mut folded_final_choice = false;
-    if chain.is_empty() && !splits.is_empty() && direct.is_none() {
+    if profile.optimize() && chain.is_empty() && !splits.is_empty() && direct.is_none() {
         // The routing hint can also remove a final optional interest after
         // previous real waits, but only when no later mandatory stage exists.
         // The final ordinary body will independently verify that the selected
@@ -1061,7 +1053,7 @@ pub(super) fn try_lower(
         }
     }
     let optional = optional_assignments.first();
-    if chain.is_empty() && splits.is_empty() && direct.is_none() {
+    if profile.optimize() && chain.is_empty() && splits.is_empty() && direct.is_none() {
         let ready_tail = optional.is_none()
             && branch.as_ref().is_some_and(|b| {
                 b.optional
@@ -1413,7 +1405,7 @@ pub(super) fn try_lower(
             begin = split + 1;
         }
         let optional_final = branch.as_ref().is_some_and(|b| b.optional)
-            || optional.is_some_and(|(_, b)| b.selects_pending().is_none());
+            || optional.is_some_and(|(_, b)| !profile.optimize() || b.selects_pending().is_none());
         if let Some((split, plan)) = optional {
             for stmt in &statements[begin..*split] {
                 match &stmt.value {

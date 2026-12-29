@@ -202,7 +202,8 @@ remain warnings. Debug does not currently emit names/DWARF or imply debugger
 breakpoint support. Direct Core `pending_once`, straight-line sequential and
 named inline Pending emission also follows the profile, keeping real live
 values in debug instead of release rematerialization (the test host is not
-exposed by this CLI). Conditional Pending routing, other specialized Core
+exposed by this CLI). Conditional Pending also retains actual branch code and
+bounded optional continuation traffic under debug. Other specialized Core
 async/IO and WASI P1/P2/P3 debug artifacts are not yet supported and report
 an explicit error rather than silently compiling release.
 

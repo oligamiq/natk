@@ -214,3 +214,105 @@ fn pending_debug_checks_actual_optimization_requirements() {
         assert!(compile_with_profile(&src.replace("expect(", "require("), profile).is_err());
     }
 }
+
+#[test]
+fn conditional_pending_debug_keeps_both_physical_arms() {
+    let source = "async fn main()->u64{let mut x:u64=0;if true{x=await test::pending_once(42);}else{x=await test::pending_once(1/0);}return x;}";
+    for profile in [BuildProfile::Release, BuildProfile::Debug] {
+        let artifact = compile_with_profile(source, profile).unwrap();
+        verify_artifact(&artifact).unwrap();
+        let (v, r) = natk_core::execute_with_report(&artifact, 100_000).unwrap();
+        assert_eq!(v, Value::U64(42));
+        assert_eq!((r.wakes, r.resumes), (1, 1));
+        let has_if = Parser::new(0)
+            .parse_all(artifact.wasm())
+            .any(|p| match p.unwrap() {
+                Payload::CodeSectionEntry(body) => body
+                    .get_operators_reader()
+                    .unwrap()
+                    .into_iter()
+                    .any(|op| matches!(op, Ok(Operator::If { .. }))),
+                _ => false,
+            });
+        assert_eq!(has_if, profile == BuildProfile::Debug);
+    }
+}
+
+#[test]
+fn conditional_pending_debug_saves_live_value_only_on_pending_path() {
+    for choice in [0, 1] {
+        let source = format!(
+            "async fn main()->u64{{let keep:u64=6*7;let mut x:u64=0;let flag=await test::pending_once({choice});if flag==1{{x=await test::pending_once(1);}}else{{x=2;}}return keep+x;}}"
+        );
+        for (profile, lanes) in [
+            (BuildProfile::Release, 0),
+            (BuildProfile::Debug, 1 + choice),
+        ] {
+            let artifact = compile_with_profile(&source, profile).unwrap();
+            verify_artifact(&artifact).unwrap();
+            let (v, r) = natk_core::execute_with_report(&artifact, 100_000).unwrap();
+            assert_eq!(v, Value::U64(44 - choice as u64));
+            assert_eq!((r.wakes, r.resumes), (1 + choice, 1 + choice));
+            assert_eq!(
+                (r.saved_scalar_lanes, r.restored_scalar_lanes),
+                (lanes, lanes)
+            );
+        }
+    }
+}
+
+#[test]
+fn debug_retains_static_ready_pending_alternative_without_executing_it() {
+    let sources = [
+        "async fn main()->u64{if true{return 42;}else{return await test::pending_once(1/0);}}",
+        "async fn main()->u64{let mut x:u64=0;if false{x=await test::pending_once(1/0);}else{x=42;}return x;}",
+        "async fn main()->u64{let flag:bool=true;let n=await test::pending_once(1);if flag{return 41+n;}else{return await test::pending_once(1/0);}}",
+    ];
+    for (idx, source) in sources.iter().enumerate() {
+        for profile in [BuildProfile::Release, BuildProfile::Debug] {
+            let artifact = compile_with_profile(source, profile).unwrap();
+            verify_artifact(&artifact).unwrap();
+            let (v, r) = natk_core::execute_with_report(&artifact, 100_000).unwrap();
+            assert_eq!(v, Value::U64(42));
+            assert_eq!(
+                (r.wakes, r.resumes),
+                (usize::from(idx == 2), usize::from(idx == 2))
+            );
+        }
+    }
+    let required = format!("#[require(no_suspend)]{}", sources[0]);
+    assert!(compile_with_profile(&required, BuildProfile::Release).is_ok());
+    assert!(compile_with_profile(&required, BuildProfile::Debug).is_err());
+}
+
+#[test]
+fn debug_conditional_pending_does_not_change_owner_join_or_selected_trap() {
+    let conflict = r#"#[noncopy] enum Owner{Live(u64)}
+fn consume(owner:Owner)->u64{match owner{Owner::Live(n)=>{return n;},}}
+async fn main()->u64{
+    let owner:Owner=Owner::Live(40);
+    let mut answer:u64=0;
+    let choice:u64=await test::pending_once(1);
+    if choice==1 {answer=await test::pending_once(consume(owner));}
+    else {answer=await test::pending_once(1);}
+    return answer;
+}"#;
+    for profile in [BuildProfile::Release, BuildProfile::Debug] {
+        assert!(compile_with_profile(conflict, profile).is_err());
+        let same_owner = conflict.replace("pending_once(1);}", "pending_once(consume(owner));}");
+        let a = compile_with_profile(&same_owner, profile).unwrap();
+        let (v, r) = natk_core::execute_with_report(&a, 100_000).unwrap();
+        assert_eq!(v, Value::U64(40));
+        assert_eq!((r.saved_scalar_lanes, r.restored_scalar_lanes), (2, 2));
+        let src = "async fn main()->u64{let mut x:u64=0;if false{x=await test::pending_once(42);}else{x=await test::pending_once(1/0);}return x;}";
+        let a = compile_with_profile(src, profile).unwrap();
+        assert!(natk_core::execute_with_report(&a, 100_000).is_err());
+        assert!(
+            compile_with_profile(
+                &src.replace("pending_once(42)", "pending_once(true)"),
+                profile
+            )
+            .is_err()
+        );
+    }
+}

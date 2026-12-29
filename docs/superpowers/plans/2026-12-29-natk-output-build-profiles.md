@@ -117,3 +117,11 @@ Source audit: bootstrap/codegen_expr.nk emit_expr_inflight checks typed(), then 
 - [ ] Run native selfhost fixed-point and Rust/native cross-profile shape tests on integration-approved base; do not use this isolated Rust candidate to edit the native machine lane.
 
 Task D evidence: RED tests failed on the previous bb32a158 explicit unsupported diagnostic (PID 3286939). Focused GREEN 10 tests (3288468). Expanded regression PID 3291090 verified 76 lib + 1 grouping + 6 inline fields + 7 pending fields + 6 rematerialization + 12 profile tests, all 108 passed, with actual debug lane traffic 2 versus release 0, two real wakes/resumes and result43. Trap/ownership and retained require/expect assertions passed. Clippy -D warnings PID 3293792 exit0 and fmt/diff checks clean. Conditional pending profile, stdout/WASI and native remain explicitly unfinished.
+
+### Task F: Conditional Pending output profiles
+
+- [x] RED: physical same-target branch retained, dynamic optional save/restore measured under both choices; old f36c33d rejects both with explicit unsupported (PID 3297502).
+- [x] Separate selected owner facts from optional branch instruction pruning; condition/arguments remain typed, owner/must-settle checks unchanged. Gate release-only constant routing in tail/optional assignment planning on profile; debug uses existing structured optional runtime ABI, with bounded lane rules and no fabricated results.
+- [x] GREEN both tests (PID 3298552); additional constant-Ready alternative executes without wake, retained final-byte no_suspend hard proof fails in debug while release passes (PID 3299773).
+- [x] Regression existing branch, optional-frame, sequence, rematerialization and proof paths: PID 3300557 verified 146 tests passed. Final owner/trap regression and clippy recorded below. Remaining Co-Drive, stdout/WASI and native are not covered by this step.
+Final PID 3302785: 16/16 profile tests including selected trap and matching/mismatched nonCopy ownership across branch; strict Clippy exit0. Total 147 unique scoped regressions across the previous suite and the new test. No unsupported lane claims.
