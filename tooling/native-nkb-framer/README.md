@@ -86,3 +86,12 @@ NATK_NATIVE_NKB_FRAMER=/path/to/native-framer.raw.wasm \
 NATK_NATIVE_SOURCE_READ_COMMAND=/path/to/verified-native-compiler-p2.wasm \
   cargo test -p natk-core --test native_nkb_framer -- --include-ignored
 ```
+
+For a standard WASI P2 runtime without the Rust host, use
+[the multi-file source adapter](../../runtime/native-source-multi-p2/README.md).
+It embeds the exact native generated framer, configured with an explicit
+alias/mount/basename map and bounded backing. Actual stock tests framed and
+recompiled this framer and the complete existing native compiler source
+bundle, reproducing reference NKB and raw compiler bytes. The original
+Python framer is used only as a development oracle/seed; there is no Python
+interpreter dependency during the resulting runtime framing or compilation.
