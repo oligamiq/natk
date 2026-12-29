@@ -1067,11 +1067,11 @@ fn debug_ordinary(sigs:&Block,target:u64)->bool{
     return true;
 }
 // Debug permits ordinary Core, the exact terminal single-interest
-// planner and verified Core/P1/P2 terminal I/O (real source policy emission). Other
+// planner and verified Core/P1/P2/P3 terminal I/O (real source policy emission). Other
 // effects/targets must not silently use release policy.
 fn debug_output_supported(s:&Input,symbols:&Block,sigs:&Block,target:u64)->bool{
     if debug_ordinary(&sigs,target){return true;}
-    if target<=2&&io_group(&sigs){return true;}
+    if target<=3&&io_group(&sigs){return true;}
     if target!=0||host_count(&sigs)!=0||callable_count(&sigs)!=1{return false;}
     let p:PendingPlan=pending_plan(&s,&symbols,&sigs);
     return p.code==1;
@@ -2525,7 +2525,7 @@ fn emit_wasi_p1(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Bl
 // build-time library fragments and the native compiler writes and verifies
 // the complete nested memory/program modules and component bytes.
 fn emit_wasi_component(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,plan:IoPlan,target:u64,optimize:bool)->u64{
-    if (target!=2&&target!=3)||(target==3&&!optimize){return 108;}
+    if target!=2&&target!=3{return 108;}
     let file:bool=plan.destination==70;
     let mut adapter:AdapterState=no_adapter();
     if target==2{

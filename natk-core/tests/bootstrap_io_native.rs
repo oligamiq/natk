@@ -1123,6 +1123,8 @@ fn profiled_wasi_program(file: bool, marker: &str) -> Vec<u8> {
         natk_core::verify_wasi_p1(&b).unwrap();
     } else if marker.starts_with("@wasi-p2") {
         natk_core::verify_wasi_p2(&b).unwrap();
+    } else if marker.starts_with("@wasi-p3") {
+        natk_core::verify_wasi_p3(&b).unwrap();
     } else {
         panic!("unsupported profiled test marker {marker}");
     }
@@ -1325,4 +1327,162 @@ fn native_p2_debug_emits_actual_nested_policy_and_unknown_warnings() {
     let (s, b) = compile_native_target(compiler, &source, &modules, "@wasi-p2-debug");
     assert!(matches!(s,Value::U64(n) if n&1023==107));
     assert!(b.is_none());
+}
+#[test]
+fn native_p3_debug_emits_actual_nested_policy_and_unknown_warnings() {
+    use natk_core::execute_with_artifact_and_diagnostics;
+    use wasmparser::{Operator, Parser, Payload};
+    for file in [false, true] {
+        let release = profiled_wasi_program(file, "@wasi-p3");
+        let debug = profiled_wasi_program(file, "@wasi-p3-debug");
+        let mut release_branches = 0;
+        let mut protocol = None;
+        for (bytes, debug) in [(&release, false), (&debug, true)] {
+            let modules: Vec<_> = Parser::new(0)
+                .parse_all(bytes)
+                .filter_map(|p| match p.unwrap() {
+                    Payload::ModuleSection {
+                        unchecked_range, ..
+                    } => Some(&bytes[unchecked_range]),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(modules.len(), 2);
+            let bodies: Vec<_> = Parser::new(0)
+                .parse_all(modules[1])
+                .filter_map(|p| match p.unwrap() {
+                    Payload::CodeSectionEntry(body) => Some(body),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(bodies.len(), if file { 16 } else { 10 });
+            let physical: Vec<Vec<u8>> = std::iter::once(modules[0].to_vec())
+                .chain(
+                    bodies
+                        .iter()
+                        .skip(1)
+                        .map(|body| modules[1][body.range()].to_vec()),
+                )
+                .collect();
+            if debug {
+                assert_eq!(
+                    physical,
+                    protocol.take().unwrap(),
+                    "all nonpolicy async protocol bodies must remain exact"
+                );
+            } else {
+                protocol = Some(physical);
+            }
+            let mut exports = Vec::new();
+            for payload in Parser::new(0).parse_all(bytes) {
+                if let Payload::ComponentExportSection(section) = payload.unwrap() {
+                    for export in section {
+                        exports.push(export.unwrap().name.name);
+                    }
+                }
+            }
+            assert_eq!(exports, ["wasi:cli/run@0.3.0"]);
+
+            let ops = bodies[0]
+                .get_operators_reader()
+                .unwrap()
+                .into_iter()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(ops.iter().any(|op| matches!(op, Operator::I64Add)), debug);
+            let branches = ops
+                .iter()
+                .filter(|op| matches!(op, Operator::If { .. }))
+                .count();
+            if debug {
+                assert!(branches > release_branches);
+            } else {
+                release_branches = branches;
+            }
+            assert!(!ops.iter().any(|op| matches!(op, Operator::Call { .. })));
+        }
+        assert_ne!(release, debug);
+    }
+    let compiler = native_compiler();
+    let modules = stdio_modules(false);
+    let source = HELLO.replace("async fn main", "#[expect(no_suspend)]async fn main");
+    let input = pack(&source, &modules, "@wasi-p3-debug");
+    let budget = input.len() * 32 + 32768;
+    let (s, b, rows) =
+        execute_with_artifact_and_diagnostics(compiler, 2_000_000_000, Some(input), budget)
+            .unwrap();
+    assert_eq!(s, Value::U64(0));
+    let bytes = b.unwrap().into_bytes();
+    natk_core::verify_wasi_p3(&bytes).unwrap();
+    let (_, plain) = compile_native_target(compiler, HELLO, &modules, "@wasi-p3-debug");
+    assert_eq!(bytes, plain.unwrap());
+    let rows = rows.unwrap().rows().collect::<Vec<_>>();
+    assert_eq!(rows.len(), 1);
+    assert_eq!((rows[0].property, rows[0].status), (8, 107));
+    let source = HELLO.replace("async fn main", "#[require(no_suspend)]async fn main");
+    let (s, b) = compile_native_target(compiler, &source, &modules, "@wasi-p3-debug");
+    assert!(matches!(s,Value::U64(n) if n&1023==107));
+    assert!(b.is_none());
+}
+
+#[test]
+#[ignore = "requires installed Wasmtime CLI"]
+fn native_p3_debug_real_stdout_file_authority_and_no_overwrite() {
+    native_profiled_wasi_real_stdout_file_authority_and_no_overwrite([
+        "@wasi-p3",
+        "@wasi-p3-debug",
+    ]);
+}
+#[test]
+#[ignore = "requires installed Wasmtime CLI"]
+fn native_p3_debug_real_partial_policy_and_error_settle() {
+    use std::process::Command;
+    let dir = std::env::temp_dir().join(format!(
+        "natk-p3-debug-policy-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("program.wasm");
+    for marker in ["@wasi-p3", "@wasi-p3-debug"] {
+        let compiler = native_compiler();
+        for (policy, expected, success) in [
+            (
+                CUSTOM.replace("return 2;", "let b:bool=false&&true;return 1+1;"),
+                b"abcde".as_slice(),
+                true,
+            ),
+            (
+                CUSTOM.replace("return 2;", "return total+1;"),
+                b"".as_slice(),
+                false,
+            ),
+            (
+                CUSTOM.replace("return 2;", "return 18446744073709551615+1;"),
+                b"".as_slice(),
+                false,
+            ),
+        ] {
+            let modules = [SourceModule {
+                path: "custom",
+                source: &policy,
+            }];
+            let (s, b) = compile_native_target(compiler, CUSTOM_ROOT, &modules, marker);
+            assert_eq!(s, Value::U64(0));
+            let b = b.unwrap();
+            natk_core::verify_wasi_p3(&b).unwrap();
+            fs::write(&path, b).unwrap();
+            let r = Command::new("wasmtime")
+                .arg("run")
+                .arg(&path)
+                .output()
+                .unwrap();
+            assert_eq!(r.status.success(), success, "{marker}: {r:?}");
+            assert_eq!(r.stdout, expected);
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
 }
