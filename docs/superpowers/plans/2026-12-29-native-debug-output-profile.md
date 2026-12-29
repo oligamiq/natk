@@ -41,3 +41,33 @@ Follow-up verified: 17/17 scoped native tests (branch11 + finite5 incl exhaustiv
 - RED PID3428571: valid direct terminal Pending debug request rejected status108. GREEN PID3429385: explicit Core single-callable planner code1 only; profile passed to checked prefix and argument emission, preserving separate nonordinary effect semantics. Unchanged actual Begin/Resume ABI and final verifier, no continuation captures when none survive suspension.
 - Actual Debug adds checked arithmetic and short-circuit conditional machinery that Release erases. Both execute42 through real host registration/pending/resume (1 each; saved/restored scalar lanes 0), same overflow trap and invalid namespace/typed/owned source rejection. Both reject forbidden no_suspend, no artifact. Existing computation proof reports retained effect protocol computation even on Release; no reinterpretation of proof meaning. Other native Debug async/backed/WASI paths remain explicitly unsupported.
 - Verified native branch14/14 + terminal regression2/2, strict Clippy exit0 PID3432253, fmt/diff clean. Fresh three-generation native compiler PID3434644, source992593B SHA256 8802a455bac8f24926dd91e15854b94c82c6d53407b758e644c54b5ae097f5c1; stage1/2/3 all509034B SHA256 e206a4723da48bf4c1fe43a9ff2629148820648732cebf668d3a1ccb6bdde5f7, validate/cmp. Stage3 terminal Release152B SHA256 86b7b92030b992a37c3a9ad8ee78900496dd399adb0e76c160e532bd25e67d75 vs Debug187B SHA256 d74f4ee932f97e537ea64247cffa2436ced92481c419cb3e6fad1fbf2d9a157f, both execute42; actual Debug i64.add/if present, Release absent; prior native release exact-byte match for this terminal source plus existing ordinary/machine fixtures and arith/nominal/borrow/ready_async/pending_sequence. Evidence /mnt/xubuntu-extra/natk-native-profile-fp.dbBuIO FP_DONE.
+
+## Integration with structured terminal values and native graph
+
+The common native statement/block/match traversal carries explicit
+EmissionPolicy and terminal mode together. Source-known owner selection
+remains independent of physical output. Release can take checked direct,
+structured and nominal multi-lane terminal paths; Debug leaves explicit
+returns, branch alternatives and validation sentinels. Legacy Release-only
+callers retain the same wrapper contract, including the nominal task graph.
+
+Actual combined tests preserve both profiles' scalar and borrowed-owner
+execution, nominal multi-lane ownership transfer, and hard computation
+proof behavior. The former Release advisory about a synthetic terminal
+Unreachable disappeared with the verified terminal-value optimization:
+actual Release final operators are only block/constant/end, and the
+plain, expect and require artifacts are byte-identical; Debug retains
+the original computation and branch advisories. No proof meaning changes.
+
+Combined verification: 245 scoped Rust tests plus 2 packer tests
+passed, with 2 explicit native stock-runtime ignored tests, all-target
+strict Clippy and format checks in all three workspaces. The actual
+combined 27-unit bootstrap bundle was 1,021,125 bytes, SHA-256
+`70df973c693e2f3890313e64c00e4df5f7e75eabe1e629430388e4a14c73bcd8`.
+Native Stage1, Stage2 and Stage3 were each exactly 524,230 bytes,
+SHA-256 `cd79c1da6cc36639283d0019d352f86ea3df989cd141f415bfaa73d0841d1b91`;
+all validated and byte-matched, and all sample checks/rejected cases
+completed. Direct execution of the actual Stage3 compiler for the ten
+native profile tests confirmed real pure, finite/state, terminal-value
+and single Pending profile behavior, owner/trap checks, and hard/advisory
+proof outcomes. No Stage0 fallback was used for those final profile tests.

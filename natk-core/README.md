@@ -4453,7 +4453,10 @@ retains proven-unreachable terminal alternatives physically; a Ready result
 does not register or resume the retained wait. Co-Drive graph, named
 composition and stdout/file lowerers reject unsupported debug emission.
 The native bootstrapped compiler supports ordinary synchronous Core Debug
-output via explicit root transport metadata as described above; other
-native Debug backends and WASI remain unsupported. See
+(including finite/state dispatch) and the exact direct terminal single
+Pending route via explicit root transport metadata. Its named/multi-stage
+async, other backed and WASI Debug routes remain explicitly unsupported.
+Native Debug keeps physical terminal returns; Release can use checked
+structured terminal values, including nominal multi-lane results. See
 `docs/superpowers/plans/2026-12-29-natk-output-build-profiles.md` for the explicit
 native integration path and proof requirements.
