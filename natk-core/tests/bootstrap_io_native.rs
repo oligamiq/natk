@@ -862,8 +862,36 @@ fn native_debug_core_stdlib_io_preserves_file_authority_and_actual_output() {
 }
 
 #[test]
-fn native_core_io_unsupported_source_proofs_fail_closed_in_both_profiles() {
+fn native_core_io_actual_root_and_policy_proofs_and_warnings() {
+    use natk_core::{DiagnosticRecord, execute_with_artifact_and_diagnostics};
     let compiler = native_compiler();
+    let run = |source: &str, modules: &[SourceModule<'_>], marker: &str| {
+        let input = pack(source, modules, marker);
+        let budget = input.len() * 32 + 32768;
+        let (status, publication, diagnostic) = execute_with_artifact_and_diagnostics(
+            compiler,
+            2_000_000_000,
+            Some(input.clone()),
+            budget,
+        )
+        .unwrap();
+        let rows = diagnostic
+            .map(|d| d.rows().collect::<Vec<_>>())
+            .unwrap_or_default();
+        (status, publication.map(|p| p.into_bytes()), rows, input)
+    };
+    let row = |input: &[u8], attr: &str, property, status| {
+        let offset = input
+            .windows(attr.len())
+            .position(|r| r == attr.as_bytes())
+            .unwrap();
+        DiagnosticRecord {
+            property,
+            status,
+            start: offset as u64,
+            end: (offset + attr.len()) as u64,
+        }
+    };
     for marker in [
         "@core-release",
         "@core-debug",
@@ -871,47 +899,147 @@ fn native_core_io_unsupported_source_proofs_fail_closed_in_both_profiles() {
         "@wasi-p2",
         "@wasi-p3",
     ] {
-        for attr in [
-            "#[require(no_suspend)]",
-            "#[expect(no_suspend)]",
-            "#[require(computation)]",
-        ] {
-            let source = CUSTOM_ROOT.replace("async fn main", &format!("{attr}async fn main"));
-            let modules = [SourceModule {
-                path: "custom",
-                source: CUSTOM,
-            }];
-            let (s, b) = compile_native_target(compiler, &source, &modules, marker);
-            assert!(
-                matches!(s, Value::U64(n) if n & 1023 == 107),
-                "{marker} {attr}: {s:?}"
-            );
-            assert!(b.is_none());
+        let expect = "#[expect(no_suspend,no_alloc)]";
+        let source = CUSTOM_ROOT.replace("async fn main", &format!("{expect}async fn main"));
+        let modules = [SourceModule {
+            path: "custom",
+            source: CUSTOM,
+        }];
+        let (status, bytes, rows, input) = run(&source, &modules, marker);
+        assert_eq!(status, Value::U64(0), "{marker}");
+        let core = marker.starts_with("@core");
+        assert_eq!(
+            rows,
+            vec![
+                row(&input, expect, 4, 107),
+                row(&input, expect, 8, if core { 106 } else { 107 })
+            ]
+        );
+        let bytes = bytes.unwrap();
+        let (_, plain) = compile_native_target(compiler, CUSTOM_ROOT, &modules, marker);
+        assert_eq!(
+            bytes,
+            plain.unwrap(),
+            "proof attributes must not change artifact"
+        );
+        if core {
+            let art = load_bootstrap_artifact(bytes).unwrap();
+            let sink = Sink::default();
+            let (v, r) = execute_with_output(
+                &art,
+                100_000,
+                Some(Box::new(sink.clone())),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .unwrap();
+            assert_eq!(v, Value::Enum { tag: 1, payload: 0 });
+            assert_eq!(*sink.0.lock().unwrap(), b"abcde");
+            assert!(r.pending > 0);
         }
+        let source = CUSTOM_ROOT.replace("async fn main", "#[require(no_suspend)]async fn main");
+        let (status, bytes, rows, _) = run(&source, &modules, marker);
+        let wanted = if core { 106 } else { 107 };
+        assert!(
+            matches!(status,Value::U64(n) if n&1023==wanted),
+            "{marker}: {status:?}"
+        );
+        assert!(bytes.is_none() && rows.is_empty());
         for root in [
             CUSTOM_ROOT.replace("return await", "#[require(no_suspend)]return await"),
             CUSTOM_ROOT.replace("return await", "#[expect(no_suspend)]return await"),
         ] {
-            let modules = [SourceModule {
-                path: "custom",
-                source: CUSTOM,
-            }];
-            let (s, b) = compile_native_target(compiler, &root, &modules, marker);
-            assert_ne!(s, Value::U64(0), "{marker} {root}");
-            assert!(b.is_none());
+            let (s, b, rows, _) = run(&root, &modules, marker);
+            assert_ne!(s, Value::U64(0));
+            assert!(b.is_none() && rows.is_empty());
         }
-        for source in [
-            CUSTOM.replace("fn portion", "#[require(computation)]fn portion"),
-            CUSTOM.replace("return 2;", "#[require(computation)]return 2;"),
-            CUSTOM.replace("fn portion", "#[expect(computation)]fn portion"),
-        ] {
-            let modules = [SourceModule {
-                path: "custom",
-                source: &source,
-            }];
-            let (s, b) = compile_native_target(compiler, CUSTOM_ROOT, &modules, marker);
-            assert_ne!(s, Value::U64(0), "{marker} {source}");
-            assert!(b.is_none());
+    }
+    for marker in ["@core-release", "@core-debug"] {
+        let empty = HELLO.replace("Hello, world!\\n", "");
+        let ready = empty.replace(
+            "async fn main",
+            "#[require(no_suspend)]#[expect(no_suspend)]async fn main",
+        );
+        let (s, b, rows, _) = run(&ready, &stdio_modules(false), marker);
+        assert_eq!(s, Value::U64(0));
+        assert!(rows.is_empty());
+        let art = load_bootstrap_artifact(b.unwrap()).unwrap();
+        let sink = Sink::default();
+        let (_, r) = execute_with_output(
+            &art,
+            100_000,
+            Some(Box::new(sink.clone())),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        assert_eq!(r.pending, 0);
+        assert!(sink.0.lock().unwrap().is_empty());
+        let attr = "#[expect(computation,no_suspend)]";
+        let policy = CUSTOM
+            .replace("fn portion", &format!("{attr}fn portion"))
+            .replace(
+                "if offset>=5 {return 0;} if offset>=4{return 1;} return 2;",
+                "1+1",
+            );
+        let modules = [SourceModule {
+            path: "custom",
+            source: &policy,
+        }];
+        let (s, b, rows, input) = run(CUSTOM_ROOT, &modules, marker);
+        assert_eq!(s, Value::U64(0));
+        if marker == "@core-debug" {
+            assert_eq!(rows, vec![row(&input, attr, 1, 106)]);
+        } else {
+            assert!(rows.is_empty());
         }
+        let art = load_bootstrap_artifact(b.unwrap()).unwrap();
+        let sink = Sink::default();
+        // Constant request of two eventually exceeds final one byte; both
+        // profiles must produce the same real bounded-policy error.
+        let (v, _) = execute_with_output(
+            &art,
+            100_000,
+            Some(Box::new(sink.clone())),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        assert_eq!(
+            v,
+            Value::Enum {
+                tag: 0,
+                payload: (6 << 32) | 8
+            }
+        );
+        assert_eq!(*sink.0.lock().unwrap(), b"abcdefgh");
+        let hard = policy.replace(attr, "#[require(computation)]#[expect(no_suspend)]");
+        let modules = [SourceModule {
+            path: "custom",
+            source: &hard,
+        }];
+        let (s, b, rows, _) = run(CUSTOM_ROOT, &modules, marker);
+        if marker == "@core-debug" {
+            assert!(matches!(s,Value::U64(n) if n&1023==106));
+            assert!(b.is_none() && rows.is_empty());
+        } else {
+            assert_eq!(s, Value::U64(0));
+            assert!(b.is_some() && rows.is_empty());
+        }
+        let unknown_attr = "#[expect(no_suspend)]";
+        let helper = CUSTOM.replace("pub fn acquire", &format!("{unknown_attr}pub fn acquire"));
+        let modules = [SourceModule {
+            path: "custom",
+            source: &helper,
+        }];
+        let (s, b, rows, input) = run(CUSTOM_ROOT, &modules, marker);
+        assert_eq!(s, Value::U64(0));
+        assert!(b.is_some());
+        assert_eq!(rows, vec![row(&input, unknown_attr, 8, 107)]);
+        let helper = helper.replace(unknown_attr, "#[require(no_suspend)]");
+        let modules = [SourceModule {
+            path: "custom",
+            source: &helper,
+        }];
+        let (s, b, rows, _) = run(CUSTOM_ROOT, &modules, marker);
+        assert!(matches!(s,Value::U64(n) if n&1023==107));
+        assert!(b.is_none() && rows.is_empty());
     }
 }

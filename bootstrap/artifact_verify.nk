@@ -1962,3 +1962,31 @@ pub fn verify_terminal_policy_body(out:&Block,start:u64,end:u64)->bool{
     let flow:Flow=instructions(&out,op,end,0,1,false,0);
     return flow.next==end&&flow.term==1;
 }
+
+// Exact final Core I/O evidence. Source scope is separately established
+// by the terminal plan: physical start/resume and the resolved policy
+// body. Ready stdout never invokes the policy from its actual protocol.
+pub fn io_final_operations(out:&Block,file:bool,ready:bool,ok:u64,err:u64,policy:bool)->u64{
+    if !io_stdout_wasm(&out,file,ready,ok,err){return missing();}
+    let end:u64=length(&out);let t:Section=section(&out,8,end,1);
+    let i:Section=section(&out,t.end,end,2);let f:Section=section(&out,i.end,end,3);
+    let e:Section=section(&out,f.end,end,7);let c:Section=section(&out,e.end,end,10);
+    let mut n:u64=3;if ready{n=2;}
+    if !policy&&!ready{return effect_code_operations(&out,c,n);}
+    let at:u64=exact_u32(&out,c.start,c.end,n);
+    let first:Section=io_body(&out,at,c.end);
+    if first.start==missing(){return missing();}
+    let mut body:Section=first;
+    if policy{
+        let mut next_at:u64=first.end;
+        if !ready{
+            let resume:Section=io_body(&out,next_at,c.end);
+            if resume.start==missing(){return missing();}next_at=resume.end;
+        }
+        body=io_body(&out,next_at,c.end);
+        if body.start==missing()||body.end!=c.end{return missing();}
+    }
+    let start:u64=body_declarations(&out,body.start,body.end);
+    if start==missing()||start>body.end{return missing();}
+    return retained_operations(&out,start,body.end,start,body.end);
+}

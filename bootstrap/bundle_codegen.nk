@@ -129,6 +129,7 @@ use bootstrap::artifact_verify::pending_slice_wasm;
 use bootstrap::artifact_verify::pending_sequence_wasm;
 use bootstrap::artifact_verify::closed_effect_operations;
 use bootstrap::artifact_verify::io_stdout_wasm;
+use bootstrap::artifact_verify::io_final_operations;
 use bootstrap::wasi_adapter_p1::p1_stdout_header;
 use bootstrap::wasi_adapter_p1::p1_stdout_before_policy;
 use bootstrap::wasi_adapter_p1::p1_stdout_after_policy;
@@ -260,7 +261,7 @@ fn main_index(s:&Input,sigs:&Block)->u64{
 // The ordinary closed target admits only Ready calls. A separate finite
 // terminal-effect plan is checked before ordinary emission.
 fn supported(s:&Input,symbols:&Block,sigs:&Block)->bool{
-    let mut i:u64=0;
+    let terminal_io:bool=io_group(&sigs);let mut i:u64=0;
     while i<record_count(&sigs){
         if record_field(&sigs,i,0)==1{
             let asynchronous:bool=(record_field(&sigs,i,6)&2)!=0;
@@ -275,7 +276,7 @@ fn supported(s:&Input,symbols:&Block,sigs:&Block)->bool{
                             if a.count==0{return false;}
                             let group:OptimizationGroup=optimization_group(&s,a);
                             if group.code!=0{return false;}
-                            if host_count(&sigs)!=0&&!codrive_root_group(&s,&sigs,i,group){return false;}
+                            if !terminal_io&&host_count(&sigs)!=0&&!codrive_root_group(&s,&sigs,i,group){return false;}
                         },
                         Parsed::Err(e)=>{return false;},
                     }
@@ -631,24 +632,20 @@ fn root_optimization(s:&Input,symbols:&Block,sigs:&Block)->OptimizationGroup{
 // signatures retain that row order even when Wasm indices are assigned.
 // Count maximum diagnostic backing across actual defined source functions.
 fn warning_catalog(s:&Input,symbols:&Block,sigs:&Block)->CheckResult{
-    let mut words:u64=0;let mut first:u64=0;let mut last:u64=0;
+    let terminal_io:bool=io_group(&sigs);let mut words:u64=0;let mut first:u64=0;let mut last:u64=0;
     let mut previous:u64=0;let mut i:u64=0;
     while i<record_count(&sigs){
         if record_field(&sigs,i,0)==1&&record_field(&sigs,i,10)==0{
             let group:OptimizationGroup=function_optimization(&s,&symbols,&sigs,i);
             if group.code!=0{return CheckResult{code:2,start:group.start,end:group.end,value:0};}
             if group.hard!=0||group.warning_words!=0{
-                // Terminal I/O has no verified source proof scope yet. Its
-                // intrinsic registry is not included in host_count. Never
-                // silently pass unsupported requirements or expectations.
-                if io_group(&sigs){return CheckResult{code:2,start:group.start,end:group.end,value:0};}
-                if codrive_graph_authority(&sigs)!=missing()&&!codrive_root_group(&s,&sigs,i,group){return CheckResult{code:2,start:group.start,end:group.end,value:0};}
+                if !terminal_io&&codrive_graph_authority(&sigs)!=missing()&&!codrive_root_group(&s,&sigs,i,group){return CheckResult{code:2,start:group.start,end:group.end,value:0};}
                 if group.start<previous||group.end<=group.start{return CheckResult{code:2,start:group.start,end:group.end,value:0};}
-                if check_property_mask(group.hard|group.expected)!=0&&host_count(&sigs)!=0{return CheckResult{code:2,start:group.start,end:group.end,value:0};}
+                if !terminal_io&&check_property_mask(group.hard|group.expected)!=0&&host_count(&sigs)!=0{return CheckResult{code:2,start:group.start,end:group.end,value:0};}
                 previous=group.end;
             }
             if group.warning_words!=0{
-                if (host_count(&sigs)!=0&&!codrive_root_group(&s,&sigs,i,group))||words>missing()-group.warning_words{return CheckResult{code:2,start:group.start,end:group.end,value:0};}
+                if (!terminal_io&&host_count(&sigs)!=0&&!codrive_root_group(&s,&sigs,i,group))||words>missing()-group.warning_words{return CheckResult{code:2,start:group.start,end:group.end,value:0};}
                 if words==0{first=group.start;last=group.end;}
                 words=words+group.warning_words;
             }
@@ -842,7 +839,7 @@ fn statement_evidence(s:&Input,symbols:&Block,sigs:&Block)->StatementEvidence{
             let start:u64=record_field(&sigs,i,8);let end:u64=record_field(&sigs,i,9);
             let fun:OptimizationGroup=function_optimization(&s,&symbols,&sigs,i);
             if fun.code!=0{return invalid_statement_evidence(2,fun.start,fun.end);}
-            if check_end==0&&check_property_mask(fun.hard|fun.expected)!=0{check_start=fun.start;check_end=fun.end;}
+            if check_end==0&&check_property_mask(fun.hard|fun.expected)!=0&&!io_group(&sigs){check_start=fun.start;check_end=fun.end;}
             let open:Token=next(&s,start);let mut pos:u64=token_span(open).end;
             if symbol(&s,open)!=123{return invalid_statement_evidence(1,start,end);}
             while pos<end{
@@ -854,7 +851,7 @@ fn statement_evidence(s:&Input,symbols:&Block,sigs:&Block)->StatementEvidence{
                             match attributes(&s,n.start,n.body_start){
                                 Parsed::Ok(a)=>{
                                     let group:OptimizationGroup=optimization_group(&s,a);
-                                    if a.count==0||a.count!=n.count||a.start!=n.start||a.end>n.body_start||group.code!=0||host_count(&sigs)!=0{return invalid_statement_evidence(2,a.start,a.end);}
+                                    if a.count==0||a.count!=n.count||a.start!=n.start||a.end>n.body_start||group.code!=0||io_group(&sigs)||host_count(&sigs)!=0{return invalid_statement_evidence(2,a.start,a.end);}
                                     if check_end==0&&check_property_mask(group.hard|group.expected)!=0{check_start=a.start;check_end=a.end;}
                                     if words==0{
                                         if finite_statement_effect(&s,&symbols,&sigs){return invalid_statement_evidence(2,a.start,a.end);}
@@ -1288,6 +1285,12 @@ pub fn compile_prepared_with_diagnostics(s:&Input,symbols:&Block,layout:&Block,s
     if evidence.code!=0||evidence.proof_words!=0||evidence.trace_words!=0{return pack_status(107,evidence.start,evidence.end);}
     let result:Compilation=compile_prepared_inner(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out);
     if result.code!=0{return result.code;}
+    if io_group(&sigs){
+        let plan:IoPlan=io_plan(&s,&symbols,&layout,&sigs);
+        if plan.status!=0{return plan.status;}
+        let target:u64=request_target(&s,&symbols);
+        return collect_io_expectations(&s,&symbols,&sigs,&out,&mut diagnostics,plan,target,warnings);
+    }
     if result.closed_effect==2{
         let root:OptimizationGroup=root_optimization(&s,&symbols,&sigs);
         let owner:u64=entry_owner(&s,&sigs);
@@ -1312,9 +1315,12 @@ fn compile_prepared_inner(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,loca
     if io_group(&sigs){
         let plan:IoPlan=io_plan(&s,&symbols,&layout,&sigs);
         if plan.status!=0{return compiled(plan.status,false);}
-        if target==1{return compiled(emit_wasi_p1(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,plan),false);}
-        if target==2||target==3{return compiled(emit_wasi_component(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,plan,target),false);}
-        return compiled(emit_io(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,plan,optimize),false);
+        let mut emitted:u64=0;
+        if target==1{emitted=emit_wasi_p1(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,plan);}
+        else if target==2||target==3{emitted=emit_wasi_component(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,plan,target);}
+        else{emitted=emit_io(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,plan,optimize);}
+        if emitted!=0{return compiled(emitted,false);}
+        return compiled(finish_io_requirements(&s,&symbols,&sigs,&out,plan,target),false);
     }
     // These target profiles currently implement exactly the verified bounded
     // terminal-I/O ABI; do not fall back to incompatible Core artifacts.
@@ -2314,6 +2320,103 @@ fn io_plan(s:&Input,symbols:&Block,layout:&Block,sigs:&Block)->IoPlan{
         },
         Parsed::Err(e)=>{return io_bad_plan(pack_status(202,e.start,e.end));},
     }
+}
+// Whole-function source provenance: the terminal planner checks the
+// exact root acquisition/transfer closure and resolves one physical
+// source policy. All other fused/helper scopes are expressly Unknown.
+fn io_proof_scope(s:&Input,sigs:&Block,plan:IoPlan,owner:u64)->u64{
+    if owner==entry_owner(&s,&sigs){return 1;}
+    if owner==plan.policy{return 2;}
+    return 0;
+}
+fn io_property_status(bit:u64,scope:u64,target:u64,ready:bool,operations:u64)->u64{
+    // Nested WASI adapter/host semantics are not a proven absence.
+    if target!=0||scope==0||operations==missing(){return 107;}
+    if bit==8{
+        if scope==2||ready{return 0;}
+        return 106;
+    }
+    let op:u64=operation_mask(bit);
+    if op!=0{
+        if (operations&op)!=0{return 106;}
+        if scope==2{return 0;}
+    }
+    return 107;
+}
+fn io_scope_operations(out:&Block,plan:IoPlan,target:u64,scope:u64)->u64{
+    if target!=0||scope==0{return missing();}
+    let file:bool=plan.destination==70;let ready:bool=plan.text_len==0&&!file;
+    return io_final_operations(&out,file,ready,plan.success,plan.residual,scope==2);
+}
+fn finish_io_requirements(s:&Input,symbols:&Block,sigs:&Block,out:&Block,plan:IoPlan,target:u64)->u64{
+    let ready:bool=plan.destination==69&&plan.text_len==0;let mut i:u64=0;
+    while i<record_count(&sigs){
+        if record_field(&sigs,i,0)==1&&record_field(&sigs,i,10)==0{
+            let group:OptimizationGroup=function_optimization(&s,&symbols,&sigs,i);
+            if group.code!=0{return pack_status(107,group.start,group.end);}
+            if group.hard!=0{
+                let scope:u64=io_proof_scope(&s,&sigs,plan,i);
+                let operations:u64=io_scope_operations(&out,plan,target,scope);
+                let mut pos:u64=group.start;
+                while pos<group.end{
+                    let attr:OptimizationAttr=optimization_attribute(&s,pos,group.end);
+                    if attr.code!=0||attr.start<pos||attr.end<=attr.start||attr.end>group.end{return pack_status(107,group.start,group.end);}
+                    if attr.required!=0{
+                        let mut bit:u64=1;
+                        while bit<=1048576{
+                            if (attr.mask&bit)!=0{
+                                let status:u64=io_property_status(bit,scope,target,ready,operations);
+                                if status!=0{return pack_status(status,attr.start,attr.end);}
+                            }
+                            bit=bit<<1;
+                        }
+                    }
+                    pos=attr.end;
+                }
+                if pos!=group.end{return pack_status(107,group.start,group.end);}
+            }
+        }
+        i=i+1;
+    }
+    return 0;
+}
+fn collect_io_expectations(s:&Input,symbols:&Block,sigs:&Block,out:&Block,diagnostics:&mut Block,plan:IoPlan,target:u64,warnings:CheckResult)->u64{
+    let ready:bool=plan.destination==69&&plan.text_len==0;let mut i:u64=0;let mut planned:u64=0;let mut previous:u64=0;
+    while i<record_count(&sigs){
+        if record_field(&sigs,i,0)==1&&record_field(&sigs,i,10)==0{
+            let group:OptimizationGroup=function_optimization(&s,&symbols,&sigs,i);
+            if group.code!=0{return pack_status(107,group.start,group.end);}
+            if group.warning_words!=0{
+                if group.start<previous||group.end<=group.start||planned>warnings.value||group.warning_words>warnings.value-planned{return pack_status(107,group.start,group.end);}
+                let scope:u64=io_proof_scope(&s,&sigs,plan,i);
+                let operations:u64=io_scope_operations(&out,plan,target,scope);
+                let mut pos:u64=group.start;let mut words:u64=0;
+                while pos<group.end{
+                    let attr:OptimizationAttr=optimization_attribute(&s,pos,group.end);
+                    if attr.code!=0||attr.start<pos||attr.end<=attr.start||attr.end>group.end{return pack_status(107,group.start,group.end);}
+                    if attr.required==0{
+                        let mut bit:u64=1;
+                        while bit<=1048576{
+                            if (attr.mask&bit)!=0{
+                                words=words+4;if words>group.warning_words{return pack_status(107,attr.start,attr.end);}
+                                let status:u64=io_property_status(bit,scope,target,ready,operations);
+                                if status!=0{
+                                    if !seq_push(&mut diagnostics,bit)||!seq_push(&mut diagnostics,status)||!seq_push(&mut diagnostics,attr.start)||!seq_push(&mut diagnostics,attr.end){return pack_status(108,attr.start,attr.end);}
+                                }
+                            }
+                            bit=bit<<1;
+                        }
+                    }
+                    pos=attr.end;
+                }
+                if pos!=group.end||words!=group.warning_words{return pack_status(107,group.start,group.end);}
+                previous=group.end;planned=planned+words;
+            }
+        }
+        i=i+1;
+    }
+    if planned!=warnings.value||length(&diagnostics)>planned{return pack_status(107,warnings.start,warnings.end);}
+    return 0;
 }
 fn io_type(out:&mut Block,args:u64,results:u64)->bool{
     return byte(&mut out,96)&&uleb(&mut out,args)&&emit_capture_types(&mut out,args,0)&&uleb(&mut out,results)&&emit_capture_types(&mut out,results,0);
