@@ -1,0 +1,1 @@
+(if (i32.or (i32.eq (global.get $phase) (i32.const 3)) (i32.eq (global.get $phase) (i32.const 4))) (then (return (i32.or (i32.shl (global.get $set) (i32.const 4)) (i32.const 2)))))

@@ -1,0 +1,1 @@
+(if (i32.eqz (local.get $sent)) (then (return (i32.const 0))))

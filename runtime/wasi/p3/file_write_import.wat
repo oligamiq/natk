@@ -1,0 +1,1 @@
+(import "" "start-write" (func $start-write (param i32 i32 i64) (result i32)))

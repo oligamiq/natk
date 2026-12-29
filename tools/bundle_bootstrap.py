@@ -11,12 +11,17 @@ executable followed by canonical source module paths in sorted order. All
 bootstrap/*.nk and the four explicit backing standard-library modules are
 included; no unrelated async stdout/file system modules are included.
 The format is path LF decimal byte length LF exact UTF-8 source LF @ LF.
-The root path is empty. CRLF/source bytes are preserved, not normalized.
+The compiler bootstrap request produced by this tool always has an empty
+root path (Core). Native user-program compilation may explicitly choose a
+standard output backend via root-only transport path @wasi-p1, @wasi-p2 or
+@wasi-p3. This is not Natk source syntax and not an inferred capability.
+CRLF/source bytes are preserved, not normalized.
 
 A nonzero compiler status encodes code in low 10 bits, source start in the
 next 27 bits, source end in the top 27 bits. Offsets are absolute bundle byte
 positions. Codes <100 are not compiler bundle status codes; 100-104 indicate
-module/output construction failures, 110+n resolver, 130+n layout, 150+n
+module/output construction failures, 108 unsupported target request for
+this source/profile, 110+n resolver, 130+n layout, 150+n
 signature, 200+n body error. Driver allocation/publication errors are
 unpacked values >=800. Without a bundle path only raw fields are decoded.
 """

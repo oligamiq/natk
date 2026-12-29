@@ -1,0 +1,1 @@
+(realloc $realloc) string-encoding=utf8

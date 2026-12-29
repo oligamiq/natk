@@ -16,6 +16,14 @@ const MODULES: &[SourceModule<'static>] = &[
         source: include_str!("../../bootstrap/wasi_adapter_p1.nk"),
     },
     SourceModule {
+        path: "bootstrap::wasi_adapter_support",
+        source: include_str!("../../bootstrap/wasi_adapter_support.nk"),
+    },
+    SourceModule {
+        path: "bootstrap::wasi_adapter_component",
+        source: include_str!("../../bootstrap/wasi_adapter_component.nk"),
+    },
+    SourceModule {
         path: "bootstrap::codegen_body",
         source: include_str!("../../bootstrap/codegen_body.nk"),
     },

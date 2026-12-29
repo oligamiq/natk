@@ -1,0 +1,59 @@
+// Common fixed adapter serialization and independent exact-byte checks.
+use alloc::words::Block;
+use alloc::words::Word;
+use alloc::words::get;
+use bootstrap::wasm_writer::byte;
+use bootstrap::wasm_writer::uleb;
+use bootstrap::wasm_writer::sleb;
+
+pub fn missing()->u64{return 18446744073709551615;}
+pub fn runtime_word(out:&mut Block,word:u64,len:u64)->bool{
+    let mut n:u64=0;while n<len{if !byte(&mut out,(word>>(n*8))&255){return false;}n=n+1;}return true;
+}
+pub fn byte_at(out:&Block,p:u64,limit:u64)->u64{
+    if p>=limit{return missing();}
+    match get(&out,p){Word::Ok(v)=>{if v<=255{return v;}return missing();},Word::Err(e)=>{return missing();},}
+}
+pub fn check_word(out:&Block,p:u64,limit:u64,value:u64,n:u64)->u64{
+    if p==missing()||p>limit||n>limit-p{return missing();}
+    let mut i:u64=0;while i<n{if byte_at(&out,p+i,limit)!=((value>>(i*8))&255){return missing();}i=i+1;}return p+n;
+}
+#[copy]
+pub struct Slice{pub start:u64,pub end:u64}
+fn no_slice()->Slice{return Slice{start:missing(),end:0};}
+pub fn body(out:&Block,p:u64,limit:u64)->Slice{
+    if p==missing()||p>=limit{return no_slice();}
+    let mut i:u64=0;let mut v:u64=0;
+    while i<5{
+        let b:u64=byte_at(&out,p+i,limit);if b==missing()||(i==4&&(b&127)>15){return no_slice();}
+        v=v|((b&127)<<(7*i));i=i+1;
+        if b<128{let at:u64=p+i;if v>limit-at{return no_slice();}return Slice{start:at,end:at+v};}
+    }
+    return no_slice();
+}
+pub fn check_data(out:&Block,p:u64,limit:u64,offset:u64,len:u64,lo:u64,hi:u64)->u64{
+    if len>16||p==missing(){return missing();}
+    let mut q:u64=check_word(&out,p,limit,16640,2); // active, i32.const
+    if offset==128{q=check_word(&out,q,limit,384,2);}else{q=check_word(&out,q,limit,0,1);}
+    q=check_word(&out,q,limit,11,1);q=check_word(&out,q,limit,len,1);
+    if q==missing()||q>limit||len>limit-q{return missing();}
+    let mut first:u64=8;if len<8{first=len;}
+    q=check_word(&out,q,limit,lo,first);
+    if len>8{q=check_word(&out,q,limit,hi,len-8);}
+    return q;
+}
+
+pub fn data_segment(out:&mut Block,offset:u64,len:u64,lo:u64,hi:u64)->bool{
+    if len>16||!byte(&mut out,0)||!byte(&mut out,65)||!sleb(&mut out,offset)||!byte(&mut out,11)||!uleb(&mut out,len){return false;}
+    let mut i:u64=0;
+    while i<len{
+        let mut value:u64=0;
+        if i<8{value=(lo>>(i*8))&255;}else{value=(hi>>((i-8)*8))&255;}
+        if !byte(&mut out,value){return false;}i=i+1;
+    }
+    return true;
+}
+
+#[copy]
+pub struct AdapterState{pub module:u64,pub code:u64}
+pub fn no_adapter()->AdapterState{return AdapterState{module:missing(),code:missing()};}

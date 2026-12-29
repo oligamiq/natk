@@ -90,29 +90,55 @@ pub(super) fn emit_template(
             "LEN" => write!(assembly, "{}", plan.len).expect("String write"),
             "OK" => write!(assembly, "{}", plan.ok).expect("String write"),
             "ERR" => write!(assembly, "{}", plan.err).expect("String write"),
-            "PATH_LEN" => if let stdout_effect::Destination::File { len, .. } = plan.destination { write!(assembly, "{len}").expect("String write"); } else { return Err("no file path"); },
-            "P2_ACQUISITION" => emit_template(assembly, if plan.destination.is_file() { include_str!("../../runtime/wasi/p2/file_acquisition.wat") } else { include_str!("../../runtime/wasi/p2/stdout_acquisition.wat") }, plan)?,
-            "P2_FILE_MEMORY" => if plan.destination.is_file() { emit_template(assembly, include_str!("../../runtime/wasi/p2/file_memory.wat"), plan)?; },
-            "P2_RUN_BODY" => emit_template(assembly, if plan.destination.is_file() { include_str!("../../runtime/wasi/p2/file_run.wat") } else { include_str!("../../runtime/wasi/p2/stdout_run.wat") }, plan)?,
-            "P2_LOWER" => assembly.push_str(if plan.destination.is_file() { r#"
-(alias core export $memory-instance "realloc" (core func $realloc))
-(core func $dirs-lower (canon lower (func $dirs) (memory $mem) (realloc $realloc) string-encoding=utf8))
-(core func $file-open-lower (canon lower (func $file-open) (memory $mem) string-encoding=utf8))
-(core func $file-stream-lower (canon lower (func $file-stream) (memory $mem)))
-(core func $file-sync-lower (canon lower (func $file-sync) (memory $mem)))
-(core func $desc-drop (canon resource.drop $desc))"# } else { "(core func $get-lower (canon lower (func $get)))" }),
-            "P2_PROGRAM_IMPORTS" => assembly.push_str(if plan.destination.is_file() { r#"
-(import "" "dirs" (func $dirs (param i32)))
-(import "" "file-open" (func $file-open (param i32 i32 i32 i32 i32 i32 i32)))
-(import "" "file-stream" (func $file-stream (param i32 i64 i32)))
-(import "" "file-sync" (func $file-sync (param i32 i32)))
-(import "" "desc-drop" (func $desc-drop (param i32)))"# } else { r#"(import "" "get" (func $get (result i32)))"# }),
-            "P2_INSTANCE_IMPORTS" => assembly.push_str(if plan.destination.is_file() { r#"
-(export "dirs" (func $dirs-lower))
-(export "file-open" (func $file-open-lower))
-(export "file-stream" (func $file-stream-lower))
-(export "file-sync" (func $file-sync-lower))
-(export "desc-drop" (func $desc-drop))"# } else { r#"(export "get" (func $get-lower))"# }),
+            "PATH_LEN" => {
+                if let stdout_effect::Destination::File { len, .. } = plan.destination {
+                    write!(assembly, "{len}").expect("String write");
+                } else {
+                    return Err("no file path");
+                }
+            }
+            "P2_ACQUISITION" => emit_template(
+                assembly,
+                if plan.destination.is_file() {
+                    include_str!("../../runtime/wasi/p2/file_acquisition.wat")
+                } else {
+                    include_str!("../../runtime/wasi/p2/stdout_acquisition.wat")
+                },
+                plan,
+            )?,
+            "P2_FILE_MEMORY" => {
+                if plan.destination.is_file() {
+                    emit_template(
+                        assembly,
+                        include_str!("../../runtime/wasi/p2/file_memory.wat"),
+                        plan,
+                    )?;
+                }
+            }
+            "P2_RUN_BODY" => emit_template(
+                assembly,
+                if plan.destination.is_file() {
+                    include_str!("../../runtime/wasi/p2/file_run.wat")
+                } else {
+                    include_str!("../../runtime/wasi/p2/stdout_run.wat")
+                },
+                plan,
+            )?,
+            "P2_LOWER" => assembly.push_str(if plan.destination.is_file() {
+                include_str!("../../runtime/wasi/p2/file_lower.wat")
+            } else {
+                include_str!("../../runtime/wasi/p2/stdout_lower.wat")
+            }),
+            "P2_PROGRAM_IMPORTS" => assembly.push_str(if plan.destination.is_file() {
+                include_str!("../../runtime/wasi/p2/file_imports.wat")
+            } else {
+                include_str!("../../runtime/wasi/p2/stdout_imports.wat")
+            }),
+            "P2_INSTANCE_IMPORTS" => assembly.push_str(if plan.destination.is_file() {
+                include_str!("../../runtime/wasi/p2/file_exports.wat")
+            } else {
+                include_str!("../../runtime/wasi/p2/stdout_exports.wat")
+            }),
             "P2_WRITE_BODY" => emit_template(
                 assembly,
                 include_str!("../../runtime/wasi/p2/write_body.wat"),
@@ -134,7 +160,11 @@ pub(super) fn emit_template(
             }
             "P1_ENTRY" => {
                 if plan.destination.is_file() {
-                    emit_template(assembly, include_str!("../../runtime/wasi/p1/file_entry.wat"), plan)?;
+                    emit_template(
+                        assembly,
+                        include_str!("../../runtime/wasi/p1/file_entry.wat"),
+                        plan,
+                    )?;
                 }
             }
             "P1_RESULT" => assembly.push_str(if plan.destination.is_file() {
@@ -144,53 +174,122 @@ pub(super) fn emit_template(
             }),
             "POLICY" => assembly.push_str(&plan.policy.wat),
             "P1_LOCALS" | "P2_LOCALS" => assembly.push_str("(local $requested i64)"),
-            "P1_NEXT" => emit_template(assembly, include_str!("../../runtime/wasi/p1/write_next.wat"), plan)?,
-            "P2_NEXT" => {
-                emit_template(assembly,
-                    "(local.set $requested (call $policy (i64.extend_i32_u (local.get $sent)) (i64.const {{LEN}}))) (br_if $done (i64.eqz (local.get $requested)))",
-                    plan,
-                )?;
-                emit_template(assembly,
-                    "(if (i64.gt_u (local.get $requested) (i64.extend_i32_u (i32.sub (i32.const {{LEN}}) (local.get $sent)))) (then (call $flush (local.get $out) (i32.const 16)) (drop (call $failed-unit)) (return (i32.const 1))))",
-                    plan,
-                )?;
-            }
+            "P1_NEXT" => emit_template(
+                assembly,
+                include_str!("../../runtime/wasi/p1/write_next.wat"),
+                plan,
+            )?,
+            "P2_NEXT" => emit_template(
+                assembly,
+                include_str!("../../runtime/wasi/p2/write_next.wat"),
+                plan,
+            )?,
             "P1_COUNT" | "P2_COUNT" => assembly.push_str("(i32.wrap_i64 (local.get $requested))"),
-            "P2_END" => {
-                assembly.push_str("(if (i32.eqz (local.get $sent)) (then (return (i32.const 0))))")
+            "P2_END" => assembly.push_str(include_str!("../../runtime/wasi/p2/write_end.wat")),
+            "P3_ACQUISITION" => emit_template(
+                assembly,
+                if plan.destination.is_file() {
+                    include_str!("../../runtime/wasi/p3/file_acquisition.wat")
+                } else {
+                    include_str!("../../runtime/wasi/p3/stdout_acquisition.wat")
+                },
+                plan,
+            )?,
+            "P3_FILE_MEMORY" => {
+                if plan.destination.is_file() {
+                    emit_template(
+                        assembly,
+                        include_str!("../../runtime/wasi/p2/file_memory.wat"),
+                        plan,
+                    )?;
+                }
             }
-            "P3_ACQUISITION" => emit_template(assembly, if plan.destination.is_file(){include_str!("../../runtime/wasi/p3/file_acquisition.wat")}else{include_str!("../../runtime/wasi/p3/stdout_acquisition.wat")},plan)?,
-            "P3_FILE_MEMORY" => if plan.destination.is_file(){emit_template(assembly,include_str!("../../runtime/wasi/p2/file_memory.wat"),plan)?;},
-            "P3_FUTURE_OPTS" => if plan.destination.is_file(){assembly.push_str("(realloc $realloc) string-encoding=utf8");},
-            "P3_FILE_LOWER" => if plan.destination.is_file(){assembly.push_str(r#"
-(alias core export $memory-instance "realloc" (core func $realloc))
-(core func $dirs-lower (canon lower (func $dirs) (memory $mem) (realloc $realloc) string-encoding=utf8))
-(core func $open-lower (canon lower (func $file-open) (memory $mem) (realloc $realloc) string-encoding=utf8 async))
-(core func $sync-lower (canon lower (func $file-sync) (memory $mem) (realloc $realloc) string-encoding=utf8 async))
-(core func $desc-drop (canon resource.drop $desc))
-(core func $subtask-drop (canon subtask.drop))"#);},
-            "P3_WRITE_IMPORT" => assembly.push_str(if plan.destination.is_file(){r#"(import "" "start-write" (func $start-write (param i32 i32 i64) (result i32)))"#}else{r#"(import "" "start-write" (func $start-write (param i32) (result i32)))"#}),
-            "P3_FILE_IMPORTS" => if plan.destination.is_file(){assembly.push_str(r#"
-(import "" "dirs" (func $dirs (param i32)))
-(import "" "file-open" (func $file-open (param i32 i32) (result i32)))
-(import "" "file-sync" (func $file-sync (param i32 i32) (result i32)))
-(import "" "desc-drop" (func $desc-drop (param i32)))
-(import "" "subtask-drop" (func $subtask-drop (param i32)))"#);},
-            "P3_FILE_GLOBALS" => if plan.destination.is_file(){assembly.push_str("(global $fd (mut i32) (i32.const 0)) (global $dir (mut i32) (i32.const 0)) (global $subtask (mut i32) (i32.const 0))");},
-            "P3_FILE_HELPERS" => if plan.destination.is_file(){emit_template(assembly,include_str!("../../runtime/wasi/p3/file_helpers.wat"),plan)?;},
-            "P3_FINISH" => emit_template(assembly, if plan.destination.is_file(){include_str!("../../runtime/wasi/p3/file_finish.wat")}else{include_str!("../../runtime/wasi/p3/finish.wat")},plan)?,
-            "P3_RUN_BODY" => emit_template(assembly, if plan.destination.is_file(){include_str!("../../runtime/wasi/p3/file_run.wat")}else{include_str!("../../runtime/wasi/p3/start_stream.wat")},plan)?,
-            "P3_FILE_CANCEL" => if plan.destination.is_file(){assembly.push_str("(if (i32.or (i32.eq (global.get $phase) (i32.const 3)) (i32.eq (global.get $phase) (i32.const 4))) (then (return (i32.or (i32.shl (global.get $set) (i32.const 4)) (i32.const 2)))))");},
-            "P3_FILE_CALLBACK" => if plan.destination.is_file(){emit_template(assembly,include_str!("../../runtime/wasi/p3/file_callback.wat"),plan)?;},
-            "P3_FILE_EXPORTS" => if plan.destination.is_file(){assembly.push_str(r#"
-(export "dirs" (func $dirs-lower))
-(export "file-open" (func $open-lower))
-(export "file-sync" (func $sync-lower))
-(export "desc-drop" (func $desc-drop))
-(export "subtask-drop" (func $subtask-drop))"#);},
-            "P3_GLOBAL" => assembly.push_str("(global $failed (mut i32) (i32.const 0))"),
-            "P3_SAVE_DESCRIPTOR" => if plan.destination.is_file(){assembly.push_str("(global.set $fd (local.get $descriptor))");},
-            "P3_GET_DESCRIPTOR" => assembly.push_str(if plan.destination.is_file(){"(global.get $fd)"}else{"(i32.const 0)"}),
+            "P3_FUTURE_OPTS" => {
+                if plan.destination.is_file() {
+                    assembly.push_str(include_str!(
+                        "../../runtime/wasi/p3/file_future_options.wat"
+                    ));
+                }
+            }
+            "P3_FILE_LOWER" => {
+                if plan.destination.is_file() {
+                    assembly.push_str(include_str!("../../runtime/wasi/p3/file_lower.wat"));
+                }
+            }
+            "P3_WRITE_IMPORT" => assembly.push_str(if plan.destination.is_file() {
+                include_str!("../../runtime/wasi/p3/file_write_import.wat")
+            } else {
+                include_str!("../../runtime/wasi/p3/stdout_write_import.wat")
+            }),
+            "P3_FILE_IMPORTS" => {
+                if plan.destination.is_file() {
+                    assembly.push_str(include_str!("../../runtime/wasi/p3/file_imports.wat"));
+                }
+            }
+            "P3_FILE_GLOBALS" => {
+                if plan.destination.is_file() {
+                    assembly.push_str(include_str!("../../runtime/wasi/p3/file_globals.wat"));
+                }
+            }
+            "P3_FILE_HELPERS" => {
+                if plan.destination.is_file() {
+                    emit_template(
+                        assembly,
+                        include_str!("../../runtime/wasi/p3/file_helpers.wat"),
+                        plan,
+                    )?;
+                }
+            }
+            "P3_FINISH" => emit_template(
+                assembly,
+                if plan.destination.is_file() {
+                    include_str!("../../runtime/wasi/p3/file_finish.wat")
+                } else {
+                    include_str!("../../runtime/wasi/p3/finish.wat")
+                },
+                plan,
+            )?,
+            "P3_RUN_BODY" => emit_template(
+                assembly,
+                if plan.destination.is_file() {
+                    include_str!("../../runtime/wasi/p3/file_run.wat")
+                } else {
+                    include_str!("../../runtime/wasi/p3/start_stream.wat")
+                },
+                plan,
+            )?,
+            "P3_FILE_CANCEL" => {
+                if plan.destination.is_file() {
+                    assembly.push_str(include_str!("../../runtime/wasi/p3/file_cancel.wat"));
+                }
+            }
+            "P3_FILE_CALLBACK" => {
+                if plan.destination.is_file() {
+                    emit_template(
+                        assembly,
+                        include_str!("../../runtime/wasi/p3/file_callback.wat"),
+                        plan,
+                    )?;
+                }
+            }
+            "P3_FILE_EXPORTS" => {
+                if plan.destination.is_file() {
+                    assembly.push_str(include_str!("../../runtime/wasi/p3/file_exports.wat"));
+                }
+            }
+            "P3_GLOBAL" => assembly.push_str(include_str!("../../runtime/wasi/p3/globals.wat")),
+            "P3_SAVE_DESCRIPTOR" => {
+                if plan.destination.is_file() {
+                    assembly.push_str(include_str!(
+                        "../../runtime/wasi/p3/file_save_descriptor.wat"
+                    ));
+                }
+            }
+            "P3_GET_DESCRIPTOR" => assembly.push_str(if plan.destination.is_file() {
+                include_str!("../../runtime/wasi/p3/file_get_descriptor.wat")
+            } else {
+                include_str!("../../runtime/wasi/p3/stdout_get_descriptor.wat")
+            }),
             "P3_DRIVE" => emit_template(
                 assembly,
                 include_str!("../../runtime/wasi/p3/policy_drive.wat"),

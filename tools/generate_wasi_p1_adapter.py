@@ -125,57 +125,20 @@ def guard(expressions):
 
 HEADER = """// Generated from reviewed runtime/wasi/p1 WAT. Do not edit manually.
 use alloc::words::Block;
-use alloc::words::Word;
-use alloc::words::get;
 use alloc::words::length;
-use bootstrap::wasm_writer::byte;
 use bootstrap::wasm_writer::uleb;
 use bootstrap::wasm_writer::sleb;
 use bootstrap::wasm_writer::u32_patch_slot;
 use bootstrap::wasm_writer::end_section;
 use bootstrap::artifact_verify::verify_terminal_policy_body;
-
-fn missing()->u64{return 18446744073709551615;}
-fn runtime_word(out:&mut Block,word:u64,len:u64)->bool{
-    let mut n:u64=0;while n<len{if !byte(&mut out,(word>>(n*8))&255){return false;}n=n+1;}return true;
-}
-fn byte_at(out:&Block,p:u64,limit:u64)->u64{
-    if p>=limit{return missing();}
-    match get(&out,p){Word::Ok(v)=>{if v<=255{return v;}return missing();},Word::Err(e)=>{return missing();},}
-}
-fn check_word(out:&Block,p:u64,limit:u64,value:u64,n:u64)->u64{
-    if p==missing()||p>limit||n>limit-p{return missing();}
-    let mut i:u64=0;while i<n{if byte_at(&out,p+i,limit)!=((value>>(i*8))&255){return missing();}i=i+1;}return p+n;
-}
-#[copy]
-struct Slice{start:u64,end:u64}
-fn no_slice()->Slice{return Slice{start:missing(),end:0};}
-fn body(out:&Block,p:u64,limit:u64)->Slice{
-    if p==missing()||p>=limit{return no_slice();}
-    let mut i:u64=0;let mut v:u64=0;
-    while i<5{
-        let b:u64=byte_at(&out,p+i,limit);if b==missing()||(i==4&&(b&127)>15){return no_slice();}
-        v=v|((b&127)<<(7*i));i=i+1;
-        if b<128{let at:u64=p+i;if v>limit-at{return no_slice();}return Slice{start:at,end:at+v};}
-    }
-    return no_slice();
-}
-fn check_data(out:&Block,p:u64,limit:u64,offset:u64,len:u64,lo:u64,hi:u64)->u64{
-    if len>16||p==missing(){return missing();}
-    let mut q:u64=check_word(&out,p,limit,16640,2); // active, i32.const
-    if offset==128{q=check_word(&out,q,limit,384,2);}else{q=check_word(&out,q,limit,0,1);}
-    q=check_word(&out,q,limit,11,1);q=check_word(&out,q,limit,len,1);
-    if q==missing()||q>limit||len>limit-q{return missing();}
-    let first:u64=if len<8{len}else{8};
-    q=check_word(&out,q,limit,lo,first);
-    if len>8{q=check_word(&out,q,limit,hi,len-8);}
-    return q;
-}
+use bootstrap::wasi_adapter_support::missing;
+use bootstrap::wasi_adapter_support::runtime_word;
+use bootstrap::wasi_adapter_support::byte_at;
+use bootstrap::wasi_adapter_support::check_word;
+use bootstrap::wasi_adapter_support::Slice;
+use bootstrap::wasi_adapter_support::body;
+use bootstrap::wasi_adapter_support::check_data;
 """
-# Initial check_data uses ordinary explicit branch assignment instead of
-# relying on future general if expressions in the native language.
-HEADER = HEADER.replace("let first:u64=if len<8{len}else{8};",
-                        "let mut first:u64=8;if len<8{first=len;}")
 
 
 def variant(file: bool, data: bytes) -> str:

@@ -70,6 +70,8 @@ fn word(s:&Input,a:u64,b:u64,w:str16)->bool{
 fn target_path(s:&Input,a:u64,b:u64)->u64{
     if a==b{return 0;}
     if word(&s,a,b,"@wasi-p1"){return 1;}
+    if word(&s,a,b,"@wasi-p2"){return 2;}
+    if word(&s,a,b,"@wasi-p3"){return 3;}
     return missing();
 }
 pub fn request_target(s:&Input,t:&Block)->u64{

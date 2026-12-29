@@ -64,7 +64,7 @@ use bootstrap::signatures::primitive_abi_head;
 use bootstrap::signatures::primitive_abi_tail;
 use bootstrap::wasm_writer::byte;
 use bootstrap::wasm_writer::uleb;
-use bootstrap::wasm_writer::sleb;
+
 use bootstrap::wasm_writer::begin_section;
 use bootstrap::wasm_writer::end_section;
 use bootstrap::wasm_writer::magic;
@@ -135,6 +135,21 @@ use bootstrap::wasi_adapter_p1::p1_file_header;
 use bootstrap::wasi_adapter_p1::p1_file_before_policy;
 use bootstrap::wasi_adapter_p1::p1_file_after_policy;
 use bootstrap::wasi_adapter_p1::p1_file_verify;
+use bootstrap::wasi_adapter_support::data_segment as p1_data_segment;
+use bootstrap::wasi_adapter_support::AdapterState;
+use bootstrap::wasi_adapter_support::no_adapter;
+use bootstrap::wasi_adapter_component::p2_stdout_before_policy;
+use bootstrap::wasi_adapter_component::p2_stdout_after_policy;
+use bootstrap::wasi_adapter_component::p2_stdout_verify;
+use bootstrap::wasi_adapter_component::p2_file_before_policy;
+use bootstrap::wasi_adapter_component::p2_file_after_policy;
+use bootstrap::wasi_adapter_component::p2_file_verify;
+use bootstrap::wasi_adapter_component::p3_stdout_before_policy;
+use bootstrap::wasi_adapter_component::p3_stdout_after_policy;
+use bootstrap::wasi_adapter_component::p3_stdout_verify;
+use bootstrap::wasi_adapter_component::p3_file_before_policy;
+use bootstrap::wasi_adapter_component::p3_file_after_policy;
+use bootstrap::wasi_adapter_component::p3_file_verify;
 
 fn missing()->u64{return 18446744073709551615;}
 // Nonzero result encodes stage/detail code in low 10 bits, then start and
@@ -1049,7 +1064,7 @@ pub fn prepare_bundle(s:&Input,symbols:&mut Block,layout:&mut Block,sigs:&mut Bl
     let sig:SignatureResult=collect(&s,&symbols,&layout,&mut sigs);
     if sig.code!=0{return preparation(pack_status(150+sig.code,sig.start,sig.end),0);}
     let target:u64=request_target(&s,&symbols);
-    if target>1||(target!=0&&!io_group(&sigs)){return preparation(108,0);}
+    if target>3||(target!=0&&!io_group(&sigs)){return preparation(108,0);}
     let tasks:SignatureResult=classify_task_layout(&mut layout,&sigs);
     if tasks.code!=0{return preparation(pack_status(150+tasks.code,tasks.start,tasks.end),0);}
     let warnings:CheckResult=warning_catalog(&s,&symbols,&sigs);
@@ -1268,11 +1283,12 @@ pub fn compile_prepared_with_diagnostics(s:&Input,symbols:&Block,layout:&Block,s
 fn compile_prepared_inner(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block)->Compilation{
     if length(&symbols)==0||length(&sigs)==0||length(&locals)!=0||length(&states)!=0||length(&decls)!=0||length(&code)!=0||length(&out)!=0{return compiled(100,false);}
     let target:u64=request_target(&s,&symbols);
-    if target>1{return compiled(108,false);}
+    if target>3{return compiled(108,false);}
     if io_group(&sigs){
         let plan:IoPlan=io_plan(&s,&symbols,&layout,&sigs);
         if plan.status!=0{return compiled(plan.status,false);}
         if target==1{return compiled(emit_wasi_p1(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,plan),false);}
+        if target==2||target==3{return compiled(emit_wasi_component(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,plan,target),false);}
         return compiled(emit_io(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,plan),false);
     }
     // These target profiles currently implement exactly the verified bounded
@@ -2347,16 +2363,6 @@ fn push_decl_i64(out:&mut Block,n:u64)->bool{
     let mut i:u64=0;while i<n{if !byte(&mut out,126){return false;}i=i+1;}return true;
 }
 
-fn p1_data_segment(out:&mut Block,offset:u64,len:u64,lo:u64,hi:u64)->bool{
-    if len>16||!byte(&mut out,0)||!byte(&mut out,65)||!sleb(&mut out,offset)||!byte(&mut out,11)||!uleb(&mut out,len){return false;}
-    let mut i:u64=0;
-    while i<len{
-        let mut value:u64=0;
-        if i<8{value=(lo>>(i*8))&255;}else{value=(hi>>((i-8)*8))&255;}
-        if !byte(&mut out,value){return false;}i=i+1;
-    }
-    return true;
-}
 // The fixed runtime adapter is library source; only target lowering chooses
 // its standard WASI ABI. Dynamic source policy, literal/path and Result tags
 // are emitted by the compiler itself, not by an external Rust/WAT tool.
@@ -2383,6 +2389,44 @@ fn emit_wasi_p1(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Bl
         if !p1_file_verify(&out,plan.text_len,plan.text_lo,plan.text_hi,plan.success,plan.residual,plan.path_len,plan.path_lo,plan.path_hi){return 104;}
     }else{
         if !p1_stdout_verify(&out,plan.text_len,plan.text_lo,plan.text_hi,plan.success,plan.residual){return 104;}
+    }
+    return 0;
+}
+
+// Component targets share the same actual source terminal effect plan and
+// source-defined pure policy. Runtime adapter sections are ordinary reviewed
+// build-time library fragments and the native compiler writes and verifies
+// the complete nested memory/program modules and component bytes.
+fn emit_wasi_component(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,plan:IoPlan,target:u64)->u64{
+    if target!=2&&target!=3{return 108;}
+    let file:bool=plan.destination==70;
+    let mut adapter:AdapterState=no_adapter();
+    if target==2{
+        if file{adapter=p2_file_before_policy(&mut out,plan.text_len,plan.text_lo,plan.text_hi,plan.path_len,plan.path_lo,plan.path_hi);}
+        else{adapter=p2_stdout_before_policy(&mut out,plan.text_len,plan.text_lo,plan.text_hi);}
+    }else{
+        if file{adapter=p3_file_before_policy(&mut out,plan.text_len,plan.text_lo,plan.text_hi,plan.path_len,plan.path_lo,plan.path_hi);}
+        else{adapter=p3_stdout_before_policy(&mut out,plan.text_len,plan.text_lo,plan.text_hi);}
+    }
+    if adapter.module==missing()||adapter.code==missing(){return 102;}
+    let emitted:CheckResult=emit_function_result(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,plan.policy);
+    if emitted.code!=0{return pack_status(200+emitted.code,emitted.start,emitted.end);}
+    if target==2{
+        if file{
+            if !p2_file_after_policy(&mut out,adapter,plan.text_len,plan.success,plan.residual,plan.path_len){return 102;}
+            if !p2_file_verify(&out,plan.text_len,plan.text_lo,plan.text_hi,plan.success,plan.residual,plan.path_len,plan.path_lo,plan.path_hi){return 104;}
+        }else{
+            if !p2_stdout_after_policy(&mut out,adapter,plan.text_len,plan.success,plan.residual){return 102;}
+            if !p2_stdout_verify(&out,plan.text_len,plan.text_lo,plan.text_hi,plan.success,plan.residual){return 104;}
+        }
+    }else{
+        if file{
+            if !p3_file_after_policy(&mut out,adapter,plan.text_len,plan.success,plan.residual,plan.path_len){return 102;}
+            if !p3_file_verify(&out,plan.text_len,plan.text_lo,plan.text_hi,plan.success,plan.residual,plan.path_len,plan.path_lo,plan.path_hi){return 104;}
+        }else{
+            if !p3_stdout_after_policy(&mut out,adapter,plan.text_len,plan.success,plan.residual){return 102;}
+            if !p3_stdout_verify(&out,plan.text_len,plan.text_lo,plan.text_hi,plan.success,plan.residual){return 104;}
+        }
     }
     return 0;
 }

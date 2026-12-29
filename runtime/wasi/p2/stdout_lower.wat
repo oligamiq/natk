@@ -1,0 +1,1 @@
+(core func $get-lower (canon lower (func $get)))

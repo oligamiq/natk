@@ -1,0 +1,1 @@
+(global.set $fd (local.get $descriptor))

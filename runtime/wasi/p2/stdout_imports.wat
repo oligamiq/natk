@@ -1,0 +1,1 @@
+(import "" "get" (func $get (result i32)))

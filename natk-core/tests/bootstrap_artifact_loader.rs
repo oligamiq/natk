@@ -218,6 +218,8 @@ fn bundle_compiler_generated_host_backed_module_loads_and_executes() {
         module!("artifact_verify"),
         module!("bundle_codegen"),
         module!("wasi_adapter_p1"),
+        module!("wasi_adapter_support"),
+        module!("wasi_adapter_component"),
         module!("codegen_body"),
         module!("codegen_expr"),
         module!("codegen_match"),

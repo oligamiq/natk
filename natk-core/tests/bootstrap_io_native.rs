@@ -438,8 +438,14 @@ fn native_p1_runs_source_defined_stdout_file_and_policy() {
 
 #[test]
 fn native_p1_final_adapter_verifier_rejects_tampered_valid_wasm() {
+    check_native_adapter(
+        p1(native_compiler(), HELLO, &stdio_modules(false)),
+        "p1",
+        b"fd_write",
+    );
+}
+fn check_native_adapter(bytes: Vec<u8>, variant: &str, import_name: &[u8]) {
     use natk_core::execute_with_input_and_storage;
-    let bytes = p1(native_compiler(), HELLO, &stdio_modules(false));
     // Build the independent native read-only verifier from the actual
     // generated adapter source, and feed it final bytes via explicit backing.
     let lo = u64::from_le_bytes(*b"Hello, w");
@@ -477,11 +483,29 @@ fn run_input(s:&Input)->u64{{match open(){{ProviderResult::Ok(p)=>{{let result:u
 fn main()->u64{{match acquire(){{Open::Ok(s)=>{{let result:u64=run_input(&s);release(s);return result;}},Open::Err(e)=>{{return 970+e;}},}}}}
 "#
     );
+    let driver = if variant == "p1" {
+        driver
+    } else {
+        driver
+            .replace(
+                "bootstrap::wasi_adapter_p1",
+                "bootstrap::wasi_adapter_component",
+            )
+            .replace("p1_stdout_verify", &format!("{variant}_stdout_verify"))
+    };
     let mut registry = STANDARD_MODULES.to_vec();
     registry.extend([
         SourceModule {
             path: "bootstrap::wasi_adapter_p1",
             source: include_str!("../../bootstrap/wasi_adapter_p1.nk"),
+        },
+        SourceModule {
+            path: "bootstrap::wasi_adapter_support",
+            source: include_str!("../../bootstrap/wasi_adapter_support.nk"),
+        },
+        SourceModule {
+            path: "bootstrap::wasi_adapter_component",
+            source: include_str!("../../bootstrap/wasi_adapter_component.nk"),
         },
         SourceModule {
             path: "bootstrap::artifact_verify",
@@ -498,10 +522,7 @@ fn main()->u64{{match acquire(){{Open::Ok(s)=>{{let result:u64=run_input(&s);rel
         execute_with_input_and_storage(&verifier, 20_000_000, bytes, len + 1).unwrap()
     };
     assert_eq!(check(bytes.clone()), Value::U64(1));
-    for (needle, replacement) in [
-        (b"Hello, world!\n".as_slice(), b'J'),
-        (b"fd_write".as_slice(), b'g'),
-    ] {
+    for (needle, replacement) in [(b"Hello, world!\n".as_slice(), b'J'), (import_name, b'g')] {
         let mut tampered = bytes.clone();
         let at = tampered
             .windows(needle.len())
@@ -512,5 +533,180 @@ fn main()->u64{{match acquire(){{Open::Ok(s)=>{{let result:u64=run_input(&s);rel
             .validate_all(&tampered)
             .unwrap();
         assert_eq!(check(tampered), Value::U64(0));
+    }
+}
+
+fn component_target(
+    compiler: &Artifact,
+    source: &str,
+    modules: &[SourceModule<'_>],
+    target: &str,
+) -> Vec<u8> {
+    let (status, publication) = compile_native_target(compiler, source, modules, target);
+    assert_eq!(status, Value::U64(0), "{source} ({target})");
+    let bytes = publication.expect("native component publication");
+    wasmparser::Validator::new().validate_all(&bytes).unwrap();
+    match target {
+        "@wasi-p2" => natk_core::verify_wasi_p2(&bytes).unwrap(),
+        "@wasi-p3" => natk_core::verify_wasi_p3(&bytes).unwrap(),
+        _ => panic!("invalid component test target"),
+    }
+    bytes
+}
+#[test]
+fn native_p2_p3_explicit_targets_verify_actual_components() {
+    let compiler = native_compiler();
+    for target in ["@wasi-p2", "@wasi-p3"] {
+        let stdout = component_target(compiler, HELLO, &stdio_modules(false), target);
+        let file = component_target(compiler, FILE, &stdio_modules(true), target);
+        assert_ne!(stdout, file);
+        assert!(load_bootstrap_artifact(stdout).is_err());
+        for src in [
+            "fn main()->u64{42}",
+            "#[require(no_alloc)]fn main()->u64{42}",
+            "fn main()->u64{#[require(branch)]return 42;}",
+        ] {
+            let (status, publication) = compile_native_target(compiler, src, &[], target);
+            assert_ne!(status, Value::U64(0), "{src} {target}");
+            assert!(publication.is_none());
+        }
+        let invalid = FILE.replace("output.txt", "../x");
+        let (status, publication) =
+            compile_native_target(compiler, &invalid, &stdio_modules(true), target);
+        assert_ne!(status, Value::U64(0));
+        assert!(publication.is_none());
+    }
+}
+#[test]
+#[ignore = "requires installed Wasmtime CLI"]
+fn native_p2_p3_run_actual_component_source_defined_stdout_file_and_policy() {
+    use std::process::Command;
+    let compiler = native_compiler();
+    let base = std::env::temp_dir().join(format!(
+        "natk-native-component-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&base).unwrap();
+    for target in ["@wasi-p2", "@wasi-p3"] {
+        let dir = base.join(&target[1..]);
+        fs::create_dir(&dir).unwrap();
+        let program = dir.join("program.wasm");
+        let allowed = dir.join("allowed");
+        fs::create_dir(&allowed).unwrap();
+        let run = |bytes: &[u8], authorize: bool| {
+            fs::write(&program, bytes).unwrap();
+            let mut command = Command::new("wasmtime");
+            command.arg("run");
+            if authorize {
+                command
+                    .arg("--dir")
+                    .arg(format!("{}::.", allowed.display()));
+            }
+            command.arg(&program).output().unwrap()
+        };
+        for (src, wanted) in [
+            (HELLO.to_owned(), b"Hello, world!\n".as_slice()),
+            (HELLO.replace("Hello, world!", "竹"), "竹\n".as_bytes()),
+            (HELLO.replace("Hello, world!\\n", ""), b"".as_slice()),
+        ] {
+            let result = run(
+                &component_target(compiler, &src, &stdio_modules(false), target),
+                false,
+            );
+            assert!(result.status.success(), "{result:?} {target}");
+            assert_eq!(result.stdout, wanted);
+        }
+        let bytes = component_target(compiler, FILE, &stdio_modules(true), target);
+        assert!(!run(&bytes, false).status.success());
+        assert!(!allowed.join("output.txt").exists());
+        let result = run(&bytes, true);
+        assert!(result.status.success(), "{result:?} {target}");
+        assert_eq!(
+            fs::read(allowed.join("output.txt")).unwrap(),
+            b"Hello, world!\n"
+        );
+        assert!(!run(&bytes, true).status.success());
+        assert_eq!(
+            fs::read(allowed.join("output.txt")).unwrap(),
+            b"Hello, world!\n"
+        );
+        let changed = FILE
+            .replace("output.txt", "changed.txt")
+            .replace("Hello, world!", "Natk");
+        assert!(
+            run(
+                &component_target(compiler, &changed, &stdio_modules(true), target),
+                true
+            )
+            .status
+            .success()
+        );
+        assert_eq!(fs::read(allowed.join("changed.txt")).unwrap(), b"Natk\n");
+        for (policy, expected, success) in [
+            (CUSTOM.to_owned(), b"abcde".as_slice(), true),
+            (
+                CUSTOM.replace("return 2;", "return total+1;"),
+                b"".as_slice(),
+                false,
+            ),
+        ] {
+            let bytes = component_target(
+                compiler,
+                CUSTOM_ROOT,
+                &[SourceModule {
+                    path: "custom",
+                    source: &policy,
+                }],
+                target,
+            );
+            let result = run(&bytes, false);
+            assert_eq!(result.status.success(), success, "{result:?} {target}");
+            assert_eq!(result.stdout, expected);
+        }
+        // A compact ordinary source with a comparatively large component
+        // runtime proves the explicit adapter reservation is not keyed to
+        // standard library source size or an ambient host allocator.
+        let custom_file = CUSTOM
+            .replace("stdout_open", "file_create")
+            .replace("fn get()->Open", "fn get(path:str16)->Open")
+            .replace(
+                "fn acquire()->Open { return get(); }",
+                "fn acquire(path:str16)->Open { return get(path); }",
+            );
+        let custom_root = CUSTOM_ROOT.replace("acquire()?", "acquire(\"small\")?");
+        assert!(
+            run(
+                &component_target(
+                    compiler,
+                    &custom_root,
+                    &[SourceModule {
+                        path: "custom",
+                        source: &custom_file
+                    }],
+                    target
+                ),
+                true
+            )
+            .status
+            .success()
+        );
+        assert_eq!(fs::read(allowed.join("small")).unwrap(), b"abcde");
+    }
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn native_component_final_verifiers_reject_tampered_valid_wasm() {
+    let compiler = native_compiler();
+    for (target, variant) in [("@wasi-p2", "p2"), ("@wasi-p3", "p3")] {
+        check_native_adapter(
+            component_target(compiler, HELLO, &stdio_modules(false), target),
+            variant,
+            b"wasi:cli/stdout",
+        );
     }
 }

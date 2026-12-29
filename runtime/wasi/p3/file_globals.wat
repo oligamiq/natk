@@ -1,0 +1,1 @@
+(global $fd (mut i32) (i32.const 0)) (global $dir (mut i32) (i32.const 0)) (global $subtask (mut i32) (i32.const 0))
