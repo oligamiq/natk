@@ -1067,11 +1067,11 @@ fn debug_ordinary(sigs:&Block,target:u64)->bool{
     return true;
 }
 // Debug permits ordinary Core, the exact terminal single-interest
-// planner and verified terminal I/O (real source policy emission). Other
+// planner and verified Core/P1 terminal I/O (real source policy emission). Other
 // effects/targets must not silently use release policy.
 fn debug_output_supported(s:&Input,symbols:&Block,sigs:&Block,target:u64)->bool{
     if debug_ordinary(&sigs,target){return true;}
-    if target==0&&io_group(&sigs){return true;}
+    if target<=1&&io_group(&sigs){return true;}
     if target!=0||host_count(&sigs)!=0||callable_count(&sigs)!=1{return false;}
     let p:PendingPlan=pending_plan(&s,&symbols,&sigs);
     return p.code==1;
@@ -1316,7 +1316,7 @@ fn compile_prepared_inner(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,loca
         let plan:IoPlan=io_plan(&s,&symbols,&layout,&sigs);
         if plan.status!=0{return compiled(plan.status,false);}
         let mut emitted:u64=0;
-        if target==1{emitted=emit_wasi_p1(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,plan);}
+        if target==1{emitted=emit_wasi_p1(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,plan,optimize);}
         else if target==2||target==3{emitted=emit_wasi_component(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,plan,target);}
         else{emitted=emit_io(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,plan,optimize);}
         if emitted!=0{return compiled(emitted,false);}
@@ -2493,14 +2493,14 @@ fn push_decl_i64(out:&mut Block,n:u64)->bool{
 // The fixed runtime adapter is library source; only target lowering chooses
 // its standard WASI ABI. Dynamic source policy, literal/path and Result tags
 // are emitted by the compiler itself, not by an external Rust/WAT tool.
-fn emit_wasi_p1(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,plan:IoPlan)->u64{
+fn emit_wasi_p1(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,plan:IoPlan,optimize:bool)->u64{
     let file:bool=plan.destination==70;
     if file{if !p1_file_header(&mut out){return 102;}}
     else{if !p1_stdout_header(&mut out){return 102;}}
     let bodies:u64=begin_section(&mut out,10);if bodies==missing(){return 102;}
     if file{if !p1_file_before_policy(&mut out){return 102;}}
     else{if !p1_stdout_before_policy(&mut out){return 102;}}
-    let emitted:CheckResult=emit_function_result(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,plan.policy);
+    let emitted:CheckResult=emit_function_result_profile(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,plan.policy,optimize);
     if emitted.code!=0{return pack_status(200+emitted.code,emitted.start,emitted.end);}
     if file{
         if !p1_file_after_policy(&mut out,plan.text_len,plan.success,plan.residual,plan.path_len){return 102;}

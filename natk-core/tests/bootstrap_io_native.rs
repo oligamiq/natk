@@ -1072,6 +1072,7 @@ fn native_io_and_codrive_authority_registries_cannot_mix() {
         "@core-release",
         "@core-debug",
         "@wasi-p1",
+        "@wasi-p1-debug",
         "@wasi-p2",
         "@wasi-p3",
     ] {
@@ -1095,4 +1096,142 @@ fn native_io_and_codrive_authority_registries_cannot_mix() {
             .validate_all(&bytes.unwrap())
             .unwrap();
     }
+}
+
+fn profiled_p1_program(file: bool, marker: &str) -> Vec<u8> {
+    let source = if file { FILE } else { HELLO };
+    let mut modules = stdio_modules(file);
+    let policy = modules
+        .iter()
+        .find(|m| m.path == "std::io::buffer")
+        .unwrap()
+        .source
+        .replace(
+            "return total - offset;",
+            "let b:bool=false&&true;let unused:u64=1+1;return total - offset;",
+        );
+    for module in &mut modules {
+        if module.path == "std::io::buffer" {
+            module.source = &policy;
+        }
+    }
+    let (s, b) = compile_native_target(native_compiler(), source, &modules, marker);
+    assert_eq!(s, Value::U64(0), "{marker}");
+    let b = b.unwrap();
+    natk_core::verify_wasi_p1(&b).unwrap();
+    wasmparser::Validator::new().validate_all(&b).unwrap();
+    b
+}
+
+#[test]
+fn native_p1_debug_emits_actual_distinct_policy_and_unknown_warnings() {
+    use natk_core::execute_with_artifact_and_diagnostics;
+    use wasmparser::{Operator, Parser, Payload};
+    for file in [false, true] {
+        let r = profiled_p1_program(file, "@wasi-p1");
+        let d = profiled_p1_program(file, "@wasi-p1-debug");
+        let mut release_branches = 0;
+        for (b, debug) in [(&r, false), (&d, true)] {
+            let body = Parser::new(0)
+                .parse_all(b)
+                .filter_map(|p| match p.unwrap() {
+                    Payload::CodeSectionEntry(body) => Some(body),
+                    _ => None,
+                })
+                .nth(1)
+                .unwrap();
+            let ops = body
+                .get_operators_reader()
+                .unwrap()
+                .into_iter()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(ops.iter().any(|op| matches!(op, Operator::I64Add)), debug);
+            let branches = ops
+                .iter()
+                .filter(|op| matches!(op, Operator::If { .. }))
+                .count();
+            if debug {
+                assert!(branches > release_branches);
+            } else {
+                release_branches = branches;
+            }
+            assert!(!ops.iter().any(|op| matches!(op, Operator::Call { .. })));
+        }
+        assert_ne!(r, d);
+    }
+    let compiler = native_compiler();
+    let modules = stdio_modules(false);
+    let source = HELLO.replace("async fn main", "#[expect(no_suspend)]async fn main");
+    let input = pack(&source, &modules, "@wasi-p1-debug");
+    let budget = input.len() * 32 + 32768;
+    let (s, b, rows) =
+        execute_with_artifact_and_diagnostics(compiler, 2_000_000_000, Some(input), budget)
+            .unwrap();
+    assert_eq!(s, Value::U64(0));
+    assert!(b.is_some());
+    let rows = rows.unwrap().rows().collect::<Vec<_>>();
+    assert_eq!((rows[0].property, rows[0].status), (8, 107));
+    assert_eq!(rows.len(), 1);
+    let source = HELLO.replace("async fn main", "#[require(no_suspend)]async fn main");
+    let (s, b) = compile_native_target(compiler, &source, &modules, "@wasi-p1-debug");
+    assert!(matches!(s, Value::U64(n) if n&1023==107));
+    assert!(b.is_none());
+}
+
+#[test]
+#[ignore = "requires installed Wasmtime CLI"]
+fn native_p1_debug_real_stdout_file_authority_and_no_overwrite() {
+    use std::process::Command;
+    let dir = std::env::temp_dir().join(format!(
+        "natk-p1-profile-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&dir).unwrap();
+    let program = dir.join("program.wasm");
+    let allowed = dir.join("allowed");
+    fs::create_dir(&allowed).unwrap();
+    for marker in ["@wasi-p1", "@wasi-p1-debug"] {
+        fs::write(&program, profiled_p1_program(false, marker)).unwrap();
+        let r = Command::new("wasmtime")
+            .args(["run"])
+            .arg(&program)
+            .output()
+            .unwrap();
+        assert!(r.status.success(), "{r:?}");
+        assert_eq!(r.stdout, b"Hello, world!\n");
+        fs::write(&program, profiled_p1_program(true, marker)).unwrap();
+        let r = Command::new("wasmtime")
+            .args(["run"])
+            .arg(&program)
+            .output()
+            .unwrap();
+        assert!(!r.status.success());
+        assert!(!allowed.join("output.txt").exists());
+        let run = || {
+            Command::new("wasmtime")
+                .arg("run")
+                .arg("--dir")
+                .arg(format!("{}::.", allowed.display()))
+                .arg(&program)
+                .output()
+                .unwrap()
+        };
+        assert!(run().status.success());
+        assert_eq!(
+            fs::read(allowed.join("output.txt")).unwrap(),
+            b"Hello, world!\n"
+        );
+        assert!(!run().status.success());
+        assert_eq!(
+            fs::read(allowed.join("output.txt")).unwrap(),
+            b"Hello, world!\n"
+        );
+        fs::remove_file(allowed.join("output.txt")).unwrap();
+    }
+    fs::remove_dir_all(dir).unwrap();
 }
