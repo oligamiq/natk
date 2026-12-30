@@ -149,6 +149,18 @@ pub fn type_node(s:&Input,at:u64,limit:u64)->Parse{
 // of the following call. Preserve the entire qualified path head in the
 // same AST shape as ordinary postfix parsing. Discovery must not reinterpret
 // an associated name as an unrelated free function.
+// Exact plain associated/variant path syntax, without guessing a call
+// or consuming its actual expression arguments.
+pub fn qualified_callee(s:&Input,at:u64,limit:u64)->Parse{
+    let token:Token=next(&s,at);let p:Span=token_span(token);
+    if !identity(token)||p.start!=at||p.end>limit{return Parse::Err(p);}
+    let sep:Token=next(&s,p.end);let q:Span=token_span(sep);
+    if symbol(&s,sep)!=14906||q.end>limit{return Parse::Err(q);}
+    let member:Token=next(&s,q.end);let m:Span=token_span(member);
+    if !identity(member)||m.end>limit{return Parse::Err(m);}
+    let lhs:ExprNode=leaf(3,0,p);let rhs:ExprNode=leaf(3,0,m);
+    return Parse::Ok(node(5,0,p.start,m.end,p.start,p.end,m.start,m.end,2,lhs.hash,rhs.hash));
+}
 pub fn generic_callee(s:&Input,at:u64,limit:u64)->Parse{
     let token:Token=next(&s,at);let p:Span=token_span(token);
     if !identity(token)||p.start!=at||p.end>limit{return Parse::Err(p);}

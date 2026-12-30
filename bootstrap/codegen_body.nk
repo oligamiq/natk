@@ -47,6 +47,7 @@ use bootstrap::type_checker::function_at;
 use bootstrap::type_checker::typed;
 use bootstrap::type_checker::scope as function_scope;
 use bootstrap::type_checker::nominal_pattern_head;
+use bootstrap::signatures::instance_environment;
 use bootstrap::type_checker::PatternHead;
 use bootstrap::layout::type_lookup;
 use bootstrap::layout::type_kind;
@@ -2218,7 +2219,7 @@ fn prepare_codrive_match(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,local
     if !byte(&mut code,2)||!byte(&mut code,64){return graph_bad(101,start,end);}
     while i<match_node.count{
         let restored:OwnerResult=restore_snapshot(&mut locals,&states,entry.value);if restored.code!=0{return graph_body_error(owner_error(restored));}
-        let head:PatternHead=nominal_pattern_head(&s,&layout,sc,ty,pos,match_node.body_end);
+        let head:PatternHead=nominal_pattern_head(&s,&layout,sc,ty,pos,match_node.body_end,instance_environment(&sigs,wrapper));
         if head.code!=0{return graph_bad(head.code,head.start,head.end);}
         let vs:Span=Span{start:head.variant_start,end:head.variant_end};
         let member:u64=member_lookup(&s,&layout,ty,vs.start,vs.end);
@@ -3415,7 +3416,7 @@ fn prepare_codrive_nominal_two(s:&Input,symbols:&Block,layout:&Block,sigs:&Block
     if !byte(&mut code,2)||!byte(&mut code,64){return graph_bad(101,start,end);}
     while i<match_node.count{
         let restored:OwnerResult=restore_snapshot(&mut locals,&states,entry.value);if restored.code!=0{return graph_body_error(owner_error(restored));}
-        let head:PatternHead=nominal_pattern_head(&s,&layout,sc,ty,pos,match_node.body_end);
+        let head:PatternHead=nominal_pattern_head(&s,&layout,sc,ty,pos,match_node.body_end,instance_environment(&sigs,wrapper));
         if head.code!=0{return graph_bad(head.code,head.start,head.end);}
         let vs:Span=Span{start:head.variant_start,end:head.variant_end};
         let member:u64=member_lookup(&s,&layout,ty,vs.start,vs.end);
@@ -3695,7 +3696,7 @@ fn prepare_codrive_terminal_match(s:&Input,symbols:&Block,layout:&Block,sigs:&Bl
     while i<n.count{
         let restored:OwnerResult=restore_snapshot(&mut locals,&states,entry.value);
         if restored.code!=0{return graph_body_error(owner_error(restored));}
-        let head:PatternHead=nominal_pattern_head(&s,&layout,scope,ty,pos,n.body_end);
+        let head:PatternHead=nominal_pattern_head(&s,&layout,scope,ty,pos,n.body_end,instance_environment(&sigs,owner));
         if head.code!=0{return graph_bad(head.code,head.start,head.end);}
         let vs:Span=Span{start:head.variant_start,end:head.variant_end};
         let member:u64=member_lookup(&s,&layout,ty,vs.start,vs.end);
@@ -3857,7 +3858,7 @@ fn repeat_match_ready(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&
     if !byte(&mut code,2)||!byte(&mut code,64){return repeat_bad(101,start,end);}
     while i<match_node.count{
         let restored:OwnerResult=restore_snapshot(&mut locals,&states,entry.value);if restored.code!=0{return repeat_error(owner_error(restored));}
-        let head:PatternHead=nominal_pattern_head(&s,&layout,sc,ty,pos,match_node.body_end);
+        let head:PatternHead=nominal_pattern_head(&s,&layout,sc,ty,pos,match_node.body_end,instance_environment(&sigs,wrapper));
         if head.code!=0{return repeat_bad(head.code,head.start,head.end);}
         let vs:Span=Span{start:head.variant_start,end:head.variant_end};
         let member:u64=member_lookup(&s,&layout,ty,vs.start,vs.end);if member==0{return repeat_bad(4,vs.start,vs.end);}
@@ -4110,7 +4111,7 @@ fn fact_retry_op(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,f:u64)->bool{
     if type_kind(&layout,ty)!=4||member_count(&layout,ty)!=2||!type_noncopy(&layout,ty){return false;}
     let scope:u64=function_scope(&sigs,f);let mut seen:u64=0;let mut i:u64=0;let mut pos:u64=match_node.body_start;
     while i<2{
-        let head:PatternHead=nominal_pattern_head(&s,&layout,scope,ty,pos,match_node.body_end);
+        let head:PatternHead=nominal_pattern_head(&s,&layout,scope,ty,pos,match_node.body_end,instance_environment(&sigs,f));
         if head.code!=0{return false;}
         let vs:Span=Span{start:head.variant_start,end:head.variant_end};
         let member:u64=member_lookup(&s,&layout,ty,vs.start,vs.end);if member==0{return false;}let tag:u64=member_ordinal(&layout,member);if tag>1||(seen&(1<<tag))!=0{return false;}seen=seen|(1<<tag);

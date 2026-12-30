@@ -423,3 +423,69 @@ fn associated_members_are_not_unqualified_visible_symbols() {
             .any(|id| &unknown[snapshot.symbols[*id].name.clone()] == "extra")
     );
 }
+
+#[test]
+fn static_associated_self_resolves_original_owner_and_plain_member() {
+    let source = "#[copy] struct A{marker:u64}impl A{pub fn new(x:u64)->Self{return Self{marker:x};}pub fn get(x:Self)->u64{return x.marker;}pub fn run()->u64{return Self::get(Self::new(42));}}fn main()->u64{return A::run();}";
+    let snapshot = Snapshot::new(source);
+    assert!(
+        snapshot.diagnostics.is_empty(),
+        "{:?}",
+        snapshot.diagnostics
+    );
+    let owner = source.find("struct A").unwrap() + "struct ".len();
+    for (offset, _) in source.match_indices("Self") {
+        assert_eq!(
+            snapshot
+                .symbol_at(offset)
+                .map(|id| snapshot.symbols[id].name.start),
+            Some(owner)
+        );
+    }
+    let method = source.find("fn get").unwrap() + "fn ".len();
+    let call = source.find("Self::get").unwrap() + "Self::".len();
+    assert_eq!(
+        snapshot
+            .symbol_at(call)
+            .map(|id| snapshot.symbols[id].name.start),
+        Some(method)
+    );
+    let run = source.find("fn run").unwrap() + "fn ".len();
+    let direct = source.find("A::run").unwrap() + "A::".len();
+    assert_eq!(
+        snapshot
+            .symbol_at(direct)
+            .map(|id| snapshot.symbols[id].name.start),
+        Some(run)
+    );
+}
+
+#[test]
+fn self_finite_pattern_references_actual_enum_not_global_spelling() {
+    let source = "enum Self{Start,Done}enum State{Start,Done}impl State{pub fn run(x:Self)->u64{return 'dispatch: match x{Self::Start=>{continue 'dispatch Self::Done;},Self::Done=>{break 'dispatch 42;},};}}fn main()->u64{return State::run(State::Start);}";
+    let snapshot = Snapshot::new(source);
+    assert!(
+        snapshot.diagnostics.is_empty(),
+        "{:?}",
+        snapshot.diagnostics
+    );
+    let actual = source.find("enum State").unwrap() + "enum ".len();
+    let start = source.find("State{Start").unwrap() + "State{".len();
+    let done = source.find("State{Start,Done").unwrap() + "State{Start,".len();
+    for (text, member) in [("Self::Start", start), ("Self::Done", done)] {
+        for (offset, _) in source.match_indices(text) {
+            assert_eq!(
+                snapshot
+                    .symbol_at(offset)
+                    .map(|id| snapshot.symbols[id].name.start),
+                Some(actual)
+            );
+            assert_eq!(
+                snapshot
+                    .symbol_at(offset + "Self::".len())
+                    .map(|id| snapshot.symbols[id].name.start),
+                Some(member)
+            );
+        }
+    }
+}

@@ -235,3 +235,17 @@ fn concrete_impl_associated_generic_formatter_preserves_execution() {
     }
     assert_eq!(format(&output, 4, false).as_deref(), Some(output.as_str()));
 }
+
+#[test]
+fn ordinary_static_self_formatting_preserves_checked_execution() {
+    use natk_core::{Value, compile, execute};
+    let source = "#[copy] struct A{marker:u64}impl A{pub fn new(x:u64)->Self{return Self{marker:x};}pub fn result(x:Self)->u64{return x.marker;}}fn main()->u64{return A::result(A::new(42));}";
+    let out = format(source, 4, false).expect("static Self source must format");
+    for s in [source, out.as_str()] {
+        assert_eq!(
+            execute(&compile(s).unwrap(), 100_000).unwrap(),
+            Value::U64(42)
+        );
+    }
+    assert_eq!(format(&out, 4, false).as_deref(), Some(out.as_str()));
+}

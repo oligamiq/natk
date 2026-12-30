@@ -23,6 +23,10 @@ struct Key<'a> {
     arguments: Vec<&'a str>,
 }
 
+// Internal-only marker for lexical Self, distinct from all source
+// identifiers and ordinary type-parameter substitution keys.
+pub(crate) const ASSOCIATED_SELF: &str = "$impl-self";
+
 pub(crate) struct AssociatedDecl<'a> {
     pub owner: &'a str,
     pub member: &'a str,
@@ -39,6 +43,7 @@ struct Context<'a> {
     tuple_names: &'a [OnceCell<String>],
     associated: &'a [AssociatedDecl<'a>],
     active_module: usize,
+    active_owner: Option<&'a str>,
 }
 type Substitutions<'a> = [(&'a str, &'a str)];
 
@@ -58,6 +63,62 @@ fn template_info<'m, 'a>(item: &'m Item<'a>) -> Option<(&'a str, &'m [Spanned<&'
 }
 
 impl<'a> Context<'a> {
+    fn self_name(&self, name: &'a str, span: Span) -> ResultT<&'a str> {
+        if name == ASSOCIATED_SELF {
+            self.active_owner
+                .ok_or_else(|| error(span, "Self requires actual associated declaration"))
+        } else {
+            Ok(name)
+        }
+    }
+    fn receiver_name(
+        &self,
+        name: &'a str,
+        env: &Substitutions<'a>,
+        span: Span,
+    ) -> ResultT<&'a str> {
+        if name == ASSOCIATED_SELF {
+            self.self_name(name, span)
+        } else {
+            Ok(substitute(name, env))
+        }
+    }
+    fn constructor_name(
+        &self,
+        name: &'a str,
+        env: &Substitutions<'a>,
+        span: Span,
+    ) -> ResultT<&'a str> {
+        if name != ASSOCIATED_SELF && env.iter().any(|(parameter, _)| *parameter == name) {
+            return Err(error(
+                span,
+                "type parameter constructor/pattern requires an explicit supported implementation",
+            ));
+        }
+        self.self_name(name, span)
+    }
+    fn self_pattern(
+        &self,
+        pattern: &mut FinitePattern<'a>,
+        env: &Substitutions<'a>,
+    ) -> ResultT<()> {
+        if let FinitePattern::Nominal { enum_name, .. } = pattern {
+            enum_name.value = self.constructor_name(enum_name.value, env, enum_name.span)?;
+        }
+        Ok(())
+    }
+    fn enter_source(&mut self, name: Option<&'a str>, source_modules: &HashMap<&str, usize>) {
+        self.active_module = name
+            .and_then(|name| source_modules.get(name).copied())
+            .unwrap_or(0);
+        self.active_owner = name.and_then(|name| {
+            self.associated
+                .iter()
+                .find(|m| m.callable == name)
+                .map(|m| m.owner)
+        });
+    }
+
     fn nominal_instance_count(&self) -> usize {
         self.keys
             .iter()
@@ -103,9 +164,11 @@ impl<'a> Context<'a> {
     }
     fn lower_type(&mut self, ty: &mut Spanned<Type<'a>>, env: &Substitutions<'a>) -> ResultT<()> {
         match &mut ty.value {
-            Type::Named(n) => *n = substitute(n, env),
+            Type::Named(n) => *n = self.receiver_name(n, env, ty.span)?,
             Type::Applied { name, arguments } => {
-                if env.iter().any(|(parameter, _)| *parameter == name.value) {
+                if name.value == ASSOCIATED_SELF
+                    || env.iter().any(|(parameter, _)| *parameter == name.value)
+                {
                     return Err(error(
                         name.span,
                         "type parameter is not a generic type constructor",
@@ -310,6 +373,9 @@ impl<'a> Context<'a> {
             Statement::Match { value, arms } => {
                 self.expr(value, env)?;
                 for arm in arms {
+                    if let Some(ns) = &mut arm.value.enum_name {
+                        ns.value = self.constructor_name(ns.value, env, ns.span)?;
+                    }
                     self.block(&mut arm.value.body.value, env)?;
                 }
             }
@@ -329,7 +395,7 @@ impl<'a> Context<'a> {
                         let name = match &original.value {
                             Expr::Name(name) => *name,
                             Expr::Path { namespace, name } => {
-                                let owner = substitute(namespace, env);
+                                let owner = self.receiver_name(namespace, env, original.span)?;
                                 let Some(member) = self
                                     .associated
                                     .iter()
@@ -361,6 +427,49 @@ impl<'a> Context<'a> {
                         let concrete = self.instance(name, types, callee.span, false)?;
                         callee.value = Expr::Name(concrete);
                     }
+                    Expr::Path { namespace, name } => {
+                        let receiver_parameter =
+                            env.iter().any(|(parameter, _)| *parameter == *namespace);
+                        let owner = self.receiver_name(namespace, env, callee.span)?;
+                        if let Some(member) = self
+                            .associated
+                            .iter()
+                            .find(|m| m.owner == owner && m.member == name.value)
+                        {
+                            if self.template(member.callable, false).is_some() {
+                                // Explicit generic method syntax is distinct from
+                                // ordinary enum constructors of the same name.
+                                let variant = self.module.items.iter().any(|i| match &i.value {
+                                    Item::Enum(e) if e.name.value == owner => {
+                                        e.variants.iter().any(|v| v.value.name.value == name.value)
+                                    }
+                                    _ => false,
+                                });
+                                if !variant || receiver_parameter {
+                                    return Err(error(
+                                        callee.span,
+                                        "generic associated method requires explicit type arguments",
+                                    ));
+                                }
+                                *namespace = self.self_name(namespace, callee.span)?;
+                            } else {
+                                if !member.public && member.module != self.active_module {
+                                    return Err(error(
+                                        name.span,
+                                        "cannot call private associated member",
+                                    ));
+                                }
+                                callee.value = Expr::Name(member.callable);
+                            }
+                        } else if receiver_parameter {
+                            return Err(error(
+                                callee.span,
+                                "concrete receiver has no selected ordinary associated member",
+                            ));
+                        } else {
+                            *namespace = self.self_name(namespace, callee.span)?;
+                        }
+                    }
                     Expr::Name(name) if self.template(name, false).is_some() => {
                         return Err(error(
                             callee.span,
@@ -382,18 +491,27 @@ impl<'a> Context<'a> {
             Expr::NominalMatch { value, arms } => {
                 self.expr(value, env)?;
                 for arm in arms {
+                    if let Some(ns) = &mut arm.value.enum_name {
+                        ns.value = self.constructor_name(ns.value, env, ns.span)?;
+                    }
                     self.expr(&mut arm.value.value, env)?;
                 }
             }
             Expr::StateMatch { value, arms, .. } => {
                 self.expr(value, env)?;
                 for a in arms {
+                    for pattern in &mut a.value.patterns {
+                        self.self_pattern(&mut pattern.value, env)?;
+                    }
                     self.expr(&mut a.value.value, env)?;
                 }
             }
             Expr::FiniteMatch { value, arms, .. } => {
                 self.expr(value, env)?;
                 for a in arms {
+                    for pattern in &mut a.value.patterns {
+                        self.self_pattern(&mut pattern.value, env)?;
+                    }
                     self.expr(&mut a.value.body, env)?;
                 }
             }
@@ -402,10 +520,22 @@ impl<'a> Context<'a> {
                     self.expr(item, env)?;
                 }
             }
-            Expr::StructLiteral { fields, .. } | Expr::NamedVariant { fields, .. } => {
+            Expr::StructLiteral { name, fields } => {
+                name.value = self.constructor_name(name.value, env, name.span)?;
                 for (_, v) in fields {
                     self.expr(v, env)?;
                 }
+            }
+            Expr::NamedVariant {
+                namespace, fields, ..
+            } => {
+                *namespace = self.constructor_name(namespace, env, e.span)?;
+                for (_, v) in fields {
+                    self.expr(v, env)?;
+                }
+            }
+            Expr::Path { namespace, .. } => {
+                *namespace = self.constructor_name(namespace, env, e.span)?;
             }
             Expr::Try(x) | Expr::Group(x) | Expr::Unary { operand: x, .. } => self.expr(x, env)?,
             Expr::Binary { lhs, rhs, .. } => {
@@ -417,11 +547,7 @@ impl<'a> Context<'a> {
                 self.expr(index, env)?;
             }
             Expr::Member { value, .. } => self.expr(value, env)?,
-            Expr::Name(_)
-            | Expr::Path { .. }
-            | Expr::Number(_)
-            | Expr::Bool(_)
-            | Expr::StringLiteral(_) => {}
+            Expr::Name(_) | Expr::Number(_) | Expr::Bool(_) | Expr::StringLiteral(_) => {}
         }
         Ok(())
     }
@@ -513,7 +639,10 @@ pub(crate) fn with_associated_functions<R>(
         .items
         .iter()
         .any(|i| template_info(&i.value).is_some_and(|(_, p)| !p.is_empty()));
-    if !has_templates && !module.items.iter().any(|i| item_has_tuple(&i.value)) {
+    if !has_templates
+        && associated.is_empty()
+        && !module.items.iter().any(|i| item_has_tuple(&i.value))
+    {
         return run(module);
     }
     // The no-import path must not let removing templates hide duplicate
@@ -565,6 +694,7 @@ pub(crate) fn with_associated_functions<R>(
         tuple_names: &tuple_names,
         associated,
         active_module: 0,
+        active_owner: None,
     };
     let mut concrete = Module {
         items: Vec::with_capacity(module.items.len()),
@@ -574,10 +704,13 @@ pub(crate) fn with_associated_functions<R>(
             continue;
         }
         let mut item = item.clone();
-        ctx.active_module = match &item.value {
-            Item::Function(f) => source_modules.get(f.name.value).copied().unwrap_or(0),
-            _ => 0,
-        };
+        ctx.enter_source(
+            match &item.value {
+                Item::Function(f) => Some(f.name.value),
+                _ => None,
+            },
+            source_modules,
+        );
         ctx.declaration(&mut item.value, &[])?;
         concrete.items.push(item);
     }
@@ -619,7 +752,7 @@ pub(crate) fn with_associated_functions<R>(
             }
             _ => return Err(error(item.span, "invalid template registry")),
         }
-        ctx.active_module = source_modules.get(template_name).copied().unwrap_or(0);
+        ctx.enter_source(Some(template_name), source_modules);
         ctx.declaration(&mut item.value, &env)?;
         concrete.items.push(item);
         cursor += 1;

@@ -324,10 +324,35 @@ pub(crate) fn with_linked_root<'src, R>(
             }
             for method in &block.methods {
                 let f = &method.value;
-                if f.type_parameters.is_empty() || f.is_async || !f.attributes.is_empty() {
+                if f.is_async || !f.attributes.is_empty() {
                     return Err(error(
                         method.span,
-                        "minimum static impl supports explicit generic, synchronous, unattributed methods only",
+                        "static impl supports synchronous, unattributed methods only",
+                    ));
+                }
+                if let Some(p) = f.type_parameters.iter().find(|p| p.value == "Self") {
+                    return Err(error(
+                        p.span,
+                        "associated Self is the exact declaring type, not a generic parameter",
+                    ));
+                }
+                if f.type_parameters.is_empty()
+                    && units[idx]
+                        .as_ref()
+                        .unwrap()
+                        .items
+                        .iter()
+                        .any(|i| match &i.value {
+                            Item::Enum(e) if e.name.value == block.target.value => e
+                                .variants
+                                .iter()
+                                .any(|v| v.value.name.value == f.name.value),
+                            _ => false,
+                        })
+                {
+                    return Err(error(
+                        f.name.span,
+                        "ordinary associated method conflicts with enum constructor",
                     ));
                 }
                 let mut values = HashSet::new();
@@ -372,6 +397,7 @@ pub(crate) fn with_linked_root<'src, R>(
             declarations: &declarations,
             errors: std::cell::RefCell::new(Vec::new()),
             type_parameters: std::cell::RefCell::new(HashSet::new()),
+            associated_owner: std::cell::Cell::new(None),
             path: if idx == 0 {
                 "<entry>"
             } else {
@@ -414,6 +440,9 @@ pub(crate) fn with_linked_root<'src, R>(
                     let owner = *own[idx]
                         .get(block.target.value)
                         .expect("validated impl target");
+                    resolver
+                        .associated_owner
+                        .set(Some(declarations[owner].canonical()));
                     for method in &mut block.methods {
                         let f = &mut method.value;
                         let (_, _, _, _, name) = associated
@@ -436,6 +465,7 @@ pub(crate) fn with_linked_root<'src, R>(
                             span: method.span,
                         });
                     }
+                    resolver.associated_owner.set(None);
                     continue;
                 }
                 Item::Function(f) => {
@@ -481,10 +511,16 @@ struct Resolver<'a, 'src> {
     declarations: &'a [Decl<'src>],
     errors: std::cell::RefCell<Vec<Diagnostic>>,
     type_parameters: std::cell::RefCell<HashSet<&'src str>>,
+    associated_owner: std::cell::Cell<Option<&'a str>>,
     path: &'src str,
 }
 impl<'a, 'src: 'a> Resolver<'a, 'src> {
     fn lookup(&self, name: &str, kind: Kind) -> Option<&'a str> {
+        if kind == Kind::Type && name == "Self" && self.associated_owner.get().is_some() {
+            // Keep exact lexical owner provenance through generic
+            // specialization; the source owner name may itself be shadowed.
+            return Some(crate::specialization::ASSOCIATED_SELF);
+        }
         let d = &self.declarations[*self.bindings.get(name)?];
         (d.kind == kind).then(|| d.canonical())
     }
@@ -495,12 +531,24 @@ impl<'a, 'src: 'a> Resolver<'a, 'src> {
             message: format!("module {}: unresolved symbol {name}", self.path),
         });
     }
+    fn constructor_namespace(&self, name: &mut &'a str, span: Span) {
+        if self.type_parameters.borrow().contains(*name) {
+            self.errors.borrow_mut().push(Diagnostic { phase: Phase::Type, span, message: "type parameter constructor/pattern requires an explicit supported implementation".into() });
+        } else if let Some(t) = self.lookup(name, Kind::Type) {
+            *name = t;
+        } else {
+            self.unresolved(span, name);
+        }
+    }
     // Validate source signature shape even if the generic body is never
     // instantiated. No arbitrary placeholder types or runtime layout guessed.
     fn associated_header_type(&self, t: &Spanned<Type<'a>>) {
         let check_head = |name: &str, count: usize, span: Span| {
             let bound = self.type_parameters.borrow().contains(name);
-            let arity = if bound || matches!(name, "u64" | "bool" | "str16") {
+            let arity = if bound
+                || (name == "Self" && self.associated_owner.get().is_some())
+                || matches!(name, "u64" | "bool" | "str16")
+            {
                 Some(0)
             } else {
                 self.bindings.get(name).and_then(|id| {
@@ -560,7 +608,9 @@ impl<'a, 'src: 'a> Resolver<'a, 'src> {
                 }
             }
             Type::Applied { name, arguments } => {
-                if self.type_parameters.borrow().contains(name.value) {
+                if self.type_parameters.borrow().contains(name.value)
+                    || (name.value == "Self" && self.associated_owner.get().is_some())
+                {
                     self.unresolved(name.span, name.value);
                     return;
                 }
@@ -644,11 +694,7 @@ impl<'a, 'src: 'a> Resolver<'a, 'src> {
                 for arm in arms {
                     let a = &mut arm.value;
                     if let Some(namespace) = &mut a.enum_name {
-                        if let Some(t) = self.lookup(namespace.value, Kind::Type) {
-                            namespace.value = t;
-                        } else {
-                            self.unresolved(namespace.span, namespace.value);
-                        }
+                        self.constructor_namespace(&mut namespace.value, namespace.span);
                     }
                     scope.push(HashSet::new());
                     if let Some(b) = &a.binding {
@@ -677,11 +723,7 @@ impl<'a, 'src: 'a> Resolver<'a, 'src> {
                 for arm in arms {
                     let arm = &mut arm.value;
                     if let Some(namespace) = &mut arm.enum_name {
-                        if let Some(t) = self.lookup(namespace.value, Kind::Type) {
-                            namespace.value = t;
-                        } else {
-                            self.unresolved(namespace.span, namespace.value);
-                        }
+                        self.constructor_namespace(&mut namespace.value, namespace.span);
                     }
                     scope.push(HashSet::new());
                     if let Some(name) = &arm.binding {
@@ -703,11 +745,7 @@ impl<'a, 'src: 'a> Resolver<'a, 'src> {
                 for arm in arms {
                     for pattern in &mut arm.value.patterns {
                         if let FinitePattern::Nominal { enum_name, .. } = &mut pattern.value {
-                            if let Some(t) = self.lookup(enum_name.value, Kind::Type) {
-                                enum_name.value = t;
-                            } else {
-                                self.unresolved(enum_name.span, enum_name.value);
-                            }
+                            self.constructor_namespace(&mut enum_name.value, enum_name.span);
                         }
                     }
                     self.expr(&mut arm.value.value.value, scope);
@@ -753,6 +791,10 @@ impl<'a, 'src: 'a> Resolver<'a, 'src> {
                             self.unresolved(callee.span, n);
                         }
                     }
+                } else if let Expr::Path { namespace, .. } = &callee.value
+                    && self.type_parameters.borrow().contains(*namespace)
+                {
+                    // Static member identity follows the actual concrete owner.
                 } else {
                     self.expr(&mut callee.value, scope);
                 }
@@ -766,11 +808,7 @@ impl<'a, 'src: 'a> Resolver<'a, 'src> {
                 }
             }
             Expr::StructLiteral { name, fields } => {
-                if let Some(t) = self.lookup(name.value, Kind::Type) {
-                    name.value = t;
-                } else {
-                    self.unresolved(name.span, name.value);
-                }
+                self.constructor_namespace(&mut name.value, name.span);
                 for (_, v) in fields {
                     self.expr(&mut v.value, scope);
                 }
@@ -780,17 +818,15 @@ impl<'a, 'src: 'a> Resolver<'a, 'src> {
                 name,
                 fields,
             } => {
-                if let Some(t) = self.lookup(namespace, Kind::Type) {
-                    *namespace = t;
-                } else {
-                    self.unresolved(name.span, namespace);
-                }
+                self.constructor_namespace(namespace, name.span);
                 for (_, value) in fields {
                     self.expr(&mut value.value, scope);
                 }
             }
             Expr::Path { namespace, name } => {
-                if let Some(t) = self.lookup(namespace, Kind::Type) {
+                if self.type_parameters.borrow().contains(*namespace) {
+                    self.constructor_namespace(namespace, name.span);
+                } else if let Some(t) = self.lookup(namespace, Kind::Type) {
                     *namespace = t;
                 } else if !(*namespace == "test"
                     && name.value == "pending_once"

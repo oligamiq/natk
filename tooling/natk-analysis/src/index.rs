@@ -221,6 +221,8 @@ struct Index<'a> {
     type_parameters: HashMap<&'a str, usize>,
     members: HashMap<(usize, &'a str), usize>,
     associated: HashMap<(usize, &'a str), usize>,
+    plain_associated: HashMap<(usize, &'a str), usize>,
+    associated_owner: Option<usize>,
     parent: Option<usize>,
 }
 impl<'a> Index<'a> {
@@ -235,6 +237,8 @@ impl<'a> Index<'a> {
             type_parameters: HashMap::new(),
             members: HashMap::new(),
             associated: HashMap::new(),
+            plain_associated: HashMap::new(),
+            associated_owner: None,
             parent: None,
         };
         for item in &module.items {
@@ -304,6 +308,9 @@ impl<'a> Index<'a> {
                         this.snapshot.associated_symbols.insert(id);
                         if let Some(parent) = parent {
                             this.associated.insert((parent, f.name.value), id);
+                            if f.type_parameters.is_empty() {
+                                this.plain_associated.insert((parent, f.name.value), id);
+                            }
                         }
                     }
                 }
@@ -361,12 +368,14 @@ impl<'a> Index<'a> {
             match &item.value {
                 Item::Impl(block) => {
                     let parent = this.global_ref(block.target.value, block.target.span);
+                    this.associated_owner = parent;
                     for method in &block.methods {
                         let f = &method.value;
                         this.parent = parent
                             .and_then(|owner| this.associated.get(&(owner, f.name.value)).copied());
                         this.function_contents(f, method.span);
                     }
+                    this.associated_owner = None;
                 }
                 Item::Function(f) => {
                     this.parent = this.globals.get(f.name.value).copied();
@@ -546,15 +555,29 @@ impl<'a> Index<'a> {
             self.pop();
         }
     }
-    fn type_ref(&mut self, name: &str, span: Span) {
+    fn nominal_ref(&mut self, name: &str, span: Span) -> Option<usize> {
+        if name == "Self"
+            && let Some(owner) = self.associated_owner
+        {
+            self.snapshot.references.push(Reference {
+                span: range(span),
+                symbol: owner,
+            });
+            return Some(owner);
+        }
         if let Some(&id) = self.type_parameters.get(name) {
             self.snapshot.references.push(Reference {
                 span: range(span),
                 symbol: id,
             });
-        } else {
-            self.global_ref(name, span);
+            // Template parameter identity is known; its actual associated
+            // methods/fields require a concrete specialization.
+            return None;
         }
+        self.global_ref(name, span)
+    }
+    fn type_ref(&mut self, name: &str, span: Span) {
+        self.nominal_ref(name, span);
     }
     fn ty(&mut self, t: &Spanned<Type<'a>>) {
         match &t.value {
@@ -646,7 +669,7 @@ impl<'a> Index<'a> {
                     let a = &a.value;
                     let mut variant_id = None;
                     if let Some(namespace) = &a.enum_name {
-                        if let Some(parent) = self.global_ref(namespace.value, namespace.span) {
+                        if let Some(parent) = self.nominal_ref(namespace.value, namespace.span) {
                             self.member_ref(parent, a.variant.value, a.variant.span);
                             variant_id = self.members.get(&(parent, a.variant.value)).copied();
                         }
@@ -690,7 +713,7 @@ impl<'a> Index<'a> {
     // source namespace and intentionally not indexed as identifiers yet.
     fn finite_pattern(&mut self, pattern: &FinitePattern<'a>) {
         if let FinitePattern::Nominal { enum_name, variant } = pattern {
-            let Some(parent) = self.globals.get(enum_name.value).copied() else {
+            let Some(parent) = self.nominal_ref(enum_name.value, enum_name.span) else {
                 return;
             };
             if !matches!(
@@ -699,7 +722,6 @@ impl<'a> Index<'a> {
             ) {
                 return;
             }
-            self.global_ref(enum_name.value, enum_name.span);
             self.member_ref(parent, variant.value, variant.span);
         }
     }
@@ -711,7 +733,7 @@ impl<'a> Index<'a> {
                     let a = &arm.value;
                     let mut variant_id = None;
                     if let Some(namespace) = &a.enum_name {
-                        if let Some(parent) = self.global_ref(namespace.value, namespace.span) {
+                        if let Some(parent) = self.nominal_ref(namespace.value, namespace.span) {
                             self.member_ref(parent, a.variant.value, a.variant.span);
                             variant_id = self.members.get(&(parent, a.variant.value)).copied();
                         }
@@ -768,7 +790,7 @@ impl<'a> Index<'a> {
                 }
             }
             Expr::StructLiteral { name, fields } => {
-                let parent = self.global_ref(name.value, name.span);
+                let parent = self.nominal_ref(name.value, name.span);
                 for (field, v) in fields {
                     if let Some(parent) = parent {
                         self.member_ref(parent, field.value, field.span)
@@ -783,7 +805,7 @@ impl<'a> Index<'a> {
             } => {
                 let ns: Span = (e.span.start..e.span.start + namespace.len()).into();
                 let mut variant_id = None;
-                if let Some(parent) = self.global_ref(namespace, ns) {
+                if let Some(parent) = self.nominal_ref(namespace, ns) {
                     self.member_ref(parent, name.value, name.span);
                     variant_id = self.members.get(&(parent, name.value)).copied();
                 }
@@ -795,20 +817,15 @@ impl<'a> Index<'a> {
                 }
             }
             Expr::Path { namespace, name } => {
-                // Namespace has no separate span; derive it from the actual token spelling.
                 let ns: Span = (e.span.start..e.span.start + namespace.len()).into();
-                if let Some(parent) = self.global_ref(namespace, ns) {
-                    self.member_ref(parent, name.value, name.span)
+                if let Some(parent) = self.nominal_ref(namespace, ns) {
+                    self.member_ref(parent, name.value, name.span);
                 }
             }
             Expr::GenericApply { callee, arguments } => {
                 if let Expr::Path { namespace, name } = &callee.value {
                     let ns: Span = (callee.span.start..callee.span.start + namespace.len()).into();
-                    if self.type_parameters.contains_key(namespace) {
-                        // Concrete associated implementation is not known at
-                        // this source template; only index the actual type param.
-                        self.type_ref(namespace, ns);
-                    } else if let Some(owner) = self.global_ref(namespace, ns)
+                    if let Some(owner) = self.nominal_ref(namespace, ns)
                         && let Some(&id) = self.associated.get(&(owner, name.value))
                     {
                         self.snapshot.references.push(Reference {
@@ -831,7 +848,21 @@ impl<'a> Index<'a> {
                 self.expr(rhs)
             }
             Expr::Call { callee, arguments } => {
-                self.expr(callee);
+                if let Expr::Path { namespace, name } = &callee.value {
+                    let ns: Span = (callee.span.start..callee.span.start + namespace.len()).into();
+                    if let Some(parent) = self.nominal_ref(namespace, ns) {
+                        if let Some(&id) = self.plain_associated.get(&(parent, name.value)) {
+                            self.snapshot.references.push(Reference {
+                                span: range(name.span),
+                                symbol: id,
+                            });
+                        } else {
+                            self.member_ref(parent, name.value, name.span);
+                        }
+                    }
+                } else {
+                    self.expr(callee);
+                }
                 for a in arguments {
                     self.expr(a)
                 }

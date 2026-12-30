@@ -180,6 +180,12 @@ a typed field selector (actual initialization later).
   regression, and fresh stock fixedpoint. Only then close Stage 1. Generic
   impl owners, receiver sugar and full field encapsulation remain Stage 2.
 
+Stage 2A concrete static associated declarations and exact lexical Self gate
+verified in Rust/Native; see `2026-12-31-list-stage2-progress.md` for the
+actual RED/GREEN, native fixedpoint and performance evidence. Field privacy,
+generic impl owners/bounds, value receivers and typed field selectors remain
+OPEN. Do not count Stage 2 as complete.
+
 Subsequent dependency-ordered Stage 2 slices: ordinary static associated
 declarations and exact lexical Self owner (not an extra method type argument);
 private product access checks with original source module provenance across

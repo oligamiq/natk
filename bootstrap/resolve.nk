@@ -241,10 +241,10 @@ fn register_impl(s:&Input,t:&mut Block,id:u64)->Resolution{
             while count<n.count{
                 match associated_method(&s,pos,n.body_end){
                     Parsed::Ok(m)=>{
-                        // Bounded first static impl: generic, synchronous,
-                        // unattributed members only; all declarations checked.
+                        // Static members are actual source declarations;
+                        // asynchronous or attributed methods remain unsupported.
                         let first:Token=next(&s,m.start);
-                        if (m.aux&8)==0||(m.aux&2)!=0||symbol(&s,first)==35{return err(2,m.start,m.name_end);}
+                        if (m.aux&2)!=0||symbol(&s,first)==35{return err(2,m.start,m.name_end);}
                         if find_associated(&s,&t,module,owner,m.name_start,m.name_end)!=missing(){return err(7,m.name_start,m.name_end);}
                         if !add(&mut t,5,module,m.name_start,m.name_end,m.start,m.end,60,m.aux,owner){return err(8,m.start,m.end);}
                         pos=m.end;count=count+1;

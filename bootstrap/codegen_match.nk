@@ -29,6 +29,7 @@ use bootstrap::type_checker::scope as function_scope;
 use bootstrap::layout::type_lookup;
 use bootstrap::layout::type_noncopy;
 use bootstrap::type_checker::nominal_pattern_head;
+use bootstrap::signatures::instance_environment;
 use bootstrap::type_checker::PatternHead;
 use bootstrap::layout::type_kind;
 use bootstrap::layout::type_owner_flags;
@@ -139,7 +140,7 @@ pub fn emit_match_profile(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,loca
     while i<n.count{
         let restored:OwnerResult=restore_snapshot(&mut locals,&states,entry.value);
         if restored.code!=0{return owner_error(restored);}
-        let head:PatternHead=nominal_pattern_head(&s,&layout,sc,ty,pos,n.body_end);
+        let head:PatternHead=nominal_pattern_head(&s,&layout,sc,ty,pos,n.body_end,instance_environment(&sigs,owner));
         if head.code!=0{return err(head.code,head.start,head.end);}
         let vs:Span=Span{start:head.variant_start,end:head.variant_end};
         let member:u64=member_lookup(&s,&layout,ty,vs.start,vs.end);

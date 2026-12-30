@@ -143,6 +143,9 @@ fn argument(b:&Block,owner:u64,ordinal:u64)->u64{
     return 0;
 }
 fn bound_generic(s:&Input,b:&Block,owner:u64,start:u64,end:u64)->u64{
+    // A callable's lexical Self is the exact actual owner type, separate
+    // from every explicit method type argument and source span.
+    if cell(&b,owner,0)==9&&cell(&b,owner,5)!=0&&word(&s,start,end,"Self"){return cell(&b,owner,5);}
     if (cell(&b,owner,7)&16)==0{return 0;}
     let mut i:u64=owner+1;let end_id:u64=rows(&b)+16;
     while i<end_id{if cell(&b,i,0)==8&&cell(&b,i,4)==owner&&named(&s,&b,i,start,end){return cell(&b,i,5);}i=i+1;}
@@ -603,6 +606,10 @@ fn instantiate_type_depth(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode,owner:u64
 pub fn applied_type_in_env(s:&Input,b:&Block,scope:u64,n:SyntaxNode,env:u64)->u64{
     return applied_type_depth(&s,&b,scope,n,env,0);
 }
+pub fn callable_self_type(b:&Block,env:u64)->u64{
+    if env==0||cell(&b,env,0)!=9{return 0;}
+    return cell(&b,env,5);
+}
 pub fn bound_type_in_env(s:&Input,b:&Block,env:u64,start:u64,end:u64)->u64{
     if env==0{return 0;}
     if cell(&b,env,0)!=9{return 0;}
@@ -630,8 +637,18 @@ fn callable_env_matches(s:&Input,b:&Block,scope:u64,caller_env:u64,callee:ExprNo
     }
     return at==callee.right_end;
 }
-pub fn intern_callable_env(s:&Input,b:&mut Block,caller_scope:u64,caller_env:u64,target:u64,target_scope:u64,decl:SyntaxNode,callee:ExprNode)->LayoutResult{
-    if callee.kind!=23||callee.arity==0||callee.arity>16||target==missing()||decl.kind!=60||(decl.aux&8)==0{return bad(7,callee.start,callee.end);}
+pub fn intern_static_method_env(b:&mut Block,target:u64,scope:u64,decl:SyntaxNode,self_ty:u64)->LayoutResult{
+    if target==missing()||decl.kind!=60||(decl.aux&8)!=0||type_declaration_symbol(&b,self_ty)==missing(){return bad(7,decl.start,decl.end);}
+    let mut row:u64=16;let end:u64=rows(&b)+16;
+    while row<end{
+        if cell(&b,row,0)==9&&cell(&b,row,4)==target+1&&cell(&b,row,5)==self_ty&&cell(&b,row,6)==0{return ok(row);}
+        row=row+1;
+    }
+    if end>281474976710655||!append(&mut b,9,scope,decl.name_start,decl.name_end,target+1,self_ty,0,16,decl.start,decl.end){return bad(11,decl.start,decl.end);}
+    return ok(end);
+}
+pub fn intern_callable_env(s:&Input,b:&mut Block,caller_scope:u64,caller_env:u64,target:u64,target_scope:u64,decl:SyntaxNode,callee:ExprNode,self_ty:u64)->LayoutResult{
+    if callee.kind!=23||callee.arity==0||callee.arity>16||target==missing()||decl.kind!=60||(decl.aux&8)==0||(self_ty!=0&&type_declaration_symbol(&b,self_ty)==missing()){return bad(7,callee.start,callee.end);}
     let mut params:SyntaxNode=empty();
     match generic_parameters(&s,decl.name_end,decl.end){
         Parsed::Ok(g)=>{if !valid_generic_parameters(&s,g)||g.count!=callee.arity{return bad(7,callee.start,callee.end);}params=g;},
@@ -654,15 +671,15 @@ pub fn intern_callable_env(s:&Input,b:&mut Block,caller_scope:u64,caller_env:u64
     }
     let mut row:u64=16;let end:u64=rows(&b)+16;let mut count:u64=0;
     while row<end{
-        if cell(&b,row,0)==9{
+        if cell(&b,row,0)==9&&cell(&b,row,6)!=0{
             count=count+1;
-            if cell(&b,row,4)==target+1&&cell(&b,row,6)==callee.arity&&callable_env_matches(&s,&b,caller_scope,caller_env,callee,row){return ok(row);}
+            if cell(&b,row,4)==target+1&&cell(&b,row,5)==self_ty&&cell(&b,row,6)==callee.arity&&callable_env_matches(&s,&b,caller_scope,caller_env,callee,row){return ok(row);}
         }
         row=row+1;
     }
     if count>=256||end>281474976710655{return bad(7,callee.start,callee.end);}
     let env:u64=end;
-    if !append(&mut b,9,target_scope,decl.name_start,decl.name_end,target+1,0,callee.arity,16,decl.start,decl.end){return bad(11,callee.start,callee.end);}
+    if !append(&mut b,9,target_scope,decl.name_start,decl.name_end,target+1,self_ty,callee.arity,16,decl.start,decl.end){return bad(11,callee.start,callee.end);}
     let mut p:u64=params.body_start;at=token_span(open).end;i=0;
     while i<callee.arity{
         let param:Token=next(&s,p);let pp:Span=token_span(param);
@@ -923,7 +940,7 @@ pub fn collect_resolved_layouts(s:&Input,symbols:&Block,b:&mut Block)->LayoutRes
     if e.code!=0{return e;}
     {
         i=0;while i<count{
-            if (symbol_field(&symbols,i,0)==2||symbol_field(&symbols,i,0)==5)&&symbol_field(&symbols,i,6)==60{
+            if symbol_field(&symbols,i,0)==2&&symbol_field(&symbols,i,6)==60{
                 match item(&s,symbol_field(&symbols,i,4),symbol_field(&symbols,i,5)){
                     Parsed::Ok(n)=>{let r:LayoutResult=discover_function_types(&s,&mut b,symbol_field(&symbols,i,1),n);if r.code!=0{return r;}},
                     Parsed::Err(e)=>{return bad(1,e.start,e.end);},

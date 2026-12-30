@@ -12,6 +12,7 @@ use bootstrap::parser::ExprNode;
 use bootstrap::parser::Parse;
 use bootstrap::parser::expression;
 use bootstrap::parser::generic_callee;
+use bootstrap::parser::qualified_callee;
 use bootstrap::parser::decision_arm;
 use bootstrap::parser::nominal_expr_arm;
 use bootstrap::syntax::Parsed;
@@ -27,6 +28,8 @@ use bootstrap::semantic::string_value;
 use bootstrap::resolve::lookup;
 use bootstrap::resolve::record_field as symbol_field;
 use bootstrap::layout::type_lookup;
+use bootstrap::layout::callable_self_type;
+use bootstrap::layout::bound_type_in_env;
 use bootstrap::layout::type_kind;
 use bootstrap::layout::type_noncopy;
 use bootstrap::layout::member_count;
@@ -45,6 +48,7 @@ use bootstrap::signatures::record_field as signature_field;
 use bootstrap::signatures::find_callable;
 use bootstrap::signatures::find_callsite;
 use bootstrap::signatures::find_associated_callsite;
+use bootstrap::signatures::instance_environment;
 use bootstrap::signatures::parameter_at;
 use bootstrap::ownership::find_local;
 use bootstrap::ownership::probe_depth;
@@ -76,7 +80,7 @@ pub fn function_at(s:&Input,symbols:&Block,sigs:&Block,locals:&Block,owner:u64,s
                 if callee.end!=end{return missing();}
                 if callee.left_end!=p.end{
                     let target:u64=find_associated_callsite(&sigs,owner,start,end);
-                    if target==missing()||symbol_field(&symbols,signature_field(&sigs,target,1),0)!=5{return missing();}
+                    if target==missing()||symbol_field(&symbols,signature_field(&sigs,target,1),0)!=5||(signature_field(&sigs,target,6)&8)==0{return missing();}
                     return target;
                 }
                 if find_local(&s,&locals,start,p.end)!=missing(){return missing();}
@@ -84,7 +88,17 @@ pub fn function_at(s:&Input,symbols:&Block,sigs:&Block,locals:&Block,owner:u64,s
                 if sym==missing(){return missing();}
                 return find_callsite(&sigs,owner,sym,start,end);
             },
-            Parse::Err(e)=>{return missing();},
+            Parse::Err(e)=>{
+                match qualified_callee(&s,start,end){
+                    Parse::Ok(head)=>{
+                        if head.end!=end{return missing();}
+                        let target:u64=find_associated_callsite(&sigs,owner,start,end);
+                        if target==missing()||symbol_field(&symbols,signature_field(&sigs,target,1),0)!=5||(signature_field(&sigs,target,6)&8)!=0{return missing();}
+                        return target;
+                    },
+                    Parse::Err(q)=>{return missing();},
+                }
+            },
         }
     }
     if find_local(&s,&locals,start,p.end)!=missing(){return missing();}
@@ -140,16 +154,30 @@ pub fn contextual_bare_call(s:&Input,symbols:&Block,sigs:&Block,locals:&Block,ow
     // function is still a callable and must not become a variant.
     let kind:u64=symbol_field(&symbols,sym,6);return kind!=60&&kind!=63;
 }
+// Self is contextual only in the real checked associated environment.
+// Outside that context normal source type lookup (including an ordinary
+// named declaration) remains unchanged.
+fn namespace_type(s:&Input,layout:&Block,sc:u64,a:u64,b:u64,env:u64)->u64{
+    if env!=0{
+        if word(&s,a,b,"Self"){let owner:u64=callable_self_type(&layout,env);if owner!=0{return owner;}}
+        // A type parameter is not a source constructor namespace in this
+        // bounded associated-call slice. Distinguish shadowing from an absent
+        // concrete nominal declaration so a same-spelled template is not used.
+        if bound_type_in_env(&s,&layout,env,a,b)!=0{return missing();}
+    }
+    return type_lookup(&s,&layout,sc,a,b);
+}
 #[copy]
 pub struct PatternHead{pub code:u64,pub start:u64,pub end:u64,pub variant_start:u64,pub variant_end:u64}
-pub fn nominal_pattern_head(s:&Input,layout:&Block,sc:u64,ty:u64,at:u64,limit:u64)->PatternHead{
+pub fn nominal_pattern_head(s:&Input,layout:&Block,sc:u64,ty:u64,at:u64,limit:u64,env:u64)->PatternHead{
     let namespace:Token=next(&s,at);let ns:Span=token_span(namespace);
     if !identity(namespace)||ns.end>limit{return PatternHead{code:1,start:ns.start,end:ns.end,variant_start:0,variant_end:0};}
     let path:Token=next(&s,ns.end);let mut vs:Span=ns;
     if symbol(&s,path)==14906{
         let variant:Token=next(&s,token_span(path).end);vs=token_span(variant);
         if !identity(variant)||vs.end>limit{return PatternHead{code:1,start:ns.start,end:vs.end,variant_start:0,variant_end:0};}
-        if type_lookup(&s,&layout,sc,ns.start,ns.end)!=ty&&!generic_constructor_matches(&s,&layout,sc,ns.start,ns.end,ty){return PatternHead{code:5,start:ns.start,end:vs.end,variant_start:0,variant_end:0};}
+        let exact:u64=namespace_type(&s,&layout,sc,ns.start,ns.end,env);
+        if exact!=ty&&(exact!=0||!generic_constructor_matches(&s,&layout,sc,ns.start,ns.end,ty)){return PatternHead{code:5,start:ns.start,end:vs.end,variant_start:0,variant_end:0};}
     }
     return PatternHead{code:0,start:ns.start,end:vs.end,variant_start:vs.start,variant_end:vs.end};
 }
@@ -159,10 +187,10 @@ pub fn bare_variant_context(s:&Input,layout:&Block,expect:u64,start:u64,end:u64)
     if member==0{return Variant{code:4,ty:0,member:missing(),payload:0};}
     return Variant{code:0,ty:expect,member:member,payload:member_type(&layout,member)};
 }
-pub fn variant_at(s:&Input,layout:&Block,sc:u64,n:ExprNode)->Variant{return variant_context(&s,&layout,sc,n,0);}
-pub fn variant_context(s:&Input,layout:&Block,sc:u64,n:ExprNode,expect:u64)->Variant{
+pub fn variant_at(s:&Input,layout:&Block,sc:u64,n:ExprNode,env:u64)->Variant{return variant_context(&s,&layout,sc,n,0,env);}
+pub fn variant_context(s:&Input,layout:&Block,sc:u64,n:ExprNode,expect:u64,env:u64)->Variant{
     if n.kind!=5{return Variant{code:2,ty:0,member:missing(),payload:0};}
-    let mut ty:u64=type_lookup(&s,&layout,sc,n.left_start,n.left_end);
+    let mut ty:u64=namespace_type(&s,&layout,sc,n.left_start,n.left_end,env);
     if ty==0&&generic_constructor_matches(&s,&layout,sc,n.left_start,n.left_end,expect){ty=expect;}
     if type_kind(&layout,ty)!=4{return Variant{code:2,ty:0,member:missing(),payload:0};}
     let member:u64=member_lookup(&s,&layout,ty,n.right_start,n.right_end);
@@ -170,16 +198,16 @@ pub fn variant_context(s:&Input,layout:&Block,sc:u64,n:ExprNode,expect:u64)->Var
     let payload:u64=member_type(&layout,member);
     return Variant{code:0,ty:ty,member:member,payload:payload};
 }
-pub fn call_variant(s:&Input,layout:&Block,sc:u64,start:u64,end:u64)->Variant{return call_variant_context(&s,&layout,sc,start,end,0);}
-pub fn call_variant_context(s:&Input,layout:&Block,sc:u64,start:u64,end:u64,expect:u64)->Variant{
+pub fn call_variant(s:&Input,layout:&Block,sc:u64,start:u64,end:u64,env:u64)->Variant{return call_variant_context(&s,&layout,sc,start,end,0,env);}
+pub fn call_variant_context(s:&Input,layout:&Block,sc:u64,start:u64,end:u64,expect:u64,env:u64)->Variant{
     match expression(&s,start,1,end){
-        Parse::Ok(n)=>{if n.start!=start||n.end!=end{return Variant{code:1,ty:0,member:missing(),payload:0};}return variant_context(&s,&layout,sc,n,expect);},
+        Parse::Ok(n)=>{if n.start!=start||n.end!=end{return Variant{code:1,ty:0,member:missing(),payload:0};}return variant_context(&s,&layout,sc,n,expect,env);},
         Parse::Err(e)=>{return Variant{code:1,ty:0,member:missing(),payload:0};},
     }
 }
-pub fn named_variant_context(s:&Input,layout:&Block,sc:u64,n:ExprNode,expect:u64)->Variant{
+pub fn named_variant_context(s:&Input,layout:&Block,sc:u64,n:ExprNode,expect:u64,env:u64)->Variant{
     if n.kind!=26{return Variant{code:2,ty:0,member:missing(),payload:0};}
-    let v:Variant=call_variant_context(&s,&layout,sc,n.left_start,n.left_end,expect);
+    let v:Variant=call_variant_context(&s,&layout,sc,n.left_start,n.left_end,expect,env);
     if v.code!=0{return v;}
     if !member_named(&layout,v.member){return Variant{code:5,ty:0,member:missing(),payload:0};}
     return v;
@@ -198,10 +226,10 @@ pub fn finite_bounds(s:&Input,p:ExprNode)->FiniteBounds{
     if a.code!=0||b.code!=0||a.value>b.value{return FiniteBounds{code:12,ty:0,first:0,last:0};}
     return FiniteBounds{code:0,ty:1,first:a.value,last:b.value};
 }
-pub fn decision_bounds(s:&Input,layout:&Block,sc:u64,n:ExprNode,p:ExprNode)->FiniteBounds{
+pub fn decision_bounds(s:&Input,layout:&Block,sc:u64,n:ExprNode,p:ExprNode,env:u64)->FiniteBounds{
     if p.kind!=19{return finite_bounds(&s,p);}
     if n.kind!=20{return FiniteBounds{code:2,ty:0,first:0,last:0};}
-    let ty:u64=type_lookup(&s,&layout,sc,p.left_start,p.left_end);
+    let ty:u64=namespace_type(&s,&layout,sc,p.left_start,p.left_end,env);
     if type_kind(&layout,ty)!=4{return FiniteBounds{code:5,ty:0,first:0,last:0};}
     let member:u64=member_lookup(&s,&layout,ty,p.right_start,p.right_end);
     if member==0||member_has_payload(&layout,member){return FiniteBounds{code:5,ty:0,first:0,last:0};}
@@ -225,7 +253,7 @@ pub fn finite_input(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mu
                 while j<arm.arity{
                     match finite_pattern(&s,p_at,arm.left_end){
                         Parse::Ok(p)=>{
-                            let sc:u64=scope(&sigs,owner);let b:FiniteBounds=decision_bounds(&s,&layout,sc,n,p);
+                            let sc:u64=scope(&sigs,owner);let b:FiniteBounds=decision_bounds(&s,&layout,sc,n,p,instance_environment(&sigs,owner));
                             if b.code!=0{return bad(b.code,p.start,p.end);}
                             if b.ty!=0{if ty!=0&&ty!=b.ty{return bad(5,p.start,p.end);}ty=b.ty;}
                             p_at=token_span(next(&s,p.end)).end;
@@ -295,8 +323,8 @@ fn typed_finite(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Bl
 #[copy]
 pub struct ExprPattern{pub code:u64,pub member:u64,pub bind_start:u64,pub bind_end:u64,pub named_start:u64,pub named_end:u64,pub fields:u64}
 fn pattern_bad()->ExprPattern{return ExprPattern{code:5,member:0,bind_start:0,bind_end:0,named_start:0,named_end:0,fields:0};}
-pub fn expression_pattern(s:&Input,layout:&Block,sc:u64,ty:u64,arm:ExprNode)->ExprPattern{
-    let head:PatternHead=nominal_pattern_head(&s,&layout,sc,ty,arm.left_start,arm.left_end);
+pub fn expression_pattern(s:&Input,layout:&Block,sc:u64,ty:u64,arm:ExprNode,env:u64)->ExprPattern{
+    let head:PatternHead=nominal_pattern_head(&s,&layout,sc,ty,arm.left_start,arm.left_end,env);
     if head.code!=0{return pattern_bad();}
     let member:u64=member_lookup(&s,&layout,ty,head.variant_start,head.variant_end);
     if member==0{return pattern_bad();}
@@ -376,7 +404,7 @@ fn known_nominal_expr(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&
     while i<n.arity{
         match nominal_expr_arm(&s,at,n.right_end){
             Parse::Ok(arm)=>{
-                let sc:u64=scope(&sigs,owner);let p:ExprPattern=expression_pattern(&s,&layout,sc,input.value,arm);
+                let sc:u64=scope(&sigs,owner);let p:ExprPattern=expression_pattern(&s,&layout,sc,input.value,arm,instance_environment(&sigs,owner));
                 if p.code!=0{return bad(p.code,arm.start,arm.end);}
                 let tag:u64=member_ordinal(&layout,p.member);
                 if tag>=count||(seen&(1<<tag))!=0{return bad(5,arm.start,arm.end);}seen=seen|(1<<tag);
@@ -407,25 +435,29 @@ pub fn known(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block
     }
     let sc:u64=scope(&sigs,owner);
     if n.kind==13{
-        let ty:u64=type_lookup(&s,&layout,sc,n.left_start,n.left_end);
-        if type_kind(&layout,ty)!=3{if generic_template(&layout,&s,sc,n.left_start,n.left_end)!=0{return good(0);}return bad(2,n.start,n.end);}
+        let ty:u64=namespace_type(&s,&layout,sc,n.left_start,n.left_end,instance_environment(&sigs,owner));
+        if type_kind(&layout,ty)!=3{if ty==0&&generic_template(&layout,&s,sc,n.left_start,n.left_end)!=0{return good(0);}return bad(2,n.start,n.end);}
         return good(ty);
     }
     if n.kind==5{
-        let v:Variant=variant_at(&s,&layout,sc,n);
-        if v.code!=0{if generic_template(&layout,&s,sc,n.left_start,n.left_end)!=0{return good(0);}return bad(v.code,n.start,n.end);}
+        let v:Variant=variant_at(&s,&layout,sc,n,instance_environment(&sigs,owner));
+        if v.code!=0{if namespace_type(&s,&layout,sc,n.left_start,n.left_end,instance_environment(&sigs,owner))==0&&generic_template(&layout,&s,sc,n.left_start,n.left_end)!=0{return good(0);}return bad(v.code,n.start,n.end);}
         return good(v.ty);
     }
     if n.kind==26{
-        let v:Variant=named_variant_context(&s,&layout,sc,n,0);
+        let v:Variant=named_variant_context(&s,&layout,sc,n,0,instance_environment(&sigs,owner));
         if v.code==0{return good(v.ty);}
-        match expression(&s,n.left_start,1,n.left_end){Parse::Ok(head)=>{if head.kind==5&&generic_template(&layout,&s,sc,head.left_start,head.left_end)!=0{return good(0);}},Parse::Err(e)=>{},}
+        match expression(&s,n.left_start,1,n.left_end){Parse::Ok(head)=>{if head.kind==5&&namespace_type(&s,&layout,sc,head.left_start,head.left_end,instance_environment(&sigs,owner))==0&&generic_template(&layout,&s,sc,head.left_start,head.left_end)!=0{return good(0);}},Parse::Err(e)=>{},}
         return bad(v.code,n.start,n.end);
     }
     if n.kind==9{
-        let v:Variant=call_variant(&s,&layout,sc,n.left_start,n.left_end);
+        // Exact namespace checks and the declaration-time ordinary
+        // method/enum collision rule make valid variant syntax disjoint
+        // from actual associated calls. Avoid a callable-table scan for
+        // every constructor; only resolve a callable if this isn't one.
+        let v:Variant=call_variant(&s,&layout,sc,n.left_start,n.left_end,instance_environment(&sigs,owner));
         if v.code==0{return good(v.ty);}
-        match expression(&s,n.left_start,1,n.left_end){Parse::Ok(c)=>{if c.kind==5&&generic_template(&layout,&s,sc,c.left_start,c.left_end)!=0{return good(0);}},Parse::Err(e)=>{},}
+        match expression(&s,n.left_start,1,n.left_end){Parse::Ok(c)=>{if c.kind==5&&namespace_type(&s,&layout,sc,c.left_start,c.left_end,instance_environment(&sigs,owner))==0&&generic_template(&layout,&s,sc,c.left_start,c.left_end)!=0{return good(0);}},Parse::Err(e)=>{},}
         let f:u64=function_at(&s,&symbols,&sigs,&locals,owner,n.left_start,n.left_end);
         if f==missing(){if contextual_bare_call(&s,&symbols,&sigs,&locals,owner,n.left_start,n.left_end){return good(0);}return bad(4,n.left_start,n.left_end);}
         return good(signature_field(&sigs,f,5));
@@ -596,7 +628,7 @@ pub fn typed(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block
     if n.kind==13||n.kind==26{
         let mut product:u64=ty;
         if n.kind==26{
-            let v:Variant=named_variant_context(&s,&layout,sc,n,ty);
+            let v:Variant=named_variant_context(&s,&layout,sc,n,ty,instance_environment(&sigs,owner));
             if v.code!=0||v.ty!=ty{return bad(5,n.start,n.end);}product=v.payload;
         }else if type_kind(&layout,ty)!=3||(k.value==0&&!generic_constructor_matches(&s,&layout,sc,n.left_start,n.left_end,ty)){return bad(5,n.start,n.end);}
         let total:u64=member_count(&layout,product);
@@ -623,12 +655,12 @@ pub fn typed(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block
         return good(ty);
     }
     if n.kind==5{
-        let v:Variant=variant_context(&s,&layout,sc,n,ty);
+        let v:Variant=variant_context(&s,&layout,sc,n,ty,instance_environment(&sigs,owner));
         if v.code!=0||member_has_payload(&layout,v.member){return bad(6,n.start,n.end);}
         return good(ty);
     }
     if n.kind==9{
-        let mut v:Variant=call_variant_context(&s,&layout,sc,n.left_start,n.left_end,ty);
+        let mut v:Variant=call_variant_context(&s,&layout,sc,n.left_start,n.left_end,ty,instance_environment(&sigs,owner));
         if v.code!=0&&contextual_bare_call(&s,&symbols,&sigs,&locals,owner,n.left_start,n.left_end){v=bare_variant_context(&s,&layout,ty,n.left_start,n.left_end);}
         if v.code==0{
             if member_named(&layout,v.member){return bad(6,n.start,n.end);}

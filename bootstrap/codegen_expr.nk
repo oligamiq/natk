@@ -77,6 +77,7 @@ use bootstrap::layout::member_named;
 use bootstrap::layout::try_success;
 use bootstrap::layout::try_residual;
 use bootstrap::signatures::record_field as sig_field;
+use bootstrap::signatures::instance_environment;
 use bootstrap::signatures::parameter_at;
 use bootstrap::signatures::record_count as signature_count;
 use bootstrap::ownership::OwnerResult;
@@ -363,12 +364,12 @@ fn constructor_tag(s:&Input,layout:&Block,sigs:&Block,owner:u64,n:ExprNode,ty:u6
     let sc:u64=scope(&sigs,owner);
     let mut v:Variant=Variant{code:2,ty:0,member:missing(),payload:0};
     if n.kind==5{
-        v=variant_at(&s,&layout,sc,n);
+        v=variant_at(&s,&layout,sc,n,instance_environment(&sigs,owner));
         if member_has_payload(&layout,v.member){return missing();}
     }else if n.kind==26{
-        v=named_variant_context(&s,&layout,sc,n,ty);
+        v=named_variant_context(&s,&layout,sc,n,ty,instance_environment(&sigs,owner));
     }else if n.kind==9{
-        v=call_variant(&s,&layout,sc,n.left_start,n.left_end);
+        v=call_variant(&s,&layout,sc,n.left_start,n.left_end,instance_environment(&sigs,owner));
         if member_named(&layout,v.member){return missing();}
         if !member_has_payload(&layout,v.member)&&n.arity!=0{return missing();}
         if member_has_payload(&layout,v.member)&&n.arity!=1{return missing();}
@@ -438,7 +439,7 @@ pub fn ordinary_known_nominal_tag(s:&Input,symbols:&Block,layout:&Block,sigs:&Bl
 fn closed_zero_arg_call(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,owner:u64,n:ExprNode,ty:u64)->ScalarConstant{
     if n.kind!=9||n.arity!=0||(ty!=1&&ty!=2){return constant_unknown();}
     let sc:u64=scope(&sigs,owner);
-    let variant:Variant=call_variant(&s,&layout,sc,n.left_start,n.left_end);
+    let variant:Variant=call_variant(&s,&layout,sc,n.left_start,n.left_end,instance_environment(&sigs,owner));
     if variant.code==0{return constant_unknown();}
     let f:u64=function_at(&s,&symbols,&sigs,&locals,owner,n.left_start,n.left_end);
     if f==missing()||(sig_field(&sigs,f,6)&2)!=0{return constant_unknown();}
@@ -578,7 +579,7 @@ fn fm_event_sort(out:&mut Block,base:u64,count:u64)->bool{
     }
     return true;
 }
-fn fm_plan(s:&Input,n:ExprNode,input:u64,layout:&Block,sc:u64,out:&mut Block)->FinitePlan{
+fn fm_plan(s:&Input,n:ExprNode,input:u64,layout:&Block,sc:u64,out:&mut Block,env:u64)->FinitePlan{
     let base:u64=length(&out);let mut count:u64=0;
     let mut maximum:u64=missing();if input==2{maximum=1;}else if type_kind(&layout,input)==4{maximum=member_count(&layout,input)-1;}
     let mut at:u64=n.right_start;let mut i:u64=0;
@@ -589,7 +590,7 @@ fn fm_plan(s:&Input,n:ExprNode,input:u64,layout:&Block,sc:u64,out:&mut Block)->F
                 while j<arm.arity{
                     match finite_pattern(&s,p_at,arm.left_end){
                         Parse::Ok(p)=>{
-                            let bound:FiniteBounds=decision_bounds(&s,&layout,sc,n,p);
+                            let bound:FiniteBounds=decision_bounds(&s,&layout,sc,n,p,env);
                             if bound.code!=0||bound.ty!=0&&bound.ty!=input{return bad_plan();}
                             let first:u64=bound.first;let mut last:u64=bound.last;
                             if bound.ty==0{last=maximum;}
@@ -630,7 +631,7 @@ fn fm_plan(s:&Input,n:ExprNode,input:u64,layout:&Block,sc:u64,out:&mut Block)->F
                             kind=0;
                             if val.ty==input{kind=100;}
                             else if type_kind(&layout,input)==4&&body.kind==5{
-                                let v:Variant=variant_at(&s,&layout,sc,body);
+                                let v:Variant=variant_at(&s,&layout,sc,body,env);
                                 if v.code==0&&v.ty==input&&!member_has_payload(&layout,v.member){kind=100;constant=member_ordinal(&layout,v.member);}
                             }
                         }
@@ -739,7 +740,7 @@ fn emit_nominal_expr(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&m
         if restore_frame(&mut locals,&out,entry.value).code!=0{return false;}
         match nominal_expr_arm(&s,at,n.right_end){
             Parse::Ok(arm)=>{
-                let sc:u64=scope(&sigs,owner);let pattern:ExprPattern=expression_pattern(&s,&layout,sc,input.value,arm);
+                let sc:u64=scope(&sigs,owner);let pattern:ExprPattern=expression_pattern(&s,&layout,sc,input.value,arm,instance_environment(&sigs,owner));
                 if pattern.code!=0{return false;}
                 let tag:u64=member_ordinal(&layout,pattern.member);
                 if tag>=count||(seen&(1<<tag))!=0{return false;}seen=seen|(1<<tag);
@@ -806,7 +807,7 @@ fn emit_finite(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Blo
     let local:u64=fresh(&layout,&mut decls,base,start,input);
     if local==missing()||!store(&layout,&mut out,local,input){return false;}
     let scratch:u64=length(&out);
-    let sc:u64=scope(&sigs,owner);let plan:FinitePlan=fm_plan(&s,n,input,&layout,sc,&mut out);
+    let sc:u64=scope(&sigs,owner);let plan:FinitePlan=fm_plan(&s,n,input,&layout,sc,&mut out,instance_environment(&sigs,owner));
     if plan.code!=0{return false;}
     let mut chosen:u64=missing();
     if known.ty==input{
@@ -914,7 +915,7 @@ fn emit_state(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Bloc
     let state:u64=fresh(&layout,&mut decls,base,start,input);
     if state==missing()||!store(&layout,&mut out,state,input){return false;}
     let scratch:u64=length(&out);
-    let raw:FinitePlan=fm_plan(&s,n,input,&layout,sc,&mut out);
+    let raw:FinitePlan=fm_plan(&s,n,input,&layout,sc,&mut out,instance_environment(&sigs,owner));
     if raw.code!=0{return false;}
     // The raw priority plan is mandatory lowering; terminal quotient is optional.
     let mut plan:FinitePlan=raw;
@@ -1088,7 +1089,7 @@ fn emit_expr_raw(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut B
     if n.kind==13||n.kind==26{
         let mut product:u64=ty;let mut named:bool=false;
         if n.kind==26{
-            let v:Variant=named_variant_context(&s,&layout,sc,n,ty);
+            let v:Variant=named_variant_context(&s,&layout,sc,n,ty,instance_environment(&sigs,owner));
             if v.code!=0||v.ty!=ty{return false;}
             product=v.payload;named=true;
             let tag:u64=member_ordinal(&layout,v.member);if !i64_const(&mut out,tag){return false;}
@@ -1117,12 +1118,12 @@ fn emit_expr_raw(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut B
         return true;
     }
     if n.kind==5{
-        let v:Variant=variant_context(&s,&layout,sc,n,ty);
+        let v:Variant=variant_context(&s,&layout,sc,n,ty,instance_environment(&sigs,owner));
         let tag:u64=member_ordinal(&layout,v.member);
         return v.code==0&&i64_const(&mut out,tag)&&emit_zero(&mut out,type_lanes(&layout,v.ty)-1);
     }
     if n.kind==9{
-        let mut v:Variant=call_variant_context(&s,&layout,sc,n.left_start,n.left_end,ty);
+        let mut v:Variant=call_variant_context(&s,&layout,sc,n.left_start,n.left_end,ty,instance_environment(&sigs,owner));
         if v.code!=0&&contextual_bare_call(&s,&symbols,&sigs,&locals,owner,n.left_start,n.left_end){v=bare_variant_context(&s,&layout,ty,n.left_start,n.left_end);}
         if v.code==0{
             if member_named(&layout,v.member){return false;}
