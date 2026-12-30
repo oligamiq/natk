@@ -935,6 +935,7 @@ impl<'a> Index<'a> {
                 self.expr(index)
             }
             Expr::Member { value, .. } => self.expr(value), // No inferred field identity without type evidence.
+            Expr::FieldSelector { .. } => {} // No owner context in ordinary source indexing.
             Expr::Number(_) | Expr::Bool(_) | Expr::StringLiteral(_) => {}
         }
     }

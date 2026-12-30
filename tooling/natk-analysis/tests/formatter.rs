@@ -306,3 +306,12 @@ fn typed_chained_value_receiver_formatting_preserves_actual_execution() {
         Some(formatted.as_str())
     );
 }
+
+#[test]
+fn field_selector_formatting_preserves_distinct_syntax_without_inventing_owner() {
+    let source = "fn main()->u64{slot.init_field(.value,42);return 0;}";
+    let formatted = format(source, 4, false).expect("field selector source parses and formats");
+    assert!(formatted.contains("init_field(.value, 42)"), "{formatted}");
+    assert_eq!(format(&formatted, 4, false).as_deref(), Some(formatted.as_str()));
+    assert!(natk_core::compile(&formatted).is_err());
+}

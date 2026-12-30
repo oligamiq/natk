@@ -303,6 +303,19 @@ pub fn member_accessible(b:&Block,member:u64,scope:u64)->bool{
     if (flags&2)!=0{return true;}
     return cell(&b,member,1)==scope;
 }
+// A selector resolves to an exact nominal owner/member identity and
+// its concrete field type. The physical lane offset remains derived from
+// that member; no source-supplied numeric offset is accepted.
+#[copy]
+pub struct ResolvedProductField{pub code:u64,pub owner:u64,pub member:u64,pub value:u64}
+fn bad_product_field(code:u64)->ResolvedProductField{return ResolvedProductField{code:code,owner:0,member:0,value:0};}
+pub fn resolve_product_field(s:&Input,b:&Block,owner:u64,start:u64,end:u64,scope:u64)->ResolvedProductField{
+    if type_kind(&b,owner)!=3{return bad_product_field(5);}
+    let member:u64=member_lookup(&s,&b,owner,start,end);
+    if member==0{return bad_product_field(4);}
+    if !member_accessible(&b,member,scope){return bad_product_field(6);}
+    return ResolvedProductField{code:0,owner:owner,member:member,value:member_type(&b,member)};
+}
 pub fn try_success(b:&Block,id:u64)->u64{
     if type_kind(&b,id)!=4{return missing();}
     return cell(&b,id,8);

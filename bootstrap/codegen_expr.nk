@@ -67,7 +67,8 @@ use bootstrap::layout::lane_type;
 use bootstrap::layout::type_noncopy;
 use bootstrap::layout::type_owner_flags;
 use bootstrap::layout::type_task_obligation;
-use bootstrap::layout::member_lookup;
+use bootstrap::layout::ResolvedProductField;
+use bootstrap::layout::resolve_product_field;
 use bootstrap::layout::member_count;
 use bootstrap::layout::member_ordinal;
 use bootstrap::layout::member_offset;
@@ -764,12 +765,12 @@ fn emit_nominal_expr(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&m
                     while j<pattern.fields{
                         match named_binding_at(&s,pos,pattern.named_end){
                             Parsed::Ok(f)=>{
-                                let m:u64=member_lookup(&s,&layout,payload,f.name_start,f.name_end);
-                                if m==0{return false;}
-                                let ft:u64=member_type(&layout,m);
+                                let field:ResolvedProductField=resolve_product_field(&s,&layout,payload,f.name_start,f.name_end,sc);
+                                if field.code!=0{return false;}
+                                let ft:u64=field.value;
                                 if f.body_end-f.body_start!=1||source_byte(&s,f.body_start)!=95{
                                     let idx:u64=fresh(&layout,&mut decls,base,start,ft);
-                                    let offset:u64=member_offset(&layout,m);if idx==missing()||!load(&layout,&mut out,target+1+offset,ft)||(ft==2&&!byte(&mut out,167))||!store(&layout,&mut out,idx,ft){return false;}
+                                    let offset:u64=member_offset(&layout,field.member);if idx==missing()||!load(&layout,&mut out,target+1+offset,ft)||(ft==2&&!byte(&mut out,167))||!store(&layout,&mut out,idx,ft){return false;}
                                     if bind_local(&s,&mut locals,f.body_start,f.body_end,ft,0,0,depth,idx,0).code!=0{return false;}
                                 }
                                 pos=token_span(next(&s,f.end)).end;
@@ -1070,8 +1071,9 @@ fn emit_expr_raw(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut B
         let row:u64=find_local(&s,&locals,n.left_start,n.left_end);
         if a.code!=0{return false;}
         if type_kind(&layout,a.value)==3{
-            let m:u64=member_lookup(&s,&layout,a.value,n.right_start,n.right_end);
-            let ordinal:u64=member_ordinal(&layout,m);let offset:u64=member_offset(&layout,m);let field:u64=member_type(&layout,m);
+            let resolved:ResolvedProductField=resolve_product_field(&s,&layout,a.value,n.right_start,n.right_end,sc);
+            if resolved.code!=0{return false;}
+            let ordinal:u64=member_ordinal(&layout,resolved.member);let offset:u64=member_offset(&layout,resolved.member);let field:u64=resolved.value;
             if row!=missing(){
                 if type_noncopy(&layout,a.value){
                     let r:OwnerResult=use_product_field(&mut locals,row,ordinal);
@@ -1112,12 +1114,13 @@ fn emit_expr_raw(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut B
         let mut at:u64=n.right_start;let mut i:u64=0;let mut pending_owner:bool=inflight;
         while i<n.arity{
             let field:Token=next(&s,at);let p:Span=token_span(field);
-            let m:u64=member_lookup(&s,&layout,product,p.start,p.end);
-            let offset:u64=member_offset(&layout,m);
+            let resolved:ResolvedProductField=resolve_product_field(&s,&layout,product,p.start,p.end,sc);
+            if resolved.code!=0{return false;}
+            let offset:u64=member_offset(&layout,resolved.member);
             let colon:Token=next(&s,p.end);
             match expression(&s,token_span(colon).end,1,n.right_end){
                 Parse::Ok(a)=>{
-                    let field_ty:u64=member_type(&layout,m);
+                    let field_ty:u64=resolved.value;
                     if !emit_expr_inflight(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,a,field_ty,policy,pending_owner)||(field_ty==2&&!byte(&mut out,173))||!store(&layout,&mut out,idx+offset,field_ty){return false;}
                     if type_noncopy(&layout,field_ty){pending_owner=true;}
                     let sep:Token=next(&s,a.end);at=token_span(sep).end;

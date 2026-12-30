@@ -845,6 +845,15 @@ impl TerminalValue {
         matches!(self, Self::Tail)
     }
 }
+// Checked nominal member identity. The offset is derived from the actual
+// concrete layout, never supplied by a selector in source text.
+#[derive(Clone, Copy)]
+struct ResolvedProductField {
+    owner: ScalarType,
+    ordinal: u32,
+    value: ScalarType,
+    lane_offset: u32,
+}
 struct Body<'src, 'sig> {
     source_module: Option<usize>,
     receiver_demand: Option<&'sig std::cell::RefCell<Option<ReceiverDemand<'src>>>>,
@@ -1058,10 +1067,8 @@ impl<'src, 'sig> Body<'src, 'sig> {
             }
             let mut seen_fields = 0u32;
             for (field, name) in fields {
-                let Some(ordinal) = declared.iter().position(|f| *f == field.value) else {
-                    return fail(field.span, "unknown named variant pattern field");
-                };
-                self.check_field_access(id, ordinal, field.span)?;
+                let resolved = self.resolve_product_field(payload, field, "unknown named variant pattern field")?;
+                let ordinal = resolved.ordinal;
                 if seen_fields & (1 << ordinal) != 0 {
                     return fail(field.span, "duplicate named variant pattern field");
                 }
@@ -1069,8 +1076,8 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 if name.value != "_" {
                     bindings.push((
                         name.clone(),
-                        self.enums[id as usize].product_types[ordinal],
-                        product_lane_offset(&self.enums[id as usize], ordinal),
+                        resolved.value,
+                        resolved.lane_offset,
                     ));
                 }
             }
@@ -1538,11 +1545,59 @@ impl<'src, 'sig> Body<'src, 'sig> {
             )
         }
     }
+    fn resolve_product_field(
+        &self,
+        owner: ScalarType,
+        field: &Spanned<&'src str>,
+        unknown: &str,
+    ) -> CResult<ResolvedProductField> {
+        let ScalarType::Product { id, .. } = owner else {
+            return fail(field.span, "field selector requires a concrete named product");
+        };
+        let def = &self.enums[id as usize];
+        if def.tuple_layout {
+            return fail(field.span, "field selector requires a named product, not a tuple");
+        }
+        let ordinal = def
+            .fields
+            .as_ref()
+            .unwrap()
+            .iter()
+            .position(|&f| f == field.value)
+            .ok_or_else(|| Diagnostic {
+                phase: Phase::Type,
+                span: field.span,
+                message: unknown.into(),
+            })?;
+        self.check_field_access(id, ordinal, field.span)?;
+        Ok(ResolvedProductField {
+            owner,
+            ordinal: ordinal as u32,
+            value: def.product_types[ordinal],
+            lane_offset: product_lane_offset(def, ordinal),
+        })
+    }
+    fn record_product_field(
+        &mut self,
+        resolved: ResolvedProductField,
+        field: &Spanned<&'src str>,
+        kind: crate::semantic_lowering::FieldAccessKind,
+    ) {
+        self.record(|this| crate::semantic_lowering::Operation::FieldAccess {
+            kind,
+            owner: value_shape(resolved.owner, this.enums),
+            field: field.value.to_owned(),
+            ordinal: resolved.ordinal,
+            value: value_shape(resolved.value, this.enums),
+            lane_offset: resolved.lane_offset,
+            span: (field.span.start, field.span.end),
+        });
+    }
     fn product_member(
         &self,
         value: &Spanned<Expr<'src>>,
         field: &Spanned<&'src str>,
-    ) -> CResult<Option<(ScalarType, u32, ScalarType)>> {
+    ) -> CResult<Option<ResolvedProductField>> {
         let named = if let Expr::Name(name) = value.value {
             Some(self.lookup_live(name, value.span)?)
         } else {
@@ -1557,19 +1612,9 @@ impl<'src, 'sig> Body<'src, 'sig> {
             return Ok(None);
         };
         let def = &self.enums[id as usize];
-        let index = def
-            .fields
-            .as_ref()
-            .unwrap()
-            .iter()
-            .position(|&f| f == field.value)
-            .ok_or_else(|| Diagnostic {
-                phase: Phase::Type,
-                span: field.span,
-                message: "unknown product field".into(),
-            })?;
-        self.check_field_access(id, index, field.span)?;
-        let field_ty = def.product_types[index];
+        let resolved = self.resolve_product_field(ty, field, "unknown product field")?;
+        let index = resolved.ordinal;
+        let field_ty = resolved.value;
         if def.noncopy {
             let Some(b) = named else {
                 return fail(
@@ -1591,7 +1636,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 return fail(field.span, "borrowed product owner cannot move a field");
             }
         }
-        Ok(Some((ty, index as u32, field_ty)))
+        Ok(Some(resolved))
     }
     fn mark_product_field_moved(&mut self, name: &str, index: u32) {
         self.scopes
@@ -1690,6 +1735,9 @@ impl<'src, 'sig> Body<'src, 'sig> {
             Expr::GenericApply { .. } => {
                 return fail(expr.span, "generic call requires concrete specialization");
             }
+            Expr::FieldSelector { .. } => {
+                return fail(expr.span, "field selector requires a typed field operation; InitSlot is not yet implemented");
+            }
             Expr::StateMatch { arms, .. } => {
                 let mut result = None;
                 for arm in arms {
@@ -1769,8 +1817,8 @@ impl<'src, 'sig> Body<'src, 'sig> {
             }
             Expr::Try(operand) => Some(self.try_info(operand)?.3),
             Expr::Member { value, name } => {
-                if let Some((_, _, field_ty)) = self.product_member(value, name)? {
-                    Some(field_ty)
+                if let Some(resolved) = self.product_member(value, name)? {
+                    Some(resolved.value)
                 } else {
                     if name.value == "byte_len" {
                         if let Some(ty) = self.known(value)? {
@@ -2022,23 +2070,13 @@ impl<'src, 'sig> Body<'src, 'sig> {
         // Initializers evaluate in written source order, then return
         // the canonical declaration-order scalar ABI lanes.
         for (field, value) in fields {
-            let index = self.enums[id as usize]
-                .fields
-                .as_ref()
-                .unwrap()
-                .iter()
-                .position(|&f| f == field.value)
-                .ok_or_else(|| Diagnostic {
-                    phase: Phase::Type,
-                    span: field.span,
-                    message: "unknown product initializer".into(),
-                })? as u32;
-            self.check_field_access(id, index as usize, field.span)?;
+            let resolved = self.resolve_product_field(product, field, "unknown product initializer")?;
+            let index = resolved.ordinal;
             if seen & (1 << index) != 0 {
                 return fail(field.span, "duplicate product initializer");
             }
             seen |= 1 << index;
-            let field_ty = self.enums[id as usize].product_types[index as usize];
+            let field_ty = resolved.value;
             self.expr(value, Some(field_ty))?;
             // Canonical product payload lanes are i64. The semantic bool stays i32.
             if field_ty == ScalarType::Bool {
@@ -2050,10 +2088,8 @@ impl<'src, 'sig> Body<'src, 'sig> {
                     self.active_task_args += 1;
                 }
             }
-            self.store(
-                local + product_lane_offset(&self.enums[id as usize], index as usize),
-                field_ty,
-            );
+            self.store(local + resolved.lane_offset, field_ty);
+            self.record_product_field(resolved, field, crate::semantic_lowering::FieldAccessKind::Initialize);
         }
         if seen != (1u32 << count) - 1 {
             return fail(span, "missing product initializer");
@@ -2084,6 +2120,9 @@ impl<'src, 'sig> Body<'src, 'sig> {
             }
             Expr::GenericApply { .. } => {
                 return fail(node.span, "generic call requires concrete specialization");
+            }
+            Expr::FieldSelector { .. } => {
+                return fail(node.span, "field selector requires a typed field operation; InitSlot is not yet implemented");
             }
             Expr::StateMatch { label, value, arms } => {
                 self.state_match(label, value, arms, ty, node.span)?
@@ -2176,11 +2215,13 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 }
             }
             Expr::Member { value, name } => {
-                if let Some((product, index, field_ty)) = self.product_member(value, name)? {
-                    let ScalarType::Product { id, .. } = product else {
-                        unreachable!()
+                if let Some(resolved) = self.product_member(value, name)? {
+                    let ResolvedProductField { owner: product, ordinal: index, value: field_ty, lane_offset: offset } = resolved;
+                    let kind = if self.noncopy(field_ty) {
+                        crate::semantic_lowering::FieldAccessKind::Move
+                    } else {
+                        crate::semantic_lowering::FieldAccessKind::Read
                     };
-                    let offset = product_lane_offset(&self.enums[id as usize], index as usize);
                     if let Expr::Name(binding) = value.value {
                         let b = self.lookup_live(binding, value.span)?;
                         if self.noncopy(field_ty) {
@@ -2196,6 +2237,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
                     if field_ty == ScalarType::Bool {
                         self.push(I::I32WrapI64);
                     }
+                    self.record_product_field(resolved, name, kind);
                 } else if name.value == "byte_len" {
                     self.expr(value, Some(ScalarType::Str16))?;
                     self.push(I::Drop);
@@ -3243,11 +3285,8 @@ impl<'src, 'sig> Body<'src, 'sig> {
             }
             Statement::Assign { target, value } => {
                 if let Expr::Member { value: owner, name } = &target.value {
-                    if let Some((product, index, field_ty)) = self.product_member(owner, name)? {
-                        let ScalarType::Product { id, .. } = product else {
-                            unreachable!()
-                        };
-                        let offset = product_lane_offset(&self.enums[id as usize], index as usize);
+                    if let Some(resolved) = self.product_member(owner, name)? {
+                        let ResolvedProductField { owner: product, value: field_ty, lane_offset: offset, .. } = resolved;
                         if self.noncopy(product) {
                             return fail(
                                 target.span,
@@ -3269,6 +3308,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
                             self.push(I::I64ExtendI32U);
                         }
                         self.store(b.index + offset, field_ty);
+                        self.record_product_field(resolved, name, crate::semantic_lowering::FieldAccessKind::Write);
                         return Ok(false);
                     }
                     let b = self.projection(owner, name.value)?;
@@ -6721,5 +6761,36 @@ mod task_obligation_tests {
         for id in [10, 11] {
             assert!(task_obligation(enum_type(id, &defs[id as usize]), &defs));
         }
+    }
+}
+
+#[cfg(test)]
+mod typed_field_selector_tests {
+    use super::*;
+
+    #[test]
+    fn parsed_selector_resolves_only_with_actual_concrete_owner_and_source_scope() {
+        let source = "#[copy]struct Pair{a:u64,b:u64}#[copy]struct A{before:Pair,pub value:bool}#[copy]struct B{before:Pair,value:u64}fn main()->u64{return .value;}";
+        let module = crate::parse(source).unwrap();
+        let enums = collect_nominal_layouts(&module).unwrap();
+        let signatures = HashMap::new();
+        let body = Body::new(&signatures, &enums, None, Some(0));
+        let foreign = Body::new(&signatures, &enums, None, Some(7));
+        let Item::Struct(a) = &module.items[1].value else { panic!("A") };
+        let Item::Struct(b) = &module.items[2].value else { panic!("B") };
+        let Item::Function(f) = &module.items[3].value else { panic!("main") };
+        let Statement::Return(Some(selector)) = &f.body.value.statements[0].value else { panic!("selector return") };
+        let Expr::FieldSelector { field } = &selector.value else { panic!("selector") };
+        let a = body.product(&a.name).unwrap();
+        let b = body.product(&b.name).unwrap();
+        assert_ne!(a,b);
+        let a_field = foreign.resolve_product_field(a, field, "unknown field").unwrap();
+        let b_field = body.resolve_product_field(b, field, "unknown field").unwrap();
+        assert_eq!((a_field.owner, a_field.ordinal, a_field.value, a_field.lane_offset),(a,1,ScalarType::Bool,2));
+        assert_eq!((b_field.owner, b_field.ordinal, b_field.value, b_field.lane_offset),(b,1,ScalarType::U64,2));
+        assert!(foreign.resolve_product_field(b, field, "unknown field").is_err());
+        assert!(body.resolve_product_field(ScalarType::U64, field, "unknown field").is_err());
+        // The parsed selector itself still has no ordinary value meaning.
+        assert!(body.known(selector).is_err());
     }
 }

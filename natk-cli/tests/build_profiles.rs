@@ -418,3 +418,44 @@ fn terminal_io_profiles_run_expand_check_verify_and_file_authority() {
         }
     }
 }
+
+#[test]
+fn expand_rejects_unbound_selector_and_reports_real_checked_field_operations() {
+    let d = tempfile::tempdir().unwrap();
+    fs::write(d.path().join("main.nk"), "fn main()->u64{return .value;}").unwrap();
+    // expand currently validates the source before any representation,
+    // including AST: a parsed selector is not yet a valid operation.
+    for stage in ["ast", "lowered"] {
+        fail(command(d.path(), &["expand", "main.nk", "--stage", stage]), "typed field operation");
+    }
+    fs::write(
+        d.path().join("main.nk"),
+        field_selector_cases::FIELDS,
+    ).unwrap();
+    let ast = ok(command(d.path(), &["expand", "main.nk", "--stage", "ast"]));
+    assert!(String::from_utf8_lossy(&ast.stdout).contains("Member"));
+    let lowered = ok(command(d.path(), &["expand", "main.nk", "--stage", "lowered", "--debug"]));
+    let text = String::from_utf8_lossy(&lowered.stdout);
+    assert!(text.contains("field_write A [") && text.contains(".value ordinal=1 lane_offset=2 value=bool"), "{text}");
+    assert_eq!(ok(command(d.path(), &["run", "main.nk", "--debug"])).stdout, b"42\n");
+}
+
+#[path = "../../natk-core/tests/support/field_selector_cases.rs"]
+#[allow(dead_code)]
+mod field_selector_cases;
+
+#[path = "../../natk-core/tests/support/receiver_cases.rs"]
+#[allow(dead_code)]
+mod receiver_cases;
+
+#[test]
+fn expand_resolved_generic_receiver_has_actual_owner_parameter_and_calls() {
+    let d = tempfile::tempdir().unwrap();
+    fs::write(d.path().join("main.nk"), receiver_cases::DEMAND_CHAIN).unwrap();
+    let ast = ok(command(d.path(), &["expand", "main.nk", "--stage", "ast"]));
+    assert!(String::from_utf8_lossy(&ast.stdout).contains("Member"));
+    let lowered = ok(command(d.path(), &["expand", "main.nk", "--stage", "lowered", "--debug"]));
+    let text = String::from_utf8_lossy(&lowered.stdout);
+    assert!(text.contains("parameter self: value") && text.contains("call ") && text.contains("replace") && text.contains("get"), "{text}");
+    assert_eq!(ok(command(d.path(), &["run", "main.nk", "--debug"])).stdout, b"42\n");
+}

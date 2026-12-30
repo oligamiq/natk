@@ -181,14 +181,24 @@ a typed field selector (actual initialization later).
   impl owners, receiver sugar and full field encapsulation remain Stage 2.
 
 Stage 2A concrete static associated declarations and exact lexical Self,
-2B private product field checks with original module provenance, and 2C
-finite exact generic impl owner/explicit method argument specialization
-gates are verified in Rust/Native. See `2026-12-31-list-stage2-progress.md`
-for actual RED/GREEN, runtime/ownership and native fixedpoint evidence.
-The approved `M: Memory` bound syntax parses but its unregistered
-contract rejects until actual Stage6 implementation. By-value receiver
-sugar, typed dot calls, actual Memory bounds and typed field selectors
-remain OPEN. Do not count Stage 2 as complete.
+2B private product field checks with original module provenance, 2C
+finite exact generic impl owner/explicit method argument specialization,
+2D1–D4 explicit by-value receiver/lexical and ordinary typed Member calls
+including exact missing generic-owner demand, and 2E source selector
+AST plus checked nominal field identity are verified in Rust/Native.
+See `2026-12-31-list-stage2-progress.md` for actual RED/GREEN,
+runtime/ownership and native fixedpoint evidence.
+
+Stage 2 bounded language infrastructure gate is complete. The approved
+`M: Memory` bound syntax parses but its unregistered contract rejects
+until actual Stage6 implementation. A selector such as `.value` has
+distinct AST and exact nominal field resolution infrastructure but is
+not a first-class value: actual InitSlot<T> contextual selector
+consumption, initialization and state transitions remain Stage4. Native
+direct aggregate Pending continuation remains an existing backend
+restriction (ordinary and CoDrive helper methods are verified). No
+unimplemented target operation is counted as working; the full
+doubly-linked-list target remains intentionally unimplemented.
 
 Subsequent dependency-ordered Stage 2 slices: ordinary static associated
 declarations and exact lexical Self owner (not an extra method type argument);
@@ -202,20 +212,20 @@ unknown module as the declaring module. Memory type contracts and any pending
 Memory-bound semantics remain explicit prerequisites for the target, not
 silently erased bounds.
 
-- [ ] RED `private_product_import_methods` uses separate `SourceModule` and
+- [x] RED equivalent actual receiver/privacy gates (see Stage2 progress): `private_product_import_methods` uses separate `SourceModule` and
   public method with private field; main must receive updated object and
   42 through explicit return. `private_construct_read_write_rejected`:
   foreign literal, read, write and private method diagnostics. Same-module
   direct access works. `receiver_resolved_once`: method on effectful receiver
   evaluates it exactly once, preserves argument order and no duplicate calls.
   `self_nominal_and_wrong_receiver`: Self substitution and wrong type reject.
-- [ ] Run `cargo test -p natk-core --test impl_privacy --locked`, confirm
+- [x] Run `cargo test -p natk-core --test impl_privacy --locked`, confirm
   failures. Implement parser/method resolution and constructor/privacy checks
   on original modules; add method lowered report names and locations.
-- [ ] GREEN suite plus `--test modules --test owner_product --test frontend`;
+- [x] GREEN suite plus `--test modules --test owner_product --test frontend`;
   `natk expand --stage ast` and `--stage lowered` on positive fixture
   must show actual resolution and explicit parameter, not source pretty print.
-- [ ] Mirror native and run actual import fixtures; commit after parity.
+- [x] Mirror native and run actual import fixtures; commit after parity.
 
 ## Stage 3 — nonCopy generic ownership/partial move/reconstruction
 

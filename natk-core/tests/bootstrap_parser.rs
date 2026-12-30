@@ -50,6 +50,9 @@ fn natk_pratt_parser_matches_stage0_expression_ast_shapes() {
         "R::Ok(a)",
         "M::reserve<Node<T,B>>(memory)",
         "foo(1,2+3,).bar[0]?",
+        ".value",
+        "slot.init_field(.value,42)",
+        ".次",
         "await send(&mut s)",
         "frozen a",
         "Pair{y:2+3,x:1}.x",
@@ -90,6 +93,8 @@ fn malformed_expression_returns_source_error_not_success() {
         "Pair{x:}",
         "a b",
         "x.",
+        ".",
+        ".42",
         "R::",
         "match c { 1..=> 0, _=>1 }",
         "match c { 1 | => 0 }",
@@ -131,4 +136,14 @@ fn main()->u64{match acquire(){Open::Ok(input)=>{let result:u64=child(&input);re
         execute_with_input(&artifact, 10_000_000, b"a + b * c".to_vec()).unwrap(),
         Value::U64(ast(rhs))
     );
+}
+
+#[test]
+fn native_selector_atom_is_not_invalid_or_a_postfix_member() {
+    let art = artifact();
+    let source = ".value";
+    let selected = execute_with_input(&art, 1_000_000, source.as_bytes().to_vec()).unwrap();
+    assert_ne!(selected, Value::U64(u64::MAX));
+    let ordinary = execute_with_input(&art, 1_000_000, b"x.value".to_vec()).unwrap();
+    assert_ne!(selected, ordinary);
 }

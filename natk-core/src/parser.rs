@@ -165,7 +165,11 @@ where
                 }
                 Ok(Spanned{value:Expr::GenericApply{callee:Box::new(callee),arguments:arguments.value},span})
             });
-        let atom = state_match.or(finite_match).or(nominal_match).or(named_variant).or(literal).or(generic_path).or(path).or(select! {
+        let field_selector = sym(".").ignore_then(ident).map_with(|field, e| Spanned {
+            value: Expr::FieldSelector { field },
+            span: e.span(),
+        });
+        let atom = state_match.or(finite_match).or(nominal_match).or(named_variant).or(literal).or(generic_path).or(path).or(field_selector).or(select! {
             Token::Ident(s) => Expr::Name(s),
             Token::Number(v) => Expr::Number(v),
             Token::StringLiteral(s) => Expr::StringLiteral(s),

@@ -235,3 +235,34 @@ fn grouping_keeps_inner_token_span() {
     assert_eq!(&src[inner.span.start..inner.span.end], "12");
     assert!(matches!(inner.value, Expr::Number("12")));
 }
+
+#[test]
+fn field_selector_is_source_syntax_but_not_a_first_class_value() {
+    let source = "slot.init_field(.value,42);";
+    let module = parse(source).unwrap();
+    let Item::Statement(Statement::Expr(expr)) = &module.items[0].value else {
+        panic!("expected expression");
+    };
+    let Expr::Call { callee, arguments } = &expr.value else {
+        panic!("expected call");
+    };
+    assert!(matches!(callee.value, Expr::Member { .. }));
+    assert_eq!(arguments[0].span.start, 16);
+    assert_eq!(arguments[0].span.end, 22);
+    let Expr::FieldSelector { field } = &arguments[0].value else {
+        panic!("expected distinct field selector AST");
+    };
+    assert_eq!(field.value, "value");
+    assert_eq!(field.span.start,17);
+    assert_eq!(field.span.end,22);
+    for malformed in [".;", ".42;"] {
+        assert!(parse(malformed).is_err());
+    }
+    for source in [
+        "fn main()->u64{return .value;}",
+        "fn id(x:u64)->u64{return x;}fn main()->u64{return id(.value);}",
+    ] {
+        let diagnostic = natk_core::compile(source).unwrap_err();
+        assert!(diagnostic.iter().any(|d| d.phase == Phase::Type));
+    }
+}

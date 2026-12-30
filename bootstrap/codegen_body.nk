@@ -57,7 +57,8 @@ use bootstrap::layout::type_noncopy;
 use bootstrap::layout::type_owner_flags;
 use bootstrap::layout::type_task_obligation;
 use bootstrap::layout::member_lookup;
-use bootstrap::layout::member_accessible;
+use bootstrap::layout::ResolvedProductField;
+use bootstrap::layout::resolve_product_field;
 use bootstrap::layout::member_count;
 use bootstrap::layout::member_type;
 use bootstrap::layout::member_has_payload;
@@ -715,9 +716,9 @@ fn emit_stmt_mode(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut 
                     let mut offset:u64=1;
                     if type_kind(&layout,ty)==3{
                         if type_noncopy(&layout,ty){return bad(2,lhs.start,lhs.end);}
-                        let m:u64=member_lookup(&s,&layout,ty,lhs.right_start,lhs.right_end);
-                        if !member_accessible(&layout,m,function_scope(&sigs,owner)){return bad(6,lhs.right_start,lhs.right_end);}
-                        offset=member_offset(&layout,m);expected=member_type(&layout,m);
+                        let resolved:ResolvedProductField=resolve_product_field(&s,&layout,ty,lhs.right_start,lhs.right_end,function_scope(&sigs,owner));
+                        if resolved.code!=0{return bad(resolved.code,lhs.right_start,lhs.right_end);}
+                        offset=member_offset(&layout,resolved.member);expected=resolved.value;
                     }else if type_kind(&layout,ty)!=4||!type_noncopy(&layout,ty){return bad(2,lhs.start,lhs.end);}
                     let lv:CheckResult=typed(&s,&symbols,&layout,&sigs,&mut locals,owner,lhs,expected);
                     if lv.code!=0{return lv;}

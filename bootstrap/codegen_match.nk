@@ -35,7 +35,8 @@ use bootstrap::layout::type_kind;
 use bootstrap::layout::type_owner_flags;
 use bootstrap::layout::member_count;
 use bootstrap::layout::member_lookup;
-use bootstrap::layout::member_accessible;
+use bootstrap::layout::ResolvedProductField;
+use bootstrap::layout::resolve_product_field;
 use bootstrap::layout::member_type;
 use bootstrap::layout::member_has_payload;
 use bootstrap::layout::member_named;
@@ -184,12 +185,11 @@ pub fn emit_match_profile(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,loca
             while j<named.count{
                 match named_binding_at(&s,at,named.body_end){
                     Parsed::Ok(field)=>{
-                        let m:u64=member_lookup(&s,&layout,payload,field.name_start,field.name_end);
-                        if m==0{return err(4,field.name_start,field.name_end);}
-                        if !member_accessible(&layout,m,sc){return err(6,field.name_start,field.name_end);}
-                        let ordinal:u64=member_ordinal(&layout,m);
+                        let resolved:ResolvedProductField=resolve_product_field(&s,&layout,payload,field.name_start,field.name_end,sc);
+                        if resolved.code!=0{return err(resolved.code,field.name_start,field.name_end);}
+                        let ordinal:u64=member_ordinal(&layout,resolved.member);
                         if (fields_seen&(1<<ordinal))!=0{return err(3,field.name_start,field.name_end);}fields_seen=fields_seen|(1<<ordinal);
-                        let field_ty:u64=member_type(&layout,m);let offset:u64=member_offset(&layout,m);
+                        let field_ty:u64=resolved.value;let offset:u64=member_offset(&layout,resolved.member);
                         if field.body_end-field.body_start!=1||source_byte(&s,field.body_start)!=95{
                             let index:u64=fresh(&layout,&mut decls,base,decl_start,field_ty);
                             if index==missing(){return err(11,field.body_start,field.body_end);}

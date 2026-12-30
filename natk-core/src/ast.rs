@@ -313,6 +313,11 @@ pub enum Expr<'src> {
         value: Box<Spanned<Self>>,
         name: Spanned<&'src str>,
     },
+    /// A source field selector, resolved only by a typed field operation.
+    /// This is not an ordinary value or an implicit member of self.
+    FieldSelector {
+        field: Spanned<&'src str>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -229,6 +229,13 @@ pub fn ast(e: &Spanned<Expr<'_>>) -> u64 {
             ast(value),
             leaf(3, name.span.start, name.span.end),
         ),
+        Expr::FieldSelector { field } => (
+            29,
+            0,
+            1,
+            0,
+            leaf(3, field.span.start, field.span.end),
+        ),
         Expr::GenericApply { callee, arguments } => {
             let digest = arguments
                 .iter()

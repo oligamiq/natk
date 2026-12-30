@@ -31,6 +31,13 @@ pub struct DecisionSegment {
     pub last: u64,
     pub arm: usize,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldAccessKind {
+    Read,
+    Write,
+    Initialize,
+    Move,
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Operation {
     Loan {
@@ -41,6 +48,15 @@ pub enum Operation {
     Call {
         name: String,
         index: u32,
+    },
+    FieldAccess {
+        kind: FieldAccessKind,
+        owner: ValueShape,
+        field: String,
+        ordinal: u32,
+        value: ValueShape,
+        lane_offset: u32,
+        span: (usize, usize),
     },
     RestoreOwner {
         owner: OwnerLane,
@@ -206,6 +222,15 @@ impl fmt::Display for Report {
                     )?,
                     Operation::Call { name, index } => {
                         writeln!(f, "  call {name} original_index={index}")?
+                    }
+                    Operation::FieldAccess { kind, owner, field, ordinal, value, lane_offset, span } => {
+                        let operation = match kind {
+                            FieldAccessKind::Read => "field_read",
+                            FieldAccessKind::Write => "field_write",
+                            FieldAccessKind::Initialize => "field_initialize",
+                            FieldAccessKind::Move => "field_move",
+                        };
+                        writeln!(f, "  {operation} {owner}.{field} ordinal={ordinal} lane_offset={lane_offset} value={value} span={}..{}", span.0, span.1)?;
                     }
                     Operation::RestoreOwner { owner, name } => writeln!(
                         f,

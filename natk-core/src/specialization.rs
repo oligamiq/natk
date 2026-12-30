@@ -482,6 +482,7 @@ impl<'a> Context<'a> {
     }
     fn expr(&mut self, e: &mut Spanned<Expr<'a>>, env: &Substitutions<'a>) -> ResultT<()> {
         match &mut e.value {
+            Expr::FieldSelector { .. } => {}
             Expr::Call { callee, arguments } => {
                 if matches!(callee.value, Expr::Member { .. }) {
                     self.has_receiver_calls = true;

@@ -253,6 +253,7 @@ impl Visit for Expr<'_> {
             Self::Call { callee, arguments } => visit_fields!(callee, arguments; ctx),
             Self::Index { value, index } => visit_fields!(value, index; ctx),
             Self::Member { value, name } => visit_fields!(value, name; ctx),
+            Self::FieldSelector { field } => field.visit(ctx),
             Self::Path { name, .. } => name.visit(ctx),
             Self::Name(_) | Self::Number(_) | Self::Bool(_) | Self::StringLiteral(_) => Ok(()),
         }

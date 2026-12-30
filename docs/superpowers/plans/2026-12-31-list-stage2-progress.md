@@ -686,3 +686,81 @@ needed for actual `slot.init_field(.value,value)` syntax execution.
 Final post-Rust-liveness tooling rebuild PID1746137 exit0 29.42s,
 analysis24/formatter18/protocol8 =50/50; exact Native source remained
 unchanged after frozen stock proof.
+
+## Stage2E — source field selector and exact nominal member infrastructure
+
+The approved `.value` spelling now parses as a distinct source AST
+`Expr::FieldSelector` / Native expression kind29, with exact full span
+and field-name span, not implicit self or an ordinary postfix member.
+A standalone selector, arithmetic/ordinary call argument or initializer
+value is rejected by the normal type checker; neither backend gives it
+a fake u64/unit value, inferred owner or numeric physical offset.
+Explicit InitSlot contextual consumption remains Stage4; this is
+checked infrastructure only. No actual slot initialization, allocator,
+Outstate, Memory bound or @/region semantics are implemented here.
+
+Both compiler routes share a checked nominal product-field resolver:
+actual concrete owner and declaration member identity, original source
+visibility, concrete field type, exact logical ordinal and layout-derived
+lane offset (not a source-supplied offset). The normal field read/Move,
+initializer, assignment and named nominal pattern paths use it before
+physical access/ownership transfer. Tuple structural indexing, enum
+variant identity and str16 byte_len special operations are not silently
+reinterpreted as named product fields. Rust production semantic lowering
+reports FieldAccess read/write/initialize/move from actual checked
+operations; report generation produces unchanged artifact bytes. Tooling
+recognizes selector AST shape without guessing navigation/field ownership.
+
+Actual RED Rust PID1748327 exit101 on parse '.' at 16..17;
+Native PID1748495 exit101 on MAX parser error. Actual GREEN parser
+and frontend PID1751606 13/13, exact AST hash parity including
+Unicode field selector and slot.init_field(.value,42), distinct
+ordinary postfix Member, malformed dot and numeric field reject.
+Actual Native nominal layout/source scope test PID1753928, and real
+Rust+Native field executable/selector-negative tests PID1754277
+3/3: two same-ABI unrelated nominal owners and concrete generic
+boolean/integer layouts; nested preceding field physical lane offset2;
+reverse source initializer order; real Debug and Release result42,
+unbound selector and tuple/false-branch negatives fail closed. Rust
+actual semantic report has separate owner identities, value types,
+ordinals and field source spans; real noncopy private TestOp field
+Move/CoDrive settlement result42, one worker/resume/settlement
+PID1754780. Independent read-only review found no correctness blocker.
+The actual parsed selector/context direct layout unit and CLI/formatter
+checks are part of the final broad gate, not substituted for future
+InitSlot semantics.
+
+Frozen Native source bundle 27 units1,275,335 B SHA256
+`140076e0f50ede6f38913eac0b93e54f9e0c5720fa194b5cf0bbf62eaae8bb9a`.
+Stock PID1755117 exit0 119.21s: previous D4 seed37.190s,
+current stage2/3 37.342/37.091s; three actual independently
+validated byte-identical 662,883 B native core compiler modules SHA256
+`dd2559cd3320fc6be2bf4d786cd1be97148e28f80a9c02aceb4db4ed3c1a152e`.
+Real stage3 Debug/Release field executables42; all five actual negatives
+exit1/zero published bytes. All five production Native Flavor proof
+scripts including341 differential runtime cases and actual source-read
+parity. No measured stock regression on this identical source input.
+Receipt `/mnt/xubuntu-extra/natk-list-stage2e-selector-evidence/stock.log`.
+
+Final broad core gate PID1759158: 141 passed in 25 suites (one actual
+internal parsed-selector/concrete layout unit and24 integration suites).
+Included Native parsed selector exact source scope test, parser,
+actual bootstrap layout, nested Copy products, named matches, module
+privacy, exact receiver methods, generic nominals, tuples and Rust
+async field/owner regression. The script stopped after those successes
+because CLI is a separate workspace, corrected its manifest path.
+Established CLI expand validates source even for AST; actual unbound
+selector therefore rejects AST and lowered alike. Preserved that
+contract instead of introducing an unchecked CLI mode. Final actual
+CLI+tooling PID1765454 exit0 31.25s, CLI selector rejection/positive
+field AST/lowered/real result42 and tooling51/51 (24 analysis,
+19 formatter including selector syntax/idempotence,8 protocol).
+Additional actual final CLI gate PID1766665 exit0 3/3, including
+generic receiver AST Member, production lowered actual resolved call and
+explicit self owner parameter, actual Debug result42; prior I/O
+expand/run/check/verify/authority regression also green.
+Receipts `broad.log`, `cli-tooling-final.log`, `cli-expand-final.log`.
+Stage2 bounded infrastructure gate complete; Stage3 starts with
+explicit nonCopy nested generic aggregate ownership and actual settled
+resources. Stage4 real InitSlot consumer and Stage6 registered Memory
+contract remain explicit prerequisites, not implemented by Stage2.

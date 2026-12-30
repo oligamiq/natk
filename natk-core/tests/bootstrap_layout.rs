@@ -68,6 +68,11 @@ use bootstrap::layout::type_public;
 use bootstrap::layout::member_at;
 use bootstrap::layout::member_type;
 use bootstrap::layout::member_ordinal;
+use bootstrap::layout::member_offset;
+use bootstrap::layout::ResolvedProductField;
+use bootstrap::layout::resolve_product_field;
+use bootstrap::parser::Parse;
+use bootstrap::parser::expression;
 use bootstrap::layout::try_success;
 use bootstrap::layout::try_residual;
 fn inspect(input:&Input,table:&Block,r:LayoutResult)->u64 {
@@ -401,4 +406,35 @@ fn public_product_preserves_private_members_and_exact_source_scope() {
         end = start + 5
     );
     assert_eq!(run(source, &inspect), 0);
+}
+
+
+#[test]
+fn native_selector_identity_uses_actual_nominal_layout_and_source_scope() {
+    let source = "#[copy]struct Pair{a:u64,b:u64}#[copy]struct Outer{before:Pair,pub value:bool}#[copy]struct Other{before:Pair,pub value:u64}fn main()->u64{return .value;}";
+    let mut inspect = String::new();
+    for (i,name) in ["Outer","Other","value","before"].iter().enumerate() {
+        let start = source.find(name).unwrap();
+        inspect.push_str(&format!("let a{i}:u64={start};let b{i}:u64={};",start+name.len()));
+    }
+    let selector_start=source.find(".value").unwrap();
+    inspect.push_str(&format!("let selector_start:u64={selector_start};let selector_end:u64={};",selector_start+6));
+    inspect.push_str(r#"
+    let outer:u64=type_lookup(&input,&table,0,a0,b0);
+    let other:u64=type_lookup(&input,&table,0,a1,b1);
+    let mut field_start:u64=0;let mut field_end:u64=0;
+    match expression(&input,selector_start,1,selector_end){
+        Parse::Ok(selector)=>{if selector.kind!=29||selector.start!=selector_start||selector.end!=selector_end{return 100;}field_start=selector.right_start;field_end=selector.right_end;},
+        Parse::Err(e)=>{return 104;},
+    }
+    let f:ResolvedProductField=resolve_product_field(&input,&table,outer,field_start,field_end,7);
+    let g:ResolvedProductField=resolve_product_field(&input,&table,other,field_start,field_end,7);
+    if f.code!=0||g.code!=0||f.owner!=outer||g.owner!=other||f.member==g.member||f.value!=2||g.value!=1{return 101;}
+    if member_ordinal(&table,f.member)!=1||member_offset(&table,f.member)!=2||member_offset(&table,g.member)!=2{return 102;}
+    let hidden:ResolvedProductField=resolve_product_field(&input,&table,outer,a3,b3,7);
+    let local:ResolvedProductField=resolve_product_field(&input,&table,outer,a3,b3,0);
+    let invalid:ResolvedProductField=resolve_product_field(&input,&table,1,a2,b2,0);
+    if hidden.code!=6||hidden.member!=0||local.code!=0||local.owner!=outer||invalid.code!=5{return 103;}
+    "#);
+    assert_eq!(run(source,&inspect),0);
 }
