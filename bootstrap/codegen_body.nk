@@ -64,6 +64,9 @@ use bootstrap::layout::is_tuple;
 use bootstrap::layout::try_success;
 use bootstrap::layout::member_ordinal;
 use bootstrap::signatures::host_count;
+use bootstrap::signatures::flavor_relation;
+use bootstrap::signatures::flavor_profitable;
+use bootstrap::signatures::record_count as sig_count;
 use bootstrap::signatures::record_field as sig_field;
 use bootstrap::signatures::parameter_at;
 use bootstrap::signatures::find_callable;
@@ -220,18 +223,77 @@ pub fn emit_block(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut 
 pub fn emit_block_profile(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,owner:u64,base:u64,decl_start:u64,start:u64,end:u64,scope:u64,depth:u64,loop_depth:u64,root:bool,policy:EmissionPolicy)->CheckResult{
     return emit_block_mode(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,decl_start,start,end,scope,depth,loop_depth,root,policy,0);
 }
+// This native first elimination uses only consecutive already checked
+// immutable let statements. Physical scratch evidence includes the exact
+// resource roundtrip and result store, not just a matching source spelling.
+#[copy]
+struct FlavorObservation{valid:u64,first:u64,prefix_end:u64,end:u64,row:u64,result:u64,ty:u64}
+fn absent_flavor()->FlavorObservation{return FlavorObservation{valid:0,first:0,prefix_end:0,end:0,row:0,result:0,ty:0};}
+fn flavor_observation(s:&Input,layout:&Block,sigs:&Block,locals:&Block,code:&Block,n:SyntaxNode,start:u64,end:u64)->FlavorObservation{
+    if n.kind!=31||n.aux!=0||end<=start||read_word(&code,start)!=32{return absent_flavor();}
+    let row:u64=find_local(&s,&locals,n.name_start,n.name_end);
+    if row==missing()||local_state(&locals,row)!=1||local_mode(&locals,row)!=0||local_mutable(&locals,row)!=0||local_noncopy(&locals,row)!=0{return absent_flavor();}
+    let ty:u64=local_type(&locals,row);let result:u64=local_index(&locals,row);let lanes:u64=type_lanes(&layout,ty);
+    if result==missing()||lanes==0||lanes>2||result>missing()-lanes{return absent_flavor();}
+    let source:GraphLeb=graph_u32(&code,start+1,end);
+    if source.end==missing()||(source.value>=result&&source.value<result+lanes){return absent_flavor();}
+    let mut pos:u64=source.end;let mut keyed:bool=false;
+    if read_word(&code,pos)==32{
+        let key:GraphLeb=graph_u32(&code,pos+1,end);
+        if key.end==missing()||key.value==source.value||(key.value>=result&&key.value<result+lanes){return absent_flavor();}
+        keyed=true;pos=key.end;
+    }else if read_word(&code,pos)==66{
+        pos=graph_sleb_end(&code,pos+1,end,64);if pos==missing(){return absent_flavor();}keyed=true;
+    }
+    if read_word(&code,pos)!=16{return absent_flavor();}
+    let call:GraphLeb=graph_u32(&code,pos+1,end);if call.end==missing(){return absent_flavor();}
+    let mut f:u64=0;while f<sig_count(&sigs){if sig_field(&sigs,f,0)==1&&sig_field(&sigs,f,11)==call.value{break;}f=f+1;}
+    if f==sig_count(&sigs)||!flavor_profitable(&sigs,f)||sig_field(&sigs,f,5)!=ty{return absent_flavor();}
+    let relation:u64=flavor_relation(&sigs,f);
+    if keyed!=(relation>=3)||(relation==4&&lanes!=2)||(relation!=4&&lanes!=1){return absent_flavor();}
+    let owner_param:u64=parameter_at(&sigs,f,0);let owner_ty:u64=sig_field(&sigs,owner_param,5);
+    if sig_field(&sigs,owner_param,6)!=1||type_lanes(&layout,owner_ty)!=1{return absent_flavor();}
+    let mut owner_row:u64=0;
+    while owner_row<local_count(&locals){
+        if local_index(&locals,owner_row)==source.value&&local_type(&locals,owner_row)==owner_ty&&local_state(&locals,owner_row)==1{break;}owner_row=owner_row+1;
+    }
+    if owner_row==local_count(&locals)||read_word(&code,call.end)!=33{return absent_flavor();}
+    let restored:GraphLeb=graph_u32(&code,call.end+1,end);
+    if restored.end==missing()||restored.value!=source.value{return absent_flavor();}
+    pos=restored.end;let mut lane:u64=lanes;
+    while lane>0{
+        lane=lane-1;if read_word(&code,pos)!=33{return absent_flavor();}
+        let dest:GraphLeb=graph_u32(&code,pos+1,end);
+        if dest.end==missing()||dest.value!=result+lane{return absent_flavor();}pos=dest.end;
+    }
+    if pos!=end{return absent_flavor();}
+    return FlavorObservation{valid:1,first:start,prefix_end:restored.end,end:end,row:row,result:result,ty:ty};
+}
+fn same_observation(locals:&Block,code:&Block,prior:FlavorObservation,current:FlavorObservation)->bool{
+    if prior.valid==0||current.valid==0||prior.ty!=current.ty||prior.end!=current.first||prior.prefix_end-prior.first!=current.prefix_end-current.first{return false;}
+    if local_index(&locals,prior.row)!=prior.result||local_state(&locals,prior.row)!=1||local_type(&locals,prior.row)!=prior.ty||local_mutable(&locals,prior.row)!=0||local_noncopy(&locals,prior.row)!=0||prior.result==current.result{return false;}
+    let mut i:u64=0;while i<prior.prefix_end-prior.first{if read_word(&code,prior.first+i)!=read_word(&code,current.first+i){return false;}i=i+1;}return true;
+}
+fn reuse_observation(layout:&Block,code:&mut Block,prior:FlavorObservation,current:FlavorObservation)->bool{
+    // Second statement has already passed all source/owner checks and
+    // declared its real local. Kept first result is Copy, all ABI lanes.
+    match truncate(&mut code,current.first){Status::Ok=>{},Status::Err(e)=>{return false;},}
+    return load(&layout,&mut code,prior.result,prior.ty)&&store(&layout,&mut code,current.result,current.ty);
+}
 pub fn emit_block_mode(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,owner:u64,base:u64,decl_start:u64,start:u64,end:u64,scope:u64,depth:u64,loop_depth:u64,root:bool,policy:EmissionPolicy,inherited:u64)->CheckResult{
 
     let t:Token=next(&s,start);
     if symbol(&s,t)!=123{return bad(1,start,end);}
     let mut pos:u64=token_span(t).end;
     let mut terminal:u64=0;let mut tail:bool=false;
+    let mut prior:FlavorObservation=absent_flavor();
     let ret:u64=sig_field(&sigs,owner,5);
     while pos<end{
         let token:Token=next(&s,pos);
         if symbol(&s,token)==125{return finish_block(&mut locals,&mut code,start,end,scope,root,ret,terminal,tail,policy);}
         match statement(&s,pos,end,true){
             Parsed::Ok(n)=>{
+                let mut before:u64=0;if policy.flavor==1{before=length(&code);}
                 let mut r:CheckResult=good(0);
                 let mut mode:u64=0;
                 if final_statement(&s,n,end){
@@ -244,6 +306,18 @@ pub fn emit_block_mode(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:
                     r=emit_block_node(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,decl_start,n,scope,depth,loop_depth,root,policy);
                 }
                 if r.code!=0{return r;}
+                if policy.flavor==1{
+                    let after:u64=length(&code);
+                    let current:FlavorObservation=flavor_observation(&s,&layout,&sigs,&locals,&code,n,before,after);
+                    if same_observation(&locals,&code,prior,current){
+                        if !reuse_observation(&layout,&mut code,prior,current){return emit_error(n);}
+                        // The replacement itself only copies the previously
+                        // saved Copy result into a distinct fresh binding.
+                        // Carry the same physical first proof across this
+                        // verified sequence, not across an arbitrary stmt.
+                        prior.end=length(&code);
+                    }else{prior=current;}
+                }
                 if r.value==1||r.value==3||r.value==4{terminal=r.value;}if r.value==2{tail=true;}
                 if n.end<=pos{return bad(1,pos,pos);}
                 pos=n.end;
@@ -925,11 +999,15 @@ pub fn emit_function_result(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,lo
     return emit_function_result_profile(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,owner,true);
 }
 pub fn emit_function_result_profile(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,owner:u64,optimize:bool)->CheckResult{
+    return emit_function_result_flavor_profile(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,owner,optimize,false);
+}
+pub fn emit_function_result_flavor_profile(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,owner:u64,optimize:bool,flavor:bool)->CheckResult{
     let begin_decl:u64=length(&decls);let begin_code:u64=length(&code);
     let begun:CheckResult=begin_function(&s,&layout,&sigs,&mut locals,&mut states,owner);
     if begun.code!=0{return begun;}
     let start:u64=sig_field(&sigs,owner,8);let end:u64=sig_field(&sigs,owner,9);
-    let policy:EmissionPolicy=emission_policy(pure_callable_registry(&sigs),optimize);
+    let mut policy:EmissionPolicy=emission_policy(pure_callable_registry(&sigs),optimize);
+    if flavor&&optimize{policy.flavor=1;}
     let r:CheckResult=emit_block_profile(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,begun.value,begin_decl,start,end,1,0,missing(),true,policy);
     if r.code!=0{return r;}
     return finish_function(&layout,&sigs,&mut locals,&decls,&mut code,&mut out,owner,begin_decl,begin_code,start,end,r.value==3);

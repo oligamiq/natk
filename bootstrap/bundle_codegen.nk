@@ -47,6 +47,7 @@ use bootstrap::layout::try_residual;
 use bootstrap::signatures::SignatureResult;
 use bootstrap::signatures::collect;
 use bootstrap::signatures::flavor_relation;
+use bootstrap::signatures::profitable_flavor_registry;
 use bootstrap::signatures::flavor_attribute_prefix;
 use bootstrap::signatures::classify_task_layout;
 use bootstrap::signatures::record_count;
@@ -101,6 +102,7 @@ use bootstrap::artifact_verify::pure_scalar_wasm;
 use bootstrap::artifact_verify::compact_pure;
 use bootstrap::artifact_verify::identity_pure;
 use bootstrap::codegen_body::emit_function_result_profile;
+use bootstrap::codegen_body::emit_function_result_flavor_profile;
 use bootstrap::codegen_body::emit_function_result_proofs_profile;
 use bootstrap::artifact_verify::compact_index;
 use bootstrap::artifact_verify::scoped_scalar_wasm;
@@ -1389,10 +1391,11 @@ fn compile_prepared_inner(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,loca
     let count:u64=callable_count(&sigs);
     let imports:u64=host_count(&sigs);
     if bodies==missing()||!uleb(&mut out,count-imports){return compiled(102,false);}
+    let flavor:bool=optimize&&profitable_flavor_registry(&sigs);
     let mut i:u64=0;
     while i<record_count(&sigs){
         if record_field(&sigs,i,0)==1&&record_field(&sigs,i,10)==0{
-            let emitted:CheckResult=emit_function_result_profile(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,i,optimize);
+            let emitted:CheckResult=emit_function_result_flavor_profile(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,i,optimize,flavor);
             if emitted.code!=0{return compiled(pack_status(200+emitted.code,emitted.start,emitted.end),false);}
             // Body bytes are now in out; discard initialized scratch suffixes
             // while retaining the exact reserved owner/capacity for reuse.

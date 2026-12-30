@@ -302,8 +302,10 @@ pub fn primitive_async(id:u64)->bool{return (id>=35&&id<=39)||id==46||id==47||id
 // for non-generic callable records; generic key bits 4..56 remain unchanged.
 // Relation: 1 Input length, 2 Block length, 3 Input byte, 4 Block get.
 // Bit 60 is selected Core cost profitability, never semantic evidence.
-pub fn flavor_relation(t:&Block,id:u64)->u64{return (record_field(&t,id,6)>>57)&7;}
+pub fn flavor_relation(t:&Block,id:u64)->u64{if id>=record_count(&t)||record_field(&t,id,0)!=1||(record_field(&t,id,6)&8)!=0{return 0;}return (record_field(&t,id,6)>>57)&7;}
 pub fn flavor_profitable(t:&Block,id:u64)->bool{return flavor_relation(&t,id)!=0&&(record_field(&t,id,6)&1152921504606846976)!=0;}
+pub fn profitable_flavor_registry(t:&Block)->bool{let mut i:u64=0;while i<record_count(&t){if flavor_profitable(&t,i){return true;}i=i+1;}return false;}
+
 #[copy] struct Decimal{valid:u64,value:u64}
 fn decimal(s:&Input,p:Span)->Decimal{
     if p.end<=p.start{return Decimal{valid:0,value:0};}
