@@ -17,8 +17,10 @@ extern fn open_host()->ProviderResult;
 #[host(block_alloc)]
 extern fn alloc_host(p:&Provider,capacity:u64)->BlockResult;
 #[host(block_len)]
+#[flavor(stable_read,b,trusted_abi)]
 extern fn len_host(b:&Block)->u64;
 #[host(block_get)]
+#[flavor(stable_read_keyed,b,index,trusted_abi)]
 extern fn get_host(b:&Block,index:u64)->Word;
 #[host(block_push)]
 extern fn push_host(b:&mut Block,value:u64)->Status;
@@ -33,7 +35,13 @@ extern fn finish_host(p:Provider)->Closing;
 
 pub fn open()->ProviderResult{return open_host();}
 pub fn allocate(p:&Provider,capacity:u64)->BlockResult{return alloc_host(&p,capacity);}
+#[flavor(stable_read,b,verified)]
+#[flavor_cost(core_memoryless,8,1)]
 pub fn length(b:&Block)->u64{return len_host(&b);}
+// Same initialized prefix/key returns the identical Copy Word tag and
+// payload; any mutation/unknown effect invalidates the observation.
+#[flavor(stable_read_keyed,b,index,verified)]
+#[flavor_cost(core_memoryless,12,1)]
 pub fn get(b:&Block,index:u64)->Word{return get_host(&b,index);}
 pub fn push(b:&mut Block,value:u64)->Status{return push_host(&mut b,value);}
 pub fn set(b:&mut Block,index:u64,value:u64)->Status{return set_host(&mut b,index,value);}

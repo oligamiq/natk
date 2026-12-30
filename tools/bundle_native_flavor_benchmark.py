@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Create a private benchmark bundle with temporary checked Flavor annotations.
+"""Create an explicit default or cost-disabled native compiler benchmark.
 
-Only the known Input/Block stdlib declarations differ from the stock
-bootstrap bundle. No production source file is modified.
+The production standard library carries its verified Flavor contracts.
+The baseline changes only the four supported Core read cost declarations
+to zero, so both programs still check identical semantic contracts.
+No production source file is modified.
 """
 import argparse
 import hashlib
@@ -13,46 +15,38 @@ sys.dont_write_bytecode = True
 from bundle_bootstrap import frame, source_modules
 
 
-def replace_one(data: bytes, old: bytes, new: bytes) -> bytes:
+def disable_cost(data: bytes, cost: int) -> bytes:
+    old = f"#[flavor_cost(core_memoryless,{cost},1)]".encode()
     if data.count(old) != 1:
-        raise ValueError(f"benchmark source declaration changed: {old!r}")
-    return data.replace(old, new)
-
-
-RULES = {
-    "std::io::input": [
-        (b"#[host(input_len)]", b"#[host(input_len)] #[flavor(stable_read,input,trusted_abi)]"),
-        (b"pub fn length(", b"#[flavor(stable_read,input,verified)] #[flavor_cost(core_memoryless,8,1)] pub fn length("),
-        (b"#[host(input_byte)]", b"#[host(input_byte)] #[flavor(stable_read_keyed,input,at,trusted_abi)]"),
-        (b"pub fn byte(", b"#[flavor(stable_read_keyed,input,at,verified)] #[flavor_cost(core_memoryless,12,1)] pub fn byte("),
-    ],
-    "alloc::words": [
-        (b"#[host(block_len)]", b"#[host(block_len)] #[flavor(stable_read,b,trusted_abi)]"),
-        (b"pub fn length(", b"#[flavor(stable_read,b,verified)] #[flavor_cost(core_memoryless,8,1)] pub fn length("),
-        (b"#[host(block_get)]", b"#[host(block_get)] #[flavor(stable_read_keyed,b,index,trusted_abi)]"),
-        (b"pub fn get(", b"#[flavor(stable_read_keyed,b,index,verified)] #[flavor_cost(core_memoryless,12,1)] pub fn get("),
-    ],
-}
+        raise ValueError(f"production read cost declaration changed: {old!r}")
+    return data.replace(old, b"#[flavor_cost(core_memoryless,0,1)]")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--cost-disabled", action="store_true",
+                        help="retain semantic guarantees, set supported read costs to zero")
     args = parser.parse_args()
     frames = []
     applied = set()
     for name, path in source_modules():
         data = path.read_bytes()
-        for old, new in RULES.get(name, []):
-            data = replace_one(data, old, new)
+        if name in ("std::io::input", "alloc::words"):
+            # Assert expected actual production declarations even when
+            # generating the selected (normal default) cost model.
+            disabled = disable_cost(disable_cost(data, 8), 12)
+            if args.cost_disabled:
+                data = disabled
             applied.add(name)
         frames.append(frame(name, data))
-    if applied != set(RULES):
+    if applied != {"std::io::input", "alloc::words"}:
         raise ValueError("missing expected standard modules")
     result = b"".join(frames)
     with args.output.open("xb") as output:
         output.write(result)
-    print(f"annotation-only bundle {len(result)}, sha256={hashlib.sha256(result).hexdigest()}")
+    kind = "cost-disabled baseline" if args.cost_disabled else "production default"
+    print(f"{kind} bundle {len(result)}, sha256={hashlib.sha256(result).hexdigest()}")
 
 
 if __name__ == "__main__":

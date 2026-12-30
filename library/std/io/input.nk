@@ -7,13 +7,21 @@ pub enum Open { Ok(Input), Err(u64) }
 #[host(input_open)]
 extern fn acquire_host()->Open;
 #[host(input_len)]
+#[flavor(stable_read,input,trusted_abi)]
 extern fn length_host(input:&Input)->u64;
 #[host(input_byte)]
+#[flavor(stable_read_keyed,input,at,trusted_abi)]
 extern fn byte_host(input:&Input,at:u64)->u64;
 #[host(input_close)]
 extern fn release_host(input:Input);
 
 pub fn acquire()->Open {return acquire_host();}
+#[flavor(stable_read,input,verified)]
+#[flavor_cost(core_memoryless,8,1)]
 pub fn length(input:&Input)->u64 {return length_host(&input);}
+// A successful same-key observation may be reused. Its first bounds
+// failure and the resource roundtrip remain observable.
+#[flavor(stable_read_keyed,input,at,verified)]
+#[flavor_cost(core_memoryless,12,1)]
 pub fn byte(input:&Input,at:u64)->u64 {return byte_host(&input,at);}
 pub fn release(input:Input) {release_host(input);}

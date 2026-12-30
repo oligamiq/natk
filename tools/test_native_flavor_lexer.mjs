@@ -1,5 +1,5 @@
 // Compile the actual repository lexer with the native compiler twice,
-// stock and temporary Flavor-annotated stdlib. Real source inputs must
+// cost-disabled and actual production Flavor stdlib. Real source inputs must
 // produce exactly equal lexer digests and fewer actual byte host calls.
 import fs from 'node:fs/promises';
 import assert from 'node:assert/strict';
@@ -17,10 +17,12 @@ function replaceOne(text,old,replacement){
  assert.equal(text.split(old).length,2,'exactly one known stdlib declaration');
  return text.replace(old,replacement);
 }
+// Keep production declarations in both artifacts: the baseline only
+// disables the two Core cost choices.
 let text=lib.toString();
-text=replaceOne(text,'#[host(input_byte)]','#[host(input_byte)] #[flavor(stable_read_keyed,input,at,trusted_abi)]');
-text=replaceOne(text,'pub fn byte(','#[flavor(stable_read_keyed,input,at,verified)] #[flavor_cost(core_memoryless,12,1)] pub fn byte(');
-const annotated=Buffer.from(text);
+text=replaceOne(text,'#[flavor_cost(core_memoryless,8,1)]','#[flavor_cost(core_memoryless,0,1)]');
+text=replaceOne(text,'#[flavor_cost(core_memoryless,12,1)]','#[flavor_cost(core_memoryless,0,1)]');
+const costDisabled=Buffer.from(text);
 function compile(bytes){
  const bundle=Buffer.concat([frame('',entry),...modules,frame('std::io::input',bytes)]);
  const host=createBacking(Uint8Array.from(bundle));
@@ -29,7 +31,7 @@ function compile(bytes){
  assert(r.wasm&&WebAssembly.validate(r.wasm));
  return new WebAssembly.Module(r.wasm);
 }
-const baseline=compile(lib),optimized=compile(annotated);
+const baseline=compile(costDisabled),optimized=compile(lib);
 function run(module,bytes){
  const host=createBacking(Uint8Array.from(bytes));let calls=0;
  const imports=Object.fromEntries(Object.entries(host.imports).map(([abi,f])=>[abi,Object.fromEntries(Object.entries(f).map(([name,fn])=>[name,(...args)=>{if(name==='input_byte')calls++;return fn(...args);}]))]));

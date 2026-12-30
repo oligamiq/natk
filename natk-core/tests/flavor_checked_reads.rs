@@ -138,15 +138,9 @@ fn cost_model_does_not_change_semantic_validity_and_target_override_selects() {
 
 #[test]
 fn wrapper_guarantee_is_verified_and_transitive() {
-    let library = include_str!("../../library/std/io/input.nk")
-        .replace(
-            "#[host(input_len)]",
-            "#[host(input_len)] #[flavor(stable_read,input,trusted_abi)]",
-        )
-        .replace(
-            "pub fn length(",
-            "#[flavor(stable_read,input,verified)] #[flavor_cost(default,8,1)] pub fn length(",
-        );
+    // Use the actual standard library certificate without duplicating
+    // declaration attributes in this transitive forwarding test.
+    let library = include_str!("../../library/std/io/input.nk");
     let source = r#"
 use std::io::input::Input;
 use std::io::input::Open;
@@ -167,7 +161,7 @@ fn main()->u64{
 "#;
     let registry = [SourceModule {
         path: "std::io::input",
-        source: &library,
+        source: library,
     }];
     let artifact = compile_with_modules(source, &registry).unwrap();
     assert_eq!(
@@ -249,15 +243,7 @@ fn uncertified_calls_and_non_dominating_paths_cannot_reuse() {
 
 #[test]
 fn mutable_and_distinct_block_observations_remain_distinct() {
-    let library = include_str!("../../library/alloc/words.nk")
-        .replace(
-            "#[host(block_len)]",
-            "#[host(block_len)] #[flavor(stable_read,b,trusted_abi)]",
-        )
-        .replace(
-            "pub fn length(",
-            "#[flavor(stable_read,b,verified)] #[flavor_cost(core_memoryless,8,1)] pub fn length(",
-        );
+    let library = include_str!("../../library/alloc/words.nk");
     let source = include_str!("../../examples/codes/storage.nk");
     let start = source.find("fn fill(").unwrap();
     let end = source.find("fn work(").unwrap();
@@ -268,7 +254,7 @@ fn mutable_and_distinct_block_observations_remain_distinct() {
     );
     let registry = [SourceModule {
         path: "alloc::words",
-        source: &library,
+        source: library,
     }];
     let artifact = compile_with_modules(&source, &registry).unwrap();
     assert_eq!(

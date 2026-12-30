@@ -48,25 +48,24 @@ fn build_actual_natkwritten_compilers_for_flavor_benchmark() {
                 .map(|(path, source)| SourceModule { path, source }),
         )
         .collect::<Vec<_>>();
-    // Explicit source copies, not production standard modules: the native
-    // compiler need not parse its own annotated library until parity.
-    let input=fs::read_to_string(root.join("library/std/io/input.nk")).unwrap()
-        .replace("#[host(input_len)]","#[host(input_len)] #[flavor(stable_read,input,trusted_abi)]")
-        .replace("pub fn length(","#[flavor(stable_read,input,verified)] #[flavor_cost(core_memoryless,8,1)] pub fn length(")
-        .replace("#[host(input_byte)]","#[host(input_byte)] #[flavor(stable_read_keyed,input,at,trusted_abi)]")
-        .replace("pub fn byte(","#[flavor(stable_read_keyed,input,at,verified)] #[flavor_cost(core_memoryless,12,1)] pub fn byte(");
-    let words = fs::read_to_string(root.join("library/alloc/words.nk"))
-        .unwrap()
-        .replace(
-            "#[host(block_len)]",
-            "#[host(block_len)] #[flavor(stable_read,b,trusted_abi)]",
-        )
-        .replace(
-            "pub fn length(",
-            "#[flavor(stable_read,b,verified)] #[flavor_cost(core_memoryless,8,1)] pub fn length(",
-        ).replace("#[host(block_get)]","#[host(block_get)] #[flavor(stable_read_keyed,b,index,trusted_abi)]")
-        .replace("pub fn get(","#[flavor(stable_read_keyed,b,index,verified)] #[flavor_cost(core_memoryless,12,1)] pub fn get(");
-    let annotated = base
+    // The optimized artifact uses actual production source. Only costs
+    // change in a temporary baseline; semantic contracts remain verified.
+    fn disable_costs(src: &str) -> String {
+        let mut s = src.to_owned();
+        for cost in [8, 12] {
+            let old = format!("#[flavor_cost(core_memoryless,{cost},1)]");
+            assert_eq!(
+                s.matches(&old).count(),
+                1,
+                "exact production cost declaration"
+            );
+            s = s.replace(&old, "#[flavor_cost(core_memoryless,0,1)]");
+        }
+        s
+    }
+    let input = disable_costs(&fs::read_to_string(root.join("library/std/io/input.nk")).unwrap());
+    let words = disable_costs(&fs::read_to_string(root.join("library/alloc/words.nk")).unwrap());
+    let baseline = base
         .iter()
         .map(|m| SourceModule {
             path: m.path,
@@ -77,7 +76,7 @@ fn build_actual_natkwritten_compilers_for_flavor_benchmark() {
             },
         })
         .collect::<Vec<_>>();
-    for (name, registry) in [("baseline", &base), ("flavor", &annotated)] {
+    for (name, registry) in [("baseline", &baseline), ("flavor", &base)] {
         let start = std::time::Instant::now();
         let artifact = compile_with_modules(&entry, registry).unwrap();
         Validator::new().validate_all(artifact.wasm()).unwrap();

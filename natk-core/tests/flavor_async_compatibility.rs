@@ -4,12 +4,31 @@ use natk_core::{
     verify_artifact,
 };
 
-const BASE: &str = include_str!("../../library/std/io/input.nk");
+const PRODUCTION: &str = include_str!("../../library/std/io/input.nk");
 fn annotated() -> String {
-    BASE.replace("#[host(input_len)]", "#[host(input_len)] #[flavor(stable_read,input,trusted_abi)]")
-        .replace("#[host(input_byte)]", "#[host(input_byte)] #[flavor(stable_read_keyed,input,at,trusted_abi)]")
-        .replace("pub fn length(", "#[flavor(stable_read,input,verified)] #[flavor_cost(core_memoryless,8,1)] pub fn length(")
-        .replace("pub fn byte(", "#[flavor(stable_read_keyed,input,at,verified)] #[flavor_cost(core_memoryless,12,1)] pub fn byte(")
+    PRODUCTION.to_owned()
+}
+fn unannotated() -> String {
+    // This comparison is deliberately stricter than merely disabling
+    // costs: original async source without declarations must retain
+    // byte-identical output after the real contracts are checked.
+    let mut source = PRODUCTION.to_owned();
+    for attr in [
+        "#[flavor(stable_read,input,trusted_abi)]",
+        "#[flavor(stable_read_keyed,input,at,trusted_abi)]",
+        "#[flavor(stable_read,input,verified)]",
+        "#[flavor(stable_read_keyed,input,at,verified)]",
+        "#[flavor_cost(core_memoryless,8,1)]",
+        "#[flavor_cost(core_memoryless,12,1)]",
+    ] {
+        assert_eq!(
+            source.matches(attr).count(),
+            1,
+            "exact production annotation"
+        );
+        source = source.replace(attr, "");
+    }
+    source
 }
 fn compile(
     src: &str,
@@ -58,7 +77,7 @@ fn same_input_abi_async_contracts_are_verified_but_calls_retained() {
     for (body, pending) in [(PENDING, true), (INLINE, true), (READY, false)] {
         let src = format!("{USE}{body}");
         for profile in [BuildProfile::Release, BuildProfile::Debug] {
-            let before = compile(&src, BASE, profile);
+            let before = compile(&src, &unannotated(), profile);
             let after = compile(&src, &lib, profile);
             match before {
                 Ok(before) => {
@@ -136,7 +155,7 @@ fn other_target_standard_io_does_not_import_core_input_flavor() {
         compile_wasi_p1_with_modules_and_profile, compile_wasi_p2_with_modules_and_profile,
         compile_wasi_p3_with_modules_and_profile,
     };
-    let lib = annotated();
+    let lib = unannotated();
     let registry = STANDARD_MODULES
         .iter()
         .map(|m| SourceModule {
@@ -163,18 +182,34 @@ fn other_target_standard_io_does_not_import_core_input_flavor() {
         let after = compile_wasi_p3_with_modules_and_profile(hello, &registry, profile).unwrap();
         assert_eq!(before.wasm(), after.wasm());
     }
-    let core_input = include_str!("../../examples/codes/input-checksum.nk");
-    for errors in [
-        compile_wasi_p1_with_modules_and_profile(core_input, &registry, BuildProfile::Release)
-            .unwrap_err(),
-        compile_wasi_p2_with_modules_and_profile(core_input, &registry, BuildProfile::Release)
-            .unwrap_err(),
-        compile_wasi_p3_with_modules_and_profile(core_input, &registry, BuildProfile::Release)
-            .unwrap_err(),
+    for core_backing in [
+        include_str!("../../examples/codes/input-checksum.nk"),
+        include_str!("../../examples/codes/storage.nk"),
     ] {
-        assert!(
-            errors.iter().any(|d| d.message.contains("Flavor")),
-            "{errors:?}"
-        );
+        for errors in [
+            compile_wasi_p1_with_modules_and_profile(
+                core_backing,
+                STANDARD_MODULES,
+                BuildProfile::Release,
+            )
+            .unwrap_err(),
+            compile_wasi_p2_with_modules_and_profile(
+                core_backing,
+                STANDARD_MODULES,
+                BuildProfile::Release,
+            )
+            .unwrap_err(),
+            compile_wasi_p3_with_modules_and_profile(
+                core_backing,
+                STANDARD_MODULES,
+                BuildProfile::Release,
+            )
+            .unwrap_err(),
+        ] {
+            assert!(
+                errors.iter().any(|d| d.message.contains("Flavor")),
+                "{errors:?}"
+            );
+        }
     }
 }
