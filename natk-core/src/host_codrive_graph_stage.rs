@@ -834,7 +834,7 @@ fn emit_region<'src, 'sig>(
                 return fail(arm.variant.span, "duplicate graph match arm");
             }
             seen[tag] = true;
-            if arm.binding.is_some() != (payload != ScalarType::Unit) {
+            if arm.binding.is_some() != body.variant_has_payload(arm_ty, tag) {
                 return fail(arm.variant.span, "graph payload pattern mismatch");
             }
             let code_start = body.code.len();
@@ -1101,7 +1101,7 @@ fn emit_terminal_branch<'src, 'sig>(
                     return fail(arm.variant.span, "duplicate graph match arm");
                 }
                 seen[tag] = true;
-                if arm.binding.is_some() != (payload != ScalarType::Unit) {
+                if arm.binding.is_some() != body.variant_has_payload(arm_ty, tag) {
                     return fail(arm.variant.span, "graph payload pattern mismatch");
                 }
                 body.push(I::LocalGet(local));

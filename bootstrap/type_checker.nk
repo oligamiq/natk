@@ -30,6 +30,7 @@ use bootstrap::layout::member_lookup;
 use bootstrap::layout::member_at;
 use bootstrap::layout::is_tuple;
 use bootstrap::layout::member_type;
+use bootstrap::layout::member_has_payload;
 use bootstrap::layout::generic_template;
 use bootstrap::layout::generic_constructor_matches;
 use bootstrap::layout::member_ordinal;
@@ -181,7 +182,7 @@ pub fn decision_bounds(s:&Input,layout:&Block,sc:u64,n:ExprNode,p:ExprNode)->Fin
     let ty:u64=type_lookup(&s,&layout,sc,p.left_start,p.left_end);
     if type_kind(&layout,ty)!=4{return FiniteBounds{code:5,ty:0,first:0,last:0};}
     let member:u64=member_lookup(&s,&layout,ty,p.right_start,p.right_end);
-    if member==0||member_type(&layout,member)!=3{return FiniteBounds{code:5,ty:0,first:0,last:0};}
+    if member==0||member_has_payload(&layout,member){return FiniteBounds{code:5,ty:0,first:0,last:0};}
     let tag:u64=member_ordinal(&layout,member);
     return FiniteBounds{code:0,ty:ty,first:tag,last:tag};
 }
@@ -223,7 +224,7 @@ pub fn finite_input(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&Bl
         if count==0{return bad(5,n.left_start,n.left_end);}
         while row<count{
             let member:u64=member_at(&layout,ty,row);
-            if member==0||member_type(&layout,member)!=3{return bad(5,n.left_start,n.left_end);}
+            if member==0||member_has_payload(&layout,member){return bad(5,n.left_start,n.left_end);}
             row=row+1;
         }
     }
@@ -268,6 +269,7 @@ fn typed_finite(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&Block,
 }
 pub fn known(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&Block,owner:u64,n:ExprNode)->CheckResult{
     if n.kind==14||n.kind==20{return known_finite(&s,&symbols,&layout,&sigs,&locals,owner,n);}
+    if n.kind==25&&n.arity==0{return good(3);}
     if n.kind==1||n.kind==2||n.kind==25{return good(0);}
     if n.kind==4{return good(2);}
     if n.kind==3{
@@ -388,7 +390,7 @@ pub fn typed(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&Block,own
         if ty!=4||string_value(&s,n.start,n.end).code!=0{return bad(12,n.start,n.end);}
         return good(ty);
     }
-    if n.kind==3{if find_local(&s,&locals,n.start,n.end)==missing(){let v:Variant=bare_variant_context(&s,&layout,ty,n.start,n.end);if v.code!=0||v.payload!=3{return bad(5,n.start,n.end);}}return good(ty);}
+    if n.kind==3{if find_local(&s,&locals,n.start,n.end)==missing(){let v:Variant=bare_variant_context(&s,&layout,ty,n.start,n.end);if v.code!=0||member_has_payload(&layout,v.member){return bad(5,n.start,n.end);}}return good(ty);}
     if n.kind==4{return good(ty);}
     if n.kind==6{return typed_span(&s,&symbols,&layout,&sigs,&locals,owner,n.left_start,n.left_end,ty);}
     if n.kind==7{
@@ -450,6 +452,7 @@ pub fn typed(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&Block,own
     }
     let sc:u64=scope(&sigs,owner);
     if n.kind==25{
+        if n.arity==0{if ty!=3{return bad(5,n.start,n.end);}return good(3);}
         if !is_tuple(&layout,ty)||n.arity!=member_count(&layout,ty)||type_noncopy(&layout,ty){return bad(5,n.start,n.end);}
         let mut i:u64=0;let mut at:u64=n.right_start;
         while i<n.arity{match expression(&s,at,1,n.right_end){Parse::Ok(item)=>{let member:u64=member_at(&layout,ty,i);let field:u64=member_type(&layout,member);let r:CheckResult=typed(&s,&symbols,&layout,&sigs,&locals,owner,item,field);if r.code!=0{return r;}let sep:Token=next(&s,item.end);at=token_span(sep).end;},Parse::Err(e)=>{return bad(1,e.start,e.end);},}i=i+1;}
@@ -482,14 +485,14 @@ pub fn typed(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&Block,own
     }
     if n.kind==5{
         let v:Variant=variant_context(&s,&layout,sc,n,ty);
-        if v.code!=0||v.payload!=3{return bad(6,n.start,n.end);}
+        if v.code!=0||member_has_payload(&layout,v.member){return bad(6,n.start,n.end);}
         return good(ty);
     }
     if n.kind==9{
         let mut v:Variant=call_variant_context(&s,&layout,sc,n.left_start,n.left_end,ty);
         if v.code!=0&&contextual_bare_call(&s,&symbols,&sigs,&locals,owner,n.left_start,n.left_end){v=bare_variant_context(&s,&layout,ty,n.left_start,n.left_end);}
         if v.code==0{
-            let mut expected:u64=0;if v.payload!=3{expected=1;}
+            let mut expected:u64=0;if member_has_payload(&layout,v.member){expected=1;}
             if n.arity!=expected{return bad(6,n.start,n.end);}
             if expected==1{
                 match expression(&s,n.right_start,1,n.right_end){

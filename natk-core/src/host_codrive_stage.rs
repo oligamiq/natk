@@ -180,6 +180,13 @@ fn split<'src, 'sig>(
     for (level, n, mut b, _) in bindings {
         let old = b.index;
         let width = b.ty.layout().len() as u32;
+        if width == 0 {
+            // Lexical zero-width values can share a numeric local position
+            // with a later occupied lane. Never remap physical proofs by it.
+            b.index = resume.fresh_local(b.ty);
+            resume.scopes[level].insert(n, b);
+            continue;
+        }
         if let Some(first) = captures.get(&old).copied().filter(|&first| {
             (0..width).all(|lane| captures.get(&(old + lane)) == Some(&(first + lane)))
         }) {
@@ -456,7 +463,7 @@ pub(super) fn lower<'src, 'sig>(
             return fail(arm.variant.span, "duplicate match arm");
         }
         seen[tag] = true;
-        if arm.binding.is_some() != (payload != ScalarType::Unit) {
+        if arm.binding.is_some() != start.variant_has_payload(arm_ty, tag) {
             return fail(arm.variant.span, "pattern payload mismatch");
         }
         let comparison_start = start.code.len();
@@ -782,6 +789,13 @@ fn restore_frame<'src>(
     for (level, n, mut b, _) in bindings {
         let old = b.index;
         let width = b.ty.layout().len() as u32;
+        if width == 0 {
+            // Lexical zero-width values can share a numeric local position
+            // with a later occupied lane. Never remap physical proofs by it.
+            b.index = resume.fresh_local(b.ty);
+            scopes[level].insert(n, b);
+            continue;
+        }
         if let Some(first) = captures.get(&old).copied().filter(|&first| {
             (0..width).all(|lane| captures.get(&(old + lane)) == Some(&(first + lane)))
         }) {
@@ -1360,7 +1374,7 @@ fn lower_composed<'src, 'sig>(
             return fail(arm.variant.span, "duplicate match arm");
         }
         seen[tag] = true;
-        if arm.binding.is_some() != (payload != ScalarType::Unit) {
+        if arm.binding.is_some() != start.variant_has_payload(arm_ty, tag) {
             return fail(arm.variant.span, "pattern payload mismatch");
         }
         let comparison_start = start.code.len();

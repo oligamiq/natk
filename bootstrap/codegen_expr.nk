@@ -65,6 +65,7 @@ use bootstrap::layout::member_offset;
 use bootstrap::layout::member_at;
 use bootstrap::layout::is_tuple;
 use bootstrap::layout::member_type;
+use bootstrap::layout::member_has_payload;
 use bootstrap::layout::try_success;
 use bootstrap::layout::try_residual;
 use bootstrap::signatures::record_field as sig_field;
@@ -347,11 +348,11 @@ fn constructor_tag(s:&Input,layout:&Block,sigs:&Block,owner:u64,n:ExprNode,ty:u6
     let mut v:Variant=Variant{code:2,ty:0,member:missing(),payload:0};
     if n.kind==5{
         v=variant_at(&s,&layout,sc,n);
-        if v.payload!=3{return missing();}
+        if member_has_payload(&layout,v.member){return missing();}
     }else if n.kind==9{
         v=call_variant(&s,&layout,sc,n.left_start,n.left_end);
-        if v.payload==3&&n.arity!=0{return missing();}
-        if v.payload!=3&&n.arity!=1{return missing();}
+        if !member_has_payload(&layout,v.member)&&n.arity!=0{return missing();}
+        if member_has_payload(&layout,v.member)&&n.arity!=1{return missing();}
     }else{return missing();}
     if v.code!=0||v.ty!=ty{return missing();}
     let tag:u64=member_ordinal(&layout,v.member);
@@ -611,7 +612,7 @@ fn fm_plan(s:&Input,n:ExprNode,input:u64,layout:&Block,sc:u64,out:&mut Block)->F
                             if val.ty==input{kind=100;}
                             else if type_kind(&layout,input)==4&&body.kind==5{
                                 let v:Variant=variant_at(&s,&layout,sc,body);
-                                if v.code==0&&v.ty==input&&v.payload==3{kind=100;constant=member_ordinal(&layout,v.member);}
+                                if v.code==0&&v.ty==input&&!member_has_payload(&layout,v.member){kind=100;constant=member_ordinal(&layout,v.member);}
                             }
                         }
                         if !fm_put(&mut out,kind)||!fm_put(&mut out,constant){return bad_plan();}
@@ -891,7 +892,7 @@ fn emit_expr_raw(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut B
     if n.kind==4{return i32_const(&mut out,n.op);}
     if n.kind==3{
         let row:u64=find_local(&s,&locals,n.start,n.end);
-        if row==missing(){let v:Variant=bare_variant_context(&s,&layout,ty,n.start,n.end);return v.code==0&&v.payload==3&&i64_const(&mut out,member_ordinal(&layout,v.member))&&emit_zero(&mut out,type_lanes(&layout,ty)-1);}
+        if row==missing(){let v:Variant=bare_variant_context(&s,&layout,ty,n.start,n.end);return v.code==0&&!member_has_payload(&layout,v.member)&&i64_const(&mut out,member_ordinal(&layout,v.member))&&emit_zero(&mut out,type_lanes(&layout,ty)-1);}
         let r:OwnerResult=use_value(&mut locals,row);
         if r.code!=0{return false;}
         // A known immutable scalar needs no physical local in a resumed
@@ -982,6 +983,7 @@ fn emit_expr_raw(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut B
         return emit_span_inflight(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n.left_start,n.left_end,4,policy,inflight)&&byte(&mut out,26)&&byte(&mut out,26);
     }
     if n.kind==25{
+        if n.arity==0{return ty==3;}
         if !is_tuple(&layout,ty)||n.arity!=member_count(&layout,ty)||type_noncopy(&layout,ty){return false;}
         let mut i:u64=0;let mut at:u64=n.right_start;
         while i<n.arity{match expression(&s,at,1,n.right_end){Parse::Ok(item)=>{let member:u64=member_at(&layout,ty,i);let field:u64=member_type(&layout,member);if !emit_expr_inflight(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,item,field,policy,inflight)||(field==2&&!byte(&mut out,173)){return false;}let sep:Token=next(&s,item.end);at=token_span(sep).end;},Parse::Err(e)=>{return false;},}i=i+1;}
@@ -1020,7 +1022,7 @@ fn emit_expr_raw(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut B
         if v.code==0{
             let tag:u64=member_ordinal(&layout,v.member);
             if !i64_const(&mut out,tag){return false;}
-            if v.payload!=3{
+            if member_has_payload(&layout,v.member){
                 match nth_arg(&s,n.right_start,n.right_end,0){
                     Parse::Ok(arg)=>{if !emit_expr_inflight(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,arg,v.payload,policy,inflight){return false;}},
                     Parse::Err(e)=>{return false;},

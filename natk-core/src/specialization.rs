@@ -71,7 +71,7 @@ impl<'a> Context<'a> {
         })
     }
     fn known_concrete_type(&self, name: &str) -> bool {
-        matches!(name, "u64" | "bool" | "str16")
+        matches!(name, "u64" | "bool" | "str16" | "$unit")
             || self.module.items.iter().any(|item| match &item.value {
                 Item::Resource(r) => r.name.value == name,
                 Item::Struct(s) => s.name.value == name && s.type_parameters.is_empty(),
@@ -106,6 +106,10 @@ impl<'a> Context<'a> {
                 ty.value = Type::Named(concrete);
             }
             Type::Tuple(items) => {
+                if items.is_empty() {
+                    ty.value = Type::Named("$unit");
+                    return Ok(());
+                }
                 for a in items.iter_mut() {
                     self.lower_type(a, env)?;
                 }

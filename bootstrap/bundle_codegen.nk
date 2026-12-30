@@ -228,7 +228,10 @@ fn emit_type(layout:&Block,sigs:&Block,out:&mut Block,id:u64)->bool{
         let p:u64=parameter_at(&sigs,id,i);
         let ty:u64=record_field(&sigs,p,5);
         let count:u64=type_lanes(&layout,ty);
-        if count==0{return false;}
+        // A checked zero-width Copy parameter is a real source argument
+        // but contributes no Wasm parameter. Invalid layout IDs and loans
+        // without physical owner lanes are still refused.
+        if type_kind(&layout,ty)==0||(count==0&&record_field(&sigs,p,6)!=0){return false;}
         param_count=param_count+count;
         if record_field(&sigs,p,6)!=0{result_count=result_count+count;}
         i=i+1;

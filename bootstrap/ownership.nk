@@ -211,7 +211,7 @@ fn insert(b:&mut Block,row:u64,start:u64,end:u64,ty:u64,mode:u64,mutable:u64,dep
 // 5 readonly, 6 discard/leak, 7 noncopy overwrite, 8 join mismatch,
 // 9 invalid snapshot, 11 explicit storage capacity, 12 task obligation loss.
 pub fn bind_local(s:&Input,b:&mut Block,start:u64,end:u64,ty:u64,mode:u64,mutable:u64,depth:u64,index:u64,noncopy:u64)->OwnerResult{
-    if start>=end||end>input_length(&s)||ty==0||ty==3||ty==missing()||index==missing()||mode>2||mutable>1||!valid_owner_flags(noncopy)||moved_mask(noncopy)!=0||length(&b)%11!=0{return bad(1,start,end);}
+    if start>=end||end>input_length(&s)||ty==0||ty==missing()||(ty==3&&(mode!=0||noncopy!=0))||index==missing()||mode>2||mutable>1||!valid_owner_flags(noncopy)||moved_mask(noncopy)!=0||length(&b)%11!=0{return bad(1,start,end);}
     if mode!=0&&((noncopy&1)==0||owned_mask(noncopy)!=0||(mode==1&&mutable!=0)||(mode==2&&mutable!=1)){return bad(4,start,end);}
     let existing:u64=find_local(&s,&b,start,end);
     if existing!=missing()&&local_depth(&b,existing)==depth{return bad(2,start,end);}

@@ -307,6 +307,10 @@ fn remap_scopes<'src>(
         for (name, old) in names {
             let b = scope.get_mut(name).unwrap();
             let width = b.ty.layout().len() as u32;
+            if width == 0 {
+                b.index = body.fresh_local(b.ty);
+                continue;
+            }
             if let Some(&value) = rematerialize.get(&old) {
                 b.index = body.fresh_local(b.ty);
                 constants.push((b.index, value));

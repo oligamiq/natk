@@ -453,6 +453,9 @@ struct EnumDef<'src> {
     generic_origin: Option<&'src str>,
     tuple_layout: bool,
     variants: Vec<(&'src str, ScalarType)>,
+    // Source payload presence is independent of its physical lane count:
+    // A(()) is unary, while A has no payload, even with identical ABI lanes.
+    variant_payload_present: Vec<bool>,
     try_tags: Option<(usize, usize)>,
     noncopy: bool,
     obligation: ObligationClass,
@@ -570,6 +573,8 @@ fn scalar(ty: &Spanned<Type<'_>>, enums: &[EnumDef<'_>]) -> CResult<ScalarType> 
         Type::Named("u64") => Ok(ScalarType::U64),
         Type::Named("bool") => Ok(ScalarType::Bool),
         Type::Named("str16") => Ok(ScalarType::Str16),
+        Type::Named("$unit") => Ok(ScalarType::Unit),
+        Type::Tuple(ref items) if items.is_empty() => Ok(ScalarType::Unit),
         Type::Named(name) if enums.iter().any(|e| e.name == name) => {
             let id = enums.iter().position(|e| e.name == name).unwrap();
             Ok(if enums[id].resource {
@@ -994,6 +999,10 @@ impl<'src, 'sig> Body<'src, 'sig> {
         } else {
             self.bare_variant(ty, arm.variant.value, arm.variant.span)
         }
+    }
+    fn variant_has_payload(&self, ty: ScalarType, tag: usize) -> bool {
+        ty.enum_id()
+            .is_some_and(|id| self.enums[id as usize].variant_payload_present[tag])
     }
     fn unbound_contextual(&self, name: &str, call: bool) -> bool {
         crate::contextual_variant_name(name)
@@ -1445,7 +1454,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
                     Some(self.product(name)?)
                 }
             }
-            Expr::Tuple(_) => None,
+            Expr::Tuple(items) => items.is_empty().then_some(ScalarType::Unit),
             Expr::Group(inner) => self.known(inner)?,
             Expr::Number(_) | Expr::StringLiteral(_) => None,
             Expr::Bool(_) => Some(ScalarType::Bool),
@@ -1558,8 +1567,8 @@ impl<'src, 'sig> Body<'src, 'sig> {
             },
             _ => return None,
         };
-        let (ty, tag, payload) = self.enum_variant(namespace, name.value, node.span).ok()?;
-        if args.len() != usize::from(payload != ScalarType::Unit) {
+        let (ty, tag, _) = self.enum_variant(namespace, name.value, node.span).ok()?;
+        if args.len() != usize::from(self.variant_has_payload(ty, tag)) {
             return None;
         }
         Some((ty, tag))
@@ -1744,8 +1753,8 @@ impl<'src, 'sig> Body<'src, 'sig> {
             }
             Expr::Name(name) => {
                 if self.unbound_contextual(name, false) {
-                    let (_, tag, payload) = self.bare_variant(ty, name, node.span)?;
-                    if payload != ScalarType::Unit {
+                    let (_, tag, _) = self.bare_variant(ty, name, node.span)?;
+                    if self.variant_has_payload(ty, tag) {
                         return fail(node.span, "variant requires payload");
                     }
                     self.push(I::I64Const(tag as i64));
@@ -1764,6 +1773,10 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 self.load(b.index, b.ty);
             }
             Expr::Tuple(items) => {
+                if items.is_empty() {
+                    require_type(node.span, ty, ScalarType::Unit)?;
+                    return Ok(ty);
+                }
                 let ScalarType::Product { id, .. } = ty else {
                     return fail(node.span, "tuple value requires a structural tuple type");
                 };
@@ -1904,9 +1917,9 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 self.push(I::I64And);
             }
             Expr::Path { namespace, name } => {
-                let (_, tag, payload) =
+                let (_, tag, _) =
                     self.enum_variant_context(namespace, name.value, node.span, Some(ty))?;
-                if payload != ScalarType::Unit {
+                if self.variant_has_payload(ty, tag) {
                     return fail(node.span, "variant requires payload");
                 }
                 self.push(I::I64Const(tag as i64));
@@ -1962,11 +1975,11 @@ impl<'src, 'sig> Body<'src, 'sig> {
                     _ => None,
                 };
                 if let Some((_, tag, payload)) = variant {
-                    if arguments.len() != usize::from(payload != ScalarType::Unit) {
+                    if arguments.len() != usize::from(self.variant_has_payload(ty, tag)) {
                         return fail(node.span, "incorrect enum constructor payload count");
                     }
                     self.push(I::I64Const(tag as i64));
-                    if payload != ScalarType::Unit {
+                    if self.variant_has_payload(ty, tag) {
                         self.expr(&arguments[0], Some(payload))?;
                     }
                     for _ in (1 + payload.layout().len())..ty.layout().len() {
@@ -2420,9 +2433,9 @@ impl<'src, 'sig> Body<'src, 'sig> {
                     FinitePattern::Bool(_) => Some(ScalarType::Bool),
                     FinitePattern::Wildcard => None,
                     FinitePattern::Nominal { enum_name, variant } => {
-                        let (ty, _, payload) =
+                        let (ty, tag, _) =
                             self.enum_variant(enum_name.value, variant.value, variant.span)?;
-                        if payload != ScalarType::Unit {
+                        if self.variant_has_payload(ty, tag) {
                             return fail(
                                 pattern.span,
                                 "payload-bearing state patterns require explicit binding",
@@ -2450,7 +2463,12 @@ impl<'src, 'sig> Body<'src, 'sig> {
                     return fail(value.span, "state match requires scalar or nominal enum");
                 };
                 let variants = &self.enums[id as usize].variants;
-                if self.noncopy(input) || variants.iter().any(|(_, t)| *t != ScalarType::Unit) {
+                if self.noncopy(input)
+                    || self.enums[id as usize]
+                        .variant_payload_present
+                        .iter()
+                        .any(|p| *p)
+                {
                     return fail(
                         value.span,
                         "state redispatch currently requires Copy payloadless nominal state",
@@ -2804,9 +2822,6 @@ impl<'src, 'sig> Body<'src, 'sig> {
                     None
                 };
                 let actual = self.expr(value, expected)?;
-                if actual == ScalarType::Unit {
-                    return fail(value.span, "unit cannot be stored in this scalar subset");
-                }
                 // Evaluate the proof in the old lexical frame, after the
                 // ordinary typed initializer and before binding a possible
                 // same-name shadow. Unknown/trapping/opaque values stay so.
@@ -3023,7 +3038,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
                         return fail(arm.variant.span, "duplicate match arm");
                     }
                     seen[tag] = true;
-                    if arm.binding.is_some() != (payload != ScalarType::Unit) {
+                    if arm.binding.is_some() != self.variant_has_payload(ty, tag) {
                         return fail(arm.variant.span, "pattern payload mismatch");
                     }
                     self.push(I::LocalGet(local));
@@ -3566,6 +3581,7 @@ fn collect_nominal_layouts<'src>(module: &crate::Module<'src>) -> CResult<Vec<En
                 generic_origin: None,
                 tuple_layout: false,
                 variants: vec![],
+                variant_payload_present: vec![],
                 try_tags: None,
                 noncopy: true,
                 obligation: ObligationClass::None,
@@ -3643,7 +3659,7 @@ fn collect_nominal_layouts<'src>(module: &crate::Module<'src>) -> CResult<Vec<En
                             return fail(field.span, "duplicate product field");
                         }
                         let ty = scalar(&field.value.ty, &enums)?;
-                        if !matches!(ty, ScalarType::U64 | ScalarType::Bool)
+                        if !matches!(ty, ScalarType::U64 | ScalarType::Bool | ScalarType::Unit)
                             && !(noncopy && matches!(ty, ScalarType::Resource(_)))
                             && !(!noncopy
                                 && match ty {
@@ -3682,6 +3698,7 @@ fn collect_nominal_layouts<'src>(module: &crate::Module<'src>) -> CResult<Vec<En
                         generic_origin: st.generic_origin,
                         tuple_layout: st.tuple_layout,
                         variants: vec![],
+                        variant_payload_present: vec![],
                         try_tags: None,
                         noncopy,
                         obligation: ObligationClass::None,
@@ -3791,6 +3808,11 @@ fn collect_nominal_layouts<'src>(module: &crate::Module<'src>) -> CResult<Vec<En
                         generic_origin: e.generic_origin,
                         tuple_layout: false,
                         variants,
+                        variant_payload_present: e
+                            .variants
+                            .iter()
+                            .map(|v| v.value.payload.is_some())
+                            .collect(),
                         try_tags,
                         noncopy,
                         obligation: ObligationClass::None,
@@ -4235,6 +4257,18 @@ fn lower(
             .map(|t| scalar(t, &enums))
             .transpose()?
             .unwrap_or(ScalarType::Unit);
+        if result.enum_id().is_some_and(|id| {
+            let d = &enums[id as usize];
+            d.variants
+                .iter()
+                .zip(&d.variant_payload_present)
+                .any(|((_, ty), present)| *present && *ty == ScalarType::Unit)
+        }) {
+            return fail(
+                h.name.span,
+                "explicit-unit payload is not a nullary host role variant",
+            );
+        }
         let input = roles[0].unwrap_or(ScalarType::Unit);
         let source = source_role.unwrap_or(ScalarType::Unit);
         let provider = roles[1].unwrap_or(ScalarType::Unit);
@@ -6094,6 +6128,7 @@ mod task_obligation_tests {
             generic_origin: None,
             tuple_layout: false,
             variants: vec![],
+            variant_payload_present: vec![],
             try_tags: None,
             noncopy: true,
             obligation: ObligationClass::None,
@@ -6106,6 +6141,7 @@ mod task_obligation_tests {
             generic_origin: None,
             tuple_layout: false,
             variants: vec![("Held", payload), ("Empty", ScalarType::Unit)],
+            variant_payload_present: vec![true, false],
             try_tags: None,
             noncopy: true,
             obligation: ObligationClass::None,

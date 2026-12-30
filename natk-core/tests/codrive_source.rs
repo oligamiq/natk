@@ -6049,3 +6049,23 @@ fn codrive_debug_terminal_match_ready_side_never_runs_unselected_wait() {
         }
     }
 }
+
+#[test]
+fn zero_lane_unit_does_not_alias_a_later_rematerialized_scalar_in_resume() {
+    let source = standard_async_select_match(true, true)
+        .replace(
+            "async fn main()->u64{",
+            "fn unit_value(u:())->u64{return 0;}async fn main()->u64{",
+        )
+        .replace(
+            "SelectStep::NeedWait(p)=>{let resumed:TestPair=await wait_owned_pair(p);return select_observed(resumed,pool);},",
+            "SelectStep::NeedWait(p)=>{let u:()=();let n:u64=7;let resumed:TestPair=await wait_owned_pair(p);return select_observed(resumed,pool)+unit_value(u)+n;},",
+        );
+    assert!(source.contains("let u:()=();let n:u64=7;"));
+    let a = compile(&source).unwrap();
+    let (v, r) =
+        natk_core::execute_with_codrive_wake(&a, 1_000_000, natk_core::codrive::TestWake::Left)
+            .unwrap();
+    assert_eq!(v, Value::U64(1049));
+    assert_eq!(r.guest_resume_calls, 1);
+}

@@ -30,6 +30,7 @@ use bootstrap::layout::type_owner_flags;
 use bootstrap::layout::member_count;
 use bootstrap::layout::member_lookup;
 use bootstrap::layout::member_type;
+use bootstrap::layout::member_has_payload;
 use bootstrap::layout::member_ordinal;
 use bootstrap::ownership::OwnerResult;
 use bootstrap::ownership::bind_local;
@@ -152,7 +153,7 @@ pub fn emit_match_profile(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,loca
             bound=true;bind_start=bp.start;bind_end=bp.end;
             after=next(&s,token_span(close).end);
         }
-        if bound!=(payload!=3){return err(5,vs.start,vs.end);}
+        if bound!=member_has_payload(&layout,member){return err(5,vs.start,vs.end);}
         if symbol(&s,after)!=15933{return err(1,vs.start,token_span(after).end);}
         let last:bool=i+1==n.count;
         let mut cmp:u64=81;if mode==3&&last{cmp=82;}

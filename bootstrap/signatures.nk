@@ -52,6 +52,7 @@ use bootstrap::layout::type_lanes;
 use bootstrap::layout::member_count;
 use bootstrap::layout::member_at;
 use bootstrap::layout::member_type;
+use bootstrap::layout::member_has_payload;
 use bootstrap::layout::member_word;
 use bootstrap::layout::try_success;
 use bootstrap::layout::try_residual;
@@ -87,7 +88,7 @@ pub fn find_callable(t:&Block,sym:u64)->u64{
 }
 // Concrete generic instance key: the ordinary declaration symbol is
 // unchanged; flag bits 4..8 encode argument count, bits 9..56 encode up
-// to sixteen scalar type IDs (u64=1, bool=2, str16=4), in declaration order.
+// to sixteen scalar type IDs (u64=1, bool=2, unit=3, str16=4), in declaration order.
 // This first native specialization slice supports only these finite scalar
 // choices; it does not reinterpret nominal or storage types as words.
 #[copy]
@@ -192,8 +193,8 @@ pub fn parse_arguments(s:&Input,t:&Block,owner:u64,callee:ExprNode)->TypeArgumen
     while count<callee.arity{
         match type_parse(&s,pos,callee.right_end-1){
             Parsed::Ok(ty)=>{
-                if ty.kind!=20{return invalid_arguments();}
-                let value:u64=scalar_argument(&s,&t,owner,ty.name_start,ty.name_end);
+                let mut value:u64=0;
+                if ty.kind==24&&ty.count==0{value=3;}else if ty.kind==20{value=scalar_argument(&s,&t,owner,ty.name_start,ty.name_end);}else{return invalid_arguments();}
                 if value==0{return invalid_arguments();}
                 bits=bits|(value<<(count*3));count=count+1;
                 let mut sep:Token=next(&s,ty.end);let mut q:Span=token_span(sep);
@@ -451,7 +452,7 @@ fn ty_at(s:&Input,types:&Block,scope:u64,at:u64,limit:u64,reference:bool,templat
             else if n.kind!=20{return ParsedType{code:2,ty:0,mode:0,end:n.end};}
             let mut ty:u64=bound_type(&s,template_end,args,ns,ne);
             if ty==0{ty=type_lookup(&s,&types,scope,ns,ne);}
-            if ty==0||ty==3||(mode!=0&&!type_noncopy(&types,ty)){return ParsedType{code:2,ty:0,mode:mode,end:n.end};}
+            if ty==0||(mode!=0&&!type_noncopy(&types,ty)){return ParsedType{code:2,ty:0,mode:mode,end:n.end};}
             // Match the current stage0 width-two nominal/resource loan
             // subset. New nested wide nonCopy values transfer by value.
             if mode!=0&&type_kind(&types,ty)==3{return ParsedType{code:2,ty:0,mode:mode,end:n.end};}
@@ -459,6 +460,15 @@ fn ty_at(s:&Input,types:&Block,scope:u64,at:u64,limit:u64,reference:bool,templat
             return ParsedType{code:0,ty:ty,mode:mode,end:n.end};
         },
     }
+}
+fn conventional_host_result(types:&Block,ty:u64)->bool{
+    if type_kind(&types,ty)!=4{return true;}
+    let count:u64=member_count(&types,ty);let mut i:u64=0;
+    while i<count{
+        let member:u64=member_at(&types,ty,i);let payload:u64=member_type(&types,member);
+        if payload==3&&member_has_payload(&types,member){return false;}i=i+1;
+    }
+    return true;
 }
 fn callable(s:&Input,types:&Block,t:&mut Block,sym:u64,scope:u64,n:SyntaxNode,args:TypeArguments)->SignatureResult{
     let mut primitive:u64=0;
@@ -515,6 +525,7 @@ fn callable(s:&Input,types:&Block,t:&mut Block,sym:u64,scope:u64,n:SyntaxNode,ar
         let start:u64=token_span(arrow).end;
         let r:ParsedType=ty_at(&s,&types,scope,start,n.end,false,n.name_end,args);
         if r.code!=0{return bad(r.code,start,r.end);}
+        if primitive!=0&&!conventional_host_result(&types,r.ty){return bad(6,start,r.end);}
         if !change(&mut t,id,5,r.ty){return bad(7,start,r.end);}
     }
     return ok(id);

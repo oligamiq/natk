@@ -145,6 +145,7 @@ fn applied_type_depth(s:&Input,b:&Block,scope:u64,n:SyntaxNode,owner:u64,depth:u
     if depth>=64{return 0;}
     if n.kind==20{if owner!=0{let bound:u64=bound_generic(&s,&b,owner,n.name_start,n.name_end);if bound!=0{return bound;}}return type_lookup(&s,&b,scope,n.name_start,n.name_end);}
     if n.kind!=23&&n.kind!=24{return 0;}
+    if n.kind==24&&n.count==0{return 3;}
     let mut template:u64=0;
     if n.kind==23{if owner!=0&&bound_generic(&s,&b,owner,n.name_start,n.name_end)!=0{return 0;}template=generic_template(&b,&s,scope,n.name_start,n.name_end);if template==0||n.count!=cell(&b,template,6){return 0;}}
     else if n.count==0{return 0;}
@@ -253,6 +254,11 @@ pub fn member_offset(b:&Block,id:u64)->u64{
 fn layout_ready(b:&Block,id:u64)->bool{
     let kind:u64=type_kind(&b,id);
     return kind==1||kind==2||((kind==3||kind==4)&&(cell(&b,id,7)&128)!=0);
+}
+// Enum payload presence is independent of payload lane width. An
+// explicit unit payload has type 3 but still consumes one source argument.
+pub fn member_has_payload(b:&Block,id:u64)->bool{
+    return cell(&b,id,0)==5&&(cell(&b,id,7)&4)!=0;
 }
 pub fn member_public(b:&Block,id:u64)->bool{return cell(&b,id,0)==5&&(cell(&b,id,7)&2)!=0;}
 pub fn try_success(b:&Block,id:u64)->u64{
@@ -454,7 +460,9 @@ fn aggregate_members(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode,id:u64,kind:u6
                 Parsed::Err(e)=>{return bad(1,e.start,e.end);},
             }
         }
-        if !append(&mut b,5,scope,p.start,p.end,id,ty,index,public*2,p.start,at){return bad(11,p.start,at);}
+        let mut member_flags:u64=public*2;
+        if kind==4&&symbol(&s,marker)==40{member_flags=member_flags|4;}
+        if !append(&mut b,5,scope,p.start,p.end,id,ty,index,member_flags,p.start,at){return bad(11,p.start,at);}
         let sep:Token=next(&s,at);
         at=token_span(sep).end;
         index=index+1;
@@ -478,6 +486,7 @@ fn instantiate_type_depth(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode,owner:u64
     if depth>=64{return bad(7,n.start,n.end);}
     if n.kind==20{let ty:u64=applied_type_depth(&s,&b,scope,n,owner,depth);if ty==0{return bad(7,n.start,n.end);}return ok(ty);}
     if n.kind!=23&&n.kind!=24{return bad(7,n.start,n.end);}
+    if n.kind==24&&n.count==0{return ok(3);}
     let mut template:u64=0;
     if n.kind==23{if owner!=0&&bound_generic(&s,&b,owner,n.name_start,n.name_end)!=0{return bad(7,n.start,n.end);}template=generic_template(&b,&s,scope,n.name_start,n.name_end);if template==0||n.count!=cell(&b,template,6){return bad(7,n.start,n.end);}}
     else if n.count==0||n.count>16{return bad(7,n.start,n.end);}
@@ -590,7 +599,7 @@ fn enum_width(b:&Block,id:u64)->LayoutResult{
         }
         ordinal=ordinal+1;
     }
-    if !ready{return ok(0);}
+    if !ready{return ok(missing());}
     return ok(width);
 }
 fn enum_contains_owned_product(b:&Block,id:u64)->bool{
@@ -610,8 +619,8 @@ fn product_width(b:&Block,id:u64)->LayoutResult{
         let m:u64=member_at(&b,id,i);let ty:u64=member_type(&b,m);let kind:u64=type_kind(&b,ty);
         let st:u64=cell(&b,m,10);let en:u64=cell(&b,m,11);
         if m==0||ty==0{return bad(7,st,en);}
-        if ty!=1&&ty!=2&&!(outer&&kind==2)&&!(!outer&&(kind==3||kind==4)&&!type_noncopy(&b,ty)){return bad(7,st,en);}
-        if !layout_ready(&b,ty){return ok(0);}
+        if ty!=1&&ty!=2&&ty!=3&&!(outer&&kind==2)&&!(!outer&&(kind==3||kind==4)&&!type_noncopy(&b,ty)){return bad(7,st,en);}
+        if !layout_ready(&b,ty){return ok(missing());}
         let lanes:u64=type_lanes(&b,ty);if lanes>16-width{return bad(7,st,en);}
         width=width+lanes;i=i+1;
     }
@@ -652,7 +661,7 @@ fn complete_layouts(s:&Input,b:&mut Block)->LayoutResult{
                 let mut r:LayoutResult=ok(0);
                 if kind==3{r=product_width(&b,id);}else{r=enum_width(&b,id);}
                 if r.code!=0{return r;}
-                if r.value==0{pending=true;if first==0{first=id;}}
+                if r.value==missing(){pending=true;if first==0{first=id;}}
                 else{
                     let mut flags:u64=cell(&b,id,7)|128;
                     if kind==4&&enum_contains_owned_product(&b,id){flags=flags|8;}
