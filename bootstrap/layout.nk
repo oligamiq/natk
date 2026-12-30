@@ -607,7 +607,7 @@ fn instantiate_type_depth(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode,owner:u64
     if candidates>=256{return bad(7,n.start,n.end);}
     if n.kind==24{
         let id:u64=rows(&b)+16;
-        if !append(&mut b,3,scope,n.start,n.end,0,0,n.count,32|64,n.start,n.end){return bad(11,n.start,n.end);}
+        if !append(&mut b,3,scope,n.start,n.end,0,0,n.count,32|64,n.start,n.end)||!change(&mut b,id,8,0)||!change(&mut b,id,9,0){return bad(11,n.start,n.end);}
         i=0;at=n.body_start;
         while i<n.count{
             match type_parse(&s,at,n.end){
@@ -843,12 +843,14 @@ fn enum_width(b:&Block,id:u64)->LayoutResult{
         let ms:u64=cell(&b,member,10);let me:u64=cell(&b,member,11);
         if member==0||ty==0{return bad(7,start,end);}
         if ty!=1&&ty!=3&&kind!=2&&kind!=3&&kind!=4{return bad(7,ms,me);}
-        if kind==2&&!outer{return bad(9,start,end);}
-        if kind==3&&outer!=type_noncopy(&b,ty){return bad(9,start,end);}
-        if kind==4&&outer!=type_noncopy(&b,ty){return bad(9,start,end);}
-        let size:u64=type_lanes(&b,ty);
         if !layout_ready(&b,ty){ready=false;}
         else{
+            // Structural tuple ownership is inferred when its children
+            // are ready, so an unfinished child cannot decide enum class.
+            if kind==2&&!outer{return bad(9,start,end);}
+            if kind==3&&outer!=type_noncopy(&b,ty){return bad(9,start,end);}
+            if kind==4&&outer!=type_noncopy(&b,ty){return bad(9,start,end);}
+            let size:u64=type_lanes(&b,ty);
             if size>15{return bad(7,ms,me);}
             if size+1>width{width=size+1;}
         }
@@ -869,6 +871,7 @@ fn enum_contains_owned_product(b:&Block,id:u64)->bool{
 }
 fn product_width(b:&Block,id:u64)->LayoutResult{
     let outer:bool=type_noncopy(&b,id);let count:u64=member_count(&b,id);
+    let tuple:bool=is_tuple(&b,id);
     let mut width:u64=0;let mut i:u64=0;let mut owned:bool=false;
     while i<count{
         let m:u64=member_at(&b,id,i);let ty:u64=member_type(&b,m);let kind:u64=type_kind(&b,ty);
@@ -876,7 +879,7 @@ fn product_width(b:&Block,id:u64)->LayoutResult{
         if m==0||ty==0{return bad(7,st,en);}
         if ty!=1&&ty!=2&&ty!=3&&kind!=2&&kind!=3&&kind!=4{return bad(7,st,en);}
         if !layout_ready(&b,ty){return ok(missing());}
-        if type_noncopy(&b,ty){if !outer{return bad(7,st,en);}owned=true;}
+        if type_noncopy(&b,ty){if !outer&&!tuple{return bad(7,st,en);}owned=true;}
         let lanes:u64=type_lanes(&b,ty);if lanes>16-width{return bad(7,st,en);}
         width=width+lanes;i=i+1;
     }
@@ -924,7 +927,12 @@ fn complete_layouts(s:&Input,b:&mut Block)->LayoutResult{
                 else{
                     let mut flags:u64=cell(&b,id,7)|128;
                     if kind==4&&enum_contains_owned_product(&b,id){flags=flags|8;}
-                    if kind==3&&!finish_product_offsets(&mut b,id){return bad(11,cell(&b,id,10),cell(&b,id,11));}
+                    if kind==3{
+                        if !finish_product_offsets(&mut b,id){return bad(11,cell(&b,id,10),cell(&b,id,11));}
+                        // Tuple class is actual child ownership, never a
+                        // user annotation; publish it with layout readiness.
+                        if is_tuple(&b,id)&&cell(&b,id,8)!=0{flags=flags|1;}
+                    }
                     if !change(&mut b,id,5,r.value)||!change(&mut b,id,7,flags){return bad(11,cell(&b,id,10),cell(&b,id,11));}
                     progress=true;
                 }

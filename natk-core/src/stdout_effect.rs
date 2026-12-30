@@ -37,11 +37,13 @@ pub(super) fn stdout_plan_with_profile(
     target: &str,
     profile: BuildProfile,
 ) -> Option<CResult<StdoutPlan>> {
-    if let Some(span) = owned_product_declaration(module) {
-        return Some(fail(
+    match owned_product_declaration(module) {
+        Ok((Some(span), _)) => return Some(fail(
             span,
             "owned product unsupported by this WASI effect subset",
-        ));
+        )),
+        Err(error) => return Some(Err(error)),
+        Ok((None, _)) => {}
     }
     plan(module, report, target, profile)
 }

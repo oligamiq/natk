@@ -1096,9 +1096,19 @@ fn emit_expr_raw(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut B
     }
     if n.kind==25{
         if n.arity==0{return ty==3;}
-        if !is_tuple(&layout,ty)||n.arity!=member_count(&layout,ty)||type_noncopy(&layout,ty){return false;}
-        let mut i:u64=0;let mut at:u64=n.right_start;
-        while i<n.arity{match expression(&s,at,1,n.right_end){Parse::Ok(item)=>{let member:u64=member_at(&layout,ty,i);let field:u64=member_type(&layout,member);if !emit_expr_inflight(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,item,field,policy,inflight)||(field==2&&!byte(&mut out,173)){return false;}let sep:Token=next(&s,item.end);at=token_span(sep).end;},Parse::Err(e)=>{return false;},}i=i+1;}
+        if !is_tuple(&layout,ty)||n.arity!=member_count(&layout,ty){return false;}
+        let mut i:u64=0;let mut at:u64=n.right_start;let mut pending_owner:bool=inflight;
+        while i<n.arity{
+            match expression(&s,at,1,n.right_end){
+                Parse::Ok(item)=>{
+                    let member:u64=member_at(&layout,ty,i);let field:u64=member_type(&layout,member);
+                    if !emit_expr_inflight(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,item,field,policy,pending_owner)||(field==2&&!byte(&mut out,173)){return false;}
+                    if type_noncopy(&layout,field){pending_owner=true;}
+                    let sep:Token=next(&s,item.end);at=token_span(sep).end;
+                },Parse::Err(e)=>{return false;},
+            }
+            i=i+1;
+        }
         return true;
     }
     if n.kind==13||n.kind==26{

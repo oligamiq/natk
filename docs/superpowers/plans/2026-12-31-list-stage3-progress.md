@@ -88,3 +88,111 @@ the targeted filters not claimed. Final tooling analysis24,
 formatter19 and LSP protocol8 =51/51. Receipts
 broad.log and all exact stock/focus logs above. Stage3A bounded gate
 verified; continue Stage3B in order.
+
+## Stage3B — structural nonCopy tuple generation and destruction
+
+Compiler-created structural tuple ownership is inferred from actual
+finalized concrete child identities (any owned child makes the tuple
+nonCopy). Explicit named Copy/nonCopy declaration policy is unchanged.
+Synthetic tuple key/nominal identity, width cap16, bool/unit lane shape,
+and no numeric named-member access remain. Rust uses finalized layout
+classes; Native product width waits for child readiness, derives direct
+owned member mask and publishes inferred nonCopy flag with finalized
+layout-ready bit. Enum width waits for actual child readiness before
+checking owned/Copy class, including a forward enum positional tuple
+payload. Tuple task/owner cells initialized to zero when creating row;
+actual finalized child mask and subsequent task-role propagation then
+establish correct class/masks, including no-task ordinary tuples.
+
+Tuple emission evaluates items once in source order, propagating actual
+already-evaluated in-flight owned/task arguments into later items
+(including nested tuples) until whole tuple transfer, without guessing
+result or creating storage. Early Try or nominal match returning from a
+later item cannot abandon a pending owner. Destructuring consumes the
+whole tuple once, stores real finite lanes in existing scalar ABI
+temporaries, binds each actual child with its exact ownership class.
+Wildcard accepts Copy/unit only; rejects owned child, no duplicate
+whole movement or unconsumed owner. Actual by-value generic methods
+can return (Self,T), with concrete demand closure and unique transfer.
+
+Independent review found an effect admission risk: Rust existing
+owned_product_declaration looked only at explicit #[noncopy] syntax,
+while compiler-created tuple retained a synthetic Copy marker. Fixed
+using actual finalized tuple layouts when needed; existing named
+nonCopy fast path remains, ordinary lowerer reuses those layouts instead
+of collecting twice, stdout/WASI also runs the same gate. No new async,
+input/storage/WASI or host graph authorization. Existing Native
+has_owned_product was based on actual finalized layouts. The newly
+tested pure non-task tuple exposed a Native task-mask cell default
+missing() becoming an invalid owner flag at a parameter; corrected
+initialization at actual tuple row creation. Direct layout proof checks
+both pre-role owner-only flags and post-role actual task bits. Prior
+Stage3A explicit nested classes and task convergence unchanged.
+
+Actual RED PID1798907 exit101 both compiler routes on real nested
+(T,(T,bool,())) owned tuple. Native status158604553487512; Rust Copy
+child class diagnostic, in-flight test blocked by same layout. First
+actual GREEN PID1800116 4/4 after tuple layout/emission/destructure:
+real nested generic tuple, actual generic by-value Self-return tuple,
+forward nonCopy positional enum with owned tuple, safe early Try in
+first tuple element, each settles two real TestOps; eight negatives,
+Rust precise in-flight MustSettle diagnostic. Extended actual
+terminal-boundary PID1801630 exit0 4/4 adds reverse-order terminal
+nominal match safe path and later in-flight terminal return rejection,
+raw owner entry negative. Direct Native layout class/mask and old
+Copy tuple/ABI regression pass.
+
+Effect gate RED WASI PID1805308 wrong generic subset error; actual
+pure async tuple-only owner helper accepted a compiled artifact contrary
+to existing owned-product admission PID1805507. Rust correction actual
+GREEN all4 PID1806204; Native ordinary pure tuple control exposed
+code201 at parameter due task-mask missing() sentinel. Corrected
+actual zero init rather than faking task role. Final actual PID1808995
+exit0 49.43s, 21 pass (Native layout12, native tuple4, Rust tuple5);
+ordinary plain owner tuple, async/input/WASI rejection parity, actual
+in-flight diagnostics and five nested/receiver/enum/Try/Match runtime
+source fixtures. External stock test explicitly ignored in regular
+harness and executed against stock outputs below. Independent
+follow-up review found no correctness blocker.
+
+Exact Native frozen 27 source units1,276,755 B SHA256
+`90e90846f1b8b37c6bb29869d0808892d932ca4bc496ae953909fc42c34b8f31`.
+Prior candidate bundle preserved separately before task-cell init
+correction; final current source used. Stock PID1810048 exit0
+120.08s: previous Stage3A seed37.230s, new stage2/3 37.350/37.272s;
+three actual independently validated byte-identical 663,019 B
+compiler modules SHA256
+`ad2b196b69657a3b9016937441a9237038bf653277746c6f71154e4eb92984f2`.
+Actual fresh stage3 compiled five source cases using std::task::test,
+each exact published artifact separately passed actual external runtime:
+1122 (nested, Self tuple, enum), 42 (Try, Match), worker/resume/settlement
+2/2/2 each. Pure non-task Debug artifact returns1; actual pure async
+negative and ten ownership/width/in-flight/raw-entry negatives exit1
+with zero output. All five production Native Flavor scripts including341
+differential runtime paths and actual source-read parity passed.
+Actual artifact physical proof: pair.wasm1984 B SHA256
+`e2a07318e5af21f8287e9f5ed776fbd989461598a1ebc0856d79458e77fd6560`,
+actual func43 signature two i64 params and three i64 results, no guest
+memory section; plain.wasm82 B SHA256
+`7a4c458728137135e60b8325b30f49246f4c7faf6d126b79e00a49a6998244f7`,
+actual func0 two i64 params/results and no memory. No measured stock
+regression on identical input. Receipts in
+`/mnt/xubuntu-extra/natk-list-stage3b-owned-tuple-evidence/`.
+
+Stage3B bounded structural ownership only. Stage3C moved-field
+restoration, branch reconstruction, named owned variant payloads
+and any approved named default ownership rules remain open. Existing
+Native direct aggregate Pending backend restriction remains; actual
+ordinary and CoDrive helper tuple transfer is verified. No @/own,
+region, hidden allocation or Memory implementation.
+
+Final scoped broad regression PID1813404 exit0 287.98s: 200 core
+tests in36 logged groups (selected unit/bundle filters, no claim of
+whole workspace); explicitly filtered costly backing-signatures/host-index
+test and external artifact tests excluded from ordinary harness.
+All five Stage3B external artifacts separately executed as recorded above.
+Tooling analysis24, formatter19, LSP protocol8 =51/51. Then actual
+installed Wasmtime P1/P2/P3 CLI ignored tests deliberately executed
+PID1819997 exit0 0.39s, 3/3 (real default run output and failure).
+Total this final regression 254 actual pass. Receipts broad.log and
+wasi-real.log. Stage3B bounded gate verified, continue Stage3C.

@@ -2181,16 +2181,26 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 {
                     return fail(node.span, "tuple arity or type mismatch");
                 }
-                if self.noncopy(ty) {
-                    return fail(node.span, "owned tuple layout is not yet supported");
-                }
+                // Earlier evaluated elements are real in-flight owners
+                // until the entire tuple transfers. A later Try/return
+                // may not abandon them, including nested owned tuples.
+                let outer_owned = self.active_owned_args;
+                let outer_task = self.active_task_args;
                 for (i, item) in items.iter().enumerate() {
                     let field = self.enums[id as usize].product_types[i];
                     self.expr(item, Some(field))?;
                     if field == ScalarType::Bool {
                         self.push(I::I64ExtendI32U);
                     }
+                    if self.noncopy(field) {
+                        self.active_owned_args += 1;
+                        if self.must_settle(field) {
+                            self.active_task_args += 1;
+                        }
+                    }
                 }
+                self.active_owned_args = outer_owned;
+                self.active_task_args = outer_task;
             }
             Expr::StructLiteral { name, fields } => {
                 let product = self.product_context(name, Some(ty))?;
@@ -3251,16 +3261,20 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 {
                     return fail(value.span, "tuple destructure arity or type mismatch");
                 }
-                if self.noncopy(actual) {
-                    return fail(value.span, "owned tuple destructure is not yet supported");
-                }
                 let temp = self.fresh_local(actual);
                 self.store(temp, actual);
                 for (i, name) in bindings.iter().enumerate() {
+                    let field = self.enums[id as usize].product_types[i];
                     if name.value == "_" {
+                        if self.noncopy(field) {
+                            return fail(name.span, if self.must_settle(field) {
+                                "tuple wildcard cannot discard a MustSettle task owner"
+                            } else {
+                                "tuple wildcard cannot discard a nonCopy owner"
+                            });
+                        }
                         continue;
                     }
-                    let field = self.enums[id as usize].product_types[i];
                     let index = self.fresh_local(field);
                     self.load(
                         temp + product_lane_offset(&self.enums[id as usize], i),
@@ -4069,7 +4083,11 @@ fn collect_nominal_layouts<'src>(module: &crate::Module<'src>) -> CResult<Vec<En
                     if st.fields.is_empty() || st.fields.len() > 16 {
                         return fail(item.span, "product needs 1..16 logical fields");
                     }
-                    let noncopy = st.attributes[0].value.name.value == "noncopy";
+                    let declared_noncopy = st.attributes[0].value.name.value == "noncopy";
+                    // Structural tuples are compiler-created exact shapes,
+                    // not user-declared nominal Copy products. Infer their
+                    // ownership from the finalized concrete children.
+                    let mut owned = false;
                     let mut fields = Vec::new();
                     let mut product_types = Vec::new();
                     for field in &st.fields {
@@ -4085,23 +4103,22 @@ fn collect_nominal_layouts<'src>(module: &crate::Module<'src>) -> CResult<Vec<En
                             ScalarType::Resource(id) | ScalarType::Product { id, .. } => Some(id),
                             _ => ty.enum_id(),
                         };
-                        if !matches!(ty, ScalarType::U64 | ScalarType::Bool | ScalarType::Unit)
-                            && !nominal.is_some_and(|id| noncopy || !enums[id as usize].noncopy)
+                        let field_owned = nominal.is_some_and(|id| enums[id as usize].noncopy);
+                        if (!matches!(ty, ScalarType::U64 | ScalarType::Bool | ScalarType::Unit)
+                            && nominal.is_none())
+                            || (field_owned && !declared_noncopy && !st.tuple_layout)
                         {
                             return fail(
                                 field.span,
                                 "product fields require a supported finite layout and a nonCopy owner for nonCopy children",
                             );
                         }
+                        owned |= field_owned;
                         fields.push(field.value.name.value);
                         product_types.push(ty);
                     }
-                    if noncopy && !product_types.iter().any(|ty| {
-                        match *ty {
-                            ScalarType::Resource(id) | ScalarType::Product { id, .. } => Some(id),
-                            _ => ty.enum_id(),
-                        }.is_some_and(|id| enums[id as usize].noncopy)
-                    }) {
+                    let noncopy = if st.tuple_layout { owned } else { declared_noncopy };
+                    if noncopy && !owned {
                         return fail(
                             item.span,
                             "nonCopy product requires at least one nonCopy field",
@@ -4540,13 +4557,17 @@ pub fn check_editor_parsed<'src>(
         result
     }
 }
-fn lower(
-    module: &crate::Module<'_>,
+fn lower<'src>(
+    module: &crate::Module<'src>,
     module_span: Span,
     mut report: Option<&mut crate::semantic_lowering::Report>,
     profile: BuildProfile,
+    prepared_layouts: Option<Vec<EnumDef<'src>>>,
 ) -> CResult<Artifact> {
-    let mut enums = collect_nominal_layouts(module)?;
+    let mut enums = match prepared_layouts {
+        Some(layouts) => layouts,
+        None => collect_nominal_layouts(module)?,
+    };
     let mut sigs = HashMap::new();
     let mut types = TypeSection::new();
     let mut funcs = FunctionSection::new();
@@ -5546,8 +5567,14 @@ pub fn compile_with_modules_profile_and_lowering(
     })?;
     Ok((artifact, report))
 }
-fn owned_product_declaration(module: &crate::Module<'_>) -> Option<Span> {
-    module.items.iter().find_map(|item| match &item.value {
+// Named nonCopy declarations retain the existing cheap admission check.
+// Compiler-created structural tuples cannot be classified by their
+// synthetic attribute spelling: use the exact finalized child layout.
+// Keep those layouts for the ordinary lowerer to avoid collecting twice.
+fn owned_product_declaration<'src>(
+    module: &crate::Module<'src>,
+) -> CResult<(Option<Span>, Option<Vec<EnumDef<'src>>>)> {
+    let explicit = module.items.iter().find_map(|item| match &item.value {
         Item::Struct(st)
             if st
                 .attributes
@@ -5557,10 +5584,24 @@ fn owned_product_declaration(module: &crate::Module<'_>) -> Option<Span> {
             Some(item.span)
         }
         _ => None,
-    })
+    });
+    if explicit.is_some() {
+        return Ok((explicit, None));
+    }
+    if !module.items.iter().any(|item| matches!(&item.value, Item::Struct(st) if st.tuple_layout)) {
+        return Ok((None, None));
+    }
+    let layouts = collect_nominal_layouts(module)?;
+    let inferred = module.items.iter().find_map(|item| match &item.value {
+        Item::Struct(st) if st.tuple_layout && layouts.iter().any(|def| {
+            def.name == st.name.value && def.tuple_layout && def.noncopy
+        }) => Some(item.span),
+        _ => None,
+    });
+    Ok((inferred, Some(layouts)))
 }
-fn compile_module(
-    module: &crate::Module<'_>,
+fn compile_module<'src>(
+    module: &crate::Module<'src>,
     source_len: usize,
     mut report: Option<&mut crate::semantic_lowering::Report>,
     profile: BuildProfile,
@@ -5589,7 +5630,7 @@ fn compile_module(
     let input_mode=module.items.iter().any(|i|matches!(&i.value,Item::Host(h) if h.attributes.iter().any(|a|a.value.name.value=="host"&&a.value.arguments.first().is_some_and(|p|host_input::primitive(p.value)||host_source::primitive(p.value)||storage_primitive(p.value)||p.value=="block_publish"||p.value=="block_report"||any_codrive_primitive(p.value)))));
     let codrive_mode=module.items.iter().any(|i|matches!(&i.value,Item::Host(h) if h.attributes.iter().any(|a|a.value.name.value=="host"&&a.value.arguments.first().is_some_and(|p|any_codrive_primitive(p.value)))));
     let codrive_await_mode=module.items.iter().any(|i|matches!(&i.value,Item::Host(h) if h.attributes.iter().any(|a|a.value.name.value=="host"&&a.value.arguments.first().is_some_and(|p|HostGraphMode::from_source(p.value).is_some()))));
-    let owned_product = owned_product_declaration(module);
+    let (owned_product, mut prepared_layouts) = owned_product_declaration(module).map_err(|e| vec![e])?;
     let owned_graph_mode = module.items.iter().any(|i|matches!(&i.value,Item::Host(h) if h.attributes.iter().any(|a|a.value.name.value=="host"&&a.value.arguments.first().is_some_and(|p|matches!(HostGraphMode::from_source(p.value),Some(HostGraphMode::TaskSetParent | HostGraphMode::ScopeParent))))));
     if let Some(span) = owned_product
         && !owned_graph_mode
@@ -5644,7 +5685,7 @@ fn compile_module(
             .any(|item| matches!(&item.value, Item::Function(f) if f.is_async))
         {
             let artifact =
-                lower(module, (0..source_len).into(), report, profile).map_err(|e| vec![e])?;
+                lower(module, (0..source_len).into(), report, profile, prepared_layouts.take()).map_err(|e| vec![e])?;
             verify_artifact(&artifact).map_err(|message| {
                 vec![Diagnostic {
                     phase: Phase::Verify,
@@ -5719,6 +5760,7 @@ fn compile_module(
             (0..source_len).into(),
             report,
             profile,
+            prepared_layouts.take(),
         ),
     }
     .map_err(|e| vec![e])?;

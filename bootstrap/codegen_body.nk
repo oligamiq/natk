@@ -679,7 +679,7 @@ fn emit_stmt_mode(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut 
         let expected:CheckResult=expected_local_type(&s,&layout,&sigs,owner,n);if expected.code!=0{return expected;}
         let actual:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&mut locals,owner,n.body_start,n.body_end,expected.value);if actual.code!=0{return actual;}
         let ty:u64=actual.value;
-        if !is_tuple(&layout,ty)||type_noncopy(&layout,ty)||member_count(&layout,ty)!=n.count{return bad(5,n.start,n.end);}
+        if !is_tuple(&layout,ty)||member_count(&layout,ty)!=n.count{return bad(5,n.start,n.end);}
         if !emit_span_profile(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,decl_start,n.body_start,n.body_end,ty,policy){return emit_error(n);}
         let temp:u64=fresh(&layout,&mut decls,base,decl_start,ty);if temp==missing()||!store(&layout,&mut code,temp,ty){return emit_error(n);}
         let mut at:u64=n.name_start;let mut i:u64=0;
@@ -689,8 +689,8 @@ fn emit_stmt_mode(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut 
             if p.end-p.start!=1||source_byte(&s,p.start)!=95{
                 let local:u64=fresh(&layout,&mut decls,base,decl_start,field);
                 if local==missing()||!load(&layout,&mut code,temp+offset,field)||(field==2&&!byte(&mut code,167))||!store(&layout,&mut code,local,field){return emit_error(n);}
-                let bound:OwnerResult=bind_local(&s,&mut locals,p.start,p.end,field,0,n.aux,scope,local,0);if bound.code!=0{return owner_error(bound);}
-            }
+                let bound:OwnerResult=bind_local(&s,&mut locals,p.start,p.end,field,0,n.aux,scope,local,noncopy_flag(&layout,field));if bound.code!=0{return owner_error(bound);}
+            }else if type_noncopy(&layout,field){return bad(5,p.start,p.end);}
             let sep:Token=next(&s,p.end);at=token_span(sep).end;i=i+1;
         }
         return good(0);

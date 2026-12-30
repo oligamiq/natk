@@ -245,8 +245,12 @@ verified in both compiler routes, including actual role-validated
 two-resource settlement, nested positional sum and mixed plain/task
 owner, exact direct-field owner mask and converged task-field mask.
 See `2026-12-31-list-stage3-progress.md` for RED/GREEN and actual stock
-native five-lane owner ABI evidence. Structural owned tuples (3B),
-partial field restoration (3C), named owned variant payloads and any
+native five-lane owner ABI evidence. Stage3B structural owned tuples
+are verified in both routes, including nested generic and by-value Self
+results, exact owner transfer and in-flight/terminal edge rejection,
+real two-resource settlement and no guest memory. The actual
+finalized tuple ownership participates in existing effect admission.
+Partial field restoration (3C), named owned variant payloads and any
 approved named default ownership policy remain OPEN. Do not count
 Stage3 as complete.
 

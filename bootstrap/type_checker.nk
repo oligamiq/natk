@@ -711,7 +711,7 @@ pub fn typed(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block
     let sc:u64=scope(&sigs,owner);
     if n.kind==25{
         if n.arity==0{if ty!=3{return bad(5,n.start,n.end);}return good(3);}
-        if !is_tuple(&layout,ty)||n.arity!=member_count(&layout,ty)||type_noncopy(&layout,ty){return bad(5,n.start,n.end);}
+        if !is_tuple(&layout,ty)||n.arity!=member_count(&layout,ty){return bad(5,n.start,n.end);}
         let mut i:u64=0;let mut at:u64=n.right_start;
         while i<n.arity{match expression(&s,at,1,n.right_end){Parse::Ok(item)=>{let member:u64=member_at(&layout,ty,i);let field:u64=member_type(&layout,member);let r:CheckResult=typed(&s,&symbols,&layout,&sigs,&mut locals,owner,item,field);if r.code!=0{return r;}let sep:Token=next(&s,item.end);at=token_span(sep).end;},Parse::Err(e)=>{return bad(1,e.start,e.end);},}i=i+1;}
         return good(ty);
