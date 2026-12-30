@@ -23,6 +23,7 @@ use bootstrap::semantic::CheckResult;
 use bootstrap::type_checker::typed_span;
 use bootstrap::type_checker::scope as function_scope;
 use bootstrap::layout::type_lookup;
+use bootstrap::layout::generic_constructor_matches;
 use bootstrap::layout::type_kind;
 use bootstrap::layout::type_owner_flags;
 use bootstrap::layout::member_count;
@@ -135,7 +136,7 @@ pub fn emit_match_profile(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,loca
         let variant:Token=next(&s,token_span(path).end);
         let vs:Span=token_span(variant);
         if !identity(namespace)||symbol(&s,path)!=14906||!identity(variant)||vs.end>n.body_end{return err(1,ns.start,vs.end);}
-        if type_lookup(&s,&layout,sc,ns.start,ns.end)!=ty{return err(5,ns.start,vs.end);}
+        if type_lookup(&s,&layout,sc,ns.start,ns.end)!=ty&&!generic_constructor_matches(&s,&layout,sc,ns.start,ns.end,ty){return err(5,ns.start,vs.end);}
         let member:u64=member_lookup(&s,&layout,ty,vs.start,vs.end);
         if member==0{return err(4,vs.start,vs.end);}
         let tag:u64=member_ordinal(&layout,member);

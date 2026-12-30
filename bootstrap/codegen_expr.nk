@@ -45,6 +45,8 @@ use bootstrap::type_checker::short;
 use bootstrap::type_checker::Variant;
 use bootstrap::type_checker::variant_at;
 use bootstrap::type_checker::call_variant;
+use bootstrap::type_checker::variant_context;
+use bootstrap::type_checker::call_variant_context;
 use bootstrap::type_checker::function_at;
 use bootstrap::type_checker::awaited_function;
 use bootstrap::type_checker::grouped_expression;
@@ -998,12 +1000,12 @@ fn emit_expr_raw(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut B
         return load(&layout,&mut out,idx,ty);
     }
     if n.kind==5{
-        let v:Variant=variant_at(&s,&layout,sc,n);
+        let v:Variant=variant_context(&s,&layout,sc,n,ty);
         let tag:u64=member_ordinal(&layout,v.member);
         return v.code==0&&i64_const(&mut out,tag)&&emit_zero(&mut out,type_lanes(&layout,v.ty)-1);
     }
     if n.kind==9{
-        let v:Variant=call_variant(&s,&layout,sc,n.left_start,n.left_end);
+        let v:Variant=call_variant_context(&s,&layout,sc,n.left_start,n.left_end,ty);
         if v.code==0{
             let tag:u64=member_ordinal(&layout,v.member);
             if !i64_const(&mut out,tag){return false;}

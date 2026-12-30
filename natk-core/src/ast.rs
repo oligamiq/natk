@@ -49,6 +49,8 @@ pub struct EnumDecl<'src> {
     pub attributes: Vec<Spanned<Attribute<'src>>>,
     pub name: Spanned<&'src str>,
     pub type_parameters: Vec<Spanned<&'src str>>,
+    /// Internal concrete-instance provenance. Source parsing always sets None.
+    pub generic_origin: Option<&'src str>,
     pub variants: Vec<Spanned<Variant<'src>>>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +59,8 @@ pub struct StructDecl<'src> {
     pub attributes: Vec<Spanned<Attribute<'src>>>,
     pub name: Spanned<&'src str>,
     pub type_parameters: Vec<Spanned<&'src str>>,
+    /// Internal concrete-instance provenance. Source parsing always sets None.
+    pub generic_origin: Option<&'src str>,
     pub fields: Vec<Spanned<Field<'src>>>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]

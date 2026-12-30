@@ -165,7 +165,7 @@ fn scan_source(s:&Input,t:&mut Block,id:u64,st:u64,en:u64)->Resolution{
         match item(&s,p,en){
             Parsed::Err(e)=>{return err(2,e.start,e.end);},
             Parsed::Ok(n)=>{
-                if n.end<=p||n.end>en||((n.aux&8)!=0&&n.kind!=60&&n.kind!=65){return err(2,p,n.end);}
+                if n.end<=p||n.end>en||((n.aux&8)!=0&&n.kind!=60&&n.kind!=65&&n.kind!=64){return err(2,p,n.end);}
                 if n.kind==66&&id!=0{return err(2,n.start,n.end);}
                 if n.kind!=66&&n.kind!=61{
                     if reserved(&s,n.name_start,n.name_end)||binding(&s,&t,id,n.name_start,n.name_end,false)!=missing(){return err(7,n.name_start,n.name_end);}

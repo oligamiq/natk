@@ -448,6 +448,7 @@ enum ObligationClass {
 #[derive(Debug)]
 struct EnumDef<'src> {
     name: &'src str,
+    generic_origin: Option<&'src str>,
     variants: Vec<(&'src str, ScalarType)>,
     try_tags: Option<(usize, usize)>,
     noncopy: bool,
@@ -917,12 +918,27 @@ impl<'src, 'sig> Body<'src, 'sig> {
         name: &str,
         span: Span,
     ) -> CResult<(ScalarType, usize, ScalarType)> {
-        let Some((id, def)) = self
+        self.enum_variant_context(namespace, name, span, None)
+    }
+    fn enum_variant_context(
+        &self,
+        namespace: &str,
+        name: &str,
+        span: Span,
+        expected: Option<ScalarType>,
+    ) -> CResult<(ScalarType, usize, ScalarType)> {
+        let exact = self
             .enums
             .iter()
             .enumerate()
-            .find(|(_, e)| e.name == namespace)
-        else {
+            .find(|(_, e)| e.name == namespace);
+        let selected = expected.and_then(|ty| ty.enum_id()).and_then(|id| {
+            self.enums
+                .get(id as usize)
+                .filter(|d| d.generic_origin == Some(namespace))
+                .map(|d| (id as usize, d))
+        });
+        let Some((id, def)) = exact.or(selected) else {
             return fail(span, "unknown enum");
         };
         let Some((tag, (_, payload))) = def.variants.iter().enumerate().find(|(_, v)| v.0 == name)
@@ -1194,15 +1210,29 @@ impl<'src, 'sig> Body<'src, 'sig> {
         Ok(binding)
     }
     fn product(&self, name: &Spanned<&'src str>) -> CResult<ScalarType> {
-        let id = self
-            .enums
-            .iter()
-            .position(|d| d.name == name.value)
-            .ok_or_else(|| Diagnostic {
-                phase: Phase::Type,
-                span: name.span,
-                message: "unknown product".into(),
-            })?;
+        self.product_context(name, None)
+    }
+    fn product_context(
+        &self,
+        name: &Spanned<&'src str>,
+        expect: Option<ScalarType>,
+    ) -> CResult<ScalarType> {
+        let exact = self.enums.iter().position(|d| d.name == name.value);
+        let contextual = expect.and_then(|ty| {
+            if let ScalarType::Product { id, .. } = ty {
+                self.enums
+                    .get(id as usize)
+                    .filter(|d| d.generic_origin == Some(name.value))
+                    .map(|_| id as usize)
+            } else {
+                None
+            }
+        });
+        let id = exact.or(contextual).ok_or_else(|| Diagnostic {
+            phase: Phase::Type,
+            span: name.span,
+            message: "unknown product".into(),
+        })?;
         let Some(fields) = &self.enums[id].fields else {
             return fail(name.span, "not a product type");
         };
@@ -1345,19 +1375,41 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 result
             }
             Expr::Name(name) => Some(self.lookup(name, expr.span)?.ty),
-            Expr::StructLiteral { name, .. } => Some(self.product(name)?),
+            Expr::StructLiteral { name, .. } => {
+                if self
+                    .enums
+                    .iter()
+                    .any(|d| d.fields.is_some() && d.generic_origin == Some(name.value))
+                {
+                    None
+                } else {
+                    Some(self.product(name)?)
+                }
+            }
             Expr::Group(inner) => self.known(inner)?,
             Expr::Number(_) | Expr::StringLiteral(_) => None,
             Expr::Bool(_) => Some(ScalarType::Bool),
             Expr::Path { namespace, name } => {
-                Some(self.enum_variant(namespace, name.value, expr.span)?.0)
+                if self.enums.iter().any(|d| {
+                    d.fields.is_none() && !d.resource && d.generic_origin == Some(*namespace)
+                }) {
+                    None
+                } else {
+                    Some(self.enum_variant(namespace, name.value, expr.span)?.0)
+                }
             }
             Expr::Call { callee, .. } => {
-                Some(if let Expr::Path { namespace, name } = &callee.value {
-                    self.enum_variant(namespace, name.value, callee.span)?.0
+                if let Expr::Path { namespace, name } = &callee.value {
+                    if self.enums.iter().any(|d| {
+                        d.fields.is_none() && !d.resource && d.generic_origin == Some(*namespace)
+                    }) {
+                        None
+                    } else {
+                        Some(self.enum_variant(namespace, name.value, callee.span)?.0)
+                    }
                 } else {
-                    self.signature(callee)?.result
-                })
+                    Some(self.signature(callee)?.result)
+                }
             }
             Expr::Try(operand) => Some(self.try_info(operand)?.3),
             Expr::Member { value, name } => {
@@ -1638,7 +1690,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 self.load(b.index, b.ty);
             }
             Expr::StructLiteral { name, fields } => {
-                let product = self.product(name)?;
+                let product = self.product_context(name, Some(ty))?;
                 require_type(node.span, ty, product)?;
                 let ScalarType::Product { id, fields: count } = product else {
                     unreachable!()
@@ -1750,7 +1802,8 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 self.push(I::I64And);
             }
             Expr::Path { namespace, name } => {
-                let (_, tag, payload) = self.enum_variant(namespace, name.value, node.span)?;
+                let (_, tag, payload) =
+                    self.enum_variant_context(namespace, name.value, node.span, Some(ty))?;
                 if payload != ScalarType::Unit {
                     return fail(node.span, "variant requires payload");
                 }
@@ -1795,7 +1848,8 @@ impl<'src, 'sig> Body<'src, 'sig> {
             }
             Expr::Call { callee, arguments } => {
                 if let Expr::Path { namespace, name } = &callee.value {
-                    let (_, tag, payload) = self.enum_variant(namespace, name.value, node.span)?;
+                    let (_, tag, payload) =
+                        self.enum_variant_context(namespace, name.value, node.span, Some(ty))?;
                     if arguments.len() != usize::from(payload != ScalarType::Unit) {
                         return fail(node.span, "incorrect enum constructor payload count");
                     }
@@ -2769,10 +2823,11 @@ impl<'src, 'sig> Body<'src, 'sig> {
                     let last = ordinal + 1 == arms.len();
                     self.scopes = entry.clone();
                     let arm = &arm.value;
-                    let (arm_ty, tag, payload) = self.enum_variant(
+                    let (arm_ty, tag, payload) = self.enum_variant_context(
                         arm.enum_name.value,
                         arm.variant.value,
                         arm.variant.span,
+                        Some(ty),
                     )?;
                     require_type(arm.variant.span, arm_ty, ty)?;
                     if seen[tag] {
@@ -3313,6 +3368,7 @@ fn collect_nominal_layouts<'src>(module: &crate::Module<'src>) -> CResult<Vec<En
             }
             enums.push(EnumDef {
                 name: r.name.value,
+                generic_origin: None,
                 variants: vec![],
                 try_tags: None,
                 noncopy: true,
@@ -3379,6 +3435,7 @@ fn collect_nominal_layouts<'src>(module: &crate::Module<'src>) -> CResult<Vec<En
             }
             enums.push(EnumDef {
                 name: st.name.value,
+                generic_origin: st.generic_origin,
                 variants: vec![],
                 try_tags: None,
                 noncopy,
@@ -3513,6 +3570,7 @@ fn collect_nominal_layouts<'src>(module: &crate::Module<'src>) -> CResult<Vec<En
             // in-flight operand and outstanding loan before that return.
             enums.push(EnumDef {
                 name: e.name.value,
+                generic_origin: e.generic_origin,
                 variants,
                 try_tags,
                 noncopy,
@@ -5761,6 +5819,7 @@ mod task_obligation_tests {
     fn task_obligation_roots_are_distinct_from_pool_and_pure_noncopies() {
         let resource = |name| EnumDef {
             name,
+            generic_origin: None,
             variants: vec![],
             try_tags: None,
             noncopy: true,
@@ -5771,6 +5830,7 @@ mod task_obligation_tests {
         };
         let sum = |name, payload| EnumDef {
             name,
+            generic_origin: None,
             variants: vec![("Held", payload), ("Empty", ScalarType::Unit)],
             try_tags: None,
             noncopy: true,

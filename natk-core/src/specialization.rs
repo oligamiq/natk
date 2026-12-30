@@ -27,7 +27,6 @@ struct Context<'a> {
     module: &'a Module<'a>,
     names: &'a [OnceCell<String>],
     keys: Vec<Key<'a>>,
-    result: Option<&'a str>,
 }
 type Substitutions<'a> = [(&'a str, &'a str)];
 
@@ -35,13 +34,6 @@ fn substitute<'a>(name: &'a str, env: &Substitutions<'a>) -> &'a str {
     env.iter()
         .find_map(|(n, t)| (*n == name).then_some(*t))
         .unwrap_or(name)
-}
-fn named_type<'a>(ty: &Spanned<Type<'a>>) -> Option<&'a str> {
-    if let Type::Named(n) = ty.value {
-        Some(n)
-    } else {
-        None
-    }
 }
 fn template_info<'m, 'a>(item: &'m Item<'a>) -> Option<(&'a str, &'m [Spanned<&'a str>])> {
     match item {
@@ -160,39 +152,6 @@ impl<'a> Context<'a> {
             .get_or_init(|| format!("$generic:{id}:{name}"))
             .as_str())
     }
-    // A contextual nominal constructor resolves only to its declaration's
-    // exact concrete instance, never to a structurally equivalent type.
-    fn expr_expected(
-        &mut self,
-        e: &mut Spanned<Expr<'a>>,
-        env: &Substitutions<'a>,
-        expected: Option<&'a str>,
-    ) -> ResultT<()> {
-        match &mut e.value {
-            Expr::StructLiteral { name, .. } if self.template(name.value, true).is_some() => {
-                let Some(target) = expected else {
-                    return Err(error(
-                        name.span,
-                        "generic nominal constructor needs concrete context",
-                    ));
-                };
-                let matching=self.keys.iter().enumerate().any(|(i,k)|{
-                    matches!(&self.module.items[k.template].value,Item::Struct(st) if st.name.value==name.value)
-                    && self.names[i].get().is_some_and(|n|n==target)
-                });
-                if !matching {
-                    return Err(error(
-                        name.span,
-                        "generic constructor does not match concrete context",
-                    ));
-                }
-                name.value = target;
-            }
-            Expr::Group(inner) => return self.expr_expected(inner, env, expected),
-            _ => {}
-        }
-        self.expr(e, env)
-    }
     fn function(&mut self, f: &mut Function<'a>, env: &Substitutions<'a>) -> ResultT<()> {
         for p in &mut f.parameters {
             self.lower_type(&mut p.value.ty, env)?;
@@ -200,16 +159,7 @@ impl<'a> Context<'a> {
         if let Some(ty) = &mut f.result {
             self.lower_type(ty, env)?;
         }
-        let previous = self.result;
-        self.result = f.result.as_ref().and_then(named_type);
-        for stmt in &mut f.body.value.statements {
-            self.stmt(&mut stmt.value, env)?;
-        }
-        if let Some(tail) = &mut f.body.value.tail {
-            self.expr_expected(tail, env, self.result)?;
-        }
-        self.result = previous;
-        Ok(())
+        self.block(&mut f.body.value, env)
     }
     fn declaration(&mut self, item: &mut Item<'a>, env: &Substitutions<'a>) -> ResultT<()> {
         match item {
@@ -255,14 +205,14 @@ impl<'a> Context<'a> {
                 if let Some(ty) = ty {
                     self.lower_type(ty, env)?;
                 }
-                self.expr_expected(value, env, ty.as_ref().and_then(named_type))?;
+                self.expr(value, env)?;
             }
             Statement::Assign { target, value } => {
                 self.expr(target, env)?;
                 self.expr(value, env)?;
             }
             Statement::Expr(e) => self.expr(e, env)?,
-            Statement::Return(Some(e)) => self.expr_expected(e, env, self.result)?,
+            Statement::Return(Some(e)) => self.expr(e, env)?,
             Statement::While { condition, body } => {
                 self.expr(condition, env)?;
                 self.block(&mut body.value, env)?;
@@ -430,7 +380,6 @@ pub(crate) fn with_functions<R>(
         module,
         names: &names,
         keys: Vec::new(),
-        result: None,
     };
     let mut concrete = Module {
         items: Vec::with_capacity(module.items.len()),
@@ -464,10 +413,12 @@ pub(crate) fn with_functions<R>(
                 f.type_parameters.clear();
             }
             Item::Struct(st) => {
+                st.generic_origin = Some(st.name.value);
                 st.name.value = name;
                 st.type_parameters.clear();
             }
             Item::Enum(e) => {
+                e.generic_origin = Some(e.name.value);
                 e.name.value = name;
                 e.type_parameters.clear();
             }
