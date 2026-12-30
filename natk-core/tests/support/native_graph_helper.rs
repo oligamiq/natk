@@ -44,7 +44,14 @@ pub fn run(source: &str, paths: &[&str]) -> (Value, Option<Vec<u8>>) {
 }
 
 pub fn run_with_modules(source: &str, entries: &[SourceModule<'_>]) -> (Value, Option<Vec<u8>>) {
-    let mut request = format!("\n{}\n{}\n@\n", source.len(), source);
+    run_with_modules_profile(source, entries, "")
+}
+pub fn run_with_modules_profile(
+    source: &str,
+    entries: &[SourceModule<'_>],
+    root_marker: &str,
+) -> (Value, Option<Vec<u8>>) {
+    let mut request = format!("{root_marker}\n{}\n{}\n@\n", source.len(), source);
     for m in entries {
         request.push_str(&format!(
             "{}\n{}\n{}\n@\n",

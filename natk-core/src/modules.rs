@@ -300,6 +300,7 @@ pub(crate) fn with_linked_root<'src, R>(
                 Item::Function(f) => f.type_parameters.iter().map(|p| p.value).collect(),
                 Item::Struct(s) => s.type_parameters.iter().map(|p| p.value).collect(),
                 Item::Enum(e) => e.type_parameters.iter().map(|p| p.value).collect(),
+                Item::Resource(r) => r.type_parameters.iter().map(|p| p.value).collect(),
                 _ => HashSet::new(),
             };
             match &mut item.value {

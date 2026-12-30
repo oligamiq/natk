@@ -117,7 +117,7 @@ fn metadata_oracle(source: &str) -> u64 {
                 (r.name.span.start, r.name.span.end),
                 (0, 0),
                 0,
-                usize::from(r.public),
+                usize::from(r.public) + 8 * usize::from(!r.type_parameters.is_empty()),
             ),
             Item::Host(h) => {
                 let open = delim(h.name.span.end, "(");
@@ -164,6 +164,7 @@ fn structural_oracle(source: &str) -> u64 {
     use syntax_oracle::{attrs, block, make, stmt, ty};
     let mut hash = 0u64;
     let mut at = 0;
+    let tokens = lex(source).unwrap();
     for entry in parse(source).unwrap().items {
         let p = entry.span;
         let empty_attrs = make(40, (at..at).into(), 0, 0, 0, 0);
@@ -186,7 +187,49 @@ fn structural_oracle(source: &str) -> u64 {
                     alias,
                 )
             }
-            Item::Resource(r) => make(62, p, 0, u64::from(r.public), module_span(r.name.span), 0),
+            Item::Resource(r) => {
+                let mut generic_hash = 0;
+                if !r.type_parameters.is_empty() {
+                    let first = tokens
+                        .iter()
+                        .find(|t| {
+                            t.span.start >= r.name.span.end
+                                && t.span.end <= p.end
+                                && matches!(t.value, Token::Symbol("<"))
+                        })
+                        .unwrap()
+                        .span;
+                    let last = tokens
+                        .iter()
+                        .find(|t| {
+                            t.span.start >= first.end
+                                && t.span.end <= p.end
+                                && matches!(t.value, Token::Symbol(">"))
+                        })
+                        .unwrap()
+                        .span;
+                    let digest = r
+                        .type_parameters
+                        .iter()
+                        .fold(0, |h, t| roll(h, module_span(t.span)));
+                    generic_hash = make(
+                        26,
+                        (first.start..last.end).into(),
+                        r.type_parameters.len() as u64,
+                        0,
+                        digest,
+                        0,
+                    );
+                }
+                make(
+                    62,
+                    p,
+                    0,
+                    u64::from(r.public) + 8 * u64::from(!r.type_parameters.is_empty()),
+                    module_span(r.name.span),
+                    generic_hash,
+                )
+            }
             Item::Function(f) => {
                 let params = f.parameters.iter().fold(0u64, |h, a| {
                     roll(h, roll(module_span(a.value.name.span), ty(&a.value.ty)))
@@ -295,6 +338,7 @@ fn module_items_match_stage0_kind_exact_ranges_and_counts() {
     // leading trivia
     use bootstrap::syntax::SyntaxNode as Node;
     pub resource Input;
+    pub resource Handle<T, U>;
     #[host(input)] pub extern async fn read(s:&mut Input,offset:u64,)->u64;
     #[copy] pub struct 構造 { pub a:u64, b:frozen Value, }
     pub enum Option {Some(Value), None,}
@@ -324,6 +368,7 @@ fn module_parser_accepts_actual_bootstrap_files_and_rejects_malformed() {
         include_str!("../../bootstrap/module_parser.nk"),
         include_str!("../../examples/codes/bootstrap-module-file.nk"),
         "fn foo(x:u64)->u64 {x+1}",
+        "pub resource Handle<T, U,>; resource Different<B>;",
         "#[copy] struct Empty{} enum E{} extern fn f();",
         "enum Ends{Empty,NonEmpty{head:u64,tail:bool,}} fn make()->Ends{return Ends::NonEmpty{tail:true,head:42};}",
     ] {

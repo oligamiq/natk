@@ -152,7 +152,7 @@ fn applied_type_depth(s:&Input,b:&Block,scope:u64,n:SyntaxNode,owner:u64,depth:u
     else if n.count==0{return 0;}
     let mut id:u64=16;let end_id:u64=rows(&b)+16;
     while id<end_id{
-        if (n.kind==23&&(type_kind(&b,id)==3||type_kind(&b,id)==4)&&(cell(&b,id,7)&16)!=0&&cell(&b,id,4)==template)||(n.kind==24&&is_tuple(&b,id)&&member_count(&b,id)==n.count){
+        if (n.kind==23&&type_kind(&b,id)>=2&&(cell(&b,id,7)&16)!=0&&cell(&b,id,4)==template)||(n.kind==24&&is_tuple(&b,id)&&member_count(&b,id)==n.count){
             let mut at:u64=n.body_start;let mut ord:u64=0;let mut matches:bool=true;
             while ord<n.count{
                 match type_parse(&s,at,n.end){
@@ -404,11 +404,18 @@ fn valid_generic_parameters(s:&Input,g:SyntaxNode)->bool{
 fn aggregate(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode,decl:u64)->LayoutResult{
     if type_lookup(&s,&b,scope,n.name_start,n.name_end)!=0||generic_template(&b,&s,scope,n.name_start,n.name_end)!=0{return bad(3,n.name_start,n.name_end);}
     if (n.aux&8)!=0{
-        if n.kind!=65&&n.kind!=64{return bad(7,n.start,n.end);}
+        if n.kind!=65&&n.kind!=64&&n.kind!=62{return bad(7,n.start,n.end);}
         match generic_parameters(&s,n.name_end,n.end){
             Parsed::Ok(g)=>{if !valid_generic_parameters(&s,g){return bad(7,g.start,g.end);}if !append(&mut b,7,scope,n.name_start,n.name_end,decl,0,g.count,n.aux&1,n.start,n.end){return bad(11,n.start,n.end);}return ok(rows(&b)+15);},
             Parsed::Err(e)=>{return bad(1,e.start,e.end);},
         }
+    }
+    if n.kind==62{
+        // A concrete opaque resource has one owner lane, no members and
+        // no constructor, regardless of its nominal argument's layout.
+        let id:u64=rows(&b)+16;
+        if !append(&mut b,2,scope,n.name_start,n.name_end,decl,1,0,1|((n.aux&1)*2),n.start,n.end){return bad(11,n.start,n.end);}
+        return ok(id);
     }
     if n.count==0{return bad(5,n.start,n.end);}
     // Reserve the exact symbol/header before resolving any enum member.
@@ -536,7 +543,7 @@ fn instantiate_type_depth(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode,owner:u64
     }
     let found:u64=applied_type_depth(&s,&b,scope,n,owner,depth);if found!=0{return ok(found);}
     let mut candidates:u64=0;let mut row:u64=16;let end_row:u64=rows(&b)+16;
-    while row<end_row{if ((type_kind(&b,row)==3||type_kind(&b,row)==4)&&(cell(&b,row,7)&16)!=0)||is_tuple(&b,row){candidates=candidates+1;}row=row+1;}
+    while row<end_row{if (type_kind(&b,row)>=2&&(cell(&b,row,7)&16)!=0)||is_tuple(&b,row){candidates=candidates+1;}row=row+1;}
     if candidates>=256{return bad(7,n.start,n.end);}
     if n.kind==24{
         let id:u64=rows(&b)+16;
@@ -553,10 +560,11 @@ fn instantiate_type_depth(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode,owner:u64
     let ds:u64=cell(&b,template,10);let de:u64=cell(&b,template,11);
     match item(&s,ds,de){
         Parsed::Ok(st)=>{
-            let sc:u64=cell(&b,template,1);let mut kind:u64=4;let lanes:u64=0;
+            let sc:u64=cell(&b,template,1);let mut kind:u64=4;let mut lanes:u64=0;
             let mut flags:u64=(st.aux&1)*2+16;
-            if st.count==0{return bad(7,ds,de);}
-            if st.kind==65{let attr:u64=product_attribute(&s,st);if attr==0||st.count>16{return bad(7,ds,de);}kind=3;if attr==2{flags=flags|1;}}
+            if st.kind==62{kind=2;lanes=1;flags=flags|1;if st.count!=0{return bad(7,ds,de);}}
+            else if st.count==0{return bad(7,ds,de);}
+            else if st.kind==65{let attr:u64=product_attribute(&s,st);if attr==0||st.count>16{return bad(7,ds,de);}kind=3;if attr==2{flags=flags|1;}}
             else if st.kind!=64{return bad(7,ds,de);}
             let id:u64=rows(&b)+16;
             if !append(&mut b,kind,sc,st.name_start,st.name_end,template,lanes,st.count,flags,ds,de){return bad(11,ds,de);}
@@ -722,13 +730,8 @@ fn pass(s:&Input,b:&mut Block,scope:u64,start:u64,end:u64,kind:u64)->LayoutResul
         match item(&s,at,end){
             Parsed::Ok(n)=>{
                 if n.kind==kind{
-                    if kind==62{
-                        if type_lookup(&s,&b,scope,n.name_start,n.name_end)!=0{return bad(3,n.name_start,n.name_end);}
-                        if !append(&mut b,2,scope,n.name_start,n.name_end,0,1,0,1+n.aux*2,n.start,n.end){return bad(11,n.start,n.end);}
-                    }else{
-                        let result:LayoutResult=aggregate(&s,&mut b,scope,n,0);
-                        if result.code!=0{return result;}
-                    }
+                    let result:LayoutResult=aggregate(&s,&mut b,scope,n,0);
+                    if result.code!=0{return result;}
                 }
                 if n.end<=at{return bad(1,at,at);}
                 at=n.end;
@@ -762,21 +765,13 @@ fn resolved_pass(s:&Input,symbols:&Block,b:&mut Block,kind:u64)->LayoutResult{
             let scope:u64=symbol_field(&symbols,i,1);
             let st:u64=symbol_field(&symbols,i,4);
             let en:u64=symbol_field(&symbols,i,5);
-            if kind==62{
-                let ns:u64=symbol_field(&symbols,i,2);
-                let ne:u64=symbol_field(&symbols,i,3);
-                let flags:u64=symbol_field(&symbols,i,7);
-                if type_lookup(&s,&b,scope,ns,ne)!=0{return bad(3,ns,ne);}
-                if !append(&mut b,2,scope,ns,ne,i+1,1,0,1+flags*2,st,en){return bad(11,st,en);}
-            }else{
-                match item(&s,st,en){
-                    Parsed::Ok(node)=>{
-                        if node.kind!=kind||node.end!=en{return bad(1,st,en);}
-                        let r:LayoutResult=aggregate(&s,&mut b,scope,node,i+1);
-                        if r.code!=0{return r;}
-                    },
-                    Parsed::Err(e)=>{return bad(1,e.start,e.end);},
-                }
+            match item(&s,st,en){
+                Parsed::Ok(node)=>{
+                    if node.kind!=kind||node.end!=en{return bad(1,st,en);}
+                    let r:LayoutResult=aggregate(&s,&mut b,scope,node,i+1);
+                    if r.code!=0{return r;}
+                },
+                Parsed::Err(e)=>{return bad(1,e.start,e.end);},
             }
         }
         i=i+1;

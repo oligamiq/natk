@@ -28,6 +28,8 @@ pub enum Item<'src> {
 pub struct ResourceDecl<'src> {
     pub public: bool,
     pub name: Spanned<&'src str>,
+    /// Type arguments distinguish opaque owner identities, not guest lanes.
+    pub type_parameters: Vec<Spanned<&'src str>>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostDecl<'src> {

@@ -337,3 +337,27 @@ fn nominal_match_expression_named_bindings_are_scoped_and_rename_keeps_field() {
         natk_core::Value::U64(42)
     );
 }
+
+#[test]
+fn generic_opaque_resource_parameter_and_nominal_reference_have_distinct_symbols() {
+    let source = "resource Handle<T>;fn pass(h:Handle<u64>)->Handle<u64>{return h;}fn main()->u64{return 42;}";
+    let snapshot = Snapshot::new(source);
+    assert!(
+        snapshot.diagnostics.is_empty(),
+        "{:?}",
+        snapshot.diagnostics
+    );
+    let declaration = source.find("Handle<T>").unwrap();
+    let parameter = declaration + "Handle<".len();
+    let usage = source.find("Handle<u64>").unwrap();
+    let id = snapshot
+        .symbol_at(parameter)
+        .expect("generic parameter symbol");
+    assert_eq!(snapshot.symbols[id].name.start, parameter);
+    assert_eq!(
+        snapshot
+            .symbol_at(usage)
+            .map(|id| snapshot.symbols[id].name.start),
+        Some(declaration)
+    );
+}

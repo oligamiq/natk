@@ -42,6 +42,7 @@ fn template_info<'m, 'a>(item: &'m Item<'a>) -> Option<(&'a str, &'m [Spanned<&'
         Item::Function(f) => Some((f.name.value, &f.type_parameters)),
         Item::Struct(st) => Some((st.name.value, &st.type_parameters)),
         Item::Enum(e) => Some((e.name.value, &e.type_parameters)),
+        Item::Resource(r) => Some((r.name.value, &r.type_parameters)),
         _ => None,
     }
 }
@@ -53,7 +54,7 @@ impl<'a> Context<'a> {
             .filter(|k| {
                 matches!(
                     self.module.items[k.template].value,
-                    Item::Struct(_) | Item::Enum(_)
+                    Item::Struct(_) | Item::Enum(_) | Item::Resource(_)
                 )
             })
             .count()
@@ -67,13 +68,14 @@ impl<'a> Context<'a> {
             Item::Function(f) if !nominal => f.name.value == name && !f.type_parameters.is_empty(),
             Item::Struct(st) if nominal => st.name.value == name && !st.type_parameters.is_empty(),
             Item::Enum(e) if nominal => e.name.value == name && !e.type_parameters.is_empty(),
+            Item::Resource(r) if nominal => r.name.value == name && !r.type_parameters.is_empty(),
             _ => false,
         })
     }
     fn known_concrete_type(&self, name: &str) -> bool {
         matches!(name, "u64" | "bool" | "str16" | "$unit")
             || self.module.items.iter().any(|item| match &item.value {
-                Item::Resource(r) => r.name.value == name,
+                Item::Resource(r) => r.name.value == name && r.type_parameters.is_empty(),
                 Item::Struct(s) => s.name.value == name && s.type_parameters.is_empty(),
                 Item::Enum(e) => e.name.value == name && e.type_parameters.is_empty(),
                 _ => false,
@@ -85,7 +87,7 @@ impl<'a> Context<'a> {
             || self.keys.iter().enumerate().any(|(i, k)| {
                 matches!(
                     self.module.items[k.template].value,
-                    Item::Struct(_) | Item::Enum(_)
+                    Item::Struct(_) | Item::Enum(_) | Item::Resource(_)
                 ) && self.names[i].get().is_some_and(|n| n == name)
             })
     }
@@ -560,6 +562,12 @@ pub(crate) fn with_functions<R>(
                 e.generic_origin = Some(e.name.value);
                 e.name.value = name;
                 e.type_parameters.clear();
+            }
+            Item::Resource(r) => {
+                // Exact concrete opaque key, independent of its argument's
+                // unfinished payload layout. No allocation or constructor.
+                r.name.value = name;
+                r.type_parameters.clear();
             }
             _ => return Err(error(item.span, "invalid template registry")),
         }

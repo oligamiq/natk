@@ -55,6 +55,7 @@ use std::io::input::length;
 use bootstrap::layout::LayoutResult;
 use bootstrap::layout::collect_layouts;
 use bootstrap::layout::type_lookup;
+use bootstrap::layout::generic_template;
 use bootstrap::layout::type_kind;
 use bootstrap::layout::type_lanes;
 use bootstrap::layout::lane_type;
@@ -349,4 +350,31 @@ fn attribute_argument_spelling_matches_stage0() {
         compile(source).unwrap();
         assert_eq!(run(source, ""), 0, "{source}");
     }
+}
+
+#[test]
+fn direct_layout_headers_keep_opaque_resource_template_and_instance_distinct() {
+    let source = "resource Handle<T>; #[noncopy] struct Node{value:u64,next:Handle<Node>}";
+    let h = source.find("Handle").unwrap();
+    let n = source.find("Node").unwrap();
+    let next = source.find("next").unwrap();
+    let inspect = format!(
+        r#"
+let h:u64=type_lookup(&input,&table,0,{h},{});
+let template:u64=generic_template(&table,&input,0,{h},{});
+let node:u64=type_lookup(&input,&table,0,{n},{});
+if h!=0||template==0||node==0||type_lanes(&table,node)!=2||!type_noncopy(&table,node){{return 91;}}
+let member:u64=member_lookup(&input,&table,node,{next},{});
+let handle:u64=member_type(&table,member);
+if handle==0||handle==template||type_kind(&table,handle)!=2||type_lanes(&table,handle)!=1||!type_noncopy(&table,handle)||member_count(&table,handle)!=0{{return 92;}}
+return 42;
+"#,
+        h + 6,
+        h + 6,
+        n + 4,
+        next + 4
+    );
+    assert_eq!(run(source, &inspect), 42);
+    assert_eq!(run("resource Handle<T>;resource Handle;", ""), 3);
+    assert_eq!(run("resource Handle;resource Handle<T>;", ""), 3);
 }

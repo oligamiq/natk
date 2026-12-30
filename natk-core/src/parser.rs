@@ -573,11 +573,13 @@ where
         .or_not()
         .then_ignore(kw("resource"))
         .then(ident)
+        .then(type_parameters.clone())
         .then_ignore(sym(";"))
-        .map_with(|(public, name), e| Spanned {
+        .map_with(|((public, name), type_parameters), e| Spanned {
             value: Item::Resource(ResourceDecl {
                 public: public.is_some(),
                 name,
+                type_parameters,
             }),
             span: e.span(),
         });

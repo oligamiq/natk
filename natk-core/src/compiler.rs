@@ -5325,6 +5325,7 @@ fn compile_module(
             Item::Function(f) => !f.type_parameters.is_empty(),
             Item::Struct(s) => !s.type_parameters.is_empty(),
             Item::Enum(e) => !e.type_parameters.is_empty(),
+            Item::Resource(r) => !r.type_parameters.is_empty(),
             _ => false,
         };
         if has_parameters {

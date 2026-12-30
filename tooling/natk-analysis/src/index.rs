@@ -368,6 +368,12 @@ impl<'a> Index<'a> {
                         this.ty(t)
                     }
                 }
+                Item::Resource(r) => {
+                    this.parent = this.globals.get(r.name.value).copied();
+                    this.begin_type_parameters(&r.type_parameters, item.span);
+                    this.end_type_parameters();
+                    this.parent = None;
+                }
                 Item::Struct(s) => {
                     this.parent = this.globals.get(s.name.value).copied();
                     this.begin_type_parameters(&s.type_parameters, item.span);

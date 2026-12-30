@@ -205,3 +205,17 @@ fn nominal_match_expression_format_preserves_execution_and_early_return() {
     }
     assert_eq!(format(&output, 4, false).as_deref(), Some(output.as_str()));
 }
+
+#[test]
+fn generic_opaque_resource_declarations_preserve_type_keys_and_execution() {
+    use natk_core::{Value, compile, execute};
+    let source = "resource Handle<T,U>;fn pass(h:Handle<u64,bool>)->Handle<u64,bool>{return h;}fn main()->u64{return 42;}";
+    let output = format(source, 4, false).expect("generic resource must format");
+    for candidate in [source, output.as_str()] {
+        assert_eq!(
+            execute(&compile(candidate).unwrap(), 100_000).unwrap(),
+            Value::U64(42)
+        );
+    }
+    assert_eq!(format(&output, 4, false).as_deref(), Some(output.as_str()));
+}

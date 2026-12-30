@@ -112,7 +112,12 @@ macro_rules! product {
     };
 }
 product!(Module, items);
-product!(ResourceDecl, name);
+impl Visit for ResourceDecl<'_> {
+    fn visit(&mut self, ctx: &mut Context<'_, '_>) -> Result<()> {
+        ctx.angle_list(self.name.span, &self.type_parameters)?;
+        visit_fields!(self.name, self.type_parameters; ctx)
+    }
+}
 product!(HostDecl, attributes, name, parameters, result);
 product!(ImportDecl, path, alias);
 product!(Field, name, ty);
