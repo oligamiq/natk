@@ -2,11 +2,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import {pathToFileURL} from 'node:url';
 import { createHash } from 'node:crypto';
 import { frame, locate, decodeStatus } from '../bundle.mjs';
 import { createBacking } from '../host.mjs';
 import { validatePure, executePure } from '../wasm.mjs';
-import { compileSource } from '../compile.mjs';
+const dist=process.env.NATK_DIST;
+const packageProof=dist?JSON.parse(await fs.readFile(path.join(dist,'compiler-proof.json'),'utf8')):null;
+const {compileSource,COMPILER_SHA256,COMPILER_SIZE,COMPILER_REVISION}=dist
+ ? await import(pathToFileURL(path.resolve(dist,'compile.mjs')).href)
+ : await import('../compile.mjs');
 const evidence=process.env.NATK_EVIDENCE;
 const fixture=async name=>new Uint8Array(await fs.readFile(path.join(evidence,'samples',name)));
 const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
@@ -62,7 +67,13 @@ test('publication capacity, returned ownership and diagnostics validation',()=>{
 });
 test('actual compiler emits byte-identical golden, warnings and rejects invalid',async()=>{
  const compiler=new Uint8Array(await fs.readFile(path.join(evidence,'stage1.wasm')));
- assert.equal(sha(compiler),'8034d4f37f2d674ffd5117f07300104ab6c9b9ce85bae9f56cafdc1149e3e322');
+ assert.equal(sha(compiler),COMPILER_SHA256);assert.equal(compiler.length,COMPILER_SIZE);
+ if(packageProof){
+  assert.equal(COMPILER_SHA256,packageProof.sha256);assert.equal(COMPILER_REVISION,packageProof.revision);
+  assert.equal(COMPILER_SIZE,packageProof.size);assert.deepEqual(packageProof.fixed_point_stages,[1,2,3]);
+  assert.equal(sha(await fixture('arith.stage1.wasm')),packageProof.native_sample_sha256.arith);
+  assert.equal(sha(await fixture('expect_warning.stage1.wasm')),packageProof.native_sample_sha256.expect_warning);
+ }else assert.equal(COMPILER_SHA256,'8034d4f37f2d674ffd5117f07300104ab6c9b9ce85bae9f56cafdc1149e3e322');
  const a=await compileSource(compiler,'use arithmetic::square; fn main()->u64 {let mut n:u64=4;while n<8{n=n+1;}return square(n)+2;}',[{path:'arithmetic',source:'pub fn square(n:u64)->u64{return n*n;}'}]);
  assert.equal(a.status,0n);assert.deepEqual(a.wasm,await fixture('arith.stage1.wasm'));assert.equal(await executePure(a.wasm),'66');
  const bad=await compileSource(compiler,'fn main()->u64{return false;}');assert.equal(bad.status,4398046530861n);assert.equal(bad.wasm,null);
@@ -97,6 +108,13 @@ test('pinned native selfhost does not claim stdout support',async()=>{
  const files=[['core::result','library/core/result.nk'],['std::io','library/std/io/mod.nk'],['std::io::stdio','library/std/io/stdio.nk'],['std::io::writer','library/std/io/writer.nk'],['std::io::error','library/std/io/error.nk'],['std::io::buffer','library/std/io/buffer.nk']];
  const modules=await Promise.all(files.map(async([path,f])=>({path,source:await fs.readFile(new URL(f,root),'utf8')})));
  const r=await compileSource(compiler,await fs.readFile(new URL('examples/codes/hello-world.nk',root),'utf8'),modules);
- assert.equal(r.status,206158431682699n);assert.equal(r.wasm,null);
- assert.equal(r.error.code,139);assert.equal(r.error.location.path,'std::io::error');
+ if(packageProof){
+  // Current compiler can improve; the Playground pure host must never gain
+  // implicit I/O. No claim that today's failure has the historic error code.
+  if(r.status!==0n)assert.equal(r.wasm,null);
+  else await assert.rejects(validatePure(r.wasm),/import|pure execution denies/);
+ }else{
+  assert.equal(r.status,206158431682699n);assert.equal(r.wasm,null);
+  assert.equal(r.error.code,139);assert.equal(r.error.location.path,'std::io::error');
+ }
 });

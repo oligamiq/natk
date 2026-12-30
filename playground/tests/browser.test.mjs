@@ -8,6 +8,8 @@ import {fileURLToPath} from 'node:url';
 import {createHash} from 'node:crypto';
 const dir=path.dirname(fileURLToPath(import.meta.url));
 const dist=path.resolve(process.argv[2]||path.join(dir,'../dist'));
+let proof=null;
+try{proof=JSON.parse(await fs.readFile(path.join(dist,'compiler-proof.json'),'utf8'));}catch(e){if(e.code!=='ENOENT')throw e;}
 const wait=(ms)=>new Promise(r=>setTimeout(r,ms));
 let server,chrome,ws,profile;
 async function until(fn,timeout=10000){
@@ -162,7 +164,7 @@ fn main() -> u64 {
  await ev('document.querySelector(".module-name").value="arithmetic";document.querySelector(".module-source").value="pub fn square(n:u64)->u64{return n*n;}";true');
  await click('run');await waitState('done');assert.equal(await output(),'66');
  const a=Buffer.from(await ev('(async()=>Array.from(new Uint8Array(await (await fetch(document.querySelector("#download-link").href)).arrayBuffer())))()'));
- assert.equal(createHash('sha256').update(a).digest('hex'),'cf6593d4970bc769ee35dbc9bd1794ec82aa39f4d7a90d50072f417ceb38d5b2');
+ assert.equal(createHash('sha256').update(a).digest('hex'),proof?proof.native_sample_sha256.arith:'cf6593d4970bc769ee35dbc9bd1794ec82aa39f4d7a90d50072f417ceb38d5b2');
  console.log('Chrome module edit: exact native golden artifact and result 66');
  if(process.env.NATK_SCREENSHOT_DIR){
   const shot=await cdp('Page.captureScreenshot',{format:'png',captureBeyondViewport:true});
@@ -185,5 +187,7 @@ fn main() -> u64 {
  ws?.close();
  async function stop(p){if(!p||p.exitCode!==null)return;p.kill('SIGTERM');await Promise.race([new Promise(r=>p.once('exit',r)),wait(1500)]);if(p.exitCode===null)p.kill('SIGKILL');}
  await stop(chrome);await stop(server);
- if(profile)await fs.rm(profile,{recursive:true,force:true});
+ // Chromium may briefly flush child-process profile files after its main
+ // process closes. Retry bounded cleanup rather than failing a valid test.
+ if(profile)await fs.rm(profile,{recursive:true,force:true,maxRetries:10,retryDelay:100});
 }

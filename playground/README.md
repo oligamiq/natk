@@ -33,6 +33,14 @@ Package from the repository using an existing verified artifact:
 python3 playground/package.py --compiler /path/to/verified/stage1.wasm --dist /path/to/new-dist --zip /path/to/NatkPlayground.zip
 python3 playground/serve.py --root /path/to/new-dist
 ```
+For automated updates, [Peripheral tool CI](../ci/README.md) builds the actual compiler
+from the current tracked source, checks its three-generation fixed point and
+native samples, then packages with `--verified-evidence DIRECTORY`. The packaged
+`compile.mjs` pins that exact compiler hash/revision, and CI tests the real
+browser before publishing a per-commit prerelease. The legacy `--compiler`
+mode above still refuses any bytes other than the historical pinned artifact.
+Live Cloudflare Pages deployment is separate and opt-in.
+
 The pinned compiler can be reproduced from its exact source revision using
 `tools/verify_bootstrap.sh NEW_OUTPUT_DIRECTORY`, which is not needed to package
 an already verified artifact. This app does not change that compiler.

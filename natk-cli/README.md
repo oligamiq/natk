@@ -13,6 +13,11 @@ natk build hello.nk
 natk build hello.nk --target wasi-p3 -o command.wasm
 ```
 
+Precompiled native CLI and LSP binaries for Linux x86-64 and Windows x86-64
+are built together by [Peripheral tool CI](../ci/README.md) and published as
+commit-specific prereleases after verification. Extract the archive and put
+both executables on the appropriate project machine PATH.
+
 Use `natk -h`, `natk help`, or `natk run --help` for command and option
 reference, and `natk --version` for the CLI package version.
 

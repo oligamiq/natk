@@ -16,4 +16,6 @@ HTML はこのソースコピーの `target/tutorial-book/` に生成されま�
 
 `tools/check-examples.sh` は `run` 実行ファイルを指定して、教材と既存の代表例・期待エラー・標準 WASI の出力を検証します。`wasm-tools` と `wasmtime` が必要です。本書の説明する範囲外の実装を保証するものではありません。
 
+[Peripheral tool CI](../ci/README.md) は main の関連変更に対し、現行コミットの独立コピーで教材実行試験と mdBook HTML 生成を行い、コミットSHA付きの成果物を公開します。HTML の `CI-SNAPSHOT.txt` は実際に検証したソースの版を示します。以下の初版固定基準を置き換えたという意味ではありません。
+
 補助スクリプトの既定は固定 compiler baseline `10caf9b8e696acbdbd987cbdd03da8334e86e01b` であり、コミット済み `book/` は実行元 checkout の HEAD から独立して重ねます。`SNAPSHOT.txt` に解決した両 SHA を記録します。`--compiler-ref main NEW_DIRECTORY` 等は別の処理系版を選ぶ明示的 override です。その版に本書の基準検証結果を流用せず、ビルドと試験をその版で実施してください。

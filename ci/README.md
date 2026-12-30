@@ -1,0 +1,80 @@
+# Peripheral tool CI and releases
+
+The [Natk peripheral tools workflow](https://github.com/oligamiq/natk/actions/workflows/peripheral-tools.yml)
+runs on main changes affecting the compiler, tooling, standard library,
+examples, Zed, Playground, or tutorial, and by manual dispatch. Changes outside
+these paths do not trigger it. A new main push supersedes an older in-progress
+run. All outputs in a published set refer to the same full Git commit.
+
+| Artifact | Verification |
+| --- | --- |
+| Linux x86-64 and Windows x86-64 CLI + LSP ZIP | Native Rust release build and real CLI/stdio LSP tests; Linux full suites, Windows selected runtime/formatter/protocol suites |
+| Precompiled Zed ZIP | Existing Zed package and freestanding Tree-sitter ABI/reproducibility checks |
+| Playground static ZIP | Actual Stage0 builds native compiler; three identical native compiler generations; validated Wasm, native sample output, packaged browser SHA pins, Node + real Chrome integration |
+| Tutorial HTML ZIP | Current book and compiler snapshot; full executable example suite, then mdBook build |
+
+Each archive has a SHA-256 sidecar. The native and book archives also carry
+`BUILD.json` with the exact commit and file digests. The Zed manifest pins its
+grammar commit; the Playground has `compiler-proof.json` and a per-file manifest.
+Release assets use full source SHA in the filenames.
+
+Successful main runs publish an immutable prerelease tagged
+`tooling-<full-commit-sha>`. The [stable Zed release workflow](../.github/workflows/zed-release.yml)
+and existing `zed-v*` tags are unchanged; the prerelease never becomes GitHub's
+"Latest" stable release. Download the desired commit's archive from
+[Releases](https://github.com/oligamiq/natk/releases), or use the artifacts in a
+specific Actions run. A failed job does not publish a partial set. A rerun does
+not overwrite a previous release; if that commit already exists, its exact
+remote asset digests must match. Use a full rerun or manual dispatch (not a
+partial failed-jobs rerun) when rebuilding an entire artifact set.
+
+The current tutorial's edition baseline remains documented; CI independently
+tests its examples against the actual source snapshot and records both SHAs.
+The Stage0 example runner is built from the tracked snapshot made by
+`book/tools/prepare-demo-workspace.sh --compiler-ref HEAD`: this helper creates
+a teaching-only placeholder for the missing root workspace member in the
+isolated copy. It never copies or ships a user's untracked `natk/`.
+The distributed CLI and LSP come from their real separate tracked manifests.
+
+## Optional production Playground deployment
+
+Publishing a GitHub ZIP **does not** update live Cloudflare Pages. The deploy
+job is disabled by default. To enable it, an authorized operator must verify
+the existing `natk-playground` Pages project and configure this repository's
+Actions settings with:
+
+- Variable `NATK_PLAYGROUND_DEPLOY=true`.
+- Variable `CLOUDFLARE_ACCOUNT_ID`: actual account ID of that project.
+- Variable `CLOUDFLARE_PAGES_BRANCH`: verified production branch of that project.
+- Secret `CLOUDFLARE_API_TOKEN`: restricted token for Pages publication in that
+  authorized account; do not put a token in a file or a GitHub variable.
+
+The workflow first reads the API for the exact existing project and checks
+the production branch; it does not create a project or change its settings.
+Only a successfully published main artifact with validated checksum and
+matching compiler proof is eligible. The job uses the pinned Wrangler release.
+Do not enable this on arbitrary branches; do not grant access to unrelated
+Cloudflare accounts/projects.
+
+## Local non-publishing checks
+
+```sh
+actionlint .github/workflows/peripheral-tools.yml
+shellcheck ci/*.sh
+# Exact current source/commit snapshot, tracked files only:
+book/tools/prepare-demo-workspace.sh --compiler-ref HEAD /new/snapshot
+cargo build --locked --release --manifest-path /new/snapshot/source/Cargo.toml -p natk-core --example run --target-dir /new/core-target
+bash ci/build-browser-compiler.sh /new/snapshot /new/core-target/release/examples/run /new/browser-evidence
+python3 playground/package.py --compiler /new/browser-evidence/stage1.wasm --verified-evidence /new/browser-evidence --dist /new/browser-dist
+NATK_EVIDENCE=/new/browser-evidence NATK_DIST=/new/browser-dist node --test playground/tests/core.test.mjs playground/tests/syntax.test.mjs
+node playground/tests/browser.test.mjs /new/browser-dist
+```
+
+The browser artifacts require the pinned WABT JS and notices; the helper
+`ci/install-linux-tools.sh` downloads checked official tools onto an ephemeral
+Linux Actions runner. Package creation accepts a trusted fixed-point evidence
+directory only if its bundle and revision match the exact checked-out sources,
+three Wasm generations agree and validate, and the native sample Wasm validates.
+CI additionally builds those generations and verifies the independent browser
+runs before publication. Do not present a historical/pinned compiler as an
+updated compiler.

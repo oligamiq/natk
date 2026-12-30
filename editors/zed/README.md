@@ -55,6 +55,11 @@ release. Manual workflow dispatch builds a downloadable Actions artifact
 without automatically creating a release on an ordinary branch.
 Release assets are the ZIP and its SHA-256 file.
 
+[Peripheral tool CI](../../ci/README.md) also builds commit-specific
+precompiled Zed ZIPs with the current CLI/LSP and browser/book assets, after
+verification. These are prereleases; the stable `zed-v*` tag process above
+is unchanged.
+
 For local validation/build (Linux, Rust target `wasm32-wasip2`,
 `wasm-tools`, `zip`, `unzip`, and WASI SDK required):
 

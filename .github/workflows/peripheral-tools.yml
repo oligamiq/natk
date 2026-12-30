@@ -1,0 +1,269 @@
+name: Natk peripheral tools
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/peripheral-tools.yml'
+      - 'ci/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'natk-core/**'
+      - 'natk-cli/**'
+      - 'tooling/**'
+      - 'editors/zed/**'
+      - 'bootstrap/**'
+      - 'library/**'
+      - 'examples/**'
+      - 'runtime/**'
+      - 'tools/**'
+      - 'playground/**'
+      - 'book/**'
+  workflow_dispatch:
+
+# A coherent set of assets must come from one immutable checkout. Cancel
+# superseded pushes rather than building every intermediate active revision.
+concurrency:
+  group: peripheral-tools-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  RUST_VERSION: '1.100.1'
+  NODE_VERSION: '22.22.1'
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            exe: ''
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+            exe: '.exe'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      CARGO_TARGET_DIR: target/peripheral-native
+      EXE: ${{ matrix.exe }}
+      NATIVE_TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - name: Set pinned native Rust
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup override set "$RUST_VERSION"
+      - name: Install Wasmtime (Linux)
+        if: runner.os == 'Linux'
+        run: bash ci/install-linux-tools.sh wasmtime
+      - name: Install Wasmtime (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP "wasmtime.zip"
+          Invoke-WebRequest -Uri "https://github.com/bytecodealliance/wasmtime/releases/download/v49.0.0/wasmtime-v49.0.0-x86_64-windows.zip" -OutFile $archive
+          $expected = "7f2a583694aac3dfeecc43ce51248155e72eaa695733d803c6923ef27103681a"
+          if ((Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant() -ne $expected) { throw "Wasmtime checksum mismatch" }
+          $dir = Join-Path $env:RUNNER_TEMP "wasmtime"
+          Expand-Archive -Path $archive -DestinationPath $dir
+          $files = @(Get-ChildItem -Path $dir -Filter wasmtime.exe -Recurse -File)
+          if ($files.Count -ne 1) { throw "Expected one Wasmtime executable" }
+          $files[0].DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & ($files[0].FullName) --version
+      - name: Full Linux CLI, analysis and LSP suites
+        if: runner.os == 'Linux'
+        run: |
+          cargo test --release --locked --manifest-path natk-cli/Cargo.toml
+          cargo test --release --locked --manifest-path tooling/Cargo.toml -p natk-analysis -p natk-lsp
+      - name: Windows native CLI and LSP protocol smoke
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Run real Windows binaries (not cross-compiled artifacts). The
+          # broader Linux suite includes Unix filesystem-specific fixtures.
+          cargo test --release --locked --manifest-path natk-cli/Cargo.toml --test formatter
+          cargo test --release --locked --manifest-path natk-cli/Cargo.toml --test run pure_file_no_project_or_side_effects
+          cargo test --release --locked --manifest-path natk-cli/Cargo.toml --test run actual_stdout_all_targets
+          cargo test --release --locked --manifest-path tooling/Cargo.toml -p natk-analysis
+          cargo test --release --locked --manifest-path tooling/Cargo.toml -p natk-lsp --test protocol formatting_rename_and_semantic_tokens
+          cargo test --release --locked --manifest-path tooling/Cargo.toml -p natk-lsp --test protocol formatting_preserves_utf16_ranges_crlf_tabs_and_rejects_syntax_errors
+      - name: Build and package CLI and LSP
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --manifest-path natk-cli/Cargo.toml
+          cargo build --release --locked --manifest-path tooling/Cargo.toml -p natk-lsp
+          mkdir -p target/native-stage target/native-dist
+          cp -p "$CARGO_TARGET_DIR/release/natk$EXE" "$CARGO_TARGET_DIR/release/natk-lsp$EXE" target/native-stage/
+          target/native-stage/natk"$EXE" --version > target/native-stage/VERSION.txt
+          printf '%s\n' "Source: $GITHUB_SHA" "Target: $NATIVE_TARGET" >> target/native-stage/VERSION.txt
+          python -c 'import tomllib; from pathlib import Path; print("natk-lsp",tomllib.loads(Path("tooling/natk-lsp/Cargo.toml").read_text())["package"]["version"])' >> target/native-stage/VERSION.txt
+          printf '%s\n' 'Place the executables on PATH. Zed loads natk-lsp from the project machine PATH.' > target/native-stage/INSTALL.txt
+          python ci/archive.py --source target/native-stage --archive "target/native-dist/natk-tools-$NATIVE_TARGET-$GITHUB_SHA.zip" \
+            --revision "$GITHUB_SHA" --kind native-tools --target "$NATIVE_TARGET"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: native-${{ matrix.target }}-${{ github.sha }}-${{ github.run_attempt }}
+          path: target/native-dist/
+          if-no-files-found: error
+
+  zed:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --target wasm32-wasip2
+          rustup override set "$RUST_VERSION"
+          bash ci/install-linux-tools.sh wasm-tools wasi-sdk
+      - name: Verify and package Zed without publishing a stable tag
+        run: |
+          set -euo pipefail
+          bash editors/zed/test-package-release.sh
+          bash editors/zed/package-release.sh target/zed-ci
+          mkdir -p target/zed-ci-dist
+          zip=$(find target/zed-ci -maxdepth 1 -type f -name '*.zip' -print)
+          [[ -f "$zip" ]]
+          name=$(basename "$zip" .zip)-$GITHUB_SHA.zip
+          cp "$zip" "target/zed-ci-dist/$name"
+          cd target/zed-ci-dist
+          sha256sum "$name" > "$name.sha256"
+          sha256sum -c "$name.sha256"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: zed-${{ github.sha }}-${{ github.run_attempt }}
+          path: target/zed-ci-dist/
+          if-no-files-found: error
+
+  site:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Install pinned compiler and documentation tools
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup override set "$RUST_VERSION"
+          bash ci/install-linux-tools.sh wasm-tools wasmtime mdbook wabt
+          google-chrome --version
+      - name: Build tracked Stage0 runner from a clean isolated source
+        run: |
+          set -euo pipefail
+          # The tracked workspace mentions a natk/ member absent from a clean
+          # checkout. Use the existing teaching-only isolated snapshot helper.
+          # No user's untracked directory is copied and no CLI stub is shipped.
+          bash book/tools/prepare-demo-workspace.sh --compiler-ref HEAD "$RUNNER_TEMP/source-snapshot"
+          cargo build --release --locked --manifest-path "$RUNNER_TEMP/source-snapshot/source/Cargo.toml" \
+            -p natk-core --example run --target-dir "$RUNNER_TEMP/natk-core-target"
+          grep -Fx "Compiler: $GITHUB_SHA" "$RUNNER_TEMP/source-snapshot/SNAPSHOT.txt"
+      - name: Native bootstrap fixed point and current Playground
+        run: |
+          set -euo pipefail
+          bash ci/build-browser-compiler.sh "$RUNNER_TEMP/source-snapshot" "$RUNNER_TEMP/natk-core-target/release/examples/run" "$RUNNER_TEMP/browser-evidence"
+          mkdir -p target/playground-ci-dist
+          python3 playground/package.py --compiler "$RUNNER_TEMP/browser-evidence/stage1.wasm" \
+            --verified-evidence "$RUNNER_TEMP/browser-evidence" --dist "$RUNNER_TEMP/browser-dist" \
+            --wabt "$WABT_JS" --wabt-copyright "$WABT_COPYRIGHT" --wabt-license "$WABT_LICENSE" \
+            --zip "target/playground-ci-dist/natk-playground-$GITHUB_SHA.zip"
+          NATK_EVIDENCE="$RUNNER_TEMP/browser-evidence" NATK_DIST="$RUNNER_TEMP/browser-dist" node --test playground/tests/core.test.mjs playground/tests/syntax.test.mjs
+          node playground/tests/browser.test.mjs "$RUNNER_TEMP/browser-dist"
+          cd target/playground-ci-dist
+          sha256sum ./*.zip > "natk-playground-$GITHUB_SHA.zip.sha256"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: playground-${{ github.sha }}-${{ github.run_attempt }}
+          path: target/playground-ci-dist/
+          if-no-files-found: error
+      - name: Tutorial examples and HTML
+        run: |
+          set -euo pipefail
+          bash "$RUNNER_TEMP/source-snapshot/source/book/tools/check-examples.sh" "$RUNNER_TEMP/natk-core-target/release/examples/run"
+          mdbook build "$RUNNER_TEMP/source-snapshot/source/book" -d "$RUNNER_TEMP/tutorial-html"
+          cp "$RUNNER_TEMP/source-snapshot/SNAPSHOT.txt" "$RUNNER_TEMP/tutorial-html/CI-SNAPSHOT.txt"
+          mkdir -p target/tutorial-ci-dist
+          python3 ci/archive.py --source "$RUNNER_TEMP/tutorial-html" --archive "target/tutorial-ci-dist/natk-tutorial-$GITHUB_SHA.zip" \
+            --revision "$GITHUB_SHA" --kind tutorial-book --target html
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: tutorial-${{ github.sha }}-${{ github.run_attempt }}
+          path: target/tutorial-ci-dist/
+          if-no-files-found: error
+
+  publish:
+    if: github.ref == 'refs/heads/main'
+    needs: [native, zed, site]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: '*-${{ github.sha }}-${{ github.run_attempt }}'
+          path: release-assets
+          merge-multiple: true
+      - name: Verify publication guard with local fixtures (no network publication)
+        run: python3 ci/test-assets.py
+      - name: Publish a coherent immutable per-commit prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash ci/publish-peripheral.sh release-assets
+
+  deploy-playground:
+    # Explicit opt-in for the existing project only; secrets are not required
+    # for builds or GitHub releases. No implicit project creation.
+    if: github.ref == 'refs/heads/main' && vars.NATK_PLAYGROUND_DEPLOY == 'true'
+    needs: [site, publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: playground-${{ github.sha }}-${{ github.run_attempt }}
+          path: deploy-assets
+      - name: Confirm configured existing production project and deploy verified asset
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_PAGES_BRANCH: ${{ vars.CLOUDFLARE_PAGES_BRANCH }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${CLOUDFLARE_API_TOKEN:?missing Cloudflare deployment secret}"
+          [[ "$CLOUDFLARE_ACCOUNT_ID" =~ ^[0-9a-fA-F]{32}$ ]]
+          : "${CLOUDFLARE_PAGES_BRANCH:?missing verified production branch}"
+          curl --fail --silent --show-error \
+            -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/pages/projects/natk-playground" \
+            | jq -e --arg branch "$CLOUDFLARE_PAGES_BRANCH" '.success and .result.name=="natk-playground" and .result.production_branch==$branch' >/dev/null
+          cd deploy-assets
+          sha256sum -c "natk-playground-$GITHUB_SHA.zip.sha256"
+          unzip -q "natk-playground-$GITHUB_SHA.zip"
+          test -f NatkPlayground/compiler-proof.json
+          jq -e --arg rev "$GITHUB_SHA" '.revision==$rev' NatkPlayground/compiler-proof.json >/dev/null
+          npx --yes wrangler@4.177.0 pages deploy NatkPlayground --project-name natk-playground \
+            --branch "$CLOUDFLARE_PAGES_BRANCH" --commit-hash "$GITHUB_SHA"
