@@ -61,6 +61,31 @@ pub(super) fn first_attribute(module: &crate::Module<'_>) -> Option<Span> {
         .find_map(|item| item_flavor_span(&item.value))
 }
 
+/// Reject declarations on scopes not supported by this semantic relation,
+/// before any specialized backend can select a different source shape.
+pub(super) fn validate_placements(module: &crate::Module<'_>) -> CResult<()> {
+    for item in &module.items {
+        let invalid = match &item.value {
+            Item::Function(f) => block_span(&f.body.value).or_else(|| {
+                if f.is_async {
+                    attr_span(&f.attributes)
+                } else {
+                    None
+                }
+            }),
+            Item::Host(h) if h.is_async => attr_span(&h.attributes),
+            Item::Struct(s) => attr_span(&s.attributes),
+            Item::Enum(e) => attr_span(&e.attributes),
+            Item::Statement(s) => statement_span(s),
+            _ => None,
+        };
+        if let Some(span) = invalid {
+            return fail(span, "Flavor requires a synchronous callable declaration");
+        }
+    }
+    Ok(())
+}
+
 /// Specialized async/effect/WASI emitters cannot silently consume a contract
 /// they have not independently checked and implemented.
 pub(super) fn reject_unsupported(module: &crate::Module<'_>, backend: &str) -> CResult<()> {
@@ -239,7 +264,15 @@ pub(super) fn certify<'a>(
     for item in &module.items {
         let (name, attrs, parameters, function) = match &item.value {
             Item::Host(h) => (h.name.value, &h.attributes, &h.parameters, None),
-            Item::Function(f) => (f.name.value, &f.attributes, &f.parameters, Some(f)),
+            Item::Function(f) => {
+                if let Some(span) = block_span(&f.body.value) {
+                    return fail(
+                        span,
+                        "Flavor requires a callable declaration, not a statement",
+                    );
+                }
+                (f.name.value, &f.attributes, &f.parameters, Some(f))
+            }
             Item::Enum(e) => {
                 if let Some(a) = e
                     .attributes

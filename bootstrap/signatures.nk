@@ -304,7 +304,17 @@ pub fn primitive_async(id:u64)->bool{return (id>=35&&id<=39)||id==46||id==47||id
 // Bit 60 is selected Core cost profitability, never semantic evidence.
 pub fn flavor_relation(t:&Block,id:u64)->u64{if id>=record_count(&t)||record_field(&t,id,0)!=1||(record_field(&t,id,6)&8)!=0{return 0;}return (record_field(&t,id,6)>>57)&7;}
 pub fn flavor_profitable(t:&Block,id:u64)->bool{return flavor_relation(&t,id)!=0&&(record_field(&t,id,6)&1152921504606846976)!=0;}
-pub fn profitable_flavor_registry(t:&Block)->bool{let mut i:u64=0;while i<record_count(&t){if flavor_profitable(&t,i){return true;}i=i+1;}return false;}
+// Ready/async source remains supported with the same certified host ABI.
+// Until continuation proofs carry Flavor, do not use selected read costs
+// in a registry that contains async callables. Certificates still checked.
+pub fn profitable_flavor_registry(t:&Block)->bool{
+    let mut i:u64=0;let mut profitable:bool=false;
+    while i<record_count(&t){
+        if record_field(&t,i,0)==1&&(record_field(&t,i,6)&2)!=0{return false;}
+        if flavor_profitable(&t,i){profitable=true;}i=i+1;
+    }
+    return profitable;
+}
 
 #[copy] struct Decimal{valid:u64,value:u64}
 fn decimal(s:&Input,p:Span)->Decimal{

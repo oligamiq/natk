@@ -116,7 +116,12 @@ pub(super) fn prepare<'src>(
     for item in &module.items {
         match &item.value {
             Item::Host(h) => {
-                let [attr] = h.attributes.as_slice() else {
+                let host_attrs: Vec<_> = h
+                    .attributes
+                    .iter()
+                    .filter(|a| !flavor::is_attribute(a.value.name.value))
+                    .collect();
+                let [attr] = host_attrs.as_slice() else {
                     return fail(h.name.span, "explicit input backing contract required");
                 };
                 let [kind] = attr.value.arguments.as_slice() else {
@@ -220,6 +225,22 @@ pub(super) fn prepare<'src>(
         functions.function(type_index);
         sigs.insert(f.name.value, sig);
         next_function += 1;
+    }
+    // Same versioned Input ABI: its resource role and every actual
+    // signature above were independently checked by this backend. Prove
+    // the exact synchronous declarations/forwarders here, but do not
+    // install read-reuse rules in a continuation lowering. This retains
+    // original calls and traps, not a blind stripping of Flavor attrs.
+    if flavor::first_attribute(module).is_some() {
+        let contracts: HashMap<_, _> = host_decls
+            .iter()
+            .map(|(&kind, decl)| (decl.name.value, kind))
+            .collect();
+        for (name, certificate) in flavor::certify(module, &sigs, &contracts)? {
+            sigs.get_mut(name)
+                .expect("certified Pending input signature")
+                .flavor = Some(certificate);
+        }
     }
     let ready_functions: HashMap<_, _> =
         sync_functions.iter().map(|f| (f.name.value, *f)).collect();

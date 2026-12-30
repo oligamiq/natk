@@ -4483,7 +4483,15 @@ fn lower(
             flavor_rules.insert(sig.index, certificate);
         }
     }
-    let flavor_rules = (!flavor_rules.is_empty()).then_some(&flavor_rules);
+    // The exact same host/forwarding contracts are valid for Ready
+    // async helpers, but the ordinary read-reuse proof does not cover
+    // continuation/control effects. Validate declarations, retain calls.
+    let synchronous_flavor = !module.items.iter().any(|i| {
+        matches!(&i.value,
+        Item::Host(h) if h.is_async)
+            || matches!(&i.value, Item::Function(f) if f.is_async)
+    });
+    let flavor_rules = (synchronous_flavor && !flavor_rules.is_empty()).then_some(&flavor_rules);
     let ready_functions: HashMap<_, _> = module
         .items
         .iter()
@@ -4946,32 +4954,44 @@ fn compile_module(
         }]);
     }
     if flavor::first_attribute(module).is_some() {
+        flavor::validate_placements(module).map_err(|e| vec![e])?;
         if !input_mode
             || codrive_mode
-            || module.items.iter().any(|item| match &item.value {
-                Item::Host(h) => h.is_async,
-                Item::Function(f) => f.is_async,
-                _ => false,
-            })
+            || module
+                .items
+                .iter()
+                .any(|item| matches!(&item.value, Item::Host(h) if h.is_async))
         {
             return Err(vec![Diagnostic {
                 phase: Phase::Type,
                 span: flavor::first_attribute(module).unwrap(),
                 message:
-                    "Flavor requires the ordinary synchronous Core backing in this implementation"
+                    "Flavor requires the supported ordinary Core backing ABI in this implementation"
                         .into(),
             }]);
         }
-        let artifact =
-            lower(module, (0..source_len).into(), report, profile).map_err(|e| vec![e])?;
-        verify_artifact(&artifact).map_err(|message| {
-            vec![Diagnostic {
-                phase: Phase::Verify,
-                span: (0..source_len).into(),
-                message,
-            }]
-        })?;
-        return Ok(artifact);
+        // For an ordinary synchronous program, certify and optimize through
+        // the ordinary backend. For existing Ready/Pending Core programs,
+        // continue the existing dispatch. The selected exact ABI backend
+        // independently certifies normal synchronous helpers and retains
+        // every read. Do not let annotations force a different execution
+        // backend or become unproved continuation optimization hints.
+        if !module
+            .items
+            .iter()
+            .any(|item| matches!(&item.value, Item::Function(f) if f.is_async))
+        {
+            let artifact =
+                lower(module, (0..source_len).into(), report, profile).map_err(|e| vec![e])?;
+            verify_artifact(&artifact).map_err(|message| {
+                vec![Diagnostic {
+                    phase: Phase::Verify,
+                    span: (0..source_len).into(),
+                    message,
+                }]
+            })?;
+            return Ok(artifact);
+        }
     }
     let mut inline_trace = None;
     let specialized = (!codrive_mode && owned_product.is_none())
