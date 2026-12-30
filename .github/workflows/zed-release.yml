@@ -1,0 +1,83 @@
+name: Zed extension release
+
+on:
+  push:
+    tags:
+      - 'zed-v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install pinned Zed packaging tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.1 --profile minimal --target wasm32-wasip2
+          rustup override set 1.100.1
+          sdk="$RUNNER_TEMP/wasi-sdk"
+          mkdir -p "$sdk"
+          curl --fail --location --retry 3 \
+            https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-33/wasi-sdk-33.0-x86_64-linux.tar.gz \
+            --output "$RUNNER_TEMP/wasi-sdk.tar.gz"
+          echo "0ba8b5bfaeb2adf3f29bab5841d76cf5318ab8e1642ea195f88baba1abd47bce  $RUNNER_TEMP/wasi-sdk.tar.gz" | sha256sum -c -
+          tar xzf "$RUNNER_TEMP/wasi-sdk.tar.gz" --strip-components=1 -C "$sdk"
+          echo "WASI_SDK_PATH=$sdk" >> "$GITHUB_ENV"
+          curl --fail --location --retry 3 \
+            https://github.com/bytecodealliance/wasm-tools/releases/download/v1.252.0/wasm-tools-1.252.0-x86_64-linux.tar.gz \
+            --output "$RUNNER_TEMP/wasm-tools.tar.gz"
+          echo "097b1181d5b2bc3f2ebc44b4e72edf18308902023f1f1483a1a7dc1268ea988d  $RUNNER_TEMP/wasm-tools.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/wasm-tools"
+          tar xzf "$RUNNER_TEMP/wasm-tools.tar.gz" --strip-components=1 -C "$RUNNER_TEMP/wasm-tools"
+          echo "$RUNNER_TEMP/wasm-tools" >> "$GITHUB_PATH"
+      - name: Validate build and reproducibility
+        run: bash editors/zed/test-package-release.sh
+      - name: Create distributable ZIP and checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            bash editors/zed/package-release.sh target/zed-dist "$GITHUB_REF_NAME"
+          else
+            bash editors/zed/package-release.sh target/zed-dist
+          fi
+          cd target/zed-dist
+          sha256sum -c ./*.zip.sha256
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: natk-zed-release
+          path: target/zed-dist/
+          if-no-files-found: error
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/zed-v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: natk-zed-release
+          path: zed-dist
+      - name: Publish only the verified tag's assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd zed-dist
+          version="${GITHUB_REF_NAME#zed-v}"
+          archive="natk-zed-extension-$version.zip"
+          sha256sum -c "$archive.sha256"
+          gh release create "$GITHUB_REF_NAME" "$archive" "$archive.sha256" \
+            --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Natk for Zed $version" \
+            --notes "Precompiled Natk Zed extension. Extract the ZIP into Zed's installed extensions directory and restart Zed. The extension provides syntax highlighting and an adapter for a separately installed natk-lsp on the project machine. It does not include natk-lsp. Windows/SSH GUI smoke remains unverified. See editors/zed/README.md."

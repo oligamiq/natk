@@ -1,8 +1,64 @@
-# Natk for Zed (development extension)
+# Natk for Zed
 
 This is a thin adapter for the standalone `natk-lsp` executable. Tree-sitter
 supports editor highlighting and brackets only; actual language parsing,
 diagnostics and semantics use the existing Rust/Chumsky compiler.
+
+## Install a precompiled release (no Rust build on the Zed GUI machine)
+
+Download `natk-zed-extension-VERSION.zip` and its `.sha256` from
+[GitHub Releases](https://github.com/oligamiq/natk/releases).
+The archive contains exactly six installation files under `natk-local/`,
+including the Wasm component and compiled Tree-sitter grammar. It does
+not contain the native `natk-lsp` executable.
+
+1. Verify the ZIP checksum against the released `.sha256` (Windows
+   PowerShell: `Get-FileHash -Algorithm SHA256 .\natk-zed-extension-VERSION.zip`).
+2. Extract the ZIP into Zed's installed extensions directory. On Windows
+   this is `%LOCALAPPDATA%\Zed\extensions\installed`; ensure
+   `installed\natk-local\extension.toml` exists, rather than nesting
+   another ZIP directory inside installed. On Linux the usual path is
+   `~/.local/share/zed/extensions/installed`.
+3. Restart Zed. The installed extension needs no local Rust compiler.
+   Install `natk-lsp` separately on the machine executing the project, as
+   described below.
+
+The downloadable package is for installed extension loading, not the Dev
+Extension action. The source manifest pins the exact release Git revision
+and the grammar subdirectory (not any developer's filesystem path).
+Wasm validation and ZIP integrity are automated; a real Windows Zed UI
+and remote LSP smoke test remain separate.
+
+## Maintainer release process
+
+The GitHub Actions workflow **Zed extension release** publishes a
+`zed-vVERSION` tag only after building and validating a package. The
+tag version must agree with `extension.toml.in` and `Cargo.toml`.
+Update both versions for the next release, commit the changes, and then:
+
+```sh
+git tag zed-v0.1.0
+git push origin zed-v0.1.0
+```
+
+Use an unused version; the workflow does not overwrite an existing
+release. Manual workflow dispatch builds a downloadable Actions artifact
+without automatically creating a release on an ordinary branch.
+Release assets are the ZIP and its SHA-256 file.
+
+For local validation/build (Linux, Rust target `wasm32-wasip2`,
+`wasm-tools`, `zip`, `unzip`, and WASI SDK required):
+
+```sh
+export WASI_SDK_PATH=/opt/wasi-sdk
+bash editors/zed/test-package-release.sh
+bash editors/zed/package-release.sh target/zed-dist
+```
+
+Build from a clean tracked extension source checkout. Existing output is
+never overwritten. The six-files-only archive has normalized timestamps
+and modes; the test requires repeat packaging to be byte-identical under
+the same toolchain.
 
 ## Local UI plus SSH remote projects
 
