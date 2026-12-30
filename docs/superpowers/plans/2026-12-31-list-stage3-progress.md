@@ -507,3 +507,61 @@ analysis24, formatter19, LSP protocol8 =51 pass; actual installed
 WASI P1/P2/P3 CLI intended ignored tests run separately
 PID1893678 exit0 0.38s,3/3. Final scoped regression total325 pass.
 Stage3E bounded gate complete, overall Stage3 OPEN.
+
+## Stage3F — exact early Result owner preservation (test-only)
+
+Exact base 8ed1fc24b131e5668db11d0f1a9627322b1a3aef.
+The accepted narrow ownership requirement already works after Stage3A–E:
+no production compiler change was necessary. New actual fixture
+`tests/support/early_result_owner_cases.rs` explicitly declares
+nonCopy `Container<T,M>`, `Maybe<T>`, and `Result<S,E>`;
+`try_insert(mut self,allowed,other)->(Self,Result<(),U>)` moves M
+into generic check<N> and restores it before the early return.
+check only transfers the original M and flag, not an implementation
+of allocation. The independent held field contains actual TestOp11;
+success transfers TestOp22 into extra Some and returns Ok(Unit),
+early error returns TestOp22 through Err with extra unchanged None.
+Both paths settle both actual workers, then successfully close the
+returned original TestPool. Result marker distinguishes actual
+branches: Ok=1122, Err=101122. Occupied extra branch is compiled and
+ownership checked but not dynamically exercised in this bounded gate.
+
+Initial focused PID1897503 exit0 4/4 both compiler routes, each
+positive exact workers/resumes/settled2/2/2. The five mutations produce
+specific Type diagnostics: incomplete Self (MustSettle), live nonCopy
+overwrite, unsettled payload, duplicate use of transferred owner,
+incomplete Self after moved extra. Final tightened diagnostics and
+native zero-output negatives PID1898940 exit0 4/4, runtime36.23s.
+Rerun Rust final physical no memory/global assert PID1899889 exit0
+2/2 (not additional distinct tests).
+
+Freshly rebundled exact current compiler source 27 units 1,279,754B
+SHA256 3536d728e4c105cd057e8969863cdc9d76dfe7c44a9254955cf914990c7129e4
+byte-identical to already freshly generated/verified Stage3E frozen
+source. PID1899889 revalidated all three exact matching 663,909B
+Stage3E artifacts SHA256 2db0945453c94560f03c429f8b937f18d60ef1dc678edc81ada608ad96a21bce,
+then used exact stock Stage3 to independently compile each new
+positive and execute the ignored external artifact harness (2/2);
+current source unchanged, no redundant new generations claimed.
+Verified Wasm has six physical parameters (four i64 Self lanes,
+i32 flag, i64 payload) and six i64 results (four updated Self lanes,
+two Result tag/payload), actual function44 in both WAT files;
+no guest memory/global. PID1900168 exit0 actual stock five negatives
+each exit1 and 0 bytes emitted, final marker
+STAGE3F_STOCK_NEGATIVES_GREEN. Receipts in
+`/mnt/xubuntu-extra/natk-list-stage3f-result-owner-evidence/`:
+final-focus.log, rust-physical.log, stock.log, final-{err,ok}.wat,
+invalid-{0..4}.stderr and zero-length .wasm files.
+Independent read-only review confirmed positive/negative causality.
+
+This bounded gate is now complete; overall Stage3 remains OPEN ONLY
+for the named-type default ownership rule needed by the accepted
+unannotated surface. Existing explicit classification was not
+changed. Minimal decision needed: should an unannotated named
+struct/enum infer Copy if all finalized fields/variant payloads
+are Copy, and nonCopy if any is nonCopy, with explicit attributes
+still verified? This is distinct from changing memory provider,
+allocation or receiver sugar. No speculative syntax, no dummy
+value, no hidden allocation. Explicit nonCopy enum containing a
+Copy aggregate payload remains restricted separately, unless
+the accepted exact target requires that support.

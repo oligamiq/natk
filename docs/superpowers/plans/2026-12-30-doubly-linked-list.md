@@ -270,16 +270,21 @@ ownership join, terminal paths and single result load. Actual
 self.ends restoration from match, nested owner results, known-terminal
 no phantom result, direct physical Br1/store/load proof in Debug and
 Release; no general moved-owner assignment or fake initialized result.
-Remaining exact early generic memory-field Result/updated-Self
-acceptance (separate from physical allocation), and unratified named
-default ownership policy remain OPEN. Do not count Stage3 as complete.
+Stage3F early generic memory-field Result/updated-Self acceptance is
+verified in both routes, with explicit generic Result<(),U> and actual
+independent TestPool/TestOp ownership, both terminal paths, distinct result
+markers and five ownership negatives. The stock signatures carry four Self
+lanes plus two Result lanes, no memory/global. No physical allocation.
+Unratified named default ownership policy remains OPEN. Do not count
+Stage3 as complete.
 Do not silently change the accepted target or infer new named defaults;
 separate decision required before dependent implementation.
 
-- [ ] RED `partial_move_restore_both_early_edges`: move memory field,
-  return owner with unchanged other field on both Result paths, use distinct
-  real nonCopy fixture payloads, result 1122 and exactly two settlements.
-  `option_move_preserves_unique_child`: move owned Some once, restore
+- [x] `partial_move_restore_both_early_edges` (Stage3F test-only): move memory
+  field, return owner with unchanged other field on both Result paths, use
+  distinct real nonCopy fixture payloads, success 1122 and early error
+  101122 (explicit 100000 branch marker), each exactly two settlements.
+- [ ] `option_move_preserves_unique_child`: move owned Some once, restore
   None and return child. `reject_double_move_lost_owner_and_partial_self`:
   reject using moved field, duplicate, wrong branch mask, return incomplete
   Self, overwrite occupied noncopy field, bypass via false branch.
