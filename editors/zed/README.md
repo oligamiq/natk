@@ -24,7 +24,10 @@ not contain the native `natk-lsp` executable.
    described below.
 
 The downloadable package is for installed extension loading, not the Dev
-Extension action. The source manifest pins the exact release Git revision
+Extension action. The manifest explicitly declares `languages =
+["languages/natk"]`; Zed's SSH/headless host reads the manifest, not the local
+index, to register language configs. Version 0.1.0 omitted this declaration;
+use 0.1.1 or later and reconnect an existing remote project. The source manifest pins the exact release Git revision
 and the grammar subdirectory (not any developer's filesystem path).
 Wasm validation and ZIP integrity are automated; a real Windows Zed UI
 and remote LSP smoke test remain separate.
@@ -37,8 +40,8 @@ tag version must agree with `extension.toml.in` and `Cargo.toml`.
 Update both versions for the next release, commit the changes, and then:
 
 ```sh
-git tag zed-v0.1.0
-git push origin zed-v0.1.0
+git tag zed-v0.1.1
+git push origin zed-v0.1.1
 ```
 
 Use an unused version; the workflow does not overwrite an existing

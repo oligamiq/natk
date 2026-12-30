@@ -33,6 +33,21 @@ grep -Fx 'path = "editors/zed/grammar"' "$ext/extension.toml"
 if grep -Eq '@GRAMMAR_|file://|/home/' "$ext/extension.toml"; then
   echo "Manifest contains a local path or placeholder" >&2; exit 1
 fi
+# Headless Zed's prepare_extension reads the actual manifest paths on SSH,
+# not the local extension index. A discovered config alone is insufficient.
+python3 - "$ext" <<'PYTEST'
+from pathlib import Path
+import sys, tomllib
+root = Path(sys.argv[1])
+manifest = tomllib.loads((root / "extension.toml").read_text())
+languages = [tomllib.loads((root / path / "config.toml").read_text())
+             for path in manifest.get("languages", [])]
+assert [c["name"] for c in languages] == ["Natk"], "remote language registration missing Natk"
+assert languages[0]["path_suffixes"] == ["nk"]
+assert languages[0]["grammar"] in manifest["grammars"]
+assert manifest["language_servers"]["natk-lsp"]["languages"] == ["Natk"]
+print("PASS: remote manifest language path resolves Natk, .nk, grammar and LSP")
+PYTEST
 for query in config.toml brackets.scm highlights.scm; do
   cmp "$here/languages/natk/$query" "$ext/languages/natk/$query"
 done

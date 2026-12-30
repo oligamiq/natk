@@ -1,10 +1,12 @@
 id = "natk-local"
 name = "Natk"
-version = "0.1.0"
+version = "0.1.1"
 schema_version = 1
 authors = ["Natk contributors"]
 description = "Natk language and local LSP support"
 repository = "https://github.com/oligamiq/natk"
+# Headless/SSH Zed loads declared language paths from this manifest.
+languages = ["languages/natk"]
 
 [grammars.natk]
 repository = "@GRAMMAR_REPOSITORY@"
