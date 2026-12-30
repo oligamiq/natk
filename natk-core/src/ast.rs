@@ -76,7 +76,7 @@ pub struct Variant<'src> {
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MatchArm<'src> {
-    pub enum_name: Spanned<&'src str>,
+    pub enum_name: Option<Spanned<&'src str>>,
     pub variant: Spanned<&'src str>,
     pub binding: Option<Spanned<&'src str>>,
     pub body: Spanned<Block<'src>>,
@@ -279,4 +279,9 @@ pub enum BinaryOp {
     BitXor,
     And,
     Or,
+}
+
+/// Contextual constructors are language-resolved names, not implicit functions.
+pub(crate) fn contextual_variant_name(name: &str) -> bool {
+    matches!(name, "Some" | "None" | "Ok" | "Err")
 }

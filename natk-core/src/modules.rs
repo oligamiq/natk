@@ -462,10 +462,12 @@ impl<'a, 'src: 'a> Resolver<'a, 'src> {
                 self.expr(&mut value.value, scope);
                 for arm in arms {
                     let a = &mut arm.value;
-                    if let Some(t) = self.lookup(a.enum_name.value, Kind::Type) {
-                        a.enum_name.value = t;
-                    } else {
-                        self.unresolved(a.enum_name.span, a.enum_name.value);
+                    if let Some(namespace) = &mut a.enum_name {
+                        if let Some(t) = self.lookup(namespace.value, Kind::Type) {
+                            namespace.value = t;
+                        } else {
+                            self.unresolved(namespace.span, namespace.value);
+                        }
                     }
                     scope.push(HashSet::new());
                     if let Some(b) = &a.binding {
@@ -529,7 +531,7 @@ impl<'a, 'src: 'a> Resolver<'a, 'src> {
                     if !scope.iter().rev().any(|s| s.contains(n)) {
                         if let Some(f) = self.lookup(n, Kind::Function) {
                             *n = f;
-                        } else {
+                        } else if !crate::contextual_variant_name(n) {
                             self.unresolved(callee.span, n);
                         }
                     }

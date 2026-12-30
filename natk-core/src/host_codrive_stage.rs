@@ -450,8 +450,7 @@ pub(super) fn lower<'src, 'sig>(
     for arm in arms {
         start.scopes = entry.clone();
         let arm = &arm.value;
-        let (arm_ty, tag, payload) =
-            start.enum_variant(arm.enum_name.value, arm.variant.value, arm.variant.span)?;
+        let (arm_ty, tag, payload) = start.match_variant(arm, ty)?;
         require_type(arm.variant.span, arm_ty, ty)?;
         if seen[tag] {
             return fail(arm.variant.span, "duplicate match arm");
@@ -1355,8 +1354,7 @@ fn lower_composed<'src, 'sig>(
     for arm in arms {
         start.scopes = entry.clone();
         let arm = &arm.value;
-        let (arm_ty, tag, payload) =
-            start.enum_variant(arm.enum_name.value, arm.variant.value, arm.variant.span)?;
+        let (arm_ty, tag, payload) = start.match_variant(arm, actual)?;
         require_type(arm.variant.span, arm_ty, actual)?;
         if seen[tag] {
             return fail(arm.variant.span, "duplicate match arm");

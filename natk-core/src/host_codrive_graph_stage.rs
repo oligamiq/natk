@@ -828,8 +828,7 @@ fn emit_region<'src, 'sig>(
         for arm in arms {
             body.scopes = entry.clone();
             let arm = &arm.value;
-            let (arm_ty, tag, payload) =
-                body.enum_variant(arm.enum_name.value, arm.variant.value, arm.variant.span)?;
+            let (arm_ty, tag, payload) = body.match_variant(arm, ty)?;
             require_type(arm.variant.span, arm_ty, ty)?;
             if seen[tag] {
                 return fail(arm.variant.span, "duplicate graph match arm");
@@ -1096,8 +1095,7 @@ fn emit_terminal_branch<'src, 'sig>(
             for arm in arms {
                 let arm = &arm.value;
                 body.scopes = entry.clone();
-                let (arm_ty, tag, payload) =
-                    body.enum_variant(arm.enum_name.value, arm.variant.value, arm.variant.span)?;
+                let (arm_ty, tag, payload) = body.match_variant(arm, ty)?;
                 require_type(arm.variant.span, arm_ty, ty)?;
                 if seen[tag] {
                     return fail(arm.variant.span, "duplicate graph match arm");

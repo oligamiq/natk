@@ -571,8 +571,10 @@ impl<'a> Index<'a> {
                 self.expr(value);
                 for a in arms {
                     let a = &a.value;
-                    if let Some(parent) = self.global_ref(a.enum_name.value, a.enum_name.span) {
-                        self.member_ref(parent, a.variant.value, a.variant.span)
+                    if let Some(namespace) = &a.enum_name {
+                        if let Some(parent) = self.global_ref(namespace.value, namespace.span) {
+                            self.member_ref(parent, a.variant.value, a.variant.span)
+                        }
                     }
                     self.push(range(a.body.span));
                     if let Some(b) = &a.binding {

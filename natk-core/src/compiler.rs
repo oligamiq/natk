@@ -949,6 +949,43 @@ impl<'src, 'sig> Body<'src, 'sig> {
         };
         Ok((enum_type(id as u32, def), tag, *payload))
     }
+    fn bare_variant(
+        &self,
+        ty: ScalarType,
+        name: &str,
+        span: Span,
+    ) -> CResult<(ScalarType, usize, ScalarType)> {
+        let Some(id) = ty.enum_id() else {
+            return fail(span, "contextual variant requires an expected nominal enum");
+        };
+        let def = &self.enums[id as usize];
+        let Some((tag, (_, payload))) = def.variants.iter().enumerate().find(|(_, v)| v.0 == name)
+        else {
+            return fail(span, "unknown variant of expected nominal enum");
+        };
+        Ok((ty, tag, *payload))
+    }
+    fn match_variant(
+        &self,
+        arm: &crate::MatchArm<'src>,
+        ty: ScalarType,
+    ) -> CResult<(ScalarType, usize, ScalarType)> {
+        if let Some(namespace) = &arm.enum_name {
+            self.enum_variant_context(
+                namespace.value,
+                arm.variant.value,
+                arm.variant.span,
+                Some(ty),
+            )
+        } else {
+            self.bare_variant(ty, arm.variant.value, arm.variant.span)
+        }
+    }
+    fn unbound_contextual(&self, name: &str, call: bool) -> bool {
+        crate::contextual_variant_name(name)
+            && !self.scopes.iter().any(|s| s.contains_key(name))
+            && (!call || !self.signatures.contains_key(name))
+    }
     fn try_info(
         &self,
         operand: &Spanned<Expr<'src>>,
@@ -1376,7 +1413,13 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 }
                 result
             }
-            Expr::Name(name) => Some(self.lookup(name, expr.span)?.ty),
+            Expr::Name(name) => {
+                if self.unbound_contextual(name, false) {
+                    None
+                } else {
+                    Some(self.lookup(name, expr.span)?.ty)
+                }
+            }
             Expr::StructLiteral { name, .. } => {
                 if self
                     .enums
@@ -1409,6 +1452,9 @@ impl<'src, 'sig> Body<'src, 'sig> {
                     } else {
                         Some(self.enum_variant(namespace, name.value, callee.span)?.0)
                     }
+                } else if matches!(callee.value,Expr::Name(name) if self.unbound_contextual(name,true))
+                {
+                    None
                 } else {
                     Some(self.signature(callee)?.result)
                 }
@@ -1682,6 +1728,17 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 )));
             }
             Expr::Name(name) => {
+                if self.unbound_contextual(name, false) {
+                    let (_, tag, payload) = self.bare_variant(ty, name, node.span)?;
+                    if payload != ScalarType::Unit {
+                        return fail(node.span, "variant requires payload");
+                    }
+                    self.push(I::I64Const(tag as i64));
+                    for _ in 1..ty.layout().len() {
+                        self.push(I::I64Const(0));
+                    }
+                    return Ok(ty);
+                }
                 let b = self.lookup(name, node.span)?;
                 if self.noncopy(b.ty) {
                     if b.borrowed.is_some() {
@@ -1849,9 +1906,19 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 self.expr(inner, Some(ty))?;
             }
             Expr::Call { callee, arguments } => {
-                if let Expr::Path { namespace, name } = &callee.value {
-                    let (_, tag, payload) =
-                        self.enum_variant_context(namespace, name.value, node.span, Some(ty))?;
+                let variant = match &callee.value {
+                    Expr::Path { namespace, name } => Some(self.enum_variant_context(
+                        namespace,
+                        name.value,
+                        node.span,
+                        Some(ty),
+                    )?),
+                    Expr::Name(name) if self.unbound_contextual(name, true) => {
+                        Some(self.bare_variant(ty, name, node.span)?)
+                    }
+                    _ => None,
+                };
+                if let Some((_, tag, payload)) = variant {
                     if arguments.len() != usize::from(payload != ScalarType::Unit) {
                         return fail(node.span, "incorrect enum constructor payload count");
                     }
@@ -2837,12 +2904,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
                     let last = ordinal + 1 == arms.len();
                     self.scopes = entry.clone();
                     let arm = &arm.value;
-                    let (arm_ty, tag, payload) = self.enum_variant_context(
-                        arm.enum_name.value,
-                        arm.variant.value,
-                        arm.variant.span,
-                        Some(ty),
-                    )?;
+                    let (arm_ty, tag, payload) = self.match_variant(arm, ty)?;
                     require_type(arm.variant.span, arm_ty, ty)?;
                     if seen[tag] {
                         return fail(arm.variant.span, "duplicate match arm");

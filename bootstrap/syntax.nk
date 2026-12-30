@@ -216,10 +216,13 @@ fn match_stmt(s:&Input,start:Span,limit:u64)->Parsed{
         if !identity(ty)||a.end>limit{return Parsed::Err(a);}
         let path:Token=next(&s,a.end);
         let b:Span=token_span(path);
-        if symbol(&s,path)!=14906||b.end>limit{return Parsed::Err(b);}
-        let variant:Token=next(&s,b.end);
-        let v:Span=token_span(variant);
-        if !identity(variant)||v.end>limit{return Parsed::Err(v);}
+        let mut v:Span=a;let mut namespace_hash:u64=0;
+        if symbol(&s,path)==14906{
+            if b.end>limit{return Parsed::Err(b);}
+            let variant:Token=next(&s,b.end);v=token_span(variant);
+            if !identity(variant)||v.end>limit{return Parsed::Err(v);}
+            namespace_hash=span_hash(a);
+        }
         let mut binding_hash:u64=0;
         let mut bound:u64=0;
         at=v.end;
@@ -241,7 +244,7 @@ fn match_stmt(s:&Input,start:Span,limit:u64)->Parsed{
             Parsed::Ok(n)=>{body=n;},
             Parsed::Err(e)=>{return Parsed::Err(e);},
         }
-        let arm:SyntaxNode=make(44,a.start,body.end,a.start,v.end,body.start,body.end,0,bound,span_hash(a)^rot(span_hash(v),7)^rot(binding_hash,17),body.hash);
+        let arm:SyntaxNode=make(44,a.start,body.end,a.start,v.end,body.start,body.end,0,bound,namespace_hash^rot(span_hash(v),7)^rot(binding_hash,17),body.hash);
         hash=rot(hash,7)^arm.hash;count=count+1;
         let sep:Token=next(&s,body.end);
         let q:Span=token_span(sep);
@@ -346,9 +349,11 @@ pub fn terminal_tree(s:&Input,n:SyntaxNode,depth:u64)->bool{
     if n.kind==42&&n.count>0{
         let mut pos:u64=n.body_start;let mut i:u64=0;
         while i<n.count{
-            let ty:Token=next(&s,pos);let path:Token=next(&s,token_span(ty).end);let variant:Token=next(&s,token_span(path).end);
-            if !identity(ty)||symbol(&s,path)!=14906||!identity(variant){return false;}
-            let mut after:Token=next(&s,token_span(variant).end);
+            let ty:Token=next(&s,pos);let path:Token=next(&s,token_span(ty).end);
+            if !identity(ty){return false;}
+            let mut end:u64=token_span(ty).end;
+            if symbol(&s,path)==14906{let variant:Token=next(&s,token_span(path).end);if !identity(variant){return false;}end=token_span(variant).end;}
+            let mut after:Token=next(&s,end);
             if symbol(&s,after)==40{
                 let name:Token=next(&s,token_span(after).end);let close:Token=next(&s,token_span(name).end);
                 if !identity(name)||symbol(&s,close)!=41{return false;}

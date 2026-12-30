@@ -125,7 +125,12 @@ pub fn stmt(s: &Spanned<Statement<'_>>) -> u64 {
                     .as_ref()
                     .map(|x| span_hash(x.span))
                     .unwrap_or(0);
-                let left = span_hash(a.value.enum_name.span)
+                let left = a
+                    .value
+                    .enum_name
+                    .as_ref()
+                    .map(|e| span_hash(e.span))
+                    .unwrap_or(0)
                     ^ span_hash(a.value.variant.span).rotate_left(7)
                     ^ bind.rotate_left(17);
                 h.rotate_left(7)

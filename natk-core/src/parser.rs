@@ -287,6 +287,7 @@ where
         });
     let match_arm = ident
         .then_ignore(sym("::"))
+        .or_not()
         .then(ident)
         .then(ident.delimited_by(sym("("), sym(")")).or_not())
         .then_ignore(sym("=>"))

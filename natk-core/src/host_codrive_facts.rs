@@ -587,7 +587,7 @@ impl<'src> Eval<'_, 'src> {
                 let mut out = Flow::empty();
                 for arm in arms {
                     let a = &arm.value;
-                    let (ty, tag) = self.variant(a.enum_name.value, a.variant.value)?;
+                    let (ty, tag) = self.variant(a.enum_name.as_ref()?.value, a.variant.value)?;
                     let payload = match &scrutinee {
                         Fact::Nominal(t, vars) if *t == ty => {
                             let Some((_, v)) = vars.iter().find(|(i, _)| *i == tag) else {

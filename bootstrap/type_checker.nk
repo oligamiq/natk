@@ -21,6 +21,7 @@ use bootstrap::semantic::CheckResult;
 use bootstrap::semantic::number_value;
 use bootstrap::semantic::string_value;
 use bootstrap::resolve::lookup;
+use bootstrap::resolve::record_field as symbol_field;
 use bootstrap::layout::type_lookup;
 use bootstrap::layout::type_kind;
 use bootstrap::layout::type_noncopy;
@@ -112,6 +113,34 @@ pub fn awaited_function(s:&Input,symbols:&Block,sigs:&Block,locals:&Block,owner:
         },
         Parse::Err(e)=>{return missing();},
     }
+}
+fn contextual_name(s:&Input,start:u64,end:u64)->bool{return word(&s,start,end,"Some")||word(&s,start,end,"None")||word(&s,start,end,"Ok")||word(&s,start,end,"Err");}
+pub fn contextual_bare_call(s:&Input,symbols:&Block,sigs:&Block,locals:&Block,owner:u64,start:u64,end:u64)->bool{
+    if !contextual_name(&s,start,end)||find_local(&s,&locals,start,end)!=missing(){return false;}
+    let sym:u64=lookup(&s,&symbols,scope(&sigs,owner),start,end);
+    if sym==missing(){return true;}
+    // A type declaration is not a callable; an unspecialized generic
+    // function is still a callable and must not become a variant.
+    let kind:u64=symbol_field(&symbols,sym,6);return kind!=60&&kind!=63;
+}
+#[copy]
+pub struct PatternHead{pub code:u64,pub start:u64,pub end:u64,pub variant_start:u64,pub variant_end:u64}
+pub fn nominal_pattern_head(s:&Input,layout:&Block,sc:u64,ty:u64,at:u64,limit:u64)->PatternHead{
+    let namespace:Token=next(&s,at);let ns:Span=token_span(namespace);
+    if !identity(namespace)||ns.end>limit{return PatternHead{code:1,start:ns.start,end:ns.end,variant_start:0,variant_end:0};}
+    let path:Token=next(&s,ns.end);let mut vs:Span=ns;
+    if symbol(&s,path)==14906{
+        let variant:Token=next(&s,token_span(path).end);vs=token_span(variant);
+        if !identity(variant)||vs.end>limit{return PatternHead{code:1,start:ns.start,end:vs.end,variant_start:0,variant_end:0};}
+        if type_lookup(&s,&layout,sc,ns.start,ns.end)!=ty&&!generic_constructor_matches(&s,&layout,sc,ns.start,ns.end,ty){return PatternHead{code:5,start:ns.start,end:vs.end,variant_start:0,variant_end:0};}
+    }
+    return PatternHead{code:0,start:ns.start,end:vs.end,variant_start:vs.start,variant_end:vs.end};
+}
+pub fn bare_variant_context(s:&Input,layout:&Block,expect:u64,start:u64,end:u64)->Variant{
+    if !contextual_name(&s,start,end)||type_kind(&layout,expect)!=4{return Variant{code:2,ty:0,member:missing(),payload:0};}
+    let member:u64=member_lookup(&s,&layout,expect,start,end);
+    if member==0{return Variant{code:4,ty:0,member:missing(),payload:0};}
+    return Variant{code:0,ty:expect,member:member,payload:member_type(&layout,member)};
 }
 pub fn variant_at(s:&Input,layout:&Block,sc:u64,n:ExprNode)->Variant{return variant_context(&s,&layout,sc,n,0);}
 pub fn variant_context(s:&Input,layout:&Block,sc:u64,n:ExprNode,expect:u64)->Variant{
@@ -242,7 +271,7 @@ pub fn known(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&Block,own
     if n.kind==4{return good(2);}
     if n.kind==3{
         let row:u64=find_local(&s,&locals,n.start,n.end);
-        if row==missing(){return bad(4,n.start,n.end);}
+        if row==missing(){if contextual_name(&s,n.start,n.end){return good(0);}return bad(4,n.start,n.end);}
         return good(local_type(&locals,row));
     }
     let sc:u64=scope(&sigs,owner);
@@ -261,7 +290,7 @@ pub fn known(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&Block,own
         if v.code==0{return good(v.ty);}
         match expression(&s,n.left_start,1,n.left_end){Parse::Ok(c)=>{if c.kind==5&&generic_template(&layout,&s,sc,c.left_start,c.left_end)!=0{return good(0);}},Parse::Err(e)=>{},}
         let f:u64=function_at(&s,&symbols,&sigs,&locals,owner,n.left_start,n.left_end);
-        if f==missing(){return bad(4,n.left_start,n.left_end);}
+        if f==missing(){if contextual_bare_call(&s,&symbols,&sigs,&locals,owner,n.left_start,n.left_end){return good(0);}return bad(4,n.left_start,n.left_end);}
         return good(signature_field(&sigs,f,5));
     }
     if n.kind==7&&n.op==1001{
@@ -358,7 +387,8 @@ pub fn typed(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&Block,own
         if ty!=4||string_value(&s,n.start,n.end).code!=0{return bad(12,n.start,n.end);}
         return good(ty);
     }
-    if n.kind==3||n.kind==4{return good(ty);}
+    if n.kind==3{if find_local(&s,&locals,n.start,n.end)==missing(){let v:Variant=bare_variant_context(&s,&layout,ty,n.start,n.end);if v.code!=0||v.payload!=3{return bad(5,n.start,n.end);}}return good(ty);}
+    if n.kind==4{return good(ty);}
     if n.kind==6{return typed_span(&s,&symbols,&layout,&sigs,&locals,owner,n.left_start,n.left_end,ty);}
     if n.kind==7{
         if n.op==1001{
@@ -449,7 +479,8 @@ pub fn typed(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&Block,own
         return good(ty);
     }
     if n.kind==9{
-        let v:Variant=call_variant_context(&s,&layout,sc,n.left_start,n.left_end,ty);
+        let mut v:Variant=call_variant_context(&s,&layout,sc,n.left_start,n.left_end,ty);
+        if v.code!=0&&contextual_bare_call(&s,&symbols,&sigs,&locals,owner,n.left_start,n.left_end){v=bare_variant_context(&s,&layout,ty,n.left_start,n.left_end);}
         if v.code==0{
             let mut expected:u64=0;if v.payload!=3{expected=1;}
             if n.arity!=expected{return bad(6,n.start,n.end);}

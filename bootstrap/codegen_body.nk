@@ -46,6 +46,8 @@ use bootstrap::type_checker::awaited_function;
 use bootstrap::type_checker::function_at;
 use bootstrap::type_checker::typed;
 use bootstrap::type_checker::scope as function_scope;
+use bootstrap::type_checker::nominal_pattern_head;
+use bootstrap::type_checker::PatternHead;
 use bootstrap::layout::type_lookup;
 use bootstrap::layout::type_kind;
 use bootstrap::layout::type_lanes;
@@ -1931,9 +1933,9 @@ fn prepare_codrive_match(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,local
     if !byte(&mut code,2)||!byte(&mut code,64){return graph_bad(101,start,end);}
     while i<match_node.count{
         let restored:OwnerResult=restore_snapshot(&mut locals,&states,entry.value);if restored.code!=0{return graph_body_error(owner_error(restored));}
-        let ns_token:Token=next(&s,pos);let ns:Span=token_span(ns_token);
-        let path:Token=next(&s,ns.end);let variant:Token=next(&s,token_span(path).end);let vs:Span=token_span(variant);
-        if !identity(ns_token)||symbol(&s,path)!=14906||!identity(variant)||vs.end>match_node.body_end||type_lookup(&s,&layout,sc,ns.start,ns.end)!=ty{return graph_bad(5,ns.start,vs.end);}
+        let head:PatternHead=nominal_pattern_head(&s,&layout,sc,ty,pos,match_node.body_end);
+        if head.code!=0{return graph_bad(head.code,head.start,head.end);}
+        let vs:Span=Span{start:head.variant_start,end:head.variant_end};
         let member:u64=member_lookup(&s,&layout,ty,vs.start,vs.end);
         if member==0{return graph_bad(4,vs.start,vs.end);}
         let tag:u64=member_ordinal(&layout,member);let payload:u64=member_type(&layout,member);
@@ -3128,9 +3130,9 @@ fn prepare_codrive_nominal_two(s:&Input,symbols:&Block,layout:&Block,sigs:&Block
     if !byte(&mut code,2)||!byte(&mut code,64){return graph_bad(101,start,end);}
     while i<match_node.count{
         let restored:OwnerResult=restore_snapshot(&mut locals,&states,entry.value);if restored.code!=0{return graph_body_error(owner_error(restored));}
-        let ns_token:Token=next(&s,pos);let ns:Span=token_span(ns_token);
-        let path:Token=next(&s,ns.end);let variant:Token=next(&s,token_span(path).end);let vs:Span=token_span(variant);
-        if !identity(ns_token)||symbol(&s,path)!=14906||!identity(variant)||vs.end>match_node.body_end||type_lookup(&s,&layout,sc,ns.start,ns.end)!=ty{return graph_bad(5,ns.start,vs.end);}
+        let head:PatternHead=nominal_pattern_head(&s,&layout,sc,ty,pos,match_node.body_end);
+        if head.code!=0{return graph_bad(head.code,head.start,head.end);}
+        let vs:Span=Span{start:head.variant_start,end:head.variant_end};
         let member:u64=member_lookup(&s,&layout,ty,vs.start,vs.end);
         if member==0{return graph_bad(4,vs.start,vs.end);}
         let tag:u64=member_ordinal(&layout,member);let payload:u64=member_type(&layout,member);
@@ -3408,10 +3410,9 @@ fn prepare_codrive_terminal_match(s:&Input,symbols:&Block,layout:&Block,sigs:&Bl
     while i<n.count{
         let restored:OwnerResult=restore_snapshot(&mut locals,&states,entry.value);
         if restored.code!=0{return graph_body_error(owner_error(restored));}
-        let namespace:Token=next(&s,pos);let ns:Span=token_span(namespace);
-        let path:Token=next(&s,ns.end);let variant:Token=next(&s,token_span(path).end);let vs:Span=token_span(variant);
-        if !identity(namespace)||symbol(&s,path)!=14906||!identity(variant)||vs.end>n.body_end{return graph_bad(1,ns.start,vs.end);}
-        if type_lookup(&s,&layout,scope,ns.start,ns.end)!=ty{return graph_bad(5,ns.start,vs.end);}
+        let head:PatternHead=nominal_pattern_head(&s,&layout,scope,ty,pos,n.body_end);
+        if head.code!=0{return graph_bad(head.code,head.start,head.end);}
+        let vs:Span=Span{start:head.variant_start,end:head.variant_end};
         let member:u64=member_lookup(&s,&layout,ty,vs.start,vs.end);
         if member==0{return graph_bad(4,vs.start,vs.end);}
         let tag:u64=member_ordinal(&layout,member);
@@ -3571,8 +3572,9 @@ fn repeat_match_ready(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&
     if !byte(&mut code,2)||!byte(&mut code,64){return repeat_bad(101,start,end);}
     while i<match_node.count{
         let restored:OwnerResult=restore_snapshot(&mut locals,&states,entry.value);if restored.code!=0{return repeat_error(owner_error(restored));}
-        let ns_token:Token=next(&s,pos);let ns:Span=token_span(ns_token);let path:Token=next(&s,ns.end);let variant:Token=next(&s,token_span(path).end);let vs:Span=token_span(variant);
-        if !identity(ns_token)||symbol(&s,path)!=14906||!identity(variant)||vs.end>match_node.body_end||type_lookup(&s,&layout,sc,ns.start,ns.end)!=ty{return repeat_bad(5,ns.start,vs.end);}
+        let head:PatternHead=nominal_pattern_head(&s,&layout,sc,ty,pos,match_node.body_end);
+        if head.code!=0{return repeat_bad(head.code,head.start,head.end);}
+        let vs:Span=Span{start:head.variant_start,end:head.variant_end};
         let member:u64=member_lookup(&s,&layout,ty,vs.start,vs.end);if member==0{return repeat_bad(4,vs.start,vs.end);}
         let tag:u64=member_ordinal(&layout,member);let payload:u64=member_type(&layout,member);
         if tag>=count||(seen&(1<<tag))!=0{return repeat_bad(3,vs.start,vs.end);}seen=seen|(1<<tag);
@@ -3823,8 +3825,9 @@ fn fact_retry_op(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,f:u64)->bool{
     if type_kind(&layout,ty)!=4||member_count(&layout,ty)!=2||!type_noncopy(&layout,ty){return false;}
     let scope:u64=function_scope(&sigs,f);let mut seen:u64=0;let mut i:u64=0;let mut pos:u64=match_node.body_start;
     while i<2{
-        let ns_t:Token=next(&s,pos);let ns:Span=token_span(ns_t);let path:Token=next(&s,ns.end);let name:Token=next(&s,token_span(path).end);let vs:Span=token_span(name);
-        if !identity(ns_t)||symbol(&s,path)!=14906||!identity(name)||type_lookup(&s,&layout,scope,ns.start,ns.end)!=ty{return false;}
+        let head:PatternHead=nominal_pattern_head(&s,&layout,scope,ty,pos,match_node.body_end);
+        if head.code!=0{return false;}
+        let vs:Span=Span{start:head.variant_start,end:head.variant_end};
         let member:u64=member_lookup(&s,&layout,ty,vs.start,vs.end);if member==0{return false;}let tag:u64=member_ordinal(&layout,member);if tag>1||(seen&(1<<tag))!=0{return false;}seen=seen|(1<<tag);
         let op:Token=next(&s,vs.end);let bind:Token=next(&s,token_span(op).end);let bp:Span=token_span(bind);let cl:Token=next(&s,bp.end);let arrow:Token=next(&s,token_span(cl).end);
         if symbol(&s,op)!=40||!identity(bind)||symbol(&s,cl)!=41||symbol(&s,arrow)!=15933{return false;}

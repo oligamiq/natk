@@ -43,6 +43,7 @@ fn natk_statement_and_type_parser_matches_stage0_block_ast() {
         "{let mut x:u64=1;while x<5 {if x==3 {break;} else if false {continue;} else {x=x+1;}} return x;}",
         "{#[require(no_alloc)] let x: &mut frozen T = foo(); #[expect_eliminated(branch)] if true {return x;}}",
         "{match x { Token::End=>{return;},Token::Ident(p)=>{p.end},Token::Err(e)=>{return e;},} }",
+        "{match x { Some(p)=>{return p;},None=>{return;},} }",
         "{let s=Pair{a:1,b:2}; s.a = s.b + 2; {foo();} s.a}",
         "{}",
     ] {

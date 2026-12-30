@@ -332,3 +332,16 @@ async fn main()->u64{
         assert!(publication.is_none());
     }
 }
+
+#[test]
+fn contextual_owner_patterns_keep_actual_task_graph_and_settlement() {
+    let main = MAIN
+        .replace("TaskSpawnU64::Spawned(owner)", "Spawned(owner)")
+        .replace("TaskSpawnU64::Refused(cold)", "Refused(cold)");
+    for a in [build(&main), native_task(&main)] {
+        exact_graph(&a);
+        let (v, r) = execute_with_codrive_task_wakes(&a, 2_000_000, [TaskWake::Release]).unwrap();
+        assert_eq!(v, Value::U64(42));
+        assert_eq!((r.workers_started, r.guest_resume_calls), (1, 1));
+    }
+}
