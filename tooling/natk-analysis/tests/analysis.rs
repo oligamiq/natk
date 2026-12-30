@@ -489,3 +489,56 @@ fn self_finite_pattern_references_actual_enum_not_global_spelling() {
         }
     }
 }
+
+#[test]
+fn generic_impl_binders_have_exact_scope_across_methods() {
+    let source = "#[copy]struct Box<T>{v:T}impl<U> Box<U>{pub fn new(x:U)->Self{return Self{v:x};}pub fn with<V>(x:Self,y:V)->(Self,V){return (x,y);}pub fn get(x:Self)->U{return x.v;}}fn other<U>(x:U)->U{return x;}fn main()->u64{return 42;}";
+    let snapshot = Snapshot::new(source);
+    assert!(
+        snapshot.diagnostics.is_empty(),
+        "{:?}",
+        snapshot.diagnostics
+    );
+    let binder = source.find("impl<U>").unwrap() + "impl<".len();
+    let method = source.find("with<V>").unwrap() + "with<".len();
+    let other = source.find("other<U>").unwrap() + "other<".len();
+    let owner = source.find("struct Box").unwrap() + "struct ".len();
+    for (offset, _) in source.match_indices("Self") {
+        assert_eq!(
+            snapshot
+                .symbol_at(offset)
+                .map(|id| snapshot.symbols[id].name.start),
+            Some(owner)
+        );
+    }
+    for offset in [
+        source.find("Box<U>").unwrap() + "Box<".len(),
+        source.find("new(x:U)").unwrap() + "new(x:".len(),
+        source.find("get(x:Self)->U").unwrap() + "get(x:Self)->".len(),
+    ] {
+        assert_eq!(
+            snapshot
+                .symbol_at(offset)
+                .map(|id| snapshot.symbols[id].name.start),
+            Some(binder)
+        );
+    }
+    for offset in [
+        source.find("y:V").unwrap() + "y:".len(),
+        source.find("(Self,V)").unwrap() + "(Self,".len(),
+    ] {
+        assert_eq!(
+            snapshot
+                .symbol_at(offset)
+                .map(|id| snapshot.symbols[id].name.start),
+            Some(method)
+        );
+    }
+    let usage = source.find("other<U>(x:U)").unwrap() + "other<U>(x:".len();
+    assert_eq!(
+        snapshot
+            .symbol_at(usage)
+            .map(|id| snapshot.symbols[id].name.start),
+        Some(other)
+    );
+}

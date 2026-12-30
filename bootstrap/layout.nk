@@ -30,6 +30,7 @@ use bootstrap::syntax::empty;
 use bootstrap::syntax::type_parse;
 use bootstrap::module_parser::item;
 use bootstrap::module_parser::generic_parameters;
+use bootstrap::module_parser::impl_parameter_at;
 use bootstrap::module_parser::named_payload_fields;
 use bootstrap::resolve::record_count as symbol_count;
 use bootstrap::resolve::record_field as symbol_field;
@@ -89,14 +90,28 @@ pub fn type_for_symbol(b:&Block,symbol:u64)->u64{
     }
     return 0;
 }
-// Only an actual concrete source declaration is an owner in the bounded
-// static impl registry. Primitive, tuple, anonymous and applied types are
-// not reinterpreted as same-shaped owners.
+// A concrete nominal receiver maps to its actual source declaration.
+// Applied identities retain the exact template row and ordered argument
+// records. Tuple/anonymous/internal primitive layouts are never owners.
 pub fn type_declaration_symbol(b:&Block,ty:u64)->u64{
-    if type_kind(&b,ty)<2||(cell(&b,ty,7)&(16|32|256))!=0{return missing();}
-    let symbol:u64=cell(&b,ty,4);
-    if symbol==0{return missing();}
+    if type_kind(&b,ty)<2{return missing();}
+    let flags:u64=cell(&b,ty,7);
+    if (flags&(32|256))!=0{return missing();}
+    let mut symbol:u64=cell(&b,ty,4);
+    if (flags&16)!=0{
+        if cell(&b,symbol,0)!=7||cell(&b,symbol,1)!=cell(&b,ty,1){return missing();}
+        symbol=cell(&b,symbol,4);
+    }
+    if symbol==0||symbol==missing(){return missing();}
     return symbol-1;
+}
+pub fn instance_owner_arity(b:&Block,ty:u64)->u64{
+    if ty==0||type_kind(&b,ty)<2{return 0;}
+    let flags:u64=cell(&b,ty,7);
+    if (flags&16)==0||(flags&(32|256))!=0{return 0;}
+    let template:u64=cell(&b,ty,4);
+    if cell(&b,template,0)!=7{return 0;}
+    return cell(&b,template,6);
 }
 pub fn type_lookup(s:&Input,b:&Block,scope:u64,start:u64,end:u64)->u64{
     if word(&s,start,end,"u64"){return 1;}
@@ -648,17 +663,43 @@ fn callable_env_matches(s:&Input,b:&Block,scope:u64,caller_env:u64,callee:ExprNo
     }
     return at==callee.right_end;
 }
-pub fn intern_static_method_env(b:&mut Block,target:u64,scope:u64,decl:SyntaxNode,self_ty:u64)->LayoutResult{
-    if target==missing()||decl.kind!=60||(decl.aux&8)!=0||type_declaration_symbol(&b,self_ty)==missing(){return bad(7,decl.start,decl.end);}
-    let mut row:u64=16;let end:u64=rows(&b)+16;
+// Append lexical impl binder names from the actual parent declaration;
+// method explicit argument rows occupy ordinals [0,method_count).  Self
+// remains the exact nominal owner in env cell5, never a parameter row.
+fn append_owner_binders(s:&Input,b:&mut Block,env:u64,self_ty:u64,scope:u64,params:SyntaxNode,method_count:u64)->bool{
+    if params.count!=instance_owner_arity(&b,self_ty)||params.count>16{return false;}
+    let mut i:u64=0;
+    while i<params.count{
+        match impl_parameter_at(&s,params,i){
+            Parsed::Ok(p)=>{
+                if p.aux!=0{return false;}
+                let ty:u64=argument(&b,self_ty,i);
+                if ty==0||!append(&mut b,8,scope,p.name_start,p.name_end,env,ty,method_count+i,0,p.start,p.end){return false;}
+            },Parsed::Err(e)=>{return false;},
+        }i=i+1;
+    }
+    return true;
+}
+fn dynamic_callable_environment(b:&Block,row:u64)->bool{
+    if cell(&b,row,0)!=9{return false;}
+    if cell(&b,row,6)!=0{return true;}
+    let self_ty:u64=cell(&b,row,5);
+    return self_ty!=0&&instance_owner_arity(&b,self_ty)!=0;
+}
+pub fn intern_static_method_env(s:&Input,b:&mut Block,target:u64,scope:u64,decl:SyntaxNode,self_ty:u64,impl_params:SyntaxNode)->LayoutResult{
+    if target==missing()||decl.kind!=60||(decl.aux&8)!=0||type_declaration_symbol(&b,self_ty)==missing()||impl_params.count!=instance_owner_arity(&b,self_ty){return bad(7,decl.start,decl.end);}
+    let mut row:u64=16;let end:u64=rows(&b)+16;let mut count:u64=0;
     while row<end{
         if cell(&b,row,0)==9&&cell(&b,row,4)==target+1&&cell(&b,row,5)==self_ty&&cell(&b,row,6)==0{return ok(row);}
+        if impl_params.count!=0&&dynamic_callable_environment(&b,row){count=count+1;}
         row=row+1;
     }
-    if end>281474976710655||!append(&mut b,9,scope,decl.name_start,decl.name_end,target+1,self_ty,0,16,decl.start,decl.end){return bad(11,decl.start,decl.end);}
+    if count>=256||end>281474976710655||!append(&mut b,9,scope,decl.name_start,decl.name_end,target+1,self_ty,0,16,decl.start,decl.end){return bad(11,decl.start,decl.end);}
+    if !append_owner_binders(&s,&mut b,end,self_ty,scope,impl_params,0){return bad(7,decl.start,decl.end);}
     return ok(end);
 }
-pub fn intern_callable_env(s:&Input,b:&mut Block,caller_scope:u64,caller_env:u64,target:u64,target_scope:u64,decl:SyntaxNode,callee:ExprNode,self_ty:u64)->LayoutResult{
+pub fn intern_callable_env(s:&Input,b:&mut Block,caller_scope:u64,caller_env:u64,target:u64,target_scope:u64,decl:SyntaxNode,callee:ExprNode,self_ty:u64,impl_params:SyntaxNode)->LayoutResult{
+    if impl_params.count!=instance_owner_arity(&b,self_ty){return bad(7,callee.start,callee.end);}
     if callee.kind!=23||callee.arity==0||callee.arity>16||target==missing()||decl.kind!=60||(decl.aux&8)==0||(self_ty!=0&&type_declaration_symbol(&b,self_ty)==missing()){return bad(7,callee.start,callee.end);}
     let mut params:SyntaxNode=empty();
     match generic_parameters(&s,decl.name_end,decl.end){
@@ -682,7 +723,7 @@ pub fn intern_callable_env(s:&Input,b:&mut Block,caller_scope:u64,caller_env:u64
     }
     let mut row:u64=16;let end:u64=rows(&b)+16;let mut count:u64=0;
     while row<end{
-        if cell(&b,row,0)==9&&cell(&b,row,6)!=0{
+        if dynamic_callable_environment(&b,row){
             count=count+1;
             if cell(&b,row,4)==target+1&&cell(&b,row,5)==self_ty&&cell(&b,row,6)==callee.arity&&callable_env_matches(&s,&b,caller_scope,caller_env,callee,row){return ok(row);}
         }
@@ -704,6 +745,7 @@ pub fn intern_callable_env(s:&Input,b:&mut Block,caller_scope:u64,caller_env:u64
         }
         p=token_span(next(&s,pp.end)).end;i=i+1;
     }
+    if !append_owner_binders(&s,&mut b,env,self_ty,target_scope,impl_params,callee.arity){return bad(7,callee.start,callee.end);}
     return ok(env);
 }
 // Materialize type uses under the real concrete substitution before any

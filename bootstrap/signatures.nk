@@ -33,18 +33,22 @@ use bootstrap::parser::ExprNode;
 use bootstrap::syntax::SyntaxNode;
 use bootstrap::syntax::Parsed;
 use bootstrap::syntax::type_parse;
+use bootstrap::syntax::empty;
 use bootstrap::syntax::block as parse_block;
 use bootstrap::syntax::statement;
 use bootstrap::module_parser::item;
 use bootstrap::module_parser::generic_parameters;
+use bootstrap::module_parser::impl_parameter_at;
 use bootstrap::resolve::record_count as symbol_count;
 use bootstrap::resolve::record_field as symbol_field;
 use bootstrap::resolve::lookup;
 use bootstrap::resolve::find_associated;
+use bootstrap::resolve::method_impl_parameters;
 use bootstrap::resolve::request_target;
 use bootstrap::layout::type_lookup;
 use bootstrap::layout::type_declaration_symbol;
 use bootstrap::layout::type_for_symbol;
+use bootstrap::layout::instance_owner_arity;
 use bootstrap::layout::callable_self_type;
 use bootstrap::layout::intern_static_method_env;
 use bootstrap::layout::member_lookup;
@@ -115,6 +119,18 @@ pub fn find_instance(t:&Block,sym:u64,a:TypeArguments)->u64{
     let key:u64=argument_flags(a);let count:u64=record_count(&t);let mut i:u64=0;
     while i<count{
         if record_field(&t,i,0)==1&&record_field(&t,i,1)==sym&&(record_field(&t,i,6)&8)!=0&&(record_field(&t,i,6)&18446744073709551600)==key{return i;}
+        i=i+1;
+    }
+    return missing();
+}
+fn find_associated_instance(t:&Block,sym:u64,a:TypeArguments)->u64{
+    if a.valid==0||a.environment==0||a.environment>281474976710655{return missing();}
+    let key:u64=argument_flags(a);let count:u64=record_count(&t);let mut i:u64=0;
+    while i<count{
+        if record_field(&t,i,0)==1&&record_field(&t,i,1)==sym{
+            let flags:u64=record_field(&t,i,6);
+            if (flags&4)!=0&&((flags&8)!=0)==(a.count!=0)&&(flags&18446744073709551600)==key{return i;}
+        }
         i=i+1;
     }
     return missing();
@@ -217,13 +233,21 @@ fn validate_template(s:&Input,n:SyntaxNode,g:SyntaxNode)->bool{
 // Validate symbolic associated signature types before dropping an unused
 // template. Source declarations and lexical generic names are exact; do
 // not materialize an arbitrary placeholder concrete type to check them.
-fn associated_header_type(s:&Input,symbols:&Block,scope:u64,n:SyntaxNode,g:SyntaxNode,ty:SyntaxNode,depth:u64)->bool{
+fn associated_header_type(s:&Input,symbols:&Block,scope:u64,n:SyntaxNode,g:SyntaxNode,impl_params:SyntaxNode,ty:SyntaxNode,depth:u64)->bool{
     if depth>=64{return false;}
     if ty.kind==20||ty.kind==23{
         let mut i:u64=0;let mut parameter:bool=false;
         while i<g.count{
             let p:Span=template_parameter(&s,n.name_end,i);
             if same(&s,p.start,p.end,ty.name_start,ty.name_end){parameter=true;break;}
+            i=i+1;
+        }
+        i=0;
+        while i<impl_params.count{
+            match impl_parameter_at(&s,impl_params,i){
+                Parsed::Ok(p)=>{if same(&s,p.name_start,p.name_end,ty.name_start,ty.name_end){parameter=true;break;}},
+                Parsed::Err(e)=>{return false;},
+            }
             i=i+1;
         }
         if parameter||word(&s,ty.name_start,ty.name_end,"Self")||word(&s,ty.name_start,ty.name_end,"u64")||word(&s,ty.name_start,ty.name_end,"bool")||word(&s,ty.name_start,ty.name_end,"str16"){
@@ -243,7 +267,7 @@ fn associated_header_type(s:&Input,symbols:&Block,scope:u64,n:SyntaxNode,g:Synta
     }else if ty.kind!=21&&ty.kind!=22&&ty.kind!=24{return false;}
     if ty.kind==21||ty.kind==22{
         match type_parse(&s,ty.body_start,ty.body_end){
-            Parsed::Ok(child)=>{return associated_header_type(&s,&symbols,scope,n,g,child,depth+1);},
+            Parsed::Ok(child)=>{return associated_header_type(&s,&symbols,scope,n,g,impl_params,child,depth+1);},
             Parsed::Err(e)=>{return false;},
         }
     }
@@ -251,7 +275,7 @@ fn associated_header_type(s:&Input,symbols:&Block,scope:u64,n:SyntaxNode,g:Synta
     while i<ty.count{
         match type_parse(&s,pos,ty.end){
             Parsed::Ok(child)=>{
-                if !associated_header_type(&s,&symbols,scope,n,g,child,depth+1){return false;}
+                if !associated_header_type(&s,&symbols,scope,n,g,impl_params,child,depth+1){return false;}
                 pos=token_span(next(&s,child.end)).end;
             },
             Parsed::Err(e)=>{return false;},
@@ -260,11 +284,19 @@ fn associated_header_type(s:&Input,symbols:&Block,scope:u64,n:SyntaxNode,g:Synta
     }
     return true;
 }
-fn associated_header(s:&Input,symbols:&Block,scope:u64,n:SyntaxNode,g:SyntaxNode)->bool{
+fn associated_header(s:&Input,symbols:&Block,scope:u64,n:SyntaxNode,g:SyntaxNode,impl_params:SyntaxNode)->bool{
     let mut param:u64=0;
     while param<g.count{
         let p:Span=template_parameter(&s,n.name_end,param);
-        if word(&s,p.start,p.end,"Self"){return false;}param=param+1;
+        if word(&s,p.start,p.end,"Self"){return false;}
+        let mut i:u64=0;
+        while i<impl_params.count{
+            match impl_parameter_at(&s,impl_params,i){
+                Parsed::Ok(q)=>{if same(&s,p.start,p.end,q.name_start,q.name_end){return false;}},
+                Parsed::Err(e)=>{return false;},
+            }i=i+1;
+        }
+        param=param+1;
     }
     let open:Token=next(&s,g.end);let start:u64=token_span(open).end;
     if symbol(&s,open)!=40{return false;}
@@ -287,7 +319,7 @@ fn associated_header(s:&Input,symbols:&Block,scope:u64,n:SyntaxNode,g:SyntaxNode
         if symbol(&s,colon)!=58{return false;}
         match type_parse(&s,token_span(colon).end,n.body_start){
             Parsed::Ok(q)=>{
-                if !associated_header_type(&s,&symbols,scope,n,g,q,0){return false;}
+                if !associated_header_type(&s,&symbols,scope,n,g,impl_params,q,0){return false;}
                 let sep:Token=next(&s,q.end);pos=token_span(sep).end;
                 if symbol(&s,sep)==41{if i+1!=n.count{return false;}}
                 else if symbol(&s,sep)!=44{return false;}
@@ -303,7 +335,7 @@ fn associated_header(s:&Input,symbols:&Block,scope:u64,n:SyntaxNode,g:SyntaxNode
     let arrow:Token=next(&s,pos);
     if symbol(&s,arrow)==15917{
         match type_parse(&s,token_span(arrow).end,n.body_start){
-            Parsed::Ok(q)=>{return associated_header_type(&s,&symbols,scope,n,g,q,0);},
+            Parsed::Ok(q)=>{return associated_header_type(&s,&symbols,scope,n,g,impl_params,q,0);},
             Parsed::Err(e)=>{return false;},
         }
     }
@@ -1152,10 +1184,13 @@ fn discover_instances(s:&Input,symbols:&Block,types:&mut Block,t:&mut Block,scan
                                     let target_scope:u64=symbol_field(&symbols,sym,1);
                                     match item(&s,st,en){
                                         Parsed::Ok(n)=>{
-                                            let env:LayoutResult=intern_callable_env(&s,&mut types,scope,caller_args.environment,sym,target_scope,n,callee,self_ty);
+                                            let mut impl_params:SyntaxNode=empty();
+                                            if associated{match method_impl_parameters(&s,&symbols,sym){Parsed::Ok(p)=>{impl_params=p;},Parsed::Err(e)=>{return bad(2,e.start,e.end);},}}
+                                            let env:LayoutResult=intern_callable_env(&s,&mut types,scope,caller_args.environment,sym,target_scope,n,callee,self_ty,impl_params);
                                             if env.code!=0{return bad(2,env.start,env.end);}
                                             let args:TypeArguments=TypeArguments{valid:1,count:callee.arity,environment:env.value};
-                                            let mut target:u64=find_instance(&t,sym,args);
+                                            let mut target:u64=missing();
+                                            if associated{target=find_associated_instance(&t,sym,args);}else{target=find_instance(&t,sym,args);}
                                             if target==missing(){
                                                 if instances>=256{return bad(7,callee.start,callee.end);}
                                                 let prepared:LayoutResult=prepare_callable_types(&s,&mut types,target_scope,n,env.value);
@@ -1183,7 +1218,29 @@ fn discover_instances(s:&Input,symbols:&Block,types:&mut Block,t:&mut Block,scan
                                         let sym:u64=find_associated(&s,&symbols,scope,type_declaration_symbol(&types,receiver),head.right_start,head.right_end);
                                         if parameter&&(sym==missing()||(symbol_field(&symbols,sym,7)&8)!=0){return bad(2,head.start,head.end);}
                                         if sym!=missing()&&(symbol_field(&symbols,sym,7)&8)==0{
-                                            let target:u64=find_callable(&t,sym);
+                                            let mut target:u64=missing();
+                                            if instance_owner_arity(&types,receiver)==0{target=find_callable(&t,sym);}
+                                            else{
+                                                let st:u64=symbol_field(&symbols,sym,4);let en:u64=symbol_field(&symbols,sym,5);
+                                                let target_scope:u64=symbol_field(&symbols,sym,1);
+                                                match item(&s,st,en){
+                                                    Parsed::Ok(n)=>{
+                                                        let mut impl_params:SyntaxNode=empty();
+                                                        match method_impl_parameters(&s,&symbols,sym){Parsed::Ok(p)=>{impl_params=p;},Parsed::Err(e)=>{return bad(2,e.start,e.end);},}
+                                                        let env:LayoutResult=intern_static_method_env(&s,&mut types,sym,target_scope,n,receiver,impl_params);
+                                                        if env.code!=0{return bad(2,env.start,env.end);}
+                                                        let args:TypeArguments=TypeArguments{valid:1,count:0,environment:env.value};
+                                                        target=find_associated_instance(&t,sym,args);
+                                                        if target==missing(){
+                                                            if instances>=256{return bad(7,head.start,head.end);}
+                                                            let prepared:LayoutResult=prepare_callable_types(&s,&mut types,target_scope,n,env.value);
+                                                            if prepared.code!=0{return bad(2,prepared.start,prepared.end);}
+                                                            let r:SignatureResult=callable(&s,&types,&mut t,sym,target_scope,n,args,true);
+                                                            if r.code!=0{return r;}target=r.value;instances=instances+1;
+                                                        }
+                                                    },Parsed::Err(e)=>{return bad(1,e.start,e.end);},
+                                                }
+                                            }
                                             if target==missing()||!append_callsite(&mut t,owner,sym,head.start,head.end,target){return bad(7,head.start,head.end);}
                                         }
                                     }
@@ -1342,12 +1399,14 @@ pub fn collect(s:&Input,symbols:&Block,types:&mut Block,t:&mut Block)->Signature
                 match item(&s,st,en){
                     Parsed::Err(e)=>{return bad(1,e.start,e.end);},
                     Parsed::Ok(n)=>{
-                        if (n.aux&8)!=0{
+                        let mut impl_params:SyntaxNode=empty();
+                        if associated{match method_impl_parameters(&s,&symbols,i){Parsed::Ok(p)=>{impl_params=p;},Parsed::Err(e)=>{return bad(2,e.start,e.end);},}}
+                        if (n.aux&8)!=0||impl_params.count!=0{
                             if has_flavor(&s,n.start,n.end){return bad(4,n.start,n.name_end);}
                             has_templates=true;
                             if !associated&&owner==0&&word(&s,n.name_start,n.name_end,"main"){return bad(3,n.name_start,n.name_end);}
                             match generic_parameters(&s,n.name_end,n.end){
-                                Parsed::Ok(g)=>{if !validate_template(&s,n,g)||(associated&&!associated_header(&s,&symbols,owner,n,g)){return bad(2,n.name_end,g.end);}},
+                                Parsed::Ok(g)=>{if ((n.aux&8)!=0&&!validate_template(&s,n,g))||(associated&&!associated_header(&s,&symbols,owner,n,g,impl_params)){return bad(2,n.name_end,g.end);}},
                                 Parsed::Err(e)=>{return bad(1,e.start,e.end);},
                             }
                         }else{
@@ -1357,10 +1416,10 @@ pub fn collect(s:&Input,symbols:&Block,types:&mut Block,t:&mut Block)->Signature
                                 let self_ty:u64=type_for_symbol(&types,symbol_field(&symbols,i,8));
                                 if self_ty==0||(type_kind(&types,self_ty)==4&&member_lookup(&s,&types,self_ty,n.name_start,n.name_end)!=0){return bad(2,n.name_start,n.name_end);}
                                 match generic_parameters(&s,n.name_end,n.end){
-                                    Parsed::Ok(g)=>{if !associated_header(&s,&symbols,owner,n,g){return bad(2,n.name_end,n.end);}},
+                                    Parsed::Ok(g)=>{if !associated_header(&s,&symbols,owner,n,g,impl_params){return bad(2,n.name_end,n.end);}},
                                     Parsed::Err(e)=>{return bad(1,e.start,e.end);},
                                 }
-                                let env:LayoutResult=intern_static_method_env(&mut types,i,owner,n,self_ty);
+                                let env:LayoutResult=intern_static_method_env(&s,&mut types,i,owner,n,self_ty,impl_params);
                                 if env.code!=0{return bad(2,env.start,env.end);}
                                 let prepared:LayoutResult=prepare_callable_types(&s,&mut types,owner,n,env.value);
                                 if prepared.code!=0{return bad(2,prepared.start,prepared.end);}

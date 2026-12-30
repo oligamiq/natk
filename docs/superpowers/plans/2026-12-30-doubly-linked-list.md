@@ -181,11 +181,14 @@ a typed field selector (actual initialization later).
   impl owners, receiver sugar and full field encapsulation remain Stage 2.
 
 Stage 2A concrete static associated declarations and exact lexical Self,
-Stage 2B private product field checks with original module provenance are
-verified in Rust/Native. See `2026-12-31-list-stage2-progress.md` for actual
-RED/GREEN, runtime/ownership and native fixedpoint evidence. Generic impl
-owners/bounds, value receivers and typed field selectors remain OPEN.
-Do not count Stage 2 as complete.
+2B private product field checks with original module provenance, and 2C
+finite exact generic impl owner/explicit method argument specialization
+gates are verified in Rust/Native. See `2026-12-31-list-stage2-progress.md`
+for actual RED/GREEN, runtime/ownership and native fixedpoint evidence.
+The approved `M: Memory` bound syntax parses but its unregistered
+contract rejects until actual Stage6 implementation. By-value receiver
+sugar, typed dot calls, actual Memory bounds and typed field selectors
+remain OPEN. Do not count Stage 2 as complete.
 
 Subsequent dependency-ordered Stage 2 slices: ordinary static associated
 declarations and exact lexical Self owner (not an extra method type argument);

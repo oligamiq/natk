@@ -27,12 +27,15 @@ struct Key<'a> {
 // identifiers and ordinary type-parameter substitution keys.
 pub(crate) const ASSOCIATED_SELF: &str = "$impl-self";
 
+#[derive(Clone, Copy)]
 pub(crate) struct AssociatedDecl<'a> {
     pub owner: &'a str,
     pub member: &'a str,
     pub callable: &'a str,
     pub public: bool,
     pub module: usize,
+    pub owner_count: usize,
+    pub method_count: usize,
 }
 
 struct Context<'a> {
@@ -107,16 +110,106 @@ impl<'a> Context<'a> {
         }
         Ok(())
     }
-    fn enter_source(&mut self, name: Option<&'a str>, source_modules: &HashMap<&str, usize>) {
+    // Recover the original declaration and exact argument key from an
+    // actual nominal instance. Never split generated names or compare lanes.
+    fn receiver_parts(&self, receiver: &'a str) -> (&'a str, Vec<&'a str>) {
+        for (i, key) in self.keys.iter().enumerate() {
+            if self.names[i].get().is_some_and(|name| name == receiver)
+                && matches!(
+                    self.module.items[key.template].value,
+                    Item::Struct(_) | Item::Enum(_) | Item::Resource(_)
+                )
+            {
+                if let Some((name, _)) = template_info(&self.module.items[key.template].value) {
+                    return (name, key.arguments.clone());
+                }
+            }
+        }
+        (receiver, vec![])
+    }
+    fn associated_member(
+        &self,
+        receiver: &'a str,
+        member: &str,
+    ) -> Option<(AssociatedDecl<'a>, Vec<&'a str>)> {
+        let (owner, args) = self.receiver_parts(receiver);
+        self.associated
+            .iter()
+            .find(|m| m.owner == owner && m.member == member)
+            .copied()
+            .map(|m| (m, args))
+    }
+    fn associate_instance(
+        &mut self,
+        member: AssociatedDecl<'a>,
+        owner_args: Vec<&'a str>,
+        types: &[Spanned<Type<'a>>],
+        span: Span,
+    ) -> ResultT<&'a str> {
+        if owner_args.len() != member.owner_count {
+            return Err(error(
+                span,
+                "associated call requires actual concrete owner specialization",
+            ));
+        }
+        if types.len() != member.method_count {
+            return Err(error(
+                span,
+                "wrong explicit associated method generic arity",
+            ));
+        }
+        if owner_args.is_empty() && types.is_empty() {
+            return Ok(member.callable);
+        }
+        let mut args: Vec<_> = owner_args
+            .into_iter()
+            .map(|name| Spanned {
+                value: Type::Named(name),
+                span,
+            })
+            .collect();
+        args.extend(types.iter().cloned());
+        self.instance(member.callable, &args, span, false)
+    }
+    fn enter_source(
+        &mut self,
+        name: Option<&'a str>,
+        source_modules: &HashMap<&str, usize>,
+        arguments: &[&'a str],
+        span: Span,
+    ) -> ResultT<()> {
         self.active_module = name
             .and_then(|name| source_modules.get(name).copied())
             .unwrap_or(0);
-        self.active_owner = name.and_then(|name| {
-            self.associated
-                .iter()
-                .find(|m| m.callable == name)
-                .map(|m| m.owner)
-        });
+        self.active_owner = None;
+        if let Some(member) =
+            name.and_then(|name| self.associated.iter().find(|m| m.callable == name).copied())
+        {
+            if member.owner_count == 0 {
+                self.active_owner = Some(member.owner);
+            } else {
+                if arguments.len() != member.owner_count + member.method_count {
+                    return Err(error(span, "invalid concrete method instance key"));
+                }
+                let template = self
+                    .template(member.owner, true)
+                    .ok_or_else(|| error(span, "missing original generic impl owner"))?;
+                let id = self
+                    .keys
+                    .iter()
+                    .position(|k| {
+                        k.template == template && k.arguments == arguments[..member.owner_count]
+                    })
+                    .ok_or_else(|| error(span, "method instance has no actual concrete owner"))?;
+                self.active_owner = Some(
+                    self.names[id]
+                        .get()
+                        .ok_or_else(|| error(span, "missing concrete Self identity"))?
+                        .as_str(),
+                );
+            }
+        }
+        Ok(())
     }
 
     fn nominal_instance_count(&self) -> usize {
@@ -392,14 +485,13 @@ impl<'a> Context<'a> {
                         callee: original,
                         arguments: types,
                     } => {
+                        let mut associated = None;
                         let name = match &original.value {
                             Expr::Name(name) => *name,
                             Expr::Path { namespace, name } => {
-                                let owner = self.receiver_name(namespace, env, original.span)?;
-                                let Some(member) = self
-                                    .associated
-                                    .iter()
-                                    .find(|m| m.owner == owner && m.member == name.value)
+                                let receiver = self.receiver_name(namespace, env, original.span)?;
+                                let Some((member, owner_args)) =
+                                    self.associated_member(receiver, name.value)
                                 else {
                                     return Err(error(
                                         callee.span,
@@ -412,6 +504,7 @@ impl<'a> Context<'a> {
                                         "cannot call private associated member",
                                     ));
                                 }
+                                associated = Some((member, owner_args));
                                 member.callable
                             }
                             _ => {
@@ -424,23 +517,25 @@ impl<'a> Context<'a> {
                         for ty in types.iter_mut() {
                             self.lower_type(ty, env)?;
                         }
-                        let concrete = self.instance(name, types, callee.span, false)?;
+                        let concrete = if let Some((member, owner_args)) = associated {
+                            self.associate_instance(member, owner_args, types, callee.span)?
+                        } else {
+                            self.instance(name, types, callee.span, false)?
+                        };
                         callee.value = Expr::Name(concrete);
                     }
                     Expr::Path { namespace, name } => {
                         let receiver_parameter =
                             env.iter().any(|(parameter, _)| *parameter == *namespace);
                         let owner = self.receiver_name(namespace, env, callee.span)?;
-                        if let Some(member) = self
-                            .associated
-                            .iter()
-                            .find(|m| m.owner == owner && m.member == name.value)
+                        if let Some((member, owner_args)) =
+                            self.associated_member(owner, name.value)
                         {
-                            if self.template(member.callable, false).is_some() {
+                            if member.method_count != 0 {
                                 // Explicit generic method syntax is distinct from
                                 // ordinary enum constructors of the same name.
                                 let variant = self.module.items.iter().any(|i| match &i.value {
-                                    Item::Enum(e) if e.name.value == owner => {
+                                    Item::Enum(e) if e.name.value == member.owner => {
                                         e.variants.iter().any(|v| v.value.name.value == name.value)
                                     }
                                     _ => false,
@@ -459,7 +554,9 @@ impl<'a> Context<'a> {
                                         "cannot call private associated member",
                                     ));
                                 }
-                                callee.value = Expr::Name(member.callable);
+                                let selected =
+                                    self.associate_instance(member, owner_args, &[], callee.span)?;
+                                callee.value = Expr::Name(selected);
                             }
                         } else if receiver_parameter {
                             return Err(error(
@@ -667,7 +764,17 @@ pub(crate) fn with_associated_functions<R>(
             {
                 return Err(error(item.span, "main cannot be generic"));
             }
-            if parameters.len() > MAX_PARAMETERS {
+            if let Some(member) = associated.iter().find(|m| m.callable == name) {
+                if member.owner_count > MAX_PARAMETERS
+                    || member.method_count > MAX_PARAMETERS
+                    || parameters.len() != member.owner_count + member.method_count
+                {
+                    return Err(error(
+                        item.span,
+                        "associated parameter budget or source arity mismatch",
+                    ));
+                }
+            } else if parameters.len() > MAX_PARAMETERS {
                 return Err(error(item.span, "generic parameter budget exceeded"));
             }
             let mut params = HashSet::new();
@@ -710,7 +817,9 @@ pub(crate) fn with_associated_functions<R>(
                 _ => None,
             },
             source_modules,
-        );
+            &[],
+            item.span,
+        )?;
         ctx.declaration(&mut item.value, &[])?;
         concrete.items.push(item);
     }
@@ -722,7 +831,7 @@ pub(crate) fn with_associated_functions<R>(
             .ok_or_else(|| error(item.span, "invalid template registry"))?;
         let env: Vec<_> = parameters
             .iter()
-            .zip(key.arguments)
+            .zip(key.arguments.iter().copied())
             .map(|(p, t)| (p.value, t))
             .collect();
         let name = names[cursor]
@@ -752,7 +861,12 @@ pub(crate) fn with_associated_functions<R>(
             }
             _ => return Err(error(item.span, "invalid template registry")),
         }
-        ctx.enter_source(Some(template_name), source_modules);
+        ctx.enter_source(
+            Some(template_name),
+            source_modules,
+            &key.arguments,
+            item.span,
+        )?;
         ctx.declaration(&mut item.value, &env)?;
         concrete.items.push(item);
         cursor += 1;

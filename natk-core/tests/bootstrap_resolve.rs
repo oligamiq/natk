@@ -47,6 +47,10 @@ use bootstrap::resolve::build;
 use bootstrap::resolve::record_field;
 use bootstrap::resolve::lookup;
 use bootstrap::resolve::find_module;
+use bootstrap::resolve::find_associated;
+use bootstrap::resolve::method_impl_parameters;
+use bootstrap::syntax::Parsed;
+use bootstrap::module_parser::impl_parameter_at;
 fn settle(p:Provider)->u64{match finish(p){Closing::Closed=>{return 0;},Closing::Busy(p)=>{return settle(p);},}}
 fn check(s:&Input,b:&mut Block)->u64{
     let r:Resolution=build(&s,&mut b);
@@ -229,4 +233,41 @@ fn length_prefix_allows_literal_delimiter_and_checks_integer_overflow() {
     );
     assert_eq!(run(&a, b"\n18446744073709551616\n\n@\n".to_vec()), 1);
     assert_eq!(run(&a, b"\n18446744073709551615\n\n@\n".to_vec()), 1);
+}
+
+#[test]
+fn actual_generic_method_registry_links_exact_parent_and_owner_separately() {
+    let source = "#[copy]struct Box<T>{v:T}impl<U> Box<U>{pub fn tag<V>(x:Self,y:V)->U{return x.v;}}fn main()->u64{return 42;}";
+    let bytes = bundle(&[("", source)]);
+    let offset = format!("\n{}\n", source.len()).len();
+    let a = offset + source.find("Box").unwrap();
+    let m = offset + source.find("tag").unwrap();
+    let u = offset + source.find("impl<U>").unwrap() + "impl<".len();
+    let q = format!(
+        r#"
+      let owner:u64=lookup(&s,&b,0,{a},{b});
+      let method:u64=find_associated(&s,&b,0,owner,{m},{end});
+      if owner==18446744073709551615||method==18446744073709551615{{return 101;}}
+      if record_field(&b,method,0)!=5||record_field(&b,method,8)!=owner{{return 102;}}
+      if lookup(&s,&b,0,{m},{end})!=18446744073709551615{{return 103;}}
+      let parent:u64=record_field(&b,method,9);
+      if parent==0||parent==18446744073709551615{{return 104;}}
+      if record_field(&b,parent-1,0)!=4||record_field(&b,parent-1,8)!=owner{{return 105;}}
+      match method_impl_parameters(&s,&b,method){{
+        Parsed::Ok(p)=>{{
+          if p.count!=1{{return 106;}}
+          match impl_parameter_at(&s,p,0){{
+            Parsed::Ok(v)=>{{if v.name_start!={u}||v.name_end!={ue}||v.aux!=0{{return 107;}}}},
+            Parsed::Err(e)=>{{return 108;}},
+          }}
+        }},
+        Parsed::Err(e)=>{{return 109;}},
+      }}
+      return 0;
+    "#,
+        b = a + 3,
+        end = m + 3,
+        ue = u + 1
+    );
+    assert_eq!(run(&artifact(&q), bytes), 0);
 }

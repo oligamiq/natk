@@ -288,16 +288,68 @@ pub fn associated_method(s:&Input,at:u64,limit:u64)->Parsed{
     if !keyword(&s,t,"fn"){return Parsed::Err(p);}
     return function_item(&s,start.start,p.end,limit,flags,attrs,false);
 }
+// Impl binders have a distinct grammar from explicit method parameters.
+// Retain optional bound spans for semantic validation; do not erase bounds.
+pub fn impl_binder(s:&Input,at:u64,limit:u64)->Parsed{
+    let tok:Token=next(&s,at);let p:Span=token_span(tok);
+    if !identity(tok)||p.end>limit{return Parsed::Err(p);}
+    let colon:Token=next(&s,p.end);let c:Span=token_span(colon);
+    if symbol(&s,colon)==58{
+        let name:Token=next(&s,c.end);let b:Span=token_span(name);
+        if !identity(name)||b.end>limit{return Parsed::Err(b);}
+        return Parsed::Ok(make(69,p.start,b.end,p.start,p.end,b.start,b.end,0,1,span_hash(p),span_hash(b)));
+    }
+    return Parsed::Ok(make(69,p.start,p.end,p.start,p.end,0,0,0,0,span_hash(p),0));
+}
+pub fn impl_parameters(s:&Input,at:u64,limit:u64)->Parsed{
+    let open:Token=next(&s,at);let o:Span=token_span(open);
+    if symbol(&s,open)!=60{return Parsed::Ok(make(26,at,at,0,0,0,0,0,0,0,0));}
+    let mut pos:u64=o.end;let mut count:u64=0;let mut digest:u64=0;
+    while pos<limit{
+        let tok:Token=next(&s,pos);let p:Span=token_span(tok);
+        if p.end>limit{return Parsed::Err(p);}
+        if symbol(&s,tok)==62&&count>0{return Parsed::Ok(make(26,o.start,p.end,0,0,o.end,p.start,count,0,digest,0));}
+        match impl_binder(&s,pos,limit){
+            Parsed::Ok(b)=>{
+                count=count+1;digest=roll(digest,b.hash);
+                let sep:Token=next(&s,b.end);let q:Span=token_span(sep);
+                if q.end>limit{return Parsed::Err(q);}
+                if symbol(&s,sep)==62{return Parsed::Ok(make(26,o.start,q.end,0,0,o.end,q.start,count,0,digest,0));}
+                if symbol(&s,sep)!=44{return Parsed::Err(q);}
+                pos=q.end;
+            },Parsed::Err(e)=>{return Parsed::Err(e);},
+        }
+    }
+    return Parsed::Err(o);
+}
+pub fn impl_parameter_at(s:&Input,params:SyntaxNode,ordinal:u64)->Parsed{
+    let mut at:u64=params.body_start;let mut i:u64=0;
+    if ordinal>=params.count{return Parsed::Err(Span{start:at,end:at});}
+    while i<=ordinal{
+        match impl_binder(&s,at,params.body_end){
+            Parsed::Ok(p)=>{if i==ordinal{return Parsed::Ok(p);}at=token_span(next(&s,p.end)).end;},
+            Parsed::Err(e)=>{return Parsed::Err(e);},
+        }
+        i=i+1;
+    }
+    return Parsed::Err(Span{start:at,end:at});
+}
 fn impl_item(s:&Input,start:u64,at:u64,limit:u64)->Parsed{
-    let tok:Token=next(&s,at);let owner:Span=token_span(tok);
-    if !identity(tok)||owner.end>limit{return Parsed::Err(owner);}
-    let open:Token=next(&s,owner.end);let o:Span=token_span(open);
+    let mut params:SyntaxNode=make(0,0,0,0,0,0,0,0,0,0,0);
+    match impl_parameters(&s,at,limit){Parsed::Ok(p)=>{params=p;},Parsed::Err(e)=>{return Parsed::Err(e);},}
+    let mut target:SyntaxNode=params;
+    match type_parse(&s,params.end,limit){Parsed::Ok(t)=>{if t.kind!=20&&t.kind!=23{return Parsed::Err(Span{start:t.start,end:t.end});}target=t;},Parsed::Err(e)=>{return Parsed::Err(e);},}
+    if (params.count==0)!=(target.kind==20){return Parsed::Err(Span{start:target.start,end:target.end});}
+    let owner:Span=Span{start:target.name_start,end:target.name_end};
+    let open:Token=next(&s,target.end);let o:Span=token_span(open);
     if symbol(&s,open)!=123||o.end>limit{return Parsed::Err(o);}
+    let mut flags:u64=0;let mut head:u64=span_hash(owner);
+    if params.count>0||target.kind==23{flags=8;head=roll(roll(head,params.hash),target.hash);}
     let mut pos:u64=o.end;let mut count:u64=0;let mut digest:u64=0;
     while pos<limit{
         let t:Token=next(&s,pos);let p:Span=token_span(t);
         if p.end>limit{return Parsed::Err(p);}
-        if symbol(&s,t)==125{return Parsed::Ok(make(68,start,p.end,owner.start,owner.end,o.end,p.start,count,0,span_hash(owner),digest));}
+        if symbol(&s,t)==125{return Parsed::Ok(make(68,start,p.end,owner.start,owner.end,o.end,p.start,count,flags,head,digest));}
         match associated_method(&s,pos,limit){
             Parsed::Ok(m)=>{if m.end<=pos{return Parsed::Err(p);}count=count+1;digest=roll(digest,m.hash);pos=m.end;},
             Parsed::Err(e)=>{return Parsed::Err(e);},

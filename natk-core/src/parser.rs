@@ -468,8 +468,33 @@ where
             value,
             span: e.span(),
         });
+    let impl_parameters = ident
+        .clone()
+        .then(sym(":").ignore_then(ident.clone()).or_not())
+        .map_with(|(name, bound), e| Spanned {
+            value: ImplParameter { name, bound },
+            span: e.span(),
+        })
+        .separated_by(sym(","))
+        .at_least(1)
+        .allow_trailing()
+        .collect::<Vec<_>>()
+        .delimited_by(sym("<"), sym(">"))
+        .or_not()
+        .map(|p| p.unwrap_or_default());
     let impl_decl = kw("impl")
-        .ignore_then(ident)
+        .map_with(|_, e| Spanned {
+            value: "impl",
+            span: e.span(),
+        })
+        .then(impl_parameters)
+        .then(ident)
+        .then(
+            type_arguments
+                .clone()
+                .or_not()
+                .map(|a| a.map(|a| a.value).unwrap_or_default()),
+        )
         .then(
             function
                 .clone()
@@ -477,10 +502,26 @@ where
                 .collect()
                 .delimited_by(sym("{"), sym("}")),
         )
-        .map_with(|(target, methods), e| Spanned {
-            value: Item::Impl(ImplDecl { target, methods }),
-            span: e.span(),
-        });
+        .try_map(
+            |((((keyword, parameters), target), arguments), methods), span| {
+                if parameters.is_empty() != arguments.is_empty() {
+                    return Err(Rich::custom(
+                        target.span,
+                        "generic impl requires declared binders and applied owner",
+                    ));
+                }
+                Ok(Spanned {
+                    value: Item::Impl(ImplDecl {
+                        keyword,
+                        parameters,
+                        target,
+                        arguments,
+                        methods,
+                    }),
+                    span,
+                })
+            },
+        );
     let named_payload_fields = ident
         .then_ignore(sym(":"))
         .then(ty.clone())

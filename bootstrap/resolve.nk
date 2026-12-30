@@ -9,7 +9,8 @@
 // module ID, 2/3=name span, 4/5=item span, 6=item kind, 7=flags, 8=self;
 // aliases (kind=3) use owner, alias span, target path span, field8=target ID.
 // Pending impl (kind4) retains source block; associated method (kind5)
-// carries actual owner declaration symbol in field8, never a free binding.
+// carries exact owner declaration symbol in field8 and parent impl ID+1
+// in field9, never a free binding.
 // Symbol/module IDs are stable record indices in deterministic bundle order.
 // Diagnostic codes: 1 framing/UTF8, 2 syntax/module statement, 3 duplicate
 // module, 4 unknown module/canonical path, 5 missing symbol, 6 private symbol,
@@ -35,6 +36,12 @@ use bootstrap::syntax::SyntaxNode;
 use bootstrap::syntax::Parsed;
 use bootstrap::module_parser::item;
 use bootstrap::module_parser::associated_method;
+use bootstrap::module_parser::impl_parameters;
+use bootstrap::module_parser::impl_parameter_at;
+use bootstrap::module_parser::generic_parameters;
+use bootstrap::module_parser::named_payload_fields;
+use bootstrap::syntax::type_parse;
+use bootstrap::syntax::empty;
 
 #[copy]
 pub struct Resolution{pub code:u64,pub start:u64,pub end:u64,pub value:u64}
@@ -168,10 +175,10 @@ fn scan_source(s:&Input,t:&mut Block,id:u64,st:u64,en:u64)->Resolution{
         match item(&s,p,en){
             Parsed::Err(e)=>{return err(2,e.start,e.end);},
             Parsed::Ok(n)=>{
-                if n.end<=p||n.end>en||((n.aux&8)!=0&&n.kind!=60&&n.kind!=65&&n.kind!=64&&n.kind!=62){return err(2,p,n.end);}
+                if n.end<=p||n.end>en||((n.aux&8)!=0&&n.kind!=60&&n.kind!=65&&n.kind!=64&&n.kind!=62&&n.kind!=68){return err(2,p,n.end);}
                 if n.kind==66&&id!=0{return err(2,n.start,n.end);}
                 if n.kind==68{
-                    if !add(&mut t,4,id,n.name_start,n.name_end,n.start,n.end,68,0,missing()){return err(8,n.start,n.end);}
+                    if !add(&mut t,4,id,n.name_start,n.name_end,n.start,n.end,68,n.aux,missing()){return err(8,n.start,n.end);}
                 }
                 if n.kind!=66&&n.kind!=61&&n.kind!=68{
                     if reserved(&s,n.name_start,n.name_end)||binding(&s,&t,id,n.name_start,n.name_end,false)!=missing(){return err(7,n.name_start,n.name_end);}
@@ -227,16 +234,71 @@ pub fn find_associated(s:&Input,t:&Block,caller:u64,owner:u64,a:u64,b:u64)->u64{
     }
     return missing();
 }
+pub fn method_impl_parameters(s:&Input,t:&Block,method:u64)->Parsed{
+    let mstart:u64=record_field(&t,method,4);let mend:u64=record_field(&t,method,5);
+    let parent:u64=record_field(&t,method,9);
+    if parent==0||parent==missing(){return Parsed::Err(Span{start:mstart,end:mend});}
+    let row:u64=parent-1;
+    if record_field(&t,method,0)!=5||record_field(&t,row,0)!=4||record_field(&t,row,1)!=record_field(&t,method,1)||record_field(&t,row,8)!=record_field(&t,method,8)||record_field(&t,row,4)>=mstart||record_field(&t,row,5)<=mend{return Parsed::Err(Span{start:mstart,end:mend});}
+    let head:Span=token_span(next(&s,record_field(&t,row,4)));
+    return impl_parameters(&s,head.end,record_field(&t,row,5));
+}
+// Actual source enum member name check is independent of whether any
+// generic enum instance has been materialized. Method-generic syntax
+// remains disjoint from the plain constructor syntax.
+fn enum_member_conflict(s:&Input,t:&Block,owner:u64,start:u64,end:u64)->bool{
+    if record_field(&t,owner,6)!=64{return false;}
+    match item(&s,record_field(&t,owner,4),record_field(&t,owner,5)){
+        Parsed::Ok(n)=>{
+            let mut at:u64=token_span(next(&s,n.body_start)).end;let mut i:u64=0;
+            while i<n.count{
+                let tok:Token=next(&s,at);let p:Span=token_span(tok);
+                if !identity(tok)||same(&s,start,end,p.start,p.end){return true;}
+                at=p.end;let marker:Token=next(&s,at);let mp:Span=token_span(marker);
+                if symbol(&s,marker)==40{
+                    match type_parse(&s,mp.end,n.body_end){
+                        Parsed::Ok(q)=>{at=token_span(next(&s,q.end)).end;},
+                        Parsed::Err(e)=>{return true;},
+                    }
+                }else if symbol(&s,marker)==123{
+                    match named_payload_fields(&s,mp,n.body_end){
+                        Parsed::Ok(q)=>{at=q.end;},Parsed::Err(e)=>{return true;},
+                    }
+                }
+                at=token_span(next(&s,at)).end;i=i+1;
+            }
+            return false;
+        },Parsed::Err(e)=>{return true;},
+    }
+}
 fn register_impl(s:&Input,t:&mut Block,id:u64)->Resolution{
     let module:u64=record_field(&t,id,1);let a:u64=record_field(&t,id,2);let b:u64=record_field(&t,id,3);
     let owner:u64=lookup_own(&s,&t,module,a,b);
     if owner==missing(){return err(5,a,b);}
     let kind:u64=record_field(&t,owner,6);
-    if (kind!=62&&kind!=64&&kind!=65)||(record_field(&t,owner,7)&8)!=0{return err(7,a,b);}
+    if kind!=62&&kind!=64&&kind!=65{return err(7,a,b);}
     let st:u64=record_field(&t,id,4);let en:u64=record_field(&t,id,5);
     match item(&s,st,en){
         Parsed::Ok(n)=>{
             if n.kind!=68{return err(2,st,en);}
+            let head:Span=token_span(next(&s,n.start));
+            let mut params:SyntaxNode=empty();let mut target:SyntaxNode=empty();let mut declared:SyntaxNode=empty();
+            match impl_parameters(&s,head.end,n.end){Parsed::Ok(p)=>{params=p;},Parsed::Err(e)=>{return err(2,e.start,e.end);},}
+            match type_parse(&s,params.end,n.end){Parsed::Ok(q)=>{target=q;},Parsed::Err(e)=>{return err(2,e.start,e.end);},}
+            match generic_parameters(&s,record_field(&t,owner,3),record_field(&t,owner,5)){Parsed::Ok(g)=>{declared=g;},Parsed::Err(e)=>{return err(2,e.start,e.end);},}
+            if params.count!=declared.count||target.count!=params.count||params.count>16||((params.count==0)!=(target.kind==20)){return err(7,a,b);}
+            let mut i:u64=0;let mut at:u64=target.body_start;
+            while i<params.count{
+                let mut p:SyntaxNode=empty();
+                match impl_parameter_at(&s,params,i){Parsed::Ok(v)=>{p=v;},Parsed::Err(e)=>{return err(2,e.start,e.end);},}
+                if p.aux!=0{return err(7,p.body_start,p.body_end);}
+                if reserved(&s,p.name_start,p.name_end)||word(&s,p.name_start,p.name_end,"Self"){return err(7,p.name_start,p.name_end);}
+                let mut j:u64=0;
+                while j<i{match impl_parameter_at(&s,params,j){Parsed::Ok(v)=>{if same(&s,v.name_start,v.name_end,p.name_start,p.name_end){return err(7,p.name_start,p.name_end);}},Parsed::Err(e)=>{return err(2,e.start,e.end);},}j=j+1;}
+                match type_parse(&s,at,target.end){Parsed::Ok(q)=>{if q.kind!=20||!same(&s,p.name_start,p.name_end,q.name_start,q.name_end){return err(7,q.start,q.end);}at=token_span(next(&s,q.end)).end;},Parsed::Err(e)=>{return err(2,e.start,e.end);},}
+                i=i+1;
+            }
+            if !update(&mut t,id,owner){return err(8,a,b);}
             let mut pos:u64=n.body_start;let mut count:u64=0;
             while count<n.count{
                 match associated_method(&s,pos,n.body_end){
@@ -245,8 +307,10 @@ fn register_impl(s:&Input,t:&mut Block,id:u64)->Resolution{
                         // asynchronous or attributed methods remain unsupported.
                         let first:Token=next(&s,m.start);
                         if (m.aux&2)!=0||symbol(&s,first)==35{return err(2,m.start,m.name_end);}
-                        if find_associated(&s,&t,module,owner,m.name_start,m.name_end)!=missing(){return err(7,m.name_start,m.name_end);}
+                        if find_associated(&s,&t,module,owner,m.name_start,m.name_end)!=missing()||((m.aux&8)==0&&enum_member_conflict(&s,&t,owner,m.name_start,m.name_end)){return err(7,m.name_start,m.name_end);}
+                        let row:u64=record_count(&t);
                         if !add(&mut t,5,module,m.name_start,m.name_end,m.start,m.end,60,m.aux,owner){return err(8,m.start,m.end);}
+                        match set(&mut t,row*10+9,id+1){Status::Ok=>{},Status::Err(e)=>{return err(8,m.start,m.end);},}
                         pos=m.end;count=count+1;
                     },
                     Parsed::Err(e)=>{return err(2,e.start,e.end);},

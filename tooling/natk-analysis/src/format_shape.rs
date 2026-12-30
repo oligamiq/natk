@@ -121,6 +121,7 @@ impl Visit for ResourceDecl<'_> {
 product!(HostDecl, attributes, name, parameters, result);
 product!(ImportDecl, path, alias);
 product!(Field, name, ty);
+product!(ImplParameter, name, bound);
 product!(Variant, name, payload, named_fields);
 product!(MatchArm, enum_name, variant, binding, named_bindings, body);
 product!(
@@ -170,7 +171,9 @@ impl Visit for Type<'_> {
 }
 impl Visit for ImplDecl<'_> {
     fn visit(&mut self, ctx: &mut Context<'_, '_>) -> Result<()> {
-        visit_fields!(self.target, self.methods; ctx)
+        ctx.angle_list(self.keyword.span, &self.parameters)?;
+        ctx.angle_list(self.target.span, &self.arguments)?;
+        visit_fields!(self.keyword,self.parameters,self.target,self.arguments,self.methods;ctx)
     }
 }
 impl Visit for Item<'_> {

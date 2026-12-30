@@ -108,7 +108,7 @@ fn metadata_oracle(source: &str) -> u64 {
                 (v.target.span.start, v.target.span.end),
                 (delim(v.target.span.end, "{").end, s.end - 1),
                 v.methods.len(),
-                0,
+                8 * usize::from(!v.parameters.is_empty()),
             ),
             Item::Use(d) => {
                 let first = d.path.first().unwrap().span;
@@ -144,14 +144,14 @@ fn metadata_oracle(source: &str) -> u64 {
                 (e.name.span.start, e.name.span.end),
                 (delim(e.name.span.end, "{").start, s.end),
                 e.variants.len(),
-                usize::from(e.public),
+                usize::from(e.public) + 8 * usize::from(!e.type_parameters.is_empty()),
             ),
             Item::Struct(st) => (
                 65,
                 (st.name.span.start, st.name.span.end),
                 (delim(st.name.span.end, "{").start, s.end),
                 st.fields.len(),
-                usize::from(st.public),
+                usize::from(st.public) + 8 * usize::from(!st.type_parameters.is_empty()),
             ),
             Item::Statement(_) => (66, (0, 0), (s.start, s.end), 0, 0),
         };
@@ -324,14 +324,69 @@ fn structural_oracle(source: &str) -> u64 {
                     );
                     method_at = method.span.end;
                 }
-                make(
-                    68,
-                    p,
-                    v.methods.len() as u64,
-                    0,
-                    module_span(v.target.span),
-                    digest,
-                )
+                let mut head = module_span(v.target.span);
+                let mut flags = 0;
+                if !v.parameters.is_empty() {
+                    flags = 8;
+                    let open = tokens
+                        .iter()
+                        .find(|t| {
+                            t.span.start >= v.keyword.span.end
+                                && matches!(t.value, Token::Symbol("<"))
+                        })
+                        .unwrap()
+                        .span;
+                    let close = tokens
+                        .iter()
+                        .find(|t| {
+                            t.span.start >= v.parameters.last().unwrap().span.end
+                                && matches!(t.value, Token::Symbol(">"))
+                        })
+                        .unwrap()
+                        .span;
+                    let binder_hash = v.parameters.iter().fold(0, |h, b| {
+                        roll(
+                            h,
+                            make(
+                                69,
+                                b.span,
+                                0,
+                                u64::from(b.value.bound.is_some()),
+                                module_span(b.value.name.span),
+                                b.value
+                                    .bound
+                                    .as_ref()
+                                    .map(|v| module_span(v.span))
+                                    .unwrap_or(0),
+                            ),
+                        )
+                    });
+                    let params_hash = make(
+                        26,
+                        (open.start..close.end).into(),
+                        v.parameters.len() as u64,
+                        0,
+                        binder_hash,
+                        0,
+                    );
+                    let close = tokens
+                        .iter()
+                        .find(|t| {
+                            t.span.start >= v.arguments.last().unwrap().span.end
+                                && matches!(t.value, Token::Symbol(">"))
+                        })
+                        .unwrap()
+                        .span;
+                    let target = natk_core::Spanned {
+                        value: natk_core::Type::Applied {
+                            name: v.target.clone(),
+                            arguments: v.arguments.clone(),
+                        },
+                        span: (v.target.span.start..close.end).into(),
+                    };
+                    head = roll(roll(head, params_hash), ty(&target));
+                }
+                make(68, p, v.methods.len() as u64, flags, head, digest)
             }
             Item::Host(f) => {
                 let params = f.parameters.iter().fold(0u64, |h, a| {
@@ -428,6 +483,7 @@ fn module_items_match_stage0_kind_exact_ranges_and_counts() {
     #[copy] async fn f(s:&Input)->u64 {if true {return 1;} else {return s.length;}}
     fn empty(){}
     impl 構造 { pub fn echo<T>(x:T)->T{return x;} }
+    impl<T,M:Memory> List<T,M>{pub fn result<U>(x:Self,y:U)->T{return x.value;}}
     let a:u64=1+2;
     // trailing trivia
     "#;
@@ -454,6 +510,8 @@ fn module_parser_accepts_actual_bootstrap_files_and_rejects_malformed() {
         "fn foo(x:u64)->u64 {x+1}",
         "impl A { pub fn echo<T>(x:T)->T{return x;} fn next<T,U>(x:T,y:U)->T{return x;} }",
         "impl A{}",
+        "impl<T> A<T>{pub fn value<U>(x:Self,y:U)->(T,U){return (x.v,y);}}",
+        "impl<T,M:Memory,> List<T,M,>{fn empty()->Self{return Self{value:42};}}",
         "pub resource Handle<T, U,>; resource Different<B>;",
         "#[copy] struct Empty{} enum E{} extern fn f();",
         "enum Ends{Empty,NonEmpty{head:u64,tail:bool,}} fn make()->Ends{return Ends::NonEmpty{tail:true,head:42};}",

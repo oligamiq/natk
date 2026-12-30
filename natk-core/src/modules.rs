@@ -246,7 +246,6 @@ pub(crate) fn with_linked_root<'src, R>(
         }
     }
     let mut declarations = Vec::new();
-    let mut concrete_types = HashSet::new();
     let mut own: Vec<HashMap<&str, usize>> = vec![HashMap::new(); units.len()];
     for &idx in &queue {
         for item in &units[idx].as_ref().unwrap().items {
@@ -266,14 +265,6 @@ pub(crate) fn with_linked_root<'src, R>(
             };
             if own[idx].contains_key(name) || matches!(name, "u64" | "bool" | "str16") {
                 return Err(error(item.span, "duplicate/reserved module-level name"));
-            }
-            if match &item.value {
-                Item::Struct(v) => v.type_parameters.is_empty(),
-                Item::Enum(v) => v.type_parameters.is_empty(),
-                Item::Resource(v) => v.type_parameters.is_empty(),
-                _ => false,
-            } {
-                concrete_types.insert(declarations.len());
             }
             own[idx].insert(name, declarations.len());
             declarations.push(Decl {
@@ -331,11 +322,37 @@ pub(crate) fn with_linked_root<'src, R>(
                     "impl requires same-module nominal owner",
                 ));
             };
-            if !concrete_types.contains(&owner) {
+            let decl = &declarations[owner];
+            if decl.kind != Kind::Type
+                || decl.arity != block.parameters.len()
+                || decl.arity != block.arguments.len()
+                || decl.arity > 16
+            {
                 return Err(error(
                     block.target.span,
-                    "static impl requires a concrete nominal owner",
+                    "impl owner requires exact nominal declaration arity",
                 ));
+            }
+            let mut impl_binders = HashSet::new();
+            for (parameter, argument) in block.parameters.iter().zip(&block.arguments) {
+                let p = &parameter.value;
+                if matches!(p.name.value, "Self" | "u64" | "bool" | "str16")
+                    || !impl_binders.insert(p.name.value)
+                {
+                    return Err(error(p.name.span, "duplicate/reserved impl type parameter"));
+                }
+                if let Some(bound) = &p.bound {
+                    return Err(error(
+                        bound.span,
+                        format!("unregistered impl bound {}", bound.value),
+                    ));
+                }
+                if !matches!(argument.value,Type::Named(n) if n==p.name.value) {
+                    return Err(error(
+                        argument.span,
+                        "impl target must use declared binders in exact order",
+                    ));
+                }
             }
             for method in &block.methods {
                 let f = &method.value;
@@ -345,11 +362,22 @@ pub(crate) fn with_linked_root<'src, R>(
                         "static impl supports synchronous, unattributed methods only",
                     ));
                 }
-                if let Some(p) = f.type_parameters.iter().find(|p| p.value == "Self") {
+                let mut binders = impl_binders.clone();
+                if f.type_parameters.len() > 16 {
                     return Err(error(
-                        p.span,
-                        "associated Self is the exact declaring type, not a generic parameter",
+                        f.name.span,
+                        "method generic parameter budget exceeded",
                     ));
+                }
+                for p in &f.type_parameters {
+                    if matches!(p.value, "Self" | "u64" | "bool" | "str16")
+                        || !binders.insert(p.value)
+                    {
+                        return Err(error(
+                            p.span,
+                            "duplicate/reserved associated type parameter",
+                        ));
+                    }
                 }
                 if f.type_parameters.is_empty()
                     && units[idx]
@@ -387,19 +415,31 @@ pub(crate) fn with_linked_root<'src, R>(
                     declarations[owner].canonical(),
                     f.name.value
                 );
-                associated.push((idx, owner, f.name.value, f.public, name));
+                associated.push((
+                    idx,
+                    owner,
+                    f.name.value,
+                    f.public,
+                    name,
+                    block.parameters.len(),
+                    f.type_parameters.len(),
+                ));
             }
         }
     }
     let associated_registry: Vec<_> = associated
         .iter()
         .map(
-            |(idx, owner, member, public, name)| crate::specialization::AssociatedDecl {
-                owner: declarations[*owner].canonical(),
-                member,
-                callable: name.as_str(),
-                public: *public,
-                module: *idx,
+            |(idx, owner, member, public, name, owner_count, method_count)| {
+                crate::specialization::AssociatedDecl {
+                    owner: declarations[*owner].canonical(),
+                    member,
+                    callable: name.as_str(),
+                    public: *public,
+                    module: *idx,
+                    owner_count: *owner_count,
+                    method_count: *method_count,
+                }
             },
         )
         .collect();
@@ -461,11 +501,23 @@ pub(crate) fn with_linked_root<'src, R>(
                     for method in &mut block.methods {
                         let f = &mut method.value;
                         f.source_module = Some(idx);
-                        let (_, _, _, _, name) = associated
+                        let (_, _, _, _, name, _, _) = associated
                             .iter()
-                            .find(|(m, t, n, _, _)| *m == idx && *t == owner && *n == f.name.value)
+                            .find(|(m, t, n, _, _, _, _)| {
+                                *m == idx && *t == owner && *n == f.name.value
+                            })
                             .expect("validated associated declaration");
                         f.name.value = name.as_str();
+                        // Internal method template contains owner binders first,
+                        // then explicit method binders. Source arity is retained
+                        // separately in AssociatedDecl and never inferred from this list.
+                        let mut parameters: Vec<_> = block
+                            .parameters
+                            .iter()
+                            .map(|p| p.value.name.clone())
+                            .collect();
+                        parameters.append(&mut f.type_parameters);
+                        f.type_parameters = parameters;
                         *resolver.type_parameters.borrow_mut() =
                             f.type_parameters.iter().map(|p| p.value).collect();
                         for p in &f.parameters {

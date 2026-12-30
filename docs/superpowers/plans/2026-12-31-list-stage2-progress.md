@@ -244,3 +244,95 @@ Stage2C generic impl owner concrete key/explicit bound handling, Stage2D
 typed by-value receiver and Stage2E typed field selectors remain OPEN.
 No claim that target LinkedList/Slab storage, owner states or witness
 optimization is implemented.
+
+## Stage2C — exact generic impl owner and explicit method arguments
+
+Implemented actual unbounded positional generic owner declarations
+`impl<U> Box<U>` (source binder names may differ from nominal declaration
+binder names), source parse for approved named-bound syntax
+`impl<M: Memory> Box<M>` and explicit semantic rejection of unregistered
+bound. No arbitrary trait system or Memory capability is invented here;
+the actual Memory contract remains Stage6. Exact same-module nominal
+declaration arity required, positional binder mapping only; concrete/
+reordered/unbound owner argument patterns and duplicate/reserved owner or
+method binders reject. Empty or unused impl headers still validate. Ordinary
+method name collision with a declared enum constructor rejects even when
+generic enum is never instantiated; explicit method-generic syntax remains
+distinct. Associated functions stay synchronous/unattributed and do not
+enter free-function binding tables. No direct new applied-owner path
+syntax `Box<u64>::method` or value-receiver sugar has been claimed.
+
+Rust linked method template internally uses owner binders then method
+binders with original explicit method arity separate. Actual receiver
+concrete identity resolves original nominal Key.template and its ordered
+arguments; generic function instance preserves both argument vectors,
+never physical lane comparisons or generated name splitting. Lexical Self
+uses the exact already-existing concrete owner key for that method instance,
+not method generic args. Original declaration-module provenance from Stage2B
+remains checked. Native associated resolver row8 exact owner declaration,
+row9 parent impl row+1; parse registered parent and verify span containment,
+owner and module. Actual generic layout row maps via template row to exact
+source symbol. Callable env kind9 holds Self in cell5, method-only count in
+cell6, explicit method argument rows first and owner binder rows following.
+Associated signature lookup keys actual declaration + exact env +
+method-only count (including zero-explicit-args owner-specialized methods),
+never first same-name callable. Generic owner ordinary methods instantiate
+through actual explicit concrete receiver dispatch (e.g. generic caller
+`P::make(v)`, `P::with<V>(x,v)` and lexical `Self::get(x)`), subject to
+the real bounded function/layout environment budgets. No physical
+ownership, allocation, reference or runtime tag change.
+
+RED PID1653758 exit101: actual Rust parser expected identifier at generic
+impl '<'; Native positive failed, missing private diagnosis not counted.
+Actual Rust PID1655210 exit0 8/8 including existing static and explicit
+generic associated regressions. Actual Native PID1657907 exit0 8/8 same
+routes. Expanded PID1660360 new Rust4/Native4 semantic tests all passed,
+module parser structural fixture contained unsupported zero-field literal
+`Self{}`, corrected to ordinary nonempty literal rather than changing
+language. Final actual expanded PID1662314 exit0 Rust5, Native5, module
+parser metadata/hash oracle2 and tooling42 (analysis20, formatter15,
+LSP7). Includes same explicit method type across different concrete owners,
+different method type on same owner, same-spelled owner declarations in
+separate modules, public/foreign-private ordinary and explicit-generic
+dispatch, lexical Self constructor/recursive call, generic enum variant
+disambiguation, bounded opaque generic resource forwarding actual Wasm
+(without constructor/allocator), unknown contract parse then explicit
+semantic rejection (Native status117), real checked formatter execution
+and LSP owner/method binder lexical identity. Independent read-only review
+identified no concrete owner/method-key or Self/visibility blocker and
+additional tests were incorporated.
+
+Exact source candidate stock input 27 units, 1,248,923 B, SHA256
+`e1114eaa250545767974b4363aed275b31bc86ac3b589413097d6a4f7fdfd925`
+in `/mnt/xubuntu-extra/natk-list-stage2c-generic-impl-evidence/compiler.nkb`.
+Final broad and fresh native fixedpoint proof are still pending at this
+entry; Stage2C is not yet accepted.
+
+Final broad PID1664619 exit0 203.26s 24 suites216/216 (one explicitly
+filtered pre-existing costly `actual_bootstrap_backing_signatures_and_host_indices`
+sweep, already separately passed in Stage1; current exact native compiler
+and other six signature cases run here). Includes actual Native parent
+impl/source owner registry row test, Stage2B privacy regressions, original
+generic function/nominal/resource/tuple/compound/enum and CoDrive/Flavor
+cases. Extra expanded Rust5/Native5/module parser2 and tooling42 above.
+No source modifications between gates and frozen native source.
+
+Final stock PID1670133 exit0 117.19s: prior verified Stage2B command seed
+SHA256 `1fa864974811d9e5d58afbbdfbb486b03336993d4d613cb00dbf31f57be1f475`.
+Three actual validated byte-identical **650,812 B** native modules SHA256
+`72c2da9078434f95a22296bb459c0e24aaa4bd2160e9fd8a39e2651eca67b779`.
+On same frozen current compiler input prior seed36.159s; fresh
+native stage2/3 36.343/37.048s. Actual stage3 compiled eight Debug/Release
+programs (ordinary generic owner/method independent keys, imported owner,
+generic enum, generic opaque resource) and every executable main returned42.
+Four exact negative wrong owner identity, unregistered Memory bound,
+private explicit generic method, wrong method arity exit1/0B. All five
+actual Native Flavor scripts including341 differential guard cases and
+actual source-read parity passed. Receipts `stock-fp.log`, `broad.log`,
+`gate3.log`, `tooling.log`, and three compiler outputs in evidence directory.
+
+Stage2C finite exact generic impl owner + explicit method generic keys gate
+accepted. Bound syntax is parsed but no unregistered trait accepted; actual
+Memory semantics remains Stage6. Stage2D by-value receiver declaration +
+typed dot calls (including genuine generic external receiver demand) and
+Stage2E field selector are still OPEN. No Stage2 completion claim.

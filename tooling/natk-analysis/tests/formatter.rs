@@ -249,3 +249,17 @@ fn ordinary_static_self_formatting_preserves_checked_execution() {
     }
     assert_eq!(format(&out, 4, false).as_deref(), Some(out.as_str()));
 }
+
+#[test]
+fn generic_impl_owner_and_method_angles_preserve_checked_execution() {
+    use natk_core::{Value, compile, execute};
+    let source = "#[copy]struct Box<T>{v:T}impl<U> Box<U>{pub fn new(x:U)->Self{return Self{v:x};}pub fn get(x:Self)->U{return x.v;}pub fn with<V>(x:Self,v:V)->(Self,V){return (x,v);}}fn build<V,P>(x:V)->P{return P::new(x);}fn read<V,P>(x:P)->V{return P::get(x);}fn main()->u64{let b:Box<u64> = build<u64,Box<u64>>(42);return read<u64,Box<u64>>(b);}";
+    let out = format(source, 4, false).expect("generic impl formats");
+    for s in [source, out.as_str()] {
+        assert_eq!(
+            execute(&compile(s).unwrap(), 100_000).unwrap(),
+            Value::U64(42)
+        );
+    }
+    assert_eq!(format(&out, 4, false).as_deref(), Some(out.as_str()));
+}

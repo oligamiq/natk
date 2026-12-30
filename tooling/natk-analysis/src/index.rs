@@ -218,7 +218,7 @@ struct Index<'a> {
     snapshot: Snapshot,
     scopes: Vec<Frame<'a>>,
     globals: HashMap<&'a str, usize>,
-    type_parameters: HashMap<&'a str, usize>,
+    type_parameters: Vec<HashMap<&'a str, usize>>,
     members: HashMap<(usize, &'a str), usize>,
     associated: HashMap<(usize, &'a str), usize>,
     plain_associated: HashMap<(usize, &'a str), usize>,
@@ -234,7 +234,7 @@ impl<'a> Index<'a> {
                 range: 0..len,
             }],
             globals: HashMap::new(),
-            type_parameters: HashMap::new(),
+            type_parameters: Vec::new(),
             members: HashMap::new(),
             associated: HashMap::new(),
             plain_associated: HashMap::new(),
@@ -369,13 +369,30 @@ impl<'a> Index<'a> {
                 Item::Impl(block) => {
                     let parent = this.global_ref(block.target.value, block.target.span);
                     this.associated_owner = parent;
+                    this.parent = parent;
+                    let parameters: Vec<_> = block
+                        .parameters
+                        .iter()
+                        .map(|p| p.value.name.clone())
+                        .collect();
+                    this.begin_type_parameters(&parameters, item.span);
+                    for parameter in &block.parameters {
+                        if let Some(bound) = &parameter.value.bound {
+                            this.type_ref(bound.value, bound.span);
+                        }
+                    }
+                    for argument in &block.arguments {
+                        this.ty(argument);
+                    }
                     for method in &block.methods {
                         let f = &method.value;
                         this.parent = parent
                             .and_then(|owner| this.associated.get(&(owner, f.name.value)).copied());
                         this.function_contents(f, method.span);
                     }
+                    this.end_type_parameters();
                     this.associated_owner = None;
+                    this.parent = None;
                 }
                 Item::Function(f) => {
                     this.parent = this.globals.get(f.name.value).copied();
@@ -533,10 +550,10 @@ impl<'a> Index<'a> {
         }
     }
     fn begin_type_parameters(&mut self, parameters: &[Spanned<&'a str>], extent: Span) {
-        if parameters.is_empty() {
-            return;
+        let mut frame = HashMap::new();
+        if !parameters.is_empty() {
+            self.push(range(extent));
         }
-        self.push(range(extent));
         for parameter in parameters {
             let id = self.add(
                 parameter,
@@ -546,12 +563,16 @@ impl<'a> Index<'a> {
                 extent.start,
                 false,
             );
-            self.type_parameters.insert(parameter.value, id);
+            frame.insert(parameter.value, id);
         }
+        self.type_parameters.push(frame);
     }
     fn end_type_parameters(&mut self) {
-        if !self.type_parameters.is_empty() {
-            self.type_parameters.clear();
+        if self
+            .type_parameters
+            .pop()
+            .is_some_and(|frame| !frame.is_empty())
+        {
             self.pop();
         }
     }
@@ -565,7 +586,12 @@ impl<'a> Index<'a> {
             });
             return Some(owner);
         }
-        if let Some(&id) = self.type_parameters.get(name) {
+        if let Some(&id) = self
+            .type_parameters
+            .iter()
+            .rev()
+            .find_map(|frame| frame.get(name))
+        {
             self.snapshot.references.push(Reference {
                 span: range(span),
                 symbol: id,
