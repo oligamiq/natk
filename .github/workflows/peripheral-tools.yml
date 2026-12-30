@@ -190,7 +190,9 @@ jobs:
           NATK_EVIDENCE="$RUNNER_TEMP/browser-evidence" NATK_DIST="$RUNNER_TEMP/browser-dist" node --test playground/tests/core.test.mjs playground/tests/syntax.test.mjs
           node playground/tests/browser.test.mjs "$RUNNER_TEMP/browser-dist"
           cd target/playground-ci-dist
-          sha256sum ./*.zip > "natk-playground-$GITHUB_SHA.zip.sha256"
+          zip="natk-playground-$GITHUB_SHA.zip"
+          sha256sum "$zip" > "$zip.sha256"
+          sha256sum -c "$zip.sha256"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: playground-${{ github.sha }}-${{ github.run_attempt }}
