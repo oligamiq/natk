@@ -4077,30 +4077,34 @@ fn collect_nominal_layouts<'src>(module: &crate::Module<'src>) -> CResult<Vec<En
                             return fail(field.span, "duplicate product field");
                         }
                         let ty = scalar(&field.value.ty, &enums)?;
+                        // Dependencies have finalized finite layouts at this
+                        // point. Ownership is transitive through their exact
+                        // nominal identities, not restricted to direct opaque
+                        // resource fields. Copy cannot contain a nonCopy child.
+                        let nominal = match ty {
+                            ScalarType::Resource(id) | ScalarType::Product { id, .. } => Some(id),
+                            _ => ty.enum_id(),
+                        };
                         if !matches!(ty, ScalarType::U64 | ScalarType::Bool | ScalarType::Unit)
-                            && !(noncopy && matches!(ty, ScalarType::Resource(_)))
-                            && !(!noncopy
-                                && match ty {
-                                    ScalarType::Product { id, .. } => !enums[id as usize].noncopy,
-                                    _ => ty.enum_id().is_some_and(|id| !enums[id as usize].noncopy),
-                                })
+                            && !nominal.is_some_and(|id| noncopy || !enums[id as usize].noncopy)
                         {
                             return fail(
                                 field.span,
-                                "product fields must have supported finite Copy layout or be explicitly nonCopy opaque resource",
+                                "product fields require a supported finite layout and a nonCopy owner for nonCopy children",
                             );
                         }
                         fields.push(field.value.name.value);
                         product_types.push(ty);
                     }
-                    if noncopy
-                        && !product_types
-                            .iter()
-                            .any(|ty| matches!(ty, ScalarType::Resource(_)))
-                    {
+                    if noncopy && !product_types.iter().any(|ty| {
+                        match *ty {
+                            ScalarType::Resource(id) | ScalarType::Product { id, .. } => Some(id),
+                            _ => ty.enum_id(),
+                        }.is_some_and(|id| enums[id as usize].noncopy)
+                    }) {
                         return fail(
                             item.span,
-                            "initial nonCopy product requires at least one opaque resource field",
+                            "nonCopy product requires at least one nonCopy field",
                         );
                     }
                     if product_types

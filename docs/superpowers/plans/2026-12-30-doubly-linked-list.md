@@ -240,6 +240,16 @@ with stable source positions. Every return/branch reconstructs the entire Self
 or consumes it; a moved-out field may be reassigned exactly once; illegal
 use of incomplete object before reconstruction is rejected. No hidden stack.
 
+Stage3A explicit finite nested generic nonCopy aggregate transport is
+verified in both compiler routes, including actual role-validated
+two-resource settlement, nested positional sum and mixed plain/task
+owner, exact direct-field owner mask and converged task-field mask.
+See `2026-12-31-list-stage3-progress.md` for RED/GREEN and actual stock
+native five-lane owner ABI evidence. Structural owned tuples (3B),
+partial field restoration (3C), named owned variant payloads and any
+approved named default ownership policy remain OPEN. Do not count
+Stage3 as complete.
+
 - [ ] RED `partial_move_restore_both_early_edges`: move memory field,
   return owner with unchanged other field on both Result paths, use distinct
   real nonCopy fixture payloads, result 1122 and exactly two settlements.

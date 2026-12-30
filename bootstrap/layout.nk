@@ -344,7 +344,11 @@ pub fn derive_task_obligations_full(b:&mut Block,op:u64,pair:u64,winner:u64,task
         changed=false;let mut id:u64=16;
         while id<n{
             let kind:u64=type_kind(&b,id);
-            if (kind==3||kind==4)&&!type_task_obligation(&b,id){
+            // An enum records only presence; once marked it needs no
+            // revisit. A product records each actual child obligation,
+            // so a later-marked nested child must still add its field
+            // bit even when another direct child marked the parent.
+            if kind==3||(kind==4&&!type_task_obligation(&b,id)){
                 let count:u64=member_count(&b,id);let mut i:u64=0;let mut task:bool=false;let mut task_fields:u64=0;
                 while i<count{
                     let member:u64=member_at(&b,id,i);
@@ -355,10 +359,15 @@ pub fn derive_task_obligations_full(b:&mut Block,op:u64,pair:u64,winner:u64,task
                 if task{
                     let start:u64=cell(&b,id,2);let end:u64=cell(&b,id,3);
                     if !type_noncopy(&b,id){return bad(12,start,end);}
-                    let flags:u64=cell(&b,id,7);
-                    if !change(&mut b,id,7,flags|4){return bad(11,start,end);}
-                    if kind==3&&!change(&mut b,id,9,task_fields){return bad(11,start,end);}
-                    changed=true;
+                    if !type_task_obligation(&b,id){
+                        let flags:u64=cell(&b,id,7);
+                        if !change(&mut b,id,7,flags|4){return bad(11,start,end);}
+                        changed=true;
+                    }
+                    if kind==3&&cell(&b,id,9)!=task_fields{
+                        if !change(&mut b,id,9,task_fields){return bad(11,start,end);}
+                        changed=true;
+                    }
                 }
             }
             id=id+1;
@@ -514,8 +523,7 @@ fn named_payload_layout(s:&Input,b:&mut Block,scope:u64,parent:u64,variant:Span,
 fn aggregate_members(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode,id:u64,kind:u64)->LayoutResult{
     let open:Token=next(&s,n.body_start);
     let mut at:u64=token_span(open).end;
-    let mut index:u64=0;let mut owned:u64=0;
-    let product_owned:bool=kind==3&&type_noncopy(&b,id);
+    let mut index:u64=0;
     while index<n.count{
         let mut t:Token=next(&s,at);
         let mut p:Span=token_span(t);
@@ -543,10 +551,9 @@ fn aggregate_members(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode,id:u64,kind:u6
                 Parsed::Ok(parsed)=>{
                     let concrete:LayoutResult=instantiate_type_depth(&s,&mut b,scope,parsed,id,0);
                     if concrete.code!=0{return concrete;}ty=concrete.value;
-                    let tk:u64=type_kind(&b,ty);
-                    if kind==3&&product_owned&&tk==2{owned=owned|(1<<index);}
-                    // Real member identities exist now; validate class and
-                    // physical width only after the full dependency graph.
+                    // Real member identities exist now; validate class,
+                    // owner mask and physical width after the full
+                    // dependency graph's actual child layouts are ready.
                     if kind==4{
                         let close:Token=next(&s,parsed.end);
                         at=token_span(close).end;
@@ -567,8 +574,7 @@ fn aggregate_members(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode,id:u64,kind:u6
         let attr:LayoutResult=enum_attributes(&s,&mut b,id,n);
         if attr.code!=0{return attr;}
     }else{
-        if product_owned&&owned==0{return bad(7,n.start,n.end);}
-        if !change(&mut b,id,8,owned)||!change(&mut b,id,9,0){return bad(11,n.start,n.end);}
+        if !change(&mut b,id,8,0)||!change(&mut b,id,9,0){return bad(11,n.start,n.end);}
     }
     let flags:u64=cell(&b,id,7);
     if !change(&mut b,id,7,flags|64){return bad(11,n.start,n.end);}
@@ -863,22 +869,26 @@ fn enum_contains_owned_product(b:&Block,id:u64)->bool{
 }
 fn product_width(b:&Block,id:u64)->LayoutResult{
     let outer:bool=type_noncopy(&b,id);let count:u64=member_count(&b,id);
-    let mut width:u64=0;let mut i:u64=0;
+    let mut width:u64=0;let mut i:u64=0;let mut owned:bool=false;
     while i<count{
         let m:u64=member_at(&b,id,i);let ty:u64=member_type(&b,m);let kind:u64=type_kind(&b,ty);
         let st:u64=cell(&b,m,10);let en:u64=cell(&b,m,11);
         if m==0||ty==0{return bad(7,st,en);}
-        if ty!=1&&ty!=2&&ty!=3&&!(outer&&kind==2)&&!(!outer&&(kind==3||kind==4)&&!type_noncopy(&b,ty)){return bad(7,st,en);}
+        if ty!=1&&ty!=2&&ty!=3&&kind!=2&&kind!=3&&kind!=4{return bad(7,st,en);}
         if !layout_ready(&b,ty){return ok(missing());}
+        if type_noncopy(&b,ty){if !outer{return bad(7,st,en);}owned=true;}
         let lanes:u64=type_lanes(&b,ty);if lanes>16-width{return bad(7,st,en);}
         width=width+lanes;i=i+1;
     }
+    if outer&&!owned{return bad(7,cell(&b,id,10),cell(&b,id,11));}
     return ok(width);
 }
 fn finish_product_offsets(b:&mut Block,id:u64)->bool{
-    let count:u64=member_count(&b,id);let mut i:u64=0;let mut offset:u64=0;
-    while i<count{let m:u64=member_at(&b,id,i);let ty:u64=member_type(&b,m);let width:u64=type_lanes(&b,ty);if !change(&mut b,m,8,offset){return false;}offset=offset+width;i=i+1;}
-    return true;
+    let count:u64=member_count(&b,id);let mut i:u64=0;let mut offset:u64=0;let mut owned:u64=0;
+    while i<count{let m:u64=member_at(&b,id,i);let ty:u64=member_type(&b,m);let width:u64=type_lanes(&b,ty);if !change(&mut b,m,8,offset){return false;}if type_noncopy(&b,ty){owned=owned|(1<<i);}offset=offset+width;i=i+1;}
+    // Store direct field bits from actual finalized child ownership;
+    // each nested field is itself a complete unique owned value.
+    return change(&mut b,id,8,owned);
 }
 fn complete_layouts(s:&Input,b:&mut Block)->LayoutResult{
     // A declaration may discover new exact applied keys in its members.

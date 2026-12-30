@@ -60,6 +60,8 @@ use bootstrap::layout::type_kind;
 use bootstrap::layout::type_lanes;
 use bootstrap::layout::lane_type;
 use bootstrap::layout::type_noncopy;
+use bootstrap::layout::type_owner_flags;
+use bootstrap::layout::derive_task_obligations_full;
 use bootstrap::layout::member_count;
 use bootstrap::layout::member_lookup;
 use bootstrap::layout::member_accessible;
@@ -437,4 +439,41 @@ fn native_selector_identity_uses_actual_nominal_layout_and_source_scope() {
     if hidden.code!=6||hidden.member!=0||local.code!=0||local.owner!=outer||invalid.code!=5{return 103;}
     "#);
     assert_eq!(run(source,&inspect),0);
+}
+
+
+#[test]
+fn nested_task_field_masks_follow_all_finalized_children_not_first_marked_child() {
+    // Parent is deliberately declared before Child, so direct Task is
+    // marked during the first task pass, while the nested bit needs another.
+    let source = "resource Task;resource PairRole;resource WinnerRole;resource Plain;#[noncopy]struct Mixed{deep:Parent,other:Plain}#[noncopy]struct Parent{deep:Child,direct:Task}#[noncopy]struct Child{value:Task}fn main()->u64{return 0;}";
+    let mut inspect=String::new();
+    for (i,name) in ["Task","PairRole","WinnerRole","Parent","Child","Mixed"].iter().enumerate() {
+        let start=source.find(name).unwrap();
+        inspect.push_str(&format!("let a{i}:u64={start};let b{i}:u64={};",start+name.len()));
+    }
+    inspect.push_str(r#"
+    let task:u64=type_lookup(&input,&table,0,a0,b0);
+    let pair:u64=type_lookup(&input,&table,0,a1,b1);
+    let winner:u64=type_lookup(&input,&table,0,a2,b2);
+    let parent:u64=type_lookup(&input,&table,0,a3,b3);
+    let child:u64=type_lookup(&input,&table,0,a4,b4);
+    let mixed:u64=type_lookup(&input,&table,0,a5,b5);
+    let status:LayoutResult=derive_task_obligations_full(&mut table,task,pair,winner,0,0);
+    if status.code!=0{return 201+status.code;}
+    let p:u64=type_owner_flags(&table,parent);
+    let c:u64=type_owner_flags(&table,child);
+    if p!=(3|(3<<8)|(3<<24)){return 101;}
+    if c!=(3|(1<<8)|(1<<24)){return 102;}
+    if type_owner_flags(&table,mixed)!=(3|(3<<8)|(1<<24)){return 103;}
+    "#);
+    let mut registry=STANDARD_MODULES.to_vec();registry.extend_from_slice(MODULES);
+    // This actual layout test needs mutable authority over its caller-owned
+    // compiler table; the ordinary read-only inspect helper is unchanged.
+    let driver=DRIVER.replace("inspect(input:&Input,table:&Block,","inspect(input:&Input,table:&mut Block,")
+        .replace("inspect(&input,&table,result)","inspect(&input,&mut table,result)")
+        .replace("/* INSPECT */",&inspect);
+    let art=compile_with_modules(&driver,&registry).unwrap();
+    let result=execute_with_input_and_storage(&art,100_000_000,source.as_bytes().to_vec(),1024).unwrap();
+    assert_eq!(result,Value::U64(0));
 }
