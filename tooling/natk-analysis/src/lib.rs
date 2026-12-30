@@ -10,3 +10,6 @@ pub use natk_core::{
 
 mod edit;
 pub use edit::*;
+
+mod format;
+pub use format::*;

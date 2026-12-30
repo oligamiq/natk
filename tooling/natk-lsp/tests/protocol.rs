@@ -178,8 +178,15 @@ fn formatting_rename_and_semantic_tokens() {
     let _ = c.wait(|v| v["method"] == "textDocument/publishDiagnostics");
     c.send(json!({"jsonrpc":"2.0","id":2,"method":"textDocument/formatting","params":{"textDocument":{"uri":uri},"options":{"tabSize":4,"insertSpaces":true}}}));
     let edit = c.wait(|v| v["id"] == 2);
-    assert_eq!(edit["result"].as_array().unwrap().len(), 2);
-    assert_eq!(edit["result"][0]["newText"], "    ");
+    assert_eq!(edit["result"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        edit["result"][0]["range"],
+        json!({"start":{"line":0,"character":0},"end":{"line":3,"character":1}})
+    );
+    assert_eq!(
+        edit["result"][0]["newText"],
+        "fn main() -> u64 {\n    let y: u64 = 42;\n    return y;\n}\n"
+    );
     c.send(json!({"jsonrpc":"2.0","id":3,"method":"textDocument/rename","params":{"textDocument":{"uri":uri},"position":{"line":2,"character":7},"newName":"answer"}}));
     let rename = c.wait(|v| v["id"] == 3);
     assert_eq!(
@@ -322,6 +329,37 @@ fn explicit_proof_cancellation_keeps_server_responsive() {
     if result.get("error").is_some() {
         assert_eq!(status["result"]["artifactProof"], "NotRun");
     }
+    c.send(json!({"jsonrpc":"2.0","id":9,"method":"shutdown"}));
+    let _ = c.wait(|v| v["id"] == 9);
+    c.send(json!({"jsonrpc":"2.0","method":"exit"}));
+}
+
+#[test]
+fn formatting_preserves_utf16_ranges_crlf_tabs_and_rejects_syntax_errors() {
+    let mut c = Client::start();
+    c.send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{},"processId":null}}));
+    let _ = c.wait(|v| v["id"] == 1);
+    c.send(json!({"jsonrpc":"2.0","method":"initialized","params":{}}));
+    let uri = "file:///tmp/format-utf16.nk";
+    let source = "fn main()->u64{\r\nreturn 1;}// 👋";
+    c.send(json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"languageId":"natk","version":1,"text":source}}}));
+    let _ = c.wait(|v| v["method"] == "textDocument/publishDiagnostics");
+    c.send(json!({"jsonrpc":"2.0","id":2,"method":"textDocument/formatting","params":{"textDocument":{"uri":uri},"options":{"tabSize":4,"insertSpaces":false}}}));
+    let formatted = c.wait(|v| v["id"] == 2);
+    let expected = "fn main() -> u64 {\r\n\treturn 1;\r\n} // 👋\r\n";
+    assert_eq!(formatted["result"][0]["newText"], expected);
+    assert_eq!(
+        formatted["result"][0]["range"],
+        json!({"start":{"line":0,"character":0},"end":{"line":1,"character":source.split('\n').next_back().unwrap().encode_utf16().count()}})
+    );
+    c.send(json!({"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":uri,"version":2},"contentChanges":[{"text":expected}]}}));
+    let _ = c.wait(|v| v["method"] == "textDocument/publishDiagnostics");
+    c.send(json!({"jsonrpc":"2.0","id":3,"method":"textDocument/formatting","params":{"textDocument":{"uri":uri},"options":{"tabSize":4,"insertSpaces":false}}}));
+    assert_eq!(c.wait(|v| v["id"] == 3)["result"], json!([]));
+    c.send(json!({"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":uri,"version":3},"contentChanges":[{"text":"fn main(){"}]}}));
+    let _ = c.wait(|v| v["method"] == "textDocument/publishDiagnostics");
+    c.send(json!({"jsonrpc":"2.0","id":4,"method":"textDocument/formatting","params":{"textDocument":{"uri":uri},"options":{"tabSize":4,"insertSpaces":false}}}));
+    assert_eq!(c.wait(|v| v["id"] == 4)["result"], json!([]));
     c.send(json!({"jsonrpc":"2.0","id":9,"method":"shutdown"}));
     let _ = c.wait(|v| v["id"] == 9);
     c.send(json!({"jsonrpc":"2.0","method":"exit"}));

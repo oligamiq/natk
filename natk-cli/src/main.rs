@@ -1,3 +1,4 @@
+mod format;
 mod project;
 
 use natk_core::{
@@ -30,6 +31,7 @@ Commands:
   check     Check source and compiler diagnostics without output
   verify    Validate the final artifact and show optimization proofs
   expand    Inspect the linked AST or final Wasm text
+  fmt       Format a standalone Natk source file
   new       Create a Natk project in a new directory
   init      Initialize a Natk project in an existing directory
 
@@ -143,6 +145,18 @@ The linked AST is a debug representation with resolved names, not valid
 reconstructed Natk source. The compiler's actual final artifact is validated.
 No guest code is executed and no output file is written.";
 
+const FMT_HELP: &str = "Format a standalone Natk source file
+
+Usage: natk fmt [source.nk] [--check]
+
+Options:
+  --check    Return exit 1 if formatting is required, without writing
+  -h, --help Show this help
+
+Omit the source to format src/main.nk in the current natk.toml project.
+Only the selected file is formatted. Invalid syntax remains unchanged.
+No code is executed.";
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Run,
@@ -150,6 +164,7 @@ enum Mode {
     Check,
     Verify,
     Expand,
+    Fmt,
     New,
     Init,
 }
@@ -162,6 +177,7 @@ impl Mode {
             Self::Check => "check",
             Self::Verify => "verify",
             Self::Expand => "expand",
+            Self::Fmt => "fmt",
             Self::New => "new",
             Self::Init => "init",
         }
@@ -173,6 +189,7 @@ impl Mode {
             Self::Check => CHECK_HELP,
             Self::Verify => VERIFY_HELP,
             Self::Expand => EXPAND_HELP,
+            Self::Fmt => FMT_HELP,
             Self::New => NEW_HELP,
             Self::Init => INIT_HELP,
         }
@@ -982,6 +999,7 @@ fn main() {
         Some("check") => Some(Mode::Check),
         Some("verify") => Some(Mode::Verify),
         Some("expand") => Some(Mode::Expand),
+        Some("fmt") => Some(Mode::Fmt),
         Some("new") => Some(Mode::New),
         Some("init") => Some(Mode::Init),
         _ => None,
@@ -1001,6 +1019,8 @@ fn main() {
             }
         } else if matches!(mode, Mode::New | Mode::Init) {
             project::create(mode, args)
+        } else if mode == Mode::Fmt {
+            format::run(args)
         } else {
             parse(args, mode).and_then(|opts| match mode {
                 Mode::Run => run(opts),
@@ -1008,7 +1028,7 @@ fn main() {
                 Mode::Check => check(opts),
                 Mode::Verify => verify(opts),
                 Mode::Expand => expand(opts),
-                Mode::New | Mode::Init => unreachable!("project creation handled separately"),
+                Mode::New | Mode::Init | Mode::Fmt => unreachable!("handled separately"),
             })
         }
     } else {
@@ -1046,6 +1066,10 @@ fn main() {
                     println!("{EXPAND_HELP}");
                     Ok(0)
                 }
+                Some(arg) if arg == "fmt" && args.next().is_none() => {
+                    println!("{FMT_HELP}");
+                    Ok(0)
+                }
                 Some(arg) if arg == "new" && args.next().is_none() => {
                     println!("{NEW_HELP}");
                     Ok(0)
@@ -1076,6 +1100,7 @@ fn main() {
                     let argument = match mode {
                         Mode::New => "<directory>",
                         Mode::Init => "[directory]",
+                        Mode::Fmt => "[source.nk]",
                         _ => "<source.nk>",
                     };
                     eprintln!("Usage: natk {} {argument} [options]", mode.name());

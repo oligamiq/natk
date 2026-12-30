@@ -69,6 +69,33 @@ Verify additionally runs the selected target's final artifact validator and
 prints the compiler's final-byte optimization evidence. A failed required
 proof is an error; failed expectations remain warnings.
 
+## Format source
+
+```sh
+natk fmt hello.nk
+natk fmt hello.nk --check
+natk fmt --help
+```
+
+The formatter uses the compiler's lexer and parser. It normalizes whitespace,
+indentation, operators, block/statement layout, and attribute spacing. Comments,
+raw literal spelling, and the complete ordered token sequence are preserved;
+the formatted output is lexed and parsed again before it is written. Invalid
+syntax or an unprovable transformation leaves the file unchanged. Formatting
+does not resolve modules, compile, or execute programs. The CLI uses four
+spaces per indentation level; the same formatter is used by the Zed LSP with
+the client's indentation options.
+
+`--check` returns 0 if already formatted, 1 if formatting is required or the
+source cannot safely be formatted, and never writes the input. Normal formatting
+atomically replaces only the explicitly selected .nk file after a successful
+check, preserving file permissions. With no path, the current project's
+`src/main.nk` is selected; unrelated files are never scanned or modified.
+Existing final-component symlinks and non-regular files are rejected; concurrent
+changes detected before replacement, read-only files and multiply-linked files
+on Unix are not overwritten. This initial formatter does not insert commas
+or rewrite source syntax, and does not implement configurable line-width wrapping.
+
 ## Local projects
 
 ```sh

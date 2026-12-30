@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 natk-core = { path = "../natk-core" }
+natk-analysis = { path = "../tooling/natk-analysis" }
 tempfile = "3.27.0"
 wasmparser = "0.254.0"
 toml = "0.8.23"

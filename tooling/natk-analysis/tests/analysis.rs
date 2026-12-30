@@ -119,12 +119,15 @@ fn conservative_local_rename_identifiers_and_capture() {
     );
 }
 #[test]
-fn indentation_only_preserves_tokens_and_comments() {
+fn formatting_preserves_tokens_and_comments() {
     let src = "fn main()->u64 {\nreturn 42; // keep here\n}\n";
     let result = natk_analysis::indent_edits(src, 4, false).unwrap();
     assert_eq!(result.len(), 1);
-    assert_eq!(result[0].range, 17..17);
-    assert_eq!(result[0].text, "    ");
+    assert_eq!(result[0].range, 0..src.len());
+    assert_eq!(
+        result[0].text,
+        "fn main() -> u64 {\n    return 42; // keep here\n}\n"
+    );
     let invalid = "fn main(";
     assert!(natk_analysis::indent_edits(invalid, 4, false).is_none());
 }

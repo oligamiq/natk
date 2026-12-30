@@ -30,8 +30,12 @@ frontend are used, not a fork of the language.
 - Conservative rename of resolved local variables and parameters on complete,
   error-free snapshots; rejects potential capture. Global/public/field rename
   requires more workspace/type identity evidence and is currently declined.
-- Indentation-only formatter on syntax-valid input: keeps existing line breaks,
-  token spacing, and comment text. Not a new normative formatting specification.
+- Shared source formatter used by the CLI and LSP: syntax-valid input only;
+  normalizes whitespace, indentation, spacing, block/statement and attribute
+  layout while retaining the exact ordered tokens, comments and raw literals.
+  Re-lexes and parses the result before returning an edit; refuses unsafe or
+  invalid input. Honors the client's tab/space and tab-size options. Preserves
+  CRLF for CRLF source; does not add syntax or apply unresolved semantic changes.
 - Semantic highlighting from the compiler lexer and known symbol identities.
   Finite/state match scrutinees and arm/transition value expressions retain
   ordinary lexical references; local nominal patterns resolve existing enum
@@ -95,7 +99,9 @@ Content-Length framed JSON-RPC, checking diagnostics, lifecycle, versioning,
 navigation, completion, formatting, semantic tokens, local rename, live module
 replacement and explicit artifact proof. `tooling/natk-analysis/tests/analysis.rs`
 checks source positions, transactional edits, actual ownership/type errors,
-shadowing, rename collision rejection and indentation preservation.
+shadowing and rename collision rejection. `tooling/natk-analysis/tests/formatter.rs`
+checks actual reformatted text, comment/literal preservation, UTF-8/CRLF,
+invalid-source rejection, current examples, and idempotence.
 
 ## Rust compiler Wasm host tooling
 

@@ -47,54 +47,23 @@ impl Snapshot {
         Ok(self.occurrences(id, true))
     }
 }
-/// Indentation-only formatting; preserve all other bytes, including comment
-/// text, token spacing and line endings. Never guess at invalid input.
+/// Format valid source through the shared CLI/LSP formatter. The existing
+/// editor call name is retained for compatibility; edits now cover all trivia.
 pub fn indent_edits(source: &str, tab_size: u32, insert_tabs: bool) -> Option<Vec<Edit>> {
-    crate::lex(source).ok().and_then(|tokens| {
-        // Require syntax accepted by the compiler frontend before editing.
-        natk_core::parse(source).ok()?;
-        let mut cursor = 0;
-        let mut start = 0usize;
-        let mut depth = 0usize;
-        let width = tab_size.clamp(1, 16) as usize;
-        let mut edits = Vec::new();
-        for line in source.split_inclusive('\n') {
-            let end = start + line.len();
-            let prefix = line
-                .bytes()
-                .take_while(|&b| b == b' ' || b == b'\t')
-                .count();
-            let first = tokens.get(cursor).filter(|t| t.span.start < end);
-            if let Some(first) = first
-                && first.span.start == start + prefix
-            {
-                let len = if matches!(first.value, Token::Symbol("}")) {
-                    depth.saturating_sub(1)
-                } else {
-                    depth
-                };
-                let wanted = if insert_tabs {
-                    "\t".repeat(len)
-                } else {
-                    " ".repeat(len * width)
-                };
-                if line.get(..prefix)? != wanted {
-                    edits.push(Edit {
-                        range: start..start + prefix,
-                        text: wanted,
-                    })
-                }
-            }
-            while let Some(token) = tokens.get(cursor).filter(|t| t.span.start < end) {
-                match token.value {
-                    Token::Symbol("{") => depth += 1,
-                    Token::Symbol("}") => depth = depth.saturating_sub(1),
-                    _ => {}
-                }
-                cursor += 1;
-            }
-            start = end;
-        }
-        Some(edits)
+    let formatted = crate::format_source(
+        source,
+        crate::FormatOptions {
+            tab_size,
+            insert_tabs,
+        },
+    )
+    .ok()?;
+    Some(if formatted == source {
+        vec![]
+    } else {
+        vec![Edit {
+            range: 0..source.len(),
+            text: formatted,
+        }]
     })
 }
