@@ -56,6 +56,64 @@ try{
  await cdp('Runtime.enable');await cdp('Network.enable');await cdp('Page.enable');
  await cdp('Page.navigate',{url});
  await until(()=>ev('Boolean(document.querySelector("#run")&&!document.querySelector("#run").disabled)'));
+
+ // The editing surface remains a native textarea; the visual layer is decorative.
+ const colored=String.raw`// fn <img src=x onerror=alert(1)>
+fn main() -> u64 {
+    let mut 日本: u64 = 0x2A;
+    let message = "return \"text\"";
+    // while false
+    return 日本;
+}`;
+ await type(colored);
+ const sourceLayer=await ev('document.querySelector("#source").parentElement.querySelector(".syntax-code")?.textContent');
+ assert.equal(sourceLayer,colored,'exact source text is visible in a syntax layer');
+ const syntaxTokens=await ev('Array.from(document.querySelector("#source").parentElement.querySelectorAll(".syntax-code span"),s=>[s.className,s.textContent,getComputedStyle(s).color])');
+ const hasToken=(kind,token)=>syntaxTokens.some(([className,text])=>className==='token-'+kind&&text===token);
+ assert(hasToken('keyword','fn'));assert(hasToken('type','u64'));assert(hasToken('number','0x2A'));
+ assert(hasToken('string','"return \\"text\\""'));assert(hasToken('comment','// while false'));
+ assert(hasToken('comment','// fn <img src=x onerror=alert(1)>'));
+ assert.equal(await ev('document.querySelector("#source").parentElement.querySelectorAll("img").length'),0);
+ const tokenColor=kind=>syntaxTokens.find(([name])=>name==='token-'+kind)[2];
+ assert.notEqual(tokenColor('keyword'),tokenColor('number'),'keywords have visibly distinct color');
+ assert.notEqual(tokenColor('string'),tokenColor('comment'));
+ assert.equal(await ev('getComputedStyle(document.querySelector("#source")).color'),'rgba(0, 0, 0, 0)');
+ assert.equal(await ev('document.querySelector("#source").parentElement.querySelector(".syntax-layer").getAttribute("aria-hidden")'),'true');
+
+ // Native caret and selection remain operative; CDP inserts through the real editor.
+ await ev('(()=>{const a=document.querySelector("#source");a.focus();a.setSelectionRange(0,0);return true;})()');
+ await cdp('Input.insertText',{text:'// カーソル\n'});
+ assert.equal(await ev('document.querySelector("#source").value'),'// カーソル\n'+colored);
+ assert.equal(await ev('document.querySelector("#source").selectionStart'),'// カーソル\n'.length);
+ assert.equal(await ev('document.querySelector("#source").parentElement.querySelector(".syntax-code").textContent'),'// カーソル\n'+colored);
+
+ // Edits, programmatically selected examples, and module text all refresh.
+ await ev('const e=document.querySelector("#example");e.value="arith";e.dispatchEvent(new Event("change"));true');
+ assert(await ev('document.querySelector("#source").parentElement.querySelector(".syntax-code").textContent.includes("use arithmetic::square")'));
+ assert.equal(await ev('document.querySelector(".module-source").parentElement.querySelector(".syntax-code").textContent'), 'pub fn square(n: u64) -> u64 {\n    return n * n;\n}');
+ await ev('(()=>{const a=document.querySelector(".module-source");a.focus();a.setSelectionRange(0,0);return true;})()');
+ await cdp('Input.insertText',{text:'// module\n'});
+ assert(await ev('document.querySelector(".module-source").parentElement.querySelector(".syntax-code").textContent.startsWith("// module\\n")'));
+ await ev('document.querySelector("#example").value="answer";document.querySelector("#example").dispatchEvent(new Event("change"));true');
+
+ // Both scroll axes are synchronized under long lines and many lines.
+ await type(('let x = 42; '+'α'.repeat(200)+'\n').repeat(40));
+ await ev('(()=>{const a=document.querySelector("#source");a.scrollTop=140;a.scrollLeft=100;a.dispatchEvent(new Event("scroll"));return true;})()');
+ assert(await ev('(()=>{const a=document.querySelector("#source"),p=a.parentElement.querySelector(".syntax-layer");return a.scrollTop>0&&a.scrollLeft>0&&a.scrollTop===p.scrollTop&&a.scrollLeft===p.scrollLeft;})()'));
+ // During IME composition (and forced colors), the native text stays visible.
+ await ev('document.querySelector("#source").dispatchEvent(new CompositionEvent("compositionstart"));true');
+ assert.notEqual(await ev('getComputedStyle(document.querySelector("#source")).color'),'rgba(0, 0, 0, 0)');
+ await ev('document.querySelector("#source").dispatchEvent(new CompositionEvent("compositionend"));true');
+ assert.equal(await ev('getComputedStyle(document.querySelector("#source")).color'),'rgba(0, 0, 0, 0)');
+ await cdp('Emulation.setEmulatedMedia',{features:[{name:'forced-colors',value:'active'}]});
+ assert.notEqual(await ev('getComputedStyle(document.querySelector("#source")).color'),'rgba(0, 0, 0, 0)');
+ await cdp('Emulation.setEmulatedMedia',{features:[]});
+ await type('x'.repeat(65537));
+ assert.equal(await ev('document.querySelector("#source").value.length'),65537);
+ assert.notEqual(await ev('getComputedStyle(document.querySelector("#source")).color'),'rgba(0, 0, 0, 0)');
+ await type('fn main()->u64{return 42;}');
+ assert.equal(await ev('getComputedStyle(document.querySelector("#source")).color'),'rgba(0, 0, 0, 0)');
+ console.log('Chrome actual syntax colors, safe text, module/sample edits, caret, scroll, IME and high-contrast fallback');
  await type('fn main()->u64{return 42;}');await click('run');await waitState('done');
  assert.equal(await output(),'42');assert.equal(await ev('document.querySelector("#download").disabled'),false);
  console.log('Chrome actual compile/run default result 42, download enabled');

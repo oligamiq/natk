@@ -3,6 +3,12 @@ The editor uses the actual Natk-written stage1 compiler from pinned revision
 `597dffb8adeda9cadc18ef8b1731fe66855042f1` (394721 bytes, SHA256
 `8034d4f37f2d674ffd5117f07300104ab6c9b9ce85bae9f56cafdc1149e3e322`).
 No server-side compilation or external CDN. Python is only a local static file server.
+Both the main and module editors use local, tolerant lexical syntax highlighting.
+Keywords, built-in types, numbers, booleans, strings, comments, punctuation and
+operators are colored while native textarea editing, selection, IME and scrolling
+remain available. Highlighting is presentation only: malformed or unsupported code
+is still diagnosed by the pinned compiler. Large edits and forced-colors mode
+fall back to legible native text; source content is rendered only as text nodes.
 No code or module content is sent anywhere; there is no guest filesystem/network import.
 The runtime has the pure subset only, not WASI or general stdout/host/async.
 Verified limitation of this pinned native self-host compiler: the repository's real
@@ -53,5 +59,5 @@ The packager requires the exact WABT JS and notices, defaulting to the verified
 Xubuntu paths. On another installation provide --wabt, --wabt-copyright and
 --wabt-license pointing to identical assets. SHA-256 hashes are pinned in package.py.
 WAT display is capped at 2Mi characters and the WAT worker also has a 5s deadline.
-Tests: `NATK_EVIDENCE=/path/to/verified/evidence node --test playground/tests/core.test.mjs`
+Tests: `NATK_EVIDENCE=/path/to/verified/evidence node --test playground/tests/core.test.mjs playground/tests/syntax.test.mjs`
 and `node playground/tests/browser.test.mjs /path/to/dist` (real isolated Chrome).

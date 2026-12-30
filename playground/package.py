@@ -14,7 +14,7 @@ DEPENDENCIES={
     "WABT-COPYRIGHT.txt":("7267278f7f9999acf1344bc14260544471fafefc8bda2351815d7532942b063e","/usr/share/doc/wabt/copyright"),
     "WABT-LICENSE.txt":("cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30","/usr/share/common-licenses/Apache-2.0"),
 }
-SOURCES=("index.html","style.css","app.mjs","bundle.mjs","compile.mjs","host.mjs","wasm.mjs","compile-worker.mjs","run-worker.mjs","wat-worker.js","serve.py","README.md","_headers")
+SOURCES=("index.html","style.css","app.mjs","syntax.mjs","bundle.mjs","compile.mjs","host.mjs","wasm.mjs","compile-worker.mjs","run-worker.mjs","wat-worker.js","serve.py","README.md","_headers")
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--compiler",required=True,type=Path)

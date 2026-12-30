@@ -1,8 +1,10 @@
 import {COMPILER_REVISION,COMPILER_SIZE} from './compile.mjs';
+import {attachSyntaxHighlight} from './syntax.mjs';
 const $=id=>document.getElementById(id);
 const TIMEOUT=5000;
 let current=null, artifact=null, blobURL=null, compilerBytes=null;
 const source=$('source'),result=$('result'),diagnostics=$('diagnostics'),status=$('status'),download=$('download');
+const refreshSource=attachSyntaxHighlight(source);
 const examples={
   answer:{source:'fn main() -> u64 {\n    return 42;\n}'},
   arith:{source:'use arithmetic::square;\n\nfn main() -> u64 {\n    let mut n: u64 = 4;\n    while n < 8 { n = n + 1; }\n    return square(n) + 2;\n}',modules:[{path:'arithmetic',source:'pub fn square(n: u64) -> u64 {\n    return n * n;\n}'}]},
@@ -27,11 +29,11 @@ function addModule(path='',text=''){
   const name=document.createElement('input');name.className='module-name';name.placeholder='module::name';name.setAttribute('aria-label','モジュールパス');name.value=path;
   const remove=document.createElement('button');remove.type='button';remove.className='secondary';remove.textContent='削除';
   const area=document.createElement('textarea');area.className='module-source';area.rows=5;area.value=text;area.spellcheck=false;area.setAttribute('aria-label','モジュールソース');
-  heading.append(name,remove);row.append(heading,area);$('modules').append(row);
+  heading.append(name,remove);row.append(heading,area);$('modules').append(row);attachSyntaxHighlight(area);
   name.addEventListener('input',edit);area.addEventListener('input',edit);remove.addEventListener('click',()=>{row.remove();edit();});
 }
 function setExample(name){
-  const e=examples[name];source.value=e.source;$('modules').replaceChildren();
+  const e=examples[name];source.value=e.source;refreshSource();$('modules').replaceChildren();
   for(const module of e.modules||[])addModule(module.path,module.source);
   edit();
 }

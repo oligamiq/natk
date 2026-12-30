@@ -27,3 +27,23 @@ button.secondary{background:#1e3045;color:var(--text);border-color:var(--line)}b
 details{margin-top:1rem;color:var(--soft);font-size:.86rem}summary{cursor:pointer}details p{margin:.5rem 0;overflow-wrap:anywhere}
 footer{text-align:center;padding:.8rem;color:var(--soft);font-size:.76rem}
 @media(max-width:800px){main{grid-template-columns:1fr}.panel{padding:1rem}header{padding:1rem}textarea{font-size:16px}.actions button{flex:1 1 auto}}
+
+/* Native editing remains on the textarea, with a non-interactive mirror below.
+   Both surfaces must share fonts, padding, tabs, line heights and scrollbars. */
+.syntax-editor{position:relative;background:#0a111c;border-radius:8px;min-width:0}
+.syntax-editor textarea,.syntax-layer{font:14px/1.6 ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",monospace;tab-size:4;font-variant-ligatures:none;letter-spacing:normal;white-space:pre;overflow:auto;padding:.9rem;border:1px solid transparent}
+.syntax-editor textarea{position:relative;z-index:1;border-color:var(--line);margin:0}
+.syntax-layer{position:absolute;inset:0;margin:0;pointer-events:none;user-select:none;visibility:hidden;color:#c6f2e8}
+.syntax-code{font:inherit;white-space:inherit;tab-size:inherit}
+.syntax-active .syntax-layer{visibility:visible}
+.syntax-active textarea{background:transparent;color:transparent;caret-color:var(--text)}
+.syntax-active textarea::selection{color:transparent;background:#77dfcf3b}
+.token-keyword{color:#d5a5f4}.token-type{color:#7fcee9}.token-boolean,.token-number{color:#f6c177}
+.token-string{color:#a5d98e}.token-comment{color:#91a4b8}.token-operator{color:#f4a6b9}.token-punctuation{color:#c0cbda}
+@media(max-width:800px){.syntax-editor textarea,.syntax-layer{font-size:16px}}
+/* Preserve legible, native editing when the OS overrides author colors. */
+@media(forced-colors:active){
+  .syntax-active .syntax-layer{visibility:hidden}
+  .syntax-active textarea{background:Canvas;color:CanvasText;caret-color:CanvasText}
+  .syntax-active textarea::selection{color:HighlightText;background:Highlight}
+}
