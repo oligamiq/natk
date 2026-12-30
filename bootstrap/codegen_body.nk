@@ -59,6 +59,7 @@ use bootstrap::layout::member_lookup;
 use bootstrap::layout::member_count;
 use bootstrap::layout::member_type;
 use bootstrap::layout::member_has_payload;
+use bootstrap::layout::member_named;
 use bootstrap::layout::member_at;
 use bootstrap::layout::applied_type;
 use bootstrap::layout::is_tuple;
@@ -1918,8 +1919,8 @@ fn graph_reads_expr(s:&Input,locals:&Block,row:u64,n:ExprNode)->bool{
         }
         return false;
     }
-    if n.kind==13{
-        // A source struct literal evaluates field RHS expressions, not
+    if n.kind==13||n.kind==26{
+        // A source record initializer evaluates field RHS expressions, not
         // field identifiers. Check every actual parsed RHS; unsupported
         // or malformed syntax cannot establish old-value absence.
         let mut p:u64=n.right_start;let mut i:u64=0;
@@ -3712,7 +3713,7 @@ fn prepare_codrive_terminal_match(s:&Input,symbols:&Block,layout:&Block,sigs:&Bl
             if !identity(name)||symbol(&s,close)!=41{return graph_bad(1,bp.start,token_span(close).end);}
             bound=true;bind_start=bp.start;bind_end=bp.end;after=next(&s,token_span(close).end);
         }
-        if bound!=member_has_payload(&layout,member){return graph_bad(5,vs.start,vs.end);}
+        if member_named(&layout,member)||bound!=member_has_payload(&layout,member){return graph_bad(5,vs.start,vs.end);}
         if symbol(&s,after)!=15933{return graph_bad(1,vs.start,token_span(after).end);}
         if !local_get(&mut code,target)||!i64_const(&mut code,tag)||!byte(&mut code,81)||!byte(&mut code,4)||!byte(&mut code,64){return graph_bad(101,vs.start,vs.end);}
         if bound{

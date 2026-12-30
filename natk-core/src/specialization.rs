@@ -232,6 +232,9 @@ impl<'a> Context<'a> {
                     if let Some(ty) = &mut v.value.payload {
                         self.lower_type(ty, env)?;
                     }
+                    for field in &mut v.value.named_fields {
+                        self.lower_type(&mut field.value.ty, env)?;
+                    }
                 }
             }
             Item::Host(h) => {
@@ -358,7 +361,7 @@ impl<'a> Context<'a> {
                     self.expr(item, env)?;
                 }
             }
-            Expr::StructLiteral { fields, .. } => {
+            Expr::StructLiteral { fields, .. } | Expr::NamedVariant { fields, .. } => {
                 for (_, v) in fields {
                     self.expr(v, env)?;
                 }
@@ -431,6 +434,10 @@ fn item_has_tuple(item: &Item<'_>) -> bool {
                 .payload
                 .as_ref()
                 .is_some_and(|t| ty_has_tuple(&t.value))
+                || v.value
+                    .named_fields
+                    .iter()
+                    .any(|f| ty_has_tuple(&f.value.ty.value))
         }),
         Item::Statement(s) => stmt_has_tuple(s),
         _ => false,

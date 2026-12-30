@@ -456,6 +456,9 @@ struct EnumDef<'src> {
     // Source payload presence is independent of its physical lane count:
     // A(()) is unary, while A has no payload, even with identical ABI lanes.
     variant_payload_present: Vec<bool>,
+    // Named payloads have their own concrete anonymous product identity;
+    // the form is not interchangeable with a positional product payload.
+    variant_named: Vec<bool>,
     try_tags: Option<(usize, usize)>,
     noncopy: bool,
     obligation: ObligationClass,
@@ -1004,6 +1007,10 @@ impl<'src, 'sig> Body<'src, 'sig> {
         ty.enum_id()
             .is_some_and(|id| self.enums[id as usize].variant_payload_present[tag])
     }
+    fn variant_is_named(&self, ty: ScalarType, tag: usize) -> bool {
+        ty.enum_id()
+            .is_some_and(|id| self.enums[id as usize].variant_named[tag])
+    }
     fn unbound_contextual(&self, name: &str, call: bool) -> bool {
         crate::contextual_variant_name(name)
             && !self.scopes.iter().any(|s| s.contains_key(name))
@@ -1458,7 +1465,10 @@ impl<'src, 'sig> Body<'src, 'sig> {
             Expr::Group(inner) => self.known(inner)?,
             Expr::Number(_) | Expr::StringLiteral(_) => None,
             Expr::Bool(_) => Some(ScalarType::Bool),
-            Expr::Path { namespace, name } => {
+            Expr::Path { namespace, name }
+            | Expr::NamedVariant {
+                namespace, name, ..
+            } => {
                 if self.enums.iter().any(|d| {
                     d.fields.is_none() && !d.resource && d.generic_origin == Some(*namespace)
                 }) {
@@ -1559,6 +1569,13 @@ impl<'src, 'sig> Body<'src, 'sig> {
     }
 
     fn nominal_constructor_tag(&self, node: &Spanned<Expr<'src>>) -> Option<(ScalarType, usize)> {
+        if let Expr::NamedVariant {
+            namespace, name, ..
+        } = &ungroup(node).value
+        {
+            let (ty, tag, _) = self.enum_variant(namespace, name.value, node.span).ok()?;
+            return self.variant_is_named(ty, tag).then_some((ty, tag));
+        }
         let (namespace, name, args) = match &ungroup(node).value {
             Expr::Path { namespace, name } => (*namespace, name, &[][..]),
             Expr::Call { callee, arguments } => match &ungroup(callee).value {
@@ -1568,7 +1585,9 @@ impl<'src, 'sig> Body<'src, 'sig> {
             _ => return None,
         };
         let (ty, tag, _) = self.enum_variant(namespace, name.value, node.span).ok()?;
-        if args.len() != usize::from(self.variant_has_payload(ty, tag)) {
+        if self.variant_is_named(ty, tag)
+            || args.len() != usize::from(self.variant_has_payload(ty, tag))
+        {
             return None;
         }
         Some((ty, tag))
@@ -1709,6 +1728,66 @@ impl<'src, 'sig> Body<'src, 'sig> {
         })
     }
 
+    fn emit_product_fields(
+        &mut self,
+        product: ScalarType,
+        fields: &[(Spanned<&'src str>, Spanned<Expr<'src>>)],
+        span: Span,
+    ) -> CResult<()> {
+        let ScalarType::Product { id, .. } = product else {
+            unreachable!()
+        };
+        let count = self.enums[id as usize].product_types.len();
+        let local = self.fresh_local(product);
+        let mut seen = 0u32;
+        // The already initialized fields are real transient owners
+        // until the entire product is transferred. An early ? in
+        // a later initializer must not abandon them.
+        let outer_owned = self.active_owned_args;
+        let outer_task = self.active_task_args;
+        // Initializers evaluate in written source order, then return
+        // the canonical declaration-order scalar ABI lanes.
+        for (field, value) in fields {
+            let index = self.enums[id as usize]
+                .fields
+                .as_ref()
+                .unwrap()
+                .iter()
+                .position(|&f| f == field.value)
+                .ok_or_else(|| Diagnostic {
+                    phase: Phase::Type,
+                    span: field.span,
+                    message: "unknown product initializer".into(),
+                })? as u32;
+            if seen & (1 << index) != 0 {
+                return fail(field.span, "duplicate product initializer");
+            }
+            seen |= 1 << index;
+            let field_ty = self.enums[id as usize].product_types[index as usize];
+            self.expr(value, Some(field_ty))?;
+            // Canonical product payload lanes are i64. The semantic bool stays i32.
+            if field_ty == ScalarType::Bool {
+                self.push(I::I64ExtendI32U);
+            }
+            if self.noncopy(field_ty) {
+                self.active_owned_args += 1;
+                if self.must_settle(field_ty) {
+                    self.active_task_args += 1;
+                }
+            }
+            self.store(
+                local + product_lane_offset(&self.enums[id as usize], index as usize),
+                field_ty,
+            );
+        }
+        if seen != (1u32 << count) - 1 {
+            return fail(span, "missing product initializer");
+        }
+        self.load(local, product);
+        self.active_owned_args = outer_owned;
+        self.active_task_args = outer_task;
+        Ok(())
+    }
     fn expr(
         &mut self,
         node: &Spanned<Expr<'src>>,
@@ -1799,58 +1878,24 @@ impl<'src, 'sig> Body<'src, 'sig> {
             Expr::StructLiteral { name, fields } => {
                 let product = self.product_context(name, Some(ty))?;
                 require_type(node.span, ty, product)?;
-                let ScalarType::Product { id, .. } = product else {
-                    unreachable!()
-                };
-                let count = self.enums[id as usize].product_types.len();
-                let local = self.fresh_local(product);
-                let mut seen = 0u32;
-                // The already initialized fields are real transient owners
-                // until the entire product is transferred. An early ? in
-                // a later initializer must not abandon them.
-                let outer_owned = self.active_owned_args;
-                let outer_task = self.active_task_args;
-                // Initializers evaluate in written source order, then return
-                // the canonical declaration-order scalar ABI lanes.
-                for (field, value) in fields {
-                    let index = self.enums[id as usize]
-                        .fields
-                        .as_ref()
-                        .unwrap()
-                        .iter()
-                        .position(|&f| f == field.value)
-                        .ok_or_else(|| Diagnostic {
-                            phase: Phase::Type,
-                            span: field.span,
-                            message: "unknown product initializer".into(),
-                        })? as u32;
-                    if seen & (1 << index) != 0 {
-                        return fail(field.span, "duplicate product initializer");
-                    }
-                    seen |= 1 << index;
-                    let field_ty = self.enums[id as usize].product_types[index as usize];
-                    self.expr(value, Some(field_ty))?;
-                    // Canonical product payload lanes are i64. The semantic bool stays i32.
-                    if field_ty == ScalarType::Bool {
-                        self.push(I::I64ExtendI32U);
-                    }
-                    if self.noncopy(field_ty) {
-                        self.active_owned_args += 1;
-                        if self.must_settle(field_ty) {
-                            self.active_task_args += 1;
-                        }
-                    }
-                    self.store(
-                        local + product_lane_offset(&self.enums[id as usize], index as usize),
-                        field_ty,
-                    );
+                self.emit_product_fields(product, fields, node.span)?;
+            }
+            Expr::NamedVariant {
+                namespace,
+                name,
+                fields,
+            } => {
+                let (actual, tag, payload) =
+                    self.enum_variant_context(namespace, name.value, node.span, Some(ty))?;
+                require_type(node.span, actual, ty)?;
+                if !self.variant_is_named(ty, tag) {
+                    return fail(node.span, "variant does not declare named payload fields");
                 }
-                if seen != (1u32 << count) - 1 {
-                    return fail(node.span, "missing product initializer");
+                self.push(I::I64Const(tag as i64));
+                self.emit_product_fields(payload, fields, node.span)?;
+                for _ in (1 + payload.layout().len())..ty.layout().len() {
+                    self.push(I::I64Const(0));
                 }
-                self.load(local, product);
-                self.active_owned_args = outer_owned;
-                self.active_task_args = outer_task;
             }
             Expr::Member { value, name } => {
                 if let Some((product, index, field_ty)) = self.product_member(value, name)? {
@@ -1975,6 +2020,9 @@ impl<'src, 'sig> Body<'src, 'sig> {
                     _ => None,
                 };
                 if let Some((_, tag, payload)) = variant {
+                    if self.variant_is_named(ty, tag) {
+                        return fail(node.span, "named variant requires named field initializer");
+                    }
                     if arguments.len() != usize::from(self.variant_has_payload(ty, tag)) {
                         return fail(node.span, "incorrect enum constructor payload count");
                     }
@@ -3038,8 +3086,11 @@ impl<'src, 'sig> Body<'src, 'sig> {
                         return fail(arm.variant.span, "duplicate match arm");
                     }
                     seen[tag] = true;
-                    if arm.binding.is_some() != self.variant_has_payload(ty, tag) {
-                        return fail(arm.variant.span, "pattern payload mismatch");
+                    if self.variant_is_named(ty, tag) != arm.named_bindings.is_some()
+                        || (!self.variant_is_named(ty, tag)
+                            && arm.binding.is_some() != self.variant_has_payload(ty, tag))
+                    {
+                        return fail(arm.variant.span, "pattern payload form mismatch");
                     }
                     self.push(I::LocalGet(local));
                     self.push(I::I64Const(tag as i64));
@@ -3057,7 +3108,53 @@ impl<'src, 'sig> Body<'src, 'sig> {
                     }
                     let arm_start = self.code.len();
                     self.scopes.push(HashMap::new());
-                    if let Some(name) = &arm.binding {
+                    if let Some(fields) = &arm.named_bindings {
+                        let ScalarType::Product { id, .. } = payload else {
+                            return fail(arm.variant.span, "invalid named payload layout");
+                        };
+                        let declared = self.enums[id as usize].fields.as_ref().unwrap();
+                        if fields.len() != declared.len() {
+                            return fail(arm.variant.span, "missing named variant pattern field");
+                        }
+                        let mut seen_fields = 0u32;
+                        for (field, name) in fields {
+                            let Some(ordinal) = self.enums[id as usize]
+                                .fields
+                                .as_ref()
+                                .unwrap()
+                                .iter()
+                                .position(|f| *f == field.value)
+                            else {
+                                return fail(field.span, "unknown named variant pattern field");
+                            };
+                            if seen_fields & (1 << ordinal) != 0 {
+                                return fail(field.span, "duplicate named variant pattern field");
+                            }
+                            seen_fields |= 1 << ordinal;
+                            let field_ty = self.enums[id as usize].product_types[ordinal];
+                            let offset = product_lane_offset(&self.enums[id as usize], ordinal);
+                            if name.value == "_" {
+                                continue;
+                            }
+                            let index = self.fresh_local(field_ty);
+                            self.load(local + 1 + offset, field_ty);
+                            if field_ty == ScalarType::Bool {
+                                self.push(I::I32WrapI64);
+                            }
+                            self.store(index, field_ty);
+                            self.bind(
+                                name,
+                                Binding {
+                                    index,
+                                    ty: field_ty,
+                                    mutable: false,
+                                    moved: false,
+                                    moved_fields: 0,
+                                    borrowed: None,
+                                },
+                            )?;
+                        }
+                    } else if let Some(name) = &arm.binding {
                         let index = self.fresh_local(payload);
                         self.load(local + 1, payload);
                         self.store(index, payload);
@@ -3582,6 +3679,7 @@ fn collect_nominal_layouts<'src>(module: &crate::Module<'src>) -> CResult<Vec<En
                 tuple_layout: false,
                 variants: vec![],
                 variant_payload_present: vec![],
+                variant_named: vec![],
                 try_tags: None,
                 noncopy: true,
                 obligation: ObligationClass::None,
@@ -3621,10 +3719,10 @@ fn collect_nominal_layouts<'src>(module: &crate::Module<'src>) -> CResult<Vec<En
             };
             let pending = match &item.value {
                 Item::Struct(st) => st.fields.iter().any(|f| unfinished(&f.value.ty)),
-                Item::Enum(e) => e
-                    .variants
-                    .iter()
-                    .any(|v| v.value.payload.as_ref().is_some_and(unfinished)),
+                Item::Enum(e) => e.variants.iter().any(|v| {
+                    v.value.payload.as_ref().is_some_and(unfinished)
+                        || v.value.named_fields.iter().any(|f| unfinished(&f.value.ty))
+                }),
                 _ => unreachable!(),
             };
             if pending {
@@ -3699,6 +3797,7 @@ fn collect_nominal_layouts<'src>(module: &crate::Module<'src>) -> CResult<Vec<En
                         tuple_layout: st.tuple_layout,
                         variants: vec![],
                         variant_payload_present: vec![],
+                        variant_named: vec![],
                         try_tags: None,
                         noncopy,
                         obligation: ObligationClass::None,
@@ -3713,13 +3812,79 @@ fn collect_nominal_layouts<'src>(module: &crate::Module<'src>) -> CResult<Vec<En
                         if variants.iter().any(|(name, _)| *name == v.value.name.value) {
                             return fail(v.span, "duplicate enum variant");
                         }
-                        let payload = v
-                            .value
-                            .payload
-                            .as_ref()
-                            .map(|t| scalar(t, &enums))
-                            .transpose()?
-                            .unwrap_or(ScalarType::Unit);
+                        let payload = if !v.value.named_fields.is_empty() {
+                            if e.attributes.iter().any(|a| a.value.name.value == "noncopy") {
+                                return fail(
+                                    v.span,
+                                    "nonCopy named payload transfer requires explicit owner-field support",
+                                );
+                            }
+                            if v.value.named_fields.len() > 16 {
+                                return fail(v.span, "named variant exceeds logical field limit");
+                            }
+                            let mut fields = Vec::new();
+                            let mut product_types = Vec::new();
+                            for field in &v.value.named_fields {
+                                if fields.contains(&field.value.name.value) {
+                                    return fail(field.span, "duplicate named variant field");
+                                }
+                                let ty = scalar(&field.value.ty, &enums)?;
+                                let allowed = matches!(
+                                    ty,
+                                    ScalarType::U64 | ScalarType::Bool | ScalarType::Unit
+                                ) || match ty {
+                                    ScalarType::Product { id, .. } => !enums[id as usize].noncopy,
+                                    _ => ty.enum_id().is_some_and(|id| !enums[id as usize].noncopy),
+                                };
+                                if !allowed {
+                                    return fail(
+                                        field.span,
+                                        "named variant field requires finite Copy layout",
+                                    );
+                                }
+                                fields.push(field.value.name.value);
+                                product_types.push(ty);
+                            }
+                            let width = product_types
+                                .iter()
+                                .map(|t| t.layout().len())
+                                .sum::<usize>();
+                            if width > 15 {
+                                return fail(
+                                    v.span,
+                                    "named variant exceeds 15 physical payload lanes",
+                                );
+                            }
+                            let id = enums.len() as u32;
+                            // Anonymous product keyed by real enclosing enum instance
+                            // plus this declared variant ordinal; empty name is not a
+                            // source identifier and cannot be resolved by type lookup.
+                            enums.push(EnumDef {
+                                name: "",
+                                generic_origin: None,
+                                tuple_layout: false,
+                                variants: vec![],
+                                variant_payload_present: vec![],
+                                variant_named: vec![],
+                                try_tags: None,
+                                noncopy: false,
+                                obligation: ObligationClass::None,
+                                fields: Some(fields),
+                                product_types,
+                                resource: false,
+                            });
+                            ScalarType::Product {
+                                id,
+                                fields: width as u8,
+                            }
+                        } else {
+                            v.value
+                                .payload
+                                .as_ref()
+                                .map(|t| scalar(t, &enums))
+                                .transpose()?
+                                .unwrap_or(ScalarType::Unit)
+                        };
                         if !matches!(
                             payload,
                             ScalarType::Unit
@@ -3811,7 +3976,12 @@ fn collect_nominal_layouts<'src>(module: &crate::Module<'src>) -> CResult<Vec<En
                         variant_payload_present: e
                             .variants
                             .iter()
-                            .map(|v| v.value.payload.is_some())
+                            .map(|v| v.value.payload.is_some() || !v.value.named_fields.is_empty())
+                            .collect(),
+                        variant_named: e
+                            .variants
+                            .iter()
+                            .map(|v| !v.value.named_fields.is_empty())
                             .collect(),
                         try_tags,
                         noncopy,
@@ -4259,14 +4429,15 @@ fn lower(
             .unwrap_or(ScalarType::Unit);
         if result.enum_id().is_some_and(|id| {
             let d = &enums[id as usize];
-            d.variants
-                .iter()
-                .zip(&d.variant_payload_present)
-                .any(|((_, ty), present)| *present && *ty == ScalarType::Unit)
+            d.variant_named.iter().any(|named| *named)
+                || d.variants
+                    .iter()
+                    .zip(&d.variant_payload_present)
+                    .any(|((_, ty), present)| *present && *ty == ScalarType::Unit)
         }) {
             return fail(
                 h.name.span,
-                "explicit-unit payload is not a nullary host role variant",
+                "named or explicit-unit payload is not a positional/nullary host role variant",
             );
         }
         let input = roles[0].unwrap_or(ScalarType::Unit);
@@ -6129,6 +6300,7 @@ mod task_obligation_tests {
             tuple_layout: false,
             variants: vec![],
             variant_payload_present: vec![],
+            variant_named: vec![],
             try_tags: None,
             noncopy: true,
             obligation: ObligationClass::None,
@@ -6142,6 +6314,7 @@ mod task_obligation_tests {
             tuple_layout: false,
             variants: vec![("Held", payload), ("Empty", ScalarType::Unit)],
             variant_payload_present: vec![true, false],
+            variant_named: vec![false, false],
             try_tags: None,
             noncopy: true,
             obligation: ObligationClass::None,

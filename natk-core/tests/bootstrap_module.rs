@@ -251,11 +251,18 @@ fn structural_oracle(source: &str) -> u64 {
                     let head = roll(module_span(a.value.name.span), 0);
                     roll(
                         h,
-                        a.value
-                            .payload
-                            .as_ref()
-                            .map(|t| roll(head, ty(t)))
-                            .unwrap_or(head),
+                        if a.value.named_fields.is_empty() {
+                            a.value
+                                .payload
+                                .as_ref()
+                                .map(|t| roll(head, ty(t)))
+                                .unwrap_or(head)
+                        } else {
+                            let fields = a.value.named_fields.iter().fold(0u64, |h, f| {
+                                roll(h, roll(module_span(f.value.name.span), ty(&f.value.ty)))
+                            });
+                            roll(head, roll(256, fields))
+                        },
                     )
                 });
                 make(
@@ -318,6 +325,7 @@ fn module_parser_accepts_actual_bootstrap_files_and_rejects_malformed() {
         include_str!("../../examples/codes/bootstrap-module-file.nk"),
         "fn foo(x:u64)->u64 {x+1}",
         "#[copy] struct Empty{} enum E{} extern fn f();",
+        "enum Ends{Empty,NonEmpty{head:u64,tail:bool,}} fn make()->Ends{return Ends::NonEmpty{tail:true,head:42};}",
     ] {
         parse(source).unwrap();
         let a = run(&art, source);

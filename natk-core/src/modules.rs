@@ -344,6 +344,9 @@ pub(crate) fn with_linked_root<'src, R>(
                         if let Some(ty) = &mut v.value.payload {
                             resolver.ty(ty);
                         }
+                        for field in &mut v.value.named_fields {
+                            resolver.ty(&mut field.value.ty);
+                        }
                     }
                 }
                 Item::Struct(s) => {
@@ -489,6 +492,13 @@ impl<'a, 'src: 'a> Resolver<'a, 'src> {
                     if let Some(b) = &a.binding {
                         scope.last_mut().unwrap().insert(b.value);
                     }
+                    if let Some(fields) = &a.named_bindings {
+                        for (_, name) in fields {
+                            if name.value != "_" {
+                                scope.last_mut().unwrap().insert(name.value);
+                            }
+                        }
+                    }
                     self.block(&mut a.body, scope);
                     scope.pop();
                 }
@@ -571,6 +581,20 @@ impl<'a, 'src: 'a> Resolver<'a, 'src> {
                 }
                 for (_, v) in fields {
                     self.expr(&mut v.value, scope);
+                }
+            }
+            Expr::NamedVariant {
+                namespace,
+                name,
+                fields,
+            } => {
+                if let Some(t) = self.lookup(namespace, Kind::Type) {
+                    *namespace = t;
+                } else {
+                    self.unresolved(name.span, namespace);
+                }
+                for (_, value) in fields {
+                    self.expr(&mut value.value, scope);
                 }
             }
             Expr::Path { namespace, name } => {

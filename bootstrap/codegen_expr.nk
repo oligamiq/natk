@@ -46,6 +46,7 @@ use bootstrap::type_checker::Variant;
 use bootstrap::type_checker::variant_at;
 use bootstrap::type_checker::call_variant;
 use bootstrap::type_checker::variant_context;
+use bootstrap::type_checker::named_variant_context;
 use bootstrap::type_checker::call_variant_context;
 use bootstrap::type_checker::bare_variant_context;
 use bootstrap::type_checker::contextual_bare_call;
@@ -66,6 +67,7 @@ use bootstrap::layout::member_at;
 use bootstrap::layout::is_tuple;
 use bootstrap::layout::member_type;
 use bootstrap::layout::member_has_payload;
+use bootstrap::layout::member_named;
 use bootstrap::layout::try_success;
 use bootstrap::layout::try_residual;
 use bootstrap::signatures::record_field as sig_field;
@@ -349,8 +351,11 @@ fn constructor_tag(s:&Input,layout:&Block,sigs:&Block,owner:u64,n:ExprNode,ty:u6
     if n.kind==5{
         v=variant_at(&s,&layout,sc,n);
         if member_has_payload(&layout,v.member){return missing();}
+    }else if n.kind==26{
+        v=named_variant_context(&s,&layout,sc,n,ty);
     }else if n.kind==9{
         v=call_variant(&s,&layout,sc,n.left_start,n.left_end);
+        if member_named(&layout,v.member){return missing();}
         if !member_has_payload(&layout,v.member)&&n.arity!=0{return missing();}
         if member_has_payload(&layout,v.member)&&n.arity!=1{return missing();}
     }else{return missing();}
@@ -989,13 +994,20 @@ fn emit_expr_raw(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut B
         while i<n.arity{match expression(&s,at,1,n.right_end){Parse::Ok(item)=>{let member:u64=member_at(&layout,ty,i);let field:u64=member_type(&layout,member);if !emit_expr_inflight(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,item,field,policy,inflight)||(field==2&&!byte(&mut out,173)){return false;}let sep:Token=next(&s,item.end);at=token_span(sep).end;},Parse::Err(e)=>{return false;},}i=i+1;}
         return true;
     }
-    if n.kind==13{
-        let idx:u64=fresh(&layout,&mut decls,base,start,ty);
+    if n.kind==13||n.kind==26{
+        let mut product:u64=ty;let mut named:bool=false;
+        if n.kind==26{
+            let v:Variant=named_variant_context(&s,&layout,sc,n,ty);
+            if v.code!=0||v.ty!=ty{return false;}
+            product=v.payload;named=true;
+            let tag:u64=member_ordinal(&layout,v.member);if !i64_const(&mut out,tag){return false;}
+        }
+        let idx:u64=fresh(&layout,&mut decls,base,start,product);
         if idx==missing(){return false;}
         let mut at:u64=n.right_start;let mut i:u64=0;let mut pending_owner:bool=inflight;
         while i<n.arity{
             let field:Token=next(&s,at);let p:Span=token_span(field);
-            let m:u64=member_lookup(&s,&layout,ty,p.start,p.end);
+            let m:u64=member_lookup(&s,&layout,product,p.start,p.end);
             let offset:u64=member_offset(&layout,m);
             let colon:Token=next(&s,p.end);
             match expression(&s,token_span(colon).end,1,n.right_end){
@@ -1009,7 +1021,9 @@ fn emit_expr_raw(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut B
             }
             i=i+1;
         }
-        return load(&layout,&mut out,idx,ty);
+        if !load(&layout,&mut out,idx,product){return false;}
+        if named{return emit_zero(&mut out,type_lanes(&layout,ty)-1-type_lanes(&layout,product));}
+        return true;
     }
     if n.kind==5{
         let v:Variant=variant_context(&s,&layout,sc,n,ty);
@@ -1020,6 +1034,7 @@ fn emit_expr_raw(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut B
         let mut v:Variant=call_variant_context(&s,&layout,sc,n.left_start,n.left_end,ty);
         if v.code!=0&&contextual_bare_call(&s,&symbols,&sigs,&locals,owner,n.left_start,n.left_end){v=bare_variant_context(&s,&layout,ty,n.left_start,n.left_end);}
         if v.code==0{
+            if member_named(&layout,v.member){return false;}
             let tag:u64=member_ordinal(&layout,v.member);
             if !i64_const(&mut out,tag){return false;}
             if member_has_payload(&layout,v.member){

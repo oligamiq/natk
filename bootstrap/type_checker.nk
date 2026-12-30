@@ -31,6 +31,7 @@ use bootstrap::layout::member_at;
 use bootstrap::layout::is_tuple;
 use bootstrap::layout::member_type;
 use bootstrap::layout::member_has_payload;
+use bootstrap::layout::member_named;
 use bootstrap::layout::generic_template;
 use bootstrap::layout::generic_constructor_matches;
 use bootstrap::layout::member_ordinal;
@@ -162,6 +163,13 @@ pub fn call_variant_context(s:&Input,layout:&Block,sc:u64,start:u64,end:u64,expe
         Parse::Err(e)=>{return Variant{code:1,ty:0,member:missing(),payload:0};},
     }
 }
+pub fn named_variant_context(s:&Input,layout:&Block,sc:u64,n:ExprNode,expect:u64)->Variant{
+    if n.kind!=26{return Variant{code:2,ty:0,member:missing(),payload:0};}
+    let v:Variant=call_variant_context(&s,&layout,sc,n.left_start,n.left_end,expect);
+    if v.code!=0{return v;}
+    if !member_named(&layout,v.member){return Variant{code:5,ty:0,member:missing(),payload:0};}
+    return v;
+}
 pub fn known_span(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&Block,owner:u64,a:u64,b:u64)->CheckResult{
     match expression(&s,a,1,b){Parse::Ok(n)=>{if n.start!=a||n.end!=b{return bad(1,a,b);}return known(&s,&symbols,&layout,&sigs,&locals,owner,n);},Parse::Err(e)=>{return bad(1,e.start,e.end);},}
 }
@@ -287,6 +295,12 @@ pub fn known(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&Block,own
         let v:Variant=variant_at(&s,&layout,sc,n);
         if v.code!=0{if generic_template(&layout,&s,sc,n.left_start,n.left_end)!=0{return good(0);}return bad(v.code,n.start,n.end);}
         return good(v.ty);
+    }
+    if n.kind==26{
+        let v:Variant=named_variant_context(&s,&layout,sc,n,0);
+        if v.code==0{return good(v.ty);}
+        match expression(&s,n.left_start,1,n.left_end){Parse::Ok(head)=>{if head.kind==5&&generic_template(&layout,&s,sc,head.left_start,head.left_end)!=0{return good(0);}},Parse::Err(e)=>{},}
+        return bad(v.code,n.start,n.end);
     }
     if n.kind==9{
         let v:Variant=call_variant(&s,&layout,sc,n.left_start,n.left_end);
@@ -458,14 +472,18 @@ pub fn typed(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&Block,own
         while i<n.arity{match expression(&s,at,1,n.right_end){Parse::Ok(item)=>{let member:u64=member_at(&layout,ty,i);let field:u64=member_type(&layout,member);let r:CheckResult=typed(&s,&symbols,&layout,&sigs,&locals,owner,item,field);if r.code!=0{return r;}let sep:Token=next(&s,item.end);at=token_span(sep).end;},Parse::Err(e)=>{return bad(1,e.start,e.end);},}i=i+1;}
         return good(ty);
     }
-    if n.kind==13{
-        if type_kind(&layout,ty)!=3||(k.value==0&&!generic_constructor_matches(&s,&layout,sc,n.left_start,n.left_end,ty)){return bad(5,n.start,n.end);}
-        let total:u64=member_count(&layout,ty);
+    if n.kind==13||n.kind==26{
+        let mut product:u64=ty;
+        if n.kind==26{
+            let v:Variant=named_variant_context(&s,&layout,sc,n,ty);
+            if v.code!=0||v.ty!=ty{return bad(5,n.start,n.end);}product=v.payload;
+        }else if type_kind(&layout,ty)!=3||(k.value==0&&!generic_constructor_matches(&s,&layout,sc,n.left_start,n.left_end,ty)){return bad(5,n.start,n.end);}
+        let total:u64=member_count(&layout,product);
         if total!=n.arity{return bad(6,n.start,n.end);}
         let mut seen:u64=0;let mut at:u64=n.right_start;let mut i:u64=0;
         while i<n.arity{
             let field:Token=next(&s,at);let p:Span=token_span(field);
-            let m:u64=member_lookup(&s,&layout,ty,p.start,p.end);
+            let m:u64=member_lookup(&s,&layout,product,p.start,p.end);
             if m==0{return bad(4,p.start,p.end);}
             let ord:u64=member_ordinal(&layout,m);
             if (seen&(1<<ord))!=0{return bad(3,p.start,p.end);}seen=seen|(1<<ord);
@@ -492,6 +510,7 @@ pub fn typed(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&Block,own
         let mut v:Variant=call_variant_context(&s,&layout,sc,n.left_start,n.left_end,ty);
         if v.code!=0&&contextual_bare_call(&s,&symbols,&sigs,&locals,owner,n.left_start,n.left_end){v=bare_variant_context(&s,&layout,ty,n.left_start,n.left_end);}
         if v.code==0{
+            if member_named(&layout,v.member){return bad(6,n.start,n.end);}
             let mut expected:u64=0;if member_has_payload(&layout,v.member){expected=1;}
             if n.arity!=expected{return bad(6,n.start,n.end);}
             if expected==1{

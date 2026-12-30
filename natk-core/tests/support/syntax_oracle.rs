@@ -134,12 +134,19 @@ pub fn stmt(s: &Spanned<Statement<'_>>) -> u64 {
         Statement::While { condition, body } => (39, 0, 0, ast(condition), block(body)),
         Statement::Match { value, arms } => {
             let h = arms.iter().fold(0u64, |h, a| {
-                let bind = a
-                    .value
-                    .binding
-                    .as_ref()
-                    .map(|x| span_hash(x.span))
-                    .unwrap_or(0);
+                let bind = if let Some(fields) = &a.value.named_bindings {
+                    fields.iter().fold(0u64, |h, (field, name)| {
+                        h.rotate_left(7)
+                            ^ span_hash(field.span)
+                            ^ span_hash(name.span).rotate_left(17)
+                    })
+                } else {
+                    a.value
+                        .binding
+                        .as_ref()
+                        .map(|x| span_hash(x.span))
+                        .unwrap_or(0)
+                };
                 let left = a
                     .value
                     .enum_name
@@ -152,8 +159,15 @@ pub fn stmt(s: &Spanned<Statement<'_>>) -> u64 {
                     ^ make(
                         44,
                         a.span,
-                        0,
-                        u64::from(a.value.binding.is_some()),
+                        a.value
+                            .named_bindings
+                            .as_ref()
+                            .map_or(0, |fields| fields.len() as u64),
+                        if a.value.named_bindings.is_some() {
+                            2
+                        } else {
+                            u64::from(a.value.binding.is_some())
+                        },
                         left,
                         block(&a.value.body),
                     )

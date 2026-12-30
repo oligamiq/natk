@@ -171,6 +171,30 @@ fn function_item(s:&Input,start:u64,at:u64,limit:u64,flags:u64,attrs:u64,host:bo
     }
 }
 
+// Named payload declaration fields: exact source order and type spans.
+// This helper returns the raw ordered child digest (not a top-level item).
+pub fn named_payload_fields(s:&Input,open:Span,limit:u64)->Parsed{
+    let mut at:u64=open.end;let mut count:u64=0;let mut digest:u64=0;
+    while at<limit{
+        let field:Token=next(&s,at);let fp:Span=token_span(field);
+        if symbol(&s,field)==125&&count>0&&fp.end<=limit{
+            return Parsed::Ok(SyntaxNode{kind:67,start:open.start,end:fp.end,name_start:0,name_end:0,body_start:open.end,body_end:fp.start,count:count,hash:digest,aux:0});
+        }
+        if !identity(field)||fp.end>limit{return Parsed::Err(fp);}
+        let colon:Token=next(&s,fp.end);let cp:Span=token_span(colon);
+        if symbol(&s,colon)!=58||cp.end>limit{return Parsed::Err(cp);}
+        match type_parse(&s,cp.end,limit){
+            Parsed::Ok(ty)=>{digest=roll(digest,roll(span_hash(fp),ty.hash));count=count+1;at=ty.end;},
+            Parsed::Err(e)=>{return Parsed::Err(e);},
+        }
+        let sep:Token=next(&s,at);let sp:Span=token_span(sep);
+        if sp.end>limit{return Parsed::Err(sp);}
+        if symbol(&s,sep)==125{return Parsed::Ok(SyntaxNode{kind:67,start:open.start,end:sp.end,name_start:0,name_end:0,body_start:open.end,body_end:sp.start,count:count,hash:digest,aux:0});}
+        if symbol(&s,sep)!=44{return Parsed::Err(sp);}at=sp.end;
+    }
+    return Parsed::Err(open);
+}
+
 fn aggregate(s:&Input,start:u64,at:u64,limit:u64,flags:u64,attrs:u64,structure:bool)->Parsed {
     let n:Token=next(&s,at);
     let name:Span=token_span(n);
@@ -224,6 +248,11 @@ fn aggregate(s:&Input,start:u64,at:u64,limit:u64,flags:u64,attrs:u64,structure:b
             let rp:Span=token_span(r);
             if symbol(&s,r)!=41||rp.end>limit{return Parsed::Err(rp);}
             pos=rp.end;
+        }else if symbol(&s,marker)==123{
+            match named_payload_fields(&s,mp,limit){
+                Parsed::Ok(fields)=>{child=roll(child,roll(256,fields.hash));pos=fields.end;},
+                Parsed::Err(e)=>{return Parsed::Err(e);},
+            }
         }
         count=count+1;
         children=roll(children,child);

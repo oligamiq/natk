@@ -214,6 +214,27 @@ pub fn ast(e: &Spanned<Expr<'_>>) -> u64 {
                 .fold(0u64, |h, item| h.rotate_left(7) ^ ast(item)),
         ),
         Expr::Try(x) => (12, 0, 1, ast(x), 0),
+        Expr::NamedVariant {
+            namespace,
+            name,
+            fields,
+        } => (
+            26,
+            0,
+            fields.len() as u64,
+            seal(
+                5,
+                0,
+                start,
+                name.span.end,
+                2,
+                leaf(3, start, start + namespace.len()),
+                leaf(3, name.span.start, name.span.end),
+            ),
+            fields.iter().fold(0u64, |h, (n, v)| {
+                h.rotate_left(7) ^ leaf(3, n.span.start, n.span.end) ^ ast(v).rotate_left(17)
+            }),
+        ),
         Expr::StructLiteral { name, fields } => (
             13,
             0,

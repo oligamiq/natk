@@ -28,6 +28,7 @@ use bootstrap::syntax::Parsed;
 use bootstrap::syntax::type_parse;
 use bootstrap::module_parser::item;
 use bootstrap::module_parser::generic_parameters;
+use bootstrap::module_parser::named_payload_fields;
 use bootstrap::resolve::record_count as symbol_count;
 use bootstrap::resolve::record_field as symbol_field;
 
@@ -81,7 +82,7 @@ pub fn type_for_symbol(b:&Block,symbol:u64)->u64{
     let n:u64=rows(&b)+16;
     let mut id:u64=16;
     while id<n{
-        if type_kind(&b,id)>=2&&(cell(&b,id,7)&16)==0&&cell(&b,id,4)==symbol+1{return id;}
+        if type_kind(&b,id)>=2&&(cell(&b,id,7)&(16|32|256))==0&&cell(&b,id,4)==symbol+1{return id;}
         id=id+1;
     }
     return 0;
@@ -95,7 +96,7 @@ pub fn type_lookup(s:&Input,b:&Block,scope:u64,start:u64,end:u64)->u64{
     while id<n{
         let k:u64=type_kind(&b,id);
         if cell(&b,id,1)==scope&&named(&s,&b,id,start,end){
-            if k!=0&&(cell(&b,id,7)&16)==0{return id;}
+            if k!=0&&(cell(&b,id,7)&(16|32|256))==0{return id;}
             if cell(&b,id,0)==6{
                 let target:u64=cell(&b,id,4);
                 if target==0{return 0;}
@@ -260,6 +261,7 @@ fn layout_ready(b:&Block,id:u64)->bool{
 pub fn member_has_payload(b:&Block,id:u64)->bool{
     return cell(&b,id,0)==5&&(cell(&b,id,7)&4)!=0;
 }
+pub fn member_named(b:&Block,id:u64)->bool{return cell(&b,id,0)==5&&(cell(&b,id,7)&8)!=0;}
 pub fn member_public(b:&Block,id:u64)->bool{return cell(&b,id,0)==5&&(cell(&b,id,7)&2)!=0;}
 pub fn try_success(b:&Block,id:u64)->u64{
     if type_kind(&b,id)!=4{return missing();}
@@ -424,6 +426,29 @@ fn aggregate(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode,decl:u64)->LayoutResul
     if !append(&mut b,kind,scope,n.name_start,n.name_end,decl,lanes,n.count,flags,n.start,n.end){return bad(11,n.start,n.end);}
     return ok(id);
 }
+// Each named enum variant has an anonymous concrete product shape. It
+// belongs to the actual enum instance and never resolves as a source type.
+fn named_payload_layout(s:&Input,b:&mut Block,scope:u64,parent:u64,variant:Span,fields:SyntaxNode)->LayoutResult{
+    if fields.count==0||fields.count>16{return bad(7,fields.start,fields.end);}
+    let id:u64=rows(&b)+16;
+    if !append(&mut b,3,scope,variant.start,variant.end,parent,0,fields.count,256|64,fields.start,fields.end){return bad(11,fields.start,fields.end);}
+    let mut at:u64=fields.body_start;let mut i:u64=0;
+    while i<fields.count{
+        let field:Token=next(&s,at);let fp:Span=token_span(field);
+        if !identity(field)||member_lookup(&s,&b,id,fp.start,fp.end)!=0{return bad(3,fp.start,fp.end);}
+        let colon:Token=next(&s,fp.end);let cp:Span=token_span(colon);
+        match type_parse(&s,cp.end,fields.body_end){
+            Parsed::Ok(ty)=>{
+                let result:LayoutResult=instantiate_type_depth(&s,&mut b,scope,ty,parent,0);
+                if result.code!=0{return result;}
+                if !append(&mut b,5,scope,fp.start,fp.end,id,result.value,i,0,fp.start,ty.end){return bad(11,fp.start,ty.end);}
+                let sep:Token=next(&s,ty.end);at=token_span(sep).end;
+            },
+            Parsed::Err(e)=>{return bad(1,e.start,e.end);},
+        }i=i+1;
+    }
+    return ok(id);
+}
 fn aggregate_members(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode,id:u64,kind:u64)->LayoutResult{
     let open:Token=next(&s,n.body_start);
     let mut at:u64=token_span(open).end;
@@ -442,8 +467,17 @@ fn aggregate_members(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode,id:u64,kind:u6
         if member_lookup(&s,&b,id,p.start,p.end)!=0{return bad(3,p.start,p.end);}
         let marker:Token=next(&s,p.end);
         at=p.end;
-        let mut ty:u64=3;
-        if kind==3||symbol(&s,marker)==40{
+        let mut ty:u64=3;let mut named:bool=false;
+        if kind==4&&symbol(&s,marker)==123{
+            let mp:Span=token_span(marker);
+            match named_payload_fields(&s,mp,n.body_end){
+                Parsed::Ok(fields)=>{
+                    let r:LayoutResult=named_payload_layout(&s,&mut b,scope,id,p,fields);
+                    if r.code!=0{return r;}ty=r.value;at=fields.end;named=true;
+                },
+                Parsed::Err(e)=>{return bad(1,e.start,e.end);},
+            }
+        }else if kind==3||symbol(&s,marker)==40{
             match type_parse(&s,token_span(marker).end,n.body_end){
                 Parsed::Ok(parsed)=>{
                     let concrete:LayoutResult=instantiate_type_depth(&s,&mut b,scope,parsed,id,0);
@@ -462,6 +496,7 @@ fn aggregate_members(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode,id:u64,kind:u6
         }
         let mut member_flags:u64=public*2;
         if kind==4&&symbol(&s,marker)==40{member_flags=member_flags|4;}
+        if named{member_flags=member_flags|4|8;}
         if !append(&mut b,5,scope,p.start,p.end,id,ty,index,member_flags,p.start,at){return bad(11,p.start,at);}
         let sep:Token=next(&s,at);
         at=token_span(sep).end;

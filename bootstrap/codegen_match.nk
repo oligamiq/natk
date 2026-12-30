@@ -3,6 +3,7 @@
 // fallthrough states. Every falling-through arm branches past the match;
 // a malformed runtime variant tag traps instead of fabricating success.
 use std::io::input::Input;
+use std::io::input::byte as source_byte;
 use alloc::words::Block;
 use alloc::words::Word;
 use alloc::words::Status;
@@ -19,10 +20,14 @@ use bootstrap::parser::identity;
 use bootstrap::syntax::SyntaxNode;
 use bootstrap::syntax::Parsed;
 use bootstrap::syntax::block;
+use bootstrap::syntax::named_pattern;
+use bootstrap::syntax::named_binding_at;
+use bootstrap::syntax::empty;
 use bootstrap::semantic::CheckResult;
 use bootstrap::type_checker::typed_span;
 use bootstrap::type_checker::scope as function_scope;
 use bootstrap::layout::type_lookup;
+use bootstrap::layout::type_noncopy;
 use bootstrap::type_checker::nominal_pattern_head;
 use bootstrap::type_checker::PatternHead;
 use bootstrap::layout::type_kind;
@@ -31,6 +36,8 @@ use bootstrap::layout::member_count;
 use bootstrap::layout::member_lookup;
 use bootstrap::layout::member_type;
 use bootstrap::layout::member_has_payload;
+use bootstrap::layout::member_named;
+use bootstrap::layout::member_offset;
 use bootstrap::layout::member_ordinal;
 use bootstrap::ownership::OwnerResult;
 use bootstrap::ownership::bind_local;
@@ -145,6 +152,7 @@ pub fn emit_match_profile(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,loca
         let mut bound:bool=false;
         let mut bind_start:u64=0;
         let mut bind_end:u64=0;
+        let mut named:SyntaxNode=empty();
         if symbol(&s,after)==40{
             let name:Token=next(&s,token_span(after).end);
             let bp:Span=token_span(name);
@@ -152,8 +160,14 @@ pub fn emit_match_profile(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,loca
             if !identity(name)||symbol(&s,close)!=41{return err(1,bp.start,token_span(close).end);}
             bound=true;bind_start=bp.start;bind_end=bp.end;
             after=next(&s,token_span(close).end);
+        }else if symbol(&s,after)==123{
+            let op:Span=token_span(after);
+            match named_pattern(&s,op,n.body_end){
+                Parsed::Ok(shape)=>{named=shape;after=next(&s,shape.end);},
+                Parsed::Err(e)=>{return err(1,e.start,e.end);},
+            }
         }
-        if bound!=member_has_payload(&layout,member){return err(5,vs.start,vs.end);}
+        if member_named(&layout,member)!=(named.count>0)||(named.count==0&&bound!=member_has_payload(&layout,member)){return err(5,vs.start,vs.end);}
         if symbol(&s,after)!=15933{return err(1,vs.start,token_span(after).end);}
         let last:bool=i+1==n.count;
         let mut cmp:u64=81;if mode==3&&last{cmp=82;}
@@ -162,7 +176,30 @@ pub fn emit_match_profile(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,loca
             if !marked_unreachable(&mut code,(policy.ordinary==1),3,n.start,n.end)||!byte(&mut code,11){return err(100,vs.start,vs.end);}
         }
         let arm_first:u64=length(&code);
-        if bound{
+        if named.count>0{
+            if named.count!=member_count(&layout,payload)||type_noncopy(&layout,payload){return err(5,vs.start,vs.end);}
+            let mut fields_seen:u64=0;let mut at:u64=named.body_start;let mut j:u64=0;
+            while j<named.count{
+                match named_binding_at(&s,at,named.body_end){
+                    Parsed::Ok(field)=>{
+                        let m:u64=member_lookup(&s,&layout,payload,field.name_start,field.name_end);
+                        if m==0{return err(4,field.name_start,field.name_end);}
+                        let ordinal:u64=member_ordinal(&layout,m);
+                        if (fields_seen&(1<<ordinal))!=0{return err(3,field.name_start,field.name_end);}fields_seen=fields_seen|(1<<ordinal);
+                        let field_ty:u64=member_type(&layout,m);let offset:u64=member_offset(&layout,m);
+                        if field.body_end-field.body_start!=1||source_byte(&s,field.body_start)!=95{
+                            let index:u64=fresh(&layout,&mut decls,base,decl_start,field_ty);
+                            if index==missing(){return err(11,field.body_start,field.body_end);}
+                            if !load(&layout,&mut code,target+1+offset,field_ty)||(field_ty==2&&!byte(&mut code,167))||!store(&layout,&mut code,index,field_ty){return err(100,field.body_start,field.body_end);}
+                            let binding:OwnerResult=bind_local(&s,&mut locals,field.body_start,field.body_end,field_ty,0,0,scope+1,index,0);
+                            if binding.code!=0{return owner_error(binding);}
+                        }
+                        let sep:Token=next(&s,field.end);at=token_span(sep).end;
+                    },Parsed::Err(e)=>{return err(1,e.start,e.end);},
+                }
+                j=j+1;
+            }
+        }else if bound{
             let index:u64=fresh(&layout,&mut decls,base,decl_start,payload);
             if index==missing(){return err(11,bind_start,bind_end);}
             if !load(&layout,&mut code,target+1,payload)||!store(&layout,&mut code,index,payload){return err(100,bind_start,bind_end);}

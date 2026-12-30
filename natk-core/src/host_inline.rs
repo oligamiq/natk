@@ -79,7 +79,7 @@ fn ordinary_expr(node: &Spanned<Expr<'_>>) -> CResult<()> {
                 ordinary_expr(item)?;
             }
         }
-        Expr::StructLiteral { fields, .. } => {
+        Expr::StructLiteral { fields, .. } | Expr::NamedVariant { fields, .. } => {
             for (_, v) in fields {
                 ordinary_expr(v)?;
             }

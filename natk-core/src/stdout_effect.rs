@@ -722,6 +722,12 @@ pub(super) fn plan(
                     }
                 }
                 Item::Enum(e) => {
+                    if e.variants.iter().any(|v| !v.value.named_fields.is_empty()) {
+                        return fail(
+                            item.span,
+                            "named variant payloads are unsupported in this bounded effect backend",
+                        );
+                    }
                     evaluator.enums.insert(e.name.value, e);
                 }
                 Item::Resource(r) => {

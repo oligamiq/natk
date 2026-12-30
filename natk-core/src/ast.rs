@@ -75,12 +75,18 @@ pub struct Field<'src> {
 pub struct Variant<'src> {
     pub name: Spanned<&'src str>,
     pub payload: Option<Spanned<Type<'src>>>,
+    /// Named payload fields retain their declaration order and source types.
+    /// Never encode them as a user-visible tuple or nominal type name.
+    pub named_fields: Vec<Spanned<Field<'src>>>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MatchArm<'src> {
     pub enum_name: Option<Spanned<&'src str>>,
     pub variant: Spanned<&'src str>,
     pub binding: Option<Spanned<&'src str>>,
+    /// (declared field, local binding) including shorthand where both spans
+    /// name the same source token.
+    pub named_bindings: Option<Vec<(Spanned<&'src str>, Spanned<&'src str>)>>,
     pub body: Spanned<Block<'src>>,
 }
 /// A finite scalar pattern keeps exact source spelling and bounds until typed lowering.
@@ -214,6 +220,11 @@ pub enum Expr<'src> {
     },
     Name(&'src str),
     StructLiteral {
+        name: Spanned<&'src str>,
+        fields: Vec<(Spanned<&'src str>, Spanned<Self>)>,
+    },
+    NamedVariant {
+        namespace: &'src str,
         name: Spanned<&'src str>,
         fields: Vec<(Spanned<&'src str>, Spanned<Self>)>,
     },

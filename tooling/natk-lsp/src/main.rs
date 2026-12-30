@@ -335,12 +335,11 @@ impl Server {
                     .ok_or((ErrorCode::InvalidParams, "newName must be a string".into()))?;
                 let ranges = doc
                     .snapshot
-                    .rename_local(doc.document.text(), offset, new_name)
+                    .rename_local_edits(doc.document.text(), offset, new_name)
                     .map_err(|e| (ErrorCode::RequestFailed, e.into()))?;
-                let edits: Vec<_> = ranges
-                    .into_iter()
-                    .filter_map(|range| {
-                        Some(json!({"range":doc.range(range,self.encoding)?,"newText":new_name}))
+                let edits:Vec<_>=ranges.into_iter()
+                    .filter_map(|edit|{
+                        Some(json!({"range":doc.range(edit.range,self.encoding)?,"newText":edit.text}))
                     })
                     .collect();
                 Ok(

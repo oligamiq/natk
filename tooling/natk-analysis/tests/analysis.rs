@@ -252,3 +252,61 @@ fn generic_type_parameters_shadow_global_type_names_and_keep_nested_references()
         Some(box_decl)
     );
 }
+
+#[test]
+fn named_variant_fields_and_pattern_bindings_keep_distinct_identity() {
+    let source = "enum E{A{x:u64,y:bool}} fn f(e:E)->u64{match e{E::A{y:flag,x:n}=>{if flag{return n;}return 0;},}} fn make()->E{return E::A{y:true,x:42};}";
+    let snapshot = Snapshot::new(source);
+    let x = source.find("x:u64").unwrap();
+    let pattern = source.find("x:n").unwrap();
+    let initializer = source.find("x:42").unwrap();
+    let binding = pattern + 2;
+    let reference = source.find("return n").unwrap() + 7;
+    assert_eq!(
+        snapshot
+            .symbol_at(pattern)
+            .map(|id| snapshot.symbols[id].name.start),
+        Some(x)
+    );
+    assert_eq!(
+        snapshot
+            .symbol_at(initializer)
+            .map(|id| snapshot.symbols[id].name.start),
+        Some(x)
+    );
+    assert_eq!(
+        snapshot
+            .symbol_at(reference)
+            .map(|id| snapshot.symbols[id].name.start),
+        Some(binding)
+    );
+}
+
+#[test]
+fn named_shorthand_rename_preserves_field_name_and_real_compilation() {
+    let source =
+        "enum E{A{x:u64}} fn main()->u64{let e:E=E::A{x:42};match e{E::A{x}=>{return x;},}}";
+    let snapshot = Snapshot::new(source);
+    let offset = source.find("E::A{x}").unwrap() + 5;
+    assert!(
+        snapshot.diagnostics.is_empty(),
+        "{:?}",
+        snapshot.diagnostics
+    );
+    assert!(snapshot.rename_local(source, offset, "value").is_err());
+    let mut edits = snapshot
+        .rename_local_edits(source, offset, "value")
+        .unwrap();
+    assert!(edits.iter().any(|e| e.text == "x:value"));
+    edits.sort_by_key(|e| std::cmp::Reverse(e.range.start));
+    let mut modified = source.to_owned();
+    for edit in edits {
+        modified.replace_range(edit.range, &edit.text);
+    }
+    assert!(modified.contains("E::A{x:value}"), "{modified}");
+    let artifact = natk_core::compile(&modified).unwrap();
+    assert_eq!(
+        natk_core::execute(&artifact, 100_000).unwrap(),
+        natk_core::Value::U64(42)
+    );
+}

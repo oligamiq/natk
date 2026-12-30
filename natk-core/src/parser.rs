@@ -77,10 +77,14 @@ where
         })
         .boxed();
     let expr = recursive(|expr| {
-        let literal = ident.then(
-            ident.then_ignore(sym(":")).then(expr.clone()).separated_by(sym(","))
-                .at_least(1).allow_trailing().collect().delimited_by(sym("{"),sym("}"))
-        ).map_with(|(name,fields),e|Spanned{value:Expr::StructLiteral{name,fields},span:e.span()}).boxed();
+        let initializer_fields = ident.then_ignore(sym(":")).then(expr.clone()).separated_by(sym(","))
+                .at_least(1).allow_trailing().collect::<Vec<_>>().delimited_by(sym("{"),sym("}")).boxed();
+        let literal = ident.then(initializer_fields.clone())
+            .map_with(|(name,fields),e|Spanned{value:Expr::StructLiteral{name,fields},span:e.span()}).boxed();
+        let named_variant = ident.then_ignore(sym("::")).then(ident).then(initializer_fields)
+            .map_with(|((namespace,name),fields),e| Spanned {
+                value:Expr::NamedVariant{namespace:namespace.value,name,fields},span:e.span()
+            }).boxed();
         let endpoint = select!{Token::Number(v)=>v}.map_with(|value,e|Spanned{value,span:e.span()});
         let numeric_pattern = endpoint.then(sym("..=").ignore_then(endpoint).or_not())
             .map(|(first,last)|FinitePattern::Number{first,last});
@@ -130,7 +134,7 @@ where
                 }
                 Ok(Spanned{value:Expr::GenericApply{callee:Box::new(callee),arguments:arguments.value},span})
             });
-        let atom = state_match.or(finite_match).or(literal).or(generic_path).or(path).or(select! {
+        let atom = state_match.or(finite_match).or(named_variant).or(literal).or(generic_path).or(path).or(select! {
             Token::Ident(s) => Expr::Name(s),
             Token::Number(v) => Expr::Number(v),
             Token::StringLiteral(s) => Expr::StringLiteral(s),
@@ -308,22 +312,43 @@ where
                 span,
             })
         });
+    let named_bindings = ident
+        .then(sym(":").ignore_then(ident).or_not())
+        .map(|(field, name)| {
+            let binding = name.unwrap_or_else(|| field.clone());
+            (field, binding)
+        })
+        .separated_by(sym(","))
+        .at_least(1)
+        .allow_trailing()
+        .collect::<Vec<_>>()
+        .delimited_by(sym("{"), sym("}"));
+    let payload_bindings = ident
+        .delimited_by(sym("("), sym(")"))
+        .map(|name| (Some(name), None))
+        .or(named_bindings.map(|names| (None, Some(names))))
+        .or_not()
+        .map(|value| value.unwrap_or((None, None)))
+        .boxed();
     let match_arm = ident
         .then_ignore(sym("::"))
         .or_not()
         .then(ident)
-        .then(ident.delimited_by(sym("("), sym(")")).or_not())
+        .then(payload_bindings)
         .then_ignore(sym("=>"))
         .then(block.clone())
-        .map_with(|(((enum_name, variant), binding), body), e| Spanned {
-            value: MatchArm {
-                enum_name,
-                variant,
-                binding,
-                body,
+        .map_with(
+            |(((enum_name, variant), (binding, named_bindings)), body), e| Spanned {
+                value: MatchArm {
+                    enum_name,
+                    variant,
+                    binding,
+                    named_bindings,
+                    body,
+                },
+                span: e.span(),
             },
-            span: e.span(),
-        });
+        );
     let match_stmt = kw("match")
         .ignore_then(expr.clone())
         .then(
@@ -432,10 +457,38 @@ where
             value,
             span: e.span(),
         });
+    let named_payload_fields = ident
+        .then_ignore(sym(":"))
+        .then(ty.clone())
+        .map_with(|(name, ty), e| Spanned {
+            value: Field {
+                public: false,
+                name,
+                ty,
+            },
+            span: e.span(),
+        })
+        .separated_by(sym(","))
+        .at_least(1)
+        .allow_trailing()
+        .collect::<Vec<_>>()
+        .delimited_by(sym("{"), sym("}"));
+    let variant_payload = ty
+        .clone()
+        .delimited_by(sym("("), sym(")"))
+        .map(|ty| (Some(ty), Vec::new()))
+        .or(named_payload_fields.map(|fields| (None, fields)))
+        .or_not()
+        .map(|p| p.unwrap_or((None, Vec::new())))
+        .boxed();
     let variant = ident
-        .then(ty.clone().delimited_by(sym("("), sym(")")).or_not())
-        .map_with(|(name, payload), e| Spanned {
-            value: Variant { name, payload },
+        .then(variant_payload)
+        .map_with(|(name, (payload, named_fields)), e| Spanned {
+            value: Variant {
+                name,
+                payload,
+                named_fields,
+            },
             span: e.span(),
         });
     let enum_decl = attr

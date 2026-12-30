@@ -227,6 +227,39 @@ fn while_stmt(s:&Input,start:Span,limit:u64)->Parsed{
         Parse::Err(e)=>{return Parsed::Err(e);},
     }
 }
+// A named pattern binding carries separate exact field and binding
+// spans, including shorthand where the same source token supplies both.
+pub fn named_binding_at(s:&Input,at:u64,limit:u64)->Parsed{
+    let field:Token=next(&s,at);let fp:Span=token_span(field);
+    if !identity(field)||fp.end>limit{return Parsed::Err(fp);}
+    let mut bp:Span=fp;
+    let colon:Token=next(&s,fp.end);
+    if symbol(&s,colon)==58{
+        let binding:Token=next(&s,token_span(colon).end);bp=token_span(binding);
+        if !identity(binding)||bp.end>limit{return Parsed::Err(bp);}
+    }
+    return Parsed::Ok(make(47,fp.start,bp.end,fp.start,fp.end,bp.start,bp.end,0,0,span_hash(fp),span_hash(bp)));
+}
+pub fn named_pattern(s:&Input,open:Span,limit:u64)->Parsed{
+    let mut at:u64=open.end;let mut count:u64=0;let mut hash:u64=0;
+    while at<limit{
+        let t:Token=next(&s,at);let tp:Span=token_span(t);
+        if symbol(&s,t)==125&&count>0&&tp.end<=limit{
+            return Parsed::Ok(SyntaxNode{kind:48,start:open.start,end:tp.end,name_start:0,name_end:0,body_start:open.end,body_end:tp.start,count:count,hash:hash,aux:2});
+        }
+        match named_binding_at(&s,at,limit){
+            Parsed::Ok(b)=>{
+                let fp:Span=Span{start:b.name_start,end:b.name_end};let bp:Span=Span{start:b.body_start,end:b.body_end};
+                hash=rot(hash,7)^span_hash(fp)^rot(span_hash(bp),17);count=count+1;at=b.end;
+            },Parsed::Err(e)=>{return Parsed::Err(e);},
+        }
+        let sep:Token=next(&s,at);let sp:Span=token_span(sep);
+        if sp.end>limit{return Parsed::Err(sp);}
+        if symbol(&s,sep)==125{return Parsed::Ok(SyntaxNode{kind:48,start:open.start,end:sp.end,name_start:0,name_end:0,body_start:open.end,body_end:sp.start,count:count,hash:hash,aux:2});}
+        if symbol(&s,sep)!=44{return Parsed::Err(sp);}at=sp.end;
+    }
+    return Parsed::Err(open);
+}
 fn match_stmt(s:&Input,start:Span,limit:u64)->Parsed{
     let mut value:ExprNode=empty_expr();
     match expression(&s,start.end,1,limit){
@@ -254,7 +287,7 @@ fn match_stmt(s:&Input,start:Span,limit:u64)->Parsed{
             namespace_hash=span_hash(a);
         }
         let mut binding_hash:u64=0;
-        let mut bound:u64=0;
+        let mut bound:u64=0;let mut binding_count:u64=0;
         at=v.end;
         let paren:Token=next(&s,at);
         if symbol(&s,paren)==40{
@@ -265,6 +298,12 @@ fn match_stmt(s:&Input,start:Span,limit:u64)->Parsed{
             let c:Span=token_span(close);
             if symbol(&s,close)!=41||c.end>limit{return Parsed::Err(c);}
             binding_hash=span_hash(n);bound=1;at=c.end;
+        }else if symbol(&s,paren)==123{
+            let op:Span=token_span(paren);
+            match named_pattern(&s,op,limit){
+                Parsed::Ok(named)=>{binding_hash=named.hash;bound=2;binding_count=named.count;at=named.end;},
+                Parsed::Err(e)=>{return Parsed::Err(e);},
+            }
         }
         let arrow:Token=next(&s,at);
         let d:Span=token_span(arrow);
@@ -274,7 +313,7 @@ fn match_stmt(s:&Input,start:Span,limit:u64)->Parsed{
             Parsed::Ok(n)=>{body=n;},
             Parsed::Err(e)=>{return Parsed::Err(e);},
         }
-        let arm:SyntaxNode=make(44,a.start,body.end,a.start,v.end,body.start,body.end,0,bound,namespace_hash^rot(span_hash(v),7)^rot(binding_hash,17),body.hash);
+        let arm:SyntaxNode=make(44,a.start,body.end,a.start,v.end,body.start,body.end,binding_count,bound,namespace_hash^rot(span_hash(v),7)^rot(binding_hash,17),body.hash);
         hash=rot(hash,7)^arm.hash;count=count+1;
         let sep:Token=next(&s,body.end);
         let q:Span=token_span(sep);
@@ -388,6 +427,9 @@ pub fn terminal_tree(s:&Input,n:SyntaxNode,depth:u64)->bool{
                 let name:Token=next(&s,token_span(after).end);let close:Token=next(&s,token_span(name).end);
                 if !identity(name)||symbol(&s,close)!=41{return false;}
                 after=next(&s,token_span(close).end);
+            }else if symbol(&s,after)==123{
+                let op:Span=token_span(after);
+                match named_pattern(&s,op,n.end){Parsed::Ok(named)=>{after=next(&s,named.end);},Parsed::Err(e)=>{return false;},}
             }
             if symbol(&s,after)!=15933{return false;}
             let mut arm:SyntaxNode=empty();

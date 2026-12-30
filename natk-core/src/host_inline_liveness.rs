@@ -159,7 +159,7 @@ pub(super) fn collect_reads<'src>(expr: &Expr<'src>, live: &mut Live<'src>) {
                 collect_reads(&item.value, live);
             }
         }
-        Expr::StructLiteral { fields, .. } => {
+        Expr::StructLiteral { fields, .. } | Expr::NamedVariant { fields, .. } => {
             for (_, v) in fields {
                 collect_reads(&v.value, live);
             }
@@ -274,6 +274,13 @@ fn suffix_live_impl<'src>(
                     )?;
                     if let Some(binding) = &arm.binding {
                         branch.remove(binding.value);
+                    }
+                    if let Some(fields) = &arm.named_bindings {
+                        for (_, binding) in fields {
+                            if binding.value != "_" {
+                                branch.remove(binding.value);
+                            }
+                        }
                     }
                     for (name, demand) in branch.0 {
                         live.read(name, demand);

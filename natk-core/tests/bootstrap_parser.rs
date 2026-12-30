@@ -52,6 +52,8 @@ fn natk_pratt_parser_matches_stage0_expression_ast_shapes() {
         "await send(&mut s)",
         "frozen a",
         "Pair{y:2+3,x:1}.x",
+        "Ends::NonEmpty{tail:7,head:35}",
+        "Ends::NonEmpty{tail:7,head:35,}",
         "日本語+αβ",
         "\"竹\"",
         "f()",

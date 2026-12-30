@@ -41,6 +41,7 @@ pub struct Snapshot {
     pub references: Vec<Reference>,
     pub partial: bool,
     pub coverage: Option<EditorCheckCoverage>,
+    pub(crate) shorthand_bindings: HashSet<usize>,
 }
 fn range(s: Span) -> Range<usize> {
     s.start..s.end
@@ -315,6 +316,18 @@ impl<'a> Index<'a> {
                         if let Some(parent) = parent {
                             this.members.insert((parent, v.value.name.value), id);
                         }
+                        this.parent = Some(id);
+                        for field in &v.value.named_fields {
+                            let field_id = this.add(
+                                &field.value.name,
+                                field.span,
+                                SymbolKind::Field,
+                                Some(range(field.value.ty.span)),
+                                0,
+                                e.public,
+                            );
+                            this.members.insert((id, field.value.name.value), field_id);
+                        }
                     }
                 }
                 _ => {}
@@ -370,6 +383,9 @@ impl<'a> Index<'a> {
                     for v in &e.variants {
                         if let Some(t) = &v.value.payload {
                             this.ty(t)
+                        }
+                        for field in &v.value.named_fields {
+                            this.ty(&field.value.ty);
                         }
                     }
                     this.end_type_parameters();
@@ -587,14 +603,33 @@ impl<'a> Index<'a> {
                 self.expr(value);
                 for a in arms {
                     let a = &a.value;
+                    let mut variant_id = None;
                     if let Some(namespace) = &a.enum_name {
                         if let Some(parent) = self.global_ref(namespace.value, namespace.span) {
-                            self.member_ref(parent, a.variant.value, a.variant.span)
+                            self.member_ref(parent, a.variant.value, a.variant.span);
+                            variant_id = self.members.get(&(parent, a.variant.value)).copied();
                         }
                     }
                     self.push(range(a.body.span));
                     if let Some(b) = &a.binding {
                         self.local(b, b.span, SymbolKind::Local, None, a.body.span.start)
+                    }
+                    if let Some(fields) = &a.named_bindings {
+                        for (field, b) in fields {
+                            if field.span != b.span
+                                && let Some(id) = variant_id
+                            {
+                                self.member_ref(id, field.value, field.span);
+                            }
+                            if b.value != "_" {
+                                self.local(b, b.span, SymbolKind::Local, None, a.body.span.start);
+                                if field.span == b.span {
+                                    self.snapshot
+                                        .shorthand_bindings
+                                        .insert(self.snapshot.symbols.len() - 1);
+                                }
+                            }
+                        }
                     }
                     self.block_contents(&a.body.value);
                     self.pop();
@@ -662,6 +697,24 @@ impl<'a> Index<'a> {
                         self.member_ref(parent, field.value, field.span)
                     }
                     self.expr(v)
+                }
+            }
+            Expr::NamedVariant {
+                namespace,
+                name,
+                fields,
+            } => {
+                let ns: Span = (e.span.start..e.span.start + namespace.len()).into();
+                let mut variant_id = None;
+                if let Some(parent) = self.global_ref(namespace, ns) {
+                    self.member_ref(parent, name.value, name.span);
+                    variant_id = self.members.get(&(parent, name.value)).copied();
+                }
+                for (field, value) in fields {
+                    if let Some(id) = variant_id {
+                        self.member_ref(id, field.value, field.span);
+                    }
+                    self.expr(value);
                 }
             }
             Expr::Path { namespace, name } => {

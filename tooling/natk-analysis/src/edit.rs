@@ -16,6 +16,40 @@ impl Snapshot {
         offset: usize,
         new_name: &str,
     ) -> Result<Vec<Range<usize>>, &'static str> {
+        let (id, ranges) = self.rename_ranges(source, offset, new_name)?;
+        // Legacy range-only callers cannot express a field:binding split.
+        if self.shorthand_bindings.contains(&id) && !ranges.is_empty() {
+            return Err("shorthand pattern rename requires structured edits");
+        }
+        Ok(ranges)
+    }
+    pub fn rename_local_edits(
+        &self,
+        source: &str,
+        offset: usize,
+        new_name: &str,
+    ) -> Result<Vec<Edit>, &'static str> {
+        let (id, ranges) = self.rename_ranges(source, offset, new_name)?;
+        let declaration = &self.symbols[id].name;
+        let shorthand = self.shorthand_bindings.contains(&id);
+        Ok(ranges
+            .into_iter()
+            .map(|range| {
+                let text = if shorthand && range == *declaration {
+                    format!("{}:{new_name}", &source[range.clone()])
+                } else {
+                    new_name.to_owned()
+                };
+                Edit { range, text }
+            })
+            .collect())
+    }
+    fn rename_ranges(
+        &self,
+        source: &str,
+        offset: usize,
+        new_name: &str,
+    ) -> Result<(usize, Vec<Range<usize>>), &'static str> {
         if self.partial || !self.diagnostics.is_empty() {
             return Err("rename requires an error-free source snapshot");
         }
@@ -35,7 +69,7 @@ impl Snapshot {
             return Err("reserved type name");
         }
         if source.get(symbol.name.clone()) == Some(new_name) {
-            return Ok(vec![]);
+            return Ok((id, vec![]));
         }
         let tokens = lex(source).map_err(|_| "invalid source")?;
         if tokens
@@ -44,7 +78,7 @@ impl Snapshot {
         {
             return Err("potential name capture");
         }
-        Ok(self.occurrences(id, true))
+        Ok((id, self.occurrences(id, true)))
     }
 }
 /// Format valid source through the shared CLI/LSP formatter. The existing

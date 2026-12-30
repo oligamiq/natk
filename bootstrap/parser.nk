@@ -172,8 +172,7 @@ fn bp(op:u64)->u64{
     return 0;
 }
 
-fn struct_literal(s:&Input,name:Span,open:Span,limit:u64)->Parse{
-    let name_node:ExprNode=leaf(3,0,name);
+fn initializer_literal(s:&Input,head:ExprNode,open:Span,limit:u64,kind:u64)->Parse{
     let mut at:u64=open.end;
     let mut count:u64=0;
     let mut hash:u64=0;
@@ -196,11 +195,11 @@ fn struct_literal(s:&Input,name:Span,open:Span,limit:u64)->Parse{
         let sep_span:Span=token_span(sep);
         let delim:u64=symbol(&s,sep);
         if sep_span.end>limit{return Parse::Err(sep_span);}
-        if delim==125{return Parse::Ok(node(13,0,name.start,sep_span.end,name.start,name.end,open.end,sep_span.start,count,name_node.hash,hash));}
+        if delim==125{return Parse::Ok(node(kind,0,head.start,sep_span.end,head.start,head.end,open.end,sep_span.start,count,head.hash,hash));}
         if delim!=44{return Parse::Err(sep_span);}
         let end_token:Token=next(&s,sep_span.end);
         let end_span:Span=token_span(end_token);
-        if symbol(&s,end_token)==125&&end_span.end<=limit{return Parse::Ok(node(13,0,name.start,end_span.end,name.start,name.end,open.end,end_span.start,count,name_node.hash,hash));}
+        if symbol(&s,end_token)==125&&end_span.end<=limit{return Parse::Ok(node(kind,0,head.start,end_span.end,head.start,head.end,open.end,end_span.start,count,head.hash,hash));}
         at=sep_span.end;
     }
     return Parse::Err(span(at,at));
@@ -383,7 +382,13 @@ fn atom(s:&Input,t:Token,limit:u64)->Parse{
                 if !identity(id)||r.end>limit{return Parse::Err(r);}
                 let lhs:ExprNode=leaf(3,0,q);
                 let rhs:ExprNode=leaf(3,0,r);
-                return Parse::Ok(node(5,0,q.start,r.end,q.start,q.end,r.start,r.end,2,lhs.hash,rhs.hash));
+                let head:ExprNode=node(5,0,q.start,r.end,q.start,q.end,r.start,r.end,2,lhs.hash,rhs.hash);
+                let brace:Token=next(&s,r.end);let bs:Span=token_span(brace);
+                if symbol(&s,brace)==123&&bs.end<=limit{
+                    let field:Token=next(&s,bs.end);let fp:Span=token_span(field);
+                    if identity(field)&&fp.end<=limit{let colon:Token=next(&s,fp.end);if symbol(&s,colon)==58{return initializer_literal(&s,head,bs,limit,26);}}
+                }
+                return Parse::Ok(head);
             }
             if symbol(&s,following)==123&&f.end<=limit{
                 // Field-name/colon lookahead distinguishes a literal from
@@ -392,7 +397,7 @@ fn atom(s:&Input,t:Token,limit:u64)->Parse{
                 let k:Span=token_span(field);
                 if identity(field)&&k.end<=limit {
                     let colon:Token=next(&s,k.end);
-                    if symbol(&s,colon)==58{return struct_literal(&s,q,f,limit);}
+                    if symbol(&s,colon)==58{let head:ExprNode=leaf(3,0,q);return initializer_literal(&s,head,f,limit,13);}
                 }
             }
             return Parse::Ok(leaf(3,0,q));

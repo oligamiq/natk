@@ -53,6 +53,7 @@ use bootstrap::layout::member_count;
 use bootstrap::layout::member_at;
 use bootstrap::layout::member_type;
 use bootstrap::layout::member_has_payload;
+use bootstrap::layout::member_named;
 use bootstrap::layout::member_word;
 use bootstrap::layout::try_success;
 use bootstrap::layout::try_residual;
@@ -466,7 +467,7 @@ fn conventional_host_result(types:&Block,ty:u64)->bool{
     let count:u64=member_count(&types,ty);let mut i:u64=0;
     while i<count{
         let member:u64=member_at(&types,ty,i);let payload:u64=member_type(&types,member);
-        if payload==3&&member_has_payload(&types,member){return false;}i=i+1;
+        if member_named(&types,member)||(payload==3&&member_has_payload(&types,member)){return false;}i=i+1;
     }
     return true;
 }

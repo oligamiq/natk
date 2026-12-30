@@ -463,7 +463,10 @@ pub(super) fn lower<'src, 'sig>(
             return fail(arm.variant.span, "duplicate match arm");
         }
         seen[tag] = true;
-        if arm.binding.is_some() != start.variant_has_payload(arm_ty, tag) {
+        if arm.named_bindings.is_some()
+            || start.variant_is_named(arm_ty, tag)
+            || arm.binding.is_some() != start.variant_has_payload(arm_ty, tag)
+        {
             return fail(arm.variant.span, "pattern payload mismatch");
         }
         let comparison_start = start.code.len();
@@ -1374,7 +1377,10 @@ fn lower_composed<'src, 'sig>(
             return fail(arm.variant.span, "duplicate match arm");
         }
         seen[tag] = true;
-        if arm.binding.is_some() != start.variant_has_payload(arm_ty, tag) {
+        if arm.named_bindings.is_some()
+            || start.variant_is_named(arm_ty, tag)
+            || arm.binding.is_some() != start.variant_has_payload(arm_ty, tag)
+        {
             return fail(arm.variant.span, "pattern payload mismatch");
         }
         let comparison_start = start.code.len();
