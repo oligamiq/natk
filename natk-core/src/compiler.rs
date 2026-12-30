@@ -811,6 +811,7 @@ struct Body<'src, 'sig> {
     profile: BuildProfile,
     signatures: &'sig HashMap<&'src str, Signature>,
     flavor_rules: Option<&'sig HashMap<u32, flavor::StableRead>>,
+    flavor_calls: Vec<flavor::ReadSite>,
     enums: &'sig [EnumDef<'src>],
     scopes: Vec<HashMap<&'src str, Binding>>,
     locals: Vec<ValType>,
@@ -859,6 +860,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
             profile: BuildProfile::Release,
             signatures,
             flavor_rules: None,
+            flavor_calls: Vec::new(),
             enums,
             scopes: vec![HashMap::new()],
             locals: Vec::new(),
@@ -1926,6 +1928,18 @@ impl<'src, 'sig> Body<'src, 'sig> {
                         .expect("validated signature"),
                     index: sig.index,
                 });
+                if sig.flavor.is_some() {
+                    // The certified signature requires one unchanged shared
+                    // Resource lane. This is the actual validated owner
+                    // transfer, not a name or a guess from stack adjacency.
+                    if let [owner] = returned.as_slice() {
+                        self.flavor_calls.push(flavor::ReadSite {
+                            call_origin: self.next_origin,
+                            callee: sig.index,
+                            owner: owner.binding.index,
+                        });
+                    }
+                }
                 self.push(I::Call(sig.index));
                 self.active_owned_args = outer_owned_args;
                 self.active_task_args = outer_task_args;

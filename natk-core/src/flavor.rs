@@ -96,17 +96,20 @@ struct Cost {
     local: u64,
 }
 impl Cost {
-    fn reuse_profitable(self) -> bool {
+    fn reuse_profitable(self, lanes: u32) -> bool {
         // One retained read, local.set/get to save the result on the
         // already-verified scalar instruction subset, and a later local.get.
         // Require strict improvement even for one reuse; later repetitions
         // amortize the retained save.
-        self.local.checked_mul(3).is_some_and(|v| self.call > v)
+        self.local
+            .checked_mul(3 * u64::from(lanes))
+            .is_some_and(|v| self.call > v)
     }
 }
 #[derive(Debug)]
 struct Decl<'a> {
     owner: &'a str,
+    key: Option<&'a str>,
     trusted: bool,
     span: Span,
     costs: HashMap<Target, Cost>,
@@ -131,20 +134,27 @@ fn declaration<'a>(attrs: &[Spanned<Attribute<'a>>]) -> CResult<Option<Decl<'a>>
                 if decl.is_some() {
                     return fail(attr.span, "duplicate Flavor declaration");
                 }
-                let [relation, owner, mode] = attr.value.arguments.as_slice() else {
-                    return fail(
-                        attr.span,
-                        "Flavor requires stable_read, resource parameter, proof mode",
-                    );
+                let (owner, key, mode) = match attr.value.arguments.as_slice() {
+                    [relation, owner, mode] if relation.value == "stable_read" => {
+                        (owner.value, None, mode.value)
+                    }
+                    [relation, owner, key, mode] if relation.value == "stable_read_keyed" => {
+                        (owner.value, Some(key.value), mode.value)
+                    }
+                    _ => {
+                        return fail(
+                            attr.span,
+                            "Flavor requires stable_read(resource, proof) or stable_read_keyed(resource, key, proof)",
+                        );
+                    }
                 };
-                if relation.value != "stable_read"
-                    || !matches!(mode.value, "trusted_abi" | "verified")
-                {
-                    return fail(attr.span, "unsupported Flavor relation or proof mode");
+                if !matches!(mode, "trusted_abi" | "verified") {
+                    return fail(attr.span, "unsupported Flavor proof mode");
                 }
                 decl = Some(Decl {
-                    owner: owner.value,
-                    trusted: mode.value == "trusted_abi",
+                    owner,
+                    key,
+                    trusted: mode == "trusted_abi",
                     span: attr.span,
                     costs: HashMap::new(),
                 });
@@ -190,6 +200,8 @@ fn declaration<'a>(attrs: &[Spanned<Attribute<'a>>]) -> CResult<Option<Decl<'a>>
 enum Relation {
     InputLengthV1,
     BlockLengthV1,
+    InputByteV1,
+    BlockGetV1,
 }
 #[derive(Clone, Copy, Debug)]
 pub(super) struct StableRead {
@@ -197,8 +209,19 @@ pub(super) struct StableRead {
     selected_cost: Option<Cost>,
 }
 impl StableRead {
+    fn keyed(self) -> bool {
+        matches!(self.relation, Relation::InputByteV1 | Relation::BlockGetV1)
+    }
+    fn lanes(self) -> u32 {
+        if self.relation == Relation::BlockGetV1 {
+            2
+        } else {
+            1
+        }
+    }
     fn profitable(self) -> bool {
-        self.selected_cost.is_some_and(Cost::reuse_profitable)
+        self.selected_cost
+            .is_some_and(|cost| cost.reuse_profitable(self.lanes()))
     }
 }
 
@@ -245,21 +268,30 @@ pub(super) fn certify<'a>(
         let Some(sig) = signatures.get(name) else {
             return fail(decl.span, "Flavor requires an ordinary typed declaration");
         };
-        let [owner] = parameters.as_slice() else {
-            return fail(
-                decl.span,
-                "stable_read Flavor initially requires exactly one resource parameter",
-            );
+        let keyed = decl.key.is_some();
+        let parameter_shape = match (parameters.as_slice(), decl.key) {
+            ([owner], None) => {
+                owner.value.name.value == decl.owner
+                    && matches!(sig.parameters.as_slice(), [ScalarType::Resource(_)])
+                    && sig.refs == [Some(false)]
+                    && sig.result == ScalarType::U64
+            }
+            ([owner, key], Some(name)) => {
+                owner.value.name.value == decl.owner
+                    && key.value.name.value == name
+                    && matches!(
+                        sig.parameters.as_slice(),
+                        [ScalarType::Resource(_), ScalarType::U64]
+                    )
+                    && sig.refs == [Some(false), None]
+                    && matches!(sig.result, ScalarType::U64 | ScalarType::Enum(_))
+            }
+            _ => false,
         };
-        if sig.is_async
-            || sig.result != ScalarType::U64
-            || !matches!(sig.parameters.as_slice(), [ScalarType::Resource(_)])
-            || sig.refs != [Some(false)]
-            || owner.value.name.value != decl.owner
-        {
+        if sig.is_async || !parameter_shape {
             return fail(
                 decl.span,
-                "Flavor stable_read requires the named shared resource and synchronous u64 result",
+                "Flavor read requires the named shared resource, explicit u64 key if declared, and synchronous certified result",
             );
         }
         let selected_cost = decl
@@ -276,11 +308,15 @@ pub(super) fn certify<'a>(
                     );
                 }
                 // The host signature/nominal role validation has already run.
-                // Bind only the actual synchronous, state-preserving length
-                // operations from the versioned built-in host registries.
-                let relation = match host_contracts.get(name).copied() {
-                    Some("input_len") => Relation::InputLengthV1,
-                    Some("block_len") => Relation::BlockLengthV1,
+                // Bind only actual versioned synchronous read operations.
+                // input_byte can trap on the first bounds check; block_get
+                // returns an exact Copy Ok/Err tag and payload. No such first
+                // result or trap is removed.
+                let relation = match (host_contracts.get(name).copied(), keyed, sig.result) {
+                    (Some("input_len"), false, ScalarType::U64) => Relation::InputLengthV1,
+                    (Some("block_len"), false, ScalarType::U64) => Relation::BlockLengthV1,
+                    (Some("input_byte"), true, ScalarType::U64) => Relation::InputByteV1,
+                    (Some("block_get"), true, ScalarType::Enum(_)) => Relation::BlockGetV1,
                     _ => {
                         return fail(
                             decl.span,
@@ -303,10 +339,10 @@ pub(super) fn certify<'a>(
                         "Natk library Flavor must be verified, not trusted_abi",
                     );
                 }
-                let Some(callee) = forwarding_callee(function, decl.owner) else {
+                let Some(callee) = forwarding_callee(function, decl.owner, decl.key) else {
                     return fail(
                         decl.span,
-                        "Flavor verification requires an exact same-owner forwarding body",
+                        "Flavor verification requires an exact same-owner/key forwarding body",
                     );
                 };
                 let Some(base) = signatures.get(callee) else {
@@ -355,7 +391,11 @@ pub(super) fn certify<'a>(
     Ok(output)
 }
 
-fn forwarding_callee<'a>(function: &Function<'a>, owner: &str) -> Option<&'a str> {
+fn forwarding_callee<'a>(
+    function: &Function<'a>,
+    owner: &str,
+    key: Option<&str>,
+) -> Option<&'a str> {
     let body = &function.body.value;
     let value = match (body.statements.as_slice(), body.tail.as_deref()) {
         ([s], None) => match &s.value {
@@ -371,11 +411,13 @@ fn forwarding_callee<'a>(function: &Function<'a>, owner: &str) -> Option<&'a str
     let Expr::Name(name) = callee.value else {
         return None;
     };
-    if name == owner {
+    if name == owner || key == Some(name) {
         return None;
     }
-    let [argument] = arguments.as_slice() else {
-        return None;
+    let argument = match (arguments.as_slice(), key) {
+        ([owner], None) => owner,
+        ([owner, arg], Some(name)) if matches!(arg.value,Expr::Name(n) if n==name) => owner,
+        _ => return None,
     };
     let Expr::Unary {
         op: UnaryOp::Ref,
@@ -390,30 +432,193 @@ fn forwarding_callee<'a>(function: &Function<'a>, owner: &str) -> Option<&'a str
     Some(name)
 }
 
-type Key = (u32, u32); // resolved callable index, actual owner lane
-type Facts = HashMap<Key, usize>; // origin start of first checked roundtrip
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ReadSite {
+    pub(super) call_origin: usize,
+    pub(super) callee: u32,
+    pub(super) owner: u32,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum ScalarKey {
+    Const(i64),
+    Local(u32),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Key {
+    callee: u32,
+    owner: u32,
+    scalar: Option<ScalarKey>,
+}
+#[derive(Clone, Copy)]
+struct Candidate {
+    key: Key,
+    lanes: u32,
+    len: usize,
+    call_offset: usize,
+    rule: StableRead,
+}
+fn site_at(
+    body: &Body<'_, '_>,
+    sites: &HashMap<usize, ReadSite>,
+    rules: &HashMap<u32, StableRead>,
+    at: usize,
+) -> Option<(ReadSite, StableRead)> {
+    let origin = *body.origins.get(at)?;
+    let site = *sites.get(&origin)?;
+    let [I::Call(callee), I::LocalSet(owner), ..] = body.code.get(at..)? else {
+        return None;
+    };
+    if site.callee != *callee || site.owner != *owner {
+        return None;
+    }
+    Some((site, *rules.get(callee)?))
+}
+/// Only a simple materialized key can disappear. Other checked calls remain
+/// physical; their exact typed restored-owner lane still proves no mutation.
+fn candidate_at(
+    body: &Body<'_, '_>,
+    sites: &HashMap<usize, ReadSite>,
+    rules: &HashMap<u32, StableRead>,
+    i: usize,
+) -> Option<Candidate> {
+    let I::LocalGet(owner) = *body.code.get(i)? else {
+        return None;
+    };
+    let (scalar, call_offset) = match body.code.get(i + 1)? {
+        I::Call(_) => (None, 1),
+        I::LocalGet(k) => (Some(ScalarKey::Local(*k)), 2),
+        I::I64Const(k) => (Some(ScalarKey::Const(*k)), 2),
+        _ => return None,
+    };
+    let (site, rule) = site_at(body, sites, rules, i + call_offset)?;
+    if site.owner != owner || rule.keyed() != scalar.is_some() {
+        return None;
+    }
+    Some(Candidate {
+        key: Key {
+            callee: site.callee,
+            owner,
+            scalar,
+        },
+        lanes: rule.lanes(),
+        len: call_offset + 2,
+        call_offset,
+        rule,
+    })
+}
+
+type Facts = HashMap<Key, usize>; // first checked read instruction index
+type Path = Option<Facts>; // None: path has no continuing execution
+#[derive(Clone)]
+struct BoolFacts {
+    on_true: Path,
+    on_false: Path,
+}
+impl BoolFacts {
+    fn unknown(path: &Path) -> Self {
+        Self {
+            on_true: path.clone(),
+            on_false: path.clone(),
+        }
+    }
+    fn constant(path: &Path, truth: bool) -> Self {
+        if truth {
+            Self {
+                on_true: path.clone(),
+                on_false: None,
+            }
+        } else {
+            Self {
+                on_true: None,
+                on_false: path.clone(),
+            }
+        }
+    }
+    fn merged(self, other: Self) -> Self {
+        Self {
+            on_true: join(self.on_true, other.on_true),
+            on_false: join(self.on_false, other.on_false),
+        }
+    }
+    fn clear(&mut self) {
+        clear_path(&mut self.on_true);
+        clear_path(&mut self.on_false);
+    }
+}
+struct BranchResult {
+    path: Path,
+    boolean: Option<BoolFacts>,
+}
+impl BranchResult {
+    fn outcomes(&self) -> BoolFacts {
+        if self.path.is_none() {
+            return BoolFacts {
+                on_true: None,
+                on_false: None,
+            };
+        }
+        self.boolean
+            .clone()
+            .unwrap_or_else(|| BoolFacts::unknown(&self.path))
+    }
+    fn clear(&mut self) {
+        clear_path(&mut self.path);
+        if let Some(hint) = &mut self.boolean {
+            hint.clear()
+        }
+    }
+}
 enum Frame {
-    If { entry: Facts, then: Option<Facts> },
+    If {
+        else_entry: Path,
+        then: Option<BranchResult>,
+        boolean_result: bool,
+    },
     Barrier,
 }
-fn clear_frames(facts: &mut Facts, frames: &mut [Frame]) {
-    facts.clear();
+fn clear_path(path: &mut Path) {
+    if let Some(facts) = path {
+        facts.clear()
+    }
+}
+fn clear_frames(path: &mut Path, frames: &mut [Frame]) {
+    clear_path(path);
     for frame in frames {
-        if let Frame::If { entry, then } = frame {
-            entry.clear();
+        if let Frame::If {
+            else_entry, then, ..
+        } = frame
+        {
+            clear_path(else_entry);
             if let Some(then) = then {
-                then.clear();
+                then.clear()
             }
         }
     }
 }
-fn intersect(a: &mut Facts, b: &Facts) {
-    a.retain(|key, origin| b.get(key) == Some(origin));
+fn join(a: Path, b: Path) -> Path {
+    // An impossible branch does not constrain continuation provenance.
+    // Multiple possible paths must have the exact same checked origin.
+    match (a, b) {
+        (Some(mut a), Some(b)) => {
+            a.retain(|key, origin| b.get(key) == Some(origin));
+            Some(a)
+        }
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (None, None) => None,
+    }
+}
+#[derive(Clone, Copy)]
+struct Cache {
+    local: u32,
+    lanes: u32,
+    len: usize,
+    call_offset: usize,
 }
 
-/// Rewrite only exact real typed resource roundtrips, after semantic checking.
-/// A certified first call still performs actual validity/failure checks. Cost
-/// determines if we use its result; the following trace contains real Wasm.
+/// Physical rewrite uses only typed Flavor call certificates. A first call
+/// still validates the owner, evaluates the key, and preserves traps or actual
+/// Copy Err/Ok results. Conditional facts are tied to the immediately preceding
+/// i32 stack result; no arbitrary source boolean implication is assumed.
 pub(super) fn reuse_reads(body: &mut Body<'_, '_>) {
     if !body.profile.optimize() {
         return;
@@ -424,72 +629,153 @@ pub(super) fn reuse_reads(body: &mut Body<'_, '_>) {
     if rules.values().all(|r| !r.profitable()) {
         return;
     }
-    let mut facts = Facts::new();
-    let mut frames = Vec::new();
-    let mut saves = HashMap::<usize, u32>::new(); // first triple start -> fresh cache lane
-    let mut replacements = HashMap::<usize, u32>::new();
+    let sites: HashMap<usize, ReadSite> = body
+        .flavor_calls
+        .iter()
+        .map(|&s| (s.call_origin, s))
+        .collect();
+    let mut path: Path = Some(Facts::new());
+    let mut boolean: Option<BoolFacts> = None;
+    let mut frames = Vec::<Frame>::new();
+    let mut saves = HashMap::<usize, Cache>::new();
+    let mut replacements = HashMap::<usize, Cache>::new();
     let mut i = 0;
     while i < body.code.len() {
-        if let [
-            I::LocalGet(owner),
-            I::Call(callee),
-            I::LocalSet(restored),
-            ..,
-        ] = &body.code[i..]
-            && owner == restored
-            && let Some(rule) = rules.get(callee)
-        {
-            let key = (*callee, *owner);
-            if rule.profitable() {
-                if let Some(&first) = facts.get(&key) {
+        // Only the adjacent actual top-of-stack expression can carry
+        // outcome-sensitive proof. Every other instruction consumes/discards it.
+        let prior_boolean = boolean.take();
+        if let Some(candidate) = candidate_at(body, &sites, rules, i) {
+            if candidate.rule.profitable()
+                && let Some(facts) = &mut path
+            {
+                if let Some(&first) = facts.get(&candidate.key) {
                     let cache = *saves.entry(first).or_insert_with(|| {
-                        let index = body.params + body.locals.len() as u32;
-                        body.locals.push(ValType::I64);
-                        index
+                        let local = body.params + body.locals.len() as u32;
+                        for _ in 0..candidate.lanes {
+                            body.locals.push(ValType::I64)
+                        }
+                        Cache {
+                            local,
+                            lanes: candidate.lanes,
+                            len: candidate.len,
+                            call_offset: candidate.call_offset,
+                        }
                     });
                     replacements.insert(i, cache);
                 } else {
-                    facts.insert(key, i);
+                    facts.insert(candidate.key, i);
                 }
             }
-            // The certified shared resource is restored unchanged, so the
-            // read is not a mutation of any cached identity. Any other call
-            // falls through to the opaque effect barrier below.
-            i += 3;
+            i += candidate.len;
+            continue;
+        }
+        // Certified but non-simple key: keep the entire evaluation and call;
+        // its own checked roundtrip restores the exact owner unchanged. Any
+        // effects while computing arguments were already processed above.
+        if site_at(body, &sites, rules, i).is_some() {
+            i += 2;
             continue;
         }
         match &body.code[i] {
-            I::If(_) => frames.push(Frame::If {
-                entry: facts.clone(),
-                then: None,
-            }),
+            I::If(block_type) => {
+                let condition = prior_boolean.unwrap_or_else(|| BoolFacts::unknown(&path));
+                path = condition.on_true;
+                frames.push(Frame::If {
+                    else_entry: condition.on_false,
+                    then: None,
+                    boolean_result: matches!(block_type, BlockType::Result(ValType::I32)),
+                });
+            }
             I::Else => match frames.last_mut() {
-                Some(Frame::If { entry, then }) => {
-                    *then = Some(std::mem::replace(&mut facts, entry.clone()));
+                Some(Frame::If {
+                    else_entry, then, ..
+                }) => {
+                    let left = std::mem::replace(&mut path, else_entry.clone());
+                    *then = Some(BranchResult {
+                        path: left,
+                        boolean: prior_boolean,
+                    });
                 }
-                _ => clear_frames(&mut facts, &mut frames),
+                _ => clear_frames(&mut path, &mut frames),
             },
             I::End => match frames.pop() {
-                Some(Frame::If { entry, then }) => {
-                    intersect(&mut facts, then.as_ref().unwrap_or(&entry))
+                Some(Frame::If {
+                    else_entry,
+                    then,
+                    boolean_result,
+                }) => {
+                    let current = BranchResult {
+                        path,
+                        boolean: prior_boolean,
+                    };
+                    let (left, right) = match then {
+                        Some(left) => (left, current),
+                        None => (
+                            current,
+                            BranchResult {
+                                path: else_entry,
+                                boolean: None,
+                            },
+                        ),
+                    };
+                    if boolean_result {
+                        boolean = Some(left.outcomes().merged(right.outcomes()));
+                    }
+                    path = join(left.path, right.path);
                 }
-                _ => clear_frames(&mut facts, &mut frames),
+                _ => {
+                    // Arbitrary target/loop exits have no dominance analysis.
+                    // Overapproximate possible continuation with empty facts.
+                    path = Some(Facts::new());
+                    clear_frames(&mut path, &mut frames);
+                }
             },
             I::Block(_) | I::Loop(_) => {
-                // No fixed-point or arbitrary branch-dominance claim.
-                clear_frames(&mut facts, &mut frames);
+                clear_frames(&mut path, &mut frames);
                 frames.push(Frame::Barrier);
             }
-            I::Br(_) | I::BrIf(_) | I::BrTable(..) | I::Return | I::Unreachable => {
-                clear_frames(&mut facts, &mut frames)
+            I::Br(_) | I::BrIf(_) | I::BrTable(..) => {
+                // An arbitrary branch can target any active enclosing
+                // block. Discard all dependent branch facts rather than
+                // guessing which outgoing path reaches the next instruction.
+                path = Some(Facts::new());
+                clear_frames(&mut path, &mut frames);
             }
-            I::LocalSet(owner) | I::LocalTee(owner) => facts.retain(|&(_, lane), _| lane != *owner),
-            // Scalar stack computations do not access/mutate any resource.
-            // Trap/overflow operations retain their original physical order;
-            // a later reuse occurs only if execution reaches it.
+            I::Return | I::Unreachable => {
+                // These cannot resume a normal continuation. Keep sibling
+                // path proofs, but do not infer facts from dead instructions.
+                path = None;
+            }
+            I::LocalSet(local) | I::LocalTee(local) => {
+                if let Some(facts) = &mut path {
+                    facts.retain(|key, _| {
+                        key.owner != *local && key.scalar != Some(ScalarKey::Local(*local))
+                    });
+                }
+            }
+            I::I32Const(n) => boolean = Some(BoolFacts::constant(&path, *n != 0)),
+            I::I32Eqz => {
+                boolean = Some(match prior_boolean {
+                    Some(h) => BoolFacts {
+                        on_true: h.on_false,
+                        on_false: h.on_true,
+                    },
+                    None => BoolFacts::unknown(&path),
+                });
+            }
+            I::I64Eq
+            | I::I64Ne
+            | I::I64LtU
+            | I::I64LeU
+            | I::I64GtU
+            | I::I64GeU
+            | I::I64Eqz
+            | I::I32Eq
+            | I::I32Ne => boolean = Some(BoolFacts::unknown(&path)),
+            // Scalar stack computations preserve memory state and their
+            // original order. A conditional trap still executes if selected.
             I::LocalGet(_)
             | I::I64Const(_)
-            | I::I32Const(_)
             | I::Drop
             | I::Nop
             | I::I64Add
@@ -501,18 +787,8 @@ pub(super) fn reuse_reads(body: &mut Body<'_, '_>) {
             | I::I64Or
             | I::I64Xor
             | I::I64Shl
-            | I::I64ShrU
-            | I::I64Eq
-            | I::I64Ne
-            | I::I64LtU
-            | I::I64LeU
-            | I::I64GtU
-            | I::I64GeU
-            | I::I64Eqz
-            | I::I32Eq
-            | I::I32Ne
-            | I::I32Eqz => {}
-            _ => facts.clear(), // opaque operation/uncertified call
+            | I::I64ShrU => {}
+            _ => clear_path(&mut path), // opaque non-certified call/effect
         }
         i += 1;
     }
@@ -524,17 +800,26 @@ pub(super) fn reuse_reads(body: &mut Body<'_, '_>) {
     let mut i = 0;
     while i < code.len() {
         if let Some(&cache) = replacements.get(&i) {
-            body.code.push(I::LocalGet(cache));
-            body.origins.push(origins[i + 1]); // actual redundant call scope
-            i += 3;
+            for lane in 0..cache.lanes {
+                body.code.push(I::LocalGet(cache.local + lane));
+                body.origins.push(origins[i + cache.call_offset]);
+            }
+            i += cache.len;
         } else if let Some(&cache) = saves.get(&i) {
-            body.code.extend_from_slice(&code[i..i + 3]);
-            body.origins.extend_from_slice(&origins[i..i + 3]);
-            body.code.push(I::LocalSet(cache));
-            body.origins.push(origins[i + 1]); // first call's physical result save
-            body.code.push(I::LocalGet(cache));
-            body.origins.push(origins[i + 1]); // leave the original result on the operand stack
-            i += 3;
+            body.code.extend_from_slice(&code[i..i + cache.len]);
+            body.origins.extend_from_slice(&origins[i..i + cache.len]);
+            // Result lanes are Copy and have identical actual ABI order.
+            // Save from the stack in reverse, then restore the original
+            // result in order. Nothing is moved into guest memory.
+            for lane in (0..cache.lanes).rev() {
+                body.code.push(I::LocalSet(cache.local + lane));
+                body.origins.push(origins[i + cache.call_offset]);
+            }
+            for lane in 0..cache.lanes {
+                body.code.push(I::LocalGet(cache.local + lane));
+                body.origins.push(origins[i + cache.call_offset]);
+            }
+            i += cache.len;
         } else {
             body.code.push(code[i].clone());
             body.origins.push(origins[i]);

@@ -52,7 +52,9 @@ fn build_actual_natkwritten_compilers_for_flavor_benchmark() {
     // compiler need not parse its own annotated library until parity.
     let input=fs::read_to_string(root.join("library/std/io/input.nk")).unwrap()
         .replace("#[host(input_len)]","#[host(input_len)] #[flavor(stable_read,input,trusted_abi)]")
-        .replace("pub fn length(","#[flavor(stable_read,input,verified)] #[flavor_cost(core_memoryless,8,1)] pub fn length(");
+        .replace("pub fn length(","#[flavor(stable_read,input,verified)] #[flavor_cost(core_memoryless,8,1)] pub fn length(")
+        .replace("#[host(input_byte)]","#[host(input_byte)] #[flavor(stable_read_keyed,input,at,trusted_abi)]")
+        .replace("pub fn byte(","#[flavor(stable_read_keyed,input,at,verified)] #[flavor_cost(core_memoryless,12,1)] pub fn byte(");
     let words = fs::read_to_string(root.join("library/alloc/words.nk"))
         .unwrap()
         .replace(
@@ -62,7 +64,8 @@ fn build_actual_natkwritten_compilers_for_flavor_benchmark() {
         .replace(
             "pub fn length(",
             "#[flavor(stable_read,b,verified)] #[flavor_cost(core_memoryless,8,1)] pub fn length(",
-        );
+        ).replace("#[host(block_get)]","#[host(block_get)] #[flavor(stable_read_keyed,b,index,trusted_abi)]")
+        .replace("pub fn get(","#[flavor(stable_read_keyed,b,index,verified)] #[flavor_cost(core_memoryless,12,1)] pub fn get(");
     let annotated = base
         .iter()
         .map(|m| SourceModule {

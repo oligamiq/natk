@@ -48,6 +48,8 @@ for(const file of samples){
     totalHostCalls:Object.values(r.counts).reduce((a,b)=>a+b,0),
     inputLen:r.counts['natk.input.v1/input_len']||0,
     blockLen:r.counts['natk.storage.v1/block_len']||0,
+    inputByte:r.counts['natk.input.v1/input_byte']||0,
+    blockGet:r.counts['natk.storage.v1/block_get']||0,
     medianMs:median(ms[j]), timingsMs:ms[j],
   }));
   console.log(JSON.stringify({file,artifactBytes:warm[0].wasm.byteLength,
