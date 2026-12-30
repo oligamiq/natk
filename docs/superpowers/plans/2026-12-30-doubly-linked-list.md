@@ -7,7 +7,8 @@
 **Architecture:** First extend the ordinary language frontends and ownership
 checker in bounded independently testable slices. Introduce typed allocation and
 field primitives with a real backend before list invariants, then compile-time
-memory specialization, exact final-artifact proof and complete list lifecycle.
+memory specialization, a separate executable Slab gate with exact final-artifact
+proof, then list-specific endpoint proofs and complete list lifecycle.
 Port each accepted slice into the Natk-authored frontend/backends, not a second
 interpreter for a list.
 
@@ -65,7 +66,10 @@ backing, stock Wasmtime/Wasm validator where target permits.
 5. A custom type inheriting an algorithm must not accidentally allocate using
    the parent's physical storage, and rejection must precede allocation
    (stage 6).
-6. Correct sequence of endpoints and cleanup must hold with nonCopy payloads,
+6. Slab must reserve without constructing T, retain initialized-prefix and
+   free-chain invariants, refuse full insert without consuming its value, and
+   reject stale keys rather than remove a replacement occupant (stage 6A).
+7. Correct sequence of endpoints and cleanup must hold with nonCopy payloads,
    empty/singleton, allocation refusal, multiple live lists, and actual
    backends/compiler outputs (stage 8).
 
@@ -349,6 +353,91 @@ documented semantic interface and expose it only after syntax review.
   integrate selected linear storage runtime packaging only when authorized
   and verified. Commit.
 
+## Stage 6A — standalone Slab, typed initialized prefix and vacant-slot proof
+
+**User scope:** the 2026-12-30 09:05 accepted Slab design (with the 09:02
+correction: no `unreachable()`; assert actual optimization) must be supported
+before completing the independently allocated doubly linked list. Slab is a
+separate collection, not its node store. This stage follows real typed storage,
+branded member access and selected memory type specialization (4–6).
+Do not advance to stage 7 until both compiler paths execute the Slab suite.
+
+**Create:** `examples/targets/slab.nk` (reviewed pre-desugaring Slab target,
+not yet a runnable example), `library/std/collections/slab.nk` after actual
+acceptance, `natk-core/tests/slab.rs`,
+`natk-core/tests/bootstrap_slab.rs`, `natk-cli/tests/slab.rs`.
+**Modify:** `library/alloc/{typed,member,memory}.nk`,
+`runtime/core-wasm/typed_storage.rs`,
+`natk-core/src/{compiler,semantic_lowering,optimization,pure_compact,linear_storage}.rs`
+as needed. Native mirror in `bootstrap/{layout,type_checker,ownership,semantic,codegen_body,codegen_match,artifact_verify}.nk`.
+Reuse existing per-artifact proof framework and its source-region mapping;
+generalize only the typed free-slot facts needed here and reuse in stage 7.
+
+**Consumes:** stage 4 reserve/init/settlement, stage 5 private generative
+membership and physical projection, stage 6 actual M specialization.
+**Produces provisional contracts:** `Entry<T> = Vacant(next) | Occupied(T)`;
+`Slab<T,M>` owns its `M::Area<Entry<T>>`, initialized prefix length,
+capacity and an encoded free-list head (0 = none, index+1 otherwise).
+Actual selected M must support reserve-area with length zero, append into the
+uninitialized next slot, replace/take only an initialized slot and return
+both updated area and previous owner, release the resulting empty region.
+Owner transfers are explicit A-mode operations, not raw mutable references;
+no default allocator, eager dummy T, uninitialized read or whole-region copy.
+Constructor refusal returns unchanged M. Insert full/refusal returns
+unchanged Slab and original T. Removal out of range, vacant or stale
+returns unchanged Slab and None. Public keys must carry slab identity and
+freshness; raw indices are only internal, never sufficient authority.
+Explicit consume/drain settles all remaining owners and releases area.
+
+**Invariant and proof:** the free chain is acyclic, contains exactly vacant
+initialized entries, never points outside the prefix, and changes only with
+private transitions. In the reuse path, an actual private witness establishes
+the addressed entry is Vacant; consume/update that evidence with the physical
+replacement. The defensive mismatch path must remain defined and preserve
+ownership if not proven; do not assume unreachable, suppress a real error,
+or leak/discard payload. Attach `#[require_eliminated(branch)]` to the
+redundant tag-test region; the final physical artifact must prove the relevant
+test absent for the selected backend/profile, not merely absent in caller
+while present in reachable/opaque callee. Unknown/Retained is hard failure.
+Bounds, freshness, full, genuine allocation error and necessary boundary
+checks remain. Formal Flavor library behavioral guarantee is the new
+design direction (21:32); use verified state contracts, no unratified
+Flavor grammar or unproven promises as a prerequisite or shortcut.
+
+- [ ] RED `slab_reserve_prefix_noncopy_capacity`: reserve capacity 3,
+  initialized count zero and no T constructed/read; insert unique A,B,C
+  (values 11,22,33); insert D(44) returns exact D and unchanged full Slab.
+  Remove B returns 22; subsequent insert D reuses B's slot, does not
+  increase initialized prefix, and returns a freshly generated key.
+  A,C,D are then removed/settled exactly once; no further owner remains.
+  `slab_invalid_vacant_stale_foreign_keys`: out of bounds, double-remove,
+  stale generation after reuse and key from independent Slab must leave
+  occupant/metadata unchanged; reject forged keys, overflow of generation,
+  index+1 or capacity/layout, and cyclic/corrupted free chain.
+  `slab_reserve_failure_and_drain`: zero-capacity and budget refusal, return
+  original M/T, drain occupied slots only, all physical resources freed once.
+  `slab_reuse_contract_and_eliminated_check`: actual valid reuse proves
+  vacant branch absent, other required checks still present; unproven or
+  opaque path hard fails, optional expectation warns; no manual unreachable
+  as proof. Test two selected memory types, actual child specialization,
+  intentionally rejected type and incompatible target; no hidden linear
+  memory in memoryless case.
+- [ ] Run `cargo test -p natk-core --test slab --locked` and record actual
+  RED diagnostics before implementing typed region/prefix and operation
+  contracts, owner/freshness/free-chain transitions and real backing-specific
+  operations. Build the actual Slab fixture through public syntax; do not
+  replace it with a scalar model or special-case a collection in compiler.
+- [ ] GREEN `cargo test -p natk-core --test slab --test bootstrap_slab --locked`
+  plus `--test typed_storage --test member_projection --test memory_specialization
+  --test optimization_backing`; compile and execute actual CLI fixture via
+  `cargo test --manifest-path natk-cli/Cargo.toml --test slab --locked`;
+  verify Wasm with `wasm-tools validate` and actual decoded optimized ranges,
+  physical allocation/prefix/read/write/release counts and owner settlement
+  on explicit permitted backings, Rust and Native. Promote the example
+  only after its positive and negative cases pass; commit scoped files.
+  This intermediate gate is a real working Slab even if the linked-list
+  code is still unsupported.
+
 ## Stage 7 — sound tail invariants and final-artifact branch elimination
 
 **Modify:** `natk-core/src/{compiler,semantic_lowering,optimization,pure_compact}.rs`,
@@ -357,8 +446,8 @@ documented semantic interface and expose it only after syntax review.
 **Native:** `bootstrap/{ownership,semantic,codegen_body,codegen_match,artifact_verify,bundle_codegen}.nk`,
 `natk-core/tests/bootstrap_list_tail_proof.rs`.
 
-**Consumes:** private field-state witnesses, concrete backend lowering and
-final artifact proof framework. **Produces:** statement/region evidence tied
+**Consumes:** stage 6A completed Slab and generic verified branch evidence,
+private field-state witnesses, concrete backend lowering and final artifact proof framework. **Produces:** statement/region evidence tied
 to exact target specialization and source annotation, propagated through
 inlining/lowering and final compaction. Prove only the redundant
 vacant/occupied-next check in the annotated operation, not all branches in
@@ -404,7 +493,7 @@ or later promote to runnable `examples/codes/` after success. Add
 `natk-core/tests/doubly_linked_list.rs`, `natk-core/tests/bootstrap_doubly_linked_list.rs`,
 `natk-cli/tests/doubly_linked_list.rs`, `library/std/collections/linked_list.nk`
 only after acceptance of the actual reusable module.
-**Consumes:** all earlier stages including hard proof. No list-specific
+**Consumes:** all earlier stages including completed standalone Slab gate 6A and list-specific hard proof. No list-specific
 compiler special case. Constructor returns Empty with M and fresh membership
 scope; consuming explicit drain traverses owned next chain, extracts payload
 for caller's explicit infallible settlement, frees each node, closes scope and
@@ -457,7 +546,9 @@ returns M. Design does not allow an implicit drop of arbitrary T.
 
 ## Integration ordering and completion
 
-Stages are dependencies, not parallel work on shared code. Within each stage
+Stages are dependencies, not parallel work on shared code. Stage 6A is a
+mandatory executable Slab checkpoint between stages 6 and 7; it does not
+change the independent-node representation of the linked-list target. Within each stage
 Rust RED/GREEN establishes the semantics; native verification must follow
 before calling the stage complete. If a Stage0 feature is prerequisite for
 the native port, track that actual dependency rather than marking the latter

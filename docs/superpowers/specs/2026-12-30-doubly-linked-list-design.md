@@ -12,6 +12,13 @@ as the pre-desugaring acceptance target. Implement the language facilities
 incrementally; both Stage0 (Rust/Chumsky) and the Natk-authored compiler must
 understand the same source and semantics. The previous Slab example is a
 separate data structure and is not the solution to this target.
+User 2026-12-30 21:37 JST requires an independent executable Slab milestone
+between memory specialization and list-specific endpoint proofs (stage 6A).
+Slab uses its own typed initialized prefix/occupied-vacant free chain, explicit
+M-owned region, nonCopy/refusal/settlement and stale-key protection, with
+verified final removal of the redundant vacancy test; no unreachable
+assumption. Its tests must pass on both compilers before stage 7. The list
+remains individually allocated; Slab is not a mandatory node allocator.
 
 Approaches evaluated:
 - A directly allocated per-node owning forward chain with nonowning back IDs:

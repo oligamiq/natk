@@ -20,6 +20,16 @@ justify access, no raw mutable pointer is implied by `mut self`, and no
 annotation proves that the tail link is empty. See the [design](../../docs/superpowers/specs/2026-12-30-doubly-linked-list-design.md)
 and [implementation stages](../../docs/superpowers/plans/2026-12-30-doubly-linked-list.md).
 
+## Intermediate Slab gate (not yet implemented)
+
+Stage 6A of the linked implementation plan is a separate actual Slab
+collection: reserve an uninitialized region, append to its initialized prefix,
+reuse a proven vacant slot, reject stale/foreign keys, preserve input on full
+capacity and explicitly settle/drain. Require the redundant vacancy branch
+to be eliminated in each selected final artifact; do not use unreachable as
+a proof. The future Slab source is added as part of the stage, and remains
+separate from the individually allocated linked list.
+
 ## Final acceptance scenario (not yet implemented)
 
 1. Construct an empty list using explicitly provided memory authority and a
