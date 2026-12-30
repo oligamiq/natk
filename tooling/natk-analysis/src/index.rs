@@ -226,6 +226,7 @@ struct Index<'a> {
     members: HashMap<(usize, &'a str), usize>,
     associated: HashMap<(usize, &'a str), usize>,
     plain_associated: HashMap<(usize, &'a str), usize>,
+    receiver_methods: HashSet<usize>,
     associated_owner: Option<usize>,
     parent: Option<usize>,
 }
@@ -242,6 +243,7 @@ impl<'a> Index<'a> {
             members: HashMap::new(),
             associated: HashMap::new(),
             plain_associated: HashMap::new(),
+            receiver_methods: HashSet::new(),
             associated_owner: None,
             parent: None,
         };
@@ -310,6 +312,12 @@ impl<'a> Index<'a> {
                             f.public,
                         );
                         this.snapshot.associated_symbols.insert(id);
+                        if f.parameters
+                            .first()
+                            .is_some_and(|p| p.value.receiver.is_some())
+                        {
+                            this.receiver_methods.insert(id);
+                        }
                         if let Some(parent) = parent {
                             this.associated.insert((parent, f.name.value), id);
                             if f.type_parameters.is_empty() {
@@ -896,6 +904,24 @@ impl<'a> Index<'a> {
                         } else {
                             self.member_ref(parent, name.value, name.span);
                         }
+                    }
+                } else if let Expr::Member { value, name } = &callee.value {
+                    self.expr(value);
+                    // Only the exact lexical receiver symbol confers
+                    // associated-member identity. Do not guess general
+                    // value receiver types or resolve a shadow by spelling.
+                    if let Expr::Name(n) = value.value
+                        && self
+                            .lookup(n)
+                            .is_some_and(|id| self.snapshot.is_receiver_symbol(id))
+                        && let Some(owner) = self.associated_owner
+                        && let Some(&id) = self.plain_associated.get(&(owner, name.value))
+                        && self.receiver_methods.contains(&id)
+                    {
+                        self.snapshot.references.push(Reference {
+                            span: range(name.span),
+                            symbol: id,
+                        });
                     }
                 } else {
                     self.expr(callee);

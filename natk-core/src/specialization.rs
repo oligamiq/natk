@@ -26,6 +26,7 @@ struct Key<'a> {
 // Internal-only marker for lexical Self, distinct from all source
 // identifiers and ordinary type-parameter substitution keys.
 pub(crate) const ASSOCIATED_SELF: &str = "$impl-self";
+pub(crate) const ASSOCIATED_VALUE_SELF: &str = "$impl-value-self";
 
 #[derive(Clone, Copy)]
 pub(crate) struct AssociatedDecl<'a> {
@@ -36,6 +37,7 @@ pub(crate) struct AssociatedDecl<'a> {
     pub module: usize,
     pub owner_count: usize,
     pub method_count: usize,
+    pub receiver: bool,
 }
 
 struct Context<'a> {
@@ -80,8 +82,8 @@ impl<'a> Context<'a> {
         env: &Substitutions<'a>,
         span: Span,
     ) -> ResultT<&'a str> {
-        if name == ASSOCIATED_SELF {
-            self.self_name(name, span)
+        if name == ASSOCIATED_VALUE_SELF || name == ASSOCIATED_SELF {
+            self.self_name(ASSOCIATED_SELF, span)
         } else {
             Ok(substitute(name, env))
         }
@@ -525,12 +527,19 @@ impl<'a> Context<'a> {
                         callee.value = Expr::Name(concrete);
                     }
                     Expr::Path { namespace, name } => {
+                        let lexical_receiver = *namespace == ASSOCIATED_VALUE_SELF;
                         let receiver_parameter =
                             env.iter().any(|(parameter, _)| *parameter == *namespace);
                         let owner = self.receiver_name(namespace, env, callee.span)?;
                         if let Some((member, owner_args)) =
                             self.associated_member(owner, name.value)
                         {
+                            if lexical_receiver && !member.receiver {
+                                return Err(error(
+                                    callee.span,
+                                    "value receiver requires a declared receiver method",
+                                ));
+                            }
                             if member.method_count != 0 {
                                 // Explicit generic method syntax is distinct from
                                 // ordinary enum constructors of the same name.
@@ -540,7 +549,7 @@ impl<'a> Context<'a> {
                                     }
                                     _ => false,
                                 });
-                                if !variant || receiver_parameter {
+                                if !variant || receiver_parameter || lexical_receiver {
                                     return Err(error(
                                         callee.span,
                                         "generic associated method requires explicit type arguments",
@@ -558,7 +567,7 @@ impl<'a> Context<'a> {
                                     self.associate_instance(member, owner_args, &[], callee.span)?;
                                 callee.value = Expr::Name(selected);
                             }
-                        } else if receiver_parameter {
+                        } else if receiver_parameter || lexical_receiver {
                             return Err(error(
                                 callee.span,
                                 "concrete receiver has no selected ordinary associated member",

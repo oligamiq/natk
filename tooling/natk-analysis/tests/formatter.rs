@@ -277,3 +277,18 @@ fn by_value_receiver_source_formatting_preserves_local_mutability_and_copy() {
     }
     assert_eq!(format(&out, 4, false).as_deref(), Some(out.as_str()));
 }
+
+#[test]
+fn lexical_receiver_dot_formatting_preserves_execution() {
+    let source = "#[copy]struct A{x:u64}impl A{fn get(self)->u64{return self.x;}pub fn relay(self)->u64{return self.get();}}fn main()->u64{let a:A=A{x:42};return A::relay(a);}";
+    let formatted = format(source, 4, false).expect("lexical receiver source formats");
+    let artifact = natk_core::compile(&formatted).unwrap();
+    assert_eq!(
+        natk_core::execute(&artifact, 100_000).unwrap(),
+        natk_core::Value::U64(42)
+    );
+    assert_eq!(
+        format(&formatted, 4, false).as_deref(),
+        Some(formatted.as_str())
+    );
+}

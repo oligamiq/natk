@@ -590,3 +590,27 @@ fn ordinary_explicit_parameter_named_self_is_not_a_receiver() {
         2
     );
 }
+
+#[test]
+fn lexical_receiver_member_navigation_uses_actual_receiver_and_owner() {
+    let source = "#[copy]struct A{x:u64}impl A{fn get(self)->u64{return self.x;}pub fn relay(self)->u64{return self.get();}}fn main()->u64{let a:A=A{x:42};return A::relay(a);}";
+    let snapshot = Snapshot::new(source);
+    assert!(
+        snapshot.diagnostics.is_empty(),
+        "{:?}",
+        snapshot.diagnostics
+    );
+    let decl = source.find("fn get").unwrap() + 3;
+    let use_at = source.find("self.get").unwrap() + 5;
+    assert_eq!(
+        snapshot
+            .symbol_at(use_at)
+            .map(|id| snapshot.symbols[id].name.start),
+        Some(decl)
+    );
+    let shadow = source.replace("return self.get();", "let self:u64=42;return self.get();");
+    let snapshot = Snapshot::new(&shadow);
+    assert!(!snapshot.diagnostics.is_empty());
+    let use_at = shadow.find("self.get").unwrap() + 5;
+    assert!(snapshot.symbol_at(use_at).is_none());
+}

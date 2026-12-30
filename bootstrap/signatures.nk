@@ -28,6 +28,7 @@ use bootstrap::parser::symbol;
 use bootstrap::parser::identity;
 use bootstrap::parser::generic_callee;
 use bootstrap::parser::qualified_callee;
+use bootstrap::parser::lexical_receiver_callee;
 use bootstrap::parser::expression;
 use bootstrap::parser::Parse;
 use bootstrap::parser::ExprNode;
@@ -1176,12 +1177,26 @@ fn declared_callable(s:&Input,symbols:&Block,sym:u64)->Parsed{
     if symbol_field(&symbols,sym,0)==5{return associated_method(&s,st,en);}
     return item(&s,st,en);
 }
+fn associated_head(s:&Input,at:u64,limit:u64,lexical_owner:u64)->Parse{
+    if lexical_owner!=0{
+        match lexical_receiver_callee(&s,at,limit){
+            Parse::Ok(n)=>{return Parse::Ok(n);},
+            Parse::Err(e)=>{},
+        }
+    }
+    return qualified_callee(&s,at,limit);
+}
 fn discover_instances(s:&Input,symbols:&Block,types:&mut Block,t:&mut Block,scan_associated:bool)->SignatureResult{
     let mut owner:u64=0;let mut instances:u64=0;
     while owner<record_count(&t){
         if record_field(&t,owner,0)==1&&record_field(&t,owner,10)==0{
             let scope:u64=record_field(&t,owner,2);
             let caller_args:TypeArguments=arguments_of(&t,owner);
+            let mut lexical_owner:u64=0;
+            if scan_associated&&(record_field(&t,owner,6)&4)!=0{
+                let rp:u64=parameter_at(&t,owner,0);
+                if rp!=missing()&&record_field(&t,rp,10)!=0{lexical_owner=record_field(&t,rp,5);}
+            }
             let mut at:u64=record_field(&t,owner,8);let end:u64=record_field(&t,owner,9);
             while at<end{
                 let token:Token=next(&s,at);let p:Span=token_span(token);
@@ -1235,16 +1250,20 @@ fn discover_instances(s:&Input,symbols:&Block,types:&mut Block,t:&mut Block,scan
                             }
                         },
                         Parse::Err(e)=>{
-                            if scan_associated{match qualified_callee(&s,p.start,end){
+                            if scan_associated{match associated_head(&s,p.start,end,lexical_owner){
                                 Parse::Ok(head)=>{
                                     let following:Token=next(&s,head.end);
                                     if symbol(&s,following)==40{
                                         at=head.end;
-                                        let mut receiver:u64=bound_type_in_env(&s,&types,caller_args.environment,head.left_start,head.left_end);
-                                        let parameter:bool=receiver!=0&&!(word(&s,head.left_start,head.left_end,"Self")&&callable_self_type(&types,caller_args.environment)!=0);
-                                        if receiver==0{receiver=type_lookup(&s,&types,scope,head.left_start,head.left_end);}
+                                        let mut receiver:u64=lexical_owner;let mut parameter:bool=false;
+                                        if head.kind!=11{
+                                            receiver=bound_type_in_env(&s,&types,caller_args.environment,head.left_start,head.left_end);
+                                            parameter=receiver!=0&&!(word(&s,head.left_start,head.left_end,"Self")&&callable_self_type(&types,caller_args.environment)!=0);
+                                            if receiver==0{receiver=type_lookup(&s,&types,scope,head.left_start,head.left_end);}
+                                        }
                                         let sym:u64=find_associated(&s,&symbols,scope,type_declaration_symbol(&types,receiver),head.right_start,head.right_end);
-                                        if parameter&&(sym==missing()||(symbol_field(&symbols,sym,7)&8)!=0){return bad(2,head.start,head.end);}
+                                        if head.kind==11&&(sym==missing()||(symbol_field(&symbols,sym,7)&16)==0){return bad(2,head.start,head.end);}
+                                        if (parameter||head.kind==11)&&(sym==missing()||(symbol_field(&symbols,sym,7)&8)!=0){return bad(2,head.start,head.end);}
                                         if sym!=missing()&&(symbol_field(&symbols,sym,7)&8)==0{
                                             let mut target:u64=missing();
                                             if instance_owner_arity(&types,receiver)==0{target=find_callable(&t,sym);}

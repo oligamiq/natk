@@ -404,3 +404,76 @@ cases and actual source-read parity passed. Receipts `stock-fp.log`,
 three compiler outputs in evidence directory above. D1 bounded explicit
 receiver gate accepted; actual dot syntax remains D2/D3/D4, no Stage2
 completion claim.
+
+## Stage2D2 — Lexical value receiver call sugar
+
+Actual lexical first marked receiver `self.method(args)` resolves an
+ordinary associated receiver method on the exact declared/concrete owner,
+including instantiated generic owner. The Rust linker uses its actual
+nested source binding scope (not textual name alone) and internally marks
+this callee; the original receiver expression is inserted as actual
+first by-value argument exactly once. The specialization registry verifies
+that this selected member actually declared a receiver, checks source
+module privacy, uses the exact existing generic owner instance, and
+lowers through the ordinary direct callable. No new reference, physical
+owner representation, memory allocation or hidden writeback.
+Native recognizes the exact lexical call head for instance discovery,
+selects the original owner declaration and exact owner environment, and
+records the resolved callsite. Ordinary type and emission functions verify
+the actual local declaration source span (including inner shadow rejection),
+mode0 and exact first parameter type, and the real target receiver marker.
+Receiver is typed/emitted first, pending-owner state preserved across
+later arguments, borrowed explicit-argument ordinals restored with their
+correct offset. Protected direct-call facts and closed zero-arg optimizer
+retain their conservative original direct-only entry: no claimed source
+dot-call proof by argument-count approximation. Arbitrary/member/chained
+value receiver typing and generic external demand remain D3/D4,
+respectively. A generic lexical call in D2 is preselected only for the
+marked receiver; the final exact local check disallows shadow dispatch.
+D3 must not turn that source pre-scan into authority for a shadow.
+
+Actual RED PID1688202 exit101 (Rust direct-named-call restriction; Native
+positive status24876450755788, no publication). Rust PID1688682 exit0
+all5. Initial native gate PID1689834 exit101: Rust owner checker correctly
+rejected nested signature lookup after the same owner was lent as an
+earlier typed_span argument (exact type_checker.nk span31482..31487).
+Read expected type before beginning the loan; no checker relaxation.
+Actual native PID1691394 exit0 2/2 lexical tests. Expanded PID1691771
+exit0 12/12 Rust+Native: real lexical generic owner+private same-owner
+method, preserved Copy source value, ordinary zero-explicit-argument
+receiver branch, explicit mutable Cell loan restoration and result42,
+real TestOp private Held self.take() transfer resulting42,
+one worker/resume/settlement, duplicate owner rejection. Negative static
+method through value, wrong arity, shadowed scalar self, double owner
+move all reject; Native no publication. Independent source review
+confirmed exact lexical checks, pending owner, ordinary optimizer
+conservatism and offset ref restoration.
+
+Editor lexical call-navigation RED PID1692627 exit101: no member identity
+despite actual compiler acceptance; formatter already compiles result42.
+Index now links actual resolved marked local receiver and exact impl owner
+to a declared ordinary receiver method only; scalar shadow is not linked.
+Final actual tooling PID1693886 exit0 48/48 (analysis23, formatter17, LSP8).
+Frozen native source 27 units, 1,257,504 B SHA256
+`2895faf3d0932b82440b50fe2be8ef20636959c438abc3c0edc14c6a6b698d81`
+in /mnt/xubuntu-extra/natk-list-stage2d2-lexical-evidence/compiler.nkb.
+Final actual broad PID1694801 exit0 143.34s: 95/95 across sixteen suites
+(one previously passed expensive signature sweep explicitly filtered),
+including original ordinary and Ready call-fold validators, Native local
+ownership state snapshots/moves, associated/impl/privacy and product
+owner regressions. Fresh 3-generation stock proof pending. D3 genuine
+external concrete owner call and D4 generic external demand remain OPEN.
+
+Final exact native stock PID1698102 exit0 118.05s. All three actual
+validated byte-identical 655,372 B compiler core modules SHA256
+`ef53d394a09acabea8c3122a1ef34bbfcc4ccf57339bf37b52997bbe8a17b52a`.
+On same frozen D2 source prior verified D1 seed36.807s, fresh native
+stage2/3 36.853/36.602s. Actual stage3 compiled six Debug/Release
+lexical Copy, generic owner and mutable explicit-loan programs;
+every executable result42. Four lexical negative cases exit1/0B.
+All five Native Flavor regression scripts including341 exhaustive
+differential cases, production lexer optimization and actual
+source-read parity passed. Receipts `broad.log`, `tooling-green.log`,
+`stock-fp.log` and three output modules in evidence directory above;
+initial RED and focused logs in D1 evidence directory. D2 bounded
+lexical actual receiver gate accepted. D3/D4 and Stage2E remain OPEN.

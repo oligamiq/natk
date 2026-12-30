@@ -433,6 +433,9 @@ pub(crate) fn with_linked_root<'src, R>(
                     name,
                     block.parameters.len(),
                     f.type_parameters.len(),
+                    f.parameters
+                        .first()
+                        .is_some_and(|p| p.value.receiver.is_some()),
                 ));
             }
         }
@@ -440,7 +443,7 @@ pub(crate) fn with_linked_root<'src, R>(
     let associated_registry: Vec<_> = associated
         .iter()
         .map(
-            |(idx, owner, member, public, name, owner_count, method_count)| {
+            |(idx, owner, member, public, name, owner_count, method_count, receiver)| {
                 crate::specialization::AssociatedDecl {
                     owner: declarations[*owner].canonical(),
                     member,
@@ -449,6 +452,7 @@ pub(crate) fn with_linked_root<'src, R>(
                     module: *idx,
                     owner_count: *owner_count,
                     method_count: *method_count,
+                    receiver: *receiver,
                 }
             },
         )
@@ -463,6 +467,7 @@ pub(crate) fn with_linked_root<'src, R>(
             errors: std::cell::RefCell::new(Vec::new()),
             type_parameters: std::cell::RefCell::new(HashSet::new()),
             associated_owner: std::cell::Cell::new(None),
+            associated_receiver: std::cell::Cell::new(false),
             path: if idx == 0 {
                 "<entry>"
             } else {
@@ -511,9 +516,9 @@ pub(crate) fn with_linked_root<'src, R>(
                     for method in &mut block.methods {
                         let f = &mut method.value;
                         f.source_module = Some(idx);
-                        let (_, _, _, _, name, _, _) = associated
+                        let (_, _, _, _, name, _, _, _) = associated
                             .iter()
-                            .find(|(m, t, n, _, _, _, _)| {
+                            .find(|(m, t, n, _, _, _, _, _)| {
                                 *m == idx && *t == owner && *n == f.name.value
                             })
                             .expect("validated associated declaration");
@@ -593,6 +598,7 @@ struct Resolver<'a, 'src> {
     errors: std::cell::RefCell<Vec<Diagnostic>>,
     type_parameters: std::cell::RefCell<HashSet<&'src str>>,
     associated_owner: std::cell::Cell<Option<&'a str>>,
+    associated_receiver: std::cell::Cell<bool>,
     path: &'src str,
 }
 impl<'a, 'src: 'a> Resolver<'a, 'src> {
@@ -666,6 +672,12 @@ impl<'a, 'src: 'a> Resolver<'a, 'src> {
         }
     }
     fn function_body(&self, f: &mut Function<'a>) {
+        self.associated_receiver.set(
+            self.associated_owner.get().is_some()
+                && f.parameters
+                    .first()
+                    .is_some_and(|p| p.value.receiver.is_some()),
+        );
         let mut scope = vec![HashSet::new()];
         for p in &mut f.parameters {
             self.ty(&mut p.value.ty);
@@ -675,6 +687,7 @@ impl<'a, 'src: 'a> Resolver<'a, 'src> {
             self.ty(t);
         }
         self.block(&mut f.body, &mut scope);
+        self.associated_receiver.set(false);
     }
     fn ty(&self, t: &mut Spanned<Type<'a>>) {
         match &mut t.value {
@@ -864,7 +877,21 @@ impl<'a, 'src: 'a> Resolver<'a, 'src> {
                 self.expr(&mut rhs.value, scope);
             }
             Expr::Call { callee, arguments } => {
-                if let Expr::Name(n) = &mut callee.value {
+                // This slice expands only the actual lexical receiver. A local
+                // shadow or ordinary parameter with the same name is not it.
+                // The original self expression becomes the first actual
+                // argument; no hidden loan, copy or second evaluation.
+                if self.associated_receiver.get()
+                    && !scope.iter().skip(1).any(|names| names.contains("self"))
+                    && let Expr::Member { value, name } = &callee.value
+                    && matches!(value.value, Expr::Name("self"))
+                {
+                    arguments.insert(0, (**value).clone());
+                    callee.value = Expr::Path {
+                        namespace: crate::specialization::ASSOCIATED_VALUE_SELF,
+                        name: name.clone(),
+                    };
+                } else if let Expr::Name(n) = &mut callee.value {
                     if !scope.iter().rev().any(|s| s.contains(n)) {
                         if let Some(f) = self.lookup(n, Kind::Function) {
                             *n = f;
