@@ -161,3 +161,19 @@ fn distinguishes_actual_type_angles_from_comparisons_and_shift() {
     assert!(out.contains("a < b > (c)"), "{out}");
     assert_eq!(format(&out, 4, false).as_deref(), Some(out.as_str()));
 }
+
+#[test]
+fn tuple_formatting_preserves_real_wasm_execution() {
+    use natk_core::{Value, compile, execute};
+    let source = "fn pair()->(u64,bool){return (42,true);}fn main()->u64{let (x,flag)=pair();if flag{return x;}return 0;}";
+    let output = format(source, 4, false).expect("tuple source must format");
+    assert!(output.contains("(42, true)"), "{output}");
+    assert!(output.contains("let (x, flag) = pair();"), "{output}");
+    for s in [source, output.as_str()] {
+        assert_eq!(
+            execute(&compile(s).unwrap(), 100_000).unwrap(),
+            Value::U64(42)
+        );
+    }
+    assert_eq!(format(&output, 4, false).as_deref(), Some(output.as_str()));
+}

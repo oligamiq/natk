@@ -187,6 +187,12 @@ impl Visit for Statement<'_> {
             Self::Let {
                 name, ty, value, ..
             } => visit_fields!(name, ty, value; ctx),
+            Self::LetTuple {
+                bindings,
+                ty,
+                value,
+                ..
+            } => visit_fields!(bindings, ty, value; ctx),
             Self::Assign { target, value } => visit_fields!(target, value; ctx),
             Self::While { condition, body } => visit_fields!(condition, body; ctx),
             Self::If {
@@ -213,6 +219,7 @@ impl Visit for Expr<'_> {
                 visit_fields!(callee, arguments; ctx)
             }
             Self::Try(v) | Self::Group(v) => v.visit(ctx),
+            Self::Tuple(items) => items.visit(ctx),
             Self::Unary { operand, .. } => operand.visit(ctx),
             Self::Binary { lhs, rhs, .. } => visit_fields!(lhs, rhs; ctx),
             Self::Call { callee, arguments } => visit_fields!(callee, arguments; ctx),

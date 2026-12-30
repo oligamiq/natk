@@ -182,6 +182,9 @@ jobs:
           set -euo pipefail
           bash ci/build-browser-compiler.sh "$RUNNER_TEMP/source-snapshot" "$RUNNER_TEMP/natk-cli-target/release/natk" \
             "$RUNNER_TEMP/natk-core-target/release/examples/run" "$RUNNER_TEMP/browser-evidence"
+          for test in test_native_flavor test_native_flavor_optimization test_native_flavor_guard test_native_flavor_lexer; do
+            node "tools/$test.mjs" "$RUNNER_TEMP/browser-evidence/stage3.wasm"
+          done
           mkdir -p target/playground-ci-dist
           python3 playground/package.py --compiler "$RUNNER_TEMP/browser-evidence/stage1.wasm" \
             --verified-evidence "$RUNNER_TEMP/browser-evidence" --dist "$RUNNER_TEMP/browser-dist" \
