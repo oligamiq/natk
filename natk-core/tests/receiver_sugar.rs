@@ -198,5 +198,47 @@ fn unused_generic_receiver_shadow_is_not_eagerly_materialized() {
     let a = natk_core::compile(cases::TYPED_UNUSED_GENERIC_SHADOW).unwrap();
     assert_eq!(natk_core::execute(&a, 100_000).unwrap(), Value::U64(42));
     let used=cases::TYPED_UNUSED_GENERIC_SHADOW.replace("fn main()->u64{return 42;}","fn call<P>(v:P)->u64{return P::unused(v);}fn main()->u64{let a:A<u64> = A{x:0};return call<A<u64>>(a);}");
-    assert!(natk_core::compile(&used).is_err());
+    let a = natk_core::compile(&used).unwrap();
+    assert_eq!(natk_core::execute(&a, 100_000).unwrap(), Value::U64(42));
+}
+
+#[test]
+fn genuine_generic_receiver_demand() {
+    for source in [
+        cases::DEMAND_CHAIN,
+        cases::DEMAND_DISTINCT,
+        cases::DEMAND_BOUNDARIES,
+        cases::DEMAND_OPAQUE,
+        cases::DEMAND_GENERIC_SHADOW,
+    ] {
+        for profile in [BuildProfile::Debug, BuildProfile::Release] {
+            let a = natk_core::compile_with_modules_and_profile(source, &[], profile)
+                .unwrap_or_else(|e| panic!("{source}: {e:?}"));
+            natk_core::verify_memoryless(a.wasm()).unwrap();
+            assert_eq!(natk_core::execute(&a, 100_000).unwrap(), Value::U64(42));
+        }
+    }
+    let modules = [natk_core::SourceModule {
+        path: "model",
+        source: cases::DEMAND_MODULE,
+    }];
+    let a = natk_core::compile_with_modules(cases::DEMAND_MODULE_ROOT, &modules).unwrap();
+    assert_eq!(natk_core::execute(&a, 100_000).unwrap(), Value::U64(42));
+    let bad = cases::DEMAND_MODULE_ROOT.replace("a.read()", "a.hidden()");
+    assert!(natk_core::compile_with_modules(&bad, &modules).is_err());
+}
+
+#[test]
+fn generic_receiver_demand_in_actual_codrive_helper() {
+    let source = format!(
+        "{}{}{}",
+        owner_cases::REAL_OWNER_COMMON,
+        "#[copy]struct Box<T>{hidden:T}impl<U> Box<U>{pub fn get(self)->U{return self.hidden;}}fn weight(v:u64)->u64{let b:Box<u64> = Box{hidden:v};return b.get();}",
+        owner_cases::REAL_OWNER_ROOT.replace("return stamp+", "return weight(stamp)+"),
+    );
+    let modules = owner_cases::owner_registry();
+    let a = natk_core::compile_with_modules_and_profile(&source, &modules, BuildProfile::Release).unwrap();
+    let (v, r) = natk_core::execute_with_codrive_report(&a, 2_000_000).unwrap();
+    assert_eq!(v, Value::U64(42));
+    assert_eq!((r.workers_started, r.resumes, r.settled), (1, 1, 1));
 }

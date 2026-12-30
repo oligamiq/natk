@@ -172,3 +172,70 @@ impl<U> A<U>{pub fn unused(self)->u64{let self:B=B{x:42};return self.get();}}
 impl B{pub fn get(self)->u64{return self.x;}}
 fn main()->u64{return 42;}
 "#;
+pub const DEMAND_CHAIN: &str = r#"
+#[copy]struct Box<T>{hidden:T}
+impl<U> Box<U>{
+ pub fn make(x:U)->Self{return Self{hidden:x};}
+ pub fn replace(mut self,value:U)->Self{self.hidden=value;return self;}
+ pub fn get(self)->U{return self.hidden;}
+}
+fn build<V,P>(x:V)->P{return P::make(x);}
+fn main()->u64{let a:Box<u64> = build<u64,Box<u64>>(0);return a.replace(42).get();}
+"#;
+pub const DEMAND_DISTINCT: &str = r#"
+#[copy]struct Box<T>{hidden:T}
+impl<U> Box<U>{pub fn make(x:U)->Self{return Self{hidden:x};}pub fn get(self)->U{return self.hidden;}fn unused(self)->u64{return self.hidden;}}
+fn build<V,P>(x:V)->P{return P::make(x);}
+fn main()->u64{let a:Box<u64> = build<u64,Box<u64>>(42);let b:Box<bool> = build<bool,Box<bool>>(true);if b.get(){return a.get();}return 0;}
+"#;
+pub const DEMAND_BOUNDARIES: &str = r#"
+#[copy]struct Box<T>{hidden:T}
+impl<U> Box<U>{
+ pub fn make(x:U)->Self{return Self{hidden:x};}
+ pub fn assign(self)->U{return self.hidden;}
+ pub fn cond(self)->U{return self.hidden;}
+ pub fn repeat(self)->U{return self.hidden;}
+ pub fn yield_value(self)->U{return self.hidden;}
+ pub fn early(self)->U{return self.hidden;}
+ pub fn arg(self)->U{return self.hidden;}
+ pub fn end(self)->U{return self.hidden;}
+}
+fn build<V,P>(x:V)->P{return P::make(x);}
+enum Choice{Yes,No}
+fn identity(x:u64)->u64{return x;}
+fn run(b:Box<bool>,v:Box<u64>,choice:Choice)->u64{
+ let mut x:u64=0;x=v.assign();
+ if b.cond(){x=x+1;}
+ while b.repeat(){break;}
+ let n:u64=match choice{Choice::Yes=>v.yield_value(),Choice::No=>return v.early(),};
+ return identity(v.arg())+v.end()+x+n;
+}
+fn main()->u64{let b:Box<bool> = build<bool,Box<bool>>(true);let v:Box<u64> = build<u64,Box<u64>>(10);return run(b,v,Choice::Yes)+1;}
+"#;
+pub const DEMAND_OPAQUE: &str = r#"
+resource R<T>;
+impl<U> R<U>{pub fn transfer(self)->Self{return self;}}
+fn forward(x:R<u64>)->R<u64>{return x.transfer();}
+fn main()->u64{return 42;}
+"#;
+pub const DEMAND_MODULE: &str = r#"
+#[copy]pub struct Box<T>{hidden:T}
+impl<U> Box<U>{
+ pub fn make(x:U)->Self{return Self{hidden:x};}
+ fn hidden(self)->U{return self.hidden;}
+ pub fn read(self)->U{return self.hidden();}
+}
+"#;
+pub const DEMAND_MODULE_ROOT: &str = r#"
+use model::Box;
+fn build<V,P>(x:V)->P{return P::make(x);}
+fn main()->u64{let a:Box<u64> = build<u64,Box<u64>>(42);return a.read();}
+"#;
+pub const DEMAND_GENERIC_SHADOW: &str = r#"
+#[copy]struct A<T>{x:T}
+#[copy]struct B<T>{x:T}
+impl<U>A<U>{pub fn relay(self,v:U)->U{let self:B<U> = B{x:v};return self.get();}}
+impl<U>B<U>{pub fn get(self)->U{return self.x;}}
+fn call<V,P>(v:P,x:V)->V{return P::relay(v,x);}
+fn main()->u64{let a:A<u64> = A{x:0};return call<u64,A<u64>>(a,42);}
+"#;

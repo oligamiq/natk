@@ -27,7 +27,6 @@ struct Key<'a> {
 // identifiers and ordinary type-parameter substitution keys.
 pub(crate) const ASSOCIATED_SELF: &str = "$impl-self";
 pub(crate) const ASSOCIATED_VALUE_SELF: &str = "$impl-value-self";
-pub(crate) const ASSOCIATED_SHADOW_SELF: &str = "$impl-shadow-self";
 
 #[derive(Clone, Copy)]
 pub(crate) struct AssociatedDecl<'a> {
@@ -50,6 +49,7 @@ struct Context<'a> {
     associated: &'a [AssociatedDecl<'a>],
     active_module: usize,
     active_owner: Option<&'a str>,
+    has_receiver_calls: bool,
 }
 type Substitutions<'a> = [(&'a str, &'a str)];
 
@@ -483,6 +483,9 @@ impl<'a> Context<'a> {
     fn expr(&mut self, e: &mut Spanned<Expr<'a>>, env: &Substitutions<'a>) -> ResultT<()> {
         match &mut e.value {
             Expr::Call { callee, arguments } => {
+                if matches!(callee.value, Expr::Member { .. }) {
+                    self.has_receiver_calls = true;
+                }
                 match &mut callee.value {
                     Expr::GenericApply {
                         callee: original,
@@ -528,12 +531,6 @@ impl<'a> Context<'a> {
                         callee.value = Expr::Name(concrete);
                     }
                     Expr::Path { namespace, name } => {
-                        if *namespace == ASSOCIATED_SHADOW_SELF {
-                            return Err(error(
-                                callee.span,
-                                "shadowed generic receiver requires typed demand discovery",
-                            ));
-                        }
                         let lexical_receiver = *namespace == ASSOCIATED_VALUE_SELF;
                         let receiver_parameter =
                             env.iter().any(|(parameter, _)| *parameter == *namespace);
@@ -818,6 +815,7 @@ pub(crate) fn with_associated_functions<R>(
         associated,
         active_module: 0,
         active_owner: None,
+        has_receiver_calls: false,
     };
     let mut concrete = Module {
         items: Vec::with_capacity(module.items.len()),
@@ -840,104 +838,137 @@ pub(crate) fn with_associated_functions<R>(
         concrete.items.push(item);
     }
     let mut cursor = 0;
-    while cursor < ctx.keys.len() {
-        let key = ctx.keys[cursor].clone();
-        let mut item = module.items[key.template].clone();
-        let (template_name, parameters) = template_info(&item.value)
-            .ok_or_else(|| error(item.span, "invalid template registry"))?;
-        let env: Vec<_> = parameters
-            .iter()
-            .zip(key.arguments.iter().copied())
-            .map(|(p, t)| (p.value, t))
-            .collect();
-        let name = names[cursor]
-            .get()
-            .ok_or_else(|| error(item.span, "missing instance name"))?
-            .as_str();
-        match &mut item.value {
-            Item::Function(f) => {
-                f.name.value = name;
-                f.type_parameters.clear();
+    let mut tuple_cursor = 0;
+    let can_demand = associated
+        .iter()
+        .any(|m| m.receiver && m.owner_count > 0 && m.method_count == 0);
+    loop {
+        while cursor < ctx.keys.len() {
+            let key = ctx.keys[cursor].clone();
+            let mut item = module.items[key.template].clone();
+            let (template_name, parameters) = template_info(&item.value)
+                .ok_or_else(|| error(item.span, "invalid template registry"))?;
+            let env: Vec<_> = parameters
+                .iter()
+                .zip(key.arguments.iter().copied())
+                .map(|(p, t)| (p.value, t))
+                .collect();
+            let name = names[cursor]
+                .get()
+                .ok_or_else(|| error(item.span, "missing instance name"))?
+                .as_str();
+            match &mut item.value {
+                Item::Function(f) => {
+                    f.name.value = name;
+                    f.type_parameters.clear();
+                }
+                Item::Struct(st) => {
+                    st.generic_origin = Some(st.name.value);
+                    st.name.value = name;
+                    st.type_parameters.clear();
+                }
+                Item::Enum(e) => {
+                    e.generic_origin = Some(e.name.value);
+                    e.name.value = name;
+                    e.type_parameters.clear();
+                }
+                Item::Resource(r) => {
+                    // Exact concrete opaque key, independent of its argument's
+                    // unfinished payload layout. No allocation or constructor.
+                    r.name.value = name;
+                    r.type_parameters.clear();
+                }
+                _ => return Err(error(item.span, "invalid template registry")),
             }
-            Item::Struct(st) => {
-                st.generic_origin = Some(st.name.value);
-                st.name.value = name;
-                st.type_parameters.clear();
-            }
-            Item::Enum(e) => {
-                e.generic_origin = Some(e.name.value);
-                e.name.value = name;
-                e.type_parameters.clear();
-            }
-            Item::Resource(r) => {
-                // Exact concrete opaque key, independent of its argument's
-                // unfinished payload layout. No allocation or constructor.
-                r.name.value = name;
-                r.type_parameters.clear();
-            }
-            _ => return Err(error(item.span, "invalid template registry")),
+            ctx.enter_source(
+                Some(template_name),
+                source_modules,
+                &key.arguments,
+                item.span,
+            )?;
+            ctx.declaration(&mut item.value, &env)?;
+            concrete.items.push(item);
+            cursor += 1;
         }
-        ctx.enter_source(
-            Some(template_name),
-            source_modules,
-            &key.arguments,
-            item.span,
-        )?;
-        ctx.declaration(&mut item.value, &env)?;
-        concrete.items.push(item);
-        cursor += 1;
-    }
-    const FIELDS: [&str; 16] = [
-        "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15",
-    ];
-    for (i, (elements, span)) in ctx.tuples.iter().enumerate() {
-        let name = tuple_names[i]
-            .get()
-            .ok_or_else(|| error(*span, "missing tuple shape"))?
-            .as_str();
-        let fields = elements
-            .iter()
-            .enumerate()
-            .map(|(i, ty)| Spanned {
-                span: *span,
-                value: Field {
-                    public: false,
-                    name: Spanned {
-                        span: *span,
-                        value: FIELDS[i],
-                    },
-                    ty: Spanned {
-                        span: *span,
-                        value: Type::Named(ty),
-                    },
-                },
-            })
-            .collect();
-        concrete.items.push(Spanned {
-            span: *span,
-            value: Item::Struct(StructDecl {
-                source_module: None,
-                public: false,
-                attributes: vec![Spanned {
+        const FIELDS: [&str; 16] = [
+            "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15",
+        ];
+        for (i, (elements, span)) in ctx.tuples.iter().enumerate().skip(tuple_cursor) {
+            let name = tuple_names[i]
+                .get()
+                .ok_or_else(|| error(*span, "missing tuple shape"))?
+                .as_str();
+            let fields = elements
+                .iter()
+                .enumerate()
+                .map(|(i, ty)| Spanned {
                     span: *span,
-                    value: Attribute {
+                    value: Field {
+                        public: false,
                         name: Spanned {
                             span: *span,
-                            value: "copy",
+                            value: FIELDS[i],
                         },
-                        arguments: vec![],
+                        ty: Spanned {
+                            span: *span,
+                            value: Type::Named(ty),
+                        },
                     },
-                }],
-                name: Spanned {
-                    span: *span,
-                    value: name,
-                },
-                type_parameters: vec![],
-                generic_origin: None,
-                tuple_layout: true,
-                fields,
-            }),
-        });
+                })
+                .collect();
+            concrete.items.push(Spanned {
+                span: *span,
+                value: Item::Struct(StructDecl {
+                    source_module: None,
+                    public: false,
+                    attributes: vec![Spanned {
+                        span: *span,
+                        value: Attribute {
+                            name: Spanned {
+                                span: *span,
+                                value: "copy",
+                            },
+                            arguments: vec![],
+                        },
+                    }],
+                    name: Spanned {
+                        span: *span,
+                        value: name,
+                    },
+                    type_parameters: vec![],
+                    generic_origin: None,
+                    tuple_layout: true,
+                    fields,
+                }),
+            });
+        }
+        tuple_cursor = ctx.tuples.len();
+        if !can_demand || !ctx.has_receiver_calls {
+            break;
+        }
+        let Some(demand) =
+            crate::compiler::probe_receiver_demand(&concrete).map_err(|e| vec![e])?
+        else {
+            break;
+        };
+        let Some((member, owner_args)) = ctx.associated_member(demand.owner, demand.member) else {
+            return Err(error(demand.span, "no accessible concrete receiver method"));
+        };
+        if !member.receiver
+            || member.owner_count == 0
+            || member.method_count != 0
+            || (!member.public && demand.module != Some(member.module))
+        {
+            return Err(error(demand.span, "no accessible concrete receiver method"));
+        }
+        let before = ctx.keys.len();
+        ctx.associate_instance(member, owner_args, &[], demand.span)?;
+        if ctx.keys.len() == before {
+            return Err(error(
+                demand.span,
+                "receiver demand already materialized without a concrete signature",
+            ));
+        }
     }
     run(&concrete)
 }

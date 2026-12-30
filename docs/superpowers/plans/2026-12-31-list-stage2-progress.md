@@ -582,3 +582,107 @@ Exact proof receipts `stock-fp.log`, `broad.log`, `tooling.log`,
 backing receipt in evidence directory above. D3 bounded typed receiver
 on EXTANT concrete callable gate accepted. D4 genuinely missing
 generic-owner receiver typed demand and Stage2E remain OPEN.
+
+## Stage2D4 — genuinely missing concrete generic-owner method demand
+
+A plain by-value Member call on a lexically and nominally typed receiver
+can now request the one missing concrete owner/method specialization,
+without requiring a prior explicit static call. Rust records structured
+owner identity/name/source scope/span directly from its real typed Body
+checker; specialization drains only newly requested exact keys and tuple
+layouts, repeats actual checking until no demand remains, then the ordinary
+compiler checks all concrete bodies and emits the artifact. It never
+invents a dummy callable or return type, and does not inspect diagnostic
+message strings. Existing exact lexical-self normalization remains a
+source-checked lowering; shadowed self uses its actual lexical receiver
+type rather than the impl owner.
+
+Native replaces raw lexical-self source scanning with structured
+CheckResult demand code97, actual concrete layout ID and exact callee
+span. The original declaration/module visibility and receiver marker
+are rechecked when the actual signature registry appends one concrete
+method; explicit static/generic dependencies close normally with the
+same cumulative 256-instance limit. Real provisional function body
+checking uses caller-owned local/ownership/code/proof scratch and
+physical function-return semantics, Debug/no optimizations. This
+traversal is not acceptance or artifact proof, and all scratch is
+cleared on each result and closed before final compilation. Driver only
+allocates optional scratch if actual generic-owner ordinary receiver
+declarations exist; stock compiler has no such declarations. Signature
+preparation-only API without that authority fails closed (109) when
+the new traversal is required. Actual compile_bundle reuses supplied
+scratch; final registry sealing/host/Flavor/ownership/artifact validation
+still runs independently.
+
+Focused genuine RED PID1721583 exit101: previously missing
+Box<u64>.replace(42).get() concrete method signature, no preload.
+Rust 13/13 actual PID1723241. Native interim chain/distinct pass but
+complex fixture with terminal nominal match arm and subsequent nested
+receiver argument/return failed. Temporary diagnostic PID1729636
+identified probe physical-return disabled (code101 at let-match),
+not missing language semantics or a genuine final compile proof. Fixed
+the provisional pass to real standalone function physical-return
+policy; PID1731512 exit0 across chain/distinct/boundary/opaque/shadow
+Debug/Release and source-private module cases. The invalid unused
+generic method in the bool owner fixture proves no eager blanket
+specialization. Separate reviewer confirmed exact identity, cumulative
+budget and unconditional scratch cleanup. Remaining known boundary:
+non-demand errors from specialized provisional async/graph/IO routes
+are deferred to the real compiler, so no success claim for unsupported
+specialized route demand discovery; actual ordinary helper closure
+is tested independently. No generic-method argument inference or
+new Memory-bound/region/@ semantics is claimed.
+
+Exact frozen native source bundle 27 source units, 1,273,663 B,
+SHA256 `8cba19cc3a642175098a32552e6668b356de2c7a61d5d333e2001ce94efdbe25`.
+Stock 3gen PID1732490 exit0 119.97s: old D3 seed37.154s, new
+stage2/3 37.419/37.344s; three actual validated byte-identical 662,389 B
+core compiler modules SHA256
+`150fec41647c8a8f0b21024963484994f82009219a65b16ddc69099a0b39d996`.
+Twelve actual stage3 Debug/Release compiled program executables all
+return42; four actual negatives (foreign private method, duplicate
+opaque transfer, wrong argument, static-only receiver) exit1/0B.
+All five production Native Flavor scripts including341 differential
+runtime cases and actual source read parity passed.
+Receipts `/mnt/xubuntu-extra/natk-list-stage2d4-demand-evidence/stock.log`
+and earlier focused logs in D3 evidence directory.
+
+Broad actual PID1736383 exit0 221.06s: 26 core suites144/144,
+tooling analysis/formatter/LSP protocol50/50; one previously costly
+`actual_bootstrap_backing_signatures_and_host_indices` explicitly
+filtered. Both Rust and Native generic-owner demand in an actual
+ordinary CoDrive helper execute42 and worker/resume/settle each1.
+No generic materialization guessed from method spelling.
+
+Independent review also found actual existing Rust Pending liveness
+incorrectly treating a call receiver Member name as a field name.
+RED PID1743094 wrong runtime23 instead of42, not a parse diagnostic.
+The correction captures the actual receiver expression, preserving
+ordinary field-selective liveness and field-projected receiver lane
+narrowing; no eager whole-parent capture. Actual gate PID1743295
+exit0 54.25s, seven suites53/53 (async fields/owner/proofs/input,
+Rust+Native receiver), exact two saved/restored Copy lanes for both
+method names including a field-name collision. Additional actual
+missing generic receiver directly after Rust Pending (and explicitly
+materialized control) executes42 with one suspension/resume and two
+saved/restored lanes; projected Copy receiver captures only its
+two-lane field, not its unrelated parent's third lane. Final
+async_inline_fields PID1745568 exit0 9/9.
+
+Native direct Pending with aggregate continuation remains an existing
+backend restriction, not a claimed D4 parity success: actual current
+stage3 generic demand case and simple non-generic direct static control
+both fail code301 with zero bytes (PID1745756); prior official D3 seed
+same non-generic static control also exact code301/status18141941957933
+and zero bytes (PID1745890). Native ordinary/CoDrive helper uses verified
+actual D4 semantics. No fake code or substitute runtime path accepted.
+Receipts in evidence directory `broad.log`, `pending-liveness-red.log`,
+`pending-liveness-green.log`, `direct-pending-boundary.log`,
+`final-liveness.log`, and actual direct-pending source/Wasmtime stderr
+files. D4 scoped receiver demand gate passed; Stage2E typed field selector
+infrastructure remains OPEN. Stage4 real InitSlot consumer will be
+needed for actual `slot.init_field(.value,value)` syntax execution.
+
+Final post-Rust-liveness tooling rebuild PID1746137 exit0 29.42s,
+analysis24/formatter18/protocol8 =50/50; exact Native source remained
+unchanged after frozen stock proof.

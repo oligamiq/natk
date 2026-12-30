@@ -697,6 +697,14 @@ fn literal_u64(raw: &str, span: Span) -> CResult<u64> {
     Ok(result)
 }
 
+// A provisional type check records an actual typed missing receiver;
+// no inferred result, placeholder callable or error-message decoding.
+pub(crate) struct ReceiverDemand<'src> {
+    pub owner: &'src str,
+    pub member: &'src str,
+    pub module: Option<usize>,
+    pub span: Span,
+}
 #[derive(Debug, Clone)]
 struct ReceiverSignature {
     member: String,
@@ -839,6 +847,7 @@ impl TerminalValue {
 }
 struct Body<'src, 'sig> {
     source_module: Option<usize>,
+    receiver_demand: Option<&'sig std::cell::RefCell<Option<ReceiverDemand<'src>>>>,
     profile: BuildProfile,
     signatures: &'sig HashMap<&'src str, Signature>,
     flavor_rules: Option<&'sig HashMap<u32, flavor::StableRead>>,
@@ -891,6 +900,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
     ) -> Self {
         Self {
             source_module,
+            receiver_demand: None,
             profile: BuildProfile::Release,
             signatures,
             flavor_rules: None,
@@ -1122,6 +1132,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
             let (actual, tag, payload) = self.match_variant(&pattern, input)?;
             require_type(pattern.variant.span, actual, input)?;
             let mut probe = Body::new(self.signatures, self.enums, self.result, self.source_module);
+            probe.receiver_demand = self.receiver_demand;
             probe.scopes = self.scopes.clone();
             probe.scopes.push(HashMap::new());
             for (name, field, _) in self.pattern_bindings(&pattern, input, tag, payload)? {
@@ -1631,6 +1642,26 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 })
             });
             let Some(selected) = matches.next() else {
+                if let Some(demand) = self.receiver_demand {
+                    let id = match owner {
+                        ScalarType::Resource(id)
+                        | ScalarType::Enum(id)
+                        | ScalarType::EnumWide { id, .. }
+                        | ScalarType::Product { id, .. } => Some(id),
+                        _ => None,
+                    };
+                    if let Some(def) = id.and_then(|id| self.enums.get(id as usize)) {
+                        let mut pending = demand.borrow_mut();
+                        if pending.is_none() {
+                            *pending = Some(ReceiverDemand {
+                                owner: def.name,
+                                member: name.value,
+                                module: self.source_module,
+                                span: name.span,
+                            });
+                        }
+                    }
+                }
                 return fail(name.span, "no accessible concrete receiver method");
             };
             if matches.next().is_some() {
@@ -3797,10 +3828,36 @@ fn check_function_body<'src, 'sig>(
         Option<&'sig HashMap<u32, flavor::StableRead>>,
     ),
 ) -> CResult<Body<'src, 'sig>> {
+    check_function_body_with_demand(
+        function,
+        signatures,
+        enums,
+        ready_functions,
+        allow_closed_sync_calls,
+        fold_nominal_matches,
+        options,
+        None,
+    )
+}
+fn check_function_body_with_demand<'src, 'sig>(
+    function: &Function<'src>,
+    signatures: &'sig HashMap<&'src str, Signature>,
+    enums: &'sig [EnumDef<'src>],
+    ready_functions: &'sig HashMap<&'src str, &'sig Function<'src>>,
+    allow_closed_sync_calls: bool,
+    fold_nominal_matches: bool,
+    options: (
+        bool,
+        BuildProfile,
+        Option<&'sig HashMap<u32, flavor::StableRead>>,
+    ),
+    receiver_demand: Option<&'sig std::cell::RefCell<Option<ReceiverDemand<'src>>>>,
+) -> CResult<Body<'src, 'sig>> {
     let (semantic_report, profile, flavor_rules) = options;
     let sig = &signatures[function.name.value];
     let mut body = Body::new(signatures, enums, Some(sig.result), function.source_module);
     body.flavor_rules = flavor_rules;
+    body.receiver_demand = receiver_demand;
     body.semantic_operations = semantic_report.then(Vec::new);
     body.profile = profile;
     body.folded_scalars = Some(HashMap::new());
@@ -4233,14 +4290,15 @@ fn collect_nominal_layouts<'src>(module: &crate::Module<'src>) -> CResult<Vec<En
     }
     Ok(enums)
 }
-fn ordinary_signature<'src>(
-    f: &Function<'src>,
-    enums: &[EnumDef<'src>],
+fn typed_signature_shape(
+    parameters: &[Spanned<crate::Parameter<'_>>],
+    result: Option<&Spanned<Type<'_>>>,
+    enums: &[EnumDef<'_>],
     index: u32,
 ) -> CResult<Signature> {
     let mut refs = Vec::new();
-    let mut parameters = Vec::new();
-    for p in &f.parameters {
+    let mut types = Vec::new();
+    for p in parameters {
         let (ty, mode) = match &p.value.ty.value {
             Type::Reference { mutable, inner } => (scalar(inner, enums)?, Some(*mutable)),
             _ => (scalar(&p.value.ty, enums)?, None),
@@ -4255,21 +4313,36 @@ fn ordinary_signature<'src>(
             );
         }
         refs.push(mode);
-        parameters.push(ty);
+        types.push(ty);
     }
-    let result = f
-        .result
-        .as_ref()
+    let result = result
         .map(|t| scalar(t, enums))
         .transpose()?
         .unwrap_or(ScalarType::Unit);
-    let receiver = match (
+    Ok(Signature {
+        index,
+        is_async: false,
+        parameters: types,
+        refs,
+        result,
+        flavor: None,
+        receiver: None,
+    })
+}
+fn ordinary_signature<'src>(
+    f: &Function<'src>,
+    enums: &[EnumDef<'src>],
+    index: u32,
+) -> CResult<Signature> {
+    let mut sig = typed_signature_shape(&f.parameters, f.result.as_ref(), enums, index)?;
+    sig.is_async = f.is_async;
+    sig.receiver = match (
         f.associated_member,
         f.parameters.first(),
-        parameters.first(),
+        sig.parameters.first(),
     ) {
         (Some((member, 0)), Some(parameter), Some(&owner))
-            if parameter.value.receiver.is_some() && refs.first() == Some(&None) =>
+            if parameter.value.receiver.is_some() && sig.refs.first() == Some(&None) =>
         {
             Some(ReceiverSignature {
                 member: member.to_owned(),
@@ -4280,17 +4353,58 @@ fn ordinary_signature<'src>(
         }
         _ => None,
     };
-    Ok(Signature {
-        index,
-        is_async: f.is_async,
-        parameters,
-        refs,
-        result,
-        flavor: None,
-        receiver,
-    })
+    Ok(sig)
 }
 
+// Only called by specialization while original templates and concrete
+// canonical identities are still available. A failed provisional body is
+// never accepted by this pass: final real compile/diagnostics run normally.
+pub(crate) fn probe_receiver_demand<'src>(
+    module: &crate::Module<'src>,
+) -> CResult<Option<ReceiverDemand<'src>>> {
+    let enums = collect_nominal_layouts(module)?;
+    let mut signatures = HashMap::new();
+    let mut functions = HashMap::new();
+    for item in &module.items {
+        match &item.value {
+            Item::Function(f) => {
+                let sig = ordinary_signature(f, &enums, signatures.len() as u32)?;
+                signatures.insert(f.name.value, sig);
+                functions.insert(f.name.value, f);
+            }
+            Item::Host(h) => {
+                let mut sig = typed_signature_shape(
+                    &h.parameters,
+                    h.result.as_ref(),
+                    &enums,
+                    signatures.len() as u32,
+                )?;
+                sig.is_async = h.is_async;
+                signatures.insert(h.name.value, sig);
+            }
+            _ => {}
+        }
+    }
+    let collector = std::cell::RefCell::new(None);
+    for item in &module.items {
+        if let Item::Function(f) = &item.value {
+            let _ = check_function_body_with_demand(
+                f,
+                &signatures,
+                &enums,
+                &functions,
+                false,
+                false,
+                (false, BuildProfile::Debug, None),
+                Some(&collector),
+            );
+            if collector.borrow().is_some() {
+                return Ok(collector.into_inner());
+            }
+        }
+    }
+    Ok(None)
+}
 /// Coverage of the source-only compiler checks. Host/async lowerers still mix
 /// semantic analysis with continuation generation and are not run by editors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

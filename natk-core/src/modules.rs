@@ -472,7 +472,6 @@ pub(crate) fn with_linked_root<'src, R>(
             type_parameters: std::cell::RefCell::new(HashSet::new()),
             associated_owner: std::cell::Cell::new(None),
             associated_receiver: std::cell::Cell::new(false),
-            associated_owner_generic: std::cell::Cell::new(false),
             path: if idx == 0 {
                 "<entry>"
             } else {
@@ -518,9 +517,6 @@ pub(crate) fn with_linked_root<'src, R>(
                     resolver
                         .associated_owner
                         .set(Some(declarations[owner].canonical()));
-                    resolver
-                        .associated_owner_generic
-                        .set(!block.parameters.is_empty());
                     for method in &mut block.methods {
                         let f = &mut method.value;
                         f.source_module = Some(idx);
@@ -558,7 +554,6 @@ pub(crate) fn with_linked_root<'src, R>(
                         });
                     }
                     resolver.associated_owner.set(None);
-                    resolver.associated_owner_generic.set(false);
                     continue;
                 }
                 Item::Function(f) => {
@@ -609,7 +604,6 @@ struct Resolver<'a, 'src> {
     type_parameters: std::cell::RefCell<HashSet<&'src str>>,
     associated_owner: std::cell::Cell<Option<&'a str>>,
     associated_receiver: std::cell::Cell<bool>,
-    associated_owner_generic: std::cell::Cell<bool>,
     path: &'src str,
 }
 impl<'a, 'src: 'a> Resolver<'a, 'src> {
@@ -888,22 +882,9 @@ impl<'a, 'src: 'a> Resolver<'a, 'src> {
                 self.expr(&mut rhs.value, scope);
             }
             Expr::Call { callee, arguments } => {
-                // Generic shadowed receiver calls stay outside the bounded
-                // discovery path until D4. Defer this restriction to real
-                // specialization: unused templates must not be materialized.
+                // The actual lexical receiver is an exact source binding.
+                // Shadows keep their Member expression for typed discovery.
                 if self.associated_receiver.get()
-                    && self.associated_owner_generic.get()
-                    && scope.iter().skip(1).any(|names| names.contains("self"))
-                    && let Expr::Member { value, name } = &callee.value
-                    && matches!(value.value, Expr::Name("self"))
-                {
-                    callee.value = Expr::Path {
-                        namespace: crate::specialization::ASSOCIATED_SHADOW_SELF,
-                        name: name.clone(),
-                    };
-                // Actual lexical receiver inserted exactly once as first
-                // by-value argument, not a same-spelled local shadow.
-                } else if self.associated_receiver.get()
                     && !scope.iter().skip(1).any(|names| names.contains("self"))
                     && let Expr::Member { value, name } = &callee.value
                     && matches!(value.value, Expr::Name("self"))

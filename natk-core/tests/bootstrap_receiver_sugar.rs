@@ -224,6 +224,55 @@ fn native_unused_generic_receiver_shadow_is_not_eagerly_materialized() {
     assert_eq!(natk_core::execute(&a, 100_000).unwrap(), Value::U64(42));
     let used=cases::TYPED_UNUSED_GENERIC_SHADOW.replace("fn main()->u64{return 42;}","fn call<P>(v:P)->u64{return P::unused(v);}fn main()->u64{let a:A<u64> = A{x:0};return call<A<u64>>(a);}");
     let (status, bytes) = native::run_with_modules(&used, &[]);
+    assert_eq!(status, Value::U64(0));
+    let a = natk_core::load_bootstrap_artifact(bytes.unwrap()).unwrap();
+    assert_eq!(natk_core::execute(&a, 100_000).unwrap(), Value::U64(42));
+}
+
+#[test]
+fn native_genuine_generic_receiver_demand() {
+    for source in [
+        cases::DEMAND_CHAIN,
+        cases::DEMAND_DISTINCT,
+        cases::DEMAND_BOUNDARIES,
+        cases::DEMAND_OPAQUE,
+        cases::DEMAND_GENERIC_SHADOW,
+    ] {
+        for marker in ["@core-debug", "@core-release"] {
+            let (status, bytes) = native::run_with_modules_profile(source, &[], marker);
+            assert_eq!(status, Value::U64(0), "{source}");
+            let a = natk_core::load_bootstrap_artifact(bytes.unwrap()).unwrap();
+            natk_core::verify_memoryless(a.wasm()).unwrap();
+            assert_eq!(natk_core::execute(&a, 100_000).unwrap(), Value::U64(42));
+        }
+    }
+    let modules = [natk_core::SourceModule {
+        path: "model",
+        source: cases::DEMAND_MODULE,
+    }];
+    let (status, bytes) = native::run_with_modules(cases::DEMAND_MODULE_ROOT, &modules);
+    assert_eq!(status, Value::U64(0));
+    let a = natk_core::load_bootstrap_artifact(bytes.unwrap()).unwrap();
+    assert_eq!(natk_core::execute(&a, 100_000).unwrap(), Value::U64(42));
+    let bad = cases::DEMAND_MODULE_ROOT.replace("a.read()", "a.hidden()");
+    let (status, bytes) = native::run_with_modules(&bad, &modules);
     assert_ne!(status, Value::U64(0));
     assert!(bytes.is_none());
+}
+
+#[test]
+fn native_generic_receiver_demand_in_actual_codrive_helper() {
+    let source = format!(
+        "{}{}{}",
+        owner_cases::REAL_OWNER_COMMON,
+        "#[copy]struct Box<T>{hidden:T}impl<U> Box<U>{pub fn get(self)->U{return self.hidden;}}fn weight(v:u64)->u64{let b:Box<u64> = Box{hidden:v};return b.get();}",
+        owner_cases::REAL_OWNER_ROOT.replace("return stamp+", "return weight(stamp)+"),
+    );
+    let modules = owner_cases::owner_registry();
+    let (status, bytes) = native::run_with_modules_profile(&source, &modules, "@core-release");
+    assert_eq!(status, Value::U64(0));
+    let a = natk_core::load_bootstrap_artifact(bytes.unwrap()).unwrap();
+    let (v, r) = natk_core::execute_with_codrive_report(&a, 2_000_000).unwrap();
+    assert_eq!(v, Value::U64(42));
+    assert_eq!((r.workers_started, r.resumes, r.settled), (1, 1, 1));
 }

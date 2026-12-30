@@ -158,7 +158,15 @@ pub(super) fn collect_reads<'src>(expr: &Expr<'src>, live: &mut Live<'src>) {
             }
         }
         Expr::Call { callee, arguments } => {
-            collect_reads(&callee.value, live);
+            // A Member used as the callee is a by-value receiver call,
+            // not a field projection of the member spelling. Capture the
+            // whole actual receiver expression (or its necessary parent
+            // field when the receiver itself is a projection).
+            if let Expr::Member { value, .. } = &callee.value {
+                collect_reads(&value.value, live);
+            } else {
+                collect_reads(&callee.value, live);
+            }
             for a in arguments {
                 collect_reads(&a.value, live);
             }

@@ -13,7 +13,6 @@ use bootstrap::parser::Parse;
 use bootstrap::parser::expression;
 use bootstrap::parser::generic_callee;
 use bootstrap::parser::qualified_callee;
-use bootstrap::parser::lexical_receiver_callee;
 use bootstrap::parser::decision_arm;
 use bootstrap::parser::nominal_expr_arm;
 use bootstrap::syntax::Parsed;
@@ -63,8 +62,6 @@ use bootstrap::ownership::end_probe;
 use bootstrap::ownership::local_type;
 use bootstrap::ownership::local_mutable;
 use bootstrap::ownership::local_mode;
-use bootstrap::ownership::local_name_start;
-use bootstrap::ownership::local_name_end;
 
 #[copy]
 pub struct Variant{pub code:u64,pub ty:u64,pub member:u64,pub payload:u64}
@@ -78,26 +75,6 @@ fn word(s:&Input,a:u64,b:u64,w:str16)->bool{
 pub fn comparison(op:u64)->bool{return op==60||op==62||op==15676||op==15678||op==15677||op==15649;}
 pub fn short(op:u64)->bool{return op==9766||op==31868;}
 pub fn scope(sigs:&Block,owner:u64)->u64{return signature_field(&sigs,owner,2);}
-// Value-call sugar is not accepted by protected direct-call facts. Check
-// the exact live lexical declaration and actual associated target parameter.
-pub fn lexical_receiver_target(s:&Input,symbols:&Block,sigs:&Block,locals:&Block,owner:u64,start:u64,end:u64)->u64{
-    if (signature_field(&sigs,owner,6)&4)==0{return missing();}
-    let p:u64=parameter_at(&sigs,owner,0);
-    if p==missing()||signature_field(&sigs,p,10)==0{return missing();}
-    match lexical_receiver_callee(&s,start,end){
-        Parse::Ok(h)=>{
-            if h.end!=end{return missing();}
-            let row:u64=find_local(&s,&locals,h.left_start,h.left_end);
-            let ty:u64=signature_field(&sigs,p,5);
-            if row==missing()||local_mode(&locals,row)!=0||local_type(&locals,row)!=ty||local_name_start(&locals,row)!=signature_field(&sigs,p,3)||local_name_end(&locals,row)!=signature_field(&sigs,p,4){return missing();}
-            let f:u64=find_associated_callsite(&sigs,owner,start,end);
-            if f==missing()||symbol_field(&symbols,signature_field(&sigs,f,1),0)!=5||(signature_field(&sigs,f,6)&10)!=0{return missing();}
-            let fp:u64=parameter_at(&sigs,f,0);
-            if fp==missing()||signature_field(&sigs,fp,10)==0||signature_field(&sigs,fp,6)!=0||signature_field(&sigs,fp,5)!=ty{return missing();}
-            return f;
-        },Parse::Err(e)=>{return missing();},
-    }
-}
 // Actual source callee is a complete Member expression. Its left
 // expression is typed without evaluating it; ordinary emission then
 // transfers that expression exactly once as the first actual operand.
@@ -107,45 +84,39 @@ pub fn value_receiver_head(s:&Input,a:u64,b:u64)->Parse{
         Parse::Err(e)=>{return Parse::Err(e);},
     }
 }
-pub fn value_receiver_target(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,owner:u64,a:u64,b:u64)->u64{
-    // Existing bounded generic lexical discovery may already give the
-    // exact target. A nonmatching source binding never inherits it.
-    let lexical:u64=lexical_receiver_target(&s,&symbols,&sigs,&locals,owner,a,b);
-    if lexical!=missing(){return lexical;}
+// Reserved compiler-internal result, never a callable or fabricated type.
+// The checked receiver's actual layout ID and exact Member source span
+// request one missing concrete generic-owner ordinary receiver signature.
+pub fn receiver_demand_code()->u64{return 97;}
+fn value_receiver_resolution(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,owner:u64,a:u64,b:u64)->CheckResult{
     match value_receiver_head(&s,a,b){
         Parse::Ok(h)=>{
-            // Until typed generic demand replaces pre-discovery, do not
-            // accept a shadowed generic lexical self using that old path.
-            if word(&s,h.left_start,h.left_end,"self")&&(signature_field(&sigs,owner,6)&4)!=0{
-                let cp:u64=parameter_at(&sigs,owner,0);
-                if cp!=missing()&&signature_field(&sigs,cp,10)!=0{
-                    let ct:u64=signature_field(&sigs,cp,5);
-                    if instance_owner_arity(&layout,ct)!=0{
-                        let lr:u64=find_local(&s,&locals,h.left_start,h.left_end);
-                        if lr==missing()||local_name_start(&locals,lr)!=signature_field(&sigs,cp,3)||local_name_end(&locals,lr)!=signature_field(&sigs,cp,4){return missing();}
-                    }
-                }
-            }
             let known:CheckResult=known_span(&s,&symbols,&layout,&sigs,&mut locals,owner,h.left_start,h.left_end);
-            if known.code!=0||known.value==0{return missing();}
+            if known.code!=0{return known;}
+            if known.value==0{return bad(4,a,b);}
             let ty:u64=known.value;let sc:u64=scope(&sigs,owner);
             let decl:u64=type_declaration_symbol(&layout,ty);
             let sym:u64=find_associated(&s,&symbols,sc,decl,h.right_start,h.right_end);
-            if sym==missing()||(symbol_field(&symbols,sym,7)&16)==0||(symbol_field(&symbols,sym,7)&8)!=0{return missing();}
+            if sym==missing()||(symbol_field(&symbols,sym,7)&16)==0||(symbol_field(&symbols,sym,7)&8)!=0{return bad(4,a,b);}
             let mut selected:u64=missing();let mut i:u64=0;
             while i<signature_count(&sigs){
                 if signature_field(&sigs,i,0)==1&&signature_field(&sigs,i,1)==sym&&(signature_field(&sigs,i,6)&14)==4{
-                    let p:u64=parameter_at(&sigs,i,0);
-                    let env:u64=instance_environment(&sigs,i);
+                    let p:u64=parameter_at(&sigs,i,0);let env:u64=instance_environment(&sigs,i);
                     if p!=missing()&&signature_field(&sigs,p,10)!=0&&signature_field(&sigs,p,6)==0&&signature_field(&sigs,p,5)==ty&&callable_self_type(&layout,env)==ty{
-                        if selected!=missing(){return missing();}selected=i;
+                        if selected!=missing(){return bad(4,a,b);}selected=i;
                     }
                 }
                 i=i+1;
             }
-            return selected;
-        },Parse::Err(e)=>{return missing();},
+            if selected!=missing(){return good(selected);}
+            if instance_owner_arity(&layout,ty)!=0{return CheckResult{code:receiver_demand_code(),start:a,end:b,value:ty};}
+            return bad(4,a,b);
+        },Parse::Err(e)=>{return bad(4,a,b);},
     }
+}
+pub fn value_receiver_target(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,owner:u64,a:u64,b:u64)->u64{
+    let r:CheckResult=value_receiver_resolution(&s,&symbols,&layout,&sigs,&mut locals,owner,a,b);
+    if r.code!=0{return missing();}return r.value;
 }
 pub fn function_at(s:&Input,symbols:&Block,sigs:&Block,locals:&Block,owner:u64,start:u64,end:u64)->u64{
     let t:Token=next(&s,start);
@@ -443,7 +414,7 @@ pub fn expression_pattern(s:&Input,layout:&Block,sc:u64,ty:u64,arm:ExprNode,env:
 // for a type-only scope. Probe rows cannot be emitted or consumed and are
 // always retired before returning. Nested nominal/finite expressions now
 // inherit the entire lexical environment, including shadowing.
-fn infer_pattern_result(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,owner:u64,p:ExprPattern,arm:ExprNode)->CheckResult{
+fn infer_pattern_result(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,owner:u64,p:ExprPattern,arm:ExprNode,checking:bool,expected:u64)->CheckResult{
     let depth:u64=probe_depth(&locals);
     let payload:u64=member_type(&layout,p.member);
     let mut failure:u64=0;
@@ -467,7 +438,10 @@ fn infer_pattern_result(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals
         }
     }
     let mut k:CheckResult=bad(failure,arm.start,arm.end);
-    if failure==0{k=known_span(&s,&symbols,&layout,&sigs,&mut locals,owner,arm.right_start,arm.right_end);}
+    if failure==0{
+        if checking{k=typed_span(&s,&symbols,&layout,&sigs,&mut locals,owner,arm.right_start,arm.right_end,expected);}
+        else{k=known_span(&s,&symbols,&layout,&sigs,&mut locals,owner,arm.right_start,arm.right_end);}
+    }
     if end_probe(&mut locals,depth).code!=0{return bad(11,arm.start,arm.end);}
     return k;
 }
@@ -487,7 +461,7 @@ fn known_nominal_expr(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&
                 if tag>=count||(seen&(1<<tag))!=0{return bad(5,arm.start,arm.end);}seen=seen|(1<<tag);
                 if (arm.op&1)==0{
                     yields=true;
-                    let result:CheckResult=infer_pattern_result(&s,&symbols,&layout,&sigs,&mut locals,owner,p,arm);
+                    let result:CheckResult=infer_pattern_result(&s,&symbols,&layout,&sigs,&mut locals,owner,p,arm,false,0);
                     if result.code!=0{return result;}
                     if result.value!=0{if ty!=0&&ty!=result.value{return bad(5,arm.start,arm.end);}ty=result.value;}
                 }
@@ -497,6 +471,30 @@ fn known_nominal_expr(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&
         i=i+1;
     }
     if n.arity!=count||!yields{return bad(5,n.start,n.end);}
+    return good(ty);
+}
+// Every arm is typed in its real pattern scope, including terminal
+// expressions and arguments that type inference alone does not inspect.
+fn typed_nominal_expr(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,owner:u64,n:ExprNode,ty:u64)->CheckResult{
+    let input:CheckResult=known_span(&s,&symbols,&layout,&sigs,&mut locals,owner,n.left_start,n.left_end);
+    if input.code!=0{return input;}
+    let r:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&mut locals,owner,n.left_start,n.left_end,input.value);
+    if r.code!=0{return r;}
+    if type_kind(&layout,input.value)!=4||type_noncopy(&layout,ty){return bad(5,n.start,n.end);}
+    let mut at:u64=n.right_start;let mut i:u64=0;let sc:u64=scope(&sigs,owner);let env:u64=instance_environment(&sigs,owner);let ret:u64=signature_field(&sigs,owner,5);
+    while i<n.arity{
+        match nominal_expr_arm(&s,at,n.right_end){
+            Parse::Ok(arm)=>{
+                let p:ExprPattern=expression_pattern(&s,&layout,sc,input.value,arm,env);
+                if p.code!=0{return bad(p.code,arm.start,arm.end);}
+                let mut expect:u64=ty;if (arm.op&1)!=0{expect=ret;}
+                let arm_result:CheckResult=infer_pattern_result(&s,&symbols,&layout,&sigs,&mut locals,owner,p,arm,true,expect);
+                if arm_result.code!=0{return arm_result;}
+                at=token_span(next(&s,arm.end)).end;
+            },Parse::Err(e)=>{return bad(1,e.start,e.end);},
+        }
+        i=i+1;
+    }
     return good(ty);
 }
 pub fn known(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,owner:u64,n:ExprNode)->CheckResult{
@@ -536,7 +534,10 @@ pub fn known(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block
         if v.code==0{return good(v.ty);}
         match expression(&s,n.left_start,1,n.left_end){Parse::Ok(c)=>{if c.kind==5&&namespace_type(&s,&layout,sc,c.left_start,c.left_end,instance_environment(&sigs,owner))==0&&generic_template(&layout,&s,sc,c.left_start,c.left_end)!=0{return good(0);}},Parse::Err(e)=>{},}
         let mut f:u64=function_at(&s,&symbols,&sigs,&locals,owner,n.left_start,n.left_end);
-        if f==missing(){f=value_receiver_target(&s,&symbols,&layout,&sigs,&mut locals,owner,n.left_start,n.left_end);}
+        if f==missing(){
+            let r:CheckResult=value_receiver_resolution(&s,&symbols,&layout,&sigs,&mut locals,owner,n.left_start,n.left_end);
+            if r.code==0{f=r.value;}else if r.code!=4{return r;}
+        }
         if f==missing(){if contextual_bare_call(&s,&symbols,&sigs,&locals,owner,n.left_start,n.left_end){return good(0);}return bad(4,n.left_start,n.left_end);}
         return good(signature_field(&sigs,f,5));
     }
@@ -636,7 +637,7 @@ pub fn typed(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block
     if ty!=0&&expect!=0&&ty!=expect{return bad(5,n.start,n.end);}
     if ty==0{ty=expect;}
     if ty==0{return bad(5,n.start,n.end);}
-    if n.kind==27{if type_noncopy(&layout,ty){return bad(5,n.start,n.end);}return good(ty);}
+    if n.kind==27{return typed_nominal_expr(&s,&symbols,&layout,&sigs,&mut locals,owner,n,ty);}
     if n.kind==14||n.kind==20{return typed_finite(&s,&symbols,&layout,&sigs,&mut locals,owner,n,ty);}
     if n.kind==1{
         if ty!=1||number_value(&s,n.start,n.end).code!=0{return bad(12,n.start,n.end);}
@@ -766,7 +767,10 @@ pub fn typed(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block
         }
         let mut f:u64=function_at(&s,&symbols,&sigs,&locals,owner,n.left_start,n.left_end);
         let mut receiver:bool=false;
-        if f==missing(){f=value_receiver_target(&s,&symbols,&layout,&sigs,&mut locals,owner,n.left_start,n.left_end);receiver=f!=missing();}
+        if f==missing(){
+            let r:CheckResult=value_receiver_resolution(&s,&symbols,&layout,&sigs,&mut locals,owner,n.left_start,n.left_end);
+            if r.code!=0{return r;}f=r.value;receiver=true;
+        }
         if f==missing(){return bad(4,n.left_start,n.left_end);}
         if (signature_field(&sigs,f,6)&2)!=0{return bad(2,n.start,n.end);}
         return typed_callable(&s,&symbols,&layout,&sigs,&mut locals,owner,n,f,ty,receiver);

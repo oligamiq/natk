@@ -28,7 +28,6 @@ use bootstrap::parser::symbol;
 use bootstrap::parser::identity;
 use bootstrap::parser::generic_callee;
 use bootstrap::parser::qualified_callee;
-use bootstrap::parser::lexical_receiver_callee;
 use bootstrap::parser::expression;
 use bootstrap::parser::Parse;
 use bootstrap::parser::ExprNode;
@@ -1177,31 +1176,12 @@ fn declared_callable(s:&Input,symbols:&Block,sym:u64)->Parsed{
     if symbol_field(&symbols,sym,0)==5{return associated_method(&s,st,en);}
     return item(&s,st,en);
 }
-fn associated_head(s:&Input,at:u64,limit:u64,lexical_owner:u64)->Parse{
-    if lexical_owner!=0{
-        match lexical_receiver_callee(&s,at,limit){
-            Parse::Ok(n)=>{return Parse::Ok(n);},
-            Parse::Err(e)=>{},
-        }
-    }
-    return qualified_callee(&s,at,limit);
-}
-fn discover_instances(s:&Input,symbols:&Block,types:&mut Block,t:&mut Block,scan_associated:bool)->SignatureResult{
-    let mut owner:u64=0;let mut instances:u64=0;
+fn discover_instances(s:&Input,symbols:&Block,types:&mut Block,t:&mut Block,scan_associated:bool,from:u64,already:u64)->SignatureResult{
+    let mut owner:u64=from;let mut instances:u64=already;
     while owner<record_count(&t){
         if record_field(&t,owner,0)==1&&record_field(&t,owner,10)==0{
             let scope:u64=record_field(&t,owner,2);
             let caller_args:TypeArguments=arguments_of(&t,owner);
-            let mut lexical_owner:u64=0;
-            if scan_associated&&(record_field(&t,owner,6)&4)!=0{
-                let rp:u64=parameter_at(&t,owner,0);
-                if rp!=missing()&&record_field(&t,rp,10)!=0{
-                    let ty:u64=record_field(&t,rp,5);
-                    // Concrete owner methods are already materialized. Only
-                    // the bounded generic lexical route still needs discovery.
-                    if instance_owner_arity(&types,ty)!=0{lexical_owner=ty;}
-                }
-            }
             let mut at:u64=record_field(&t,owner,8);let end:u64=record_field(&t,owner,9);
             while at<end{
                 let token:Token=next(&s,at);let p:Span=token_span(token);
@@ -1255,20 +1235,16 @@ fn discover_instances(s:&Input,symbols:&Block,types:&mut Block,t:&mut Block,scan
                             }
                         },
                         Parse::Err(e)=>{
-                            if scan_associated{match associated_head(&s,p.start,end,lexical_owner){
+                            if scan_associated{match qualified_callee(&s,p.start,end){
                                 Parse::Ok(head)=>{
                                     let following:Token=next(&s,head.end);
                                     if symbol(&s,following)==40{
                                         at=head.end;
-                                        let mut receiver:u64=lexical_owner;let mut parameter:bool=false;
-                                        if head.kind!=11{
-                                            receiver=bound_type_in_env(&s,&types,caller_args.environment,head.left_start,head.left_end);
-                                            parameter=receiver!=0&&!(word(&s,head.left_start,head.left_end,"Self")&&callable_self_type(&types,caller_args.environment)!=0);
-                                            if receiver==0{receiver=type_lookup(&s,&types,scope,head.left_start,head.left_end);}
-                                        }
+                                        let mut receiver:u64=bound_type_in_env(&s,&types,caller_args.environment,head.left_start,head.left_end);
+                                        let parameter:bool=receiver!=0&&!(word(&s,head.left_start,head.left_end,"Self")&&callable_self_type(&types,caller_args.environment)!=0);
+                                        if receiver==0{receiver=type_lookup(&s,&types,scope,head.left_start,head.left_end);}
                                         let sym:u64=find_associated(&s,&symbols,scope,type_declaration_symbol(&types,receiver),head.right_start,head.right_end);
-                                        if head.kind==11&&(sym==missing()||(symbol_field(&symbols,sym,7)&16)==0){return bad(2,head.start,head.end);}
-                                        if (parameter||head.kind==11)&&(sym==missing()||(symbol_field(&symbols,sym,7)&8)!=0){return bad(2,head.start,head.end);}
+                                        if parameter&&(sym==missing()||(symbol_field(&symbols,sym,7)&8)!=0){return bad(2,head.start,head.end);}
                                         if sym!=missing()&&(symbol_field(&symbols,sym,7)&8)==0{
                                             let mut target:u64=missing();
                                             if instance_owner_arity(&types,receiver)==0{target=find_callable(&t,sym);}
@@ -1434,7 +1410,72 @@ fn check_flavors(s:&Input,symbols:&Block,types:&Block,t:&mut Block)->SignatureRe
     }
     return ok(0);
 }
-pub fn collect(s:&Input,symbols:&Block,types:&mut Block,t:&mut Block)->SignatureResult{
+// The symbols are the validated original declaration registry, not a raw
+// self/member name scan. No typed probe or temporary allocation is needed
+// when this actual declaration class is absent.
+pub fn requires_receiver_probe(s:&Input,symbols:&Block)->bool{
+    let mut i:u64=0;
+    while i<symbol_count(&symbols){
+        if symbol_field(&symbols,i,0)==5&&(symbol_field(&symbols,i,7)&24)==16{
+            match method_impl_parameters(&s,&symbols,i){
+                Parsed::Ok(p)=>{if p.count!=0{return true;}},
+                Parsed::Err(e)=>{},
+            }
+        }
+        i=i+1;
+    }
+    return false;
+}
+fn dynamic_instance_count(types:&Block,t:&Block)->u64{
+    let mut i:u64=0;let mut count:u64=0;
+    while i<record_count(&t){
+        if record_field(&t,i,0)==1{
+            let flags:u64=record_field(&t,i,6);
+            if (flags&8)!=0{count=count+1;}
+            else if (flags&4)!=0{
+                let ty:u64=callable_self_type(&types,instance_environment(&t,i));
+                if instance_owner_arity(&types,ty)!=0{count=count+1;}
+            }
+        }
+        i=i+1;
+    }
+    return count;
+}
+// One request from the real typed checker. Re-resolve the exact complete
+// Member callee and original accessible declaration, then append the one
+// concrete owner key. Subsequent static/explicit generic requests in that
+// method retain the same cumulative 256-function instance budget.
+pub fn materialize_receiver_demand(s:&Input,symbols:&Block,types:&mut Block,t:&mut Block,caller:u64,a:u64,b:u64,ty:u64)->SignatureResult{
+    let count:u64=dynamic_instance_count(&types,&t);
+    if count>=256||record_field(&t,caller,0)!=1||instance_owner_arity(&types,ty)==0{return bad(7,a,b);}
+    match expression(&s,a,1,b){
+        Parse::Ok(head)=>{
+            if head.kind!=11||head.start!=a||head.end!=b{return bad(2,a,b);}
+            let sc:u64=record_field(&t,caller,2);let decl:u64=type_declaration_symbol(&types,ty);
+            let sym:u64=find_associated(&s,&symbols,sc,decl,head.right_start,head.right_end);
+            if sym==missing()||(symbol_field(&symbols,sym,7)&24)!=16{return bad(2,a,b);}
+            let target_scope:u64=symbol_field(&symbols,sym,1);
+            match declared_callable(&s,&symbols,sym){
+                Parsed::Ok(n)=>{
+                    match method_impl_parameters(&s,&symbols,sym){
+                        Parsed::Ok(p)=>{
+                            let env:LayoutResult=intern_static_method_env(&s,&mut types,sym,target_scope,n,ty,p);
+                            if env.code!=0{return bad(2,env.start,env.end);}
+                            let args:TypeArguments=TypeArguments{valid:1,count:0,environment:env.value};
+                            if find_associated_instance(&t,sym,args)!=missing(){return bad(2,a,b);}
+                            let prepared:LayoutResult=prepare_callable_types(&s,&mut types,target_scope,n,env.value);
+                            if prepared.code!=0{return bad(2,prepared.start,prepared.end);}
+                            let r:SignatureResult=callable(&s,&types,&mut t,sym,target_scope,n,args,true);
+                            if r.code!=0{return r;}
+                            return discover_instances(&s,&symbols,&mut types,&mut t,true,r.value,count+1);
+                        },Parsed::Err(e)=>{return bad(2,e.start,e.end);},
+                    }
+                },Parsed::Err(e)=>{return bad(1,e.start,e.end);},
+            }
+        },Parse::Err(e)=>{return bad(1,e.start,e.end);},
+    }
+}
+pub fn collect_initial(s:&Input,symbols:&Block,types:&mut Block,t:&mut Block)->SignatureResult{
     if table_length(&t)!=0{return bad(7,0,0);}
     let mut i:u64=0;let mut main:u64=missing();let mut has_templates:bool=false;let mut has_associated:bool=false;
     let count:u64=symbol_count(&symbols);
@@ -1489,9 +1530,21 @@ pub fn collect(s:&Input,symbols:&Block,types:&mut Block,t:&mut Block)->Signature
     }
     if main==missing(){return bad(3,0,0);}
     if has_templates{
-        let discovered:SignatureResult=discover_instances(&s,&symbols,&mut types,&mut t,has_associated);
+        let discovered:SignatureResult=discover_instances(&s,&symbols,&mut types,&mut t,has_associated,0,0);
         if discovered.code!=0{return discovered;}
     }
+    return ok(main);
+}
+// Reassign real provisional call indices and validate the currently
+// declared host contract before scratch body checking. No Flavor/final
+// artifact proof is performed until the exact demand closure is complete.
+pub fn prepare_probe_signatures(s:&Input,types:&mut Block,t:&mut Block)->SignatureResult{
+    let h:SignatureResult=check_hosts(&s,&types,&mut t);
+    if h.code!=0{return h;}
+    return classify_task_layout(&mut types,&t);
+}
+pub fn seal(s:&Input,symbols:&Block,types:&mut Block,t:&mut Block,main:u64)->SignatureResult{
+    if record_field(&t,main,0)!=1{return bad(3,0,0);}
     let h:SignatureResult=check_hosts(&s,&types,&mut t);
     if h.code!=0{return h;}
     let flavor:SignatureResult=check_flavors(&s,&symbols,&types,&mut t);if flavor.code!=0{return flavor;}
@@ -1530,4 +1583,12 @@ pub fn collect(s:&Input,symbols:&Block,types:&mut Block,t:&mut Block)->Signature
         }
     }
     return h;
+}
+
+// Signature-table-only callers retain the original complete explicit
+// registry API. Actual compilation performs typed demand closure before seal.
+pub fn collect(s:&Input,symbols:&Block,types:&mut Block,t:&mut Block)->SignatureResult{
+    let initial:SignatureResult=collect_initial(&s,&symbols,&mut types,&mut t);
+    if initial.code!=0{return initial;}
+    return seal(&s,&symbols,&mut types,&mut t,initial.value);
 }

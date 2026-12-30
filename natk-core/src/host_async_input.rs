@@ -17,46 +17,6 @@ pub(super) struct Prepared<'src> {
     pub(super) input_owner: Option<ScalarType>,
 }
 
-fn signature(
-    parameters: &[Spanned<crate::Parameter<'_>>],
-    result: Option<&Spanned<Type<'_>>>,
-    enums: &[EnumDef<'_>],
-    index: u32,
-) -> CResult<Signature> {
-    let mut types = Vec::new();
-    let mut refs = Vec::new();
-    for p in parameters {
-        let (ty, mode) = match &p.value.ty.value {
-            Type::Reference { mutable, inner } => (scalar(inner, enums)?, Some(*mutable)),
-            _ => (scalar(&p.value.ty, enums)?, None),
-        };
-        if mode.is_some()
-            && !matches!(ty, ScalarType::Resource(_))
-            && !matches!(ty, ScalarType::Enum(id) if enums[id as usize].noncopy)
-        {
-            return fail(
-                p.span,
-                "owner roundtrip limited to explicit nonCopy enum or resource",
-            );
-        }
-        types.push(ty);
-        refs.push(mode);
-    }
-    let result = result
-        .map(|ty| scalar(ty, enums))
-        .transpose()?
-        .unwrap_or(ScalarType::Unit);
-    Ok(Signature {
-        index,
-        is_async: false,
-        parameters: types,
-        refs,
-        result,
-        flavor: None,
-        receiver: None,
-    })
-}
-
 fn append_type(types: &mut TypeSection, sig: &Signature) -> u32 {
     let index = types.len();
     types.ty().function(
@@ -178,12 +138,14 @@ pub(super) fn prepare<'src>(
     let mut input_owner = None;
     if input {
         let open = host_decls[PRIMITIVES[0]];
-        let open_sig = signature(&open.parameters, open.result.as_ref(), enums, next_function)?;
+        let open_sig =
+            typed_signature_shape(&open.parameters, open.result.as_ref(), enums, next_function)?;
         let owner = input_role(&open_sig, enums, open.name.span)?;
         input_owner = Some(owner);
         for name in PRIMITIVES {
             let h = host_decls[name];
-            let sig = signature(&h.parameters, h.result.as_ref(), enums, next_function)?;
+            let sig =
+                typed_signature_shape(&h.parameters, h.result.as_ref(), enums, next_function)?;
             let valid = match name {
                 "input_open" => sig.parameters.is_empty(),
                 "input_len" => {

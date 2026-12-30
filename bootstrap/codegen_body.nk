@@ -604,6 +604,7 @@ fn emit_proven_root(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mu
 fn emit_return(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,decls:&mut Block,code:&mut Block,owner:u64,base:u64,decl_start:u64,n:SyntaxNode,policy:EmissionPolicy,mode:u64)->CheckResult{
     let ret:u64=sig_field(&sigs,owner,5);
     if n.aux!=0{
+        if policy.probe==1{let check:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&mut locals,owner,n.body_start,n.body_end,ret);if check.code!=0{return check;}}
         if !emit_span_profile(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,decl_start,n.body_start,n.body_end,ret,policy){return emit_error(n);}
     }else if ret!=3{return bad(5,n.start,n.end);}
     let r:OwnerResult=no_live_owned(&locals);if r.code!=0{return owner_error(r);}
@@ -701,6 +702,7 @@ fn emit_stmt_mode(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut 
                     if row==missing(){return bad(4,lhs.start,lhs.end);}
                     let r:OwnerResult=can_assign(&locals,row);if r.code!=0{return owner_error(r);}
                     let ty:u64=local_type(&locals,row);let idx:u64=local_index(&locals,row);
+                    if policy.probe==1{let checked:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&mut locals,owner,n.body_start,n.body_end,ty);if checked.code!=0{return checked;}}
                     if !emit_span_profile(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,decl_start,n.body_start,n.body_end,ty,policy)||!store(&layout,&mut code,idx,ty){return emit_error(n);}
                     return good(0);
                 }
@@ -719,6 +721,7 @@ fn emit_stmt_mode(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut 
                     }else if type_kind(&layout,ty)!=4||!type_noncopy(&layout,ty){return bad(2,lhs.start,lhs.end);}
                     let lv:CheckResult=typed(&s,&symbols,&layout,&sigs,&mut locals,owner,lhs,expected);
                     if lv.code!=0{return lv;}
+                    if policy.probe==1{let checked:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&mut locals,owner,n.body_start,n.body_end,expected);if checked.code!=0{return checked;}}
                     if !emit_span_profile(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,decl_start,n.body_start,n.body_end,expected,policy)||(expected==2&&!byte(&mut code,173)){return emit_error(n);}
                     let after:OwnerResult=can_mutate(&locals,row);if after.code!=0{return owner_error(after);}
                     let index:u64=local_index(&locals,row);
@@ -752,6 +755,7 @@ fn emit_stmt_mode(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut 
         if !byte(&mut code,11){return emit_error(n);}return r;
     }
     if n.kind==38{
+        if policy.probe==1{let checked:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&mut locals,owner,n.name_start,n.name_end,2);if checked.code!=0{return checked;}}
         let code_start:u64=length(&code);
         let mut bt:u64=64;if mode==2{bt=terminal_block_type(&layout,&sigs,owner);}
         if !emit_span_profile(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,decl_start,n.name_start,n.name_end,2,policy)||!byte(&mut code,4)||!byte(&mut code,bt){return emit_error(n);}
@@ -824,6 +828,7 @@ fn emit_stmt_mode(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut 
         return good(a.value&b.value);
     }
     if n.kind==39{
+        if policy.probe==1{let checked:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&mut locals,owner,n.name_start,n.name_end,2);if checked.code!=0{return checked;}}
         let r:OwnerResult=no_live_owned(&locals);if r.code!=0{return owner_error(r);}
         if !byte(&mut code,2)||!byte(&mut code,64)||!byte(&mut code,3)||!byte(&mut code,64){return emit_error(n);}
         if !emit_span_profile(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,decl_start,n.name_start,n.name_end,2,policy)||!byte(&mut code,69)||!byte(&mut code,13)||!uleb(&mut code,1){return emit_error(n);}
@@ -1199,6 +1204,21 @@ pub fn emit_function_result_flavor_profile(s:&Input,symbols:&Block,layout:&Block
     let r:CheckResult=emit_block_profile(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,begun.value,begin_decl,start,end,1,0,missing(),true,policy);
     if r.code!=0{return r;}
     return finish_function(&layout,&sigs,&mut locals,&decls,&mut code,&mut out,owner,begin_decl,begin_code,start,end,r.value==3);
+}
+// Provisional ordinary body traversal using the same real typed emitter
+// and lexical/ownership snapshots. The caller owns all scratch and clears
+// it on every result. No serialized artifact or final proof is published.
+pub fn probe_receiver_function(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,proofs:&mut Block,owner:u64)->CheckResult{
+    let begin_decl:u64=length(&decls);let begin_code:u64=length(&code);
+    let begun:CheckResult=begin_function(&s,&layout,&sigs,&mut locals,&mut states,owner);
+    if begun.code!=0{return begun;}
+    let start:u64=sig_field(&sigs,owner,8);let end:u64=sig_field(&sigs,owner,9);
+    let mut policy:EmissionPolicy=function_emission_policy(false,false);policy.probe=1;
+    let r:CheckResult=emit_proven_root(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut proofs,owner,begun.value,begin_decl,begin_code,start,end,true,policy);
+    if r.code!=0{return r;}
+    let remaining:OwnerResult=no_live_owned(&locals);
+    if remaining.code!=0{return owner_error(remaining);}
+    return good(0);
 }
 // Explicit caller-owned proof backing. Existing emit_function_result
 // deliberately has no such authority and still rejects statement wrappers.

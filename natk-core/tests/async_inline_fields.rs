@@ -177,3 +177,51 @@ fn sparse_capture_does_not_skip_checked_rhs_or_accept_invalid_field() {
     assert!(execute_with_report(&art, 100_000).is_err());
     assert!(compile(&trap.replace("p.b+n", "p.nonexistent+n")).is_err());
 }
+
+#[test]
+fn typed_value_method_receiver_captures_whole_copy_product_across_pending() {
+    for (member, declarations) in [
+        ("read", "impl Pair{pub fn read(self)->u64{return self.a+self.b;}}"),
+        ("a", "impl Pair{pub fn a(self)->u64{return self.a+self.b;}}"),
+    ] {
+        let source = format!(
+            "{PREFIX}{declarations}async fn main()->u64{{let p:Pair=Pair{{a:13,b:19}};let n=await step(10);return p.{member}()+n;}}"
+        );
+        let a = compile(&source).unwrap();
+        verify_artifact(&a).unwrap();
+        let (v, report) = execute_with_report(&a, 100_000).unwrap();
+        assert_eq!(v, Value::U64(42), "{member}");
+        assert_eq!((report.pending, report.resumes), (1, 1));
+        assert_eq!((report.saved_scalar_lanes, report.restored_scalar_lanes), (2, 2));
+    }
+}
+
+#[test]
+fn missing_generic_receiver_demand_after_actual_pending_captures_real_owner() {
+    let base = "#[copy]struct Pair<T>{a:T,b:T}impl<U> Pair<U>{pub fn read(self)->U{return self.b;}}async fn step(x:u64)->u64{return await test::pending_once(x);}";
+    let preloaded = "fn get<V,P>(x:P)->V{return P::read(x);}";
+    for (name, source) in [
+        ("demand", format!("{base}async fn main()->u64{{let p:Pair<u64> = Pair{{a:13,b:32}};let n=await step(10);return p.read()+n;}}")),
+        ("materialized", format!("{base}{preloaded}async fn main()->u64{{let p:Pair<u64> = Pair{{a:13,b:32}};let n=await step(10);return p.read()+n+get<u64,Pair<u64>>(Pair{{a:0,b:0}});}}")),
+    ] {
+        let a = compile(&source).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        verify_artifact(&a).unwrap();
+        let (v, report) = execute_with_report(&a, 100_000).unwrap();
+        assert_eq!(v, Value::U64(42), "{name}");
+        assert_eq!((report.pending, report.resumes), (1, 1));
+        assert_eq!((report.saved_scalar_lanes, report.restored_scalar_lanes), (2, 2));
+    }
+}
+
+#[test]
+fn method_on_projected_copy_receiver_captures_its_field_not_entire_parent() {
+    let source = format!(
+        "{PREFIX}#[copy]struct Outer{{pair:Pair,unused:u64}}impl Pair{{pub fn read(self)->u64{{return self.a+self.b;}}}}async fn main()->u64{{let p:Outer=Outer{{pair:Pair{{a:13,b:19}},unused:99}};let n=await step(10);return p.pair.read()+n;}}"
+    );
+    let a = compile(&source).unwrap();
+    verify_artifact(&a).unwrap();
+    let (v, report) = execute_with_report(&a, 100_000).unwrap();
+    assert_eq!(v, Value::U64(42));
+    assert_eq!((report.pending, report.resumes), (1, 1));
+    assert_eq!((report.saved_scalar_lanes, report.restored_scalar_lanes), (2, 2));
+}
