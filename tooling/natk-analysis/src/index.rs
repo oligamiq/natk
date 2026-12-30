@@ -547,6 +547,22 @@ impl<'a> Index<'a> {
                     span.end,
                 );
             }
+            Statement::LetTuple {
+                bindings,
+                ty,
+                value,
+                ..
+            } => {
+                if let Some(t) = ty {
+                    self.ty(t);
+                }
+                self.expr(value);
+                for name in bindings {
+                    if name.value != "_" {
+                        self.local(name, span, SymbolKind::Local, None, span.end);
+                    }
+                }
+            }
             Statement::Assign { target, value } => {
                 self.expr(target);
                 self.expr(value);
@@ -634,6 +650,11 @@ impl<'a> Index<'a> {
                 }
             }
             Expr::Name(n) => self.reference(n, e.span),
+            Expr::Tuple(items) => {
+                for item in items {
+                    self.expr(item);
+                }
+            }
             Expr::StructLiteral { name, fields } => {
                 let parent = self.global_ref(name.value, name.span);
                 for (field, v) in fields {

@@ -89,6 +89,21 @@ pub fn stmt(s: &Spanned<Statement<'_>>) -> u64 {
             t.as_ref().map(ty).unwrap_or(0),
             ast(value),
         ),
+        Statement::LetTuple {
+            mutable,
+            bindings,
+            ty: t,
+            value,
+        } => (
+            46,
+            bindings.len() as u64,
+            u64::from(*mutable),
+            bindings
+                .iter()
+                .fold(0u64, |h, b| h.rotate_left(7) ^ span_hash(b.span))
+                ^ t.as_ref().map(ty).unwrap_or(0).rotate_left(7),
+            ast(value),
+        ),
         Statement::Assign { target, value } => (32, 0, 0, ast(target), ast(value)),
         Statement::Expr(e) => (33, 0, 0, ast(e), 0),
         Statement::Return(e) => (

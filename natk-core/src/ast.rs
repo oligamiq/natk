@@ -61,6 +61,8 @@ pub struct StructDecl<'src> {
     pub type_parameters: Vec<Spanned<&'src str>>,
     /// Internal concrete-instance provenance. Source parsing always sets None.
     pub generic_origin: Option<&'src str>,
+    /// Internal structural tuple layout; cannot be named by source syntax.
+    pub tuple_layout: bool,
     pub fields: Vec<Spanned<Field<'src>>>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -168,6 +170,12 @@ pub enum Statement<'src> {
         ty: Option<Spanned<Type<'src>>>,
         value: Spanned<Expr<'src>>,
     },
+    LetTuple {
+        mutable: bool,
+        bindings: Vec<Spanned<&'src str>>,
+        ty: Option<Spanned<Type<'src>>>,
+        value: Spanned<Expr<'src>>,
+    },
     Assign {
         target: Spanned<Expr<'src>>,
         value: Spanned<Expr<'src>>,
@@ -220,6 +228,7 @@ pub enum Expr<'src> {
     },
     Try(Box<Spanned<Self>>),
     Group(Box<Spanned<Self>>),
+    Tuple(Vec<Spanned<Self>>),
     /// Keep the original literal text: no premature size/rounding decision.
     Number(&'src str),
     Bool(bool),

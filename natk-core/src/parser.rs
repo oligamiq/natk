@@ -138,6 +138,9 @@ where
             Token::Keyword("false") => Expr::Bool(false),
         }.map_with(|value, e| Spanned { value, span: e.span() })
 )
+            .or(expr.clone().then_ignore(sym(",")).then(expr.clone().separated_by(sym(",")).allow_trailing().collect::<Vec<_>>()).delimited_by(sym("("),sym(")"))
+                .map_with(|(first,rest),e|{let mut items=vec![first];items.extend(rest);Spanned{value:Expr::Tuple(items),span:e.span()}}))
+            .or(sym("(").then_ignore(sym(")")).map_with(|_,e|Spanned{value:Expr::Tuple(Vec::new()),span:e.span()}))
             .or(expr.clone().delimited_by(sym("("), sym(")"))
                 .map_with(|node: Spanned<Expr<'src>>, e| Spanned { value: Expr::Group(Box::new(node)), span: e.span() }))
             .boxed();
@@ -236,6 +239,26 @@ where
             ty,
             value,
         });
+    let tuple_let = kw("let")
+        .ignore_then(kw("mut").or_not())
+        .then(
+            ident
+                .separated_by(sym(","))
+                .at_least(1)
+                .allow_trailing()
+                .collect::<Vec<_>>()
+                .delimited_by(sym("("), sym(")")),
+        )
+        .then(sym(":").ignore_then(ty.clone()).or_not())
+        .then_ignore(sym("="))
+        .then(expr.clone())
+        .then_ignore(sym(";"))
+        .map(|(((mutable, bindings), ty), value)| Statement::LetTuple {
+            mutable: mutable.is_some(),
+            bindings,
+            ty,
+            value,
+        });
     let while_stmt = kw("while")
         .ignore_then(expr.clone())
         .then(block.clone())
@@ -313,6 +336,7 @@ where
         .map(|(value, arms)| Statement::Match { value, arms });
     let stmt_core = choice((
         match_stmt,
+        tuple_let,
         let_stmt,
         while_stmt,
         kw("return")
@@ -476,6 +500,7 @@ where
                     name,
                     type_parameters,
                     generic_origin: None,
+                    tuple_layout: false,
                     fields,
                 }),
                 span: e.span(),

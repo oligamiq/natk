@@ -58,7 +58,9 @@ use bootstrap::layout::type_task_obligation;
 use bootstrap::layout::member_lookup;
 use bootstrap::layout::member_count;
 use bootstrap::layout::member_type;
+use bootstrap::layout::member_at;
 use bootstrap::layout::applied_type;
+use bootstrap::layout::is_tuple;
 use bootstrap::layout::try_success;
 use bootstrap::layout::member_ordinal;
 use bootstrap::signatures::host_count;
@@ -146,7 +148,7 @@ fn expected_local_type(s:&Input,layout:&Block,sigs:&Block,owner:u64,n:SyntaxNode
     if symbol(&s,tok)!=58{return good(0);}
     match type_parse(&s,token_span(tok).end,n.body_start){
         Parsed::Ok(t)=>{
-            if t.kind==23{if instance_type_lookup(&s,&layout,&sigs,owner,t.name_start,t.name_end)!=0{return bad(2,t.start,t.end);}let concrete:u64=applied_type(&s,&layout,sig_field(&sigs,owner,2),t);if concrete==0{return bad(2,t.start,t.end);}return good(concrete);}
+            if t.kind==23||t.kind==24{if t.kind==23&&instance_type_lookup(&s,&layout,&sigs,owner,t.name_start,t.name_end)!=0{return bad(2,t.start,t.end);}let concrete:u64=applied_type(&s,&layout,sig_field(&sigs,owner,2),t);if concrete==0{return bad(2,t.start,t.end);}return good(concrete);}
             if t.kind!=20{return bad(2,t.start,t.end);}
             let ty:u64=instance_type_lookup(&s,&layout,&sigs,owner,t.name_start,t.name_end);
             if ty==0{return bad(5,t.start,t.end);}return good(ty);
@@ -408,6 +410,26 @@ fn emit_stmt_mode(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut 
         if bound.code!=0{return owner_error(bound);}
         if known.ty==actual.value&&!mark_local_constant(&mut locals,bound.value,known.ty,known.value){return bad(11,n.start,n.end);}
         if nominal!=missing()&&!mark_local_nominal(&mut locals,bound.value,actual.value,nominal){return bad(11,n.start,n.end);}
+        return good(0);
+    }
+    if n.kind==46{
+        let expected:CheckResult=expected_local_type(&s,&layout,&sigs,owner,n);if expected.code!=0{return expected;}
+        let actual:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&locals,owner,n.body_start,n.body_end,expected.value);if actual.code!=0{return actual;}
+        let ty:u64=actual.value;
+        if !is_tuple(&layout,ty)||type_noncopy(&layout,ty)||member_count(&layout,ty)!=n.count{return bad(5,n.start,n.end);}
+        if !emit_span_profile(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,decl_start,n.body_start,n.body_end,ty,policy){return emit_error(n);}
+        let temp:u64=fresh(&layout,&mut decls,base,decl_start,ty);if temp==missing()||!store(&layout,&mut code,temp,ty){return emit_error(n);}
+        let mut at:u64=n.name_start;let mut i:u64=0;
+        while i<n.count{
+            let token:Token=next(&s,at);let p:Span=token_span(token);if !identity(token)||p.end>n.name_end{return bad(1,p.start,p.end);}
+            let member:u64=member_at(&layout,ty,i);let field:u64=member_type(&layout,member);
+            if p.end-p.start!=1||source_byte(&s,p.start)!=95{
+                let local:u64=fresh(&layout,&mut decls,base,decl_start,field);
+                if local==missing()||!local_get(&mut code,temp+i)||(field==2&&!byte(&mut code,167))||!store(&layout,&mut code,local,field){return emit_error(n);}
+                let bound:OwnerResult=bind_local(&s,&mut locals,p.start,p.end,field,0,n.aux,scope,local,0);if bound.code!=0{return owner_error(bound);}
+            }
+            let sep:Token=next(&s,p.end);at=token_span(sep).end;i=i+1;
+        }
         return good(0);
     }
     if n.kind==32{

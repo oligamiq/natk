@@ -643,7 +643,9 @@ fn emit_optional_branch<'src>(
 fn collect_scoped_reads<'src>(stmt: &Statement<'src>, live: &mut Live<'src>) {
     match stmt {
         Statement::Attributed { statement, .. } => collect_scoped_reads(&statement.value, live),
-        Statement::Let { value, .. } | Statement::Expr(value) => collect_reads(&value.value, live),
+        Statement::Let { value, .. }
+        | Statement::LetTuple { value, .. }
+        | Statement::Expr(value) => collect_reads(&value.value, live),
         Statement::Assign { target, value } => {
             collect_reads(&target.value, live);
             collect_reads(&value.value, live);
@@ -739,6 +741,17 @@ fn suffix_live<'src>(
                 live.remove(name.value);
                 collect_reads(&value.value, &mut live);
             }
+            Statement::LetTuple {
+                bindings, value, ..
+            } => {
+                for b in bindings {
+                    if b.value != "_" {
+                        live.remove(b.value);
+                    }
+                }
+                collect_reads(&value.value, &mut live);
+            }
+
             Statement::Assign { target, value } => {
                 match &target.value {
                     Expr::Name(n) => live.remove(n),

@@ -39,6 +39,9 @@ fn natk_pratt_parser_matches_stage0_expression_ast_shapes() {
         "1+2*3",
         "a-b-c",
         "(a+b)*c",
+        "(42,true)",
+        "(x,)",
+        "()",
         "true && false || true",
         "~a>>3",
         "a<<b+c",
@@ -76,6 +79,7 @@ fn malformed_expression_returns_source_error_not_success() {
     for source in [
         "1+",
         "(2*3",
+        "(1,,2)",
         "f(1,,2)",
         "x[ ]",
         "Pair{x:}",

@@ -45,6 +45,7 @@ fn natk_statement_and_type_parser_matches_stage0_block_ast() {
         "{match x { Token::End=>{return;},Token::Ident(p)=>{p.end},Token::Err(e)=>{return e;},} }",
         "{match x { Some(p)=>{return p;},None=>{return;},} }",
         "{let s=Pair{a:1,b:2}; s.a = s.b + 2; {foo();} s.a}",
+        "{let (x,flag):(u64,bool)=(42,true);if flag{return x;}return 0;}",
         "{}",
     ] {
         let parsed = parse(src).unwrap();

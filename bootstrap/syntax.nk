@@ -117,6 +117,7 @@ fn let_stmt(s:&Input,start:Span,limit:u64)->Parsed{
     if keyword(&s,m,"mut"){mutable=1;at=token_span(m).end;}
     let name:Token=next(&s,at);
     let n:Span=token_span(name);
+    if symbol(&s,name)==40{return tuple_let_stmt(&s,start,n,limit,mutable);}
     if !identity(name)||n.end>limit{return Parsed::Err(n);}
     at=n.end;
     let mut ty:SyntaxNode=empty();
@@ -138,6 +139,28 @@ fn let_stmt(s:&Input,start:Span,limit:u64)->Parsed{
             if symbol(&s,semi)!=59||end.end>limit{return Parsed::Err(end);}
             return Parsed::Ok(make(31,start.start,end.end,n.start,n.end,value.start,value.end,0,mutable,type_hash,value.hash));
         },
+        Parse::Err(e)=>{return Parsed::Err(e);},
+    }
+}
+fn tuple_let_stmt(s:&Input,start:Span,open:Span,limit:u64,mutable:u64)->Parsed{
+    let mut at:u64=open.end;let mut count:u64=0;let mut bindings:u64=0;let mut close_end:u64=0;
+    while at<limit{
+        let name:Token=next(&s,at);let p:Span=token_span(name);
+        if symbol(&s,name)==41&&count>0{close_end=p.end;break;}
+        if !identity(name)||p.end>limit{return Parsed::Err(p);}
+        count=count+1;bindings=rot(bindings,7)^span_hash(p);
+        let sep:Token=next(&s,p.end);let q:Span=token_span(sep);
+        if q.end>limit{return Parsed::Err(q);}
+        if symbol(&s,sep)==41{close_end=q.end;break;}
+        if symbol(&s,sep)!=44{return Parsed::Err(q);}at=q.end;
+    }
+    if close_end==0{return Parsed::Err(open);}
+    let mut type_hash:u64=0;at=close_end;
+    let colon:Token=next(&s,at);
+    if symbol(&s,colon)==58{match type_parse(&s,token_span(colon).end,limit){Parsed::Ok(t)=>{type_hash=t.hash;at=t.end;},Parsed::Err(e)=>{return Parsed::Err(e);},}}
+    let equal:Token=next(&s,at);let eq:Span=token_span(equal);if symbol(&s,equal)!=61||eq.end>limit{return Parsed::Err(eq);}
+    match expression(&s,eq.end,1,limit){
+        Parse::Ok(value)=>{let semi:Token=next(&s,value.end);let end:Span=token_span(semi);if symbol(&s,semi)!=59||end.end>limit{return Parsed::Err(end);}return Parsed::Ok(make(46,start.start,end.end,open.end,close_end,value.start,value.end,count,mutable,bindings^rot(type_hash,7),value.hash));},
         Parse::Err(e)=>{return Parsed::Err(e);},
     }
 }

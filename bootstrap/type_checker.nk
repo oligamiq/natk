@@ -28,6 +28,7 @@ use bootstrap::layout::type_noncopy;
 use bootstrap::layout::member_count;
 use bootstrap::layout::member_lookup;
 use bootstrap::layout::member_at;
+use bootstrap::layout::is_tuple;
 use bootstrap::layout::member_type;
 use bootstrap::layout::generic_template;
 use bootstrap::layout::generic_constructor_matches;
@@ -267,7 +268,7 @@ fn typed_finite(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&Block,
 }
 pub fn known(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&Block,owner:u64,n:ExprNode)->CheckResult{
     if n.kind==14||n.kind==20{return known_finite(&s,&symbols,&layout,&sigs,&locals,owner,n);}
-    if n.kind==1||n.kind==2{return good(0);}
+    if n.kind==1||n.kind==2||n.kind==25{return good(0);}
     if n.kind==4{return good(2);}
     if n.kind==3{
         let row:u64=find_local(&s,&locals,n.start,n.end);
@@ -448,6 +449,12 @@ pub fn typed(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&Block,own
         return bad(2,n.right_start,n.right_end);
     }
     let sc:u64=scope(&sigs,owner);
+    if n.kind==25{
+        if !is_tuple(&layout,ty)||n.arity!=member_count(&layout,ty)||type_noncopy(&layout,ty){return bad(5,n.start,n.end);}
+        let mut i:u64=0;let mut at:u64=n.right_start;
+        while i<n.arity{match expression(&s,at,1,n.right_end){Parse::Ok(item)=>{let member:u64=member_at(&layout,ty,i);let field:u64=member_type(&layout,member);let r:CheckResult=typed(&s,&symbols,&layout,&sigs,&locals,owner,item,field);if r.code!=0{return r;}let sep:Token=next(&s,item.end);at=token_span(sep).end;},Parse::Err(e)=>{return bad(1,e.start,e.end);},}i=i+1;}
+        return good(ty);
+    }
     if n.kind==13{
         if type_kind(&layout,ty)!=3||(k.value==0&&!generic_constructor_matches(&s,&layout,sc,n.left_start,n.left_end,ty)){return bad(5,n.start,n.end);}
         let total:u64=member_count(&layout,ty);

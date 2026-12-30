@@ -406,12 +406,25 @@ fn atom(s:&Input,t:Token,limit:u64)->Parse{
         Token::Symbol(q)=>{
             if symbol(&s,t)==39{return labeled_match(&s,q,limit);}
             if symbol(&s,t)!=40{return Parse::Err(q);}
+            let first:Token=next(&s,q.end);let fp:Span=token_span(first);
+            if symbol(&s,first)==41&&fp.end<=limit{return Parse::Ok(node(25,0,q.start,fp.end,0,0,q.end,fp.start,0,0,0));}
             match expression(&s,q.end,1,limit){
                 Parse::Ok(inner)=>{
-                    let close:Token=next(&s,inner.end);
-                    let r:Span=token_span(close);
-                    if symbol(&s,close)!=41||r.end>limit{return Parse::Err(r);}
-                    return Parse::Ok(node(6,0,q.start,r.end,inner.start,inner.end,0,0,1,inner.hash,0));
+                    let close:Token=next(&s,inner.end);let r:Span=token_span(close);
+                    if r.end>limit{return Parse::Err(r);}
+                    if symbol(&s,close)==41{return Parse::Ok(node(6,0,q.start,r.end,inner.start,inner.end,0,0,1,inner.hash,0));}
+                    if symbol(&s,close)!=44{return Parse::Err(r);}
+                    let mut at:u64=r.end;let mut count:u64=1;let mut hash:u64=inner.hash;
+                    while at<limit{
+                        let token:Token=next(&s,at);let p:Span=token_span(token);
+                        if p.end>limit{return Parse::Err(p);}
+                        if symbol(&s,token)==41{return Parse::Ok(node(25,0,q.start,p.end,0,0,q.end,p.start,count,0,hash));}
+                        match expression(&s,at,1,limit){
+                            Parse::Ok(item)=>{count=count+1;hash=rot(hash,7)^item.hash;let sep:Token=next(&s,item.end);let sp:Span=token_span(sep);if sp.end>limit{return Parse::Err(sp);}if symbol(&s,sep)==41{return Parse::Ok(node(25,0,q.start,sp.end,0,0,q.end,sp.start,count,0,hash));}if symbol(&s,sep)!=44{return Parse::Err(sp);}at=sp.end;},
+                            Parse::Err(e)=>{return Parse::Err(e);},
+                        }
+                    }
+                    return Parse::Err(span(at,at));
                 },
                 Parse::Err(e)=>{return Parse::Err(e);},
             }

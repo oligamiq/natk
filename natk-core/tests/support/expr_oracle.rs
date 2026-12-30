@@ -204,6 +204,15 @@ pub fn ast(e: &Spanned<Expr<'_>>) -> u64 {
             );
             (23, 0, arguments.len() as u64, ast(callee), list)
         }
+        Expr::Tuple(items) => (
+            25,
+            0,
+            items.len() as u64,
+            0,
+            items
+                .iter()
+                .fold(0u64, |h, item| h.rotate_left(7) ^ ast(item)),
+        ),
         Expr::Try(x) => (12, 0, 1, ast(x), 0),
         Expr::StructLiteral { name, fields } => (
             13,

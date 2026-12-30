@@ -449,6 +449,7 @@ enum ObligationClass {
 struct EnumDef<'src> {
     name: &'src str,
     generic_origin: Option<&'src str>,
+    tuple_layout: bool,
     variants: Vec<(&'src str, ScalarType)>,
     try_tags: Option<(usize, usize)>,
     noncopy: bool,
@@ -1431,6 +1432,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
                     Some(self.product(name)?)
                 }
             }
+            Expr::Tuple(_) => None,
             Expr::Group(inner) => self.known(inner)?,
             Expr::Number(_) | Expr::StringLiteral(_) => None,
             Expr::Bool(_) => Some(ScalarType::Bool),
@@ -1747,6 +1749,26 @@ impl<'src, 'sig> Body<'src, 'sig> {
                     self.set_moved(name, true);
                 }
                 self.load(b.index, b.ty);
+            }
+            Expr::Tuple(items) => {
+                let ScalarType::Product { id, .. } = ty else {
+                    return fail(node.span, "tuple value requires a structural tuple type");
+                };
+                if !self.enums[id as usize].tuple_layout
+                    || items.len() != self.enums[id as usize].product_types.len()
+                {
+                    return fail(node.span, "tuple arity or type mismatch");
+                }
+                if self.noncopy(ty) {
+                    return fail(node.span, "owned tuple layout is not yet supported");
+                }
+                for (i, item) in items.iter().enumerate() {
+                    let field = self.enums[id as usize].product_types[i];
+                    self.expr(item, Some(field))?;
+                    if field == ScalarType::Bool {
+                        self.push(I::I64ExtendI32U);
+                    }
+                }
             }
             Expr::StructLiteral { name, fields } => {
                 let product = self.product_context(name, Some(ty))?;
@@ -2782,6 +2804,51 @@ impl<'src, 'sig> Body<'src, 'sig> {
                     known.insert(binding.index, (ty, tag));
                 }
             }
+            Statement::LetTuple {
+                mutable,
+                bindings,
+                ty,
+                value,
+            } => {
+                let expected = ty.as_ref().map(|t| scalar(t, self.enums)).transpose()?;
+                let actual = self.expr(value, expected)?;
+                let ScalarType::Product { id, .. } = actual else {
+                    return fail(value.span, "destructure requires a structural tuple");
+                };
+                if !self.enums[id as usize].tuple_layout
+                    || bindings.len() != self.enums[id as usize].product_types.len()
+                {
+                    return fail(value.span, "tuple destructure arity or type mismatch");
+                }
+                if self.noncopy(actual) {
+                    return fail(value.span, "owned tuple destructure is not yet supported");
+                }
+                let temp = self.fresh_local(actual);
+                self.store(temp, actual);
+                for (i, name) in bindings.iter().enumerate() {
+                    if name.value == "_" {
+                        continue;
+                    }
+                    let field = self.enums[id as usize].product_types[i];
+                    let index = self.fresh_local(field);
+                    self.push(I::LocalGet(temp + i as u32));
+                    if field == ScalarType::Bool {
+                        self.push(I::I32WrapI64);
+                    }
+                    self.store(index, field);
+                    self.bind(
+                        name,
+                        Binding {
+                            index,
+                            ty: field,
+                            mutable: *mutable,
+                            moved: false,
+                            moved_fields: 0,
+                            borrowed: None,
+                        },
+                    )?;
+                }
+            }
             Statement::Assign { target, value } => {
                 if let Expr::Member { value: owner, name } = &target.value {
                     if let Some((product, index, field_ty)) = self.product_member(owner, name)? {
@@ -3445,6 +3512,7 @@ fn collect_nominal_layouts<'src>(module: &crate::Module<'src>) -> CResult<Vec<En
             enums.push(EnumDef {
                 name: r.name.value,
                 generic_origin: None,
+                tuple_layout: false,
                 variants: vec![],
                 try_tags: None,
                 noncopy: true,
@@ -3512,6 +3580,7 @@ fn collect_nominal_layouts<'src>(module: &crate::Module<'src>) -> CResult<Vec<En
             enums.push(EnumDef {
                 name: st.name.value,
                 generic_origin: st.generic_origin,
+                tuple_layout: st.tuple_layout,
                 variants: vec![],
                 try_tags: None,
                 noncopy,
@@ -3647,6 +3716,7 @@ fn collect_nominal_layouts<'src>(module: &crate::Module<'src>) -> CResult<Vec<En
             enums.push(EnumDef {
                 name: e.name.value,
                 generic_origin: e.generic_origin,
+                tuple_layout: false,
                 variants,
                 try_tags,
                 noncopy,
@@ -5896,6 +5966,7 @@ mod task_obligation_tests {
         let resource = |name| EnumDef {
             name,
             generic_origin: None,
+            tuple_layout: false,
             variants: vec![],
             try_tags: None,
             noncopy: true,
@@ -5907,6 +5978,7 @@ mod task_obligation_tests {
         let sum = |name, payload| EnumDef {
             name,
             generic_origin: None,
+            tuple_layout: false,
             variants: vec![("Held", payload), ("Empty", ScalarType::Unit)],
             try_tags: None,
             noncopy: true,

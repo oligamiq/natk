@@ -438,6 +438,22 @@ impl<'a, 'src: 'a> Resolver<'a, 'src> {
                 self.expr(&mut value.value, scope);
                 scope.last_mut().unwrap().insert(name.value);
             }
+            Statement::LetTuple {
+                bindings,
+                ty,
+                value,
+                ..
+            } => {
+                if let Some(t) = ty {
+                    self.ty(t);
+                }
+                self.expr(&mut value.value, scope);
+                for binding in bindings {
+                    if binding.value != "_" {
+                        scope.last_mut().unwrap().insert(binding.value);
+                    }
+                }
+            }
             Statement::Assign { target, value } => {
                 self.expr(&mut target.value, scope);
                 self.expr(&mut value.value, scope);
@@ -540,6 +556,11 @@ impl<'a, 'src: 'a> Resolver<'a, 'src> {
                 }
                 for a in arguments {
                     self.expr(&mut a.value, scope);
+                }
+            }
+            Expr::Tuple(items) => {
+                for item in items {
+                    self.expr(&mut item.value, scope);
                 }
             }
             Expr::StructLiteral { name, fields } => {

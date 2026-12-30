@@ -149,6 +149,11 @@ pub(super) fn collect_reads<'src>(expr: &Expr<'src>, live: &mut Live<'src>) {
             collect_reads(&value.value, live);
             collect_reads(&index.value, live);
         }
+        Expr::Tuple(items) => {
+            for item in items {
+                collect_reads(&item.value, live);
+            }
+        }
         Expr::StructLiteral { fields, .. } => {
             for (_, v) in fields {
                 collect_reads(&v.value, live);
@@ -189,6 +194,16 @@ fn suffix_live_impl<'src>(
         match &statement.value {
             Statement::Let { name, value, .. } => {
                 live.remove(name.value);
+                collect_reads(&value.value, &mut live);
+            }
+            Statement::LetTuple {
+                bindings, value, ..
+            } => {
+                for b in bindings {
+                    if b.value != "_" {
+                        live.remove(b.value);
+                    }
+                }
                 collect_reads(&value.value, &mut live);
             }
             Statement::Assign { target, value } => {

@@ -138,16 +138,19 @@ fn bound_generic(s:&Input,b:&Block,owner:u64,start:u64,end:u64)->u64{
 }
 // Lookup is separate from construction. It parses the exact type syntax and
 // compares every resolved concrete argument row. No implicit bare template.
+// Structural tuple identity is distinct from nominal product identity.
+pub fn is_tuple(b:&Block,id:u64)->bool{return type_kind(&b,id)==3&&(cell(&b,id,7)&32)!=0;}
 pub fn applied_type(s:&Input,b:&Block,scope:u64,n:SyntaxNode)->u64{return applied_type_depth(&s,&b,scope,n,0);}
 fn applied_type_depth(s:&Input,b:&Block,scope:u64,n:SyntaxNode,depth:u64)->u64{
     if depth>=64{return 0;}
     if n.kind==20{return type_lookup(&s,&b,scope,n.name_start,n.name_end);}
-    if n.kind!=23{return 0;}
-    let template:u64=generic_template(&b,&s,scope,n.name_start,n.name_end);
-    if template==0||n.count!=cell(&b,template,6){return 0;}
+    if n.kind!=23&&n.kind!=24{return 0;}
+    let mut template:u64=0;
+    if n.kind==23{template=generic_template(&b,&s,scope,n.name_start,n.name_end);if template==0||n.count!=cell(&b,template,6){return 0;}}
+    else if n.count==0{return 0;}
     let mut id:u64=16;let end_id:u64=rows(&b)+16;
     while id<end_id{
-        if (type_kind(&b,id)==3||type_kind(&b,id)==4)&&(cell(&b,id,7)&16)!=0&&cell(&b,id,4)==template{
+        if (n.kind==23&&(type_kind(&b,id)==3||type_kind(&b,id)==4)&&(cell(&b,id,7)&16)!=0&&cell(&b,id,4)==template)||(n.kind==24&&is_tuple(&b,id)&&member_count(&b,id)==n.count){
             let mut at:u64=n.body_start;let mut ord:u64=0;let mut matches:bool=true;
             while ord<n.count{
                 match type_parse(&s,at,n.end){
@@ -211,6 +214,7 @@ pub fn member_count(b:&Block,id:u64)->u64{
     return 0;
 }
 pub fn member_lookup(s:&Input,b:&Block,owner:u64,start:u64,end:u64)->u64{
+    if is_tuple(&b,owner){return 0;}
     let end_id:u64=rows(&b)+16;
     let mut id:u64=16;
     while id<end_id{
@@ -430,6 +434,10 @@ fn aggregate_members(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode,id:u64,kind:u6
             match type_parse(&s,token_span(marker).end,n.body_end){
                 Parsed::Ok(parsed)=>{
                     if parsed.kind==20{ty=bound_generic(&s,&b,id,parsed.name_start,parsed.name_end);}else{ty=0;}
+                    if ty==0&&parsed.kind==24{
+                        let tuple:LayoutResult=instantiate_type(&s,&mut b,scope,parsed);
+                        if tuple.code!=0{return tuple;}ty=tuple.value;
+                    }
                     if ty==0{ty=parse_named_type(&s,&b,scope,parsed);}
                     let tk:u64=type_kind(&b,ty);
                     if kind==3&&ty!=1&&ty!=2{
@@ -464,9 +472,10 @@ fn instantiate_type(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode)->LayoutResult{
 fn instantiate_type_depth(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode,depth:u64)->LayoutResult{
     if depth>=64{return bad(7,n.start,n.end);}
     if n.kind==20{let ty:u64=type_lookup(&s,&b,scope,n.name_start,n.name_end);if ty==0{return bad(7,n.start,n.end);}return ok(ty);}
-    if n.kind!=23{return bad(7,n.start,n.end);}
-    let template:u64=generic_template(&b,&s,scope,n.name_start,n.name_end);
-    if template==0||n.count!=cell(&b,template,6){return bad(7,n.start,n.end);}
+    if n.kind!=23&&n.kind!=24{return bad(7,n.start,n.end);}
+    let mut template:u64=0;
+    if n.kind==23{template=generic_template(&b,&s,scope,n.name_start,n.name_end);if template==0||n.count!=cell(&b,template,6){return bad(7,n.start,n.end);}}
+    else if n.count==0||n.count>16{return bad(7,n.start,n.end);}
     let mut at:u64=n.body_start;let mut i:u64=0;
     // Resolve nested argument keys first; then actual lookup can detect a
     // previously materialized key without duplicating it.
@@ -478,8 +487,20 @@ fn instantiate_type_depth(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode,depth:u64
     }
     let found:u64=applied_type(&s,&b,scope,n);if found!=0{return ok(found);}
     let mut candidates:u64=0;let mut row:u64=16;let end_row:u64=rows(&b)+16;
-    while row<end_row{if (type_kind(&b,row)==3||type_kind(&b,row)==4)&&(cell(&b,row,7)&16)!=0{candidates=candidates+1;}row=row+1;}
+    while row<end_row{if ((type_kind(&b,row)==3||type_kind(&b,row)==4)&&(cell(&b,row,7)&16)!=0)||is_tuple(&b,row){candidates=candidates+1;}row=row+1;}
     if candidates>=256{return bad(7,n.start,n.end);}
+    if n.kind==24{
+        let id:u64=rows(&b)+16;
+        if !append(&mut b,3,scope,n.start,n.end,0,n.count,n.count,32,n.start,n.end){return bad(11,n.start,n.end);}
+        i=0;at=n.body_start;
+        while i<n.count{
+            match type_parse(&s,at,n.end){
+                Parsed::Ok(child)=>{let ty:u64=applied_type(&s,&b,scope,child);if ty!=1&&ty!=2{return bad(7,child.start,child.end);}if !append(&mut b,8,scope,child.start,child.end,id,ty,i,0,child.start,child.end)||!append(&mut b,5,scope,child.start,child.end,id,ty,i,0,child.start,child.end){return bad(11,child.start,child.end);}let sep:Token=next(&s,child.end);at=token_span(sep).end;},
+                Parsed::Err(e)=>{return bad(1,e.start,e.end);},
+            }i=i+1;
+        }
+        return ok(id);
+    }
     let ds:u64=cell(&b,template,10);let de:u64=cell(&b,template,11);
     match item(&s,ds,de){
         Parsed::Ok(st)=>{
@@ -518,20 +539,21 @@ fn discover_function_types(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode)->Layout
     while i<n.count{
         let param:Token=next(&s,at);let colon:Token=next(&s,token_span(param).end);
         match type_parse(&s,token_span(colon).end,n.body_start){
-            Parsed::Ok(t)=>{if t.kind==23{let r:LayoutResult=instantiate_type(&s,&mut b,scope,t);if r.code!=0{return r;}}let sep:Token=next(&s,t.end);at=token_span(sep).end;},
+            Parsed::Ok(t)=>{if t.kind==23||t.kind==24{let r:LayoutResult=instantiate_type(&s,&mut b,scope,t);if r.code!=0{return r;}}let sep:Token=next(&s,t.end);at=token_span(sep).end;},
             Parsed::Err(e)=>{return bad(1,e.start,e.end);},
         }i=i+1;
     }
     let close:Token=next(&s,at);if symbol(&s,close)==41{at=token_span(close).end;}
     let arrow:Token=next(&s,at);
-    if symbol(&s,arrow)==15917{match type_parse(&s,token_span(arrow).end,n.body_start){Parsed::Ok(t)=>{if t.kind==23{let r:LayoutResult=instantiate_type(&s,&mut b,scope,t);if r.code!=0{return r;}}},Parsed::Err(e)=>{return bad(1,e.start,e.end);},}}
+    if symbol(&s,arrow)==15917{match type_parse(&s,token_span(arrow).end,n.body_start){Parsed::Ok(t)=>{if t.kind==23||t.kind==24{let r:LayoutResult=instantiate_type(&s,&mut b,scope,t);if r.code!=0{return r;}}},Parsed::Err(e)=>{return bad(1,e.start,e.end);},}}
     at=n.body_start;
     while at<n.body_end{
         let tok:Token=next(&s,at);let span:Span=token_span(tok);if span.end<=at||span.start>=n.body_end{break;}at=span.end;
         if keyword(&s,tok,"let"){
             let mut name:Token=next(&s,at);if keyword(&s,name,"mut"){name=next(&s,token_span(name).end);}
+            if symbol(&s,name)==40{let mut offset:u64=token_span(name).end;while offset<n.body_end{let part:Token=next(&s,offset);let q:Span=token_span(part);if q.end<=offset{break;}if symbol(&s,part)==41{name=part;break;}offset=q.end;}}
             let colon:Token=next(&s,token_span(name).end);
-            if symbol(&s,colon)==58{match type_parse(&s,token_span(colon).end,n.body_end){Parsed::Ok(t)=>{if t.kind==23{let r:LayoutResult=instantiate_type(&s,&mut b,scope,t);if r.code!=0{return r;}}at=t.end;},Parsed::Err(e)=>{return bad(1,e.start,e.end);},}}
+            if symbol(&s,colon)==58{match type_parse(&s,token_span(colon).end,n.body_end){Parsed::Ok(t)=>{if t.kind==23||t.kind==24{let r:LayoutResult=instantiate_type(&s,&mut b,scope,t);if r.code!=0{return r;}}at=t.end;},Parsed::Err(e)=>{return bad(1,e.start,e.end);},}}
         }
     }
     return ok(0);
@@ -727,9 +749,7 @@ pub fn collect_resolved_layouts(s:&Input,symbols:&Block,b:&mut Block)->LayoutRes
     if p.code!=0{return p;}
     let e:LayoutResult=resolved_pass(&s,&symbols,&mut b,64);
     if e.code!=0{return e;}
-    let mut generic:bool=false;let mut row:u64=16;let end_row:u64=rows(&b)+16;
-    while row<end_row{if cell(&b,row,0)==7{generic=true;break;}row=row+1;}
-    if generic{
+    {
         i=0;while i<count{
             if symbol_field(&symbols,i,0)==2&&symbol_field(&symbols,i,6)==60{
                 match item(&s,symbol_field(&symbols,i,4),symbol_field(&symbols,i,5)){

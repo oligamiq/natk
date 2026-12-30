@@ -27,6 +27,8 @@ struct Context<'a> {
     module: &'a Module<'a>,
     names: &'a [OnceCell<String>],
     keys: Vec<Key<'a>>,
+    tuples: Vec<(Vec<&'a str>, Span)>,
+    tuple_names: &'a [OnceCell<String>],
 }
 type Substitutions<'a> = [(&'a str, &'a str)];
 
@@ -45,6 +47,21 @@ fn template_info<'m, 'a>(item: &'m Item<'a>) -> Option<(&'a str, &'m [Spanned<&'
 }
 
 impl<'a> Context<'a> {
+    fn nominal_instance_count(&self) -> usize {
+        self.keys
+            .iter()
+            .filter(|k| {
+                matches!(
+                    self.module.items[k.template].value,
+                    Item::Struct(_) | Item::Enum(_)
+                )
+            })
+            .count()
+    }
+    fn layout_instance_count(&self) -> usize {
+        self.nominal_instance_count() + self.tuples.len()
+    }
+
     fn template(&self, name: &str, nominal: bool) -> Option<usize> {
         self.module.items.iter().position(|item| match &item.value {
             Item::Function(f) if !nominal => f.name.value == name && !f.type_parameters.is_empty(),
@@ -61,6 +78,10 @@ impl<'a> Context<'a> {
                 Item::Enum(e) => e.name.value == name && e.type_parameters.is_empty(),
                 _ => false,
             })
+            || self
+                .tuple_names
+                .iter()
+                .any(|n| n.get().is_some_and(|s| s == name))
             || self.keys.iter().enumerate().any(|(i, k)| {
                 matches!(
                     self.module.items[k.template].value,
@@ -85,8 +106,38 @@ impl<'a> Context<'a> {
                 ty.value = Type::Named(concrete);
             }
             Type::Tuple(items) => {
-                for a in items {
+                for a in items.iter_mut() {
                     self.lower_type(a, env)?;
+                }
+                if !items.is_empty() {
+                    if items.len() > 16 {
+                        return Err(error(ty.span, "tuple field budget exceeded"));
+                    }
+                    let mut elements = Vec::new();
+                    for a in items {
+                        let Type::Named(n) = a.value else {
+                            return Err(error(
+                                a.span,
+                                "tuple element needs finite concrete layout",
+                            ));
+                        };
+                        elements.push(n);
+                    }
+                    let id = if let Some(id) = self.tuples.iter().position(|(k, _)| *k == elements)
+                    {
+                        id
+                    } else {
+                        if self.layout_instance_count() == MAX_INSTANCES {
+                            return Err(error(ty.span, "concrete layout instance budget exceeded"));
+                        }
+                        self.tuples.push((elements, ty.span));
+                        self.tuples.len() - 1
+                    };
+                    ty.value = Type::Named(
+                        self.tuple_names[id]
+                            .get_or_init(|| format!("$tuple:{id}"))
+                            .as_str(),
+                    );
                 }
             }
             Type::Frozen(inner) | Type::Reference { inner, .. } => self.lower_type(inner, env)?,
@@ -141,8 +192,11 @@ impl<'a> Context<'a> {
         let id = if let Some(id) = self.keys.iter().position(|k| *k == key) {
             id
         } else {
-            if self.keys.len() == MAX_INSTANCES {
-                return Err(error(span, "generic instance budget exhausted"));
+            if nominal && self.layout_instance_count() == MAX_INSTANCES {
+                return Err(error(span, "concrete layout instance budget exceeded"));
+            }
+            if !nominal && self.keys.len() - self.nominal_instance_count() == MAX_INSTANCES {
+                return Err(error(span, "generic function instance budget exhausted"));
             }
             self.keys.push(key);
             self.keys.len() - 1
@@ -202,6 +256,12 @@ impl<'a> Context<'a> {
         match s {
             Statement::Attributed { statement, .. } => self.stmt(&mut statement.value, env)?,
             Statement::Let { ty, value, .. } => {
+                if let Some(ty) = ty {
+                    self.lower_type(ty, env)?;
+                }
+                self.expr(value, env)?;
+            }
+            Statement::LetTuple { ty, value, .. } => {
                 if let Some(ty) = ty {
                     self.lower_type(ty, env)?;
                 }
@@ -289,6 +349,11 @@ impl<'a> Context<'a> {
                     self.expr(&mut a.value.body, env)?;
                 }
             }
+            Expr::Tuple(items) => {
+                for item in items {
+                    self.expr(item, env)?;
+                }
+            }
             Expr::StructLiteral { fields, .. } => {
                 for (_, v) in fields {
                     self.expr(v, env)?;
@@ -314,6 +379,60 @@ impl<'a> Context<'a> {
     }
 }
 
+fn ty_has_tuple(t: &Type<'_>) -> bool {
+    match t {
+        Type::Tuple(_) => true,
+        Type::Applied { arguments, .. } => arguments.iter().any(|a| ty_has_tuple(&a.value)),
+        Type::Reference { inner, .. } | Type::Frozen(inner) => ty_has_tuple(&inner.value),
+        Type::Named(_) => false,
+    }
+}
+fn stmt_has_tuple(s: &Statement<'_>) -> bool {
+    match s {
+        Statement::Let { ty, .. } | Statement::LetTuple { ty, .. } => {
+            ty.as_ref().is_some_and(|t| ty_has_tuple(&t.value))
+        }
+        Statement::Attributed { statement, .. } => stmt_has_tuple(&statement.value),
+        Statement::While { body, .. } => block_has_tuple(&body.value),
+        Statement::If {
+            then_block,
+            otherwise,
+            ..
+        } => {
+            block_has_tuple(&then_block.value)
+                || otherwise.as_ref().is_some_and(|o| stmt_has_tuple(&o.value))
+        }
+        Statement::Match { arms, .. } => arms.iter().any(|a| block_has_tuple(&a.value.body.value)),
+        Statement::Block(b) => block_has_tuple(&b.value),
+        _ => false,
+    }
+}
+fn block_has_tuple(b: &Block<'_>) -> bool {
+    b.statements.iter().any(|s| stmt_has_tuple(&s.value))
+}
+fn item_has_tuple(item: &Item<'_>) -> bool {
+    match item {
+        Item::Function(f) => {
+            f.parameters.iter().any(|p| ty_has_tuple(&p.value.ty.value))
+                || f.result.as_ref().is_some_and(|t| ty_has_tuple(&t.value))
+                || block_has_tuple(&f.body.value)
+        }
+        Item::Host(h) => {
+            h.parameters.iter().any(|p| ty_has_tuple(&p.value.ty.value))
+                || h.result.as_ref().is_some_and(|t| ty_has_tuple(&t.value))
+        }
+        Item::Struct(st) => st.fields.iter().any(|f| ty_has_tuple(&f.value.ty.value)),
+        Item::Enum(e) => e.variants.iter().any(|v| {
+            v.value
+                .payload
+                .as_ref()
+                .is_some_and(|t| ty_has_tuple(&t.value))
+        }),
+        Item::Statement(s) => stmt_has_tuple(s),
+        _ => false,
+    }
+}
+
 /// The callback borrows canonical names only while the fixed-capacity name
 /// table lives. Instances are generated in source order and reuse exact keys.
 pub(crate) fn with_functions<R>(
@@ -333,7 +452,7 @@ pub(crate) fn with_functions<R>(
         .items
         .iter()
         .any(|i| template_info(&i.value).is_some_and(|(_, p)| !p.is_empty()));
-    if !has_templates {
+    if !has_templates && !module.items.iter().any(|i| item_has_tuple(&i.value)) {
         return run(module);
     }
     // The no-import path must not let removing templates hide duplicate
@@ -375,11 +494,14 @@ pub(crate) fn with_functions<R>(
     // OnceCell references remain stable; strings are allocated only when a
     // unique specialization needs a mangled internal name, and freed when
     // the actual lowering callback returns.
-    let names: Vec<OnceCell<String>> = (0..MAX_INSTANCES).map(|_| OnceCell::new()).collect();
+    let names: Vec<OnceCell<String>> = (0..2 * MAX_INSTANCES).map(|_| OnceCell::new()).collect();
+    let tuple_names: Vec<OnceCell<String>> = (0..MAX_INSTANCES).map(|_| OnceCell::new()).collect();
     let mut ctx = Context {
         module,
         names: &names,
         keys: Vec::new(),
+        tuples: Vec::new(),
+        tuple_names: &tuple_names,
     };
     let mut concrete = Module {
         items: Vec::with_capacity(module.items.len()),
@@ -427,6 +549,57 @@ pub(crate) fn with_functions<R>(
         ctx.declaration(&mut item.value, &env)?;
         concrete.items.push(item);
         cursor += 1;
+    }
+    const FIELDS: [&str; 16] = [
+        "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15",
+    ];
+    for (i, (elements, span)) in ctx.tuples.iter().enumerate() {
+        let name = tuple_names[i]
+            .get()
+            .ok_or_else(|| error(*span, "missing tuple shape"))?
+            .as_str();
+        let fields = elements
+            .iter()
+            .enumerate()
+            .map(|(i, ty)| Spanned {
+                span: *span,
+                value: Field {
+                    public: false,
+                    name: Spanned {
+                        span: *span,
+                        value: FIELDS[i],
+                    },
+                    ty: Spanned {
+                        span: *span,
+                        value: Type::Named(ty),
+                    },
+                },
+            })
+            .collect();
+        concrete.items.push(Spanned {
+            span: *span,
+            value: Item::Struct(StructDecl {
+                public: false,
+                attributes: vec![Spanned {
+                    span: *span,
+                    value: Attribute {
+                        name: Spanned {
+                            span: *span,
+                            value: "copy",
+                        },
+                        arguments: vec![],
+                    },
+                }],
+                name: Spanned {
+                    span: *span,
+                    value: name,
+                },
+                type_parameters: vec![],
+                generic_origin: None,
+                tuple_layout: true,
+                fields,
+            }),
+        });
     }
     run(&concrete)
 }
