@@ -159,6 +159,9 @@ pub struct Attribute<'src> {
 pub struct Function<'src> {
     /// Internal declaring source unit; linker sets this before specialization.
     pub(crate) source_module: Option<usize>,
+    // Original source associated member identity, assigned only by the linker
+    // before template expansion. Method arity excludes owner binders.
+    pub(crate) associated_member: Option<(&'src str, usize)>,
     pub public: bool,
     pub is_async: bool,
     pub attributes: Vec<Spanned<Attribute<'src>>>,

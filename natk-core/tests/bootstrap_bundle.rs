@@ -14898,3 +14898,73 @@ fn native_repeated_select_ready_final_proof_preserves_opaque_effects() {
     assert!(natk_core::compile(&bad).is_err());
     r35_reject(&c, &bad, &modules, None);
 }
+
+#[test]
+fn native_value_receiver_does_not_inherit_direct_guard_proof() {
+    use wasmparser::{Operator, Parser, Payload};
+    let c = r52_native_test_compiler();
+    let s = r13_native_repeat_source(false, false, false, false);
+    let test = format!(
+        "{R30_STD_TEST}\nimpl TestPair{{pub fn finish_left(self)->TestWinner{{return finish_pair(self,false);}}}}"
+    );
+    let select = R30_STD_SELECT.replace(
+        "if left==1{return SelectStep::Left(finish_pair(pair,false));}",
+        "if left==1{return SelectStep::Left(pair.finish_left());}",
+    );
+    assert_ne!(select, R30_STD_SELECT);
+    let modules = [
+        ("std::task::select2_async", R37B_SELECT_ASYNC),
+        ("std::task::select2", select.as_str()),
+        ("std::task::test_async", R32_ASYNC),
+        ("std::task::test", test.as_str()),
+    ];
+    let registry = modules
+        .iter()
+        .map(|(path, source)| natk_core::SourceModule { path, source })
+        .collect::<Vec<_>>();
+    let rust = natk_core::compile_with_modules(&s, &registry).unwrap();
+    // Rust and Native number branch edges differently. Count actual
+    // graph imports and each physical Call without assuming numbering.
+    let mut imported = 0u32;
+    let mut markers = std::collections::HashMap::new();
+    let mut exports = 0;
+    for payload in Parser::new(0).parse_all(rust.wasm()) {
+        match payload.unwrap() {
+            Payload::ImportSection(section) => {
+                for import in section.into_imports() {
+                    let import = import.unwrap();
+                    if import.module == "natk.codrive.test.graph.v1" {
+                        markers.insert(imported, 0);
+                    }
+                    imported += 1;
+                }
+            }
+            Payload::ExportSection(section) => exports = section.count(),
+            Payload::CodeSectionEntry(body) => {
+                for operator in body.get_operators_reader().unwrap() {
+                    if let Operator::Call { function_index } = operator.unwrap()
+                        && let Some(count) = markers.get_mut(&function_index)
+                    {
+                        *count += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!((markers.len(), exports), (3, 4));
+    assert!(markers.values().all(|count| *count == 1));
+    let (v, r) = natk_core::execute_with_codrive_wakes(&rust, 3_000_000, []).unwrap();
+    assert_eq!(v, Value::U64(2108));
+    assert_eq!((r.registrations, r.workers_started), (0, 0));
+    let (status, bytes) = output(&c, framed(&s, &modules));
+    assert_eq!(status, Value::U64(0));
+    let bytes = bytes.unwrap();
+    // Protected tag proof only understands direct callees. The actual
+    // member call is emitted but cannot inherit a source direct-call fact.
+    assert_eq!(r13_native_physical_topology(&bytes), (3, 4));
+    let a = natk_core::load_bootstrap_artifact(bytes).unwrap();
+    let (v, r) = natk_core::execute_with_codrive_wakes(&a, 3_000_000, []).unwrap();
+    assert_eq!(v, Value::U64(2108));
+    assert_eq!((r.registrations, r.workers_started), (0, 0));
+}

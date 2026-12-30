@@ -27,6 +27,7 @@ struct Key<'a> {
 // identifiers and ordinary type-parameter substitution keys.
 pub(crate) const ASSOCIATED_SELF: &str = "$impl-self";
 pub(crate) const ASSOCIATED_VALUE_SELF: &str = "$impl-value-self";
+pub(crate) const ASSOCIATED_SHADOW_SELF: &str = "$impl-shadow-self";
 
 #[derive(Clone, Copy)]
 pub(crate) struct AssociatedDecl<'a> {
@@ -527,6 +528,12 @@ impl<'a> Context<'a> {
                         callee.value = Expr::Name(concrete);
                     }
                     Expr::Path { namespace, name } => {
+                        if *namespace == ASSOCIATED_SHADOW_SELF {
+                            return Err(error(
+                                callee.span,
+                                "shadowed generic receiver requires typed demand discovery",
+                            ));
+                        }
                         let lexical_receiver = *namespace == ASSOCIATED_VALUE_SELF;
                         let receiver_parameter =
                             env.iter().any(|(parameter, _)| *parameter == *namespace);

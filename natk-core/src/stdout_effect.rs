@@ -823,6 +823,7 @@ fn compile_policy(function: &Function<'_>, profile: BuildProfile) -> CResult<Tra
             refs: vec![None; 2],
             result: ScalarType::U64,
             flavor: None,
+            receiver: None,
         },
     );
     let mut body = Body::new(&sigs, &[], Some(ScalarType::U64), function.source_module);

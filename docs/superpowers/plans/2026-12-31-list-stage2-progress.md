@@ -477,3 +477,108 @@ source-read parity passed. Receipts `broad.log`, `tooling-green.log`,
 `stock-fp.log` and three output modules in evidence directory above;
 initial RED and focused logs in D1 evidence directory. D2 bounded
 lexical actual receiver gate accepted. D3/D4 and Stage2E remain OPEN.
+
+## Stage2D3 — Typed value receiver on an extant concrete callable
+
+Actual ordinary value-expression receiver dispatch, including effectful
+temporary and chained receivers, now uses the receiver's checked nominal
+type, original declared member and source-module visibility. Rust Function
+retains linker-assigned original member + source explicit method arity
+before flattening, including actual specialized clones. Signature records
+only ordinary receiver methods (source method count0, marked by-value
+first parameter), actual concrete nominal identity, original source module
+and visibility. Host/synthetic signatures do not gain receiver metadata;
+backing sync Functions use the same ordinary signature builder. A plain
+dot cannot silently select a concrete specialization of an explicit
+method-generic declaration. Body resolves actual typed receiver, requires
+one exact accessible existing signature, inserts receiver into the same
+argument iteration once, before explicit operands. The D2 already-expanded
+Name+first argument is not injected again. Shared move/loan restoration
+and in-flight owner/task constraints remain unchanged.
+
+Native ordinary known/type/emit calls resolve exact original type
+declaration via actual receiver type, actual source visible member and
+existing callable with marked mode0 param0, exact owner env and no explicit
+method generic args. Receiver source expression checked/emitted exactly
+once before explicit operands, matching Rust by-value semantics. No
+additional method instantiation in D3. Concrete owner methods were already
+materialized: skip D2 dot pre-discovery for concrete lexical owner,
+allow actual shadowed concrete B receiver. Generic lexical shadow remains
+bounded until D4 true typed-demand pass replaces raw generic pre-discovery.
+Do not eagerly reject unused generic method bodies: deferred internal
+marker only when real specialization reached, same as Native existing
+bounded template coverage. No new target grammar or memory semantics.
+
+Protected direct-only facts still call original function_at; Native
+fact_no_early now rejects non-direct callee before assuming explicit
+argument list contains every early-return operand. An effectful member
+receiver can itself Try/return early. Actual member guard test verifies
+Rust and Native retain three graph imports and four state exports with
+physical calls, execute2108 with zero actual registrations/workers.
+Native exact original edge order remains verified; Rust uses different
+valid numbering, so assert actual per-marker Call count rather than
+imposing Native edge numbering.
+
+Actual RED PID1701941 exit101 (Rust no direct named call; Native actual
+status89747637267660). Rust PID1702756 exit0 all8 and Native PID1703464
+exit0 both new typed receiver tests. Extended PID1704442 exit0 20/20:
+actual effect order/once via mutable Cell source then arg, zero-explicit
+arg effect retained, concrete and pre-materialized generic exact identity,
+concrete shadow, actual Try receiver early return, actual matched legal
+in-flight nonCopy receiver argument and negative later Try abandonment,
+imported same-spelled owners and foreign private method rejection,
+original lexical/public/private rules, real TestOp generic-free external
+typed helper moves and executes42 with one worker/resume/settlement,
+duplicate owner use rejected. Source guard test Native PID1705247 green;
+both graph compilers test updated for valid differing edge numbering.
+Independent source review identified unused-generic diagnostic mismatch.
+Actual RED PID1707484 Native unused template accepted and instantiated
+shadow rejected, Rust erroneously rejected unused; deferred marker fixes
+actual specialization timing. Final actual receiver PID1708569 exit0 23/23
+(Native11, Rust12) including Rust backed Pending helper42/one resume.
+
+Native finite Pending backend does NOT yet cover the same Input-acquire,
+await, match/resume helper path: actual Native typed fixture status202
+(PID1706335), exact explicit Counter::add baseline and plain scalar
+helper also status202/0B (PID1707484). Prior exact D2 stage3 command
+plain scalar fixture also exit1/0B, packed status38620346176714 code202
+(PID1708378). This is an existing backend boundary, not a receiver
+regression; Rust actual backing test retained, Native unsupported probe
+receipts preserved rather than pretending an accepted program. Both
+actual ordinary and CoDrive typed helper paths pass.
+
+Frozen native source exact 27 units, 1,261,312 B SHA256
+`002e11684eafda5511d9f47fde721f3c2841320f1fd42eeb47975d729f975702`
+in /mnt/xubuntu-extra/natk-list-stage2d3-typed-evidence/compiler.nkb.
+Final protected regression, tooling, broad and fresh 3gen proof pending.
+D4 genuinely missing generic-owner signature demand remains OPEN; D3
+requires a real extant selected signature, no arbitrary inference.
+
+Final protected PID1712219 exit0 87.63s: both actual graph compilers
+physical edge proof/runtime and 2 existing Native repeated Ready source
+adversarial/final-proof regressions, 3/3. Earlier auxiliary Rust test
+attempt incorrectly assumed Native edge numbering; fixed only test to
+verify physical marker calls exactly once per actual import. Final
+tooling/broad PID1714114 exit0 183.59s: 50/50 tooling (24 analysis,
+18 formatter, 8 LSP), 122/122 core in 21 suites (one previously passed
+costly signature sweep explicitly filtered). Includes original typed
+source diagnostics and formatter execution for actual chained receiver,
+ordinary/Ready folding, Pending/backing, field privacy, owner layouts,
+CoDrive helpers and existing Core/WASI-P1/P2/P3 I/O profile policies.
+General typed editor navigation still conservative (no inferred symbol
+guess); lexical member navigation from D2 retained.
+
+Final exact Native stock PID1717847 exit0 118.72s: prior D2
+same-frozen-source seed36.737s, new stage2/3 36.863/36.567s. Three actual
+validated byte-identical **656,842 B** core compiler modules SHA256
+`3a1330bf631616171d6edb5ec7f14d5364e0b9cdbadc938d46d92891f193fc68`.
+Actual stage3 compiled nine typed program fixtures Debug/Release (18
+actual executables, all return42); six actual negative compile attempts
+exit1/0B. All five production Native Flavor scripts including341
+differential branch/input cases and actual source-read parity passed.
+Exact proof receipts `stock-fp.log`, `broad.log`, `tooling.log`,
+`protected-guard-both3.log`, `protected-regression.log`,
+`final-receiver-gate.log`, `backing-baseline.log` and prior plain
+backing receipt in evidence directory above. D3 bounded typed receiver
+on EXTANT concrete callable gate accepted. D4 genuinely missing
+generic-owner receiver typed demand and Stage2E remain OPEN.

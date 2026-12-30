@@ -4157,6 +4157,12 @@ fn fact_left_cold_ready(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals
 fn fact_no_early(s:&Input,n:ExprNode,fuel:u64)->bool{
     if n.kind==1||n.kind==2||n.kind==3||n.kind==4||n.kind==5{return true;}
     if fuel==0||n.kind!=9{return false;}
+    // A value receiver is an actual expression before the explicit args.
+    // It may return early; protected direct-call tag facts do not prove it.
+    match grouped_expression(&s,n.left_start,n.left_end){
+        Parse::Ok(h)=>{if h.kind!=3&&h.kind!=5&&h.kind!=23{return false;}},
+        Parse::Err(e)=>{return false;},
+    }
     let mut i:u64=0;while i<n.arity{match fact_arg(&s,n,i){Parse::Ok(a)=>{if !fact_no_early(&s,a,fuel-1){return false;}},Parse::Err(e)=>{return false;},}i=i+1;}return true;
 }
 fn fact_guard(s:&Input,layout:&Block,sigs:&Block,f:u64,n:SyntaxNode,left:SyntaxNode)->u64{

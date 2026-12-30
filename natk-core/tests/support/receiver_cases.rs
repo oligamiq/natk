@@ -63,3 +63,112 @@ impl Counter{
 fn consume(n:Cell)->u64{match n{Cell::Value(v)=>{return v;},}}
 fn main()->u64{let a:Counter=Counter{value:20};let mut n:Cell=Cell::Value(10);let x:u64=Counter::relay(a,&mut n);return x+consume(n)+1;}
 "#;
+pub const TYPED_CONCRETE: &str = r#"
+#[copy]struct Counter{value:u64}
+impl Counter{
+ pub fn make(x:u64)->Self{return Self{value:x};}
+ pub fn add(mut self,by:u64)->Self{self.value=self.value+by;return self;}
+ pub fn get(self)->u64{return self.value;}
+ pub fn add_twice(self,by:u64)->Self{return self.add(by).add(by);}
+}
+#[noncopy]enum Cell{Value(u64)}
+fn source(n:&mut Cell)->Counter{let v:u64=n.payload;n.payload=n.payload+1;return Counter::make(v);}
+fn argument(n:&mut Cell)->u64{let v:u64=n.payload;n.payload=n.payload+10;return v;}
+fn consume(n:Cell)->u64{match n{Cell::Value(v)=>{return v;},}}
+fn main()->u64{let mut n:Cell=Cell::Value(10);let result=source(&mut n).add(argument(&mut n));return result.get()+consume(n);}
+"#;
+pub const TYPED_RESOURCE: &str = r#"
+resource R;
+impl R{pub fn transfer(self)->Self{return self;}}
+fn forward(x:R)->R{return x.transfer();}
+fn main()->u64{return 42;}
+"#;
+pub const TYPED_SHADOW: &str = r#"
+#[copy]struct A{x:u64}
+#[copy]struct B{x:u64}
+impl A{pub fn relay(self)->u64{let self:B=B{x:42};return self.get();}}
+impl B{pub fn get(self)->u64{return self.x;}}
+fn main()->u64{let a:A=A{x:0};return A::relay(a);}
+"#;
+pub const TYPED_NEGATIVE: &[&str] = &[
+    "#[copy]struct A{x:u64}impl A{pub fn static_only()->u64{return 42;}}fn main()->u64{let a:A=A{x:0};return a.static_only();}",
+    "#[copy]struct A{x:u64}#[copy]struct B{x:u64}impl A{pub fn get(self)->u64{return self.x;}}fn main()->u64{let b:B=B{x:42};return b.get();}",
+    "resource R;impl R{fn transfer(self)->Self{return self;}}fn bad(x:R)->R{let y=x.transfer();let z=x.transfer();return z;}fn main()->u64{return 42;}",
+];
+pub const TYPED_ZERO_EFFECT: &str = r#"
+#[copy]struct A{x:u64}
+#[noncopy]enum Cell{Value(u64)}
+impl A{pub fn constant(self)->u64{return 42;}}
+fn source(n:&mut Cell)->A{n.payload=n.payload+1;return A{x:0};}
+fn consume(n:Cell)->u64{match n{Cell::Value(v)=>{return v;},}}
+fn main()->u64{let mut n:Cell=Cell::Value(0);let x:u64=source(&mut n).constant();return x+consume(n)-1;}
+"#;
+pub const TYPED_GENERIC_ALREADY_MATERIALIZED: &str = r#"
+#[copy]struct Box<T>{hidden:T}
+impl<U> Box<U>{
+ pub fn make(x:U)->Self{return Self{hidden:x};}
+ pub fn get(self)->U{return self.hidden;}
+}
+fn build<V,P>(x:V)->P{return P::make(x);}
+fn get<V,P>(x:P)->V{return P::get(x);}
+fn main()->u64{let a:Box<u64> = build<u64,Box<u64>>(21);return get<u64,Box<u64>>(a)+a.get();}
+"#;
+pub const TYPED_GENERIC_METHOD_PLAIN_REJECT: &str = r#"
+#[copy]struct A{x:u64}
+impl A{pub fn choose<T>(self,v:T)->T{return v;}}
+fn main()->u64{let a:A=A{x:0};let x:u64=A::choose<u64>(a,42);return a.choose(x);}
+"#;
+pub const TYPED_TRY_RECEIVER: &str = r#"
+#[copy]struct A{x:u64}
+#[try(Ok,Err)]enum Attempt{Ok(A),Err(u64)}
+impl A{pub fn choose(self)->Self{return Self{x:self.x+1};}}
+fn source(b:bool)->Attempt{if b{return Attempt::Ok(A{x:41});}return Attempt::Err(42);}
+fn relay(b:bool)->Attempt{return Attempt::Ok(source(b)?.choose());}
+fn main()->u64{match relay(false){Attempt::Ok(a)=>{return a.x;},Attempt::Err(e)=>{return e;},}}
+"#;
+pub const TYPED_PENDING_OWNER: &str = r#"
+#[noncopy]enum Cell{Value(u64)}
+#[try(Ok,Err)]#[noncopy]enum Attempt{Ok(Cell),Err(u64)}
+impl Cell{pub fn keep(self,other:Cell)->Self{match other{Cell::Value(v)=>{return self;},}}}
+fn fail()->Attempt{return Attempt::Err(7);}
+fn forward(c:Cell)->Attempt{return Attempt::Ok(c.keep(Cell::Value(11)));}
+fn main()->u64{return 42;}
+"#;
+pub const TYPED_MODULE_A: &str = r#"
+#[copy]pub struct A{pub x:u64}
+impl A{fn hidden(self)->u64{return self.x;}pub fn read(self)->u64{return self.hidden();}}
+"#;
+pub const TYPED_MODULE_B: &str = r#"
+#[copy]pub struct A{pub x:u64}
+impl A{fn hidden(self)->u64{return self.x+1;}pub fn read(self)->u64{return self.hidden();}}
+"#;
+pub const TYPED_MODULE_ROOT: &str = r#"
+use left::A as Left;
+use right::A as Right;
+fn main()->u64{let a:Left=Left{x:20};let b:Right=Right{x:21};return a.read()+b.read();}
+"#;
+pub const TYPED_BACKING_PENDING: &str = r#"
+use std::io::input::Open;
+use std::io::input::acquire;
+use std::io::input::length;
+use std::io::input::byte;
+use std::io::input::release;
+#[copy]struct Counter{value:u64}
+impl Counter{pub fn add(self,x:u64)->u64{return self.value+x;}}
+fn helper(n:u64)->u64{let c:Counter=Counter{value:n};return c.add(2);}
+async fn main()->u64{
+ let acquired:Open=acquire();
+ let n:u64=await test::pending_once(2);
+ match acquired{
+  Open::Ok(input)=>{let size:u64=length(&input);let first:u64=byte(&input,0);release(input);return size+first+helper(n);},
+  Open::Err(e)=>{return e;},
+ }
+}
+"#;
+pub const TYPED_UNUSED_GENERIC_SHADOW: &str = r#"
+#[copy]struct A<T>{x:T}
+#[copy]struct B{x:u64}
+impl<U> A<U>{pub fn unused(self)->u64{let self:B=B{x:42};return self.get();}}
+impl B{pub fn get(self)->u64{return self.x;}}
+fn main()->u64{return 42;}
+"#;

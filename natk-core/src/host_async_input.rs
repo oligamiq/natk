@@ -53,6 +53,7 @@ fn signature(
         refs,
         result,
         flavor: None,
+        receiver: None,
     })
 }
 
@@ -220,7 +221,7 @@ pub(super) fn prepare<'src>(
     // Collect all signatures before compiling any helper, including forward
     // calls. Asynchronous callables belong to the explicit stage lowerer.
     for f in &sync_functions {
-        let sig = signature(&f.parameters, f.result.as_ref(), enums, next_function)?;
+        let sig = ordinary_signature(f, enums, next_function)?;
         let type_index = append_type(&mut types, &sig);
         functions.function(type_index);
         sigs.insert(f.name.value, sig);

@@ -482,6 +482,7 @@ where
             )| {
                 Function {
                     source_module: Some(0),
+                    associated_member: None,
                     public: public.is_some(),
                     is_async: is_async.is_some(),
                     attributes,

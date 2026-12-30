@@ -614,3 +614,16 @@ fn lexical_receiver_member_navigation_uses_actual_receiver_and_owner() {
     let use_at = shadow.find("self.get").unwrap() + 5;
     assert!(snapshot.symbol_at(use_at).is_none());
 }
+
+#[test]
+fn typed_value_receiver_source_check_accepts_real_method_and_rejects_wrong_owner() {
+    let source = "#[copy]struct A{x:u64}impl A{pub fn get(self)->u64{return self.x;}}fn make()->A{return A{x:42};}fn main()->u64{return make().get();}";
+    let snapshot = Snapshot::new(source);
+    assert!(
+        snapshot.diagnostics.is_empty(),
+        "{:?}",
+        snapshot.diagnostics
+    );
+    let bad = source.replace("make().get()", "42.get()");
+    assert!(!Snapshot::new(&bad).diagnostics.is_empty());
+}

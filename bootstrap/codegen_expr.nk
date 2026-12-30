@@ -17,7 +17,6 @@ use bootstrap::lexer_input::next;
 use bootstrap::parser::ExprNode;
 use bootstrap::parser::Parse;
 use bootstrap::parser::expression;
-use bootstrap::parser::lexical_receiver_callee;
 use bootstrap::parser::decision_arm;
 use bootstrap::parser::nominal_expr_arm;
 use bootstrap::parser::finite_pattern;
@@ -57,7 +56,8 @@ use bootstrap::type_checker::call_variant_context;
 use bootstrap::type_checker::bare_variant_context;
 use bootstrap::type_checker::contextual_bare_call;
 use bootstrap::type_checker::function_at;
-use bootstrap::type_checker::lexical_receiver_target;
+use bootstrap::type_checker::value_receiver_target;
+use bootstrap::type_checker::value_receiver_head;
 use bootstrap::type_checker::awaited_function;
 use bootstrap::type_checker::grouped_expression;
 use bootstrap::type_checker::reference_row;
@@ -219,7 +219,7 @@ fn emit_callable(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut B
     let mut i:u64=0;let mut pos:u64=n.right_start;let mut count:u64=n.arity;let mut offset:u64=0;
     if receiver{
         count=count+1;offset=1;
-        match lexical_receiver_callee(&s,n.left_start,n.left_end){
+        match value_receiver_head(&s,n.left_start,n.left_end){
             Parse::Ok(h)=>{
                 let p:u64=parameter_at(&sigs,f,0);let ty:u64=sig_field(&sigs,p,5);
                 if !emit_span_inflight(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,h.left_start,h.left_end,ty,policy,pending_owner){return false;}
@@ -1151,7 +1151,7 @@ fn emit_expr_raw(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut B
             return emit_zero(&mut out,type_lanes(&layout,v.ty)-1-type_lanes(&layout,v.payload));
         }
         let mut f:u64=function_at(&s,&symbols,&sigs,&locals,owner,n.left_start,n.left_end);let mut receiver:bool=false;
-        if f==missing(){f=lexical_receiver_target(&s,&symbols,&sigs,&locals,owner,n.left_start,n.left_end);receiver=f!=missing();}
+        if f==missing(){f=value_receiver_target(&s,&symbols,&layout,&sigs,&mut locals,owner,n.left_start,n.left_end);receiver=f!=missing();}
         if f==missing(){return false;}
         return emit_callable(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n,f,policy,inflight,receiver);
     }

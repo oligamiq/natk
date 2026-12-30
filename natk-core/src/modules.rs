@@ -186,12 +186,16 @@ pub(crate) fn with_linked_root<'src, R>(
     // trust caller-supplied or previously linked metadata as entry authority.
     for item in &mut root.items {
         match &mut item.value {
-            Item::Function(f) => f.source_module = Some(0),
+            Item::Function(f) => {
+                f.source_module = Some(0);
+                f.associated_member = None;
+            }
             Item::Struct(s) => s.source_module = Some(0),
             Item::Enum(e) => e.source_module = Some(0),
             Item::Impl(i) => {
                 for method in &mut i.methods {
                     method.value.source_module = Some(0);
+                    method.value.associated_member = None;
                 }
             }
             _ => {}
@@ -468,6 +472,7 @@ pub(crate) fn with_linked_root<'src, R>(
             type_parameters: std::cell::RefCell::new(HashSet::new()),
             associated_owner: std::cell::Cell::new(None),
             associated_receiver: std::cell::Cell::new(false),
+            associated_owner_generic: std::cell::Cell::new(false),
             path: if idx == 0 {
                 "<entry>"
             } else {
@@ -513,6 +518,9 @@ pub(crate) fn with_linked_root<'src, R>(
                     resolver
                         .associated_owner
                         .set(Some(declarations[owner].canonical()));
+                    resolver
+                        .associated_owner_generic
+                        .set(!block.parameters.is_empty());
                     for method in &mut block.methods {
                         let f = &mut method.value;
                         f.source_module = Some(idx);
@@ -522,6 +530,7 @@ pub(crate) fn with_linked_root<'src, R>(
                                 *m == idx && *t == owner && *n == f.name.value
                             })
                             .expect("validated associated declaration");
+                        f.associated_member = Some((f.name.value, f.type_parameters.len()));
                         f.name.value = name.as_str();
                         // Internal method template contains owner binders first,
                         // then explicit method binders. Source arity is retained
@@ -549,6 +558,7 @@ pub(crate) fn with_linked_root<'src, R>(
                         });
                     }
                     resolver.associated_owner.set(None);
+                    resolver.associated_owner_generic.set(false);
                     continue;
                 }
                 Item::Function(f) => {
@@ -599,6 +609,7 @@ struct Resolver<'a, 'src> {
     type_parameters: std::cell::RefCell<HashSet<&'src str>>,
     associated_owner: std::cell::Cell<Option<&'a str>>,
     associated_receiver: std::cell::Cell<bool>,
+    associated_owner_generic: std::cell::Cell<bool>,
     path: &'src str,
 }
 impl<'a, 'src: 'a> Resolver<'a, 'src> {
@@ -877,11 +888,22 @@ impl<'a, 'src: 'a> Resolver<'a, 'src> {
                 self.expr(&mut rhs.value, scope);
             }
             Expr::Call { callee, arguments } => {
-                // This slice expands only the actual lexical receiver. A local
-                // shadow or ordinary parameter with the same name is not it.
-                // The original self expression becomes the first actual
-                // argument; no hidden loan, copy or second evaluation.
+                // Generic shadowed receiver calls stay outside the bounded
+                // discovery path until D4. Defer this restriction to real
+                // specialization: unused templates must not be materialized.
                 if self.associated_receiver.get()
+                    && self.associated_owner_generic.get()
+                    && scope.iter().skip(1).any(|names| names.contains("self"))
+                    && let Expr::Member { value, name } = &callee.value
+                    && matches!(value.value, Expr::Name("self"))
+                {
+                    callee.value = Expr::Path {
+                        namespace: crate::specialization::ASSOCIATED_SHADOW_SELF,
+                        name: name.clone(),
+                    };
+                // Actual lexical receiver inserted exactly once as first
+                // by-value argument, not a same-spelled local shadow.
+                } else if self.associated_receiver.get()
                     && !scope.iter().skip(1).any(|names| names.contains("self"))
                     && let Expr::Member { value, name } = &callee.value
                     && matches!(value.value, Expr::Name("self"))

@@ -292,3 +292,17 @@ fn lexical_receiver_dot_formatting_preserves_execution() {
         Some(formatted.as_str())
     );
 }
+
+#[test]
+fn typed_chained_value_receiver_formatting_preserves_actual_execution() {
+    let source = "#[copy]struct A{x:u64}impl A{pub fn add(mut self,v:u64)->Self{self.x=self.x+v;return self;}pub fn get(self)->u64{return self.x;}}fn make()->A{return A{x:40};}fn main()->u64{return make().add(2).get();}";
+    let formatted = format(source, 4, false).expect("typed receiver source formats");
+    assert_eq!(
+        natk_core::execute(&natk_core::compile(&formatted).unwrap(), 100_000).unwrap(),
+        natk_core::Value::U64(42)
+    );
+    assert_eq!(
+        format(&formatted, 4, false).as_deref(),
+        Some(formatted.as_str())
+    );
+}

@@ -1195,7 +1195,12 @@ fn discover_instances(s:&Input,symbols:&Block,types:&mut Block,t:&mut Block,scan
             let mut lexical_owner:u64=0;
             if scan_associated&&(record_field(&t,owner,6)&4)!=0{
                 let rp:u64=parameter_at(&t,owner,0);
-                if rp!=missing()&&record_field(&t,rp,10)!=0{lexical_owner=record_field(&t,rp,5);}
+                if rp!=missing()&&record_field(&t,rp,10)!=0{
+                    let ty:u64=record_field(&t,rp,5);
+                    // Concrete owner methods are already materialized. Only
+                    // the bounded generic lexical route still needs discovery.
+                    if instance_owner_arity(&types,ty)!=0{lexical_owner=ty;}
+                }
             }
             let mut at:u64=record_field(&t,owner,8);let end:u64=record_field(&t,owner,9);
             while at<end{

@@ -698,6 +698,13 @@ fn literal_u64(raw: &str, span: Span) -> CResult<u64> {
 }
 
 #[derive(Debug, Clone)]
+struct ReceiverSignature {
+    member: String,
+    owner: ScalarType,
+    module: Option<usize>,
+    public: bool,
+}
+#[derive(Debug, Clone)]
 struct Signature {
     index: u32,
     is_async: bool,
@@ -705,6 +712,7 @@ struct Signature {
     refs: Vec<Option<bool>>,
     result: ScalarType,
     flavor: Option<flavor::StableRead>,
+    receiver: Option<ReceiverSignature>,
 }
 impl Signature {
     fn abi_parameters(&self) -> Vec<ValType> {
@@ -1606,6 +1614,30 @@ impl<'src, 'sig> Body<'src, 'sig> {
         Ok(())
     }
     fn signature(&self, callee: &Spanned<Expr<'src>>) -> CResult<&'sig Signature> {
+        if let Expr::Member { value, name } = &callee.value {
+            let Some(owner) = self.known(value)? else {
+                return fail(
+                    value.span,
+                    "value receiver requires a known concrete nominal type",
+                );
+            };
+            let mut matches = self.signatures.values().filter(|sig| {
+                sig.receiver.as_ref().is_some_and(|receiver| {
+                    receiver.owner == owner
+                        && receiver.member == name.value
+                        && (receiver.public
+                            || (self.source_module.is_some()
+                                && self.source_module == receiver.module))
+                })
+            });
+            let Some(selected) = matches.next() else {
+                return fail(name.span, "no accessible concrete receiver method");
+            };
+            if matches.next().is_some() {
+                return fail(name.span, "ambiguous concrete receiver method");
+            }
+            return Ok(selected);
+        }
         let Expr::Name(name) = callee.value else {
             return fail(callee.span, "only direct named function calls supported");
         };
@@ -2257,7 +2289,11 @@ impl<'src, 'sig> Body<'src, 'sig> {
                         "cold async call must be explicitly awaited; synchronously callable function cannot be awaited",
                     );
                 }
-                if sig.parameters.len() != arguments.len() {
+                let receiver = match &callee.value {
+                    Expr::Member { value, .. } => Some(value.as_ref()),
+                    _ => None,
+                };
+                if sig.parameters.len() != arguments.len() + usize::from(receiver.is_some()) {
                     return fail(node.span, "wrong argument count");
                 }
                 // Each nested argument call may settle its own operands, but
@@ -2266,7 +2302,12 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 let outer_owned_args = self.active_owned_args;
                 let outer_task_args = self.active_task_args;
                 let mut returned = Vec::new();
-                for ((arg, arg_ty), mode) in arguments.iter().zip(&sig.parameters).zip(&sig.refs) {
+                for ((arg, arg_ty), mode) in receiver
+                    .into_iter()
+                    .chain(arguments.iter())
+                    .zip(&sig.parameters)
+                    .zip(&sig.refs)
+                {
                     if let Some(mutable) = mode {
                         let Expr::Unary { op, operand } = &arg.value else {
                             return fail(arg.span, "owner roundtrip requires explicit & or &mut");
@@ -4222,6 +4263,23 @@ fn ordinary_signature<'src>(
         .map(|t| scalar(t, enums))
         .transpose()?
         .unwrap_or(ScalarType::Unit);
+    let receiver = match (
+        f.associated_member,
+        f.parameters.first(),
+        parameters.first(),
+    ) {
+        (Some((member, 0)), Some(parameter), Some(&owner))
+            if parameter.value.receiver.is_some() && refs.first() == Some(&None) =>
+        {
+            Some(ReceiverSignature {
+                member: member.to_owned(),
+                owner,
+                module: f.source_module,
+                public: f.public,
+            })
+        }
+        _ => None,
+    };
     Ok(Signature {
         index,
         is_async: f.is_async,
@@ -4229,6 +4287,7 @@ fn ordinary_signature<'src>(
         refs,
         result,
         flavor: None,
+        receiver,
     })
 }
 
@@ -4846,6 +4905,7 @@ fn lower(
             refs,
             result,
             flavor: None,
+            receiver: None,
         };
         types.ty().function(sig.abi_parameters(), sig.abi_results());
         let abi = if typed_scope_primitive(primitive) {
