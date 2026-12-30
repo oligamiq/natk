@@ -30,11 +30,18 @@ partial failed-jobs rerun) when rebuilding an entire artifact set.
 
 The current tutorial's edition baseline remains documented; CI independently
 tests its examples against the actual source snapshot and records both SHAs.
-The Stage0 example runner is built from the tracked snapshot made by
+The Stage0 Rust CLI and example runner are built from the tracked snapshot made by
 `book/tools/prepare-demo-workspace.sh --compiler-ref HEAD`: this helper creates
 a teaching-only placeholder for the missing root workspace member in the
 isolated copy. It never copies or ships a user's untracked `natk/`.
 The distributed CLI and LSP come from their real separate tracked manifests.
+Stage0 compiles the native compiler Core module without executing it. Three
+actual self-compiles run through the tracked bounded standard WASI Preview 2
+adapter and Wasmtime, each with an explicit input/arena/block capacity and
+five-minute timeout. The large bundle previously exceeded the interpreter's
+60-billion-fuel limit; changing runtime keeps the full fixed-point proof,
+strict raw Core validation and byte comparison. The small independent sample
+and diagnostic checks still use the Core example runner.
 
 ## Optional production Playground deployment
 
@@ -64,7 +71,8 @@ shellcheck ci/*.sh
 # Exact current source/commit snapshot, tracked files only:
 book/tools/prepare-demo-workspace.sh --compiler-ref HEAD /new/snapshot
 cargo build --locked --release --manifest-path /new/snapshot/source/Cargo.toml -p natk-core --example run --target-dir /new/core-target
-bash ci/build-browser-compiler.sh /new/snapshot /new/core-target/release/examples/run /new/browser-evidence
+cargo build --locked --release --manifest-path /new/snapshot/source/natk-cli/Cargo.toml --target-dir /new/cli-target
+bash ci/build-browser-compiler.sh /new/snapshot /new/cli-target/release/natk /new/core-target/release/examples/run /new/browser-evidence
 python3 playground/package.py --compiler /new/browser-evidence/stage1.wasm --verified-evidence /new/browser-evidence --dist /new/browser-dist
 NATK_EVIDENCE=/new/browser-evidence NATK_DIST=/new/browser-dist node --test playground/tests/core.test.mjs playground/tests/syntax.test.mjs
 node playground/tests/browser.test.mjs /new/browser-dist

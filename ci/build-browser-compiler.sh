@@ -2,30 +2,39 @@
 # Build the browser compiler from the exact isolated source snapshot.
 # CI consumes the trusted fixed-point evidence only after independent smoke.
 set -euo pipefail
-[[ $# == 3 ]] || { echo "Usage: $0 SNAPSHOT_DIRECTORY RUN_EXAMPLE NEW_EVIDENCE" >&2; exit 2; }
+[[ $# == 4 ]] || { echo "Usage: $0 SNAPSHOT_DIRECTORY STAGE0_CLI RUN_EXAMPLE NEW_EVIDENCE" >&2; exit 2; }
 snapshot=$(realpath "$1")
-runner=$(realpath "$2")
-[[ -x "$runner" ]] || { echo "Missing Stage0 runner" >&2; exit 1; }
+compiler=$(realpath "$2")
+runner=$(realpath "$3")
+[[ -x "$compiler" && -x "$runner" ]] || { echo "Missing Stage0 compiler or Core runner" >&2; exit 1; }
 revision=$(sed -n 's/^Compiler: //p' "$snapshot/SNAPSHOT.txt")
 [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
 [[ "$revision" == "$(sed -n 's/^Book: //p' "$snapshot/SNAPSHOT.txt")" ]]
-mkdir -- "$3"
-out=$(realpath "$3")
+mkdir -- "$4"
+out=$(realpath "$4")
 cd "$snapshot/source"
 python3 tools/bundle_bootstrap.py "$out/compiler.nkb"
 args=()
 for file in bootstrap/*.nk; do args+=(--module "bootstrap::$(basename "$file" .nk)" "$file"); done
-budget=8388608
-fuel=60000000000
-"$runner" examples/codes/bootstrap-compile-bundle.nk "${args[@]}" \
-  --emit-wasm "$out/stage0-built-compiler.wasm" --input-file "$out/compiler.nkb" \
-  --arena-words "$budget" --fuel "$fuel" --output-file "$out/stage1.wasm"
-wasm-tools validate "$out/stage1.wasm"
-for n in 2 3; do
-  "$runner" --run-wasm "$out/stage$((n-1)).wasm" --input-file "$out/compiler.nkb" \
-    --arena-words "$budget" --fuel "$fuel" --output-file "$out/stage$n.wasm"
-  wasm-tools validate "$out/stage$n.wasm"
-  cmp "$out/stage1.wasm" "$out/stage$n.wasm"
+# Build the initial Core compiler from the actual checked-out Rust CLI.
+# Avoid executing the megabyte-scale bootstrap bundle with the interpreter:
+# use the repository's independently validated bounded stock WASI P2 adapter.
+echo "Stage0: compile current source to raw memoryless Core"
+"$compiler" build examples/codes/bootstrap-compile-bundle.nk "${args[@]}" \
+  --target core-memoryless --release --output "$out/stage0-built-compiler.wasm"
+wasm-tools validate --features=wasm1,multi-value "$out/stage0-built-compiler.wasm"
+previous="$out/stage0-built-compiler.wasm"
+for n in 1 2 3; do
+  echo "Stage$n: self-compile with standard WASI P2 adapter"
+  command="$out/stage$((n-1))-command.wasm"
+  python3 tools/package_native_compiler_p2.py "$previous" "$command" \
+    --input-bytes 4194304 --arena-words 8388608 --block-slots 65536
+  timeout 300s wasmtime run "$command" < "$out/compiler.nkb" > "$out/stage$n.wasm" 2>"$out/stage$n.stderr" ||
+    { cat "$out/stage$n.stderr" >&2; exit 1; }
+  [[ ! -s "$out/stage$n.stderr" ]] || { cat "$out/stage$n.stderr" >&2; exit 1; }
+  wasm-tools validate --features=wasm1,multi-value "$out/stage$n.wasm"
+  if [[ $n != 1 ]]; then cmp "$out/stage1.wasm" "$out/stage$n.wasm"; fi
+  previous="$out/stage$n.wasm"
 done
 mkdir "$out/samples"
 samples="$out/samples"

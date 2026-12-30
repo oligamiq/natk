@@ -91,20 +91,33 @@ fn invalid_input_gets_no_edits() {
 
 #[test]
 fn actual_select2_module_and_state_match_are_formatted() {
-    let select = include_str!("../../../library/std/task/select2_async.nk");
-    let output = format(select, 4, false).unwrap();
-    assert!(output.contains("use std::task::test::TestPair;"));
-    assert!(output.contains(
-        "pub async fn select2(p: TestPair) -> SelectStep {\n    match select2_step(p) {"
-    ));
-    assert!(
-        output.contains(
-            "SelectStep::Left(w) => {\n            return SelectStep::Left(w);\n        },"
-        )
-    );
-    assert!(output.contains("let mut pair: TestPair = await wait_owned_pair(p);"));
-    assert!(output.contains("observe_pair(&mut pair);"));
-    assert_eq!(format(&output, 4, false).as_deref(), Some(output.as_str()));
+    // Git may check this fixture out as LF or CRLF. Exercise both styles
+    // explicitly; formatting must retain the input line endings in either case.
+    let select = include_str!("../../../library/std/task/select2_async.nk").replace("\r\n", "\n");
+    for eol in ["\n", "\r\n"] {
+        let source = select.replace("\n", eol);
+        let output = format(&source, 4, false).unwrap();
+        assert!(output.contains("use std::task::test::TestPair;"));
+        assert!(
+            output.contains(
+                &"pub async fn select2(p: TestPair) -> SelectStep {\n    match select2_step(p) {"
+                    .replace("\n", eol)
+            )
+        );
+        assert!(
+            output.contains(
+                &"SelectStep::Left(w) => {\n            return SelectStep::Left(w);\n        },"
+                    .replace("\n", eol)
+            )
+        );
+        assert!(output.contains("let mut pair: TestPair = await wait_owned_pair(p);"));
+        assert!(output.contains("observe_pair(&mut pair);"));
+        assert!(
+            !output.replace(eol, "").contains(['\r', '\n']),
+            "mixed line endings"
+        );
+        assert_eq!(format(&output, 4, false).as_deref(), Some(output.as_str()));
+    }
     let machine = "enum State{First,Body}fn parse(state:State)->bool{return 'parse: match state{State::First=>{continue 'parse State::Body;},State::Body=>{break 'parse true;},};}";
     let output = format(machine, 4, false).unwrap();
     assert!(output.contains("return 'parse: match state {\n        State::First => {\n            continue 'parse State::Body;"));

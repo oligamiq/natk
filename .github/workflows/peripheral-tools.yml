@@ -64,9 +64,9 @@ jobs:
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal
           rustup override set "$RUST_VERSION"
-      - name: Install Wasmtime (Linux)
+      - name: Install Wasmtime and wasm-tools (Linux)
         if: runner.os == 'Linux'
-        run: bash ci/install-linux-tools.sh wasmtime
+        run: bash ci/install-linux-tools.sh wasmtime wasm-tools
       - name: Install Wasmtime (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -165,7 +165,7 @@ jobs:
           rustup override set "$RUST_VERSION"
           bash ci/install-linux-tools.sh wasm-tools wasmtime mdbook wabt
           google-chrome --version
-      - name: Build tracked Stage0 runner from a clean isolated source
+      - name: Build tracked Stage0 compiler and runner from a clean isolated source
         run: |
           set -euo pipefail
           # The tracked workspace mentions a natk/ member absent from a clean
@@ -174,11 +174,14 @@ jobs:
           bash book/tools/prepare-demo-workspace.sh --compiler-ref HEAD "$RUNNER_TEMP/source-snapshot"
           cargo build --release --locked --manifest-path "$RUNNER_TEMP/source-snapshot/source/Cargo.toml" \
             -p natk-core --example run --target-dir "$RUNNER_TEMP/natk-core-target"
+          cargo build --release --locked --manifest-path "$RUNNER_TEMP/source-snapshot/source/natk-cli/Cargo.toml" \
+            --target-dir "$RUNNER_TEMP/natk-cli-target"
           grep -Fx "Compiler: $GITHUB_SHA" "$RUNNER_TEMP/source-snapshot/SNAPSHOT.txt"
       - name: Native bootstrap fixed point and current Playground
         run: |
           set -euo pipefail
-          bash ci/build-browser-compiler.sh "$RUNNER_TEMP/source-snapshot" "$RUNNER_TEMP/natk-core-target/release/examples/run" "$RUNNER_TEMP/browser-evidence"
+          bash ci/build-browser-compiler.sh "$RUNNER_TEMP/source-snapshot" "$RUNNER_TEMP/natk-cli-target/release/natk" \
+            "$RUNNER_TEMP/natk-core-target/release/examples/run" "$RUNNER_TEMP/browser-evidence"
           mkdir -p target/playground-ci-dist
           python3 playground/package.py --compiler "$RUNNER_TEMP/browser-evidence/stage1.wasm" \
             --verified-evidence "$RUNNER_TEMP/browser-evidence" --dist "$RUNNER_TEMP/browser-dist" \
