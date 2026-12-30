@@ -33,8 +33,9 @@ frontend are used, not a fork of the language.
 - Shared source formatter used by the CLI and LSP: syntax-valid input only;
   normalizes whitespace, indentation, spacing, block/statement and attribute
   layout while retaining the exact ordered tokens, comments and raw literals.
-  Re-lexes and parses the result before returning an edit; refuses unsafe or
-  invalid input. Honors the client's tab/space and tab-size options. Preserves
+  Re-lexes and parses the result and compares the span-independent AST before
+  returning an edit; generic applications use parsed angle roles rather than
+  whitespace guesses. Refuses unsafe or invalid input. Honors the client's tab/space and tab-size options. Preserves
   CRLF for CRLF source; does not add syntax or apply unresolved semantic changes.
 - Semantic highlighting from the compiler lexer and known symbol identities.
   Finite/state match scrutinees and arm/transition value expressions retain

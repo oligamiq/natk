@@ -1,6 +1,7 @@
 //! Lossless-token formatter. The real Natk lexer and parser remain authoritative:
 //! only trivia can change, and the formatted source must reparse with the exact
-//! same tokens and comments.
+//! same tokens and comments and the same AST after span normalization.
+use crate::format_shape::{Angles, normalize_shape};
 use natk_core::{Diagnostic, Spanned, Token};
 use std::fmt;
 
@@ -37,7 +38,7 @@ impl fmt::Display for FormatError {
                 Ok(())
             }
             Self::UnsafeOutput => {
-                f.write_str("formatter could not preserve source tokens and comments")
+                f.write_str("formatter could not preserve source tokens, comments and syntax tree")
             }
         }
     }
@@ -210,6 +211,8 @@ fn symbol_collision(a: Part<'_>, b: Part<'_>) -> bool {
             | ("-", ">")
             | ("<", "<")
             | (">", ">")
+            | (">", ">>")
+            | (">", ">=")
             | ("=", "=")
             | ("!", "=")
             | ("<", "=")
@@ -227,6 +230,8 @@ fn layout(
     prev_prefix: bool,
     prev_attribute: bool,
     stack: &[Delim],
+    angles: &Angles,
+    in_angles: bool,
     gap: &str,
 ) -> Gap {
     let newline = gap.contains(['\n', '\r']);
@@ -254,6 +259,16 @@ fn layout(
             Gap::Space
         };
     }
+    // Generic roles are determined by the actual AST, not by guessing from
+    // the angle spellings. In particular, do not turn a comparison into a
+    // callee merely by removing the space before its <.
+    if angles.opens.contains(&cur.start)
+        || angles.opens.contains(&prev.start)
+        || angles.closes.contains_key(&cur.start)
+        || (angles.closes.contains_key(&prev.start) && cur.symbol("("))
+    {
+        return Gap::Tight;
+    }
     if prev.symbol("{") && cur.symbol("}") {
         return Gap::Tight;
     }
@@ -263,7 +278,7 @@ fn layout(
     if cur.symbol(";") || cur.symbol(",") || cur.symbol(")") || cur.symbol("]") {
         return Gap::Tight;
     }
-    if prev.symbol(",") && stack.last() == Some(&Delim::Brace) {
+    if prev.symbol(",") && !in_angles && stack.last() == Some(&Delim::Brace) {
         return line;
     }
     if cur.symbol("::")
@@ -298,10 +313,11 @@ fn layout(
 }
 
 /// No resolution, codegen, execution or I/O; refuse invalid input or any
-/// transformation that cannot be proved to preserve all tokens/comments.
+/// transformation that cannot be proved to preserve all tokens/comments and syntax.
 pub fn format_source(source: &str, options: FormatOptions) -> Result<String, FormatError> {
     let tokens = natk_core::lex(source).map_err(FormatError::InvalidSource)?;
-    natk_core::parse(source).map_err(FormatError::InvalidSource)?;
+    let mut original_ast = natk_core::parse(source).map_err(FormatError::InvalidSource)?;
+    let angles = normalize_shape(&mut original_ast, &tokens)?;
     let original = parts(source, &tokens)?;
     if original.is_empty() {
         return Ok(String::new());
@@ -315,6 +331,7 @@ pub fn format_source(source: &str, options: FormatOptions) -> Result<String, For
     let mut result = String::with_capacity(source.len());
     let mut stack = Vec::<Delim>::new();
     let mut braces = 0usize;
+    let mut angle_depth = 0usize;
     let mut prev = None::<Part<'_>>;
     let mut prev_token = None::<Part<'_>>;
     let mut prev_prefix = false;
@@ -344,6 +361,8 @@ pub fn format_source(source: &str, options: FormatOptions) -> Result<String, For
                 prev_prefix,
                 prev_attribute,
                 &stack,
+                &angles,
+                angle_depth > 0,
                 &source[p.end..cur.start],
             );
             if sep == Gap::Tight && symbol_collision(p, cur) {
@@ -364,6 +383,14 @@ pub fn format_source(source: &str, options: FormatOptions) -> Result<String, For
             }
         }
         result.push_str(cur.text);
+        if angles.opens.contains(&cur.start) {
+            angle_depth += 1;
+        }
+        if let Some(count) = angles.closes.get(&cur.start) {
+            angle_depth = angle_depth
+                .checked_sub(*count)
+                .ok_or(FormatError::UnsafeOutput)?;
+        }
         if cur.symbol("{") {
             stack.push(Delim::Brace);
             braces += 1;
@@ -383,7 +410,7 @@ pub fn format_source(source: &str, options: FormatOptions) -> Result<String, For
         }
         prev = Some(cur);
     }
-    if !stack.is_empty() {
+    if !stack.is_empty() || angle_depth != 0 {
         return Err(FormatError::UnsafeOutput);
     }
     result.push_str(eol);
@@ -397,6 +424,10 @@ pub fn format_source(source: &str, options: FormatOptions) -> Result<String, For
     {
         return Err(FormatError::UnsafeOutput);
     }
-    natk_core::parse(&result).map_err(|_| FormatError::UnsafeOutput)?;
+    let mut output_ast = natk_core::parse(&result).map_err(|_| FormatError::UnsafeOutput)?;
+    normalize_shape(&mut output_ast, &output_tokens)?;
+    if output_ast != original_ast {
+        return Err(FormatError::UnsafeOutput);
+    }
     Ok(result)
 }

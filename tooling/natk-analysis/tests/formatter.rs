@@ -111,3 +111,40 @@ fn actual_select2_module_and_state_match_are_formatted() {
     assert!(output.contains("break 'parse true;"));
     assert_eq!(format(&output, 4, false).as_deref(), Some(output.as_str()));
 }
+
+#[test]
+fn generic_formatting_preserves_real_wasm_execution() {
+    use natk_core::{BuildProfile, Value, compile_with_profile, execute, verify_memoryless};
+    let source = "fn id<T>(x:T)->T{return x;}fn outer<T>(x:T)->T{return id<T>(x);}fn main()->u64{if outer<bool>(true) {return outer<u64>(id<u64>(84>>1));}return 0;}";
+    let out = format(source, 4, false).expect("generic source must format");
+    assert!(out.contains("fn id<T>(x: T) -> T"), "{out}");
+    assert!(out.contains("return id<T>(x);"), "{out}");
+    assert!(
+        out.contains("return outer<u64>(id<u64>(84 >> 1));"),
+        "{out}"
+    );
+    for profile in [BuildProfile::Debug, BuildProfile::Release] {
+        let before = compile_with_profile(source, profile).unwrap();
+        let after = compile_with_profile(&out, profile).unwrap();
+        for artifact in [&before, &after] {
+            verify_memoryless(artifact.wasm()).unwrap();
+            assert_eq!(execute(artifact, 100_000).unwrap(), Value::U64(42));
+        }
+    }
+    assert_eq!(format(&out, 4, false).as_deref(), Some(out.as_str()));
+}
+#[test]
+fn distinguishes_actual_type_angles_from_comparisons_and_shift() {
+    let source = "struct Pair<T,U>{first:T,second:U}enum Option<T>{None,Some(T)}fn keep<T>(value:Option<Pair<T,bool>>)->(Option<Pair<T,bool> >,u64){M::reserve<Option<Pair<T,bool>>>(value)}fn cmp(a:u64,b:u64,c:u64)->bool{a < b > (c)}";
+    let out = format(source, 4, false).unwrap();
+    assert!(out.contains("struct Pair<T, U> {"), "{out}");
+    assert!(out.contains("enum Option<T> {"), "{out}");
+    assert!(out.contains("value: Option<Pair<T, bool>>"), "{out}");
+    assert!(out.contains("-> (Option<Pair<T, bool> >, u64)"), "{out}");
+    assert!(
+        out.contains("M::reserve<Option<Pair<T, bool>>>(value)"),
+        "{out}"
+    );
+    assert!(out.contains("a < b > (c)"), "{out}");
+    assert_eq!(format(&out, 4, false).as_deref(), Some(out.as_str()));
+}

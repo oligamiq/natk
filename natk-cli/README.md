@@ -80,8 +80,11 @@ natk fmt --help
 The formatter uses the compiler's lexer and parser. It normalizes whitespace,
 indentation, operators, block/statement layout, and attribute spacing. Comments,
 raw literal spelling, and the complete ordered token sequence are preserved;
-the formatted output is lexed and parsed again before it is written. Invalid
-syntax or an unprovable transformation leaves the file unchanged. Formatting
+the formatted output is lexed and parsed again, with the actual syntax tree
+compared independently of source spans before it is written. Generic argument
+angles are formatted by AST role and cannot become comparisons; shift and
+nested type angle spelling is preserved. Invalid syntax or an unprovable
+transformation leaves the file unchanged. Formatting
 does not resolve modules, compile, or execute programs. The CLI uses four
 spaces per indentation level; the same formatter is used by the Zed LSP with
 the client's indentation options.

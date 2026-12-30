@@ -12,4 +12,5 @@ mod edit;
 pub use edit::*;
 
 mod format;
+mod format_shape;
 pub use format::*;

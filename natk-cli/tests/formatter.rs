@@ -122,3 +122,40 @@ fn readonly_and_hardlink_remain_unchanged() {
     assert!(!fmt(&p, false).status.success());
     assert_eq!(fs::read_to_string(&second).unwrap(), original);
 }
+
+#[test]
+fn formatted_generic_program_still_executes_identically() {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("generic.nk");
+    fs::write(
+        &path,
+        "fn id<T>(x:T)->T{return x;}fn main()->u64{return id<u64>(42);}",
+    )
+    .unwrap();
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_natk"))
+            .arg("run")
+            .arg(&path)
+            .output()
+            .unwrap()
+    };
+    let before = run();
+    assert!(
+        before.status.success(),
+        "{}",
+        String::from_utf8_lossy(&before.stderr)
+    );
+    assert_eq!(before.stdout, b"42\n");
+    assert!(fmt(&path, false).status.success());
+    let formatted = fs::read_to_string(&path).unwrap();
+    let after = run();
+    assert!(
+        after.status.success(),
+        "{formatted}\n{}",
+        String::from_utf8_lossy(&after.stderr)
+    );
+    assert_eq!(after.stdout, before.stdout);
+    assert!(formatted.contains("fn id<T>(x: T) -> T"));
+    assert!(formatted.contains("return id<u64>(42);"));
+    assert!(fmt(&path, true).status.success());
+}
