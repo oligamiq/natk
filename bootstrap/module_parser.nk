@@ -89,11 +89,40 @@ fn named_resource(s:&Input,start:u64,at:u64,limit:u64,flags:u64)->Parsed {
     return Parsed::Ok(make(62,start,end.end,name.start,name.end,0,0,0,flags,span_hash(name),0));
 }
 
+// Retain declaration parameters in the source-backed header fingerprint.
+// aux bit 8 marks a template, and is rejected by the concrete resolver
+// until the specialization pass exists. No parameter is silently ignored.
+pub fn generic_parameters(s:&Input,at:u64,limit:u64)->Parsed {
+    let open:Token=next(&s,at);let o:Span=token_span(open);
+    if symbol(&s,open)!=60{return Parsed::Ok(make(26,at,at,0,0,0,0,0,0,0,0));}
+    let mut pos:u64=o.end;let mut count:u64=0;let mut digest:u64=0;
+    while pos<limit{
+        let t:Token=next(&s,pos);let p:Span=token_span(t);
+        if p.start>=limit||p.end>limit{return Parsed::Err(p);}
+        if symbol(&s,t)==62&&count>0{return Parsed::Ok(make(26,o.start,p.end,0,0,o.end,p.start,count,0,digest,0));}
+        if !identity(t){return Parsed::Err(p);}
+        count=count+1;digest=roll(digest,span_hash(p));
+        let sep:Token=next(&s,p.end);let q:Span=token_span(sep);
+        if q.end>limit{return Parsed::Err(q);}
+        if symbol(&s,sep)==62{return Parsed::Ok(make(26,o.start,q.end,0,0,o.end,q.start,count,0,digest,0));}
+        if symbol(&s,sep)!=44{return Parsed::Err(q);}
+        pos=q.end;
+    }
+    return Parsed::Err(o);
+}
 fn function_item(s:&Input,start:u64,at:u64,limit:u64,flags:u64,attrs:u64,host:bool)->Parsed {
     let n:Token=next(&s,at);
     let name:Span=token_span(n);
     if !identity(n)||name.end>limit{return Parsed::Err(name);}
-    let l:Token=next(&s,name.end);
+    let mut after_name:u64=name.end;let mut prefix:u64=attrs;let mut item_flags:u64=flags;
+    match generic_parameters(&s,name.end,limit){
+        Parsed::Ok(g)=>{
+            after_name=g.end;
+            if g.count>0{prefix=roll(prefix,g.hash);item_flags=item_flags|8;}
+        },
+        Parsed::Err(e)=>{return Parsed::Err(e);},
+    }
+    let l:Token=next(&s,after_name);
     let lp:Span=token_span(l);
     if symbol(&s,l)!=40||lp.end>limit{return Parsed::Err(lp);}
     let mut pos:u64=lp.end;
@@ -129,15 +158,15 @@ fn function_item(s:&Input,start:u64,at:u64,limit:u64,flags:u64,attrs:u64,host:bo
             Parsed::Err(e)=>{return Parsed::Err(e);},
         }
     }
-    let header:u64=roll(roll(roll(attrs,span_hash(name)),params),result);
+    let header:u64=roll(roll(roll(prefix,span_hash(name)),params),result);
     if host{
         let term:Token=next(&s,pos);
         let end:Span=token_span(term);
         if symbol(&s,term)!=59||end.end>limit{return Parsed::Err(end);}
-        return Parsed::Ok(make(63,start,end.end,name.start,name.end,lp.start,close.end,count,flags,header,0));
+        return Parsed::Ok(make(63,start,end.end,name.start,name.end,lp.start,close.end,count,item_flags,header,0));
     }
     match block(&s,pos,limit){
-        Parsed::Ok(b)=>{return Parsed::Ok(make(60,start,b.end,name.start,name.end,b.start,b.end,count,flags,header,b.hash));},
+        Parsed::Ok(b)=>{return Parsed::Ok(make(60,start,b.end,name.start,name.end,b.start,b.end,count,item_flags,header,b.hash));},
         Parsed::Err(e)=>{return Parsed::Err(e);},
     }
 }
@@ -146,7 +175,15 @@ fn aggregate(s:&Input,start:u64,at:u64,limit:u64,flags:u64,attrs:u64,structure:b
     let n:Token=next(&s,at);
     let name:Span=token_span(n);
     if !identity(n)||name.end>limit{return Parsed::Err(name);}
-    let l:Token=next(&s,name.end);
+    let mut after_name:u64=name.end;let mut prefix:u64=attrs;let mut item_flags:u64=flags;
+    match generic_parameters(&s,name.end,limit){
+        Parsed::Ok(g)=>{
+            after_name=g.end;
+            if g.count>0{prefix=roll(prefix,g.hash);item_flags=item_flags|8;}
+        },
+        Parsed::Err(e)=>{return Parsed::Err(e);},
+    }
+    let l:Token=next(&s,after_name);
     let lp:Span=token_span(l);
     if symbol(&s,l)!=123||lp.end>limit{return Parsed::Err(lp);}
     let mut pos:u64=lp.end;
@@ -159,7 +196,7 @@ fn aggregate(s:&Input,start:u64,at:u64,limit:u64,flags:u64,attrs:u64,structure:b
         let mut p:Span=token_span(t);
         if p.end>limit{return Parsed::Err(p);}
         if symbol(&s,t)==125{
-            return Parsed::Ok(make(kind,start,p.end,name.start,name.end,lp.start,p.end,count,flags,roll(attrs,span_hash(name)),children));
+            return Parsed::Ok(make(kind,start,p.end,name.start,name.end,lp.start,p.end,count,item_flags,roll(prefix,span_hash(name)),children));
         }
         let mut visibility:u64=0;
         if structure&&keyword(&s,t,"pub"){
@@ -194,7 +231,7 @@ fn aggregate(s:&Input,start:u64,at:u64,limit:u64,flags:u64,attrs:u64,structure:b
         let sp:Span=token_span(sep);
         if sp.end>limit{return Parsed::Err(sp);}
         if symbol(&s,sep)==125{
-            return Parsed::Ok(make(kind,start,sp.end,name.start,name.end,lp.start,sp.end,count,flags,roll(attrs,span_hash(name)),children));
+            return Parsed::Ok(make(kind,start,sp.end,name.start,name.end,lp.start,sp.end,count,item_flags,roll(prefix,span_hash(name)),children));
         }
         if symbol(&s,sep)!=44{return Parsed::Err(sp);}
         pos=sp.end;

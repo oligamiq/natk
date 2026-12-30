@@ -84,6 +84,80 @@ pub fn identity(t:Token)->bool{
         Token::Error(p)=>{return false;},
     }
 }
+// Typed-source shapes reuse the offset container, but preserve the
+// established SyntaxNode hash contract (aux is not shifted like expr op).
+fn type_shape(kind:u64,start:u64,end:u64,ns:u64,ne:u64,bs:u64,be:u64,count:u64,aux:u64,left:u64,right:u64)->ExprNode{
+    let hash:u64=(kind<<56)^(start<<20)^end^(count<<8)^aux^rot(left,13)^rot(right,31);
+    return ExprNode{kind:kind,op:aux,start:start,end:end,left_start:ns,left_end:ne,right_start:bs,right_end:be,arity:count,hash:hash};
+}
+// Applied type (kind 23) and tuple (kind 24) use ordered child
+// fingerprints and exact spans. In type context only, a maximal-munch
+// right shift token contributes one closing angle; the next read begins
+// at the remaining byte. The expression lexer contract is unchanged.
+fn type_list(s:&Input,at:u64,limit:u64,kind:u64,start:u64,ns:u64,ne:u64)->Parse{
+    let mut offset:u64=at;
+    let mut count:u64=0;
+    let mut digest:u64=0;
+    while offset<limit{
+        let t:Token=next(&s,offset);let p:Span=token_span(t);
+        if p.start>=limit{return Parse::Err(p);}
+        let sym:u64=symbol(&s,t);
+        if kind==23&&(sym==62||sym==15934){
+            if count==0{return Parse::Err(p);}
+            return Parse::Ok(type_shape(kind,start,p.start+1,ns,ne,at,p.start,count,0,digest,0));
+        }
+        if kind==24&&sym==41&&p.end<=limit{return Parse::Ok(type_shape(kind,start,p.end,0,0,at,p.start,count,0,digest,0));}
+        match type_node(&s,offset,limit){
+            Parse::Ok(child)=>{count=count+1;digest=rot(digest,7)^child.hash;offset=child.end;},
+            Parse::Err(e)=>{return Parse::Err(e);},
+        }
+        let sep:Token=next(&s,offset);let q:Span=token_span(sep);let marker:u64=symbol(&s,sep);
+        if q.start>=limit{return Parse::Err(q);}
+        if kind==23&&(marker==62||marker==15934){return Parse::Ok(type_shape(kind,start,q.start+1,ns,ne,at,q.start,count,0,digest,0));}
+        if kind==24&&marker==41&&q.end<=limit{return Parse::Ok(type_shape(kind,start,q.end,0,0,at,q.start,count,0,digest,0));}
+        if marker!=44||q.end>limit{return Parse::Err(q);}
+        offset=q.end;
+    }
+    return Parse::Err(span(offset,offset));
+}
+pub fn type_node(s:&Input,at:u64,limit:u64)->Parse{
+    let t:Token=next(&s,at);
+    let p:Span=token_span(t);
+    if p.start>=limit||p.end>limit{return Parse::Err(p);}
+    if identity(t){
+        let open:Token=next(&s,p.end);let o:Span=token_span(open);
+        if symbol(&s,open)==60&&o.end<=limit{return type_list(&s,o.end,limit,23,p.start,p.start,p.end);}
+        return Parse::Ok(type_shape(20,p.start,p.end,p.start,p.end,0,0,0,0,0,0));
+    }
+    if symbol(&s,t)==40{return type_list(&s,p.end,limit,24,p.start,0,0);}
+    let mut kind:u64=0;
+    let mut aux:u64=0;
+    let mut offset:u64=p.end;
+    if keyword(&s,t,"frozen"){kind=21;}
+    if symbol(&s,t)==38{
+        kind=22;
+        let m:Token=next(&s,offset);
+        if keyword(&s,m,"mut"){aux=1;offset=token_span(m).end;}
+    }
+    if kind==0{return Parse::Err(p);}
+    match type_node(&s,offset,limit){
+        Parse::Ok(child)=>{return Parse::Ok(type_shape(kind,p.start,child.end,0,0,child.start,child.end,1,aux,child.hash,0));},
+        Parse::Err(e)=>{return Parse::Err(e);},
+    }
+}
+// Inspect a complete explicit free-function generic callee by its own
+// span, independently of the following call. Body checking and signature
+// discovery reuse the parser's actual type-list grammar, not a text regex.
+pub fn generic_callee(s:&Input,at:u64,limit:u64)->Parse{
+    let token:Token=next(&s,at);let p:Span=token_span(token);
+    if !identity(token)||p.start!=at||p.end>limit{return Parse::Err(p);}
+    let open:Token=next(&s,p.end);let o:Span=token_span(open);
+    if symbol(&s,open)!=60||o.start!=p.end||o.end>limit{return Parse::Err(o);}
+    match type_list(&s,o.end,limit,23,o.start,0,0){
+        Parse::Ok(args)=>{return Parse::Ok(node(23,0,p.start,args.end,p.start,p.end,o.start,args.end,args.arity,leaf(3,0,p).hash,args.hash));},
+        Parse::Err(e)=>{return Parse::Err(e);},
+    }
+}
 fn bp(op:u64)->u64{
     if op==42||op==47||op==37{return 10;}
     if op==43||op==45{return 9;}
@@ -382,6 +456,18 @@ fn postfix(s:&Input,t:Token,limit:u64)->Parse{
         let p:Span=token_span(following);
         if p.start>=limit{break;}
         let op:u64=symbol(&s,following);
+        if op==60&&p.start==base.end&&(base.kind==3||base.kind==5){
+            match type_list(&s,p.end,limit,23,p.start,0,0){
+                Parse::Ok(args)=>{
+                    let call_open:Token=next(&s,args.end);
+                    if symbol(&s,call_open)==40&&token_span(call_open).end<=limit{
+                        base=node(23,0,base.start,args.end,base.start,base.end,p.start,args.end,args.arity,base.hash,args.hash);
+                        continue;
+                    }
+                },
+                Parse::Err(e)=>{},
+            }
+        }
         if op==40{
             match call(&s,base,p,limit){
                 Parse::Ok(n)=>{base=n;},

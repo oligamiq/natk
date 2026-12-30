@@ -36,6 +36,31 @@ fn pattern_hash(p: &Spanned<FinitePattern<'_>>) -> u64 {
     };
     seal(kind, op, p.span.start, p.span.end, count, l, r)
 }
+fn type_hash(t: &natk_core::Spanned<natk_core::Type<'_>>) -> u64 {
+    use natk_core::Type;
+    let (k, count, aux, left) = match &t.value {
+        Type::Named(_) => (20, 0, 0, 0),
+        Type::Frozen(inner) => (21, 1, 0, type_hash(inner)),
+        Type::Reference { mutable, inner } => (22, 1, u64::from(*mutable), type_hash(inner)),
+        Type::Applied { arguments, .. } => (
+            23,
+            arguments.len() as u64,
+            0,
+            arguments
+                .iter()
+                .fold(0u64, |h, a| h.rotate_left(7) ^ type_hash(a)),
+        ),
+        Type::Tuple(items) => (
+            24,
+            items.len() as u64,
+            0,
+            items
+                .iter()
+                .fold(0u64, |h, a| h.rotate_left(7) ^ type_hash(a)),
+        ),
+    };
+    seal(k, 0, t.span.start, t.span.end, count, left, 0) ^ aux
+}
 pub fn ast(e: &Spanned<Expr<'_>>) -> u64 {
     let start = e.span.start;
     let end = e.span.end;
@@ -164,6 +189,21 @@ pub fn ast(e: &Spanned<Expr<'_>>) -> u64 {
             ast(value),
             leaf(3, name.span.start, name.span.end),
         ),
+        Expr::GenericApply { callee, arguments } => {
+            let digest = arguments
+                .iter()
+                .fold(0u64, |h, a| h.rotate_left(7) ^ type_hash(a));
+            let list = seal(
+                23,
+                0,
+                callee.span.end,
+                end,
+                arguments.len() as u64,
+                digest,
+                0,
+            );
+            (23, 0, arguments.len() as u64, ast(callee), list)
+        }
         Expr::Try(x) => (12, 0, 1, ast(x), 0),
         Expr::StructLiteral { name, fields } => (
             13,

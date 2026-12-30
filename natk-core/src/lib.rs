@@ -10,6 +10,7 @@ mod modules;
 pub mod semantic_lowering;
 pub use modules::{STANDARD_MODULES, SourceModule, linked_ast_dump};
 mod parser;
+mod specialization;
 
 pub use ast::*;
 pub use compiler::{

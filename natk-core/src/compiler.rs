@@ -1309,6 +1309,9 @@ impl<'src, 'sig> Body<'src, 'sig> {
     // default for contextless untyped integer literals.
     fn known(&self, expr: &Spanned<Expr<'src>>) -> CResult<Option<ScalarType>> {
         Ok(match &expr.value {
+            Expr::GenericApply { .. } => {
+                return fail(expr.span, "generic call requires concrete specialization");
+            }
             Expr::StateMatch { arms, .. } => {
                 let mut result = None;
                 for arm in arms {
@@ -1593,6 +1596,9 @@ impl<'src, 'sig> Body<'src, 'sig> {
             message: "untyped numeric expression has no resolved context".into(),
         })?;
         match &node.value {
+            Expr::GenericApply { .. } => {
+                return fail(node.span, "generic call requires concrete specialization");
+            }
             Expr::StateMatch { label, value, arms } => {
                 self.state_match(label, value, arms, ty, node.span)?
             }
@@ -4560,6 +4566,23 @@ fn compile_module(
     mut report: Option<&mut crate::semantic_lowering::Report>,
     profile: BuildProfile,
 ) -> Result<Artifact, Vec<Diagnostic>> {
+    // Stage 1 syntax can be inspected, but never silently lower an
+    // unspecialized generic declaration. Concrete elaboration follows.
+    for item in &module.items {
+        let has_parameters = match &item.value {
+            Item::Function(f) => !f.type_parameters.is_empty(),
+            Item::Struct(s) => !s.type_parameters.is_empty(),
+            Item::Enum(e) => !e.type_parameters.is_empty(),
+            _ => false,
+        };
+        if has_parameters {
+            return fail(
+                item.span,
+                "generic declaration requires concrete specialization",
+            )
+            .map_err(|e| vec![e]);
+        }
+    }
     // Only the bounded effect lowerers lack scope provenance; their
     // annotations must become explicit Unknown reports, never disappear.
     let (effect_module, opaque) = optimization::effect_source(module).map_err(|e| vec![e])?;

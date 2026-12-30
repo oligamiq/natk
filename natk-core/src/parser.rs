@@ -27,7 +27,26 @@ where
                     mutable: m.is_some(),
                     inner: Box::new(inner),
                 }),
-            ident.map(|name| Type::Named(name.value)),
+            ident
+                .then(
+                    ty.clone()
+                        .separated_by(sym(","))
+                        .at_least(1)
+                        .allow_trailing()
+                        .collect::<Vec<_>>()
+                        .delimited_by(sym("<"), sym(">"))
+                        .or_not(),
+                )
+                .map(|(name, arguments)| match arguments {
+                    Some(arguments) => Type::Applied { name, arguments },
+                    None => Type::Named(name.value),
+                }),
+            ty.clone()
+                .separated_by(sym(","))
+                .allow_trailing()
+                .collect::<Vec<_>>()
+                .delimited_by(sym("("), sym(")"))
+                .map(Type::Tuple),
         ))
         .map_with(|value, e| Spanned {
             value,
@@ -36,6 +55,27 @@ where
     })
     .boxed();
 
+    let type_parameters = ident
+        .separated_by(sym(","))
+        .at_least(1)
+        .allow_trailing()
+        .collect::<Vec<_>>()
+        .delimited_by(sym("<"), sym(">"))
+        .or_not()
+        .map(|v| v.unwrap_or_default())
+        .boxed();
+    let type_arguments = ty
+        .clone()
+        .separated_by(sym(","))
+        .at_least(1)
+        .allow_trailing()
+        .collect::<Vec<_>>()
+        .delimited_by(sym("<"), sym(">"))
+        .map_with(|value, e| Spanned {
+            value,
+            span: e.span(),
+        })
+        .boxed();
     let expr = recursive(|expr| {
         let literal = ident.then(
             ident.then_ignore(sym(":")).then(expr.clone()).separated_by(sym(","))
@@ -77,7 +117,20 @@ where
         ).map_with(|((label,value),arms),e|Spanned{
             value:Expr::StateMatch{label,value:Box::new(value),arms},span:e.span()
         }).boxed();
-        let atom = state_match.or(finite_match).or(literal).or(ident.then_ignore(sym("::")).then(ident).map_with(|(namespace,name),e| Spanned {value:Expr::Path{namespace:namespace.value,name},span:e.span()})).or(select! {
+        let path = ident.then_ignore(sym("::")).then(ident).map_with(|(namespace,name),e| Spanned {value:Expr::Path{namespace:namespace.value,name},span:e.span()});
+        // The explicit angle list is a callee only when a call follows. Do not
+        // swallow the comparison in an ordinary path expression.
+        let generic_path = path.clone().or(ident.map(|n|Spanned{value:Expr::Name(n.value),span:n.span}))
+            .then(type_arguments.clone()).then_ignore(sym("(").rewind())
+            .try_map(|(callee, arguments), span| {
+                // Adjacent explicit generic callee syntax is distinct from
+                // an ordinary spaced comparison, e.g. a < b > (c).
+                if callee.span.end != arguments.span.start {
+                    return Err(Rich::custom(arguments.span, "type arguments must adjoin their callee"));
+                }
+                Ok(Spanned{value:Expr::GenericApply{callee:Box::new(callee),arguments:arguments.value},span})
+            });
+        let atom = state_match.or(finite_match).or(literal).or(generic_path).or(path).or(select! {
             Token::Ident(s) => Expr::Name(s),
             Token::Number(v) => Expr::Number(v),
             Token::StringLiteral(s) => Expr::StringLiteral(s),
@@ -131,7 +184,14 @@ where
         }
         let mul = layer!(unary, "*" => Mul, "/" => Div, "%" => Rem);
         let add = layer!(mul, "+" => Add, "-" => Sub);
-        let shift = layer!(add, "<<" => Shl, ">>" => Shr);
+        let right_shift = sym(">").then(sym(">")).try_map(|_, span:Span| {
+            if span.end - span.start == 2 { Ok(BinaryOp::Shr) }
+            else { Err(Rich::custom(span, "right-shift characters must be adjacent")) }
+        });
+        let shift = add.clone().foldl_with(
+            sym("<<").to(BinaryOp::Shl).or(right_shift).then(add).repeated(),
+            |lhs,(op,rhs),e|Spanned{value:Expr::Binary{op,lhs:Box::new(lhs),rhs:Box::new(rhs)},span:e.span()}
+        ).boxed();
         let bitand = layer!(shift, "&" => BitAnd);
         let bitxor = layer!(bitand, "^" => BitXor);
         let bitor = layer!(bitxor, "|" => BitOr);
@@ -300,6 +360,7 @@ where
         .then(kw("async").or_not())
         .then_ignore(kw("fn"))
         .then(ident)
+        .then(type_parameters.clone())
         .then(
             parameter
                 .clone()
@@ -311,12 +372,16 @@ where
         .then(sym("->").ignore_then(ty.clone()).or_not())
         .then(block)
         .map(
-            |((((((attributes, public), is_async), name), parameters), result), body)| {
+            |(
+                ((((((attributes, public), is_async), name), type_parameters), parameters), result),
+                body,
+            )| {
                 Item::Function(Function {
                     public: public.is_some(),
                     is_async: is_async.is_some(),
                     attributes,
                     name,
+                    type_parameters,
                     parameters,
                     result,
                     body,
@@ -339,6 +404,7 @@ where
         .then(kw("pub").or_not())
         .then_ignore(kw("enum"))
         .then(ident)
+        .then(type_parameters.clone())
         .then(
             variant
                 .separated_by(sym(","))
@@ -346,15 +412,18 @@ where
                 .collect()
                 .delimited_by(sym("{"), sym("}")),
         )
-        .map_with(|(((attributes, public), name), variants), e| Spanned {
-            value: Item::Enum(EnumDecl {
-                public: public.is_some(),
-                attributes,
-                name,
-                variants,
-            }),
-            span: e.span(),
-        });
+        .map_with(
+            |((((attributes, public), name), type_parameters), variants), e| Spanned {
+                value: Item::Enum(EnumDecl {
+                    public: public.is_some(),
+                    attributes,
+                    name,
+                    type_parameters,
+                    variants,
+                }),
+                span: e.span(),
+            },
+        );
     let field = kw("pub")
         .or_not()
         .then(ident)
@@ -374,6 +443,7 @@ where
         .then(kw("pub").or_not())
         .then_ignore(kw("struct"))
         .then(ident)
+        .then(type_parameters.clone())
         .then(
             field
                 .separated_by(sym(","))
@@ -381,15 +451,18 @@ where
                 .collect()
                 .delimited_by(sym("{"), sym("}")),
         )
-        .map_with(|(((attributes, public), name), fields), e| Spanned {
-            value: Item::Struct(StructDecl {
-                public: public.is_some(),
-                attributes,
-                name,
-                fields,
-            }),
-            span: e.span(),
-        });
+        .map_with(
+            |((((attributes, public), name), type_parameters), fields), e| Spanned {
+                value: Item::Struct(StructDecl {
+                    public: public.is_some(),
+                    attributes,
+                    name,
+                    type_parameters,
+                    fields,
+                }),
+                span: e.span(),
+            },
+        );
     let resource = kw("pub")
         .or_not()
         .then_ignore(kw("resource"))
@@ -457,7 +530,30 @@ where
 }
 
 pub fn parse(source: &str) -> Result<Module<'_>, Vec<Diagnostic>> {
-    let tokens = lex(source)?;
+    // Keep the public lexer maximal-munch contract for >>. The parser uses
+    // one-token angle closers so nested applied types need no whitespace.
+    // The expression shift parser above only rejoins adjacent closers.
+    let tokens: Vec<_> = lex(source)?
+        .into_iter()
+        .flat_map(|token| {
+            if token.value == Token::Symbol(">>") {
+                let start = token.span.start;
+                [
+                    Some(Spanned {
+                        value: Token::Symbol(">"),
+                        span: (start..start + 1).into(),
+                    }),
+                    Some(Spanned {
+                        value: Token::Symbol(">"),
+                        span: (start + 1..token.span.end).into(),
+                    }),
+                ]
+            } else {
+                [Some(token), None]
+            }
+        })
+        .flatten()
+        .collect();
     parser()
         .parse(
             tokens

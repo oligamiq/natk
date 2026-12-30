@@ -62,6 +62,7 @@ use bootstrap::signatures::host_count;
 use bootstrap::signatures::record_field as sig_field;
 use bootstrap::signatures::parameter_at;
 use bootstrap::signatures::find_callable;
+use bootstrap::signatures::instance_type_lookup;
 use bootstrap::signatures::callable_count;
 use bootstrap::ownership::OwnerResult;
 use bootstrap::ownership::find_local;
@@ -143,8 +144,7 @@ fn expected_local_type(s:&Input,layout:&Block,sigs:&Block,owner:u64,n:SyntaxNode
     match type_parse(&s,token_span(tok).end,n.body_start){
         Parsed::Ok(t)=>{
             if t.kind!=20{return bad(2,t.start,t.end);}
-            let sc:u64=function_scope(&sigs,owner);
-            let ty:u64=type_lookup(&s,&layout,sc,t.name_start,t.name_end);
+            let ty:u64=instance_type_lookup(&s,&layout,&sigs,owner,t.name_start,t.name_end);
             if ty==0{return bad(5,t.start,t.end);}return good(ty);
         },
         Parsed::Err(e)=>{return bad(1,e.start,e.end);},

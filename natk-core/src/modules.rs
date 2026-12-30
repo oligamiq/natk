@@ -182,7 +182,7 @@ pub(crate) fn with_linked_root<'src, R>(
     run: impl FnOnce(&Module<'_>) -> Result<R, Vec<Diagnostic>>,
 ) -> Result<R, Vec<Diagnostic>> {
     if !root.items.iter().any(|i| matches!(i.value, Item::Use(_))) {
-        return run(&root);
+        return crate::specialization::with_functions(&root, run);
     }
     let mut paths = HashSet::new();
     for m in registry {
@@ -288,6 +288,7 @@ pub(crate) fn with_linked_root<'src, R>(
             bindings: &bindings[idx],
             declarations: &declarations,
             errors: std::cell::RefCell::new(Vec::new()),
+            type_parameters: std::cell::RefCell::new(HashSet::new()),
             path: if idx == 0 {
                 "<entry>"
             } else {
@@ -295,6 +296,12 @@ pub(crate) fn with_linked_root<'src, R>(
             },
         };
         for mut item in unit.items.drain(..) {
+            *resolver.type_parameters.borrow_mut() = match &item.value {
+                Item::Function(f) => f.type_parameters.iter().map(|p| p.value).collect(),
+                Item::Struct(s) => s.type_parameters.iter().map(|p| p.value).collect(),
+                Item::Enum(e) => e.type_parameters.iter().map(|p| p.value).collect(),
+                _ => HashSet::new(),
+            };
             match &mut item.value {
                 Item::Use(_) => continue,
                 Item::Resource(r) => {
@@ -353,13 +360,14 @@ pub(crate) fn with_linked_root<'src, R>(
             return Err(resolver.errors.into_inner());
         }
     }
-    run(&linked)
+    crate::specialization::with_functions(&linked, run)
 }
 
 struct Resolver<'a, 'src> {
     bindings: &'a HashMap<&'src str, usize>,
     declarations: &'a [Decl<'src>],
     errors: std::cell::RefCell<Vec<Diagnostic>>,
+    type_parameters: std::cell::RefCell<HashSet<&'src str>>,
     path: &'src str,
 }
 impl<'a, 'src: 'a> Resolver<'a, 'src> {
@@ -377,10 +385,28 @@ impl<'a, 'src: 'a> Resolver<'a, 'src> {
     fn ty(&self, t: &mut Spanned<Type<'a>>) {
         match &mut t.value {
             Type::Named(n) => {
+                if self.type_parameters.borrow().contains(*n) {
+                    return;
+                }
                 if let Some(resolved) = self.lookup(n, Kind::Type) {
                     *n = resolved;
                 } else if !matches!(*n, "u64" | "bool" | "str16") {
                     self.unresolved(t.span, n);
+                }
+            }
+            Type::Applied { name, arguments } => {
+                if let Some(resolved) = self.lookup(name.value, Kind::Type) {
+                    name.value = resolved;
+                } else {
+                    self.unresolved(name.span, name.value);
+                }
+                for argument in arguments {
+                    self.ty(argument);
+                }
+            }
+            Type::Tuple(items) => {
+                for item in items {
+                    self.ty(item);
                 }
             }
             Type::Frozen(inner) | Type::Reference { inner, .. } => self.ty(inner),
@@ -471,6 +497,20 @@ impl<'a, 'src: 'a> Resolver<'a, 'src> {
                 self.expr(&mut value.value, scope);
                 for arm in arms {
                     self.expr(&mut arm.value.body.value, scope);
+                }
+            }
+            Expr::GenericApply { callee, arguments } => {
+                if let Expr::Name(n) = &mut callee.value {
+                    if let Some(f) = self.lookup(n, Kind::Function) {
+                        *n = f;
+                    } else {
+                        self.unresolved(callee.span, n);
+                    }
+                } else {
+                    self.expr(&mut callee.value, scope);
+                }
+                for argument in arguments {
+                    self.ty(argument);
                 }
             }
             Expr::Group(x) | Expr::Try(x) | Expr::Unary { operand: x, .. } => {

@@ -48,6 +48,7 @@ pub struct EnumDecl<'src> {
     pub public: bool,
     pub attributes: Vec<Spanned<Attribute<'src>>>,
     pub name: Spanned<&'src str>,
+    pub type_parameters: Vec<Spanned<&'src str>>,
     pub variants: Vec<Spanned<Variant<'src>>>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +56,7 @@ pub struct StructDecl<'src> {
     pub public: bool,
     pub attributes: Vec<Spanned<Attribute<'src>>>,
     pub name: Spanned<&'src str>,
+    pub type_parameters: Vec<Spanned<&'src str>>,
     pub fields: Vec<Spanned<Field<'src>>>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,6 +119,7 @@ pub struct Function<'src> {
     pub is_async: bool,
     pub attributes: Vec<Spanned<Attribute<'src>>>,
     pub name: Spanned<&'src str>,
+    pub type_parameters: Vec<Spanned<&'src str>>,
     pub parameters: Vec<Spanned<Parameter<'src>>>,
     pub result: Option<Spanned<Type<'src>>>,
     pub body: Spanned<Block<'src>>,
@@ -131,6 +134,11 @@ pub struct Parameter<'src> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Type<'src> {
     Named(&'src str),
+    Applied {
+        name: Spanned<&'src str>,
+        arguments: Vec<Spanned<Self>>,
+    },
+    Tuple(Vec<Spanned<Self>>),
     Frozen(Box<Spanned<Self>>),
     Reference {
         mutable: bool,
@@ -200,6 +208,11 @@ pub enum Expr<'src> {
     Path {
         namespace: &'src str,
         name: Spanned<&'src str>,
+    },
+    /// Explicit type arguments on an associated callee, before specialization.
+    GenericApply {
+        callee: Box<Spanned<Self>>,
+        arguments: Vec<Spanned<Type<'src>>>,
     },
     Try(Box<Spanned<Self>>),
     Group(Box<Spanned<Self>>),

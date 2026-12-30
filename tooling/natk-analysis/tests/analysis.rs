@@ -228,3 +228,24 @@ fn state_match_nominal_patterns_and_transition_values_keep_identity_without_labe
         wrong.diagnostics
     );
 }
+
+#[test]
+fn generic_type_parameters_shadow_global_type_names_and_keep_nested_references() {
+    let source = "#[copy] struct T{n:u64} struct Box<X>{item:X} fn id<T>(x:Box<T>)->Box<T>{x}";
+    let snapshot = Snapshot::new(source);
+    let t_decl = source.find("id<T>").unwrap() + 3;
+    let nested_t = source.find("Box<T>").unwrap() + 4;
+    let box_decl = source.find("Box<X>").unwrap();
+    assert_eq!(
+        snapshot
+            .symbol_at(nested_t)
+            .map(|i| snapshot.symbols[i].name.start),
+        Some(t_decl)
+    );
+    assert_eq!(
+        snapshot
+            .symbol_at(nested_t - 4)
+            .map(|i| snapshot.symbols[i].name.start),
+        Some(box_decl)
+    );
+}
