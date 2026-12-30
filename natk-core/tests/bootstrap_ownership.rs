@@ -20,6 +20,9 @@ use alloc::words::set;
 use alloc::words::Status;
 use bootstrap::ownership::OwnerResult;
 use bootstrap::ownership::bind_local;
+use bootstrap::ownership::bind_probe;
+use bootstrap::ownership::probe_depth;
+use bootstrap::ownership::end_probe;
 use bootstrap::ownership::find_local;
 use bootstrap::ownership::local_type;
 use bootstrap::ownership::local_mode;
@@ -469,5 +472,28 @@ fn packed_product_masks_validate_partial_snapshot_and_reject_malformed_rows_atom
  let leave:OwnerResult=leave_scope(&mut b,1);if leave.code!=0{return 1025;}
  "#),
         0
+    );
+}
+
+#[test]
+fn type_only_pattern_probe_shadowing_has_no_physical_value_or_owner() {
+    assert_eq!(
+        run(r#"
+let outer:OwnerResult=bind_local(&s,&mut b,0,1,1,0,0,1,7,0);
+if outer.code!=0{return 1;}
+let d:u64=probe_depth(&b);
+let inner:OwnerResult=bind_probe(&s,&mut b,2,3,2,d);
+if inner.code!=0||find_local(&s,&b,0,1)!=inner.value{return 2;}
+if local_type(&b,inner.value)!=2||local_live(&b,inner.value)!=0||local_index(&b,inner.value)!=18446744073709551615{return 3;}
+if use_value(&mut b,inner.value).code==0||snapshot(&b,&mut state).code==0||no_live_owned(&b).code==0{return 4;}
+let dup:OwnerResult=bind_probe(&s,&mut b,0,1,1,d);if dup.code==0{return 5;}
+let d2:u64=probe_depth(&b);let nested:OwnerResult=bind_probe(&s,&mut b,0,1,1,d2);
+if nested.code!=0||find_local(&s,&b,2,3)!=nested.value{return 6;}
+if end_probe(&mut b,d2).code!=0||find_local(&s,&b,0,1)!=inner.value{return 7;}
+if end_probe(&mut b,d).code!=0||find_local(&s,&b,0,1)!=outer.value||local_index(&b,outer.value)!=7{return 8;}
+if snapshot(&b,&mut state).code!=0||no_live_owned(&b).code!=0{return 9;}
+return 42;
+"#),
+        42
     );
 }

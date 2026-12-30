@@ -89,6 +89,15 @@ pub struct MatchArm<'src> {
     pub named_bindings: Option<Vec<(Spanned<&'src str>, Spanned<&'src str>)>>,
     pub body: Spanned<Block<'src>>,
 }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NominalExprArm<'src> {
+    pub enum_name: Option<Spanned<&'src str>>,
+    pub variant: Spanned<&'src str>,
+    pub binding: Option<Spanned<&'src str>>,
+    pub named_bindings: Option<Vec<(Spanned<&'src str>, Spanned<&'src str>)>>,
+    pub returns: bool,
+    pub value: Spanned<Expr<'src>>,
+}
 /// A finite scalar pattern keeps exact source spelling and bounds until typed lowering.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FinitePattern<'src> {
@@ -208,6 +217,10 @@ pub enum Statement<'src> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Expr<'src> {
+    NominalMatch {
+        value: Box<Spanned<Self>>,
+        arms: Vec<Spanned<NominalExprArm<'src>>>,
+    },
     StateMatch {
         label: Spanned<&'src str>,
         value: Box<Spanned<Self>>,

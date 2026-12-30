@@ -112,7 +112,7 @@ pub fn emit_match(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut 
     return emit_match_profile(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,base,decl_start,n,scope,depth,loop_depth,release_policy(ordinary),mode);
 }
 pub fn emit_match_profile(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,owner:u64,base:u64,decl_start:u64,n:SyntaxNode,scope:u64,depth:u64,loop_depth:u64,policy:EmissionPolicy,mode:u64)->CheckResult{
-    let typed:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&locals,owner,n.name_start,n.name_end,0);
+    let typed:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&mut locals,owner,n.name_start,n.name_end,0);
     if typed.code!=0{return typed;}
     let ty:u64=typed.value;
     if type_kind(&layout,ty)!=4{return err(5,n.name_start,n.name_end);}

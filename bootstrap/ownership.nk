@@ -70,7 +70,7 @@ fn valid_owner_flags(flags:u64)->bool{
 // binding available for other fields; a whole move is state2 with no
 // individual moved bits. Validate before snapshot mutation.
 fn valid_owner_row(flags:u64,st:u64,mode:u64)->bool{
-    if !valid_owner_flags(flags){return false;}
+    if st<1||st>4||!valid_owner_flags(flags){return false;}
     if owned_mask(flags)==0{return true;}
     return mode==0&&(st==1||(st==2&&moved_mask(flags)==0));
 }
@@ -220,6 +220,36 @@ pub fn bind_local(s:&Input,b:&mut Block,start:u64,end:u64,ty:u64,mode:u64,mutabl
     while row<count{if local_state(&b,row)==0{break;}row=row+1;}
     if !insert(&mut b,row,start,end,ty,mode,mutable,depth,index,noncopy){return bad(11,start,end);}
     return ok(row);
+}
+// A type-only probe row has no physical local index and never owns a guest
+// value. It participates only in exact lexical name lookup while inferring a
+// pattern arm. Normal ownership state, snapshots and value emission reject it.
+pub fn probe_depth(b:&Block)->u64{
+    let mut depth:u64=0;let mut row:u64=0;
+    while row<local_count(&b){if local_state(&b,row)!=0&&local_depth(&b,row)>depth{depth=local_depth(&b,row);}row=row+1;}
+    return depth+1;
+}
+pub fn bind_probe(s:&Input,b:&mut Block,start:u64,end:u64,ty:u64,depth:u64)->OwnerResult{
+    if start>=end||end>input_length(&s)||ty==0||ty==missing()||length(&b)%11!=0{return bad(1,start,end);}
+    let existing:u64=find_local(&s,&b,start,end);
+    if existing!=missing()&&local_depth(&b,existing)==depth{return bad(2,start,end);}
+    let count:u64=local_count(&b);let mut row:u64=0;
+    while row<count{if local_state(&b,row)==0{break;}row=row+1;}
+    if !insert(&mut b,row,start,end,ty,0,0,depth,missing(),0)||!change(&mut b,row,0,5){return bad(11,start,end);}
+    return ok(row);
+}
+pub fn end_probe(b:&mut Block,depth:u64)->OwnerResult{
+    let mut row:u64=0;
+    while row<local_count(&b){
+        if local_state(&b,row)!=0&&local_depth(&b,row)==depth{if local_state(&b,row)!=5{return row_error(&b,row,1);}}
+        row=row+1;
+    }
+    row=0;
+    while row<local_count(&b){
+        if local_state(&b,row)==5&&local_depth(&b,row)==depth&&!retire(&mut b,row){return row_error(&b,row,11);}
+        row=row+1;
+    }
+    return ok(0);
 }
 pub fn use_value(b:&mut Block,row:u64)->OwnerResult{
     if local_live(&b,row)==0{return owner_loss(&b,row,3);}
@@ -451,7 +481,9 @@ pub fn join_frame(b:&Block,state:&Block,offset:u64)->OwnerResult{
 }
 pub fn update_frame(b:&Block,state:&mut Block,offset:u64)->OwnerResult{
     let count:u64=frame_rows(&state,offset);
-    if count==missing()||count!=local_count(&b){return bad(9,0,0);}
+    if count==missing()||count>local_count(&b){return bad(9,0,0);}
+    let mut extra:u64=count;
+    while extra<local_count(&b){if local_state(&b,extra)!=0{return row_error(&b,extra,8);}extra=extra+1;}
     let mut row:u64=0;
     while row<count{
         let st:u64=local_state(&b,row);

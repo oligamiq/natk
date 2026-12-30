@@ -191,3 +191,17 @@ fn named_variants_preserve_real_wasm_execution() {
     }
     assert_eq!(format(&output, 4, false).as_deref(), Some(output.as_str()));
 }
+
+#[test]
+fn nominal_match_expression_format_preserves_execution_and_early_return() {
+    use natk_core::{Value, compile, execute};
+    let source = "enum Result{Ok(u64),Err(u64)}fn choose(flag:bool)->Result{if flag{return Ok(42);}return Err(7);}fn main()->u64{let n=match choose(true){Ok(v)=>v,Err(e)=>return e,};return n;}";
+    let output = format(source, 4, false).expect("nominal match expression must format");
+    for s in [source, output.as_str()] {
+        assert_eq!(
+            execute(&compile(s).unwrap(), 100_000).unwrap(),
+            Value::U64(42)
+        );
+    }
+    assert_eq!(format(&output, 4, false).as_deref(), Some(output.as_str()));
+}

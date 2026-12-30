@@ -1011,6 +1011,194 @@ impl<'src, 'sig> Body<'src, 'sig> {
         ty.enum_id()
             .is_some_and(|id| self.enums[id as usize].variant_named[tag])
     }
+    fn pattern_bindings(
+        &self,
+        arm: &crate::MatchArm<'src>,
+        ty: ScalarType,
+        tag: usize,
+        payload: ScalarType,
+    ) -> CResult<Vec<(Spanned<&'src str>, ScalarType, u32)>> {
+        let named = self.variant_is_named(ty, tag);
+        if named != arm.named_bindings.is_some()
+            || (!named && arm.binding.is_some() != self.variant_has_payload(ty, tag))
+        {
+            return fail(arm.variant.span, "pattern payload form mismatch");
+        }
+        let mut bindings = Vec::new();
+        if let Some(fields) = &arm.named_bindings {
+            let ScalarType::Product { id, .. } = payload else {
+                return fail(arm.variant.span, "invalid named payload layout");
+            };
+            let declared = self.enums[id as usize].fields.as_ref().unwrap();
+            if fields.len() != declared.len() {
+                return fail(arm.variant.span, "missing named variant pattern field");
+            }
+            let mut seen_fields = 0u32;
+            for (field, name) in fields {
+                let Some(ordinal) = declared.iter().position(|f| *f == field.value) else {
+                    return fail(field.span, "unknown named variant pattern field");
+                };
+                if seen_fields & (1 << ordinal) != 0 {
+                    return fail(field.span, "duplicate named variant pattern field");
+                }
+                seen_fields |= 1 << ordinal;
+                if name.value != "_" {
+                    bindings.push((
+                        name.clone(),
+                        self.enums[id as usize].product_types[ordinal],
+                        product_lane_offset(&self.enums[id as usize], ordinal),
+                    ));
+                }
+            }
+        } else if let Some(name) = &arm.binding {
+            bindings.push((name.clone(), payload, 0));
+        }
+        Ok(bindings)
+    }
+    fn nominal_expr_arm(
+        arm: &crate::NominalExprArm<'src>,
+        stmt: Statement<'src>,
+    ) -> crate::MatchArm<'src> {
+        crate::MatchArm {
+            enum_name: arm.enum_name.clone(),
+            variant: arm.variant.clone(),
+            binding: arm.binding.clone(),
+            named_bindings: arm.named_bindings.clone(),
+            body: Spanned {
+                span: arm.value.span,
+                value: crate::Block {
+                    statements: vec![Spanned {
+                        span: arm.value.span,
+                        value: stmt,
+                    }],
+                    tail: None,
+                },
+            },
+        }
+    }
+    fn nominal_expr_type(
+        &self,
+        value: &Spanned<Expr<'src>>,
+        arms: &[Spanned<crate::NominalExprArm<'src>>],
+    ) -> CResult<Option<ScalarType>> {
+        let Some(input) = self.known(value)? else {
+            return fail(
+                value.span,
+                "nominal match expression requires known enum type",
+            );
+        };
+        if input.enum_id().is_none() {
+            return fail(value.span, "nominal match expression requires enum");
+        }
+        if arms.iter().all(|arm| arm.value.returns) {
+            return fail(
+                value.span,
+                "all-diverging nominal match expression needs a bottom result type",
+            );
+        }
+        let mut result = None;
+        for arm in arms {
+            let arm = &arm.value;
+            if arm.returns {
+                continue;
+            }
+            // A type-only lexical probe supplies real declared pattern types.
+            // It emits no instructions and never substitutes a guessed value.
+            let pattern = Self::nominal_expr_arm(arm, Statement::Expr(arm.value.clone()));
+            let (actual, tag, payload) = self.match_variant(&pattern, input)?;
+            require_type(pattern.variant.span, actual, input)?;
+            let mut probe = Body::new(self.signatures, self.enums, self.result);
+            probe.scopes = self.scopes.clone();
+            probe.scopes.push(HashMap::new());
+            for (name, field, _) in self.pattern_bindings(&pattern, input, tag, payload)? {
+                probe.bind(
+                    &name,
+                    Binding {
+                        index: 0,
+                        ty: field,
+                        mutable: false,
+                        moved: false,
+                        moved_fields: 0,
+                        borrowed: None,
+                    },
+                )?;
+            }
+            if let Some(ty) = probe.known(&arm.value)? {
+                if let Some(old) = result {
+                    require_type(arm.value.span, ty, old)?;
+                }
+                result = Some(ty);
+            }
+        }
+        Ok(result)
+    }
+    fn emit_nominal_match_expr(
+        &mut self,
+        value: &Spanned<Expr<'src>>,
+        arms: &[Spanned<crate::NominalExprArm<'src>>],
+        ty: ScalarType,
+        span: Span,
+    ) -> CResult<()> {
+        if self.noncopy(ty) {
+            return fail(
+                span,
+                "nonCopy match expression result needs explicit owner transfer support",
+            );
+        }
+        // An unreachable-from-source compiler local is assigned on every
+        // nondiverging arm. Lower through the existing exhaustive typed
+        // statement match/explicit return machinery, not a second guess at
+        // owner joins, discriminants or source proof origins.
+        let temporary = Spanned {
+            value: "$match_result",
+            span,
+        };
+        let local = self.fresh_local(ty);
+        self.scopes.push(HashMap::new());
+        self.bind(
+            &temporary,
+            Binding {
+                index: local,
+                ty,
+                mutable: true,
+                moved: false,
+                moved_fields: 0,
+                borrowed: None,
+            },
+        )?;
+        let statements = arms
+            .iter()
+            .map(|arm| {
+                let result = &arm.value;
+                let stmt = if result.returns {
+                    Statement::Return(Some(result.value.clone()))
+                } else {
+                    Statement::Assign {
+                        target: Spanned {
+                            value: Expr::Name(temporary.value),
+                            span: result.value.span,
+                        },
+                        value: result.value.clone(),
+                    }
+                };
+                Spanned {
+                    span: arm.span,
+                    value: Self::nominal_expr_arm(result, stmt),
+                }
+            })
+            .collect();
+        self.stmt(&Spanned {
+            span,
+            value: Statement::Match {
+                value: value.clone(),
+                arms: statements,
+            },
+        })?;
+        self.load(local, ty);
+        self.finish_scope(span)?;
+        self.scopes.pop();
+        Ok(())
+    }
     fn unbound_contextual(&self, name: &str, call: bool) -> bool {
         crate::contextual_variant_name(name)
             && !self.scopes.iter().any(|s| s.contains_key(name))
@@ -1413,6 +1601,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
     // default for contextless untyped integer literals.
     fn known(&self, expr: &Spanned<Expr<'src>>) -> CResult<Option<ScalarType>> {
         Ok(match &expr.value {
+            Expr::NominalMatch { value, arms } => self.nominal_expr_type(value, arms)?,
             Expr::GenericApply { .. } => {
                 return fail(expr.span, "generic call requires concrete specialization");
             }
@@ -1804,6 +1993,9 @@ impl<'src, 'sig> Body<'src, 'sig> {
             message: "untyped numeric expression has no resolved context".into(),
         })?;
         match &node.value {
+            Expr::NominalMatch { value, arms } => {
+                self.emit_nominal_match_expr(value, arms, ty, node.span)?
+            }
             Expr::GenericApply { .. } => {
                 return fail(node.span, "generic call requires concrete specialization");
             }
@@ -3038,6 +3230,22 @@ impl<'src, 'sig> Body<'src, 'sig> {
                     require_type(span, ScalarType::Unit, expected)?;
                 }
                 self.no_live_owned(span)?;
+                // A return arm inside an expression may run after an outer
+                // call argument has moved out of its lexical binding. A
+                // physical Return must not abandon that operand or loan.
+                if self.active_owned_args != 0 {
+                    return fail(
+                        span,
+                        if self.active_task_args != 0 {
+                            "return cannot abandon an in-flight by-value owner argument (MustSettle task obligation)"
+                        } else {
+                            "return cannot abandon an in-flight by-value owner argument"
+                        },
+                    );
+                }
+                if self.active_transfers != 0 {
+                    return fail(span, "return cannot abandon a transferred owner");
+                }
                 if terminal.structured() {
                     // Keep source semantic return edges even when optimized
                     // physical loads move into the common epilogue.
@@ -3086,12 +3294,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
                         return fail(arm.variant.span, "duplicate match arm");
                     }
                     seen[tag] = true;
-                    if self.variant_is_named(ty, tag) != arm.named_bindings.is_some()
-                        || (!self.variant_is_named(ty, tag)
-                            && arm.binding.is_some() != self.variant_has_payload(ty, tag))
-                    {
-                        return fail(arm.variant.span, "pattern payload form mismatch");
-                    }
+                    let bindings = self.pattern_bindings(arm, ty, tag, payload)?;
                     self.push(I::LocalGet(local));
                     self.push(I::I64Const(tag as i64));
                     if terminal.tail() && last {
@@ -3108,61 +3311,20 @@ impl<'src, 'sig> Body<'src, 'sig> {
                     }
                     let arm_start = self.code.len();
                     self.scopes.push(HashMap::new());
-                    if let Some(fields) = &arm.named_bindings {
-                        let ScalarType::Product { id, .. } = payload else {
-                            return fail(arm.variant.span, "invalid named payload layout");
-                        };
-                        let declared = self.enums[id as usize].fields.as_ref().unwrap();
-                        if fields.len() != declared.len() {
-                            return fail(arm.variant.span, "missing named variant pattern field");
+                    for (name, field, offset) in bindings {
+                        let index = self.fresh_local(field);
+                        self.load(local + 1 + offset, field);
+                        // Named product fields are represented by canonical
+                        // i64 lanes; positional bool payloads are not yet admitted.
+                        if field == ScalarType::Bool && self.variant_is_named(ty, tag) {
+                            self.push(I::I32WrapI64);
                         }
-                        let mut seen_fields = 0u32;
-                        for (field, name) in fields {
-                            let Some(ordinal) = self.enums[id as usize]
-                                .fields
-                                .as_ref()
-                                .unwrap()
-                                .iter()
-                                .position(|f| *f == field.value)
-                            else {
-                                return fail(field.span, "unknown named variant pattern field");
-                            };
-                            if seen_fields & (1 << ordinal) != 0 {
-                                return fail(field.span, "duplicate named variant pattern field");
-                            }
-                            seen_fields |= 1 << ordinal;
-                            let field_ty = self.enums[id as usize].product_types[ordinal];
-                            let offset = product_lane_offset(&self.enums[id as usize], ordinal);
-                            if name.value == "_" {
-                                continue;
-                            }
-                            let index = self.fresh_local(field_ty);
-                            self.load(local + 1 + offset, field_ty);
-                            if field_ty == ScalarType::Bool {
-                                self.push(I::I32WrapI64);
-                            }
-                            self.store(index, field_ty);
-                            self.bind(
-                                name,
-                                Binding {
-                                    index,
-                                    ty: field_ty,
-                                    mutable: false,
-                                    moved: false,
-                                    moved_fields: 0,
-                                    borrowed: None,
-                                },
-                            )?;
-                        }
-                    } else if let Some(name) = &arm.binding {
-                        let index = self.fresh_local(payload);
-                        self.load(local + 1, payload);
-                        self.store(index, payload);
+                        self.store(index, field);
                         self.bind(
-                            name,
+                            &name,
                             Binding {
                                 index,
-                                ty: payload,
+                                ty: field,
                                 mutable: false,
                                 moved: false,
                                 moved_fields: 0,

@@ -118,6 +118,14 @@ product!(ImportDecl, path, alias);
 product!(Field, name, ty);
 product!(Variant, name, payload, named_fields);
 product!(MatchArm, enum_name, variant, binding, named_bindings, body);
+product!(
+    NominalExprArm,
+    enum_name,
+    variant,
+    binding,
+    named_bindings,
+    value
+);
 product!(FiniteArm, patterns, body);
 product!(StateArm, patterns, label, value);
 product!(Attribute, name, arguments);
@@ -213,6 +221,7 @@ impl Visit for Expr<'_> {
         match self {
             Self::StateMatch { label, value, arms } => visit_fields!(label, value, arms; ctx),
             Self::FiniteMatch { label, value, arms } => visit_fields!(label, value, arms; ctx),
+            Self::NominalMatch { value, arms } => visit_fields!(value, arms; ctx),
             Self::StructLiteral { name, fields } => visit_fields!(name, fields; ctx),
             Self::NamedVariant {
                 namespace: _,

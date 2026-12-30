@@ -123,6 +123,7 @@ use bootstrap::codegen_expr::ordinary_known_scalar;
 use bootstrap::codegen_expr::EmissionPolicy;
 use bootstrap::codegen_expr::release_policy;
 use bootstrap::codegen_expr::emission_policy;
+use bootstrap::codegen_expr::function_emission_policy;
 use bootstrap::codegen_expr::emit_span_profile;
 use bootstrap::codegen_match::emit_match_profile;
 use bootstrap::codegen_expr::ordinary_known_scalar_span;
@@ -201,7 +202,7 @@ fn compact_if_arm(code:&mut Block,dest:u64,first:u64,last:u64,block_ty:u64)->boo
 fn emit_block_node(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,owner:u64,base:u64,decl_start:u64,n:SyntaxNode,scope:u64,depth:u64,loop_depth:u64,root:bool,policy:EmissionPolicy)->CheckResult{
     if n.kind==45{
         let mut expect:u64=0;if root{expect=sig_field(&sigs,owner,5);}
-        let r:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&locals,owner,n.body_start,n.body_end,expect);
+        let r:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&mut locals,owner,n.body_start,n.body_end,expect);
         if r.code!=0{return r;}
         if !emit_span_profile(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,decl_start,n.body_start,n.body_end,expect,policy){return emit_error(n);}
         if !root&&!discard(&layout,&mut code,r.value){return emit_error(n);}
@@ -651,7 +652,7 @@ fn emit_stmt_mode(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut 
     if n.kind==31{
         let expected:CheckResult=expected_local_type(&s,&layout,&sigs,owner,n);
         if expected.code!=0{return expected;}
-        let actual:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&locals,owner,n.body_start,n.body_end,expected.value);
+        let actual:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&mut locals,owner,n.body_start,n.body_end,expected.value);
         if actual.code!=0{return actual;}
         let mut nominal:u64=missing();
         if (policy.ordinary==1)&&n.aux==0&&type_kind(&layout,actual.value)==4{nominal=ordinary_known_nominal_tag(&s,&symbols,&layout,&sigs,&locals,owner,n.body_start,n.body_end,actual.value);}
@@ -660,7 +661,7 @@ fn emit_stmt_mode(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut 
         // lexical scope before a same-name new binding becomes visible.
         let mut known:ScalarConstant=constant_unknown();
         if n.aux==0&&(actual.value==1||actual.value==2){
-            if (policy.ordinary==1){known=ordinary_known_scalar_span(&s,&symbols,&layout,&sigs,&locals,owner,n.body_start,n.body_end);}
+            if (policy.ordinary==1){known=ordinary_known_scalar_span(&s,&symbols,&layout,&sigs,&mut locals,owner,n.body_start,n.body_end);}
             else{known=known_scalar_span(&s,&locals,n.body_start,n.body_end);}
         }
         let index:u64=fresh(&layout,&mut decls,base,decl_start,actual.value);
@@ -674,7 +675,7 @@ fn emit_stmt_mode(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut 
     }
     if n.kind==46{
         let expected:CheckResult=expected_local_type(&s,&layout,&sigs,owner,n);if expected.code!=0{return expected;}
-        let actual:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&locals,owner,n.body_start,n.body_end,expected.value);if actual.code!=0{return actual;}
+        let actual:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&mut locals,owner,n.body_start,n.body_end,expected.value);if actual.code!=0{return actual;}
         let ty:u64=actual.value;
         if !is_tuple(&layout,ty)||type_noncopy(&layout,ty)||member_count(&layout,ty)!=n.count{return bad(5,n.start,n.end);}
         if !emit_span_profile(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,decl_start,n.body_start,n.body_end,ty,policy){return emit_error(n);}
@@ -715,7 +716,7 @@ fn emit_stmt_mode(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut 
                         let m:u64=member_lookup(&s,&layout,ty,lhs.right_start,lhs.right_end);
                         offset=member_offset(&layout,m);expected=member_type(&layout,m);
                     }else if type_kind(&layout,ty)!=4||!type_noncopy(&layout,ty){return bad(2,lhs.start,lhs.end);}
-                    let lv:CheckResult=typed(&s,&symbols,&layout,&sigs,&locals,owner,lhs,expected);
+                    let lv:CheckResult=typed(&s,&symbols,&layout,&sigs,&mut locals,owner,lhs,expected);
                     if lv.code!=0{return lv;}
                     if !emit_span_profile(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,decl_start,n.body_start,n.body_end,expected,policy)||(expected==2&&!byte(&mut code,173)){return emit_error(n);}
                     let after:OwnerResult=can_mutate(&locals,row);if after.code!=0{return owner_error(after);}
@@ -728,7 +729,7 @@ fn emit_stmt_mode(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut 
         }
     }
     if n.kind==33{
-        let t:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&locals,owner,n.body_start,n.body_end,0);
+        let t:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&mut locals,owner,n.body_start,n.body_end,0);
         if t.code!=0{return t;}
         if type_task_obligation(&layout,t.value){return bad(12,n.body_start,n.body_end);}
         if !emit_span_profile(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,decl_start,n.body_start,n.body_end,t.value,policy)||!discard(&layout,&mut code,t.value){return emit_error(n);}
@@ -760,7 +761,7 @@ fn emit_stmt_mode(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut 
         match grouped_expression(&s,n.name_start,n.name_end){
             Parse::Ok(c)=>{
                 let mut v:ScalarConstant=constant_unknown();
-                if (policy.ordinary==1){v=ordinary_known_scalar(&s,&symbols,&layout,&sigs,&locals,owner,c);}
+                if (policy.ordinary==1){v=ordinary_known_scalar(&s,&symbols,&layout,&sigs,&mut locals,owner,c);}
                 else{v=known_scalar(&s,&locals,c);}
                 if v.ty==2&&v.value<=1{selected=v.value;}
             },
@@ -909,7 +910,7 @@ pub fn emit_terminal_pending(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,l
         }
     }
     if find_local(&s,&locals,test_start,test_end)!=missing(){return bad(2,test_start,test_end);}
-    let actual:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&locals,owner,arg_start,arg_end,1);
+    let actual:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&mut locals,owner,arg_start,arg_end,1);
     if actual.code!=0{return actual;}
     if !emit_span_profile(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,0,begin_decl,arg_start,arg_end,1,policy){return bad(101,arg_start,arg_end);}
     let remaining:OwnerResult=no_live_owned(&locals);if remaining.code!=0{return owner_error(remaining);}
@@ -1067,7 +1068,7 @@ pub fn prepare_pending_slice(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,l
     if expect.code!=0{return expect;}
     if expect.value!=0&&expect.value!=1{return bad(5,await_node.start,await_node.end);}
     if find_local(&s,&locals,await_node.name_start,await_node.name_end)!=missing(){return bad(3,await_node.name_start,await_node.name_end);}
-    let actual:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&locals,owner,arg_start,arg_end,1);
+    let actual:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&mut locals,owner,arg_start,arg_end,1);
     if actual.code!=0{return actual;}
     if !emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,0,0,arg_start,arg_end,1,false){return bad(101,arg_start,arg_end);}
     if !slice_scalar_locals(&locals){return bad(2,start,end);}
@@ -1139,7 +1140,7 @@ pub fn emit_pending_slice_resume(s:&Input,symbols:&Block,layout:&Block,sigs:&Blo
                 if n.kind==34||n.kind==45{
                     let next_token:Token=next(&s,n.end);
                     if (n.kind==34&&n.aux==0)||symbol(&s,next_token)!=125||token_span(next_token).end!=end{return bad(2,n.start,n.end);}
-                    let actual:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&locals,owner,n.body_start,n.body_end,1);
+                    let actual:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&mut locals,owner,n.body_start,n.body_end,1);
                     if actual.code!=0{return actual;}
                     if !emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,begin_decl,n.body_start,n.body_end,1,false)||!byte(&mut code,11){return emit_error(n);}
                     let cleared:OwnerResult=reset(&mut locals);if cleared.code!=0{return owner_error(cleared);}
@@ -1192,7 +1193,7 @@ pub fn emit_function_result_flavor_profile(s:&Input,symbols:&Block,layout:&Block
     let begun:CheckResult=begin_function(&s,&layout,&sigs,&mut locals,&mut states,owner);
     if begun.code!=0{return begun;}
     let start:u64=sig_field(&sigs,owner,8);let end:u64=sig_field(&sigs,owner,9);
-    let mut policy:EmissionPolicy=emission_policy(pure_callable_registry(&sigs),optimize);
+    let mut policy:EmissionPolicy=function_emission_policy(pure_callable_registry(&sigs),optimize);
     if flavor&&optimize{policy.flavor=1;}
     let r:CheckResult=emit_block_profile(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,owner,begun.value,begin_decl,start,end,1,0,missing(),true,policy);
     if r.code!=0{return r;}
@@ -1206,7 +1207,7 @@ pub fn emit_function_result_proofs_profile(s:&Input,symbols:&Block,layout:&Block
     if length(&proofs)%6!=0{return bad(11,start,end);}
     let begun:CheckResult=begin_function(&s,&layout,&sigs,&mut locals,&mut states,owner);
     if begun.code!=0{return begun;}
-    let policy:EmissionPolicy=emission_policy(pure_callable_registry(&sigs),optimize);
+    let policy:EmissionPolicy=function_emission_policy(pure_callable_registry(&sigs),optimize);
     let r:CheckResult=emit_proven_root(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut proofs,owner,begun.value,begin_decl,begin_code,start,end,allow_expect,policy);
     if r.code!=0{return r;}
     return finish_function(&layout,&sigs,&mut locals,&decls,&mut code,&mut out,owner,begin_decl,begin_code,start,end,r.value==3);
@@ -1327,7 +1328,7 @@ fn emit_choice_arm(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut
     }
     match choice_value(&s,r,pending){
         Parse::Ok(v)=>{
-            let actual:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&locals,owner,v.start,v.end,1);
+            let actual:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&mut locals,owner,v.start,v.end,1);
             if actual.code!=0{return actual;}
             if !byte(&mut code,66)||!byte(&mut code,tag)||!byte(&mut code,2)||!byte(&mut code,126)||!emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,begin_decl,v.start,v.end,1,false){return emit_error(r);}
             // Actual expression bytes end before the protected block End,
@@ -1346,7 +1347,7 @@ fn emit_choice_arm(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut
 // start/end here are scratch operator offsets, value 1=Ready/2=Pending;
 // value 0 has no selection proof. Errors still carry source spans.
 fn emit_terminal_choice(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,decls:&mut Block,code:&mut Block,owner:u64,base:u64,begin_decl:u64,n:SyntaxNode,mode:u64,yes_start:u64,no_start:u64)->CheckResult{
-    let cond:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&locals,owner,n.name_start,n.name_end,2);
+    let cond:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&mut locals,owner,n.name_start,n.name_end,2);
     if cond.code!=0{return cond;}
     if !emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,begin_decl,n.name_start,n.name_end,2,false){return emit_error(n);}
     let mut selected:u64=2;
@@ -1575,7 +1576,7 @@ pub fn prepare_sequence_from(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,l
             if mode!=1||stage+1!=count||(n.kind!=34&&n.kind!=45){return bad(2,n.start,n.end);}
         }
         let a:u64=read_word(&states,rec+3);let b:u64=read_word(&states,rec+4);
-        let actual:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&locals,owner,a,b,1);
+        let actual:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&mut locals,owner,a,b,1);
         if actual.code!=0{return actual;}
         if !emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,begin_decl,a,b,1,false)||!slice_scalar_locals(&locals){return bad(101,a,b);}
         if !byte(&mut code,11)||!byte(&mut code,16)||!uleb(&mut code,0){return bad(101,a,b);}
@@ -1606,7 +1607,7 @@ pub fn prepare_sequence_from(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,l
                 if n.kind==34||n.kind==45{
                     let following:Token=next(&s,n.end);
                     if (n.kind==34&&n.aux==0)||symbol(&s,following)!=125||token_span(following).end!=end{return bad(2,n.start,n.end);}
-                    let actual:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&locals,owner,n.body_start,n.body_end,1);
+                    let actual:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&mut locals,owner,n.body_start,n.body_end,1);
                     if actual.code!=0{return actual;}
                     if !emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,begin_decl,n.body_start,n.body_end,1,false)||!byte(&mut code,11){return emit_error(n);}
                     let cleared:OwnerResult=reset(&mut locals);if cleared.code!=0{return owner_error(cleared);}
@@ -1711,7 +1712,7 @@ fn tail_transfer(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut B
         if sig_field(&sigs,p,6)!=0||(ty!=1&&ty!=2){return bad(2,call.start,call.end);}
         match expression(&s,pos,1,call.right_end){
             Parse::Ok(a)=>{
-                let actual:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&locals,owner,a.start,a.end,ty);
+                let actual:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&mut locals,owner,a.start,a.end,ty);
                 if actual.code!=0{return actual;}
                 if !emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,0,0,a.start,a.end,ty,false){return bad(101,a.start,a.end);}
                 let idx:u64=fresh(&layout,&mut decls,0,0,ty);
@@ -1768,7 +1769,7 @@ pub fn emit_named_terminal_pending(s:&Input,symbols:&Block,layout:&Block,sigs:&B
         if pref.code!=0{return pref;}
         if step+1==count{
             if owner!=leaf||n.start!=terminal||find_local(&s,&locals,test_start,test_end)!=missing(){return bad(2,n.start,n.end);}
-            let actual:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&locals,owner,arg_start,arg_end,1);
+            let actual:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&mut locals,owner,arg_start,arg_end,1);
             if actual.code!=0{return actual;}
             if !emit_span(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,0,0,arg_start,arg_end,1,false)||!tail_scope_scalar(&locals){return bad(101,arg_start,arg_end);}
             let remaining:OwnerResult=no_live_owned(&locals);if remaining.code!=0{return owner_error(remaining);}
@@ -2198,7 +2199,7 @@ fn prepare_codrive_match(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,local
     let open:Token=next(&s,start);let mut match_node:SyntaxNode=empty();
     match statement(&s,token_span(open).end,end,true){Parsed::Ok(n)=>{match_node=n;},Parsed::Err(e)=>{return graph_bad(1,e.start,e.end);},}
     if match_node.kind!=42{return graph_bad(2,start,end);}
-    let typed:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&locals,wrapper,match_node.name_start,match_node.name_end,0);
+    let typed:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&mut locals,wrapper,match_node.name_start,match_node.name_end,0);
     if typed.code!=0{return graph_body_error(typed);}
     let ty:u64=typed.value;let count:u64=member_count(&layout,ty);
     if type_kind(&layout,ty)!=4||!type_noncopy(&layout,ty)||type_lanes(&layout,ty)!=2||count==0||count>64{return graph_bad(5,match_node.start,match_node.end);}
@@ -3401,7 +3402,7 @@ fn prepare_codrive_nominal_two(s:&Input,symbols:&Block,layout:&Block,sigs:&Block
     let open:Token=next(&s,start);let mut match_node:SyntaxNode=empty();
     match statement(&s,token_span(open).end,end,true){Parsed::Ok(n)=>{match_node=n;},Parsed::Err(e)=>{return graph_bad(1,e.start,e.end);},}
     if match_node.kind!=42{return graph_bad(2,start,end);}
-    let typed:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&locals,wrapper,match_node.name_start,match_node.name_end,0);
+    let typed:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&mut locals,wrapper,match_node.name_start,match_node.name_end,0);
     if typed.code!=0{return graph_body_error(typed);}
     let ty:u64=typed.value;let count:u64=member_count(&layout,ty);
     if type_kind(&layout,ty)!=4||!type_noncopy(&layout,ty)||type_lanes(&layout,ty)!=2||count==0||count>64{return graph_bad(5,match_node.start,match_node.end);}
@@ -3679,7 +3680,7 @@ fn prepare_codrive_terminal_match(s:&Input,symbols:&Block,layout:&Block,sigs:&Bl
     if authority_kind!=35&&authority_kind!=36&&authority_kind!=38&&authority_kind!=39&&authority_kind!=46&&authority_kind!=68{return graph_bad(2,n.start,n.end);}
     let root_close:Token=next(&s,n.end);
     if symbol(&s,root_close)!=125||token_span(root_close).end!=end{return graph_bad(2,n.start,n.end);}
-    let typed:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&locals,owner,n.name_start,n.name_end,0);
+    let typed:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&mut locals,owner,n.name_start,n.name_end,0);
     if typed.code!=0{return graph_body_error(typed);}
     let ty:u64=typed.value;
     if type_kind(&layout,ty)!=4{return graph_bad(5,n.name_start,n.name_end);}
@@ -3847,7 +3848,7 @@ fn repeat_match_ready(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&
     let start:u64=sig_field(&sigs,wrapper,8);let end:u64=sig_field(&sigs,wrapper,9);let open:Token=next(&s,start);let mut match_node:SyntaxNode=empty();
     match statement(&s,token_span(open).end,end,true){Parsed::Ok(n)=>{match_node=n;},Parsed::Err(e)=>{return repeat_bad(1,e.start,e.end);},}
     if match_node.kind!=42{return repeat_bad(2,start,end);}
-    let typed:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&locals,wrapper,match_node.name_start,match_node.name_end,0);if typed.code!=0{return repeat_error(typed);}
+    let typed:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&mut locals,wrapper,match_node.name_start,match_node.name_end,0);if typed.code!=0{return repeat_error(typed);}
     let ty:u64=typed.value;let count:u64=member_count(&layout,ty);
     if type_kind(&layout,ty)!=4||!type_noncopy(&layout,ty)||type_lanes(&layout,ty)!=2||count==0||count>64{return repeat_bad(5,match_node.start,match_node.end);}
     let target:u64=fresh(&layout,&mut decls,base,ds,ty);

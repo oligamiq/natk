@@ -76,6 +76,30 @@ where
             span: e.span(),
         })
         .boxed();
+    let named_bindings = ident
+        .then(sym(":").ignore_then(ident).or_not())
+        .map(|(field, name)| {
+            let binding = name.unwrap_or_else(|| field.clone());
+            (field, binding)
+        })
+        .separated_by(sym(","))
+        .at_least(1)
+        .allow_trailing()
+        .collect::<Vec<_>>()
+        .delimited_by(sym("{"), sym("}"));
+    let payload_bindings = ident
+        .delimited_by(sym("("), sym(")"))
+        .map(|name| (Some(name), None))
+        .or(named_bindings.map(|names| (None, Some(names))))
+        .or_not()
+        .map(|value| value.unwrap_or((None, None)))
+        .boxed();
+    let nominal_head = ident
+        .then_ignore(sym("::"))
+        .or_not()
+        .then(ident)
+        .then(payload_bindings)
+        .boxed();
     let expr = recursive(|expr| {
         let initializer_fields = ident.then_ignore(sym(":")).then(expr.clone()).separated_by(sym(","))
                 .at_least(1).allow_trailing().collect::<Vec<_>>().delimited_by(sym("{"),sym("}")).boxed();
@@ -106,6 +130,13 @@ where
         ).map_with(|((label,value),arms),e|Spanned{
             value:Expr::FiniteMatch{label,value:Box::new(value),arms},span:e.span()
         }).boxed();
+        let nominal_arm=nominal_head.clone().then_ignore(sym("=>")).then(kw("return").or_not()).then(expr.clone())
+            .map_with(|((((enum_name,variant),(binding,named_bindings)),ret),value),e|Spanned{
+                value:NominalExprArm{enum_name,variant,binding,named_bindings,returns:ret.is_some(),value},span:e.span()
+            }).boxed();
+        let nominal_match=kw("match").ignore_then(expr.clone()).then(
+            nominal_arm.separated_by(sym(",")).at_least(1).allow_trailing().collect::<Vec<_>>().delimited_by(sym("{"),sym("}"))
+        ).map_with(|(value,arms),e|Spanned{value:Expr::NominalMatch{value:Box::new(value),arms},span:e.span()}).boxed();
         let nominal_pattern=ident.then_ignore(sym("::")).then(ident).map_with(|(enum_name,variant),e|Spanned{
             value:FinitePattern::Nominal{enum_name,variant},span:e.span()
         });
@@ -134,7 +165,7 @@ where
                 }
                 Ok(Spanned{value:Expr::GenericApply{callee:Box::new(callee),arguments:arguments.value},span})
             });
-        let atom = state_match.or(finite_match).or(named_variant).or(literal).or(generic_path).or(path).or(select! {
+        let atom = state_match.or(finite_match).or(nominal_match).or(named_variant).or(literal).or(generic_path).or(path).or(select! {
             Token::Ident(s) => Expr::Name(s),
             Token::Number(v) => Expr::Number(v),
             Token::StringLiteral(s) => Expr::StringLiteral(s),
@@ -312,29 +343,8 @@ where
                 span,
             })
         });
-    let named_bindings = ident
-        .then(sym(":").ignore_then(ident).or_not())
-        .map(|(field, name)| {
-            let binding = name.unwrap_or_else(|| field.clone());
-            (field, binding)
-        })
-        .separated_by(sym(","))
-        .at_least(1)
-        .allow_trailing()
-        .collect::<Vec<_>>()
-        .delimited_by(sym("{"), sym("}"));
-    let payload_bindings = ident
-        .delimited_by(sym("("), sym(")"))
-        .map(|name| (Some(name), None))
-        .or(named_bindings.map(|names| (None, Some(names))))
-        .or_not()
-        .map(|value| value.unwrap_or((None, None)))
-        .boxed();
-    let match_arm = ident
-        .then_ignore(sym("::"))
-        .or_not()
-        .then(ident)
-        .then(payload_bindings)
+    let match_arm = nominal_head
+        .clone()
         .then_ignore(sym("=>"))
         .then(block.clone())
         .map_with(

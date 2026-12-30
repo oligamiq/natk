@@ -664,6 +664,42 @@ impl<'a> Index<'a> {
     }
     fn expr(&mut self, e: &Spanned<Expr<'a>>) {
         match &e.value {
+            Expr::NominalMatch { value, arms } => {
+                self.expr(value);
+                for arm in arms {
+                    let a = &arm.value;
+                    let mut variant_id = None;
+                    if let Some(namespace) = &a.enum_name {
+                        if let Some(parent) = self.global_ref(namespace.value, namespace.span) {
+                            self.member_ref(parent, a.variant.value, a.variant.span);
+                            variant_id = self.members.get(&(parent, a.variant.value)).copied();
+                        }
+                    }
+                    self.push(range(a.value.span));
+                    if let Some(b) = &a.binding {
+                        self.local(b, b.span, SymbolKind::Local, None, a.value.span.start);
+                    }
+                    if let Some(fields) = &a.named_bindings {
+                        for (field, b) in fields {
+                            if field.span != b.span
+                                && let Some(id) = variant_id
+                            {
+                                self.member_ref(id, field.value, field.span);
+                            }
+                            if b.value != "_" {
+                                self.local(b, b.span, SymbolKind::Local, None, a.value.span.start);
+                                if field.span == b.span {
+                                    self.snapshot
+                                        .shorthand_bindings
+                                        .insert(self.snapshot.symbols.len() - 1);
+                                }
+                            }
+                        }
+                    }
+                    self.expr(&a.value);
+                    self.pop();
+                }
+            }
             Expr::FiniteMatch { value, arms, .. } => {
                 self.expr(value);
                 for arm in arms {

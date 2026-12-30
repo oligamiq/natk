@@ -510,6 +510,32 @@ impl<'a, 'src: 'a> Resolver<'a, 'src> {
     }
     fn expr(&self, e: &mut Expr<'a>, scope: &mut Vec<HashSet<&'a str>>) {
         match e {
+            Expr::NominalMatch { value, arms } => {
+                self.expr(&mut value.value, scope);
+                for arm in arms {
+                    let arm = &mut arm.value;
+                    if let Some(namespace) = &mut arm.enum_name {
+                        if let Some(t) = self.lookup(namespace.value, Kind::Type) {
+                            namespace.value = t;
+                        } else {
+                            self.unresolved(namespace.span, namespace.value);
+                        }
+                    }
+                    scope.push(HashSet::new());
+                    if let Some(name) = &arm.binding {
+                        scope.last_mut().unwrap().insert(name.value);
+                    }
+                    if let Some(fields) = &arm.named_bindings {
+                        for (_, name) in fields {
+                            if name.value != "_" {
+                                scope.last_mut().unwrap().insert(name.value);
+                            }
+                        }
+                    }
+                    self.expr(&mut arm.value.value, scope);
+                    scope.pop();
+                }
+            }
             Expr::StateMatch { value, arms, .. } => {
                 self.expr(&mut value.value, scope);
                 for arm in arms {

@@ -344,6 +344,12 @@ impl<'a> Context<'a> {
                     "generic application requires an explicit call",
                 ));
             }
+            Expr::NominalMatch { value, arms } => {
+                self.expr(value, env)?;
+                for arm in arms {
+                    self.expr(&mut arm.value.value, env)?;
+                }
+            }
             Expr::StateMatch { value, arms, .. } => {
                 self.expr(value, env)?;
                 for a in arms {

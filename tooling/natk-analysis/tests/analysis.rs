@@ -310,3 +310,30 @@ fn named_shorthand_rename_preserves_field_name_and_real_compilation() {
         natk_core::Value::U64(42)
     );
 }
+
+#[test]
+fn nominal_match_expression_named_bindings_are_scoped_and_rename_keeps_field() {
+    let source = "enum E{A{x:u64},B} fn main()->u64{let e:E=E::A{x:42};let n:u64=match e{E::A{x}=>x,E::B=>return 0,};return n;}";
+    let snapshot = Snapshot::new(source);
+    let offset = source.find("E::A{x}").unwrap() + 5;
+    assert!(
+        snapshot.diagnostics.is_empty(),
+        "{:?}",
+        snapshot.diagnostics
+    );
+    let mut edits = snapshot
+        .rename_local_edits(source, offset, "value")
+        .unwrap();
+    assert!(edits.iter().any(|e| e.text == "x:value"));
+    edits.sort_by_key(|e| std::cmp::Reverse(e.range.start));
+    let mut modified = source.to_owned();
+    for edit in edits {
+        modified.replace_range(edit.range, &edit.text);
+    }
+    assert!(modified.contains("E::A{x:value}=>value"), "{modified}");
+    let artifact = natk_core::compile(&modified).unwrap();
+    assert_eq!(
+        natk_core::execute(&artifact, 100_000).unwrap(),
+        natk_core::Value::U64(42)
+    );
+}

@@ -65,6 +65,46 @@ pub fn ast(e: &Spanned<Expr<'_>>) -> u64 {
     let start = e.span.start;
     let end = e.span.end;
     let (kind, op, n, l, r) = match &e.value {
+        Expr::NominalMatch { value, arms } => (
+            27,
+            0,
+            arms.len() as u64,
+            ast(value),
+            arms.iter().fold(0u64, |h, a| {
+                let arm = &a.value;
+                let namespace = arm
+                    .enum_name
+                    .as_ref()
+                    .map_or(0, |n| leaf(3, n.span.start, n.span.end));
+                let variant = leaf(3, arm.variant.span.start, arm.variant.span.end);
+                let bindings = if let Some(fields) = &arm.named_bindings {
+                    fields.iter().fold(0u64, |bh, (field, name)| {
+                        bh.rotate_left(7)
+                            ^ leaf(3, field.span.start, field.span.end)
+                            ^ leaf(3, name.span.start, name.span.end).rotate_left(17)
+                    })
+                } else {
+                    arm.binding
+                        .as_ref()
+                        .map_or(0, |n| leaf(3, n.span.start, n.span.end))
+                };
+                let count = arm
+                    .named_bindings
+                    .as_ref()
+                    .map_or(u64::from(arm.binding.is_some()), |f| f.len() as u64);
+                let op = u64::from(arm.returns) | 2 * u64::from(arm.named_bindings.is_some());
+                h.rotate_left(7)
+                    ^ seal(
+                        28,
+                        op,
+                        a.span.start,
+                        a.span.end,
+                        count,
+                        namespace ^ variant.rotate_left(7) ^ bindings.rotate_left(17),
+                        ast(&arm.value),
+                    )
+            }),
+        ),
         Expr::FiniteMatch {
             label: mark,
             value,

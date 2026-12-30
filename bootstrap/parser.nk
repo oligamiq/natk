@@ -285,6 +285,80 @@ fn finite_match(s:&Input,start:Span,limit:u64,label:u64)->Parse{
     }
     return Parse::Err(span(at,at));
 }
+pub fn nominal_expr_arm(s:&Input,at:u64,limit:u64)->Parse{
+    let first:Token=next(&s,at);let p:Span=token_span(first);
+    if !identity(first)||p.end>limit{return Parse::Err(p);}
+    let mut ns:u64=0;let mut v:Span=p;let mut following:Token=next(&s,p.end);
+    if symbol(&s,following)==14906{
+        ns=leaf(3,0,p).hash;
+        let name:Token=next(&s,token_span(following).end);v=token_span(name);
+        if !identity(name)||v.end>limit{return Parse::Err(v);}
+        following=next(&s,v.end);
+    }
+    let mut count:u64=0;let mut bh:u64=0;let mut op:u64=0;
+    if symbol(&s,following)==40{
+        let name:Token=next(&s,token_span(following).end);let b:Span=token_span(name);
+        let close:Token=next(&s,b.end);
+        if !identity(name)||symbol(&s,close)!=41||token_span(close).end>limit{return Parse::Err(b);}
+        count=1;bh=leaf(3,0,b).hash;following=next(&s,token_span(close).end);
+    }else if symbol(&s,following)==123{
+        op=2;
+        let mut pos:u64=token_span(following).end;
+        let mut closed:bool=false;
+        while pos<limit{
+            let field:Token=next(&s,pos);let f:Span=token_span(field);
+            if f.end>limit{return Parse::Err(f);}
+            if symbol(&s,field)==125&&count>0{following=next(&s,f.end);closed=true;break;}
+            if !identity(field){return Parse::Err(f);}
+            let mut b:Span=f;let mut sep:Token=next(&s,f.end);
+            if symbol(&s,sep)==58{
+                let name:Token=next(&s,token_span(sep).end);b=token_span(name);
+                if !identity(name)||b.end>limit{return Parse::Err(b);}
+                sep=next(&s,b.end);
+            }
+            count=count+1;bh=rot(bh,7)^leaf(3,0,f).hash^rot(leaf(3,0,b).hash,17);
+            let q:Span=token_span(sep);
+            if q.end>limit{return Parse::Err(q);}
+            if symbol(&s,sep)==125{following=next(&s,q.end);closed=true;break;}
+            if symbol(&s,sep)!=44{return Parse::Err(q);}
+            pos=q.end;
+        }
+        if !closed{return Parse::Err(span(pos,pos));}
+    }
+    let arrow:Span=token_span(following);
+    if symbol(&s,following)!=15933||arrow.end>limit{return Parse::Err(arrow);}
+    let mut body:u64=arrow.end;
+    let ret:Token=next(&s,body);
+    if keyword(&s,ret,"return"){op=op|1;body=token_span(ret).end;}
+    match expression(&s,body,1,limit){
+        Parse::Ok(value)=>{return Parse::Ok(node(28,op,p.start,value.end,p.start,arrow.start,value.start,value.end,count,ns^rot(leaf(3,0,v).hash,7)^rot(bh,17),value.hash));},
+        Parse::Err(e)=>{return Parse::Err(e);},
+    }
+}
+fn nominal_match(s:&Input,start:Span,limit:u64)->Parse{
+    let mut value:ExprNode=empty();
+    match expression(&s,start.end,1,limit){Parse::Ok(n)=>{value=n;},Parse::Err(e)=>{return Parse::Err(e);},}
+    let open:Token=next(&s,value.end);let o:Span=token_span(open);
+    if symbol(&s,open)!=123||o.end>limit{return Parse::Err(o);}
+    let mut at:u64=o.end;let mut count:u64=0;let mut hash:u64=0;
+    while at<limit{
+        let t:Token=next(&s,at);let p:Span=token_span(t);
+        if p.end>limit{return Parse::Err(p);}
+        if symbol(&s,t)==125&&count>0{return Parse::Ok(node(27,0,start.start,p.end,value.start,value.end,o.end,p.start,count,value.hash,hash));}
+        match nominal_expr_arm(&s,at,limit){
+            Parse::Ok(arm)=>{
+                count=count+1;hash=rot(hash,7)^arm.hash;
+                let sep:Token=next(&s,arm.end);let q:Span=token_span(sep);
+                if q.end>limit{return Parse::Err(q);}
+                if symbol(&s,sep)==125{return Parse::Ok(node(27,0,start.start,q.end,value.start,value.end,o.end,q.start,count,value.hash,hash));}
+                if symbol(&s,sep)!=44{return Parse::Err(q);}
+                at=q.end;
+            },
+            Parse::Err(e)=>{return Parse::Err(e);},
+        }
+    }
+    return Parse::Err(span(at,at));
+}
 // Labels retain their source spans. This lets the type checker reject
 // a wrong label even in a statically unselected arm.
 fn label_bits(p:Span)->u64{return (p.start<<28)|p.end;}
@@ -403,7 +477,7 @@ fn atom(s:&Input,t:Token,limit:u64)->Parse{
             return Parse::Ok(leaf(3,0,q));
         },
         Token::Keyword(q)=>{
-            if same(&s,q,"match"){return finite_match(&s,q,limit,0);}
+            if same(&s,q,"match"){match finite_match(&s,q,limit,0){Parse::Ok(n)=>{return Parse::Ok(n);},Parse::Err(e)=>{return nominal_match(&s,q,limit);},}}
             if same(&s,q,"true"){return Parse::Ok(leaf(4,1,q));}
             if same(&s,q,"false"){return Parse::Ok(leaf(4,0,q));}
             return Parse::Err(q);

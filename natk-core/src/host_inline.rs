@@ -45,6 +45,18 @@ fn awaited<'a, 'src>(expr: &'a Spanned<Expr<'src>>) -> Option<Await<'a, 'src>> {
 // unresolved Pending origins rejected; proven-dead Pending keeps its checks.
 fn ordinary_expr(node: &Spanned<Expr<'_>>) -> CResult<()> {
     match &node.value {
+        Expr::NominalMatch { value, arms } => {
+            ordinary_expr(value)?;
+            for arm in arms {
+                if arm.value.returns {
+                    return fail(
+                        arm.span,
+                        "early return in non-tail inline nominal match is unsupported",
+                    );
+                }
+                ordinary_expr(&arm.value.value)?;
+            }
+        }
         Expr::StateMatch { value, arms, .. } => {
             ordinary_expr(value)?;
             for arm in arms {

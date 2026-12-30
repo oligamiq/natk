@@ -2,6 +2,7 @@
 // Local declarations are emitted into a separate type-byte Block; the caller
 // owns both, so temporary slots do not require a hidden allocator or stack.
 use std::io::input::Input;
+use std::io::input::byte as source_byte;
 use alloc::words::Block;
 use alloc::words::Status;
 use alloc::words::Word;
@@ -17,11 +18,13 @@ use bootstrap::parser::ExprNode;
 use bootstrap::parser::Parse;
 use bootstrap::parser::expression;
 use bootstrap::parser::decision_arm;
+use bootstrap::parser::nominal_expr_arm;
 use bootstrap::parser::finite_pattern;
 use bootstrap::parser::token_span;
 use bootstrap::parser::symbol;
 use bootstrap::syntax::Parsed;
 use bootstrap::syntax::statement;
+use bootstrap::syntax::named_binding_at;
 use bootstrap::semantic::CheckResult;
 use bootstrap::semantic::TextValue;
 use bootstrap::semantic::ScalarConstant;
@@ -34,6 +37,8 @@ use bootstrap::semantic::closed_scalar;
 use bootstrap::semantic::number_value;
 use bootstrap::semantic::string_value;
 use bootstrap::type_checker::known_span;
+use bootstrap::type_checker::ExprPattern;
+use bootstrap::type_checker::expression_pattern;
 use bootstrap::type_checker::typed;
 use bootstrap::type_checker::typed_span;
 use bootstrap::type_checker::finite_input;
@@ -58,6 +63,7 @@ use bootstrap::layout::type_kind;
 use bootstrap::layout::type_lanes;
 use bootstrap::layout::lane_type;
 use bootstrap::layout::type_noncopy;
+use bootstrap::layout::type_owner_flags;
 use bootstrap::layout::type_task_obligation;
 use bootstrap::layout::member_lookup;
 use bootstrap::layout::member_count;
@@ -74,6 +80,10 @@ use bootstrap::signatures::record_field as sig_field;
 use bootstrap::signatures::parameter_at;
 use bootstrap::signatures::record_count as signature_count;
 use bootstrap::ownership::OwnerResult;
+use bootstrap::ownership::local_state;
+use bootstrap::ownership::local_depth;
+use bootstrap::ownership::bind_local;
+use bootstrap::ownership::leave_scope;
 use bootstrap::ownership::find_local;
 use bootstrap::ownership::local_type;
 use bootstrap::ownership::local_index;
@@ -101,6 +111,7 @@ use bootstrap::emitter::local_set;
 use bootstrap::emitter::i64_const;
 use bootstrap::emitter::i32_const;
 use bootstrap::emitter::emit_check_trap;
+use bootstrap::emitter::marked_unreachable;
 use bootstrap::emitter::op_code;
 use bootstrap::emitter::checked_arithmetic_marked;
 
@@ -164,11 +175,14 @@ fn emit_zero(out:&mut Block,n:u64)->bool{
     let mut i:u64=0;while i<n{if !i64_const(&mut out,0){return false;}i=i+1;}return true;
 }
 #[copy]
-pub struct EmissionPolicy{pub ordinary:u64,pub optimize:u64,pub flavor:u64}
+pub struct EmissionPolicy{pub ordinary:u64,pub optimize:u64,pub flavor:u64,pub physical_return:u64}
 pub fn emission_policy(ordinary:bool,optimize:bool)->EmissionPolicy{
     let mut o:u64=0;let mut p:u64=0;
     if ordinary{o=1;}if optimize{p=1;}
-    return EmissionPolicy{ordinary:o,optimize:p,flavor:0};
+    return EmissionPolicy{ordinary:o,optimize:p,flavor:0,physical_return:o};
+}
+pub fn function_emission_policy(ordinary:bool,optimize:bool)->EmissionPolicy{
+    let mut policy:EmissionPolicy=emission_policy(ordinary,optimize);policy.physical_return=1;return policy;
 }
 pub fn release_policy(ordinary:bool)->EmissionPolicy{return emission_policy(ordinary,true);}
 pub fn emit_span(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,decls:&mut Block,out:&mut Block,owner:u64,base:u64,start:u64,a:u64,b:u64,expected:u64,ordinary:bool)->bool{
@@ -313,7 +327,7 @@ pub fn pure_callable_registry(sigs:&Block)->bool{
 // closed scalar return. No names, additional calls, host effects, parameter
 // substitution or DCE. The caller separately chooses sync or explicit await.
 // Every callee remains independently typechecked, emitted and verified.
-fn closed_return(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&Block,owner:u64,f:u64,ty:u64)->ScalarConstant{
+fn closed_return(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,owner:u64,f:u64,ty:u64)->ScalarConstant{
     if f==missing()||f==owner||sig_field(&sigs,f,10)!=0||sig_field(&sigs,f,7)!=0||sig_field(&sigs,f,5)!=ty||(ty!=1&&ty!=2){return constant_unknown();}
     let begin:u64=sig_field(&sigs,f,8);let end:u64=sig_field(&sigs,f,9);
     if begin>=end{return constant_unknown();}
@@ -333,7 +347,7 @@ fn closed_return(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&Block
                     // so no caller binding can supply a value in this scope.
                     // Typecheck the entire callee expression (including dead
                     // operands) with its actual declared return type.
-                    let checked:CheckResult=typed(&s,&symbols,&layout,&sigs,&locals,f,expr,ty);
+                    let checked:CheckResult=typed(&s,&symbols,&layout,&sigs,&mut locals,f,expr,ty);
                     if checked.code!=0||checked.value!=ty{return constant_unknown();}
                     return v;
                 },
@@ -421,27 +435,27 @@ pub fn ordinary_known_nominal_tag(s:&Input,symbols:&Block,layout:&Block,sigs:&Bl
         Parse::Err(e)=>{return missing();},
     }
 }
-fn closed_zero_arg_call(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&Block,owner:u64,n:ExprNode,ty:u64)->ScalarConstant{
+fn closed_zero_arg_call(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,owner:u64,n:ExprNode,ty:u64)->ScalarConstant{
     if n.kind!=9||n.arity!=0||(ty!=1&&ty!=2){return constant_unknown();}
     let sc:u64=scope(&sigs,owner);
     let variant:Variant=call_variant(&s,&layout,sc,n.left_start,n.left_end);
     if variant.code==0{return constant_unknown();}
     let f:u64=function_at(&s,&symbols,&sigs,&locals,owner,n.left_start,n.left_end);
     if f==missing()||(sig_field(&sigs,f,6)&2)!=0{return constant_unknown();}
-    return closed_return(&s,&symbols,&layout,&sigs,&locals,owner,f,ty);
+    return closed_return(&s,&symbols,&layout,&sigs,&mut locals,owner,f,ty);
 }
 // Only an explicitly awaited, resolved ordinary async callable may yield
 // this Ready candidate. Its one closed return cannot itself await/call or
 // acquire a resource. The ordinary-body context is supplied explicitly by
 // the caller; fused/Pending regions never apply this optimization.
-fn closed_ready_await(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&Block,owner:u64,n:ExprNode,ty:u64)->ScalarConstant{
+fn closed_ready_await(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,owner:u64,n:ExprNode,ty:u64)->ScalarConstant{
     if n.kind!=7||n.op!=1001||(ty!=1&&ty!=2){return constant_unknown();}
     let f:u64=awaited_function(&s,&symbols,&sigs,&locals,owner,n);
     if f==missing()||(sig_field(&sigs,f,6)&2)==0{return constant_unknown();}
     match grouped_expression(&s,n.left_start,n.left_end){
         Parse::Ok(call)=>{
             if call.kind!=9||call.arity!=0{return constant_unknown();}
-            return closed_return(&s,&symbols,&layout,&sigs,&locals,owner,f,ty);
+            return closed_return(&s,&symbols,&layout,&sigs,&mut locals,owner,f,ty);
         },
         Parse::Err(e)=>{return constant_unknown();},
     }
@@ -451,50 +465,50 @@ fn closed_ready_await(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&
 // API unchanged: this traversal is explicitly selected by the ordinary
 // body context. A nonclosed or trapping call is never a closed leaf, even
 // if a surrounding logical expression could avoid its selected execution.
-fn ordinary_known_tree_span(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&Block,owner:u64,a:u64,b:u64)->KnownTree{
+fn ordinary_known_tree_span(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,owner:u64,a:u64,b:u64)->KnownTree{
     match expression(&s,a,1,b){
         Parse::Ok(n)=>{
             if n.start!=a||n.end!=b{return unknown_tree();}
-            return ordinary_known_tree(&s,&symbols,&layout,&sigs,&locals,owner,n);
+            return ordinary_known_tree(&s,&symbols,&layout,&sigs,&mut locals,owner,n);
         },
         Parse::Err(e)=>{return unknown_tree();},
     }
 }
-fn ordinary_known_tree(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&Block,owner:u64,n:ExprNode)->KnownTree{
+fn ordinary_known_tree(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,owner:u64,n:ExprNode)->KnownTree{
     if n.kind==1||n.kind==3||n.kind==4{return known_tree(&s,&locals,n);}
-    if n.kind==6{return ordinary_known_tree_span(&s,&symbols,&layout,&sigs,&locals,owner,n.left_start,n.left_end);}
+    if n.kind==6{return ordinary_known_tree_span(&s,&symbols,&layout,&sigs,&mut locals,owner,n.left_start,n.left_end);}
     if n.kind==9||(n.kind==7&&n.op==1001){
         // Resolve the actual typed scalar leaf first. The closed-return
         // helper checks exact arity, callable flags, source body, and pure
         // registry independently; no result is taken from a mere signature.
-        let t:CheckResult=typed(&s,&symbols,&layout,&sigs,&locals,owner,n,0);
+        let t:CheckResult=typed(&s,&symbols,&layout,&sigs,&mut locals,owner,n,0);
         if t.code!=0||(t.value!=1&&t.value!=2){return unknown_tree();}
         let mut v:ScalarConstant=constant_unknown();
-        if n.kind==9{v=closed_zero_arg_call(&s,&symbols,&layout,&sigs,&locals,owner,n,t.value);}
-        else{v=closed_ready_await(&s,&symbols,&layout,&sigs,&locals,owner,n,t.value);}
+        if n.kind==9{v=closed_zero_arg_call(&s,&symbols,&layout,&sigs,&mut locals,owner,n,t.value);}
+        else{v=closed_ready_await(&s,&symbols,&layout,&sigs,&mut locals,owner,n,t.value);}
         if v.ty==0{return unknown_tree();}
         return closed_tree(v);
     }
     if n.kind!=7&&n.kind!=8{return unknown_tree();}
     if n.kind==7&&n.op!=45&&n.op!=33&&n.op!=126{return unknown_tree();}
-    let a:KnownTree=ordinary_known_tree_span(&s,&symbols,&layout,&sigs,&locals,owner,n.left_start,n.left_end);
+    let a:KnownTree=ordinary_known_tree_span(&s,&symbols,&layout,&sigs,&mut locals,owner,n.left_start,n.left_end);
     if a.closed==0{return unknown_tree();}
     let lhs:ScalarConstant=ScalarConstant{ty:a.ty,value:a.value};
     if n.kind==7{return closed_tree(constant_unary(n.op,lhs));}
-    let b:KnownTree=ordinary_known_tree_span(&s,&symbols,&layout,&sigs,&locals,owner,n.right_start,n.right_end);
+    let b:KnownTree=ordinary_known_tree_span(&s,&symbols,&layout,&sigs,&mut locals,owner,n.right_start,n.right_end);
     if b.closed==0{return unknown_tree();}
     let rhs:ScalarConstant=ScalarConstant{ty:b.ty,value:b.value};
     let decisive:ScalarConstant=constant_decisive(n.op,lhs);
     if decisive.ty!=0{return closed_tree(decisive);}
     return closed_tree(constant_binary(n.op,lhs,rhs));
 }
-pub fn ordinary_known_scalar(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&Block,owner:u64,n:ExprNode)->ScalarConstant{
-    let v:KnownTree=ordinary_known_tree(&s,&symbols,&layout,&sigs,&locals,owner,n);
+pub fn ordinary_known_scalar(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,owner:u64,n:ExprNode)->ScalarConstant{
+    let v:KnownTree=ordinary_known_tree(&s,&symbols,&layout,&sigs,&mut locals,owner,n);
     if v.closed==0{return constant_unknown();}
     return ScalarConstant{ty:v.ty,value:v.value};
 }
-pub fn ordinary_known_scalar_span(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&Block,owner:u64,a:u64,b:u64)->ScalarConstant{
-    let v:KnownTree=ordinary_known_tree_span(&s,&symbols,&layout,&sigs,&locals,owner,a,b);
+pub fn ordinary_known_scalar_span(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,owner:u64,a:u64,b:u64)->ScalarConstant{
+    let v:KnownTree=ordinary_known_tree_span(&s,&symbols,&layout,&sigs,&mut locals,owner,a,b);
     if v.closed==0{return constant_unknown();}
     return ScalarConstant{ty:v.ty,value:v.value};
 }
@@ -505,13 +519,13 @@ pub fn emit_expr_profile(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,local
     return emit_expr_inflight(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n,expected,policy,false);
 }
 fn emit_expr_inflight(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,decls:&mut Block,out:&mut Block,owner:u64,base:u64,start:u64,n:ExprNode,expected:u64,policy:EmissionPolicy,inflight:bool)->bool{
-    let t:CheckResult=typed(&s,&symbols,&layout,&sigs,&locals,owner,n,expected);
+    let t:CheckResult=typed(&s,&symbols,&layout,&sigs,&mut locals,owner,n,expected);
     if t.code!=0{return false;}
     let ty:u64=t.value;
     if (policy.optimize==1)&&(ty==1||ty==2)&&(n.kind==7||n.kind==8||n.kind==9){
         let mut candidate:ScalarConstant=constant_unknown();
-        if (policy.ordinary==1){candidate=ordinary_known_scalar(&s,&symbols,&layout,&sigs,&locals,owner,n);}
-        else if n.kind==9{candidate=closed_zero_arg_call(&s,&symbols,&layout,&sigs,&locals,owner,n,ty);}
+        if (policy.ordinary==1){candidate=ordinary_known_scalar(&s,&symbols,&layout,&sigs,&mut locals,owner,n);}
+        else if n.kind==9{candidate=closed_zero_arg_call(&s,&symbols,&layout,&sigs,&mut locals,owner,n,ty);}
         else{candidate=known_scalar(&s,&locals,n);}
         if candidate.ty==ty{
             let before_code:u64=length(&out);let before_decls:u64=length(&decls);
@@ -700,12 +714,88 @@ fn fm_compact(out:&mut Block,scratch:u64,first:u64)->bool{
     }
     return fm_cut(&mut out,scratch+i);
 }
+// A nominal expression uses the same actual payload layout and checked
+// lexical owner frames as statement match. Scratch owner records are
+// compacted away before any guest instructions leave this emitter.
+fn emit_nominal_expr(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,decls:&mut Block,out:&mut Block,owner:u64,base:u64,start:u64,n:ExprNode,ty:u64,policy:EmissionPolicy,inflight:bool)->bool{
+    let input:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&mut locals,owner,n.left_start,n.left_end,0);
+    if input.code!=0||type_kind(&layout,input.value)!=4||type_noncopy(&layout,ty){return false;}
+    let target:u64=fresh(&layout,&mut decls,base,start,input.value);let result:u64=fresh(&layout,&mut decls,base,start,ty);
+    if target==missing()||result==missing()||!emit_span_inflight(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n.left_start,n.left_end,input.value,policy,inflight)||!store(&layout,&mut out,target,input.value){return false;}
+    let scratch:u64=length(&out);
+    let entry:OwnerResult=append_frame(&locals,&mut out);if entry.code!=0{return false;}
+    let joined:OwnerResult=append_frame(&locals,&mut out);if joined.code!=0{return false;}
+    let first:u64=length(&out);
+    if !byte(&mut out,2)||!byte(&mut out,64){return false;}
+    let mut depth:u64=0;let mut row:u64=0;
+    while row<local_count(&locals){
+        if local_state(&locals,row)!=0&&local_depth(&locals,row)>depth{depth=local_depth(&locals,row);}
+        row=row+1;
+    }
+    depth=depth+1;
+    let count:u64=member_count(&layout,input.value);let mut seen:u64=0;let mut has_join:bool=false;let mut at:u64=n.right_start;let mut i:u64=0;
+    if count==0||count>64||count!=n.arity{return false;}
+    while i<n.arity{
+        if restore_frame(&mut locals,&out,entry.value).code!=0{return false;}
+        match nominal_expr_arm(&s,at,n.right_end){
+            Parse::Ok(arm)=>{
+                let sc:u64=scope(&sigs,owner);let pattern:ExprPattern=expression_pattern(&s,&layout,sc,input.value,arm);
+                if pattern.code!=0{return false;}
+                let tag:u64=member_ordinal(&layout,pattern.member);
+                if tag>=count||(seen&(1<<tag))!=0{return false;}seen=seen|(1<<tag);
+                if !local_get(&mut out,target)||!i64_const(&mut out,tag)||!byte(&mut out,81)||!byte(&mut out,4)||!byte(&mut out,64){return false;}
+                let payload:u64=member_type(&layout,pattern.member);
+                if pattern.fields>0{
+                    let mut pos:u64=pattern.named_start;let mut j:u64=0;
+                    while j<pattern.fields{
+                        match named_binding_at(&s,pos,pattern.named_end){
+                            Parsed::Ok(f)=>{
+                                let m:u64=member_lookup(&s,&layout,payload,f.name_start,f.name_end);
+                                if m==0{return false;}
+                                let ft:u64=member_type(&layout,m);
+                                if f.body_end-f.body_start!=1||source_byte(&s,f.body_start)!=95{
+                                    let idx:u64=fresh(&layout,&mut decls,base,start,ft);
+                                    let offset:u64=member_offset(&layout,m);if idx==missing()||!load(&layout,&mut out,target+1+offset,ft)||(ft==2&&!byte(&mut out,167))||!store(&layout,&mut out,idx,ft){return false;}
+                                    if bind_local(&s,&mut locals,f.body_start,f.body_end,ft,0,0,depth,idx,0).code!=0{return false;}
+                                }
+                                pos=token_span(next(&s,f.end)).end;
+                            },Parsed::Err(e)=>{return false;},
+                        }
+                        j=j+1;
+                    }
+                }else if pattern.bind_end>pattern.bind_start{
+                    let idx:u64=fresh(&layout,&mut decls,base,start,payload);
+                    if idx==missing()||!load(&layout,&mut out,target+1,payload)||!store(&layout,&mut out,idx,payload){return false;}
+                    let flags:u64=type_owner_flags(&layout,payload);if bind_local(&s,&mut locals,pattern.bind_start,pattern.bind_end,payload,0,0,depth,idx,flags).code!=0{return false;}
+                }
+                if (arm.op&1)==1{
+                    // A graph/inlined callee needs a continuation-aware
+                    // Return lowering, not a physical return from its caller.
+                    let ret:u64=sig_field(&sigs,owner,5);if policy.physical_return!=1||inflight||!emit_span_inflight(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,arm.right_start,arm.right_end,ret,policy,false)||no_live_owned(&locals).code!=0||!return_owners(&layout,&sigs,&mut out,owner)||!byte(&mut out,15){return false;}
+                    if leave_scope(&mut locals,depth).code!=0{return false;}
+                }else{
+                    if !emit_span_inflight(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,arm.right_start,arm.right_end,ty,policy,inflight)||!store(&layout,&mut out,result,ty)||leave_scope(&mut locals,depth).code!=0{return false;}
+                    if has_join{if join_frame(&locals,&out,joined.value).code!=0{return false;}}
+                    else{if update_frame(&locals,&mut out,joined.value).code!=0{return false;}has_join=true;}
+                    if !byte(&mut out,12)||!uleb(&mut out,1){return false;}
+                }
+                if !byte(&mut out,11){return false;}
+                at=token_span(next(&s,arm.end)).end;
+            },Parse::Err(e)=>{return false;},
+        }
+        i=i+1;
+    }
+    // Only malformed ABI input may miss all checked nominal variants.
+    // This guard is not a substitute for exhaustiveness or ownership.
+    if !has_join||restore_frame(&mut locals,&out,joined.value).code!=0||!marked_unreachable(&mut out,(policy.ordinary==1),3,n.start,n.end)||!byte(&mut out,11)||!load(&layout,&mut out,result,ty){return false;}
+    return fm_compact(&mut out,scratch,first);
+}
 fn emit_finite(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,decls:&mut Block,out:&mut Block,owner:u64,base:u64,start:u64,n:ExprNode,ty:u64,policy:EmissionPolicy,inflight:bool)->bool{
-    let check:CheckResult=finite_input(&s,&symbols,&layout,&sigs,&locals,owner,n);
+    let check:CheckResult=finite_input(&s,&symbols,&layout,&sigs,&mut locals,owner,n);
     if check.code!=0{return false;}
     let input:u64=check.value;
     let mut known:ScalarConstant=constant_unknown();
-    if (policy.ordinary==1){known=ordinary_known_scalar_span(&s,&symbols,&layout,&sigs,&locals,owner,n.left_start,n.left_end);}
+    if (policy.ordinary==1){known=ordinary_known_scalar_span(&s,&symbols,&layout,&sigs,&mut locals,owner,n.left_start,n.left_end);}
     else{
         match grouped_expression(&s,n.left_start,n.left_end){
             Parse::Ok(value)=>{known=known_scalar(&s,&locals,value);},
@@ -800,7 +890,7 @@ fn fm_terminals(out:&mut Block,plan:FinitePlan,arms:u64,ty:u64)->FinitePlan{
     return FinitePlan{code:0,active:plan.active,constants:constants,segments:plan.segments,count:plan.count};
 }
 fn emit_state(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,decls:&mut Block,out:&mut Block,owner:u64,base:u64,start:u64,n:ExprNode,ty:u64,policy:EmissionPolicy,inflight:bool)->bool{
-    let check:CheckResult=finite_input(&s,&symbols,&layout,&sigs,&locals,owner,n);
+    let check:CheckResult=finite_input(&s,&symbols,&layout,&sigs,&mut locals,owner,n);
     if check.code!=0{return false;}
     let input:u64=check.value;let sc:u64=scope(&sigs,owner);
     let mut init_known:bool=false;let mut init_value:u64=0;
@@ -811,7 +901,7 @@ fn emit_state(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Bloc
         }
     }else{
         let mut k:ScalarConstant=constant_unknown();
-        if (policy.ordinary==1){k=ordinary_known_scalar_span(&s,&symbols,&layout,&sigs,&locals,owner,n.left_start,n.left_end);}
+        if (policy.ordinary==1){k=ordinary_known_scalar_span(&s,&symbols,&layout,&sigs,&mut locals,owner,n.left_start,n.left_end);}
         else{
             match grouped_expression(&s,n.left_start,n.left_end){
                 Parse::Ok(v)=>{k=known_scalar(&s,&locals,v);},
@@ -887,6 +977,7 @@ fn emit_state(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Bloc
 
 fn emit_expr_raw(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,decls:&mut Block,out:&mut Block,owner:u64,base:u64,start:u64,n:ExprNode,ty:u64,policy:EmissionPolicy,inflight:bool)->bool{
     let sc:u64=scope(&sigs,owner);
+    if n.kind==27{return emit_nominal_expr(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n,ty,policy,inflight);}
     if n.kind==20{return emit_state(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n,ty,policy,inflight);}
     if n.kind==14{return emit_finite(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n,ty,policy,inflight);}
     if n.kind==1{return i64_const(&mut out,number_value(&s,n.start,n.end).value);}
@@ -941,8 +1032,8 @@ fn emit_expr_raw(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut B
         }
         let mut op_ty:u64=ty;
         if comparison(n.op){
-            let a:CheckResult=known_span(&s,&symbols,&layout,&sigs,&locals,owner,n.left_start,n.left_end);
-            let b:CheckResult=known_span(&s,&symbols,&layout,&sigs,&locals,owner,n.right_start,n.right_end);
+            let a:CheckResult=known_span(&s,&symbols,&layout,&sigs,&mut locals,owner,n.left_start,n.left_end);
+            let b:CheckResult=known_span(&s,&symbols,&layout,&sigs,&mut locals,owner,n.right_start,n.right_end);
             if a.code!=0||b.code!=0{return false;}op_ty=a.value;if op_ty==0{op_ty=b.value;}
         }
         if !emit_span_inflight(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n.left_start,n.left_end,op_ty,policy,inflight)||!emit_span_inflight(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n.right_start,n.right_end,op_ty,policy,inflight){return false;}
@@ -961,7 +1052,7 @@ fn emit_expr_raw(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut B
         return local_get(&mut out,idx)&&i64_const(&mut out,7)&&byte(&mut out,131)&&i64_const(&mut out,3)&&byte(&mut out,134)&&byte(&mut out,136)&&i64_const(&mut out,255)&&byte(&mut out,131);
     }
     if n.kind==11{
-        let a:CheckResult=known_span(&s,&symbols,&layout,&sigs,&locals,owner,n.left_start,n.left_end);
+        let a:CheckResult=known_span(&s,&symbols,&layout,&sigs,&mut locals,owner,n.left_start,n.left_end);
         let row:u64=find_local(&s,&locals,n.left_start,n.left_end);
         if a.code!=0{return false;}
         if type_kind(&layout,a.value)==3{
@@ -1050,7 +1141,7 @@ fn emit_expr_raw(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut B
         return emit_callable(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n,f,policy,inflight);
     }
     if n.kind==12{
-        let a:CheckResult=known_span(&s,&symbols,&layout,&sigs,&locals,owner,n.left_start,n.left_end);
+        let a:CheckResult=known_span(&s,&symbols,&layout,&sigs,&mut locals,owner,n.left_start,n.left_end);
         if a.code!=0{return false;}
         // Actual typed operand is consumed once; any other live owner,
         // prior call operand, or outstanding loan blocks early return.

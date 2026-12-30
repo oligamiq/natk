@@ -108,6 +108,26 @@ impl<'src> Live<'src> {
 
 pub(super) fn collect_reads<'src>(expr: &Expr<'src>, live: &mut Live<'src>) {
     match expr {
+        Expr::NominalMatch { value, arms } => {
+            collect_reads(&value.value, live);
+            for arm in arms {
+                let mut branch = Live::new();
+                collect_reads(&arm.value.value.value, &mut branch);
+                if let Some(name) = &arm.value.binding {
+                    branch.remove(name.value);
+                }
+                if let Some(fields) = &arm.value.named_bindings {
+                    for (_, name) in fields {
+                        if name.value != "_" {
+                            branch.remove(name.value);
+                        }
+                    }
+                }
+                for (name, demand) in branch.0 {
+                    live.read(name, demand);
+                }
+            }
+        }
         Expr::StateMatch { value, arms, .. } => {
             collect_reads(&value.value, live);
             for arm in arms {
