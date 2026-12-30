@@ -864,6 +864,46 @@ struct ResolvedProductField {
     value: ScalarType,
     lane_offset: u32,
 }
+// The pattern view is shared by statement matches and actual match
+// expressions. An owned result plan is compiler metadata only; the
+// private result lanes never form a source Binding.
+#[derive(Clone, Copy)]
+struct NominalPattern<'a, 'src> {
+    enum_name: Option<&'a Spanned<&'src str>>,
+    variant: &'a Spanned<&'src str>,
+    binding: Option<&'a Spanned<&'src str>>,
+    named_bindings: Option<&'a [(Spanned<&'src str>, Spanned<&'src str>)]>,
+}
+impl<'a, 'src> NominalPattern<'a, 'src> {
+    fn statement(arm: &'a crate::MatchArm<'src>) -> Self {
+        Self { enum_name: arm.enum_name.as_ref(), variant: &arm.variant,
+            binding: arm.binding.as_ref(), named_bindings: arm.named_bindings.as_deref() }
+    }
+    fn expression(arm: &'a crate::NominalExprArm<'src>) -> Self {
+        Self { enum_name: arm.enum_name.as_ref(), variant: &arm.variant,
+            binding: arm.binding.as_ref(), named_bindings: arm.named_bindings.as_deref() }
+    }
+}
+#[derive(Clone, Copy)]
+enum NominalArms<'a, 'src> {
+    Statements(&'a [Spanned<crate::MatchArm<'src>>]),
+    OwnedExpression {
+        arms: &'a [Spanned<crate::NominalExprArm<'src>>],
+        result: ScalarType,
+        slot: u32,
+    },
+}
+impl<'a, 'src> NominalArms<'a, 'src> {
+    fn len(self) -> usize {
+        match self { Self::Statements(arms) => arms.len(), Self::OwnedExpression { arms, .. } => arms.len() }
+    }
+    fn pattern(self, index: usize) -> (NominalPattern<'a, 'src>, Span) {
+        match self {
+            Self::Statements(arms) => (NominalPattern::statement(&arms[index].value), arms[index].value.body.span),
+            Self::OwnedExpression { arms, .. } => (NominalPattern::expression(&arms[index].value), arms[index].value.value.span),
+        }
+    }
+}
 struct Body<'src, 'sig> {
     source_module: Option<usize>,
     receiver_demand: Option<&'sig std::cell::RefCell<Option<ReceiverDemand<'src>>>>,
@@ -1034,7 +1074,14 @@ impl<'src, 'sig> Body<'src, 'sig> {
         arm: &crate::MatchArm<'src>,
         ty: ScalarType,
     ) -> CResult<(ScalarType, usize, ScalarType)> {
-        if let Some(namespace) = &arm.enum_name {
+        self.resolve_match_variant(NominalPattern::statement(arm), ty)
+    }
+    fn resolve_match_variant(
+        &self,
+        arm: NominalPattern<'_, 'src>,
+        ty: ScalarType,
+    ) -> CResult<(ScalarType, usize, ScalarType)> {
+        if let Some(namespace) = arm.enum_name {
             self.enum_variant_context(
                 namespace.value,
                 arm.variant.value,
@@ -1055,7 +1102,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
     }
     fn pattern_bindings(
         &self,
-        arm: &crate::MatchArm<'src>,
+        arm: NominalPattern<'_, 'src>,
         ty: ScalarType,
         tag: usize,
         payload: ScalarType,
@@ -1067,7 +1114,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
             return fail(arm.variant.span, "pattern payload form mismatch");
         }
         let mut bindings = Vec::new();
-        if let Some(fields) = &arm.named_bindings {
+        if let Some(fields) = arm.named_bindings {
             let ScalarType::Product { id, .. } = payload else {
                 return fail(arm.variant.span, "invalid named payload layout");
             };
@@ -1097,7 +1144,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
                     });
                 }
             }
-        } else if let Some(name) = &arm.binding {
+        } else if let Some(name) = arm.binding {
             bindings.push((name.clone(), payload, 0));
         }
         Ok(bindings)
@@ -1151,14 +1198,14 @@ impl<'src, 'sig> Body<'src, 'sig> {
             }
             // A type-only lexical probe supplies real declared pattern types.
             // It emits no instructions and never substitutes a guessed value.
-            let pattern = Self::nominal_expr_arm(arm, Statement::Expr(arm.value.clone()));
-            let (actual, tag, payload) = self.match_variant(&pattern, input)?;
+            let pattern = NominalPattern::expression(arm);
+            let (actual, tag, payload) = self.resolve_match_variant(pattern, input)?;
             require_type(pattern.variant.span, actual, input)?;
             let mut probe = Body::new(self.signatures, self.enums, self.result, self.source_module);
             probe.receiver_demand = self.receiver_demand;
             probe.scopes = self.scopes.clone();
             probe.scopes.push(HashMap::new());
-            for (name, field, _) in self.pattern_bindings(&pattern, input, tag, payload)? {
+            for (name, field, _) in self.pattern_bindings(pattern, input, tag, payload)? {
                 probe.bind(
                     &name,
                     Binding {
@@ -1188,10 +1235,14 @@ impl<'src, 'sig> Body<'src, 'sig> {
         span: Span,
     ) -> CResult<()> {
         if self.noncopy(ty) {
-            return fail(
-                span,
-                "nonCopy match expression result needs explicit owner transfer support",
-            );
+            // No initialized placeholder owner or ordinary assignment:
+            // only an actual yielding arm writes these private result
+            // lanes, then jumps directly to their single-consuming load.
+            let slot = self.fresh_local(ty);
+            self.emit_nominal_match(value, NominalArms::OwnedExpression { arms, result: ty, slot },
+                span, TerminalValue::None)?;
+            self.load(slot, ty);
+            return Ok(());
         }
         // An unreachable-from-source compiler local is assigned on every
         // nondiverging arm. Lower through the existing exhaustive typed
@@ -3191,6 +3242,201 @@ impl<'src, 'sig> Body<'src, 'sig> {
     fn stmt(&mut self, node: &Spanned<Statement<'src>>) -> CResult<bool> {
         self.stmt_value(&node.value, node.span, TerminalValue::None)
     }
+    fn emit_nominal_match(
+        &mut self,
+        value: &Spanned<Expr<'src>>,
+        arms: NominalArms<'_, 'src>,
+        span: Span,
+        terminal: TerminalValue,
+    ) -> CResult<bool> {
+        let owned_expression = matches!(arms, NominalArms::OwnedExpression { .. });
+        // A known selected terminal must not invent a continuation or
+        // replace the checked nonterminal owner join with terminal state.
+        let nominal = if owned_expression { None } else { self.nominal_candidate(value) };
+        let ty = self.expr(value, None)?;
+        let selected = nominal.filter(|(t, _)| *t == ty).map(|(_, tag)| tag);
+        let Some(id) = ty.enum_id() else {
+            return fail(value.span, "match requires a nominal enum");
+        };
+        let entry = self.scopes.clone();
+        let mut reachable: Option<Vec<HashMap<&'src str, Binding>>> = None;
+        let mut terminal_state = None;
+        let count = self.enums[id as usize].variants.len();
+        let local = self.fresh_local(ty);
+        self.store(local, ty);
+        let prefix_end = self.code.len();
+        if owned_expression {
+            self.push(I::Block(BlockType::Empty));
+            self.depth += 1;
+        }
+        let mut selected_arm = None;
+        let mut seen = vec![false; count];
+        let mut terminates = true;
+        for ordinal in 0..arms.len() {
+            let last = ordinal + 1 == arms.len();
+            self.scopes = entry.clone();
+            let (pattern, arm_span) = arms.pattern(ordinal);
+            let (arm_ty, tag, payload) = self.resolve_match_variant(pattern, ty)?;
+            require_type(pattern.variant.span, arm_ty, ty)?;
+            if seen[tag] {
+                return fail(pattern.variant.span, "duplicate match arm");
+            }
+            seen[tag] = true;
+            let bindings = self.pattern_bindings(pattern, ty, tag, payload)?;
+            self.push(I::LocalGet(local));
+            self.push(I::I64Const(tag as i64));
+            if terminal.tail() && last {
+                // The final valid tag falls through. Invalid tags
+                // still execute the same real trap.
+                self.push(I::I64Ne);
+                self.push(I::If(BlockType::Empty));
+                self.push(I::Unreachable);
+                self.push(I::End);
+            } else {
+                self.push(I::I64Eq);
+                self.push(I::If(terminal.block_type()));
+                self.depth += 1;
+            }
+            let arm_start = self.code.len();
+            self.scopes.push(HashMap::new());
+            for (name, field, offset) in bindings {
+                let index = self.fresh_local(field);
+                self.load(local + 1 + offset, field);
+                // Named product fields are represented by canonical
+                // i64 lanes; positional bool payloads are not yet admitted.
+                if field == ScalarType::Bool && self.variant_is_named(ty, tag) {
+                    self.push(I::I32WrapI64);
+                }
+                self.store(index, field);
+                self.bind(
+                    &name,
+                    Binding {
+                        index,
+                        ty: field,
+                        mutable: false,
+                        moved: false,
+                        moved_fields: 0,
+                        borrowed: None,
+                    },
+                )?;
+            }
+            let returned = match arms {
+                NominalArms::Statements(source) =>
+                    self.block_mode(&source[ordinal].value.body, None, terminal)?,
+                NominalArms::OwnedExpression { arms, result, slot } => {
+                    let arm = &arms[ordinal].value;
+                    if arm.returns {
+                        self.stmt_value(&Statement::Return(Some(arm.value.clone())), arm.value.span, TerminalValue::None)?
+                    } else {
+                        self.expr(&arm.value, Some(result))?;
+                        self.store(slot, result);
+                        false
+                    }
+                }
+            };
+            terminates &= returned;
+            // Arm payload is a real owner in this scope, not a
+            // hidden discard when the arm falls through.
+            self.finish_scope(arm_span)?;
+            self.scopes.pop();
+            if selected == Some(tag) {
+                selected_arm =
+                    Some((arm_start..self.code.len(), self.scopes.clone(), returned));
+            }
+            if returned {
+                terminal_state = Some(self.scopes.clone());
+            } else {
+                if let Some(ref other) = reachable {
+                    self.join_owners(other, &self.scopes, span)?;
+                } else {
+                    reachable = Some(self.scopes.clone());
+                }
+            }
+            if owned_expression && !returned {
+                // The real stored owner has no intervening source use.
+                // Only this checked yield can branch to the result load.
+                self.push(I::Br(1));
+            }
+            if terminal.structured() {
+                // Each arm yields the normal result to its If. The
+                // next discriminant test runs only in the other arm.
+                // This avoids an extra multivalue block/br layer.
+                if !returned {
+                    return fail(
+                        arm_span,
+                        "terminal match arm did not yield a result",
+                    );
+                }
+                self.push(I::Else);
+            } else if terminal.tail() {
+                if !returned {
+                    return fail(
+                        arm_span,
+                        "terminal match arm did not yield a result",
+                    );
+                }
+                if !last {
+                    self.push(I::Return);
+                    self.depth -= 1;
+                    self.push(I::End);
+                }
+            } else {
+                self.depth -= 1;
+                self.push(I::End);
+            }
+        }
+        if seen.iter().any(|s| !s) {
+            return fail(span, "non-exhaustive match");
+        }
+        if owned_expression {
+            let Some(joined) = reachable else {
+                return fail(span, "owned match expression has no yielding arm");
+            };
+            self.scopes = joined;
+            // Only malformed discriminant input can reach this trap.
+            // Every typed yielding arm has physically initialized the
+            // private slot and branched over it; terminal arms returned.
+            self.push(I::Unreachable);
+            self.push(I::End);
+            self.depth -= 1;
+            return Ok(false);
+        }
+        self.scopes = reachable.or(terminal_state).unwrap_or(entry);
+        if terminal.structured() {
+            // Real invalid discriminant trap, distinct from the
+            // synthetic outer function-end sentinel. Each valid
+            // typed If yields its value; close the nested else chain.
+            self.push(I::Unreachable);
+            for _ in 0..arms.len() {
+                self.depth -= 1;
+                self.push(I::End);
+            }
+        }
+        if let Some((range, state, returned)) = selected_arm {
+            // Preserve scrutinee evaluation and its payload owner
+            // transfer, and keep one unconditional control block for
+            // original nested branch depths. All source arms were
+            // type/owner checked; dead bodies and comparisons vanish.
+            // Source-known ownership is independent of emitted policy.
+            if self.profile.optimize() {
+                let chosen_origins: Vec<_> = self.origins.drain(range.clone()).collect();
+                let chosen_code: Vec<_> = self.code.drain(range).collect();
+                self.code.truncate(prefix_end);
+                self.origins.truncate(prefix_end);
+                if !terminal.tail() {
+                    self.push(I::Block(terminal.block_type()));
+                }
+                self.code.extend(chosen_code);
+                self.origins.extend(chosen_origins);
+                if !terminal.tail() {
+                    self.push(I::End);
+                }
+            }
+            self.scopes = state;
+            return Ok(returned);
+        }
+        return Ok(terminates);
+    }
     // Only a proven final terminal tree may yield values instead of returning.
     fn stmt_value(
         &mut self,
@@ -3455,155 +3701,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 return Ok(true);
             }
             Statement::Match { value, arms } => {
-                let nominal = self.nominal_candidate(value);
-                let ty = self.expr(value, None)?;
-                let selected = nominal.filter(|(t, _)| *t == ty).map(|(_, tag)| tag);
-                let Some(id) = ty.enum_id() else {
-                    return fail(value.span, "match requires a nominal enum");
-                };
-                let entry = self.scopes.clone();
-                let mut reachable: Option<Vec<HashMap<&'src str, Binding>>> = None;
-                let mut terminal_state = None;
-                let count = self.enums[id as usize].variants.len();
-                let local = self.fresh_local(ty);
-                self.store(local, ty);
-                let prefix_end = self.code.len();
-                let mut selected_arm = None;
-                let mut seen = vec![false; count];
-                let mut terminates = true;
-                for (ordinal, arm) in arms.iter().enumerate() {
-                    let last = ordinal + 1 == arms.len();
-                    self.scopes = entry.clone();
-                    let arm = &arm.value;
-                    let (arm_ty, tag, payload) = self.match_variant(arm, ty)?;
-                    require_type(arm.variant.span, arm_ty, ty)?;
-                    if seen[tag] {
-                        return fail(arm.variant.span, "duplicate match arm");
-                    }
-                    seen[tag] = true;
-                    let bindings = self.pattern_bindings(arm, ty, tag, payload)?;
-                    self.push(I::LocalGet(local));
-                    self.push(I::I64Const(tag as i64));
-                    if terminal.tail() && last {
-                        // The final valid tag falls through. Invalid tags
-                        // still execute the same real trap.
-                        self.push(I::I64Ne);
-                        self.push(I::If(BlockType::Empty));
-                        self.push(I::Unreachable);
-                        self.push(I::End);
-                    } else {
-                        self.push(I::I64Eq);
-                        self.push(I::If(terminal.block_type()));
-                        self.depth += 1;
-                    }
-                    let arm_start = self.code.len();
-                    self.scopes.push(HashMap::new());
-                    for (name, field, offset) in bindings {
-                        let index = self.fresh_local(field);
-                        self.load(local + 1 + offset, field);
-                        // Named product fields are represented by canonical
-                        // i64 lanes; positional bool payloads are not yet admitted.
-                        if field == ScalarType::Bool && self.variant_is_named(ty, tag) {
-                            self.push(I::I32WrapI64);
-                        }
-                        self.store(index, field);
-                        self.bind(
-                            &name,
-                            Binding {
-                                index,
-                                ty: field,
-                                mutable: false,
-                                moved: false,
-                                moved_fields: 0,
-                                borrowed: None,
-                            },
-                        )?;
-                    }
-                    let returned = self.block_mode(&arm.body, None, terminal)?;
-                    terminates &= returned;
-                    // Arm payload is a real owner in this scope, not a
-                    // hidden discard when the arm falls through.
-                    self.finish_scope(arm.body.span)?;
-                    self.scopes.pop();
-                    if selected == Some(tag) {
-                        selected_arm =
-                            Some((arm_start..self.code.len(), self.scopes.clone(), returned));
-                    }
-                    if returned {
-                        terminal_state = Some(self.scopes.clone());
-                    } else {
-                        if let Some(ref other) = reachable {
-                            self.join_owners(other, &self.scopes, span)?;
-                        } else {
-                            reachable = Some(self.scopes.clone());
-                        }
-                    }
-                    if terminal.structured() {
-                        // Each arm yields the normal result to its If. The
-                        // next discriminant test runs only in the other arm.
-                        // This avoids an extra multivalue block/br layer.
-                        if !returned {
-                            return fail(
-                                arm.body.span,
-                                "terminal match arm did not yield a result",
-                            );
-                        }
-                        self.push(I::Else);
-                    } else if terminal.tail() {
-                        if !returned {
-                            return fail(
-                                arm.body.span,
-                                "terminal match arm did not yield a result",
-                            );
-                        }
-                        if !last {
-                            self.push(I::Return);
-                            self.depth -= 1;
-                            self.push(I::End);
-                        }
-                    } else {
-                        self.depth -= 1;
-                        self.push(I::End);
-                    }
-                }
-                if seen.iter().any(|s| !s) {
-                    return fail(span, "non-exhaustive match");
-                }
-                self.scopes = reachable.or(terminal_state).unwrap_or(entry);
-                if terminal.structured() {
-                    // Real invalid discriminant trap, distinct from the
-                    // synthetic outer function-end sentinel. Each valid
-                    // typed If yields its value; close the nested else chain.
-                    self.push(I::Unreachable);
-                    for _ in arms {
-                        self.depth -= 1;
-                        self.push(I::End);
-                    }
-                }
-                if let Some((range, state, returned)) = selected_arm {
-                    // Preserve scrutinee evaluation and its payload owner
-                    // transfer, and keep one unconditional control block for
-                    // original nested branch depths. All source arms were
-                    // type/owner checked; dead bodies and comparisons vanish.
-                    // Source-known ownership is independent of emitted policy.
-                    if self.profile.optimize() {
-                        let chosen_origins: Vec<_> = self.origins.drain(range.clone()).collect();
-                        let chosen_code: Vec<_> = self.code.drain(range).collect();
-                        self.code.truncate(prefix_end);
-                        self.origins.truncate(prefix_end);
-                        if !terminal.tail() {
-                            self.push(I::Block(terminal.block_type()));
-                        }
-                        self.code.extend(chosen_code);
-                        self.origins.extend(chosen_origins);
-                        if !terminal.tail() {
-                            self.push(I::End);
-                        }
-                    }
-                    self.scopes = state;
-                    return Ok(returned);
-                }
-                return Ok(terminates);
+                return self.emit_nominal_match(value, NominalArms::Statements(arms), span, terminal);
             }
             Statement::Block(block) => {
                 if terminal.structured() || terminal.tail() {

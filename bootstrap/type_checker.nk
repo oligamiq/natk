@@ -482,7 +482,7 @@ fn typed_nominal_expr(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&
     if input.code!=0{return input;}
     let r:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&mut locals,owner,n.left_start,n.left_end,input.value);
     if r.code!=0{return r;}
-    if type_kind(&layout,input.value)!=4||type_noncopy(&layout,ty){return bad(5,n.start,n.end);}
+    if type_kind(&layout,input.value)!=4{return bad(5,n.start,n.end);}
     let mut at:u64=n.right_start;let mut i:u64=0;let sc:u64=scope(&sigs,owner);let env:u64=instance_environment(&sigs,owner);let ret:u64=signature_field(&sigs,owner,5);
     while i<n.arity{
         match nominal_expr_arm(&s,at,n.right_end){

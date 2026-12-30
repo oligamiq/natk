@@ -65,6 +65,8 @@ fn natk_pratt_parser_matches_stage0_expression_ast_shapes() {
         "match c { true => 42, false => 0, }",
         "match c { Ok(slot) => slot, Err(n) => return Err(n), }",
         "match c { Ends::NonEmpty{tail,head:value}=>value+tail, Ends::Empty=>0, }",
+        "match c { State::First=>a, State::Body=>b, }",
+        "match c { State::First=>match c{State::First=>a,State::Body=>b,},State::Body=>c, }",
         "'classify: match c {0x41..=0x5a|0x5f=>1,_=>0}",
         "'parse: match s{State::First=>{continue 'parse State::Body;},State::Body=>{break 'parse true;},}",
     ] {

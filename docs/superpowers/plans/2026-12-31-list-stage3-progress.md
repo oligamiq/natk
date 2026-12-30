@@ -387,3 +387,123 @@ harness, six new external artifacts independently exercised above.
 Tooling analysis24/formatter19/protocol8 =51 pass, actual installed
 WASI P1/P2/P3 CLI ignored tests separately executed PID1863043
 exit0 0.63s, 3/3. Final total294 passed. Stage3D bounded complete.
+
+## Stage3E — unique owned nominal match-expression result
+
+Rust ordinary statement and real owned expression share a single
+NominalPattern/NominalArms match emitter (actual declaration/variant
+identity, field/source scopes, pattern bindings, exact owner-state join).
+Owned expression result is a compiler-private fresh physical slot,
+not a source Binding, initialized fictional value, generic adapter or
+ordinary whole owner assignment. Each actual yielding arm evaluates
+the original typed expression once, stores exact lanes, checks payload
+scope exit and outer ownership join, then branches to the single
+post-join load. Actual terminal arms execute existing Return lowering
+with live-owner/in-flight/loan checks and no slot store/join. Explicit
+outer Block and Br1 preserve control depth and real return behavior.
+Only malformed discriminants can reach the real invalid-tag trap.
+At least one actual syntactic yielding path required; no fake load on
+an all-terminal path. Known selected-arm state replacement disabled
+only for owned expression mode, including Debug, preserving the
+checked hypothetical nonterminal join when runtime terminal returns
+always. Existing Copy expression path and normal match optimized
+selection/terminal structured/tail behavior unchanged. Compiler
+private slot has no source-visible access or hidden memory.
+
+Native actual typed_nominal_expr and emit_nominal_expr previously
+explicitly refused any nonCopy result. Existing physical per-arm
+result store, owner frame restore/join, has_join and Br1 to sole load
+support actual owned values once those exclusions removed; no change
+to physical_return/inflight requirements on terminal arms. Existing
+graph/inline/pending limitations unchanged. Native ordinary parser
+also incorrectly routed qualified no-payload nominal patterns through
+finite integer/boolean match: finite_pattern supports kind19 enum
+variants for labeled state, ordinary finite_arm wrongly accepted
+them, typed finite rejects enum for non-state. Fix ordinary finite_arm
+refuses kind19 so atom tries actual nominal parser; labeled state_arm
+still accepts variants independently. Parser parity includes qualified
+unit arms and nested forms in addition to existing labeled enum-state.
+
+Actual Rust RED PID1865234 exit101 explicit nonCopy expression
+result diagnostic for self.ends=match next; Native actual Release RED
+PID1865629 status201897824052525, same real source. Native task CoDrive
+Debug fixture status108 reflects existing host-effect debug policy,
+not changed. Rust first actual GREEN PID1870779: three test groups,
+six real resource fixtures Debug+Release, pure Debug+Release,10
+negative sources. Native first candidate passed four real cases then
+failed nested pure-yield match; pure Debug two-yield resource match
+also failed status301. Exact temporary diagnostic isolated typed code2
+at Gate::Yield pattern (PID1871515 and1872153), proving parser routing
+rather than guessing slot/frame failure. Temporary diagnostic source
+backups restored before actual parser routing fix, no marker in
+production. Actual PID1873761 exit0 39.23s both routes six real
+cases, Native Release and pure Debug+Release; nested success with
+previous in-flight owned operand, selected known terminal and
+genuine terminal/normal mixed paths, nonterminal self.ends
+restoration from owned named/positional match results. Independent
+review confirmed exact shared emitter, scopes, depth, slot transfer,
+existing old match behavior preserved.
+
+Extended actual fixture checks join mismatch, discard, residual
+MustSettle and in-flight MustSettle diagnostics. Pure mechanical
+physical proof initially identified unused dynamic(R,Gate) helper,
+which Native Release does not publish; corrected to actually called
+dynamic_ticket(Ticket,Gate)->Ticket. Both compilers actual Debug and
+Release runtime42 and physical proof PID1877772: exact function ABI
+four i64 parameters/two results; two yield edges each directly store
+same two lanes then Br1, each slot exactly two writes and one post-join
+load, no memory/global. Final focus PID1878240 exit0 45.88s 19 tests
+(native owner3/Rust owner4/parser4/labeled5/nominal3); actual old
+Native finite5/nominal3 also passed PID1875312 before test-only physical
+fixture correction, identical production candidate. Old Native
+exhaustive Unicode classifier passed, no need duplicate lengthy run.
+No fake unreachable-as-proof: physical result is transferred by
+actual stores and branches. Real malformed tag trap retained.
+
+Exact current Native frozen 27 source units 1,279,754 B SHA256
+`3536d728e4c105cd057e8969863cdc9d76dfe7c44a9254955cf914990c7129e4`.
+Actual stock PID1879662 exit0 122.47s. Three individually validated
+identical 663,909 B compiler modules SHA256
+`2db0945453c94560f03c429f8b937f18d60ef1dc678edc81ada608ad96a21bce`.
+Seed38.059s, new generations38.544/37.407s on exact same bundle.
+Observed timing variation, no sustained matched-input regression
+demonstrated. Six real freshly stock-generated runtime fixtures
+result1122 and actual workers/resumes/settlements2/2/2, pure Debug
+and Release result42, all thirteen invalid programs nonzero/zero
+published bytes. All5 production Native Flavor scripts incl341
+exhaustive actual differential branches and source-read parity.
+Actual stock WAT physical proof PID1883079: Debug func5 and Release
+func3 four i64 params/two results, real slots7,6 stored directly
+before each of two Br1, one read each after actual block End, no guest
+globals or memory; only real invalid discriminant reachable trap
+(ordinary Debug existing trailing sentinel remains, Release removes).
+Receipts `/mnt/xubuntu-extra/natk-list-stage3e-owned-match-evidence/`
+stock.log, physical-slot.log, final-focus.log.
+
+Stage3 overall remains OPEN: named default ownership inference is
+not independently ratified by the provisional accepted surface.
+Canonical design requires unique list/slot/M/T ownership and exact
+unmarked surface, but does not define general unannotated named
+classification. Current explicit product/enum classification remains.
+Proposed separate concrete finalized-child inference for unannotated
+named types (no hidden memory, explicit attrs still checked) awaits
+user decision; mixed Copy aggregate payload in explicit nonCopy enum
+also remains separately restricted. No @/own or memory changes.
+Already-ratified remaining narrow Stage3 early Result ownership gate
+requires generic memory field transfer/restore, separate owned payload,
+both success/failure Self returns and exact real TestPool/TestOp
+settlements; root approved this test-only next slice after Stage3E
+promotion. No pretend allocation, no Stage4 execution before gate and
+named default decision.
+
+Final actual scoped broad PID1883214 exit0 503.93s core271 pass
+in54 logged targeted groups; selected unit/bundle filters, not whole
+workspace. Costly backing-signature/host-index filtered; Native
+exhaustive Unicode classifier filtered only in the broad rerun
+(already passed on exact same production candidate PID1875312).
+External stock artifact tests excluded from ordinary harness and six
+new external real fixtures separately run as above. Tooling
+analysis24, formatter19, LSP protocol8 =51 pass; actual installed
+WASI P1/P2/P3 CLI intended ignored tests run separately
+PID1893678 exit0 0.38s,3/3. Final scoped regression total325 pass.
+Stage3E bounded gate complete, overall Stage3 OPEN.

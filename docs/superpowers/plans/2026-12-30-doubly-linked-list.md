@@ -264,10 +264,17 @@ real restoration in named matches, nested tuple payload, imported
 generic owner and scalar/terminal nominal expression match. Existing
 explicit enum classification/effect admission remains, anonymous
 semantic report retains actual enclosing instance+variant identity.
-Unique owned nominal match-expression result transfer (3E; both
-routes currently reject nonCopy result independently of named payload)
-and any approved named default ownership policy remain OPEN. Do not
-count Stage3 as complete.
+Stage3E unique owned nominal match-expression result transfer
+verified both routes with actual typed per-arm private slot, checked
+ownership join, terminal paths and single result load. Actual
+self.ends restoration from match, nested owner results, known-terminal
+no phantom result, direct physical Br1/store/load proof in Debug and
+Release; no general moved-owner assignment or fake initialized result.
+Remaining exact early generic memory-field Result/updated-Self
+acceptance (separate from physical allocation), and unratified named
+default ownership policy remain OPEN. Do not count Stage3 as complete.
+Do not silently change the accepted target or infer new named defaults;
+separate decision required before dependent implementation.
 
 - [ ] RED `partial_move_restore_both_early_edges`: move memory field,
   return owner with unchanged other field on both Result paths, use distinct

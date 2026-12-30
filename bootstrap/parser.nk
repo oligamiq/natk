@@ -276,6 +276,11 @@ pub fn finite_arm(s:&Input,at:u64,limit:u64)->Parse{
     while cur<limit{
         match finite_pattern(&s,cur,limit){
             Parse::Ok(p)=>{
+                // Qualified enum variants are nominal expression patterns,
+                // not ordinary finite integer/boolean patterns. The
+                // labeled state parser still accepts them independently.
+                // Reject this finite parse so atom() tries nominal_match.
+                if p.kind==19{return Parse::Err(span(p.start,p.end));}
                 if count==0{first=p.start;}
                 count=count+1;hash=rot(hash,7)^p.hash;
                 let sep:Token=next(&s,p.end);let sp:Span=token_span(sep);

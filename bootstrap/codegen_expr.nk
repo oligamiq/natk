@@ -734,9 +734,11 @@ fn fm_compact(out:&mut Block,scratch:u64,first:u64)->bool{
 // compacted away before any guest instructions leave this emitter.
 fn emit_nominal_expr(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,decls:&mut Block,out:&mut Block,owner:u64,base:u64,start:u64,n:ExprNode,ty:u64,policy:EmissionPolicy,inflight:bool)->bool{
     let input:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&mut locals,owner,n.left_start,n.left_end,0);
-    if input.code!=0||type_kind(&layout,input.value)!=4||type_noncopy(&layout,ty){return false;}
+    if input.code!=0||type_kind(&layout,input.value)!=4{return false;}
     let target:u64=fresh(&layout,&mut decls,base,start,input.value);let result:u64=fresh(&layout,&mut decls,base,start,ty);
     if target==missing()||result==missing()||!emit_span_inflight(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n.left_start,n.left_end,input.value,policy,inflight)||!store(&layout,&mut out,target,input.value){return false;}
+    // Result lanes are private and uninitialized until a checked yielding
+    // arm stores its actual value and branches to the sole post-join load.
     let scratch:u64=length(&out);
     let entry:OwnerResult=append_frame(&locals,&mut out);if entry.code!=0{return false;}
     let joined:OwnerResult=append_frame(&locals,&mut out);if joined.code!=0{return false;}
