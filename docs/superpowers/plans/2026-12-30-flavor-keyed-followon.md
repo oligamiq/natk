@@ -89,3 +89,30 @@ Five-run alternating median milliseconds respectively 6.814 -> 8.275,
 8.798 -> 8.824, 7.642 -> 7.671, 3.056 -> 3.055. No demonstrated runtime
 improvement; next priority is profiling real hot callsites and verified
 interprocedural transitions, rather than counting static removals.
+
+## Read-only helper effect graph follow-on
+
+Actual checked scalar Wasm bodies, including all control paths and real
+call indexes, establish an acyclic closed effect graph rooted only in
+certified ABI contracts. A shared owner lane may only be restored through
+an exact typed call restoration from another proved callable. Unsupported
+opcodes/imports, mutable loans, uncertain cycles, unchecked restores and
+writes to shared parameter lanes are barriers; a helper's actual call and
+traps are never removed. Only Flavor builds buffer typed bodies until this
+graph is checked, without retyping them. Debug retains actual calls.
+
+RED: actual checked helper test observed 3 byte calls against expected 2.
+GREEN: 19/19 tests (9 original + 10 follow-on); physical helper case now 2,
+identical result and retained bounds trap. Opaque/mutable helper retains
+calls and changed result.
+
+Actual native compiler workload measured with the same benchmark harness:
+529904 -> 529890 bytes; 15520 -> 15506 static call instructions. All four
+real inputs produced exact same artifacts and diagnostics, with dynamic
+host counts unchanged at 12842, 18195, 16113, 5886. Five-run alternating
+baseline -> optimized median ms 6.741 -> 6.750, 8.976 -> 8.725,
+7.587 -> 7.607, 2.877 -> 3.002. No demonstrated runtime gain. Stack
+profiling identifies hot physical reads in lexer_input::next/decode,
+including repeated input_len across separate invocations; the remaining
+opportunities require verified cross-invocation specialization/hoisting
+or batching, not merely preserving facts through helper calls.

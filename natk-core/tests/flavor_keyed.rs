@@ -302,3 +302,56 @@ fn short_circuit_boolean_differential_matches_unannotated_reference() {
         }
     }
 }
+
+#[test]
+fn read_only_helper_preserves_checked_observations_across_typed_owner_restore() {
+    let src = input(
+        "fn classify(owner:&Input,index:u64)->bool{return byte(&owner,index+1)>32;} fn scalar(x:u64)->bool{return x>10;} fn work(owner:&Input)->u64{let i:u64=0;let first:u64=byte(&owner,i);if classify(&owner,i)&&scalar(first){return first+byte(&owner,i);}return 0;}",
+        true,
+    );
+    let artifact = compile(&src).unwrap();
+    assert_eq!(
+        byte_calls(&artifact),
+        2,
+        "one physical byte call in classify and one reused in work"
+    );
+    assert_eq!(backing(&artifact, vec![42, 64]), Value::U64(84));
+    assert_eq!(backing(&artifact, vec![42, 1]), Value::U64(0));
+    assert!(
+        execute_with_input(&artifact, 100_000, vec![42]).is_err(),
+        "helper bounds trap remains observable"
+    );
+}
+
+#[test]
+fn unproved_or_mutable_helpers_do_not_preserve_flavor_state() {
+    let src = input(
+        "fn opaque(owner:&Input)->u64{return byte(&owner,0);} fn work(owner:&Input)->u64{let len:u64=observe(&owner);let x:u64=opaque(&owner);return len+observe(&owner)+x;}",
+        false,
+    );
+    let artifact = compile(&src).unwrap();
+    assert_eq!(length_calls(&artifact), 2);
+    assert_eq!(backing(&artifact, vec![7]), Value::U64(9));
+    assert!(execute_with_input(&artifact, 100_000, vec![]).is_err());
+    let src = format!(
+        "{STORAGE} {}",
+        r#"
+fn change(b:&mut Block)->Status{return set(&mut b,0,9);}
+fn read(b:&mut Block)->u64{
+ let a:Word=fetch(&b,0);
+ match change(&mut b){Status::Ok=>{},Status::Err(e)=>{return e;},}
+ let c:Word=fetch(&b,0);
+ match a{Word::Ok(v)=>{match c{Word::Ok(w)=>{return v*100+w;},Word::Err(e)=>{return e;},}},Word::Err(e)=>{return e;},}
+}
+fn work(p:&Provider)->u64{match allocate(&p,1){BlockResult::Ok(b)=>{let mut x:Block=b;
+ match push(&mut x,7){Status::Ok=>{},Status::Err(e)=>{close(x);return e;},}let n:u64=read(&mut x);close(x);return n;
+},BlockResult::Err(e)=>{return e;},}}
+"#
+    );
+    let artifact = compile(&src).unwrap();
+    assert_eq!(import_calls(&artifact, "natk.storage.v1", "block_get"), 2);
+    assert_eq!(
+        execute_with_storage(&artifact, 100_000, 1).unwrap(),
+        Value::U64(709)
+    );
+}

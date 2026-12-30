@@ -619,7 +619,7 @@ struct Cache {
 /// still validates the owner, evaluates the key, and preserves traps or actual
 /// Copy Err/Ok results. Conditional facts are tied to the immediately preceding
 /// i32 stack result; no arbitrary source boolean implication is assumed.
-pub(super) fn reuse_reads(body: &mut Body<'_, '_>) {
+pub(super) fn reuse_reads(body: &mut Body<'_, '_>, read_only: &std::collections::HashSet<u32>) {
     if !body.profile.optimize() {
         return;
     }
@@ -633,6 +633,12 @@ pub(super) fn reuse_reads(body: &mut Body<'_, '_>) {
         .flavor_calls
         .iter()
         .map(|&s| (s.call_origin, s))
+        .collect();
+    let read_only_sites: HashMap<_, _> = body
+        .flavor_read_only_calls
+        .iter()
+        .filter(|site| read_only.contains(&site.callee))
+        .map(|site| (site.call_origin, site))
         .collect();
     let mut path: Path = Some(Facts::new());
     let mut boolean: Option<BoolFacts> = None;
@@ -674,6 +680,15 @@ pub(super) fn reuse_reads(body: &mut Body<'_, '_>) {
         // effects while computing arguments were already processed above.
         if site_at(body, &sites, rules, i).is_some() {
             i += 2;
+            continue;
+        }
+        if let Some(site) = read_only_sites.get(&body.origins[i])
+            && matches!(body.code[i], I::Call(index) if index == site.callee)
+            && valid_restores(body, site, i)
+        {
+            // Keep helper calls, including failures. Only preserve facts
+            // across the actual checked shared owner restoration.
+            i += 1 + site.restore.len();
             continue;
         }
         match &body.code[i] {
@@ -826,4 +841,135 @@ pub(super) fn reuse_reads(body: &mut Body<'_, '_>) {
             i += 1;
         }
     }
+}
+
+// Prove a closed read-only effect graph from actual checked scalar Wasm
+// operations and typed call/owner restoration records. All paths are
+// considered, including traps/nontermination (the helper call is retained).
+// Unknown imports, mutable loans and unsupported opcodes are barriers.
+pub(super) fn infer_read_only(
+    bodies: &[(u32, Body<'_, '_>)],
+    signatures: &HashMap<&str, Signature>,
+) -> std::collections::HashSet<u32> {
+    use std::collections::HashSet;
+    let mut proved: HashSet<_> = signatures
+        .values()
+        .filter_map(|s| s.flavor.is_some().then_some(s.index))
+        .collect();
+    if proved.is_empty() {
+        return proved;
+    }
+    let by_index: HashMap<_, _> = signatures.values().map(|s| (s.index, s)).collect();
+    let mut remaining = Vec::new();
+    for (index, body) in bodies {
+        let sig = by_index[index];
+        if sig.is_async || sig.refs.contains(&Some(true)) {
+            continue;
+        }
+        if let Some(calls) = read_only_body(body) {
+            remaining.push((*index, calls));
+        }
+    }
+    loop {
+        let before = remaining.len();
+        remaining.retain(|(index, calls)| {
+            if calls.iter().all(|callee| proved.contains(callee)) {
+                proved.insert(*index);
+                false
+            } else {
+                true
+            }
+        });
+        if remaining.len() == before {
+            break;
+        }
+    }
+    proved
+}
+fn read_only_body(body: &Body<'_, '_>) -> Option<std::collections::HashSet<u32>> {
+    use std::collections::HashSet;
+    let sites: HashMap<_, _> = body
+        .flavor_read_only_calls
+        .iter()
+        .map(|site| (site.call_origin, site))
+        .collect();
+    let shared: HashSet<_> = body
+        .returned_owners
+        .iter()
+        .flat_map(|&(local, ty)| local..local + ty.layout().len() as u32)
+        .collect();
+    let mut calls = HashSet::new();
+    let mut at = 0;
+    while at < body.code.len() {
+        match &body.code[at] {
+            I::Call(callee) => {
+                let site = *sites.get(&body.origins[at])?;
+                if site.callee != *callee || !valid_restores(body, site, at) {
+                    return None;
+                }
+                calls.insert(*callee);
+                at += site.restore.len();
+            }
+            I::LocalSet(local) | I::LocalTee(local) => {
+                // Shared parameter lanes can only be changed by exact
+                // checked restoration from another proved read-only call.
+                if shared.contains(local) {
+                    return None;
+                }
+            }
+            I::Block(_)
+            | I::Loop(_)
+            | I::If(_)
+            | I::Else
+            | I::End
+            | I::Br(_)
+            | I::BrIf(_)
+            | I::BrTable(..)
+            | I::Return
+            | I::Unreachable
+            | I::Drop
+            | I::Nop
+            | I::LocalGet(_)
+            | I::I32Const(_)
+            | I::I64Const(_)
+            | I::I32Eq
+            | I::I32Ne
+            | I::I32Eqz
+            | I::I64Eq
+            | I::I64Ne
+            | I::I64Eqz
+            | I::I64LeU
+            | I::I64LtU
+            | I::I64GeU
+            | I::I64GtU
+            | I::I64Add
+            | I::I64Sub
+            | I::I64Mul
+            | I::I64DivU
+            | I::I64RemU
+            | I::I64And
+            | I::I64Or
+            | I::I64Xor
+            | I::I64Shl
+            | I::I64ShrU => {}
+            _ => return None,
+        }
+        at += 1;
+    }
+    Some(calls)
+}
+fn valid_restores(body: &Body<'_, '_>, site: &ReadOnlySite, at: usize) -> bool {
+    body.code
+        .get(at + 1..at + 1 + site.restore.len())
+        .is_some_and(|ops| {
+            ops.iter()
+                .zip(&site.restore)
+                .all(|(op, owner)| matches!(op, I::LocalSet(index) if index == owner))
+        })
+}
+#[derive(Clone)]
+pub(super) struct ReadOnlySite {
+    pub(super) call_origin: usize,
+    pub(super) callee: u32,
+    pub(super) restore: Vec<u32>,
 }

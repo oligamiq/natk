@@ -813,6 +813,7 @@ struct Body<'src, 'sig> {
     signatures: &'sig HashMap<&'src str, Signature>,
     flavor_rules: Option<&'sig HashMap<u32, flavor::StableRead>>,
     flavor_calls: Vec<flavor::ReadSite>,
+    flavor_read_only_calls: Vec<flavor::ReadOnlySite>,
     enums: &'sig [EnumDef<'src>],
     scopes: Vec<HashMap<&'src str, Binding>>,
     locals: Vec<ValType>,
@@ -862,6 +863,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
             signatures,
             flavor_rules: None,
             flavor_calls: Vec::new(),
+            flavor_read_only_calls: Vec::new(),
             enums,
             scopes: vec![HashMap::new()],
             locals: Vec::new(),
@@ -2028,6 +2030,24 @@ impl<'src, 'sig> Body<'src, 'sig> {
                             owner: owner.binding.index,
                         });
                     }
+                }
+                if self.flavor_rules.is_some()
+                    && !sig.is_async
+                    && returned.iter().all(|r| !r.mutable)
+                {
+                    self.flavor_read_only_calls.push(flavor::ReadOnlySite {
+                        call_origin: self.next_origin,
+                        callee: sig.index,
+                        restore: returned
+                            .iter()
+                            .rev()
+                            .flat_map(|owner| {
+                                (0..owner.binding.ty.layout().len() as u32)
+                                    .rev()
+                                    .map(move |lane| owner.binding.index + lane)
+                            })
+                            .collect(),
+                    });
                 }
                 self.push(I::Call(sig.index));
                 self.active_owned_args = outer_owned_args;
@@ -3289,10 +3309,16 @@ impl<'src, 'sig> Body<'src, 'sig> {
     fn finish(self) -> wasm_encoder::Function {
         self.finish_traced().0
     }
-    fn finish_traced(mut self) -> (wasm_encoder::Function, optimization::Trace<'src>) {
+    fn finish_traced(self) -> (wasm_encoder::Function, optimization::Trace<'src>) {
+        self.finish_traced_with_read_only(&std::collections::HashSet::new())
+    }
+    fn finish_traced_with_read_only(
+        mut self,
+        read_only: &std::collections::HashSet<u32>,
+    ) -> (wasm_encoder::Function, optimization::Trace<'src>) {
         self.push(I::End);
         if self.profile.optimize() {
-            flavor::reuse_reads(&mut self);
+            flavor::reuse_reads(&mut self, read_only);
             self.compact_locals();
         }
         let mut func = wasm_encoder::Function::new_with_locals_types(self.locals);
@@ -4469,6 +4495,33 @@ fn lower(
             }
         })
         .collect();
+    // In a Flavor build, retain the actual checked bodies until a closed
+    // read-only effect graph can be proved from emitted scalar operations,
+    // not from claimed source purity. Ordinary builds keep streaming.
+    let mut flavor_bodies = Vec::new();
+    if flavor_rules.is_some() {
+        for item in &module.items {
+            if let Item::Function(function) = &item.value {
+                if async_codrive_authority.is_some()
+                    && (function.name.value == "main" || function.is_async)
+                {
+                    continue;
+                }
+                let body = check_function_body(
+                    function,
+                    &sigs,
+                    &enums,
+                    &ready_functions,
+                    imported == 0,
+                    imported == 0 || has_codrive || has_typed_scope,
+                    (report.is_some(), profile, flavor_rules),
+                )?;
+                flavor_bodies.push((sigs[function.name.value].index, body));
+            }
+        }
+    }
+    let read_only = flavor::infer_read_only(&flavor_bodies, &sigs);
+    let mut flavor_bodies = flavor_bodies.into_iter();
     let mut traces = Vec::new();
     for item in &module.items {
         if let Item::Function(function) = &item.value {
@@ -4477,15 +4530,21 @@ fn lower(
             {
                 continue;
             }
-            let (body, mut trace) = lower_function(
-                function,
-                &sigs,
-                &enums,
-                &ready_functions,
-                imported == 0,
-                imported == 0 || has_codrive || has_typed_scope,
-                (report.is_some(), profile, flavor_rules),
-            )?;
+            let (body, mut trace) = if flavor_rules.is_some() {
+                let (index, body) = flavor_bodies.next().expect("checked Flavor body");
+                assert_eq!(index, sigs[function.name.value].index);
+                body.finish_traced_with_read_only(&read_only)
+            } else {
+                lower_function(
+                    function,
+                    &sigs,
+                    &enums,
+                    &ready_functions,
+                    imported == 0,
+                    imported == 0 || has_codrive || has_typed_scope,
+                    (report.is_some(), profile, flavor_rules),
+                )?
+            };
             if let Some(report) = report.as_deref_mut() {
                 let sig = &sigs[function.name.value];
                 let mut local = 0;
