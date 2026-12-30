@@ -31,6 +31,7 @@ fn assemble(
 ) -> Result<WasiLegacyArtifact, Vec<Diagnostic>> {
     let span = (0..source.len()).into();
     let (plan, opaque) = crate::modules::with_linked(source, registry, |module| {
+        flavor::reject_unsupported(module, target).map_err(|e| vec![e])?;
         let (effect, opaque) = optimization::effect_source(module).map_err(|e| vec![e])?;
         stdout_effect::stdout_plan_with_profile(&effect, report, target, profile)
         .unwrap_or_else(|| {

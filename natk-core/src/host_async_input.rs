@@ -52,6 +52,7 @@ fn signature(
         parameters: types,
         refs,
         result,
+        flavor: None,
     })
 }
 
@@ -230,7 +231,7 @@ pub(super) fn prepare<'src>(
             &ready_functions,
             false,
             false,
-            (false, profile),
+            (false, profile, None),
         )?;
         // Pending stage bodies have a separate final-byte verifier. Until
         // helper traces are carried through that verifier, do not silently

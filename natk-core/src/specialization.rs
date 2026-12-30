@@ -370,6 +370,15 @@ pub(crate) fn with_functions<R>(
     module: &Module<'_>,
     run: impl FnOnce(&Module<'_>) -> ResultT<R>,
 ) -> ResultT<R> {
+    for item in &module.items {
+        let generic = template_info(&item.value).is_some_and(|(_, p)| !p.is_empty());
+        if generic && let Some(span) = crate::compiler::flavor::item_flavor_span(&item.value) {
+            return Err(error(
+                span,
+                "Flavor on a generic template requires verified specialization",
+            ));
+        }
+    }
     let has_templates = module
         .items
         .iter()

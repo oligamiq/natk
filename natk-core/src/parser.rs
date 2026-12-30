@@ -251,11 +251,16 @@ where
             },
             None => Statement::Expr(expr),
         });
+    let attr_number = select! { Token::Number(s) => s }.map_with(|value, e| Spanned {
+        value,
+        span: e.span(),
+    });
     let attr = sym("#")
         .ignore_then(sym("["))
         .ignore_then(ident)
         .then(
             ident
+                .or(attr_number)
                 .separated_by(sym(","))
                 .allow_trailing()
                 .collect::<Vec<_>>()
@@ -263,12 +268,22 @@ where
                 .or_not(),
         )
         .then_ignore(sym("]"))
-        .map_with(|(name, arguments), e| Spanned {
-            value: Attribute {
-                name,
-                arguments: arguments.unwrap_or_default(),
-            },
-            span: e.span(),
+        .try_map(|(name, arguments), span| {
+            let arguments = arguments.unwrap_or_default();
+            if name.value != "flavor_cost"
+                && let Some(arg) = arguments
+                    .iter()
+                    .find(|a| a.value.as_bytes().first().is_some_and(u8::is_ascii_digit))
+            {
+                return Err(Rich::custom(
+                    arg.span,
+                    "numeric attribute arguments are only supported by flavor_cost",
+                ));
+            }
+            Ok(Spanned {
+                value: Attribute { name, arguments },
+                span,
+            })
         });
     let match_arm = ident
         .then_ignore(sym("::"))

@@ -42,6 +42,8 @@ pub use host_storage::{DiagnosticRecord, MAX_STORAGE_WORDS, PublishedBytes, Publ
 #[path = "../../runtime/core-wasm/stdout.rs"]
 mod host_stdout;
 pub use host_input::MAX_INPUT_BYTES;
+#[path = "flavor.rs"]
+pub(crate) mod flavor;
 #[path = "optimization.rs"]
 mod optimization;
 #[path = "pure_compact.rs"]
@@ -679,6 +681,7 @@ struct Signature {
     parameters: Vec<ScalarType>,
     refs: Vec<Option<bool>>,
     result: ScalarType,
+    flavor: Option<flavor::StableRead>,
 }
 impl Signature {
     fn abi_parameters(&self) -> Vec<ValType> {
@@ -806,6 +809,7 @@ impl TerminalValue {
 struct Body<'src, 'sig> {
     profile: BuildProfile,
     signatures: &'sig HashMap<&'src str, Signature>,
+    flavor_rules: Option<&'sig HashMap<u32, flavor::StableRead>>,
     enums: &'sig [EnumDef<'src>],
     scopes: Vec<HashMap<&'src str, Binding>>,
     locals: Vec<ValType>,
@@ -853,6 +857,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
         Self {
             profile: BuildProfile::Release,
             signatures,
+            flavor_rules: None,
             enums,
             scopes: vec![HashMap::new()],
             locals: Vec::new(),
@@ -3089,6 +3094,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
     fn finish_traced(mut self) -> (wasm_encoder::Function, optimization::Trace<'src>) {
         self.push(I::End);
         if self.profile.optimize() {
+            flavor::reuse_reads(&mut self);
             self.compact_locals();
         }
         let mut func = wasm_encoder::Function::new_with_locals_types(self.locals);
@@ -3172,7 +3178,11 @@ fn lower_function<'src, 'sig>(
     ready_functions: &'sig HashMap<&'src str, &'sig Function<'src>>,
     allow_closed_sync_calls: bool,
     fold_nominal_matches: bool,
-    options: (bool, BuildProfile),
+    options: (
+        bool,
+        BuildProfile,
+        Option<&'sig HashMap<u32, flavor::StableRead>>,
+    ),
 ) -> CResult<(wasm_encoder::Function, optimization::Trace<'src>)> {
     let body = check_function_body(
         function,
@@ -3193,11 +3203,16 @@ fn check_function_body<'src, 'sig>(
     ready_functions: &'sig HashMap<&'src str, &'sig Function<'src>>,
     allow_closed_sync_calls: bool,
     fold_nominal_matches: bool,
-    options: (bool, BuildProfile),
+    options: (
+        bool,
+        BuildProfile,
+        Option<&'sig HashMap<u32, flavor::StableRead>>,
+    ),
 ) -> CResult<Body<'src, 'sig>> {
-    let (semantic_report, profile) = options;
+    let (semantic_report, profile, flavor_rules) = options;
     let sig = &signatures[function.name.value];
     let mut body = Body::new(signatures, enums, Some(sig.result));
+    body.flavor_rules = flavor_rules;
     body.semantic_operations = semantic_report.then(Vec::new);
     body.profile = profile;
     body.folded_scalars = Some(HashMap::new());
@@ -3266,8 +3281,22 @@ fn check_function_body<'src, 'sig>(
             body.append_owners(crate::semantic_lowering::ReturnEdge::Fallthrough)
         }
     }
+    // Flavor only disappears from assertion processing after the
+    // separate callable certificate checker has validated it.
+    let checked_attrs;
+    let attrs = if sig.flavor.is_some() {
+        checked_attrs = function
+            .attributes
+            .iter()
+            .filter(|a| !flavor::is_attribute(a.value.name.value))
+            .cloned()
+            .collect::<Vec<_>>();
+        checked_attrs.as_slice()
+    } else {
+        function.attributes.as_slice()
+    };
     body.assertions.extend(optimization::requests(
-        &function.attributes,
+        attrs,
         0..body.next_origin,
         function.body.span,
     )?);
@@ -3539,6 +3568,7 @@ fn ordinary_signature<'src>(
         parameters,
         refs,
         result,
+        flavor: None,
     })
 }
 
@@ -3607,7 +3637,7 @@ pub fn check_editor_parsed<'src>(
                         &functions,
                         true,
                         true,
-                        (false, BuildProfile::Release),
+                        (false, BuildProfile::Release, None),
                     )?;
                 }
             }
@@ -3671,7 +3701,12 @@ fn lower(
     let mut has_diagnostics = false;
     let mut names = std::collections::HashSet::new();
     for h in &host_decls {
-        let [attr] = h.attributes.as_slice() else {
+        let host_attrs: Vec<_> = h
+            .attributes
+            .iter()
+            .filter(|a| !flavor::is_attribute(a.value.name.value))
+            .collect();
+        let [attr] = host_attrs.as_slice() else {
             return fail(h.name.span, "explicit host backing contract required");
         };
         let [kind] = attr.value.arguments.as_slice() else {
@@ -3898,7 +3933,15 @@ fn lower(
     let mut acquisition_type = None;
     let mut host_contracts = HashMap::new();
     for h in host_decls {
-        let primitive = h.attributes[0].value.arguments[0].value;
+        // The first host loop checked exactly one non-Flavor host attribute.
+        let primitive = h
+            .attributes
+            .iter()
+            .find(|a| a.value.name.value == "host")
+            .expect("checked host attribute")
+            .value
+            .arguments[0]
+            .value;
         let mut parameters = Vec::new();
         let mut refs = Vec::new();
         for p in &h.parameters {
@@ -4129,6 +4172,7 @@ fn lower(
             parameters,
             refs,
             result,
+            flavor: None,
         };
         types.ty().function(sig.abi_parameters(), sig.abi_results());
         let abi = if typed_scope_primitive(primitive) {
@@ -4199,6 +4243,17 @@ fn lower(
         funcs.function(index);
         sigs.insert(f.name.value, sig);
     }
+    // A callable's Flavor metadata is introduced solely by checked
+    // declarations and verified bodies, never by source function spelling.
+    let mut flavor_rules = HashMap::new();
+    if flavor::first_attribute(module).is_some() {
+        for (name, certificate) in flavor::certify(module, &sigs, &host_contracts)? {
+            let sig = sigs.get_mut(name).expect("certified signature");
+            sig.flavor = Some(certificate);
+            flavor_rules.insert(sig.index, certificate);
+        }
+    }
+    let flavor_rules = (!flavor_rules.is_empty()).then_some(&flavor_rules);
     let ready_functions: HashMap<_, _> = module
         .items
         .iter()
@@ -4225,7 +4280,7 @@ fn lower(
                 &ready_functions,
                 imported == 0,
                 imported == 0 || has_codrive || has_typed_scope,
-                (report.is_some(), profile),
+                (report.is_some(), profile, flavor_rules),
             )?;
             if let Some(report) = report.as_deref_mut() {
                 let sig = &sigs[function.name.value];
@@ -4626,6 +4681,34 @@ fn compile_module(
             message: "owned product initially supported in ordinary synchronous Core Wasm only"
                 .into(),
         }]);
+    }
+    if flavor::first_attribute(module).is_some() {
+        if !input_mode
+            || codrive_mode
+            || module.items.iter().any(|item| match &item.value {
+                Item::Host(h) => h.is_async,
+                Item::Function(f) => f.is_async,
+                _ => false,
+            })
+        {
+            return Err(vec![Diagnostic {
+                phase: Phase::Type,
+                span: flavor::first_attribute(module).unwrap(),
+                message:
+                    "Flavor requires the ordinary synchronous Core backing in this implementation"
+                        .into(),
+            }]);
+        }
+        let artifact =
+            lower(module, (0..source_len).into(), report, profile).map_err(|e| vec![e])?;
+        verify_artifact(&artifact).map_err(|message| {
+            vec![Diagnostic {
+                phase: Phase::Verify,
+                span: (0..source_len).into(),
+                message,
+            }]
+        })?;
+        return Ok(artifact);
     }
     let mut inline_trace = None;
     let specialized = (!codrive_mode && owned_product.is_none())

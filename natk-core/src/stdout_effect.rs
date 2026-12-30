@@ -816,6 +816,7 @@ fn compile_policy(function: &Function<'_>, profile: BuildProfile) -> CResult<Tra
             parameters: vec![ScalarType::U64; 2],
             refs: vec![None; 2],
             result: ScalarType::U64,
+            flavor: None,
         },
     );
     let mut body = Body::new(&sigs, &[], Some(ScalarType::U64));
