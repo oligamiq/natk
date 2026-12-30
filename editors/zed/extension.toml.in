@@ -1,6 +1,6 @@
 id = "natk"
 name = "Natk"
-version = "0.1.2"
+version = "0.1.3"
 schema_version = 1
 authors = ["Natk contributors"]
 description = "Natk language and local LSP support"

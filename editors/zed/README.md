@@ -33,8 +33,10 @@ Extension action. The manifest explicitly declares `languages =
 index, to register language configs. Version 0.1.0 omitted this declaration;
 use 0.1.1 or later and reconnect an existing remote project. The source manifest pins the exact release Git revision
 and the grammar subdirectory (not any developer's filesystem path).
-Wasm validation and ZIP integrity are automated; a real Windows Zed UI
-and remote LSP smoke test remain separate.
+Wasm validation, ZIP integrity and the freestanding grammar import ABI are
+automated. v0.1.3 fixes Zed 1.33.0 Tree-sitter load failure from the WASI
+SDK 33 libc initializer. The corrected module was exercised with actual Zed
+1.33.0 on an isolated Linux GUI; Windows/SSH smoke remains separate.
 
 ## Maintainer release process
 
@@ -44,8 +46,8 @@ tag version must agree with `extension.toml.in` and `Cargo.toml`.
 Update both versions for the next release, commit the changes, and then:
 
 ```sh
-git tag zed-v0.1.2
-git push origin zed-v0.1.2
+git tag zed-v0.1.3
+git push origin zed-v0.1.3
 ```
 
 Use an unused version; the workflow does not overwrite an existing

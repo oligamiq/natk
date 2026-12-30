@@ -58,6 +58,14 @@ wasm-tools objdump "$ext/extension.wasm" > "$tmp/component.dump"
 grep -F '"zed:api-version"' "$tmp/component.dump"
 wasm-tools print "$ext/grammars/natk.wasm" > "$tmp/grammar.wat"
 grep -F '(export "tree_sitter_natk"' "$tmp/grammar.wat"
+# The actual Zed 1.33.0 Tree-sitter runtime rejects WASI init imports
+# even when the module validates. This parser is freestanding: allow only
+# the standard relocatable Tree-sitter memory/table/globals.
+actual_imports=$(sed -n 's/^[[:space:]]*(import "env" "\([^"]*\)".*/\1/p' "$tmp/grammar.wat" | LC_ALL=C sort)
+expected_imports=$(printf '%s\n' __indirect_function_table __memory_base __table_base memory | LC_ALL=C sort)
+[[ "$actual_imports" == "$expected_imports" ]] || { printf 'Invalid Tree-sitter grammar imports:\n%s\n' "$actual_imports" >&2; exit 1; }
+[[ $(grep -c '^[[:space:]]*(import ' "$tmp/grammar.wat") == 4 ]]
+echo "PASS: freestanding Tree-sitter import ABI"
 bash "$here/package-release.sh" "$tmp/repeat" "zed-v$version"
 cmp "$archive" "$tmp/repeat/$(basename "$archive")"
 if bash "$here/package-release.sh" "$tmp/out" "zed-v$version"; then

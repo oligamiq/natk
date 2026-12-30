@@ -49,10 +49,11 @@ RUSTC_WRAPPER="" CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$repo=natk"$'\x1f'
   cargo build --locked --manifest-path "$here/Cargo.toml" --target wasm32-wasip2 --release --target-dir "$build_dir"
 wasm-tools strip --delete '^(\.debug_|\.zdebug_)' \
   "$build_dir/wasm32-wasip2/release/natk_zed.wasm" -o "$ext/extension.wasm"
-# Match Zed's actual grammar compiler flags. Source is the checked-in
-# generated parser.c, so release builds need no grammar generator.
+# Build a freestanding Tree-sitter side module. WASI SDK 33 otherwise
+# links libc initialization (__wasi_init_tp), which Zed's WasmStore rejects.
+# The generated Natk parser uses no C runtime or external scanner.
 grammar="$here/grammar/src"
-"$sdk/bin/clang" -fPIC -shared -Os -Wl,--export=tree_sitter_natk \
+"$sdk/bin/clang" -fPIC -shared -nostdlib -Os -Wl,--no-entry -Wl,--export=tree_sitter_natk \
   -Wl,--max-memory=4294967296 -o "$ext/grammars/natk.wasm" -I "$grammar" "$grammar/parser.c"
 wasm-tools validate "$ext/extension.wasm"
 wasm-tools validate "$ext/grammars/natk.wasm"
