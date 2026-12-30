@@ -177,3 +177,17 @@ fn tuple_formatting_preserves_real_wasm_execution() {
     }
     assert_eq!(format(&output, 4, false).as_deref(), Some(output.as_str()));
 }
+
+#[test]
+fn named_variants_preserve_real_wasm_execution() {
+    use natk_core::{Value, compile, execute};
+    let source = "enum Item{Pair{x:u64,y:u64},Empty}fn main()->u64{let v:Item=Item::Pair{y:2,x:40};match v{Item::Pair{x,y:z}=>{return x+z;},Item::Empty=>{return 0;},}}";
+    let output = format(source, 4, false).expect("named variant must format");
+    for s in [source, output.as_str()] {
+        assert_eq!(
+            execute(&compile(s).unwrap(), 100_000).unwrap(),
+            Value::U64(42)
+        );
+    }
+    assert_eq!(format(&output, 4, false).as_deref(), Some(output.as_str()));
+}

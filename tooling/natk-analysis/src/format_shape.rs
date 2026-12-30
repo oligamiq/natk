@@ -116,8 +116,8 @@ product!(ResourceDecl, name);
 product!(HostDecl, attributes, name, parameters, result);
 product!(ImportDecl, path, alias);
 product!(Field, name, ty);
-product!(Variant, name, payload);
-product!(MatchArm, enum_name, variant, binding, body);
+product!(Variant, name, payload, named_fields);
+product!(MatchArm, enum_name, variant, binding, named_bindings, body);
 product!(FiniteArm, patterns, body);
 product!(StateArm, patterns, label, value);
 product!(Attribute, name, arguments);
@@ -214,6 +214,11 @@ impl Visit for Expr<'_> {
             Self::StateMatch { label, value, arms } => visit_fields!(label, value, arms; ctx),
             Self::FiniteMatch { label, value, arms } => visit_fields!(label, value, arms; ctx),
             Self::StructLiteral { name, fields } => visit_fields!(name, fields; ctx),
+            Self::NamedVariant {
+                namespace: _,
+                name,
+                fields,
+            } => visit_fields!(name, fields; ctx),
             Self::GenericApply { callee, arguments } => {
                 ctx.angle_list(callee.span, arguments)?;
                 visit_fields!(callee, arguments; ctx)
