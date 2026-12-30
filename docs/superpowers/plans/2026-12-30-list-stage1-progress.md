@@ -1,0 +1,11 @@
+# Linked-list compiler stage 1 partial implementation
+
+Stage 1A/B is a bounded implementation of generic syntax and explicit free-function scalar specialization. It is not completion of Stage 1. Generic nominal types, tuple values/destructuring, recursive layout, and ownership-bearing generic specialization are still required before Stage 2. The target list and Slab are still acceptance fixtures, not runnable examples.
+
+- Source AST and both parsers preserve generic declarations, nested type applications (including adjacent `>>`), tuple type syntax, and explicit generic calls. Adjacent `f<T>(...)` distinguishes the explicit application from a spaced comparison; this is a provisional bounded grammar, not an associated-implementation design.
+- Rust compiler materializes concrete AST function instances by declaration identity plus ordered arguments; native compiler implements explicit scalar instances (u64, bool, str16) through actual signature records and type substitution, not runtime dispatch. Both reject implicit calls, wrong arity and unknown concrete types; native scope currently limits explicit arguments to scalar types. Each uses a bounded instance registry.
+- Linked module alias, distinct scalar arguments, native source type checker/lowering, deterministic artifact, validation and execution are covered by real compiler integration tests. Tooling recognizes type-parameter declarations and scoped uses.
+
+## Verification receipts
+
+Stage0 installed compiler rejects target at generic syntax; existing Rust frontend baseline 8/8. RED/GREEN on separate new tests: Rust generic syntax 0/3→3/3; native syntax 0/2→2/2; explicit call AST and native actual generic application node fail before implementation; Rust specialization 2 failing→6/6; native compiler specialization failed before lowering implementation→2/2. Negative invalid instances produce diagnostic/no output. Scoped regression: 58 compiler tests from 13 integration suites passed (frontend, generic types, bootstrap generic types, bootstrap layout/module/parser/resolve/signatures/syntax, enum product, modules, product, result). Actual test execution includes validated memoryless Wasm and return 42 in Rust/native routes. This receipt does not assert new native self-host fixed point; that is a separate pending check.

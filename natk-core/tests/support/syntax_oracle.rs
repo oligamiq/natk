@@ -17,6 +17,18 @@ pub fn make(kind: u64, p: Span, count: u64, aux: u64, l: u64, r: u64) -> u64 {
 pub fn ty(t: &Spanned<Type<'_>>) -> u64 {
     let (kind, count, aux, l) = match &t.value {
         Type::Named(_) => (20, 0, 0, 0),
+        Type::Applied { arguments, .. } => (
+            23,
+            arguments.len() as u64,
+            0,
+            arguments.iter().fold(0u64, |h, a| h.rotate_left(7) ^ ty(a)),
+        ),
+        Type::Tuple(items) => (
+            24,
+            items.len() as u64,
+            0,
+            items.iter().fold(0u64, |h, a| h.rotate_left(7) ^ ty(a)),
+        ),
         Type::Frozen(x) => (21, 1, 0, ty(x)),
         Type::Reference { mutable, inner } => (22, 1, u64::from(*mutable), ty(inner)),
     };

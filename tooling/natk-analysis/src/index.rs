@@ -6,6 +6,7 @@ use std::ops::Range;
 pub enum SymbolKind {
     Function,
     Parameter,
+    TypeParameter,
     Local,
     Struct,
     Enum,
@@ -214,6 +215,7 @@ struct Index<'a> {
     snapshot: Snapshot,
     scopes: Vec<Frame<'a>>,
     globals: HashMap<&'a str, usize>,
+    type_parameters: HashMap<&'a str, usize>,
     members: HashMap<(usize, &'a str), usize>,
     parent: Option<usize>,
 }
@@ -226,6 +228,7 @@ impl<'a> Index<'a> {
                 range: 0..len,
             }],
             globals: HashMap::new(),
+            type_parameters: HashMap::new(),
             members: HashMap::new(),
             parent: None,
         };
@@ -322,6 +325,7 @@ impl<'a> Index<'a> {
             match &item.value {
                 Item::Function(f) => {
                     this.parent = this.globals.get(f.name.value).copied();
+                    this.begin_type_parameters(&f.type_parameters, item.span);
                     for p in &f.parameters {
                         this.ty(&p.value.ty)
                     }
@@ -340,6 +344,7 @@ impl<'a> Index<'a> {
                     }
                     this.block_contents(&f.body.value);
                     this.pop();
+                    this.end_type_parameters();
                     this.parent = None;
                 }
                 Item::Host(f) => {
@@ -351,16 +356,24 @@ impl<'a> Index<'a> {
                     }
                 }
                 Item::Struct(s) => {
+                    this.parent = this.globals.get(s.name.value).copied();
+                    this.begin_type_parameters(&s.type_parameters, item.span);
                     for f in &s.fields {
                         this.ty(&f.value.ty)
                     }
+                    this.end_type_parameters();
+                    this.parent = None;
                 }
                 Item::Enum(e) => {
+                    this.parent = this.globals.get(e.name.value).copied();
+                    this.begin_type_parameters(&e.type_parameters, item.span);
                     for v in &e.variants {
                         if let Some(t) = &v.value.payload {
                             this.ty(t)
                         }
                     }
+                    this.end_type_parameters();
+                    this.parent = None;
                 }
                 Item::Statement(s) => this.stmt(s, item.span),
                 _ => {}
@@ -453,10 +466,52 @@ impl<'a> Index<'a> {
             })
         }
     }
+    fn begin_type_parameters(&mut self, parameters: &[Spanned<&'a str>], extent: Span) {
+        if parameters.is_empty() {
+            return;
+        }
+        self.push(range(extent));
+        for parameter in parameters {
+            let id = self.add(
+                parameter,
+                parameter.span,
+                SymbolKind::TypeParameter,
+                None,
+                extent.start,
+                false,
+            );
+            self.type_parameters.insert(parameter.value, id);
+        }
+    }
+    fn end_type_parameters(&mut self) {
+        if !self.type_parameters.is_empty() {
+            self.type_parameters.clear();
+            self.pop();
+        }
+    }
+    fn type_ref(&mut self, name: &str, span: Span) {
+        if let Some(&id) = self.type_parameters.get(name) {
+            self.snapshot.references.push(Reference {
+                span: range(span),
+                symbol: id,
+            });
+        } else {
+            self.global_ref(name, span);
+        }
+    }
     fn ty(&mut self, t: &Spanned<Type<'a>>) {
         match &t.value {
-            Type::Named(n) => {
-                self.global_ref(n, t.span);
+            Type::Named(n) => self.type_ref(n, t.span),
+            Type::Applied { name, arguments } => {
+                self.type_ref(name.value, name.span);
+                for a in arguments {
+                    self.ty(a);
+                }
+            }
+            Type::Tuple(items) => {
+                for a in items {
+                    self.ty(a);
+                }
             }
             Type::Frozen(inner) | Type::Reference { inner, .. } => self.ty(inner),
         }
@@ -591,6 +646,12 @@ impl<'a> Index<'a> {
                 let ns: Span = (e.span.start..e.span.start + namespace.len()).into();
                 if let Some(parent) = self.global_ref(namespace, ns) {
                     self.member_ref(parent, name.value, name.span)
+                }
+            }
+            Expr::GenericApply { callee, arguments } => {
+                self.expr(callee);
+                for ty in arguments {
+                    self.ty(ty);
                 }
             }
             Expr::Try(inner) | Expr::Group(inner) | Expr::Unary { operand: inner, .. } => {

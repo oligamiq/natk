@@ -8,6 +8,7 @@ use bootstrap::lexer_input::next;
 use bootstrap::parser::ExprNode;
 use bootstrap::parser::Parse;
 use bootstrap::parser::expression;
+use bootstrap::parser::type_node;
 use bootstrap::parser::token_span;
 use bootstrap::parser::symbol;
 use bootstrap::parser::keyword;
@@ -30,23 +31,9 @@ pub fn make(kind:u64,start:u64,end:u64,ns:u64,ne:u64,bs:u64,be:u64,count:u64,aux
 pub fn empty()->SyntaxNode{return make(0,0,0,0,0,0,0,0,0,0,0);}
 fn empty_expr()->ExprNode{return ExprNode{kind:0,op:0,start:0,end:0,left_start:0,left_end:0,right_start:0,right_end:0,arity:0,hash:0};}
 pub fn type_parse(s:&Input,at:u64,limit:u64)->Parsed{
-    let t:Token=next(&s,at);
-    let p:Span=token_span(t);
-    if p.start>=limit||p.end>limit{return Parsed::Err(p);}
-    if identity(t){return Parsed::Ok(make(20,p.start,p.end,p.start,p.end,0,0,0,0,0,0));}
-    let mut kind:u64=0;
-    let mut aux:u64=0;
-    let mut offset:u64=p.end;
-    if keyword(&s,t,"frozen"){kind=21;}
-    if symbol(&s,t)==38{
-        kind=22;
-        let m:Token=next(&s,offset);
-        if keyword(&s,m,"mut"){aux=1;offset=token_span(m).end;}
-    }
-    if kind==0{return Parsed::Err(p);}
-    match type_parse(&s,offset,limit){
-        Parsed::Ok(child)=>{return Parsed::Ok(make(kind,p.start,child.end,0,0,child.start,child.end,1,aux,child.hash,0));},
-        Parsed::Err(e)=>{return Parsed::Err(e);},
+    match type_node(&s,at,limit){
+        Parse::Ok(t)=>{return Parsed::Ok(SyntaxNode{kind:t.kind,start:t.start,end:t.end,name_start:t.left_start,name_end:t.left_end,body_start:t.right_start,body_end:t.right_end,count:t.arity,hash:t.hash,aux:t.op});},
+        Parse::Err(e)=>{return Parsed::Err(e);},
     }
 }
 pub fn attributes(s:&Input,at:u64,limit:u64)->Parsed{

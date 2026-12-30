@@ -40,6 +40,10 @@ pub fn run(source: &str, paths: &[&str]) -> (Value, Option<Vec<u8>>) {
         .collect();
     entries.sort_by_key(|m| m.path);
     assert_eq!(entries.len(), paths.len());
+    run_with_modules(source, &entries)
+}
+
+pub fn run_with_modules(source: &str, entries: &[SourceModule<'_>]) -> (Value, Option<Vec<u8>>) {
     let mut request = format!("\n{}\n{}\n@\n", source.len(), source);
     for m in entries {
         request.push_str(&format!(

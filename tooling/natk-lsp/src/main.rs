@@ -51,6 +51,7 @@ fn kind(k: SymbolKind) -> u32 {
     match k {
         SymbolKind::Function => 12,
         SymbolKind::Parameter | SymbolKind::Local => 13,
+        SymbolKind::TypeParameter => 26,
         SymbolKind::Struct => 23,
         SymbolKind::Enum => 10,
         SymbolKind::Resource => 5,
@@ -63,6 +64,7 @@ fn completion_kind(k: SymbolKind) -> u32 {
     match k {
         SymbolKind::Function => 3,
         SymbolKind::Parameter | SymbolKind::Local => 6,
+        SymbolKind::TypeParameter => 25,
         SymbolKind::Struct => 22,
         SymbolKind::Enum => 13,
         SymbolKind::Resource => 7,
@@ -394,7 +396,7 @@ impl Server {
         }
     }
 }
-const TOKEN_TYPES: [&str; 10] = [
+const TOKEN_TYPES: [&str; 11] = [
     "keyword",
     "number",
     "string",
@@ -405,6 +407,7 @@ const TOKEN_TYPES: [&str; 10] = [
     "struct",
     "enum",
     "type",
+    "typeParameter",
 ];
 fn semantic_tokens(doc: &OpenDocument, encoding: Encoding) -> Vec<u32> {
     let Ok(tokens) = lex(doc.document.text()) else {
@@ -433,6 +436,7 @@ fn semantic_tokens(doc: &OpenDocument, encoding: Encoding) -> Vec<u32> {
                 Some(SymbolKind::Struct) => 7,
                 Some(SymbolKind::Enum) => 8,
                 Some(SymbolKind::Resource) => 9,
+                Some(SymbolKind::TypeParameter) => 10,
                 _ if matches!(name, "u64" | "bool" | "str16") => 9,
                 _ => continue,
             },
