@@ -16,6 +16,7 @@ pub struct Module<'src> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Item<'src> {
     Function(Function<'src>),
+    Impl(ImplDecl<'src>),
     Use(ImportDecl<'src>),
     Resource(ResourceDecl<'src>),
     Host(HostDecl<'src>),
@@ -24,6 +25,11 @@ pub enum Item<'src> {
     Statement(Statement<'src>),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImplDecl<'src> {
+    pub target: Spanned<&'src str>,
+    pub methods: Vec<Spanned<Function<'src>>>,
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResourceDecl<'src> {
     pub public: bool,

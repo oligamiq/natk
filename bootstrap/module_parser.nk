@@ -1,5 +1,6 @@
 // Top-level AST metadata for ordinary Natk source, indexed into the input.
 // 60 function, 61 use, 62 resource, 63 host, 64 enum, 65 struct, 66 statement.
+// 68 concrete impl block (67 is the internal named-payload field group).
 // count: parameters, path components, variants, fields, or 0.
 // aux: public=1, async=2, alias=4. name range of use is the last path component;
 // body range is the entire path (use), parameters (host), implementation block
@@ -273,6 +274,38 @@ fn aggregate(s:&Input,start:u64,at:u64,limit:u64,flags:u64,attrs:u64,structure:b
     return Parsed::Err(lp);
 }
 
+// Parse real function declarations inside an impl using the normal header and
+// body parser. The resolver separately enforces the current bounded contract.
+pub fn associated_method(s:&Input,at:u64,limit:u64)->Parsed{
+    let start:Span=token_span(next(&s,at));let mut pos:u64=at;let mut attrs:u64=0;
+    match attributes(&s,at,limit){
+        Parsed::Ok(a)=>{pos=a.end;attrs=a.hash;},
+        Parsed::Err(e)=>{return Parsed::Err(e);},
+    }
+    let mut t:Token=next(&s,pos);let mut p:Span=token_span(t);let mut flags:u64=0;
+    if keyword(&s,t,"pub"){flags=1;t=next(&s,p.end);p=token_span(t);}
+    if keyword(&s,t,"async"){flags=flags|2;t=next(&s,p.end);p=token_span(t);}
+    if !keyword(&s,t,"fn"){return Parsed::Err(p);}
+    return function_item(&s,start.start,p.end,limit,flags,attrs,false);
+}
+fn impl_item(s:&Input,start:u64,at:u64,limit:u64)->Parsed{
+    let tok:Token=next(&s,at);let owner:Span=token_span(tok);
+    if !identity(tok)||owner.end>limit{return Parsed::Err(owner);}
+    let open:Token=next(&s,owner.end);let o:Span=token_span(open);
+    if symbol(&s,open)!=123||o.end>limit{return Parsed::Err(o);}
+    let mut pos:u64=o.end;let mut count:u64=0;let mut digest:u64=0;
+    while pos<limit{
+        let t:Token=next(&s,pos);let p:Span=token_span(t);
+        if p.end>limit{return Parsed::Err(p);}
+        if symbol(&s,t)==125{return Parsed::Ok(make(68,start,p.end,owner.start,owner.end,o.end,p.start,count,0,span_hash(owner),digest));}
+        match associated_method(&s,pos,limit){
+            Parsed::Ok(m)=>{if m.end<=pos{return Parsed::Err(p);}count=count+1;digest=roll(digest,m.hash);pos=m.end;},
+            Parsed::Err(e)=>{return Parsed::Err(e);},
+        }
+    }
+    return Parsed::Err(o);
+}
+
 pub fn item(s:&Input,at:u64,limit:u64)->Parsed {
     let first:Token=next(&s,at);
     let start:Span=token_span(first);
@@ -299,6 +332,7 @@ pub fn item(s:&Input,at:u64,limit:u64)->Parsed {
         if attrs_count!=0{return Parsed::Err(p);}
         return named_resource(&s,start.start,p.end,limit,flags);
     }
+    if keyword(&s,t,"impl"){if attrs_count!=0||flags!=0{return Parsed::Err(p);}return impl_item(&s,start.start,p.end,limit);}
     if keyword(&s,t,"struct"){return aggregate(&s,start.start,p.end,limit,flags,attrs_hash,true);}
     if keyword(&s,t,"enum"){return aggregate(&s,start.start,p.end,limit,flags,attrs_hash,false);}
     let mut host:bool=false;

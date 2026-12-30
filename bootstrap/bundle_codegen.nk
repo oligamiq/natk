@@ -257,7 +257,7 @@ fn emit_type(layout:&Block,sigs:&Block,out:&mut Block,id:u64)->bool{
 fn main_index(s:&Input,sigs:&Block)->u64{
     let mut i:u64=0;
     while i<record_count(&sigs){
-        if record_field(&sigs,i,0)==1&&record_field(&sigs,i,2)==0{
+        if record_field(&sigs,i,0)==1&&record_field(&sigs,i,2)==0&&(record_field(&sigs,i,6)&4)==0{
             let a:u64=record_field(&sigs,i,3);let b:u64=record_field(&sigs,i,4);
             if b-a==4&&source_byte(&s,a)==109&&source_byte(&s,a+1)==97&&source_byte(&s,a+2)==105&&source_byte(&s,a+3)==110{return record_field(&sigs,i,11);}
         }
@@ -489,7 +489,7 @@ fn source_word(s:&Input,a:u64,b:u64,w:str16)->bool{
 fn entry_owner(s:&Input,sigs:&Block)->u64{
     let mut i:u64=0;
     while i<record_count(&sigs){
-        if record_field(&sigs,i,0)==1&&record_field(&sigs,i,2)==0&&record_field(&sigs,i,10)==0{
+        if record_field(&sigs,i,0)==1&&record_field(&sigs,i,2)==0&&(record_field(&sigs,i,6)&4)==0&&record_field(&sigs,i,10)==0{
             let a:u64=record_field(&sigs,i,3);let b:u64=record_field(&sigs,i,4);
             if source_word(&s,a,b,"main"){return i;}
         }

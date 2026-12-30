@@ -148,6 +148,7 @@ struct Decl<'src> {
     qualified: Option<String>,
     public: bool,
     kind: Kind,
+    arity: usize,
 }
 impl Decl<'_> {
     fn canonical(&self) -> &str {
@@ -181,7 +182,11 @@ pub(crate) fn with_linked_root<'src, R>(
     registry: &[SourceModule<'src>],
     run: impl FnOnce(&Module<'_>) -> Result<R, Vec<Diagnostic>>,
 ) -> Result<R, Vec<Diagnostic>> {
-    if !root.items.iter().any(|i| matches!(i.value, Item::Use(_))) {
+    if !root
+        .items
+        .iter()
+        .any(|i| matches!(i.value, Item::Use(_) | Item::Impl(_)))
+    {
         return crate::specialization::with_functions(&root, run);
     }
     let mut paths = HashSet::new();
@@ -226,6 +231,7 @@ pub(crate) fn with_linked_root<'src, R>(
         }
     }
     let mut declarations = Vec::new();
+    let mut concrete_types = HashSet::new();
     let mut own: Vec<HashMap<&str, usize>> = vec![HashMap::new(); units.len()];
     for &idx in &queue {
         for item in &units[idx].as_ref().unwrap().items {
@@ -246,11 +252,25 @@ pub(crate) fn with_linked_root<'src, R>(
             if own[idx].contains_key(name) || matches!(name, "u64" | "bool" | "str16") {
                 return Err(error(item.span, "duplicate/reserved module-level name"));
             }
+            if match &item.value {
+                Item::Struct(v) => v.type_parameters.is_empty(),
+                Item::Enum(v) => v.type_parameters.is_empty(),
+                Item::Resource(v) => v.type_parameters.is_empty(),
+                _ => false,
+            } {
+                concrete_types.insert(declarations.len());
+            }
             own[idx].insert(name, declarations.len());
             declarations.push(Decl {
                 name,
                 public,
                 kind,
+                arity: match &item.value {
+                    Item::Struct(v) => v.type_parameters.len(),
+                    Item::Enum(v) => v.type_parameters.len(),
+                    Item::Resource(v) => v.type_parameters.len(),
+                    _ => 0,
+                },
                 qualified: if idx == 0 {
                     None
                 } else {
@@ -281,6 +301,69 @@ pub(crate) fn with_linked_root<'src, R>(
             }
         }
     }
+    // Associated members belong to their actual owner declaration and original
+    // module. Do not introduce them into the ordinary free-function bindings.
+    let mut associated = Vec::new();
+    let mut member_keys = HashSet::new();
+    for &idx in &queue {
+        for item in &units[idx].as_ref().unwrap().items {
+            let Item::Impl(block) = &item.value else {
+                continue;
+            };
+            let Some(&owner) = own[idx].get(block.target.value) else {
+                return Err(error(
+                    block.target.span,
+                    "impl requires same-module nominal owner",
+                ));
+            };
+            if !concrete_types.contains(&owner) {
+                return Err(error(
+                    block.target.span,
+                    "static impl requires a concrete nominal owner",
+                ));
+            }
+            for method in &block.methods {
+                let f = &method.value;
+                if f.type_parameters.is_empty() || f.is_async || !f.attributes.is_empty() {
+                    return Err(error(
+                        method.span,
+                        "minimum static impl supports explicit generic, synchronous, unattributed methods only",
+                    ));
+                }
+                let mut values = HashSet::new();
+                for parameter in &f.parameters {
+                    if !values.insert(parameter.value.name.value) {
+                        return Err(error(
+                            parameter.value.name.span,
+                            "duplicate associated method parameter",
+                        ));
+                    }
+                }
+                if !member_keys.insert((owner, f.name.value)) {
+                    return Err(error(f.name.span, "duplicate associated member"));
+                }
+                let name = format!(
+                    "$assoc:{}::{}",
+                    declarations[owner].canonical(),
+                    f.name.value
+                );
+                associated.push((idx, owner, f.name.value, f.public, name));
+            }
+        }
+    }
+    let associated_registry: Vec<_> = associated
+        .iter()
+        .map(
+            |(idx, owner, member, public, name)| crate::specialization::AssociatedDecl {
+                owner: declarations[*owner].canonical(),
+                member,
+                callable: name.as_str(),
+                public: *public,
+                module: *idx,
+            },
+        )
+        .collect();
+    let mut source_modules = HashMap::new();
     let mut linked = Module { items: Vec::new() };
     for idx in queue {
         let mut unit = units[idx].take().unwrap();
@@ -327,17 +410,38 @@ pub(crate) fn with_linked_root<'src, R>(
                         }
                     }
                 }
+                Item::Impl(block) => {
+                    let owner = *own[idx]
+                        .get(block.target.value)
+                        .expect("validated impl target");
+                    for method in &mut block.methods {
+                        let f = &mut method.value;
+                        let (_, _, _, _, name) = associated
+                            .iter()
+                            .find(|(m, t, n, _, _)| *m == idx && *t == owner && *n == f.name.value)
+                            .expect("validated associated declaration");
+                        f.name.value = name.as_str();
+                        *resolver.type_parameters.borrow_mut() =
+                            f.type_parameters.iter().map(|p| p.value).collect();
+                        for p in &f.parameters {
+                            resolver.associated_header_type(&p.value.ty);
+                        }
+                        if let Some(t) = &f.result {
+                            resolver.associated_header_type(t);
+                        }
+                        resolver.function_body(f);
+                        source_modules.insert(f.name.value, idx);
+                        linked.items.push(Spanned {
+                            value: Item::Function(f.clone()),
+                            span: method.span,
+                        });
+                    }
+                    continue;
+                }
                 Item::Function(f) => {
                     f.name.value = resolver.lookup(f.name.value, Kind::Function).unwrap();
-                    let mut scope = vec![HashSet::new()];
-                    for p in &mut f.parameters {
-                        resolver.ty(&mut p.value.ty);
-                        scope[0].insert(p.value.name.value);
-                    }
-                    if let Some(t) = &mut f.result {
-                        resolver.ty(t);
-                    }
-                    resolver.block(&mut f.body, &mut scope);
+                    source_modules.insert(f.name.value, idx);
+                    resolver.function_body(f);
                 }
                 Item::Enum(e) => {
                     e.name.value = resolver.lookup(e.name.value, Kind::Type).unwrap();
@@ -364,7 +468,12 @@ pub(crate) fn with_linked_root<'src, R>(
             return Err(resolver.errors.into_inner());
         }
     }
-    crate::specialization::with_functions(&linked, run)
+    crate::specialization::with_associated_functions(
+        &linked,
+        &associated_registry,
+        &source_modules,
+        run,
+    )
 }
 
 struct Resolver<'a, 'src> {
@@ -385,6 +494,58 @@ impl<'a, 'src: 'a> Resolver<'a, 'src> {
             span,
             message: format!("module {}: unresolved symbol {name}", self.path),
         });
+    }
+    // Validate source signature shape even if the generic body is never
+    // instantiated. No arbitrary placeholder types or runtime layout guessed.
+    fn associated_header_type(&self, t: &Spanned<Type<'a>>) {
+        let check_head = |name: &str, count: usize, span: Span| {
+            let bound = self.type_parameters.borrow().contains(name);
+            let arity = if bound || matches!(name, "u64" | "bool" | "str16") {
+                Some(0)
+            } else {
+                self.bindings.get(name).and_then(|id| {
+                    let d = &self.declarations[*id];
+                    (d.kind == Kind::Type).then_some(d.arity)
+                })
+            };
+            if arity != Some(count) {
+                self.errors.borrow_mut().push(Diagnostic {
+                    phase: Phase::Type,
+                    span,
+                    message: format!(
+                        "associated signature type {name} is unknown or has wrong arity"
+                    ),
+                });
+            }
+        };
+        match &t.value {
+            Type::Named(n) => check_head(n, 0, t.span),
+            Type::Applied { name, arguments } => {
+                check_head(name.value, arguments.len(), name.span);
+                for a in arguments {
+                    self.associated_header_type(a);
+                }
+            }
+            Type::Tuple(items) => {
+                for item in items {
+                    self.associated_header_type(item);
+                }
+            }
+            Type::Frozen(inner) | Type::Reference { inner, .. } => {
+                self.associated_header_type(inner)
+            }
+        }
+    }
+    fn function_body(&self, f: &mut Function<'a>) {
+        let mut scope = vec![HashSet::new()];
+        for p in &mut f.parameters {
+            self.ty(&mut p.value.ty);
+            scope[0].insert(p.value.name.value);
+        }
+        if let Some(t) = &mut f.result {
+            self.ty(t);
+        }
+        self.block(&mut f.body, &mut scope);
     }
     fn ty(&self, t: &mut Spanned<Type<'a>>) {
         match &mut t.value {
@@ -565,6 +726,10 @@ impl<'a, 'src: 'a> Resolver<'a, 'src> {
                     } else {
                         self.unresolved(callee.span, n);
                     }
+                } else if let Expr::Path { namespace, .. } = &callee.value
+                    && self.type_parameters.borrow().contains(*namespace)
+                {
+                    // Resolve the actual associated receiver after substitution.
                 } else {
                     self.expr(&mut callee.value, scope);
                 }

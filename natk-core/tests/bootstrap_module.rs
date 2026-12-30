@@ -99,7 +99,16 @@ fn metadata_oracle(source: &str) -> u64 {
                 (f.name.span.start, f.name.span.end),
                 (f.body.span.start, f.body.span.end),
                 f.parameters.len(),
-                usize::from(f.public) + 2 * usize::from(f.is_async),
+                usize::from(f.public)
+                    + 2 * usize::from(f.is_async)
+                    + 8 * usize::from(!f.type_parameters.is_empty()),
+            ),
+            Item::Impl(v) => (
+                68,
+                (v.target.span.start, v.target.span.end),
+                (delim(v.target.span.end, "{").end, s.end - 1),
+                v.methods.len(),
+                0,
             ),
             Item::Use(d) => {
                 let first = d.path.first().unwrap().span;
@@ -160,8 +169,73 @@ fn module_span(p: Span) -> u64 {
 fn roll(a: u64, b: u64) -> u64 {
     a.rotate_left(7) ^ b
 }
+fn function_hash(
+    f: &natk_core::Function<'_>,
+    span: Span,
+    at: usize,
+    tokens: &[natk_core::Spanned<Token<'_>>],
+) -> u64 {
+    use syntax_oracle::{attrs, block, make, ty};
+    let mut prefix = if f.attributes.is_empty() {
+        make(40, (at..at).into(), 0, 0, 0, 0)
+    } else {
+        attrs(&f.attributes)
+    };
+    if !f.type_parameters.is_empty() {
+        let first = tokens
+            .iter()
+            .find(|t| {
+                t.span.start >= f.name.span.end
+                    && t.span.end <= span.end
+                    && matches!(t.value, Token::Symbol("<"))
+            })
+            .unwrap()
+            .span;
+        let last = tokens
+            .iter()
+            .find(|t| {
+                t.span.start >= first.end
+                    && t.span.end <= span.end
+                    && matches!(t.value, Token::Symbol(">"))
+            })
+            .unwrap()
+            .span;
+        let digest = f
+            .type_parameters
+            .iter()
+            .fold(0, |h, t| roll(h, module_span(t.span)));
+        prefix = roll(
+            prefix,
+            make(
+                26,
+                (first.start..last.end).into(),
+                f.type_parameters.len() as u64,
+                0,
+                digest,
+                0,
+            ),
+        );
+    }
+    let params = f.parameters.iter().fold(0u64, |h, a| {
+        roll(h, roll(module_span(a.value.name.span), ty(&a.value.ty)))
+    });
+    let header = roll(
+        roll(roll(prefix, module_span(f.name.span)), params),
+        f.result.as_ref().map(ty).unwrap_or(0),
+    );
+    make(
+        60,
+        span,
+        f.parameters.len() as u64,
+        u64::from(f.public)
+            + 2 * u64::from(f.is_async)
+            + 8 * u64::from(!f.type_parameters.is_empty()),
+        header,
+        block(&f.body),
+    )
+}
 fn structural_oracle(source: &str) -> u64 {
-    use syntax_oracle::{attrs, block, make, stmt, ty};
+    use syntax_oracle::{attrs, make, stmt, ty};
     let mut hash = 0u64;
     let mut at = 0;
     let tokens = lex(source).unwrap();
@@ -230,24 +304,33 @@ fn structural_oracle(source: &str) -> u64 {
                     generic_hash,
                 )
             }
-            Item::Function(f) => {
-                let params = f.parameters.iter().fold(0u64, |h, a| {
-                    roll(h, roll(module_span(a.value.name.span), ty(&a.value.ty)))
-                });
-                let header = roll(
-                    roll(
-                        roll(attr_hash(&f.attributes), module_span(f.name.span)),
-                        params,
-                    ),
-                    f.result.as_ref().map(ty).unwrap_or(0),
-                );
+            Item::Function(f) => function_hash(&f, p, at, &tokens),
+            Item::Impl(v) => {
+                let mut method_at = tokens
+                    .iter()
+                    .find(|t| {
+                        t.span.start >= v.target.span.end
+                            && t.span.end <= p.end
+                            && matches!(t.value, Token::Symbol("{"))
+                    })
+                    .unwrap()
+                    .span
+                    .end;
+                let mut digest = 0;
+                for method in &v.methods {
+                    digest = roll(
+                        digest,
+                        function_hash(&method.value, method.span, method_at, &tokens),
+                    );
+                    method_at = method.span.end;
+                }
                 make(
-                    60,
+                    68,
                     p,
-                    f.parameters.len() as u64,
-                    u64::from(f.public) + 2 * u64::from(f.is_async),
-                    header,
-                    block(&f.body),
+                    v.methods.len() as u64,
+                    0,
+                    module_span(v.target.span),
+                    digest,
                 )
             }
             Item::Host(f) => {
@@ -344,6 +427,7 @@ fn module_items_match_stage0_kind_exact_ranges_and_counts() {
     pub enum Option {Some(Value), None,}
     #[copy] async fn f(s:&Input)->u64 {if true {return 1;} else {return s.length;}}
     fn empty(){}
+    impl 構造 { pub fn echo<T>(x:T)->T{return x;} }
     let a:u64=1+2;
     // trailing trivia
     "#;
@@ -368,6 +452,8 @@ fn module_parser_accepts_actual_bootstrap_files_and_rejects_malformed() {
         include_str!("../../bootstrap/module_parser.nk"),
         include_str!("../../examples/codes/bootstrap-module-file.nk"),
         "fn foo(x:u64)->u64 {x+1}",
+        "impl A { pub fn echo<T>(x:T)->T{return x;} fn next<T,U>(x:T,y:U)->T{return x;} }",
+        "impl A{}",
         "pub resource Handle<T, U,>; resource Different<B>;",
         "#[copy] struct Empty{} enum E{} extern fn f();",
         "enum Ends{Empty,NonEmpty{head:u64,tail:bool,}} fn make()->Ends{return Ends::NonEmpty{tail:true,head:42};}",
@@ -389,6 +475,9 @@ fn module_parser_accepts_actual_bootstrap_files_and_rejects_malformed() {
         );
     }
     for source in [
+        "impl A{extern fn f();}",
+        "pub impl A{}",
+        "impl A<B>{}",
         "use a;",
         "use a::;",
         "use a::b as;",

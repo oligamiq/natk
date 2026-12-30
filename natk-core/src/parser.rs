@@ -451,7 +451,7 @@ where
                 ((((((attributes, public), is_async), name), type_parameters), parameters), result),
                 body,
             )| {
-                Item::Function(Function {
+                Function {
                     public: public.is_some(),
                     is_async: is_async.is_some(),
                     attributes,
@@ -460,11 +460,24 @@ where
                     parameters,
                     result,
                     body,
-                })
+                }
             },
         )
         .map_with(|value, e| Spanned {
             value,
+            span: e.span(),
+        });
+    let impl_decl = kw("impl")
+        .ignore_then(ident)
+        .then(
+            function
+                .clone()
+                .repeated()
+                .collect()
+                .delimited_by(sym("{"), sym("}")),
+        )
+        .map_with(|(target, methods), e| Spanned {
+            value: Item::Impl(ImplDecl { target, methods }),
             span: e.span(),
         });
     let named_payload_fields = ident
@@ -622,6 +635,11 @@ where
             span: e.span(),
         });
     function
+        .map(|f| Spanned {
+            value: Item::Function(f.value),
+            span: f.span,
+        })
+        .or(impl_decl)
         .or(enum_decl)
         .or(struct_decl)
         .or(resource)

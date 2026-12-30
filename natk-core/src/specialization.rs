@@ -3,7 +3,7 @@
 //! runtime type tags, implicit allocator, or special-case list lowering.
 use crate::*;
 use std::cell::OnceCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 const MAX_INSTANCES: usize = 256;
 const MAX_PARAMETERS: usize = 16;
@@ -23,12 +23,22 @@ struct Key<'a> {
     arguments: Vec<&'a str>,
 }
 
+pub(crate) struct AssociatedDecl<'a> {
+    pub owner: &'a str,
+    pub member: &'a str,
+    pub callable: &'a str,
+    pub public: bool,
+    pub module: usize,
+}
+
 struct Context<'a> {
     module: &'a Module<'a>,
     names: &'a [OnceCell<String>],
     keys: Vec<Key<'a>>,
     tuples: Vec<(Vec<&'a str>, Span)>,
     tuple_names: &'a [OnceCell<String>],
+    associated: &'a [AssociatedDecl<'a>],
+    active_module: usize,
 }
 type Substitutions<'a> = [(&'a str, &'a str)];
 
@@ -316,11 +326,34 @@ impl<'a> Context<'a> {
                         callee: original,
                         arguments: types,
                     } => {
-                        let Expr::Name(name) = original.value else {
-                            return Err(error(
-                                callee.span,
-                                "associated generic call requires a selected implementation",
-                            ));
+                        let name = match &original.value {
+                            Expr::Name(name) => *name,
+                            Expr::Path { namespace, name } => {
+                                let owner = substitute(namespace, env);
+                                let Some(member) = self
+                                    .associated
+                                    .iter()
+                                    .find(|m| m.owner == owner && m.member == name.value)
+                                else {
+                                    return Err(error(
+                                        callee.span,
+                                        "associated generic call requires a selected implementation",
+                                    ));
+                                };
+                                if !member.public && member.module != self.active_module {
+                                    return Err(error(
+                                        name.span,
+                                        "cannot call private associated member",
+                                    ));
+                                }
+                                member.callable
+                            }
+                            _ => {
+                                return Err(error(
+                                    callee.span,
+                                    "generic application requires a declared callable",
+                                ));
+                            }
                         };
                         for ty in types.iter_mut() {
                             self.lower_type(ty, env)?;
@@ -458,6 +491,15 @@ pub(crate) fn with_functions<R>(
     module: &Module<'_>,
     run: impl FnOnce(&Module<'_>) -> ResultT<R>,
 ) -> ResultT<R> {
+    with_associated_functions(module, &[], &HashMap::new(), run)
+}
+
+pub(crate) fn with_associated_functions<R>(
+    module: &Module<'_>,
+    associated: &[AssociatedDecl<'_>],
+    source_modules: &HashMap<&str, usize>,
+    run: impl FnOnce(&Module<'_>) -> ResultT<R>,
+) -> ResultT<R> {
     for item in &module.items {
         let generic = template_info(&item.value).is_some_and(|(_, p)| !p.is_empty());
         if generic && let Some(span) = crate::compiler::flavor::item_flavor_span(&item.value) {
@@ -521,6 +563,8 @@ pub(crate) fn with_functions<R>(
         keys: Vec::new(),
         tuples: Vec::new(),
         tuple_names: &tuple_names,
+        associated,
+        active_module: 0,
     };
     let mut concrete = Module {
         items: Vec::with_capacity(module.items.len()),
@@ -530,6 +574,10 @@ pub(crate) fn with_functions<R>(
             continue;
         }
         let mut item = item.clone();
+        ctx.active_module = match &item.value {
+            Item::Function(f) => source_modules.get(f.name.value).copied().unwrap_or(0),
+            _ => 0,
+        };
         ctx.declaration(&mut item.value, &[])?;
         concrete.items.push(item);
     }
@@ -537,7 +585,7 @@ pub(crate) fn with_functions<R>(
     while cursor < ctx.keys.len() {
         let key = ctx.keys[cursor].clone();
         let mut item = module.items[key.template].clone();
-        let (_, parameters) = template_info(&item.value)
+        let (template_name, parameters) = template_info(&item.value)
             .ok_or_else(|| error(item.span, "invalid template registry"))?;
         let env: Vec<_> = parameters
             .iter()
@@ -571,6 +619,7 @@ pub(crate) fn with_functions<R>(
             }
             _ => return Err(error(item.span, "invalid template registry")),
         }
+        ctx.active_module = source_modules.get(template_name).copied().unwrap_or(0);
         ctx.declaration(&mut item.value, &env)?;
         concrete.items.push(item);
         cursor += 1;

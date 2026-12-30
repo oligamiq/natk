@@ -361,3 +361,65 @@ fn generic_opaque_resource_parameter_and_nominal_reference_have_distinct_symbols
         Some(declaration)
     );
 }
+
+#[test]
+fn associated_generic_namespace_resolves_type_not_same_named_local_or_free_member() {
+    let source = "#[copy] struct Toolbox{marker:u64} impl Toolbox{pub fn echo<T>(x:T)->T{return x;}} fn echo<T>(x:T)->T{return x;} fn through<M>(x:u64)->u64{let M:u64=7;return M::echo<u64>(x)+M;} fn main()->u64{return Toolbox::echo<u64>(through<Toolbox>(35));}";
+    let snapshot = Snapshot::new(source);
+    assert!(
+        snapshot.diagnostics.is_empty(),
+        "{:?}",
+        snapshot.diagnostics
+    );
+    let target = source.find("struct Toolbox").unwrap() + "struct ".len();
+    let implementation = source.find("impl Toolbox").unwrap() + "impl ".len();
+    let member = source.find("pub fn echo").unwrap() + "pub fn ".len();
+    let free = source.find("} fn echo").unwrap() + "} fn ".len();
+    let member_call = source.find("Toolbox::echo").unwrap() + "Toolbox::".len();
+    let type_parameter = source.find("through<M>").unwrap() + "through<".len();
+    let generic_namespace = source.find("M::echo").unwrap();
+    for (usage, expected) in [
+        (implementation, target),
+        (member_call, member),
+        (generic_namespace, type_parameter),
+    ] {
+        assert_eq!(
+            snapshot
+                .symbol_at(usage)
+                .map(|id| snapshot.symbols[id].name.start),
+            Some(expected)
+        );
+    }
+    assert_ne!(
+        snapshot
+            .symbol_at(member_call)
+            .map(|id| snapshot.symbols[id].name.start),
+        Some(free)
+    );
+    assert!(
+        snapshot
+            .symbol_at(generic_namespace + "M::".len())
+            .is_none()
+    );
+}
+
+#[test]
+fn associated_members_are_not_unqualified_visible_symbols() {
+    let source = "#[copy] struct Toolbox{marker:u64} impl Toolbox{pub fn echo<T>(x:T)->T{return x;}} fn main()->u64{return Toolbox::echo<u64>(42);}";
+    let snapshot = Snapshot::new(source);
+    let offset = source.find("return Toolbox::").unwrap();
+    assert!(
+        !snapshot
+            .visible(source, offset)
+            .iter()
+            .any(|id| &source[snapshot.symbols[*id].name.clone()] == "echo")
+    );
+    let unknown = "impl Unknown{fn extra<T>(x:T)->T{return x;}} fn main()->u64{return 42;}";
+    let snapshot = Snapshot::new(unknown);
+    assert!(
+        !snapshot
+            .visible(unknown, unknown.find("return 42").unwrap())
+            .iter()
+            .any(|id| &unknown[snapshot.symbols[*id].name.clone()] == "extra")
+    );
+}

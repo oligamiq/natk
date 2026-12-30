@@ -219,3 +219,19 @@ fn generic_opaque_resource_declarations_preserve_type_keys_and_execution() {
     }
     assert_eq!(format(&output, 4, false).as_deref(), Some(output.as_str()));
 }
+
+#[test]
+fn concrete_impl_associated_generic_formatter_preserves_execution() {
+    use natk_core::{Value, compile, execute};
+    let source = "#[copy] struct Toolbox{marker:u64}impl Toolbox{pub fn echo<T>(x:T)->T{return x;}}fn through<M>(x:u64)->u64{return M::echo<u64>(x);}fn main()->u64{return through<Toolbox>(42);}";
+    let output = format(source, 4, false).expect("associated impl must format");
+    assert!(output.contains("impl Toolbox {"), "{output}");
+    assert!(output.contains("M::echo<u64>(x)"), "{output}");
+    for candidate in [source, output.as_str()] {
+        assert_eq!(
+            execute(&compile(candidate).unwrap(), 100_000).unwrap(),
+            Value::U64(42)
+        );
+    }
+    assert_eq!(format(&output, 4, false).as_deref(), Some(output.as_str()));
+}

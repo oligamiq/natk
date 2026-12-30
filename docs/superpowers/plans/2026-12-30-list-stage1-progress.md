@@ -91,3 +91,75 @@ Actual prior Rust PID1539027 exit0 4/4 ordinary callable oracle; prior native RE
 Fresh stock build on frozen 1,213,098-byte compiler bundle SHA256 `a42dcbae94f00434114324e4884be0560825d50444d32dafe3255c66eb971996`, previous resource Stage3 command seed SHA256 `6df22ce9ff102a4232d77cd07edd4a578578b2dafa9af85b6f15d4593e507e25`: PID1546678 exit0 112.14s, three validated byte-identical 631,451-byte compiler modules SHA256 `1474dcb10412d9b5e24ade5ab5fb1821e7083c0df3683f80afa31c1f90e1a11c`. Actual Stage3 compiles seven independent fixtures (nominal result/local, tuple, sum, two caller keys, resource owner, imported alias), all return42; Debug physical owner signatures and alias instance dedup verified. Five production Native Flavor scripts and actual source-read parity pass. Receipt `/mnt/xubuntu-extra/natk-list-stage1c-generic-callable-stock-fp-20261231/stock-fp.log`.
 
 Stage 1 core finite layout, syntax, contextual Copy construction/pattern and ordinary concrete callable gates have passed. **Stage 1 remains open for actual associated generic resolution.** Qualified path syntax and rejection are verified, not dispatch. Resolving `M::reserve<Node<T,B>>` depends on the Stage 2 declaration/impl registry, not a free-function spelling rewrite or a backend hardcode. Minimum real static impl registration and typed associated lookup are the next prerequisite; Stage 1 formally closes only after actual Rust/native associated generic dispatch, including concrete receiver substitution and privacy, passes regression and fresh stock verification. Full generic impl/receiver/privacy follows as Stage 2 proper. Ownership-bearing aggregate transfer and target-specific Outstate operations remain later stages; this is not a runnable Slab or list.
+
+### Real associated generic resolution (Stage 1 closure prerequisite)
+
+Minimum Stage 2 static impl registry admits source-backed synchronous,
+unattributed explicit generic methods on a concrete nominal declaration.
+Rust preserves an Impl AST, checks same-module owner declarations and method
+identity before flattening actual methods to unnameable internal callable
+templates, records original module provenance and resolves a qualified
+receiver through the checked concrete type substitution. Native retains the
+same impl/method source spans (module AST kind68), pending impl rows and
+exact owner/method resolver rows (kind4/kind5); this is a separate namespace,
+not free-function fallback. Actual signature callsite records identify the
+selected member's concrete signature, and entry/host root tests exclude
+associated callable flag4. Debug and Release run the same typed program;
+the method named main is not the entry. Same-spelling value local and
+global name do not alter a type parameter's receiver. Import aliases preserve
+the canonical declaration and same concrete instance. Private member calls
+are checked from the original source module, even when invoked via a generic
+function specialized by an external caller. Unknown/foreign/duplicate owner
+or member, wrong type args, generic impl owner or unsupported method attributes
+reject. Independent review strengthened symbolic signature name/arity and
+duplicate value parameter checks for unused methods, not imaginary
+placeholder instantiation. Unused template **body** semantic execution is
+still checked when concretely specialized (existing generic behavior);
+this is not complete generic-template body verification. AST structural
+fingerprints, formatter actual recompile/run and editor navigation retain
+actual associated declarations. Associated method symbols never leak into
+unqualified completion, even if the source owner is invalid.
+
+Observed RED Rust PID1555662 and Native PID1555805; missing impl source parse,
+both positive suites fail. Rust initial GREEN PID1557506 3/3. Native fixture
+scope corrected to supply only reachable valid modules for positive alias
+case (Native deliberately validates all supplied modules); final initial
+parity PID1560303 exit0 6/6. Independent module metadata/structural fingerprint
+PID1561345 exit0 2/2. Review RED PID1565196 Rust unused duplicate value
+parameter, Native unused unknown signature and LSP unqualified completion;
+review GREEN PID1566698 exit0 8/8 (both compiler routes and module oracle).
+Final tooling PID1567850 exit0 37/37 (analysis17, formatter13, LSP7). The
+tolerant Zed tree-sitter grammar keyword-category regeneration remains a
+separate tooling update; no unverified generated parser modification.
+
+Exact stock current-source compiler bundle 1,224,917 bytes SHA256
+`1c60b0135ebc7ea4ec7a25628211f77bbae6fbb7fd802640b07a67776610736f`;
+verified earlier generic callable Stage3 command seed SHA256
+`17f748f8b8d4ad949b3ea77513fcaf27aeaf4fa18ea01a1d20072e6c59830fb2`.
+PID1569179 exit0 114.84s; three newly generated validated byte-identical
+637,856-byte compilers SHA256
+`55bdd4ff478b7de3e724dbf513bda3a9a9be9d72a08e5bc67ac1654fc7619f7f`.
+Actual fresh Stage3 executes four independent fixtures in both Debug and
+Release (eight results 42); private generic helper misuse and an unused
+bad signature reject with exit1/zero output. Actual emitted Debug functions:
+four for aliased method route (one concrete instance per actual declaration)
+and five for two receiver types (no free impostor specialization). Five
+Native Flavor regression scripts, including all 341 differential runtime
+cases and real lexer reductions, plus actual source-read parity pass.
+Receipt `/mnt/xubuntu-extra/natk-list-stage1-associated-evidence/stock-fp.log`.
+
+Final broad regression PID1573630 exit0 256.02s, 25 suites238/238, no
+failed or ignored tests; includes actual full bootstrap backing signatures,
+resolver/layout/parser/lexer, nominal callable/owner/branch and CoDrive100,
+ordinary product/enum/modules/result, keyed/checked/async/production Flavor.
+Physical count fixture's test-only reference typo in prior PID1573188
+corrected before final run; stock compiler input/source was unchanged.
+Including the distinct module oracle, 240 distinct core tests plus 37 tooling.
+Format/diff checks passed. **Stage 1 bounded gate complete**, including real
+associated generic resolution (the minimum Stage 2 declaration registry
+prerequisite). It supports exact finite opaque generic resource identity, not
+physical Outstate allocation, and Copy aggregate value transport; remaining
+ownership-bearing aggregate transfer, generic impl owner/bounds, Self and
+ordinary/static/by-value methods, private product fields and typed storage
+are subsequent gates. Zed keyword highlighting remains a separate package
+update. Neither target list nor independent Slab is executable yet.

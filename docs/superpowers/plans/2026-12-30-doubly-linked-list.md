@@ -75,7 +75,7 @@ backing, stock Wasmtime/Wasm validator where target permits.
 
 ## Stage 0 — target fixture and baseline boundary (preparation)
 
-**Existing source now:** `natk-core/src/ast.rs` has Named/Frozen/Reference only,
+**Baseline source at 9654782:** `natk-core/src/ast.rs` has Named/Frozen/Reference only,
 Enum payload is optional single type, no impl item. Existing
 `natk-core/tests/owner_product.rs` covers resource/u64 products and rejects
 unknown owner accesses; public products currently require public fields.
@@ -121,16 +121,18 @@ Resolve associated generic call syntax `M::reserve<Node<T,B>>` into typed
 form after declaration resolution; backend semantics later, not a hardcoded
 list rewrite.
 
-**Current gate:** Stage 1 core finite layout and ordinary generic callable
-parity verified (see `2026-12-30-list-stage1-progress.md`). Actual associated
-generic dispatch is OPEN: its identity comes from the Stage 2 impl/declaration
-registry. Execute the minimum Stage 2 static declaration registration and
-concrete receiver/associated-generic lookup prerequisite below, then complete
-Stage 1 parity before broader Stage 2 work. Source syntax/rejection alone does
-not close Stage 1. The finite opaque generic resource gate is not actual
-Outstate allocation or ownership-bearing aggregate support.
+**Gate complete (bounded Stage 1 facilities):** real Rust/Native finite
+layout, ordinary concrete generic callable and explicit associated generic
+resolution parity, including minimum Stage 2 declaration registry prerequisite.
+See `2026-12-30-list-stage1-progress.md` for actual test names, RED/GREEN,
+fresh validated three-generation fixedpoints and limitations. The finite opaque
+generic resource gate proves a real typed indirection shape, not physical
+Outstate allocation; the aggregate transport slice is Copy. Full generic impl
+owners/bounds, ordinary method calls/receiver/field privacy and ownership-bearing
+aggregate transfer are later stages. The target source remains intentionally
+unimplemented as a whole.
 
-- [ ] RED `generic_nested_result_option_and_tuple`: parse/check
+- [x] RED `generic_nested_result_option_and_tuple`: parse/check
   `Pair<u64,bool>`, nested Option/Result and explicit tuple return; run
   fixture expecting 42 and independent lanes. `named_variant_destructure`:
   match named variant fields in reverse listing order, retain nominal field
@@ -139,14 +141,14 @@ Outstate allocation or ownership-bearing aggregate support.
   has finite projected layout; equally shaped inline direct/indirect recursive
   Node without indirection rejects. `generic_arity_unresolved_and_growth`:
   reject wrong arity, unbound type and infinite instantiation.
-- [ ] Run `cargo test -p natk-core --test generic_types --locked`,
+- [x] Run `cargo test -p natk-core --test generic_types --locked`,
   confirm failures specific to missing language facilities.
-- [ ] Implement parse, contextual resolution, shape validation, deterministic
+- [x] Implement parse, contextual resolution, shape validation, deterministic
   monomorphization and explicit lane representations. Typecheck all source
   branches, even statically eliminated ones.
-- [ ] GREEN same command plus `--test frontend --test product --test enum_product
+- [x] GREEN same command plus `--test frontend --test product --test enum_product
   --test result --test modules`; run `cargo fmt --all -- --check`.
-- [ ] Port to native equivalents, test new bootstrap suite using existing
+- [x] Port to native equivalents, test new bootstrap suite using existing
   verified helper framing/actual runtime execution; no byte-equality claim for
   new constructs until both actually produce artifacts. Commit once parity
   and prior fixtures pass.
@@ -168,7 +170,7 @@ fields are checked at original source boundary, not after mangling.
 While field/method names are resolved, `init_field(.value, value)` records
 a typed field selector (actual initialization later).
 
-- [ ] **Stage 1 closure prerequisite (minimum Stage 2 declaration registry):**
+- [x] **Stage 1 closure prerequisite (minimum Stage 2 declaration registry):**
   register real static associated functions by exact resolved nominal owner
   and member declaration, resolve a generic receiver type through its actual
   concrete substitution, select the checked generic signature, enforce source
@@ -177,6 +179,18 @@ a typed field selector (actual initialization later).
   direct/imported/parameterized receiver calls and negatives, ordinary
   regression, and fresh stock fixedpoint. Only then close Stage 1. Generic
   impl owners, receiver sugar and full field encapsulation remain Stage 2.
+
+Subsequent dependency-ordered Stage 2 slices: ordinary static associated
+declarations and exact lexical Self owner (not an extra method type argument);
+private product access checks with original source module provenance across
+specialization/inline/continuation contexts before relaxing visibility rules;
+generic impl owner concrete keys and actual verified constraints;
+typed by-value receiver desugaring evaluated once; source-backed typed field
+selectors. Each slice needs Rust/Native actual semantics, not free-function
+name substitution. Do not infer permission from a mangled name or treat an
+unknown module as the declaring module. Memory type contracts and any pending
+Memory-bound semantics remain explicit prerequisites for the target, not
+silently erased bounds.
 
 - [ ] RED `private_product_import_methods` uses separate `SourceModule` and
   public method with private field; main must receive updated object and

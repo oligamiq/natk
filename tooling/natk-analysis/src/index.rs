@@ -42,6 +42,7 @@ pub struct Snapshot {
     pub partial: bool,
     pub coverage: Option<EditorCheckCoverage>,
     pub(crate) shorthand_bindings: HashSet<usize>,
+    associated_symbols: HashSet<usize>,
 }
 fn range(s: Span) -> Range<usize> {
     s.start..s.end
@@ -129,9 +130,10 @@ impl Snapshot {
             .symbols
             .iter()
             .enumerate()
-            .filter(|(_, s)| {
+            .filter(|(i, s)| {
                 s.kind != SymbolKind::Field
                     && s.kind != SymbolKind::Variant
+                    && !self.associated_symbols.contains(i)
                     && s.scope.start <= offset
                     && offset <= s.scope.end
                     && s.visible_from <= offset
@@ -218,6 +220,7 @@ struct Index<'a> {
     globals: HashMap<&'a str, usize>,
     type_parameters: HashMap<&'a str, usize>,
     members: HashMap<(usize, &'a str), usize>,
+    associated: HashMap<(usize, &'a str), usize>,
     parent: Option<usize>,
 }
 impl<'a> Index<'a> {
@@ -231,6 +234,7 @@ impl<'a> Index<'a> {
             globals: HashMap::new(),
             type_parameters: HashMap::new(),
             members: HashMap::new(),
+            associated: HashMap::new(),
             parent: None,
         };
         for item in &module.items {
@@ -284,6 +288,25 @@ impl<'a> Index<'a> {
         }
         for item in &module.items {
             match &item.value {
+                Item::Impl(block) => {
+                    let parent = this.globals.get(block.target.value).copied();
+                    for method in &block.methods {
+                        let f = &method.value;
+                        this.parent = parent;
+                        let id = this.add(
+                            &f.name,
+                            method.span,
+                            SymbolKind::Function,
+                            Some(method.span.start..f.body.span.start),
+                            0,
+                            f.public,
+                        );
+                        this.snapshot.associated_symbols.insert(id);
+                        if let Some(parent) = parent {
+                            this.associated.insert((parent, f.name.value), id);
+                        }
+                    }
+                }
                 Item::Struct(s) => {
                     let parent = this.globals.get(s.name.value).copied();
                     for f in &s.fields {
@@ -336,29 +359,18 @@ impl<'a> Index<'a> {
         this.parent = None;
         for item in &module.items {
             match &item.value {
+                Item::Impl(block) => {
+                    let parent = this.global_ref(block.target.value, block.target.span);
+                    for method in &block.methods {
+                        let f = &method.value;
+                        this.parent = parent
+                            .and_then(|owner| this.associated.get(&(owner, f.name.value)).copied());
+                        this.function_contents(f, method.span);
+                    }
+                }
                 Item::Function(f) => {
                     this.parent = this.globals.get(f.name.value).copied();
-                    this.begin_type_parameters(&f.type_parameters, item.span);
-                    for p in &f.parameters {
-                        this.ty(&p.value.ty)
-                    }
-                    if let Some(t) = &f.result {
-                        this.ty(t)
-                    }
-                    this.push(range(f.body.span));
-                    for p in &f.parameters {
-                        this.local(
-                            &p.value.name,
-                            p.span,
-                            SymbolKind::Parameter,
-                            Some(range(p.value.ty.span)),
-                            f.body.span.start,
-                        );
-                    }
-                    this.block_contents(&f.body.value);
-                    this.pop();
-                    this.end_type_parameters();
-                    this.parent = None;
+                    this.function_contents(f, item.span);
                 }
                 Item::Host(f) => {
                     for p in &f.parameters {
@@ -402,6 +414,29 @@ impl<'a> Index<'a> {
             }
         }
         this
+    }
+    fn function_contents(&mut self, f: &Function<'a>, extent: Span) {
+        self.begin_type_parameters(&f.type_parameters, extent);
+        for p in &f.parameters {
+            self.ty(&p.value.ty);
+        }
+        if let Some(t) = &f.result {
+            self.ty(t);
+        }
+        self.push(range(f.body.span));
+        for p in &f.parameters {
+            self.local(
+                &p.value.name,
+                p.span,
+                SymbolKind::Parameter,
+                Some(range(p.value.ty.span)),
+                f.body.span.start,
+            );
+        }
+        self.block_contents(&f.body.value);
+        self.pop();
+        self.end_type_parameters();
+        self.parent = None;
     }
     fn add(
         &mut self,
@@ -767,7 +802,23 @@ impl<'a> Index<'a> {
                 }
             }
             Expr::GenericApply { callee, arguments } => {
-                self.expr(callee);
+                if let Expr::Path { namespace, name } = &callee.value {
+                    let ns: Span = (callee.span.start..callee.span.start + namespace.len()).into();
+                    if self.type_parameters.contains_key(namespace) {
+                        // Concrete associated implementation is not known at
+                        // this source template; only index the actual type param.
+                        self.type_ref(namespace, ns);
+                    } else if let Some(owner) = self.global_ref(namespace, ns)
+                        && let Some(&id) = self.associated.get(&(owner, name.value))
+                    {
+                        self.snapshot.references.push(Reference {
+                            span: range(name.span),
+                            symbol: id,
+                        });
+                    }
+                } else {
+                    self.expr(callee);
+                }
                 for ty in arguments {
                     self.ty(ty);
                 }

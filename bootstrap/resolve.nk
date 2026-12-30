@@ -8,6 +8,8 @@
 // 2/3=path span, 4/5=source span; declaration records (kind=2) use field1=
 // module ID, 2/3=name span, 4/5=item span, 6=item kind, 7=flags, 8=self;
 // aliases (kind=3) use owner, alias span, target path span, field8=target ID.
+// Pending impl (kind4) retains source block; associated method (kind5)
+// carries actual owner declaration symbol in field8, never a free binding.
 // Symbol/module IDs are stable record indices in deterministic bundle order.
 // Diagnostic codes: 1 framing/UTF8, 2 syntax/module statement, 3 duplicate
 // module, 4 unknown module/canonical path, 5 missing symbol, 6 private symbol,
@@ -32,6 +34,7 @@ use bootstrap::parser::symbol;
 use bootstrap::syntax::SyntaxNode;
 use bootstrap::syntax::Parsed;
 use bootstrap::module_parser::item;
+use bootstrap::module_parser::associated_method;
 
 #[copy]
 pub struct Resolution{pub code:u64,pub start:u64,pub end:u64,pub value:u64}
@@ -167,7 +170,10 @@ fn scan_source(s:&Input,t:&mut Block,id:u64,st:u64,en:u64)->Resolution{
             Parsed::Ok(n)=>{
                 if n.end<=p||n.end>en||((n.aux&8)!=0&&n.kind!=60&&n.kind!=65&&n.kind!=64&&n.kind!=62){return err(2,p,n.end);}
                 if n.kind==66&&id!=0{return err(2,n.start,n.end);}
-                if n.kind!=66&&n.kind!=61{
+                if n.kind==68{
+                    if !add(&mut t,4,id,n.name_start,n.name_end,n.start,n.end,68,0,missing()){return err(8,n.start,n.end);}
+                }
+                if n.kind!=66&&n.kind!=61&&n.kind!=68{
                     if reserved(&s,n.name_start,n.name_end)||binding(&s,&t,id,n.name_start,n.name_end,false)!=missing(){return err(7,n.name_start,n.name_end);}
                     let self:u64=record_count(&t);
                     if !add(&mut t,2,id,n.name_start,n.name_end,n.start,n.end,n.kind,n.aux,self){return err(8,n.start,n.end);}
@@ -208,6 +214,48 @@ fn resolve_alias(s:&Input,t:&mut Block,id:u64)->Resolution{
     if (record_field(&t,target,7)&1)==0{return err(6,name.start,name.end);}
     if !update(&mut t,id,target){return err(8,a,b);}
     return ok(target);
+}
+pub fn find_associated(s:&Input,t:&Block,caller:u64,owner:u64,a:u64,b:u64)->u64{
+    if record_field(&t,owner,0)!=2{return missing();}
+    let mut i:u64=0;
+    while i<record_count(&t){
+        if record_field(&t,i,0)==5&&record_field(&t,i,8)==owner&&same(&s,a,b,record_field(&t,i,2),record_field(&t,i,3)){
+            if record_field(&t,i,1)!=caller&&(record_field(&t,i,7)&1)==0{return missing();}
+            return i;
+        }
+        i=i+1;
+    }
+    return missing();
+}
+fn register_impl(s:&Input,t:&mut Block,id:u64)->Resolution{
+    let module:u64=record_field(&t,id,1);let a:u64=record_field(&t,id,2);let b:u64=record_field(&t,id,3);
+    let owner:u64=lookup_own(&s,&t,module,a,b);
+    if owner==missing(){return err(5,a,b);}
+    let kind:u64=record_field(&t,owner,6);
+    if (kind!=62&&kind!=64&&kind!=65)||(record_field(&t,owner,7)&8)!=0{return err(7,a,b);}
+    let st:u64=record_field(&t,id,4);let en:u64=record_field(&t,id,5);
+    match item(&s,st,en){
+        Parsed::Ok(n)=>{
+            if n.kind!=68{return err(2,st,en);}
+            let mut pos:u64=n.body_start;let mut count:u64=0;
+            while count<n.count{
+                match associated_method(&s,pos,n.body_end){
+                    Parsed::Ok(m)=>{
+                        // Bounded first static impl: generic, synchronous,
+                        // unattributed members only; all declarations checked.
+                        let first:Token=next(&s,m.start);
+                        if (m.aux&8)==0||(m.aux&2)!=0||symbol(&s,first)==35{return err(2,m.start,m.name_end);}
+                        if find_associated(&s,&t,module,owner,m.name_start,m.name_end)!=missing(){return err(7,m.name_start,m.name_end);}
+                        if !add(&mut t,5,module,m.name_start,m.name_end,m.start,m.end,60,m.aux,owner){return err(8,m.start,m.end);}
+                        pos=m.end;count=count+1;
+                    },
+                    Parsed::Err(e)=>{return err(2,e.start,e.end);},
+                }
+            }
+            return ok(owner);
+        },
+        Parsed::Err(e)=>{return err(2,e.start,e.end);},
+    }
 }
 pub fn build(s:&Input,t:&mut Block)->Resolution{
     let len:u64=input_length(&s);
@@ -250,6 +298,14 @@ pub fn build(s:&Input,t:&mut Block)->Resolution{
         if record_field(&t,i,0)==3{
             let r:Resolution=resolve_alias(&s,&mut t,i);
             if r.code!=0{return r;}
+        }
+        i=i+1;
+    }
+    let prior_count:u64=record_count(&t);i=0;
+    while i<prior_count{
+        if record_field(&t,i,0)==4{
+            let registered:Resolution=register_impl(&s,&mut t,i);
+            if registered.code!=0{return registered;}
         }
         i=i+1;
     }

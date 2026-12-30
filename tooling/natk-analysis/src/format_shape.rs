@@ -168,10 +168,16 @@ impl Visit for Type<'_> {
         }
     }
 }
+impl Visit for ImplDecl<'_> {
+    fn visit(&mut self, ctx: &mut Context<'_, '_>) -> Result<()> {
+        visit_fields!(self.target, self.methods; ctx)
+    }
+}
 impl Visit for Item<'_> {
     fn visit(&mut self, ctx: &mut Context<'_, '_>) -> Result<()> {
         match self {
             Item::Function(v) => v.visit(ctx),
+            Item::Impl(v) => v.visit(ctx),
             Item::Use(v) => v.visit(ctx),
             Item::Resource(v) => v.visit(ctx),
             Item::Host(v) => v.visit(ctx),

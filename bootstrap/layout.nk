@@ -89,6 +89,15 @@ pub fn type_for_symbol(b:&Block,symbol:u64)->u64{
     }
     return 0;
 }
+// Only an actual concrete source declaration is an owner in the bounded
+// static impl registry. Primitive, tuple, anonymous and applied types are
+// not reinterpreted as same-shaped owners.
+pub fn type_declaration_symbol(b:&Block,ty:u64)->u64{
+    if type_kind(&b,ty)<2||(cell(&b,ty,7)&(16|32|256))!=0{return missing();}
+    let symbol:u64=cell(&b,ty,4);
+    if symbol==0{return missing();}
+    return symbol-1;
+}
 pub fn type_lookup(s:&Input,b:&Block,scope:u64,start:u64,end:u64)->u64{
     if word(&s,start,end,"u64"){return 1;}
     if word(&s,start,end,"bool"){return 2;}
@@ -914,7 +923,7 @@ pub fn collect_resolved_layouts(s:&Input,symbols:&Block,b:&mut Block)->LayoutRes
     if e.code!=0{return e;}
     {
         i=0;while i<count{
-            if symbol_field(&symbols,i,0)==2&&symbol_field(&symbols,i,6)==60{
+            if (symbol_field(&symbols,i,0)==2||symbol_field(&symbols,i,0)==5)&&symbol_field(&symbols,i,6)==60{
                 match item(&s,symbol_field(&symbols,i,4),symbol_field(&symbols,i,5)){
                     Parsed::Ok(n)=>{let r:LayoutResult=discover_function_types(&s,&mut b,symbol_field(&symbols,i,1),n);if r.code!=0{return r;}},
                     Parsed::Err(e)=>{return bad(1,e.start,e.end);},
