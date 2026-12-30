@@ -961,12 +961,12 @@ fn emit_expr_raw(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut B
                     if r.code!=0{return false;}
                 }else if local_live(&locals,row)!=1{return false;}
                 let index:u64=local_index(&locals,row);
-                return index!=missing()&&local_get(&mut out,index+ordinal);
+                return index!=missing()&&local_get(&mut out,index+ordinal)&&(member_type(&layout,m)!=2||byte(&mut out,167));
             }
             if type_noncopy(&layout,a.value){return false;}
             if !emit_span_inflight(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n.left_start,n.left_end,a.value,policy,inflight){return false;}
             let idx:u64=fresh(&layout,&mut decls,base,start,a.value);
-            return idx!=missing()&&store(&layout,&mut out,idx,a.value)&&local_get(&mut out,idx+ordinal);
+            return idx!=missing()&&store(&layout,&mut out,idx,a.value)&&local_get(&mut out,idx+ordinal)&&(member_type(&layout,m)!=2||byte(&mut out,167));
         }
         if type_kind(&layout,a.value)==4&&type_noncopy(&layout,a.value){
             if row==missing()||local_live(&locals,row)!=1{return false;}
@@ -987,7 +987,7 @@ fn emit_expr_raw(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut B
             match expression(&s,token_span(colon).end,1,n.right_end){
                 Parse::Ok(a)=>{
                     let field_ty:u64=member_type(&layout,m);
-                    if !emit_expr_inflight(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,a,field_ty,policy,pending_owner)||!local_set(&mut out,idx+ordinal){return false;}
+                    if !emit_expr_inflight(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,a,field_ty,policy,pending_owner)||(field_ty==2&&!byte(&mut out,173))||!local_set(&mut out,idx+ordinal){return false;}
                     if type_noncopy(&layout,field_ty){pending_owner=true;}
                     let sep:Token=next(&s,a.end);at=token_span(sep).end;
                 },

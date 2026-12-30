@@ -28,6 +28,8 @@ use bootstrap::layout::member_count;
 use bootstrap::layout::member_lookup;
 use bootstrap::layout::member_at;
 use bootstrap::layout::member_type;
+use bootstrap::layout::generic_template;
+use bootstrap::layout::generic_constructor_matches;
 use bootstrap::layout::member_ordinal;
 use bootstrap::layout::try_success;
 use bootstrap::layout::try_residual;
@@ -243,7 +245,7 @@ pub fn known(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&Block,own
     let sc:u64=scope(&sigs,owner);
     if n.kind==13{
         let ty:u64=type_lookup(&s,&layout,sc,n.left_start,n.left_end);
-        if type_kind(&layout,ty)!=3{return bad(2,n.start,n.end);}
+        if type_kind(&layout,ty)!=3{if generic_template(&layout,&s,sc,n.left_start,n.left_end)!=0{return good(0);}return bad(2,n.start,n.end);}
         return good(ty);
     }
     if n.kind==5{
@@ -413,6 +415,7 @@ pub fn typed(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&Block,own
     }
     let sc:u64=scope(&sigs,owner);
     if n.kind==13{
+        if type_kind(&layout,ty)!=3||(k.value==0&&!generic_constructor_matches(&s,&layout,sc,n.left_start,n.left_end,ty)){return bad(5,n.start,n.end);}
         let total:u64=member_count(&layout,ty);
         if total!=n.arity{return bad(6,n.start,n.end);}
         let mut seen:u64=0;let mut at:u64=n.right_start;let mut i:u64=0;

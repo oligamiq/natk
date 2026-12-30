@@ -395,6 +395,10 @@ impl<'a, 'src: 'a> Resolver<'a, 'src> {
                 }
             }
             Type::Applied { name, arguments } => {
+                if self.type_parameters.borrow().contains(name.value) {
+                    self.unresolved(name.span, name.value);
+                    return;
+                }
                 if let Some(resolved) = self.lookup(name.value, Kind::Type) {
                     name.value = resolved;
                 } else {

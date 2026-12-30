@@ -140,3 +140,22 @@ fn native_generic_alias_and_multiple_scalar_arguments_use_concrete_keys() {
     let art = natk_core::load_bootstrap_artifact(p.expect("actual publication")).unwrap();
     assert_eq!(natk_core::execute(&art, 100_000).unwrap(), Value::U64(42));
 }
+
+#[test]
+fn native_compiler_mixed_scalar_product_bool_field_is_typed() {
+    let source = "#[copy] struct Record{number:u64,flag:bool} fn create()->Record{Record{flag:true,number:42}} fn main()->u64{let mut r:Record=create();if !r.flag{return 0;}r.flag=false;if r.flag{return 1;}return r.number;}";
+    let artifact = native::compile(source, &[]);
+    natk_core::verify_memoryless(artifact.wasm()).unwrap();
+    assert_eq!(
+        natk_core::execute(&artifact, 100_000).unwrap(),
+        Value::U64(42)
+    );
+    for invalid in [
+        "#[copy] struct R{flag:bool} fn main()->u64{let r:R=R{flag:1};return 0;}",
+        "#[copy] struct R{flag:bool} fn main()->u64{let mut r:R=R{flag:true};r.flag=2;return 0;}",
+    ] {
+        let (status, publication) = native::run(invalid, &[]);
+        assert_ne!(status, Value::U64(0), "{invalid}");
+        assert!(publication.is_none());
+    }
+}

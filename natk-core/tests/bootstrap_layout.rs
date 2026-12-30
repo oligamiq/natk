@@ -149,7 +149,7 @@ fn nominal_layout_matches_stage0_types() {
 fn invalid_layouts_rejected() {
     for src in [
         "struct P {x:u64}",
-        "#[copy] struct P {x:bool}",
+        "#[copy] struct P {x:str16}",
         "#[copy] struct P {x:u64,x:u64}",
         "#[copy] struct P {}",
         "#[copy] pub struct P {x:u64}",

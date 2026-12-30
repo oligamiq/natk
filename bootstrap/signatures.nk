@@ -37,6 +37,7 @@ use bootstrap::resolve::record_count as symbol_count;
 use bootstrap::resolve::record_field as symbol_field;
 use bootstrap::resolve::lookup;
 use bootstrap::layout::type_lookup;
+use bootstrap::layout::applied_type;
 use bootstrap::layout::type_kind;
 use bootstrap::layout::type_noncopy;
 use bootstrap::layout::has_owned_product;
@@ -334,7 +335,8 @@ fn ty_at(s:&Input,types:&Block,scope:u64,at:u64,limit:u64,reference:bool,templat
                     Parsed::Ok(child)=>{if child.kind!=20{return ParsedType{code:2,ty:0,mode:0,end:n.end};}ns=child.name_start;ne=child.name_end;},
                     Parsed::Err(e)=>{return ParsedType{code:1,ty:0,mode:0,end:e.end};},
                 }
-            }else if n.kind!=20{return ParsedType{code:2,ty:0,mode:0,end:n.end};}
+            }else if n.kind==23{if bound_type(&s,template_end,args,n.name_start,n.name_end)!=0{return ParsedType{code:2,ty:0,mode:0,end:n.end};}let concrete:u64=applied_type(&s,&types,scope,n);if concrete==0{return ParsedType{code:2,ty:0,mode:0,end:n.end};}return ParsedType{code:0,ty:concrete,mode:0,end:n.end};}
+            else if n.kind!=20{return ParsedType{code:2,ty:0,mode:0,end:n.end};}
             let mut ty:u64=bound_type(&s,template_end,args,ns,ne);
             if ty==0{ty=type_lookup(&s,&types,scope,ns,ne);}
             if ty==0||ty==3||(mode!=0&&!type_noncopy(&types,ty)){return ParsedType{code:2,ty:0,mode:mode,end:n.end};}

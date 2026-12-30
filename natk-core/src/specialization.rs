@@ -1,5 +1,5 @@
-//! Stage 1 concrete generic function instances. Borrow original lexemes and
-//! intern only the generated canonical function names. No source re-parsing,
+//! Stage 1 concrete generic function and nominal instances. Borrow original lexemes and
+//! intern only the generated canonical instance names. No source re-parsing,
 //! runtime type tags, implicit allocator, or special-case list lowering.
 use crate::*;
 use std::cell::OnceCell;
@@ -27,6 +27,7 @@ struct Context<'a> {
     module: &'a Module<'a>,
     names: &'a [OnceCell<String>],
     keys: Vec<Key<'a>>,
+    result: Option<&'a str>,
 }
 type Substitutions<'a> = [(&'a str, &'a str)];
 
@@ -35,21 +36,30 @@ fn substitute<'a>(name: &'a str, env: &Substitutions<'a>) -> &'a str {
         .find_map(|(n, t)| (*n == name).then_some(*t))
         .unwrap_or(name)
 }
-fn type_substitution<'a>(ty: &mut Spanned<Type<'a>>, env: &Substitutions<'a>) {
-    match &mut ty.value {
-        Type::Named(n) => *n = substitute(n, env),
-        Type::Applied { arguments, .. } | Type::Tuple(arguments) => {
-            for a in arguments {
-                type_substitution(a, env);
-            }
-        }
-        Type::Frozen(t) | Type::Reference { inner: t, .. } => type_substitution(t, env),
+fn named_type<'a>(ty: &Spanned<Type<'a>>) -> Option<&'a str> {
+    if let Type::Named(n) = ty.value {
+        Some(n)
+    } else {
+        None
+    }
+}
+fn template_info<'m, 'a>(item: &'m Item<'a>) -> Option<(&'a str, &'m [Spanned<&'a str>])> {
+    match item {
+        Item::Function(f) => Some((f.name.value, &f.type_parameters)),
+        Item::Struct(st) => Some((st.name.value, &st.type_parameters)),
+        Item::Enum(e) => Some((e.name.value, &e.type_parameters)),
+        _ => None,
     }
 }
 
 impl<'a> Context<'a> {
-    fn template(&self, name: &str) -> Option<usize> {
-        self.module.items.iter().position(|item|matches!(&item.value,Item::Function(f) if f.name.value==name&&!f.type_parameters.is_empty()))
+    fn template(&self, name: &str, nominal: bool) -> Option<usize> {
+        self.module.items.iter().position(|item| match &item.value {
+            Item::Function(f) if !nominal => f.name.value == name && !f.type_parameters.is_empty(),
+            Item::Struct(st) if nominal => st.name.value == name && !st.type_parameters.is_empty(),
+            Item::Enum(e) if nominal => e.name.value == name && !e.type_parameters.is_empty(),
+            _ => false,
+        })
     }
     fn known_concrete_type(&self, name: &str) -> bool {
         matches!(name, "u64" | "bool" | "str16")
@@ -59,20 +69,62 @@ impl<'a> Context<'a> {
                 Item::Enum(e) => e.name.value == name && e.type_parameters.is_empty(),
                 _ => false,
             })
+            || self.keys.iter().enumerate().any(|(i, k)| {
+                matches!(
+                    self.module.items[k.template].value,
+                    Item::Struct(_) | Item::Enum(_)
+                ) && self.names[i].get().is_some_and(|n| n == name)
+            })
     }
-    fn instance(&mut self, name: &str, args: &[Spanned<Type<'a>>], span: Span) -> ResultT<&'a str> {
-        let Some(template) = self.template(name) else {
-            return Err(error(span, format!("unknown generic function {name}")));
+    fn lower_type(&mut self, ty: &mut Spanned<Type<'a>>, env: &Substitutions<'a>) -> ResultT<()> {
+        match &mut ty.value {
+            Type::Named(n) => *n = substitute(n, env),
+            Type::Applied { name, arguments } => {
+                if env.iter().any(|(parameter, _)| *parameter == name.value) {
+                    return Err(error(
+                        name.span,
+                        "type parameter is not a generic type constructor",
+                    ));
+                }
+                for a in arguments.iter_mut() {
+                    self.lower_type(a, env)?;
+                }
+                let concrete = self.instance(name.value, arguments, ty.span, true)?;
+                ty.value = Type::Named(concrete);
+            }
+            Type::Tuple(items) => {
+                for a in items {
+                    self.lower_type(a, env)?;
+                }
+            }
+            Type::Frozen(inner) | Type::Reference { inner, .. } => self.lower_type(inner, env)?,
+        }
+        Ok(())
+    }
+    fn instance(
+        &mut self,
+        name: &str,
+        args: &[Spanned<Type<'a>>],
+        span: Span,
+        nominal: bool,
+    ) -> ResultT<&'a str> {
+        let Some(template) = self.template(name, nominal) else {
+            return Err(error(
+                span,
+                format!(
+                    "unknown generic {} {name}",
+                    if nominal { "type" } else { "function" }
+                ),
+            ));
         };
-        let Item::Function(f) = &self.module.items[template].value else {
-            unreachable!("template index invariant")
-        };
-        if f.type_parameters.len() != args.len() {
+        let (name, params) = template_info(&self.module.items[template].value)
+            .ok_or_else(|| error(span, "invalid template registry"))?;
+        if params.len() != args.len() {
             return Err(error(
                 span,
                 format!(
                     "generic arity {} expected, found {}",
-                    f.type_parameters.len(),
+                    params.len(),
                     args.len()
                 ),
             ));
@@ -82,7 +134,7 @@ impl<'a> Context<'a> {
             let Type::Named(ty) = a.value else {
                 return Err(error(
                     a.span,
-                    "generic function instance currently requires a concrete named type",
+                    "generic instance currently requires concrete named type",
                 ));
             };
             if !self.known_concrete_type(ty) {
@@ -103,21 +155,89 @@ impl<'a> Context<'a> {
             self.keys.push(key);
             self.keys.len() - 1
         };
-        // The prefix cannot be written as a source identifier. The registry
-        // index is deterministic (source traversal order) and collision-free.
         let names = self.names;
         Ok(names[id]
-            .get_or_init(|| format!("$generic:{id}:{}", f.name.value))
+            .get_or_init(|| format!("$generic:{id}:{name}"))
             .as_str())
+    }
+    // A contextual nominal constructor resolves only to its declaration's
+    // exact concrete instance, never to a structurally equivalent type.
+    fn expr_expected(
+        &mut self,
+        e: &mut Spanned<Expr<'a>>,
+        env: &Substitutions<'a>,
+        expected: Option<&'a str>,
+    ) -> ResultT<()> {
+        match &mut e.value {
+            Expr::StructLiteral { name, .. } if self.template(name.value, true).is_some() => {
+                let Some(target) = expected else {
+                    return Err(error(
+                        name.span,
+                        "generic nominal constructor needs concrete context",
+                    ));
+                };
+                let matching=self.keys.iter().enumerate().any(|(i,k)|{
+                    matches!(&self.module.items[k.template].value,Item::Struct(st) if st.name.value==name.value)
+                    && self.names[i].get().is_some_and(|n|n==target)
+                });
+                if !matching {
+                    return Err(error(
+                        name.span,
+                        "generic constructor does not match concrete context",
+                    ));
+                }
+                name.value = target;
+            }
+            Expr::Group(inner) => return self.expr_expected(inner, env, expected),
+            _ => {}
+        }
+        self.expr(e, env)
     }
     fn function(&mut self, f: &mut Function<'a>, env: &Substitutions<'a>) -> ResultT<()> {
         for p in &mut f.parameters {
-            type_substitution(&mut p.value.ty, env);
+            self.lower_type(&mut p.value.ty, env)?;
         }
         if let Some(ty) = &mut f.result {
-            type_substitution(ty, env);
+            self.lower_type(ty, env)?;
         }
-        self.block(&mut f.body.value, env)
+        let previous = self.result;
+        self.result = f.result.as_ref().and_then(named_type);
+        for stmt in &mut f.body.value.statements {
+            self.stmt(&mut stmt.value, env)?;
+        }
+        if let Some(tail) = &mut f.body.value.tail {
+            self.expr_expected(tail, env, self.result)?;
+        }
+        self.result = previous;
+        Ok(())
+    }
+    fn declaration(&mut self, item: &mut Item<'a>, env: &Substitutions<'a>) -> ResultT<()> {
+        match item {
+            Item::Function(f) => self.function(f, env)?,
+            Item::Struct(st) => {
+                for f in &mut st.fields {
+                    self.lower_type(&mut f.value.ty, env)?;
+                }
+            }
+            Item::Enum(e) => {
+                for v in &mut e.variants {
+                    if let Some(ty) = &mut v.value.payload {
+                        self.lower_type(ty, env)?;
+                    }
+                }
+            }
+            Item::Host(h) => {
+                for p in &mut h.parameters {
+                    self.lower_type(&mut p.value.ty, env)?;
+                }
+                if let Some(ty) = &mut h.result {
+                    self.lower_type(ty, env)?;
+                }
+            }
+            Item::Statement(st) => self.stmt(st, env)?,
+            _ => {}
+        }
+        Ok(())
     }
     fn block(&mut self, b: &mut Block<'a>, env: &Substitutions<'a>) -> ResultT<()> {
         for s in &mut b.statements {
@@ -133,15 +253,16 @@ impl<'a> Context<'a> {
             Statement::Attributed { statement, .. } => self.stmt(&mut statement.value, env)?,
             Statement::Let { ty, value, .. } => {
                 if let Some(ty) = ty {
-                    type_substitution(ty, env);
+                    self.lower_type(ty, env)?;
                 }
-                self.expr(value, env)?;
+                self.expr_expected(value, env, ty.as_ref().and_then(named_type))?;
             }
             Statement::Assign { target, value } => {
                 self.expr(target, env)?;
                 self.expr(value, env)?;
             }
-            Statement::Expr(e) | Statement::Return(Some(e)) => self.expr(e, env)?,
+            Statement::Expr(e) => self.expr(e, env)?,
+            Statement::Return(Some(e)) => self.expr_expected(e, env, self.result)?,
             Statement::While { condition, body } => {
                 self.expr(condition, env)?;
                 self.block(&mut body.value, env)?;
@@ -183,12 +304,12 @@ impl<'a> Context<'a> {
                             ));
                         };
                         for ty in types.iter_mut() {
-                            type_substitution(ty, env);
+                            self.lower_type(ty, env)?;
                         }
-                        let concrete = self.instance(name, types, callee.span)?;
+                        let concrete = self.instance(name, types, callee.span, false)?;
                         callee.value = Expr::Name(concrete);
                     }
-                    Expr::Name(name) if self.template(name).is_some() => {
+                    Expr::Name(name) if self.template(name, false).is_some() => {
                         return Err(error(
                             callee.span,
                             "generic function requires explicit type arguments",
@@ -252,20 +373,37 @@ pub(crate) fn with_functions<R>(
     let has_templates = module
         .items
         .iter()
-        .any(|item| matches!(&item.value,Item::Function(f) if !f.type_parameters.is_empty()));
+        .any(|i| template_info(&i.value).is_some_and(|(_, p)| !p.is_empty()));
     if !has_templates {
         return run(module);
     }
+    // The no-import path must not let removing templates hide duplicate
+    // declarations that would be rejected by ordinary module resolution.
+    let mut declarations = HashSet::new();
     for item in &module.items {
-        if let Item::Function(f) = &item.value {
-            if !f.type_parameters.is_empty() && f.name.value == "main" {
-                return Err(error(f.name.span, "main cannot be generic"));
+        let name = match &item.value {
+            Item::Function(f) => Some(f.name.value),
+            Item::Struct(st) => Some(st.name.value),
+            Item::Enum(e) => Some(e.name.value),
+            Item::Resource(r) => Some(r.name.value),
+            Item::Host(h) => Some(h.name.value),
+            _ => None,
+        };
+        if let Some(name) = name {
+            if matches!(name, "u64" | "bool" | "str16") || !declarations.insert(name) {
+                return Err(error(item.span, "duplicate/reserved module-level name"));
             }
-            if f.type_parameters.len() > MAX_PARAMETERS {
-                return Err(error(f.name.span, "generic parameter budget exceeded"));
+        }
+        if let Some((name, parameters)) = template_info(&item.value) {
+            if !parameters.is_empty() && matches!(&item.value, Item::Function(_)) && name == "main"
+            {
+                return Err(error(item.span, "main cannot be generic"));
+            }
+            if parameters.len() > MAX_PARAMETERS {
+                return Err(error(item.span, "generic parameter budget exceeded"));
             }
             let mut params = HashSet::new();
-            for parameter in &f.type_parameters {
+            for parameter in parameters {
                 if !params.insert(parameter.value) {
                     return Err(error(parameter.span, "duplicate generic parameter"));
                 }
@@ -283,39 +421,50 @@ pub(crate) fn with_functions<R>(
         module,
         names: &names,
         keys: Vec::new(),
+        result: None,
     };
     let mut concrete = Module {
         items: Vec::with_capacity(module.items.len()),
     };
     for item in &module.items {
-        if matches!(&item.value,Item::Function(f) if !f.type_parameters.is_empty()) {
+        if template_info(&item.value).is_some_and(|(_, p)| !p.is_empty()) {
             continue;
         }
         let mut item = item.clone();
-        if let Item::Function(f) = &mut item.value {
-            ctx.function(f, &[])?;
-        }
+        ctx.declaration(&mut item.value, &[])?;
         concrete.items.push(item);
     }
     let mut cursor = 0;
     while cursor < ctx.keys.len() {
         let key = ctx.keys[cursor].clone();
         let mut item = module.items[key.template].clone();
-        let Item::Function(f) = &mut item.value else {
-            unreachable!("template index invariant")
-        };
-        let env: Vec<_> = f
-            .type_parameters
+        let (_, parameters) = template_info(&item.value)
+            .ok_or_else(|| error(item.span, "invalid template registry"))?;
+        let env: Vec<_> = parameters
             .iter()
             .zip(key.arguments)
             .map(|(p, t)| (p.value, t))
             .collect();
-        f.name.value = names[cursor]
+        let name = names[cursor]
             .get()
-            .expect("instantiation has an interned name")
+            .ok_or_else(|| error(item.span, "missing instance name"))?
             .as_str();
-        f.type_parameters.clear();
-        ctx.function(f, &env)?;
+        match &mut item.value {
+            Item::Function(f) => {
+                f.name.value = name;
+                f.type_parameters.clear();
+            }
+            Item::Struct(st) => {
+                st.name.value = name;
+                st.type_parameters.clear();
+            }
+            Item::Enum(e) => {
+                e.name.value = name;
+                e.type_parameters.clear();
+            }
+            _ => return Err(error(item.span, "invalid template registry")),
+        }
+        ctx.declaration(&mut item.value, &env)?;
         concrete.items.push(item);
         cursor += 1;
     }

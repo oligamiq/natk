@@ -51,3 +51,25 @@ fn product_result_crosses_actual_entry_abi_in_declaration_order() {
     };
     assert_eq!(&fields[..len as usize], &[4, 9]);
 }
+
+#[test]
+fn mixed_scalar_product_preserves_bool_typing_and_field_order() {
+    let source = "#[copy] struct Record{number:u64,flag:bool} fn create()->Record{Record{flag:true,number:42}} fn main()->u64{let mut r:Record=create();if !r.flag{return 0;}r.flag=false;if r.flag{return 1;}return r.number;}";
+    let art = compile(source).unwrap();
+    verify_memoryless(art.wasm()).unwrap();
+    assert_eq!(execute(&art, 10000).unwrap(), Value::U64(42));
+    let result = compile(
+        "#[copy] struct Pair{flag:bool,number:u64} fn main()->Pair{Pair{number:42,flag:true}}",
+    )
+    .unwrap();
+    let Value::Product { fields, len } = execute(&result, 10000).unwrap() else {
+        panic!("product result")
+    };
+    assert_eq!(&fields[..len as usize], &[1, 42]);
+    for invalid in [
+        "#[copy] struct R{flag:bool} fn main()->u64{let r:R=R{flag:1};return 0;}",
+        "#[copy] struct R{flag:bool} fn main()->u64{let mut r:R=R{flag:true};r.flag=2;return 0;}",
+    ] {
+        assert!(compile(invalid).is_err(), "{invalid}");
+    }
+}

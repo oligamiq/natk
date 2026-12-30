@@ -137,7 +137,7 @@ fn no_immediate(op:u64)->bool{
     return op==0||op==15||op==26||op==69||op==70||op==71
         ||op==80||op==81||op==82||op==84||op==86||op==88||op==90
         ||op==124||op==125||op==126||op==128||op==130
-        ||op==131||op==132||op==133||op==134||op==136;
+        ||op==131||op==132||op==133||op==134||op==136||op==167||op==173;
 }
 fn instructions(b:&Block,at:u64,limit:u64,func_count:u64,depth:u64,allow_else:bool,effect_region:u64)->Flow{
     // A hostile or unsupported module cannot force unbounded verifier nesting.

@@ -1665,6 +1665,10 @@ impl<'src, 'sig> Body<'src, 'sig> {
                     seen |= 1 << index;
                     let field_ty = self.enums[id as usize].product_types[index as usize];
                     self.expr(value, Some(field_ty))?;
+                    // Canonical product payload lanes are i64. The semantic bool stays i32.
+                    if field_ty == ScalarType::Bool {
+                        self.push(I::I64ExtendI32U);
+                    }
                     if self.noncopy(field_ty) {
                         self.active_owned_args += 1;
                         if self.must_settle(field_ty) {
@@ -1693,6 +1697,9 @@ impl<'src, 'sig> Body<'src, 'sig> {
                         let local = self.fresh_local(product);
                         self.store(local, product);
                         self.push(I::LocalGet(local + index));
+                    }
+                    if field_ty == ScalarType::Bool {
+                        self.push(I::I32WrapI64);
                     }
                 } else if name.value == "byte_len" {
                     self.expr(value, Some(ScalarType::Str16))?;
@@ -2637,7 +2644,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
             }
             Statement::Assign { target, value } => {
                 if let Expr::Member { value: owner, name } = &target.value {
-                    if let Some((product, index, _)) = self.product_member(owner, name)? {
+                    if let Some((product, index, field_ty)) = self.product_member(owner, name)? {
                         if self.noncopy(product) {
                             return fail(
                                 target.span,
@@ -2654,7 +2661,10 @@ impl<'src, 'sig> Body<'src, 'sig> {
                         if !b.mutable {
                             return fail(target.span, "readonly product field");
                         }
-                        self.expr(value, Some(ScalarType::U64))?;
+                        self.expr(value, Some(field_ty))?;
+                        if field_ty == ScalarType::Bool {
+                            self.push(I::I64ExtendI32U);
+                        }
                         self.push(I::LocalSet(b.index + index));
                         return Ok(false);
                     }
@@ -3317,10 +3327,12 @@ fn collect_nominal_layouts<'src>(module: &crate::Module<'src>) -> CResult<Vec<En
                     return fail(field.span, "duplicate product field");
                 }
                 let ty = scalar(&field.value.ty, &enums)?;
-                if ty != ScalarType::U64 && !(noncopy && matches!(ty, ScalarType::Resource(_))) {
+                if !matches!(ty, ScalarType::U64 | ScalarType::Bool)
+                    && !(noncopy && matches!(ty, ScalarType::Resource(_)))
+                {
                     return fail(
                         field.span,
-                        "initial product fields must be u64 or explicitly nonCopy opaque resource",
+                        "initial product fields must be u64, bool, or explicitly nonCopy opaque resource",
                     );
                 }
                 fields.push(field.value.name.value);
@@ -5194,7 +5206,9 @@ fn verify_inner(bytes: &[u8], host: bool, max_results: usize) -> Result<(), Stri
                         | O::I64Or
                         | O::I64Xor
                         | O::I64Shl
-                        | O::I64ShrU => {}
+                        | O::I64ShrU
+                        | O::I64ExtendI32U
+                        | O::I32WrapI64 => {}
                         other => return Err(format!("unverified Wasm opcode: {other:?}")),
                     }
                 }

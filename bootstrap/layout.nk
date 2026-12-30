@@ -27,6 +27,7 @@ use bootstrap::syntax::SyntaxNode;
 use bootstrap::syntax::Parsed;
 use bootstrap::syntax::type_parse;
 use bootstrap::module_parser::item;
+use bootstrap::module_parser::generic_parameters;
 use bootstrap::resolve::record_count as symbol_count;
 use bootstrap::resolve::record_field as symbol_field;
 
@@ -80,7 +81,7 @@ pub fn type_for_symbol(b:&Block,symbol:u64)->u64{
     let n:u64=rows(&b)+16;
     let mut id:u64=16;
     while id<n{
-        if type_kind(&b,id)>=2&&cell(&b,id,4)==symbol+1{return id;}
+        if type_kind(&b,id)>=2&&(cell(&b,id,7)&16)==0&&cell(&b,id,4)==symbol+1{return id;}
         id=id+1;
     }
     return 0;
@@ -94,7 +95,7 @@ pub fn type_lookup(s:&Input,b:&Block,scope:u64,start:u64,end:u64)->u64{
     while id<n{
         let k:u64=type_kind(&b,id);
         if cell(&b,id,1)==scope&&named(&s,&b,id,start,end){
-            if k!=0{return id;}
+            if k!=0&&(cell(&b,id,7)&16)==0{return id;}
             if cell(&b,id,0)==6{
                 let target:u64=cell(&b,id,4);
                 if target==0{return 0;}
@@ -102,6 +103,60 @@ pub fn type_lookup(s:&Input,b:&Block,scope:u64,start:u64,end:u64)->u64{
             }
         }
         id=id+1;
+    }
+    return 0;
+}
+// Generic template and argument records preserve identity independently of
+// physical lane type. Template owner is the resolved declaration; a
+// concrete product owner is its template row. Argument rows retain each
+// concrete type ID and ordinal (never hash equality or truncation).
+pub fn generic_template(b:&Block,s:&Input,scope:u64,start:u64,end:u64)->u64{
+    let mut i:u64=16;let end_id:u64=rows(&b)+16;let mut symbol_id:u64=0;
+    while i<end_id{
+        if cell(&b,i,1)==scope&&named(&s,&b,i,start,end){
+            if cell(&b,i,0)==7{return i;}
+            if cell(&b,i,0)==6{symbol_id=cell(&b,i,4);}
+        }i=i+1;
+    }
+    if symbol_id!=0{i=16;while i<end_id{if cell(&b,i,0)==7&&cell(&b,i,4)==symbol_id{return i;}i=i+1;}}
+    return 0;
+}
+pub fn generic_constructor_matches(s:&Input,b:&Block,scope:u64,start:u64,end:u64,concrete:u64)->bool{
+    let template:u64=generic_template(&b,&s,scope,start,end);
+    return template!=0&&type_kind(&b,concrete)==3&&(cell(&b,concrete,7)&16)!=0&&cell(&b,concrete,4)==template;
+}
+fn argument(b:&Block,owner:u64,ordinal:u64)->u64{
+    let mut i:u64=owner+1;let end:u64=rows(&b)+16;
+    while i<end{if cell(&b,i,0)==8&&cell(&b,i,4)==owner&&cell(&b,i,6)==ordinal{return cell(&b,i,5);}i=i+1;}
+    return 0;
+}
+fn bound_generic(s:&Input,b:&Block,owner:u64,start:u64,end:u64)->u64{
+    if (cell(&b,owner,7)&16)==0{return 0;}
+    let mut i:u64=owner+1;let end_id:u64=rows(&b)+16;
+    while i<end_id{if cell(&b,i,0)==8&&cell(&b,i,4)==owner&&named(&s,&b,i,start,end){return cell(&b,i,5);}i=i+1;}
+    return 0;
+}
+// Lookup is separate from construction. It parses the exact type syntax and
+// compares every resolved concrete argument row. No implicit bare template.
+pub fn applied_type(s:&Input,b:&Block,scope:u64,n:SyntaxNode)->u64{return applied_type_depth(&s,&b,scope,n,0);}
+fn applied_type_depth(s:&Input,b:&Block,scope:u64,n:SyntaxNode,depth:u64)->u64{
+    if depth>=64{return 0;}
+    if n.kind==20{return type_lookup(&s,&b,scope,n.name_start,n.name_end);}
+    if n.kind!=23{return 0;}
+    let template:u64=generic_template(&b,&s,scope,n.name_start,n.name_end);
+    if template==0||n.count!=cell(&b,template,6){return 0;}
+    let mut id:u64=16;let end_id:u64=rows(&b)+16;
+    while id<end_id{
+        if type_kind(&b,id)==3&&(cell(&b,id,7)&16)!=0&&cell(&b,id,4)==template{
+            let mut at:u64=n.body_start;let mut ord:u64=0;let mut matches:bool=true;
+            while ord<n.count{
+                match type_parse(&s,at,n.end){
+                    Parsed::Ok(child)=>{let ty:u64=applied_type_depth(&s,&b,scope,child,depth+1);if ty==0||ty!=argument(&b,id,ord){matches=false;}let sep:Token=next(&s,child.end);at=token_span(sep).end;},
+                    Parsed::Err(e)=>{return 0;},
+                }ord=ord+1;
+            }
+            if matches{return id;}
+        }id=id+1;
     }
     return 0;
 }
@@ -314,8 +369,27 @@ fn enum_attributes(s:&Input,b:&mut Block,id:u64,n:SyntaxNode)->LayoutResult{
     if !change(&mut b,id,7,flags)||!change(&mut b,id,8,success)||!change(&mut b,id,9,residual){return bad(11,n.start,n.end);}
     return ok(id);
 }
+fn valid_generic_parameters(s:&Input,g:SyntaxNode)->bool{
+    if g.count==0||g.count>16{return false;}
+    let mut i:u64=0;let mut at:u64=g.body_start;
+    while i<g.count{
+        let name:Token=next(&s,at);let p:Span=token_span(name);
+        if !identity(name)||word(&s,p.start,p.end,"u64")||word(&s,p.start,p.end,"bool")||word(&s,p.start,p.end,"str16"){return false;}
+        let mut j:u64=0;let mut other:u64=g.body_start;
+        while j<i{let earlier:Token=next(&s,other);let q:Span=token_span(earlier);if same(&s,p.start,p.end,q.start,q.end){return false;}let sep:Token=next(&s,q.end);other=token_span(sep).end;j=j+1;}
+        let sep:Token=next(&s,p.end);at=token_span(sep).end;i=i+1;
+    }
+    return true;
+}
 fn aggregate(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode,decl:u64)->LayoutResult{
-    if type_lookup(&s,&b,scope,n.name_start,n.name_end)!=0{return bad(3,n.name_start,n.name_end);}
+    if type_lookup(&s,&b,scope,n.name_start,n.name_end)!=0||generic_template(&b,&s,scope,n.name_start,n.name_end)!=0{return bad(3,n.name_start,n.name_end);}
+    if (n.aux&8)!=0{
+        if n.kind!=65{return bad(7,n.start,n.end);}
+        match generic_parameters(&s,n.name_end,n.end){
+            Parsed::Ok(g)=>{if !valid_generic_parameters(&s,g){return bad(7,g.start,g.end);}if !append(&mut b,7,scope,n.name_start,n.name_end,decl,0,g.count,n.aux&1,n.start,n.end){return bad(11,n.start,n.end);}return ok(rows(&b)+15);},
+            Parsed::Err(e)=>{return bad(1,e.start,e.end);},
+        }
+    }
     if n.count==0{return bad(5,n.start,n.end);}
     // Reserve the exact symbol/header before resolving any enum member.
     // A zero enum width is an unfinished identity, never a usable layout.
@@ -355,9 +429,10 @@ fn aggregate_members(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode,id:u64,kind:u6
         if kind==3||symbol(&s,marker)==40{
             match type_parse(&s,token_span(marker).end,n.body_end){
                 Parsed::Ok(parsed)=>{
-                    ty=parse_named_type(&s,&b,scope,parsed);
+                    if parsed.kind==20{ty=bound_generic(&s,&b,id,parsed.name_start,parsed.name_end);}else{ty=0;}
+                    if ty==0{ty=parse_named_type(&s,&b,scope,parsed);}
                     let tk:u64=type_kind(&b,ty);
-                    if kind==3&&ty!=1{
+                    if kind==3&&ty!=1&&ty!=2{
                         if !product_owned||tk!=2{return bad(7,parsed.start,parsed.end);}
                         owned=owned|(1<<index);
                     }
@@ -381,6 +456,80 @@ fn aggregate_members(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode,id:u64,kind:u6
     if product_owned&&owned==0{return bad(7,n.start,n.end);}
     if !change(&mut b,id,8,owned)||!change(&mut b,id,9,0){return bad(11,n.start,n.end);}
     return ok(id);
+}
+// Allocate a compiler layout row (not a guest allocation) for an exact
+// concrete template key. Only the already verified scalar product member
+// classes are admitted in this slice; nested nominal members fail closed.
+fn instantiate_type(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode)->LayoutResult{return instantiate_type_depth(&s,&mut b,scope,n,0);}
+fn instantiate_type_depth(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode,depth:u64)->LayoutResult{
+    if depth>=64{return bad(7,n.start,n.end);}
+    if n.kind==20{let ty:u64=type_lookup(&s,&b,scope,n.name_start,n.name_end);if ty==0{return bad(7,n.start,n.end);}return ok(ty);}
+    if n.kind!=23{return bad(7,n.start,n.end);}
+    let template:u64=generic_template(&b,&s,scope,n.name_start,n.name_end);
+    if template==0||n.count!=cell(&b,template,6){return bad(7,n.start,n.end);}
+    let mut at:u64=n.body_start;let mut i:u64=0;
+    // Resolve nested argument keys first; then actual lookup can detect a
+    // previously materialized key without duplicating it.
+    while i<n.count{
+        match type_parse(&s,at,n.end){
+            Parsed::Ok(child)=>{let r:LayoutResult=instantiate_type_depth(&s,&mut b,scope,child,depth+1);if r.code!=0{return r;}let sep:Token=next(&s,child.end);at=token_span(sep).end;},
+            Parsed::Err(e)=>{return bad(1,e.start,e.end);},
+        }i=i+1;
+    }
+    let found:u64=applied_type(&s,&b,scope,n);if found!=0{return ok(found);}
+    let mut candidates:u64=0;let mut row:u64=16;let end_row:u64=rows(&b)+16;
+    while row<end_row{if type_kind(&b,row)==3&&(cell(&b,row,7)&16)!=0{candidates=candidates+1;}row=row+1;}
+    if candidates>=256{return bad(7,n.start,n.end);}
+    let ds:u64=cell(&b,template,10);let de:u64=cell(&b,template,11);
+    match item(&s,ds,de){
+        Parsed::Ok(st)=>{
+            let sc:u64=cell(&b,template,1);let attr:u64=product_attribute(&s,st);
+            if st.kind!=65||attr==0||st.count==0||st.count>16{return bad(7,ds,de);}
+            let mut flags:u64=(st.aux&1)*2+16;if attr==2{flags=flags|1;}
+            let id:u64=rows(&b)+16;
+            if !append(&mut b,3,sc,st.name_start,st.name_end,template,st.count,st.count,flags,ds,de){return bad(11,ds,de);}
+            let open:Token=next(&s,st.name_end);let mut p:u64=token_span(open).end;
+            i=0;at=n.body_start;
+            while i<n.count{
+                let token:Token=next(&s,p);let param:Span=token_span(token);
+                if !identity(token)||word(&s,param.start,param.end,"u64")||word(&s,param.start,param.end,"bool")||word(&s,param.start,param.end,"str16")||bound_generic(&s,&b,id,param.start,param.end)!=0{return bad(7,param.start,param.end);}
+                match type_parse(&s,at,n.end){
+                    Parsed::Ok(child)=>{let ty:u64=applied_type(&s,&b,scope,child);if ty==0||!append(&mut b,8,sc,param.start,param.end,id,ty,i,0,child.start,child.end){return bad(7,child.start,child.end);}let sep:Token=next(&s,child.end);at=token_span(sep).end;},
+                    Parsed::Err(e)=>{return bad(1,e.start,e.end);},
+                }
+                let sep:Token=next(&s,param.end);p=token_span(sep).end;i=i+1;
+            }
+            return aggregate_members(&s,&mut b,sc,st,id,3);
+        },
+        Parsed::Err(e)=>{return bad(1,e.start,e.end);},
+    }
+}
+// Scan only true type contexts in ordinary function signatures and let
+// declarations. A comparison or a struct-literal value is not a type use.
+fn discover_function_types(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode)->LayoutResult{
+    if n.kind!=60||(n.aux&8)!=0{return ok(0);}
+    let open:Token=next(&s,n.name_end);let mut at:u64=token_span(open).end;
+    let mut i:u64=0;
+    while i<n.count{
+        let param:Token=next(&s,at);let colon:Token=next(&s,token_span(param).end);
+        match type_parse(&s,token_span(colon).end,n.body_start){
+            Parsed::Ok(t)=>{if t.kind==23{let r:LayoutResult=instantiate_type(&s,&mut b,scope,t);if r.code!=0{return r;}}let sep:Token=next(&s,t.end);at=token_span(sep).end;},
+            Parsed::Err(e)=>{return bad(1,e.start,e.end);},
+        }i=i+1;
+    }
+    let close:Token=next(&s,at);if symbol(&s,close)==41{at=token_span(close).end;}
+    let arrow:Token=next(&s,at);
+    if symbol(&s,arrow)==15917{match type_parse(&s,token_span(arrow).end,n.body_start){Parsed::Ok(t)=>{if t.kind==23{let r:LayoutResult=instantiate_type(&s,&mut b,scope,t);if r.code!=0{return r;}}},Parsed::Err(e)=>{return bad(1,e.start,e.end);},}}
+    at=n.body_start;
+    while at<n.body_end{
+        let tok:Token=next(&s,at);let span:Span=token_span(tok);if span.end<=at||span.start>=n.body_end{break;}at=span.end;
+        if keyword(&s,tok,"let"){
+            let mut name:Token=next(&s,at);if keyword(&s,name,"mut"){name=next(&s,token_span(name).end);}
+            let colon:Token=next(&s,token_span(name).end);
+            if symbol(&s,colon)==58{match type_parse(&s,token_span(colon).end,n.body_end){Parsed::Ok(t)=>{if t.kind==23{let r:LayoutResult=instantiate_type(&s,&mut b,scope,t);if r.code!=0{return r;}}at=t.end;},Parsed::Err(e)=>{return bad(1,e.start,e.end);},}}
+        }
+    }
+    return ok(0);
 }
 // Validate payload classes and return exact width if every dependency has
 // already completed, or zero when another real enum header is unfinished.
@@ -573,5 +722,17 @@ pub fn collect_resolved_layouts(s:&Input,symbols:&Block,b:&mut Block)->LayoutRes
     if p.code!=0{return p;}
     let e:LayoutResult=resolved_pass(&s,&symbols,&mut b,64);
     if e.code!=0{return e;}
+    let mut generic:bool=false;let mut row:u64=16;let end_row:u64=rows(&b)+16;
+    while row<end_row{if cell(&b,row,0)==7{generic=true;break;}row=row+1;}
+    if generic{
+        i=0;while i<count{
+            if symbol_field(&symbols,i,0)==2&&symbol_field(&symbols,i,6)==60{
+                match item(&s,symbol_field(&symbols,i,4),symbol_field(&symbols,i,5)){
+                    Parsed::Ok(n)=>{let r:LayoutResult=discover_function_types(&s,&mut b,symbol_field(&symbols,i,1),n);if r.code!=0{return r;}},
+                    Parsed::Err(e)=>{return bad(1,e.start,e.end);},
+                }
+            }i=i+1;
+        }
+    }
     return complete_enum_layouts(&s,&mut b);
 }

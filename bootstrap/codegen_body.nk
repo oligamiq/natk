@@ -56,6 +56,7 @@ use bootstrap::layout::type_task_obligation;
 use bootstrap::layout::member_lookup;
 use bootstrap::layout::member_count;
 use bootstrap::layout::member_type;
+use bootstrap::layout::applied_type;
 use bootstrap::layout::try_success;
 use bootstrap::layout::member_ordinal;
 use bootstrap::signatures::host_count;
@@ -143,6 +144,7 @@ fn expected_local_type(s:&Input,layout:&Block,sigs:&Block,owner:u64,n:SyntaxNode
     if symbol(&s,tok)!=58{return good(0);}
     match type_parse(&s,token_span(tok).end,n.body_start){
         Parsed::Ok(t)=>{
+            if t.kind==23{if instance_type_lookup(&s,&layout,&sigs,owner,t.name_start,t.name_end)!=0{return bad(2,t.start,t.end);}let concrete:u64=applied_type(&s,&layout,sig_field(&sigs,owner,2),t);if concrete==0{return bad(2,t.start,t.end);}return good(concrete);}
             if t.kind!=20{return bad(2,t.start,t.end);}
             let ty:u64=instance_type_lookup(&s,&layout,&sigs,owner,t.name_start,t.name_end);
             if ty==0{return bad(5,t.start,t.end);}return good(ty);
@@ -422,15 +424,16 @@ fn emit_stmt_mode(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut 
                     if row==missing(){return bad(4,lhs.left_start,lhs.left_end);}
                     let check:OwnerResult=can_mutate(&locals,row);if check.code!=0{return owner_error(check);}
                     let ty:u64=local_type(&locals,row);
-                    let lv:CheckResult=typed(&s,&symbols,&layout,&sigs,&locals,owner,lhs,1);
-                    if lv.code!=0{return lv;}
+                    let mut expected:u64=1;
                     let mut offset:u64=1;
                     if type_kind(&layout,ty)==3{
                         if type_noncopy(&layout,ty){return bad(2,lhs.start,lhs.end);}
                         let m:u64=member_lookup(&s,&layout,ty,lhs.right_start,lhs.right_end);
-                        offset=member_ordinal(&layout,m);
+                        offset=member_ordinal(&layout,m);expected=member_type(&layout,m);
                     }else if type_kind(&layout,ty)!=4||!type_noncopy(&layout,ty){return bad(2,lhs.start,lhs.end);}
-                    if !emit_span_profile(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,decl_start,n.body_start,n.body_end,1,policy){return emit_error(n);}
+                    let lv:CheckResult=typed(&s,&symbols,&layout,&sigs,&locals,owner,lhs,expected);
+                    if lv.code!=0{return lv;}
+                    if !emit_span_profile(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,decl_start,n.body_start,n.body_end,expected,policy)||(expected==2&&!byte(&mut code,173)){return emit_error(n);}
                     let after:OwnerResult=can_mutate(&locals,row);if after.code!=0{return owner_error(after);}
                     let index:u64=local_index(&locals,row);
                     if index==missing()||!local_set(&mut code,index+offset){return emit_error(n);}return good(0);
@@ -2404,7 +2407,7 @@ fn graph_plain_op(op:u64)->bool{
     return op==0||op==5||op==11||op==15||op==26||op==69||op==70||op==71
         ||op==80||op==81||op==82||op==84||op==86||op==88||op==90
         ||op==124||op==125||op==126||op==128||op==130
-        ||op==131||op==132||op==133||op==134||op==136;
+        ||op==131||op==132||op==133||op==134||op==136||op==167||op==173;
 }
 pub fn remap_graph_calls(code:&mut Block,begin:u64,end:u64,removed:u64,total:u64)->bool{
     return remap_graph_calls_two(&mut code,begin,end,removed,missing(),total);
