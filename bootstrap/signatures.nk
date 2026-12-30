@@ -26,16 +26,20 @@ use bootstrap::parser::token_span;
 use bootstrap::parser::symbol;
 use bootstrap::parser::identity;
 use bootstrap::parser::generic_callee;
+use bootstrap::parser::expression;
 use bootstrap::parser::Parse;
 use bootstrap::parser::ExprNode;
 use bootstrap::syntax::SyntaxNode;
 use bootstrap::syntax::Parsed;
 use bootstrap::syntax::type_parse;
+use bootstrap::syntax::block as parse_block;
+use bootstrap::syntax::statement;
 use bootstrap::module_parser::item;
 use bootstrap::module_parser::generic_parameters;
 use bootstrap::resolve::record_count as symbol_count;
 use bootstrap::resolve::record_field as symbol_field;
 use bootstrap::resolve::lookup;
+use bootstrap::resolve::request_target;
 use bootstrap::layout::type_lookup;
 use bootstrap::layout::applied_type;
 use bootstrap::layout::type_kind;
@@ -294,6 +298,102 @@ fn word_parts(s:&Input,a:u64,b:u64,head:str16,tail:str16)->bool{
     return word(&s,a,mid,head)&&word(&s,mid,b,tail);
 }
 pub fn primitive_async(id:u64)->bool{return (id>=35&&id<=39)||id==46||id==47||id==68||id==71;}
+// Provisional checked Flavor contracts. High bits are reserved exclusively
+// for non-generic callable records; generic key bits 4..56 remain unchanged.
+// Relation: 1 Input length, 2 Block length, 3 Input byte, 4 Block get.
+// Bit 60 is selected Core cost profitability, never semantic evidence.
+pub fn flavor_relation(t:&Block,id:u64)->u64{return (record_field(&t,id,6)>>57)&7;}
+pub fn flavor_profitable(t:&Block,id:u64)->bool{return flavor_relation(&t,id)!=0&&(record_field(&t,id,6)&1152921504606846976)!=0;}
+#[copy] struct Decimal{valid:u64,value:u64}
+fn decimal(s:&Input,p:Span)->Decimal{
+    if p.end<=p.start{return Decimal{valid:0,value:0};}
+    let mut at:u64=p.start;let mut val:u64=0;
+    while at<p.end{let c:u64=byte(&s,at);if c<48||c>57{return Decimal{valid:0,value:0};}let digit:u64=c-48;if val>(18446744073709551615-digit)/10{return Decimal{valid:0,value:0};}val=val*10+digit;at=at+1;}
+    return Decimal{valid:1,value:val};
+}
+#[copy] struct FlavorAttr{kind:u64,start:u64,end:u64,mode:u64,owner_start:u64,owner_end:u64,key_start:u64,key_end:u64,call_cost:u64,local_cost:u64}
+fn flavor_attr_value(kind:u64,start:u64,end:u64)->FlavorAttr{return FlavorAttr{kind:kind,start:start,end:end,mode:0,owner_start:0,owner_end:0,key_start:0,key_end:0,call_cost:0,local_cost:0};}
+fn flavor_target(s:&Input,p:Span)->u64{
+    if word(&s,p.start,p.end,"default"){return 1;}
+    if word(&s,p.start,p.end,"core_memoryless"){return 2;}
+    if word(&s,p.start,p.end,"wasi_p1"){return 4;}
+    if word(&s,p.start,p.end,"wasi_p2"){return 8;}
+    if word(&s,p.start,p.end,"wasi_p3"){return 16;}
+    return 0;
+}
+fn flavor_attr(s:&Input,at:u64,limit:u64)->FlavorAttr{
+    let h:Token=next(&s,at);let hp:Span=token_span(h);
+    if symbol(&s,h)!=35{return flavor_attr_value(0,at,at);}
+    let lb:Token=next(&s,hp.end);let name:Token=next(&s,token_span(lb).end);let np:Span=token_span(name);
+    if symbol(&s,lb)!=91||np.end>limit{return flavor_attr_value(4,hp.start,np.end);}
+    let decl:bool=word(&s,np.start,np.end,"flavor");let cost:bool=word(&s,np.start,np.end,"flavor_cost");
+    if !decl&&!cost{
+        // Outer attribute grammar already validated each complete attribute.
+        let mut pos:u64=np.end;
+        while pos<limit{let x:Token=next(&s,pos);let xp:Span=token_span(x);if xp.end<=pos||xp.end>limit{return flavor_attr_value(4,hp.start,xp.end);}if symbol(&s,x)==93{return flavor_attr_value(0,hp.start,xp.end);}pos=xp.end;}
+        return flavor_attr_value(4,hp.start,limit);
+    }
+    let lp:Token=next(&s,np.end);if symbol(&s,lp)!=40{return flavor_attr_value(4,hp.start,token_span(lp).end);}
+    let a:Token=next(&s,token_span(lp).end);let ap:Span=token_span(a);
+    let c1:Token=next(&s,ap.end);let b:Token=next(&s,token_span(c1).end);let bp:Span=token_span(b);
+    let c2:Token=next(&s,bp.end);let c:Token=next(&s,token_span(c2).end);let cp:Span=token_span(c);
+    if symbol(&s,c1)!=44||symbol(&s,c2)!=44||cp.end>limit||!identity(a){return flavor_attr_value(4,hp.start,cp.end);}
+    let mut kind:u64=3;let mut mode:u64=0;let mut key:Span=Span{start:0,end:0};let mut owner:Span=Span{start:0,end:0};
+    let mut call_cost:u64=0;let mut local_cost:u64=0;let mut last:u64=cp.end;
+    if cost{
+        mode=flavor_target(&s,ap);let x:Decimal=decimal(&s,bp);let y:Decimal=decimal(&s,cp);
+        if mode==0||x.valid!=1||y.valid!=1{return flavor_attr_value(4,hp.start,cp.end);}call_cost=x.value;local_cost=y.value;
+    }else{
+        if !identity(b)||!identity(c){return flavor_attr_value(4,hp.start,cp.end);}
+        owner=bp;let mut proof:Span=cp;
+        if word(&s,ap.start,ap.end,"stable_read"){kind=1;}
+        else if word_parts(&s,ap.start,ap.end,"stable_read","_keyed"){
+            kind=2;key=cp;let comma:Token=next(&s,cp.end);let d:Token=next(&s,token_span(comma).end);proof=token_span(d);
+            if symbol(&s,comma)!=44||!identity(d)||proof.end>limit{return flavor_attr_value(4,hp.start,proof.end);}last=proof.end;
+        }else{return flavor_attr_value(4,hp.start,ap.end);}
+        if word(&s,proof.start,proof.end,"trusted_abi"){mode=1;}else if word(&s,proof.start,proof.end,"verified"){mode=2;}else{return flavor_attr_value(4,hp.start,proof.end);}
+    }
+    let mut rp:Token=next(&s,last);if symbol(&s,rp)==44{rp=next(&s,token_span(rp).end);}
+    let rb:Token=next(&s,token_span(rp).end);let end:u64=token_span(rb).end;
+    if symbol(&s,rp)!=41||symbol(&s,rb)!=93||end>limit{return flavor_attr_value(4,hp.start,end);}
+    return FlavorAttr{kind:kind,start:hp.start,end:end,mode:mode,owner_start:owner.start,owner_end:owner.end,key_start:key.start,key_end:key.end,call_cost:call_cost,local_cost:local_cost};
+}
+#[copy] struct FlavorDecl{valid:u64,kind:u64,mode:u64,owner_start:u64,owner_end:u64,key_start:u64,key_end:u64,start:u64,end:u64,prefix_end:u64,call_cost:u64,local_cost:u64}
+fn no_flavor(at:u64)->FlavorDecl{return FlavorDecl{valid:1,kind:0,mode:0,owner_start:0,owner_end:0,key_start:0,key_end:0,start:at,end:at,prefix_end:at,call_cost:0,local_cost:0};}
+fn flavor_decl(s:&Input,at:u64,limit:u64,host:bool)->FlavorDecl{
+    let mut d:FlavorDecl=no_flavor(at);let mut pos:u64=at;let mut costs:u64=0;let mut other:bool=false;
+    while pos<limit{
+        let f:FlavorAttr=flavor_attr(&s,pos,limit);if f.end==pos{break;}
+        if f.kind==4{d.valid=0;d.start=f.start;d.end=f.end;return d;}
+        if f.kind==0{if !host{other=true;}}
+        else{
+            if other{d.valid=0;d.start=f.start;d.end=f.end;return d;}
+            d.prefix_end=f.end;
+            if f.kind==3{
+                if (costs&f.mode)!=0{d.valid=0;d.start=f.start;d.end=f.end;return d;}
+                if f.mode==2||(f.mode==1&&(costs&2)==0){d.call_cost=f.call_cost;d.local_cost=f.local_cost;}
+                costs=costs|f.mode;
+            }else{
+                if d.kind!=0{d.valid=0;d.start=f.start;d.end=f.end;return d;}
+                d.kind=f.kind;d.mode=f.mode;d.owner_start=f.owner_start;d.owner_end=f.owner_end;d.key_start=f.key_start;d.key_end=f.key_end;d.start=f.start;d.end=f.end;
+            }
+        }
+        pos=f.end;
+    }
+    if d.kind==0&&costs!=0{d.valid=0;d.end=d.prefix_end;}
+    return d;
+}
+pub fn flavor_attribute_prefix(s:&Input,at:u64,limit:u64)->u64{
+    let d:FlavorDecl=flavor_decl(&s,at,limit,false);if d.valid!=1||d.kind==0{return missing();}return d.prefix_end;
+}
+fn host_flavor_tail(s:&Input,at:u64,limit:u64)->bool{
+    let mut pos:u64=at;
+    while pos<limit{
+        let f:FlavorAttr=flavor_attr(&s,pos,limit);if f.end==pos{return true;}
+        if f.kind==0||f.kind==4{return false;}pos=f.end;
+    }
+    return true;
+}
 fn host_id(s:&Input,n:SyntaxNode)->u64{
     let hash:Token=next(&s,n.start);if symbol(&s,hash)!=35{return 0;}
     let lb:Token=next(&s,token_span(hash).end);if symbol(&s,lb)!=91{return 0;}
@@ -318,7 +418,7 @@ fn host_id(s:&Input,n:SyntaxNode)->u64{
     }
     if symbol(&s,rp)!=41{return 0;}
     let rb:Token=next(&s,token_span(rp).end);if symbol(&s,rb)!=93{return 0;}
-    let after:Token=next(&s,token_span(rb).end);if symbol(&s,after)==35{return 0;}
+    let after:Token=next(&s,token_span(rb).end);if symbol(&s,after)==35&&!host_flavor_tail(&s,token_span(rb).end,n.name_start){return 0;}
     if io!=0{if ((n.aux&2)!=0)!=primitive_async(io){return 0;}return io;}
     let mut id:u64=1;
     while id<=68{if word_parts(&s,p.start,p.end,primitive_name_head(id),primitive_name_tail(id)){if ((n.aux&2)!=0)!=primitive_async(id){return 0;}return id;}id=id+1;}
@@ -926,6 +1026,132 @@ fn discover_instances(s:&Input,symbols:&Block,types:&Block,t:&mut Block)->Signat
     }
     return ok(instances);
 }
+fn has_flavor(s:&Input,at:u64,limit:u64)->bool{
+    let mut pos:u64=at;
+    while pos<limit{
+        let tok:Token=next(&s,pos);let p:Span=token_span(tok);
+        if p.end<=pos||p.end>limit{return false;}
+        if symbol(&s,tok)==35{
+            let open:Token=next(&s,p.end);let name:Token=next(&s,token_span(open).end);let n:Span=token_span(name);
+            if symbol(&s,open)==91&&(word(&s,n.start,n.end,"flavor")||word(&s,n.start,n.end,"flavor_cost")){return true;}
+        }
+        pos=p.end;
+    }
+    return false;
+}
+fn declared_flavor(s:&Input,symbols:&Block,t:&Block,id:u64)->FlavorDecl{
+    let sym:u64=record_field(&t,id,1);
+    return flavor_decl(&s,symbol_field(&symbols,sym,4),record_field(&t,id,3),record_field(&t,id,10)!=0);
+}
+fn flavor_shape(s:&Input,types:&Block,t:&Block,id:u64,d:FlavorDecl)->bool{
+    if (record_field(&t,id,6)&10)!=0||record_field(&t,id,7)!=d.kind{return false;}
+    let p:u64=parameter_at(&t,id,0);
+    if p==missing()||record_field(&t,p,6)!=1||type_kind(&types,record_field(&t,p,5))!=2||!same(&s,record_field(&t,p,3),record_field(&t,p,4),d.owner_start,d.owner_end){return false;}
+    if d.kind==1{return record_field(&t,id,5)==1;}
+    let k:u64=parameter_at(&t,id,1);
+    return k!=missing()&&param(&t,id,1,1,0)&&same(&s,record_field(&t,k,3),record_field(&t,k,4),d.key_start,d.key_end);
+}
+fn same_flavor_signature(t:&Block,a:u64,b:u64)->bool{
+    if a==missing()||b==missing()||record_field(&t,a,7)!=record_field(&t,b,7)||record_field(&t,a,5)!=record_field(&t,b,5)||(record_field(&t,b,6)&10)!=0{return false;}
+    let mut i:u64=0;
+    while i<record_field(&t,a,7){
+        let p:u64=parameter_at(&t,a,i);let q:u64=parameter_at(&t,b,i);
+        if p==missing()||q==missing()||record_field(&t,p,5)!=record_field(&t,q,5)||record_field(&t,p,6)!=record_field(&t,q,6){return false;}
+        i=i+1;
+    }
+    return true;
+}
+fn forwarding_call(s:&Input,symbols:&Block,t:&Block,id:u64,d:FlavorDecl,n:ExprNode)->u64{
+    if n.kind==6{
+        match expression(&s,n.left_start,1,n.left_end){Parse::Ok(inner)=>{if inner.end!=n.left_end{return missing();}return forwarding_call(&s,&symbols,&t,id,d,inner);},Parse::Err(e)=>{return missing();},}
+    }
+    if n.kind!=9||n.arity!=d.kind{return missing();}
+    let tok:Token=next(&s,n.left_start);let name:Span=token_span(tok);
+    if !identity(tok)||name.start!=n.left_start||name.end!=n.left_end||same(&s,name.start,name.end,d.owner_start,d.owner_end)||(d.kind==2&&same(&s,name.start,name.end,d.key_start,d.key_end)){return missing();}
+    let scope:u64=record_field(&t,id,2);let resolved:u64=lookup(&s,&symbols,scope,name.start,name.end);let target:u64=find_callable(&t,resolved);
+    if !same_flavor_signature(&t,id,target){return missing();}
+    match expression(&s,n.right_start,1,n.right_end){
+        Parse::Err(e)=>{return missing();},
+        Parse::Ok(arg)=>{
+            if arg.kind!=7||arg.op!=38||!same(&s,arg.left_start,arg.left_end,d.owner_start,d.owner_end){return missing();}
+            let sep:Token=next(&s,arg.end);let p:Span=token_span(sep);
+            if d.kind==1{if arg.end==n.right_end||symbol(&s,sep)==41||symbol(&s,sep)==44{return target;}return missing();}
+            if symbol(&s,sep)!=44{return missing();}
+            match expression(&s,p.end,1,n.right_end){
+                Parse::Err(e)=>{return missing();},
+                Parse::Ok(key)=>{if key.kind!=3||!same(&s,key.start,key.end,d.key_start,d.key_end){return missing();}return target;},
+            }
+        },
+    }
+}
+fn forwarding_base(s:&Input,symbols:&Block,t:&Block,id:u64,d:FlavorDecl)->u64{
+    let a:u64=record_field(&t,id,8);let z:u64=record_field(&t,id,9);
+    match parse_block(&s,a,z){
+        Parsed::Err(e)=>{return missing();},
+        Parsed::Ok(b)=>{
+            if b.end!=z||!((b.count==1&&b.aux==0)||(b.count==0&&b.aux==1)){return missing();}
+            match statement(&s,b.body_start,z,true){
+                Parsed::Err(e)=>{return missing();},
+                Parsed::Ok(st)=>{
+                    if !((st.kind==34&&st.aux==1)||(st.kind==45&&b.aux==1)){return missing();}
+                    match expression(&s,st.body_start,1,st.body_end){
+                        Parse::Err(e)=>{return missing();},
+                        Parse::Ok(n)=>{if n.end!=st.body_end{return missing();}return forwarding_call(&s,&symbols,&t,id,d,n);},
+                    }
+                },
+            }
+        },
+    }
+}
+fn host_flavor_relation(primitive:u64)->u64{
+    if primitive==2{return 1;}if primitive==7{return 2;}if primitive==3{return 3;}if primitive==8{return 4;}return 0;
+}
+fn flavor_flags(old:u64,relation:u64,d:FlavorDecl)->u64{
+    // 3 local ops per result lane, with strict positive saving.
+    let mut factor:u64=3;if relation==4{factor=6;}
+    let mut bit:u64=0;if d.local_cost<=18446744073709551615/factor&&d.call_cost>d.local_cost*factor{bit=1152921504606846976;}
+    return (old&15)|(relation<<57)|bit;
+}
+fn check_flavors(s:&Input,symbols:&Block,types:&Block,t:&mut Block)->SignatureResult{
+    let pending:u64=2305843009213693952;let mut waiting:u64=0;let mut id:u64=0;
+    while id<record_count(&t){
+        if record_field(&t,id,0)==1{
+            let d:FlavorDecl=declared_flavor(&s,&symbols,&t,id);
+            if d.valid!=1{return bad(4,d.start,d.end);}
+            if d.kind!=0{
+                if request_target(&s,&symbols)!=0||!flavor_shape(&s,&types,&t,id,d){return bad(6,d.start,d.end);}
+                let primitive:u64=record_field(&t,id,10);let flags:u64=record_field(&t,id,6);
+                if primitive!=0{
+                    let relation:u64=host_flavor_relation(primitive);
+                    if d.mode!=1||relation==0||(relation<=2&&d.kind!=1)||(relation>=3&&d.kind!=2){return bad(6,d.start,d.end);}
+                    if !change(&mut t,id,6,flavor_flags(flags,relation,d)){return bad(7,d.start,d.end);}
+                }else{
+                    if d.mode!=2||forwarding_base(&s,&symbols,&t,id,d)==missing(){return bad(6,d.start,d.end);}
+                    if !change(&mut t,id,6,flags|pending){return bad(7,d.start,d.end);}waiting=waiting+1;
+                }
+            }
+        }
+        id=id+1;
+    }
+    while waiting!=0{
+        let before:u64=waiting;id=0;
+        while id<record_count(&t){
+            if record_field(&t,id,0)==1&&(record_field(&t,id,6)&pending)!=0{
+                let d:FlavorDecl=declared_flavor(&s,&symbols,&t,id);
+                let base:u64=forwarding_base(&s,&symbols,&t,id,d);
+                if base==missing(){return bad(6,d.start,d.end);}
+                let relation:u64=flavor_relation(&t,base);
+                if relation!=0{
+                    if (relation<=2&&d.kind!=1)||(relation>=3&&d.kind!=2){return bad(6,d.start,d.end);}
+                    let flags:u64=record_field(&t,id,6);if !change(&mut t,id,6,flavor_flags(flags,relation,d)){return bad(7,d.start,d.end);}waiting=waiting-1;
+                }
+            }
+            id=id+1;
+        }
+        if waiting==before{return bad(6,0,0);}
+    }
+    return ok(0);
+}
 pub fn collect(s:&Input,symbols:&Block,types:&Block,t:&mut Block)->SignatureResult{
     if table_length(&t)!=0{return bad(7,0,0);}
     let mut i:u64=0;let mut main:u64=missing();let mut has_templates:bool=false;
@@ -933,6 +1159,7 @@ pub fn collect(s:&Input,symbols:&Block,types:&Block,t:&mut Block)->SignatureResu
     while i<count{
         if symbol_field(&symbols,i,0)==2{
             let k:u64=symbol_field(&symbols,i,6);
+            if k!=60&&k!=63&&has_flavor(&s,symbol_field(&symbols,i,4),symbol_field(&symbols,i,5)){return bad(4,symbol_field(&symbols,i,4),symbol_field(&symbols,i,5));}
             if k==60||k==63{
                 let owner:u64=symbol_field(&symbols,i,1);
                 let st:u64=symbol_field(&symbols,i,4);
@@ -941,6 +1168,7 @@ pub fn collect(s:&Input,symbols:&Block,types:&Block,t:&mut Block)->SignatureResu
                     Parsed::Err(e)=>{return bad(1,e.start,e.end);},
                     Parsed::Ok(n)=>{
                         if (n.aux&8)!=0{
+                            if has_flavor(&s,n.start,n.end){return bad(4,n.start,n.name_end);}
                             has_templates=true;
                             if owner==0&&word(&s,n.name_start,n.name_end,"main"){return bad(3,n.name_start,n.name_end);}
                             match generic_parameters(&s,n.name_end,n.end){
@@ -965,6 +1193,7 @@ pub fn collect(s:&Input,symbols:&Block,types:&Block,t:&mut Block)->SignatureResu
     }
     let h:SignatureResult=check_hosts(&s,&types,&mut t);
     if h.code!=0{return h;}
+    let flavor:SignatureResult=check_flavors(&s,&symbols,&types,&mut t);if flavor.code!=0{return flavor;}
     if io_group(&t){
         if (record_field(&t,main,6)&2)==0||!io_result_valid(&types,record_field(&t,main,5)){return bad(6,record_field(&t,main,3),record_field(&t,main,4));}
         let mut io:u64=0;

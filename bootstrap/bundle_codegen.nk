@@ -46,6 +46,8 @@ use bootstrap::layout::try_success;
 use bootstrap::layout::try_residual;
 use bootstrap::signatures::SignatureResult;
 use bootstrap::signatures::collect;
+use bootstrap::signatures::flavor_relation;
+use bootstrap::signatures::flavor_attribute_prefix;
 use bootstrap::signatures::classify_task_layout;
 use bootstrap::signatures::record_count;
 use bootstrap::signatures::record_field;
@@ -274,7 +276,11 @@ fn supported(s:&Input,symbols:&Block,sigs:&Block)->bool{
                 let owner:u64=record_field(&sigs,i,1);
                 let st:u64=symbol_field(&symbols,owner,4);
                 let t:Token=next(&s,st);
-                if symbol(&s,t)==35{
+                if flavor_relation(&sigs,i)!=0{
+                    let group:OptimizationGroup=function_optimization(&s,&symbols,&sigs,i);
+                    if group.code!=0{return false;}
+                    if (group.hard!=0||group.expected!=0)&&!terminal_io&&host_count(&sigs)!=0&&!codrive_root_group(&s,&sigs,i,group){return false;}
+                }else if symbol(&s,t)==35{
                     let end:u64=symbol_field(&symbols,owner,5);
                     match attributes(&s,st,end){
                         Parsed::Ok(a)=>{
@@ -617,7 +623,12 @@ fn empty_optimization()->OptimizationGroup{
 fn function_optimization(s:&Input,symbols:&Block,sigs:&Block,owner:u64)->OptimizationGroup{
     if owner==missing(){return empty_optimization();}
     let sym:u64=record_field(&sigs,owner,1);
-    let start:u64=symbol_field(&symbols,sym,4);let end:u64=symbol_field(&symbols,sym,5);
+    let mut start:u64=symbol_field(&symbols,sym,4);let end:u64=symbol_field(&symbols,sym,5);
+    if flavor_relation(&sigs,owner)!=0{
+        let prefix:u64=flavor_attribute_prefix(&s,start,record_field(&sigs,owner,3));
+        if prefix==missing(){return OptimizationGroup{code:2,start:start,end:end,hard:0,expected:0,warning_words:0};}
+        start=prefix;
+    }
     let first:Token=next(&s,start);
     if symbol(&s,first)!=35{return empty_optimization();}
     match attributes(&s,start,end){

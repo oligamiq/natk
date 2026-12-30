@@ -1,6 +1,7 @@
 // Source-backed typed nodes for type syntax, attributes, statements, blocks.
 // Stable within this bootstrap implementation, not a new language grammar.
 use std::io::input::Input;
+use std::io::input::byte;
 use bootstrap::lexer::Token;
 use bootstrap::lexer::Span;
 use bootstrap::lexer::span;
@@ -36,6 +37,12 @@ pub fn type_parse(s:&Input,at:u64,limit:u64)->Parsed{
         Parse::Err(e)=>{return Parsed::Err(e);},
     }
 }
+fn cost_attribute(s:&Input,p:Span)->bool{
+    let word:str16="flavor_cost";
+    if p.end-p.start!=word.byte_len{return false;}
+    let mut i:u64=0;while i<word.byte_len{if byte(&s,p.start+i)!=word[i]{return false;}i=i+1;}return true;
+}
+fn numeric_attribute_arg(t:Token)->bool{match t{Token::Number(p)=>{return true;},Token::End(p)=>{return false;},Token::Identifier(p)=>{return false;},Token::Keyword(p)=>{return false;},Token::String(p)=>{return false;},Token::Symbol(p)=>{return false;},Token::Error(p)=>{return false;},}}
 pub fn attributes(s:&Input,at:u64,limit:u64)->Parsed{
     let mut offset:u64=at;
     let mut first:u64=at;
@@ -62,7 +69,7 @@ pub fn attributes(s:&Input,at:u64,limit:u64)->Parsed{
                 let arg:Token=next(&s,end);
                 let a:Span=token_span(arg);
                 if symbol(&s,arg)==41{end=a.end;break;}
-                if !identity(arg)||a.end>limit{return Parsed::Err(a);}
+                if (!identity(arg)&&!(cost_attribute(&s,n)&&numeric_attribute_arg(arg)))||a.end>limit{return Parsed::Err(a);}
                 argc=argc+1;args_hash=rot(args_hash,7)^span_hash(a);
                 let sep:Token=next(&s,a.end);
                 let b:Span=token_span(sep);

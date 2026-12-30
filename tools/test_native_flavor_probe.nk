@@ -1,0 +1,57 @@
+// Native signature-table contract verification driver. It deliberately
+// reports semantic relation and profitability as independent bits.
+use std::io::input::Input;
+use std::io::input::Open;
+use std::io::input::acquire;
+use std::io::input::release;
+use alloc::words::Provider;
+use alloc::words::Block;
+use alloc::words::ProviderResult;
+use alloc::words::BlockResult;
+use alloc::words::Closing;
+use alloc::words::open;
+use alloc::words::allocate;
+use alloc::words::close;
+use alloc::words::finish;
+use bootstrap::resolve::Resolution;
+use bootstrap::resolve::build;
+use bootstrap::layout::LayoutResult;
+use bootstrap::layout::collect_resolved_layouts;
+use bootstrap::signatures::SignatureResult;
+use bootstrap::signatures::collect;
+use bootstrap::signatures::record_count;
+use bootstrap::signatures::record_field;
+use bootstrap::signatures::flavor_relation;
+use bootstrap::signatures::flavor_profitable;
+fn check(s:&Input,symbols:&mut Block,types:&mut Block,sigs:&mut Block)->u64{
+    let r:Resolution=build(&s,&mut symbols);if r.code!=0{return 1000+r.code;}
+    let l:LayoutResult=collect_resolved_layouts(&s,&symbols,&mut types);if l.code!=0{return 2000+l.code;}
+    let c:SignatureResult=collect(&s,&symbols,&types,&mut sigs);if c.code!=0{return 3000+c.code;}
+    let mut i:u64=0;let mut bits:u64=0;
+    while i<record_count(&sigs){
+        if record_field(&sigs,i,0)==1{
+            let relation:u64=flavor_relation(&sigs,i);let primitive:u64=record_field(&sigs,i,10);
+            let mut bit:u64=0;
+            if relation==1&&primitive==2{bit=1;}
+            if relation==3&&primitive==3{bit=2;}
+            if relation==1&&primitive==0{bit=4;}
+            if relation==3&&primitive==0{bit=8;}
+            if relation!=0&&bit==0{return 4000;}
+            bits=bits|bit;if bit!=0&&flavor_profitable(&sigs,i){bits=bits|(bit<<4);}
+        }
+        i=i+1;
+    }
+    return bits;
+}
+fn third(s:&Input,p:&Provider,a:&mut Block,b:&mut Block)->u64{
+    match allocate(&p,16384){BlockResult::Ok(c)=>{let mut sigs:Block=c;let v:u64=check(&s,&mut a,&mut b,&mut sigs);close(sigs);return v;},BlockResult::Err(e)=>{return 901;},}
+}
+fn second(s:&Input,p:&Provider,a:&mut Block)->u64{
+    match allocate(&p,16384){BlockResult::Ok(b)=>{let mut types:Block=b;let v:u64=third(&s,&p,&mut a,&mut types);close(types);return v;},BlockResult::Err(e)=>{return 902;},}
+}
+fn first(s:&Input,p:&Provider)->u64{
+    match allocate(&p,16384){BlockResult::Ok(a)=>{let mut symbols:Block=a;let v:u64=second(&s,&p,&mut symbols);close(symbols);return v;},BlockResult::Err(e)=>{return 903;},}
+}
+fn settle(p:Provider)->u64{match finish(p){Closing::Closed=>{return 0;},Closing::Busy(p)=>{return settle(p);},}}
+fn go(s:&Input)->u64{match open(){ProviderResult::Ok(p)=>{let v:u64=first(&s,&p);return v+settle(p);},ProviderResult::Err(e)=>{return 904;},}}
+fn main()->u64{match acquire(){Open::Ok(s)=>{let v:u64=go(&s);release(s);return v;},Open::Err(e)=>{return 905;},}}
