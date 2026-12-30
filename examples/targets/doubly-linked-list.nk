@@ -1,0 +1,155 @@
+struct Node<T, B> {
+    value: T,
+    prev: Option<NodeId<B>>,
+    next: Option<Outstate<Node<T, B>>>,
+}
+
+enum Ends<T, B> {
+    Empty,
+    NonEmpty {
+        head: Outstate<Node<T, B>>,
+        tail: NodeId<B>,
+    },
+}
+
+pub struct LinkedList<T, M, B> {
+    memory: M,
+    ends: Ends<T, B>,
+}
+
+impl<T, M: Memory, B> LinkedList<T, M, B> {
+    pub fn push_back(
+        mut self, value: T
+    ) -> (Self, Result<(), T>) {
+        let (memory, result) =
+            M::reserve<Node<T, B>>(self.memory);
+        self.memory = memory;
+
+        let slot = match result {
+            Ok(slot) => slot,
+            Err(_) => return (self, Err(value)),
+        };
+
+        match self.ends {
+            Ends::Empty => {
+                let slot = slot.init_field(.value, value);
+                let slot = slot.init_field(.prev, None);
+                let slot = slot.init_field(.next, None);
+                let (node, id) = M::commit(slot);
+
+                self.ends = Ends::NonEmpty {
+                    head: node, tail: id,
+                };
+            }
+            Ends::NonEmpty { head, tail } => {
+                let slot = slot.init_field(.value, value);
+                let slot = slot.init_field(.prev, Some(tail));
+                let slot = slot.init_field(.next, None);
+                let (node, id) = M::commit(slot);
+
+                // tail.next が空であることを静的に保証
+                #[require_eliminated(branch)]
+                let head = M::fill_next(head, tail, node);
+
+                self.ends = Ends::NonEmpty {
+                    head, tail: id,
+                };
+            }
+        }
+
+        return (self, Ok(()));
+    }
+
+    pub fn push_front(
+        mut self, value: T
+    ) -> (Self, Result<(), T>) {
+        let (memory, result) =
+            M::reserve<Node<T, B>>(self.memory);
+        self.memory = memory;
+
+        let slot = match result {
+            Ok(slot) => slot,
+            Err(_) => return (self, Err(value)),
+        };
+
+        let slot = slot.init_field(.value, value);
+        let slot = slot.init_field(.prev, None);
+        let slot = slot.init_field(.next, None);
+        let (node, id) = M::commit(slot);
+
+        match self.ends {
+            Ends::Empty => {
+                self.ends = Ends::NonEmpty {
+                    head: node, tail: id,
+                };
+            }
+            Ends::NonEmpty { head, tail } => {
+                let head = M::write_root_prev(head, Some(id));
+
+                #[require_eliminated(branch)]
+                let node = M::fill_next(node, id, head);
+
+                self.ends = Ends::NonEmpty {
+                    head: node, tail,
+                };
+            }
+        }
+
+        return (self, Ok(()));
+    }
+
+    pub fn pop_front(mut self) -> (Self, Option<T>) {
+        match self.ends {
+            Ends::Empty => return (self, None),
+
+            Ends::NonEmpty { head, tail } => {
+                let (memory, value, _, next) =
+                    M::release_node(self.memory, head);
+                self.memory = memory;
+
+                self.ends = match next {
+                    None => Ends::Empty,
+                    Some(node) => Ends::NonEmpty {
+                        head: M::write_root_prev(node, None),
+                        tail,
+                    },
+                };
+
+                return (self, Some(value));
+            }
+        }
+    }
+
+    pub fn pop_back(mut self) -> (Self, Option<T>) {
+        match self.ends {
+            Ends::Empty => return (self, None),
+
+            Ends::NonEmpty { head, tail } => {
+                let (head, prev) = M::read_prev(head, tail);
+
+                match prev {
+                    None => {
+                        self.ends = Ends::NonEmpty { head, tail };
+                        return self.pop_front();
+                    }
+                    Some(prev) => {
+                        // prev.next の所有権を取り出す
+                        #[require_eliminated(branch)]
+                        let (head, node) = M::take_next(head, prev);
+
+                        #[require_eliminated(branch)]
+                        let (memory, value) =
+                            M::release_tail(self.memory, node);
+                        self.memory = memory;
+
+                        self.ends = Ends::NonEmpty {
+                            head, tail: prev,
+                        };
+
+                        return (self, Some(value));
+                    }
+                }
+            }
+        }
+    }
+}
