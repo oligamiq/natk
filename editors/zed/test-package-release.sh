@@ -18,15 +18,15 @@ archive="$tmp/out/natk-zed-extension-$version.zip"
 unzip -tq "$archive"
 actual=$(unzip -Z1 "$archive" | LC_ALL=C sort)
 expected=$(printf '%s\n' \
-  natk-local/extension.toml \
-  natk-local/extension.wasm \
-  natk-local/grammars/natk.wasm \
-  natk-local/languages/natk/brackets.scm \
-  natk-local/languages/natk/config.toml \
-  natk-local/languages/natk/highlights.scm)
+  natk/extension.toml \
+  natk/extension.wasm \
+  natk/grammars/natk.wasm \
+  natk/languages/natk/brackets.scm \
+  natk/languages/natk/config.toml \
+  natk/languages/natk/highlights.scm)
 [[ "$actual" == "$expected" ]]
 unzip -q "$archive" -d "$tmp/install"
-ext="$tmp/install/natk-local"
+ext="$tmp/install/natk"
 grep -Fx 'repository = "https://github.com/oligamiq/natk"' "$ext/extension.toml"
 grep -Fx "rev = \"$rev\"" "$ext/extension.toml"
 grep -Fx 'path = "editors/zed/grammar"' "$ext/extension.toml"
@@ -40,6 +40,7 @@ from pathlib import Path
 import sys, tomllib
 root = Path(sys.argv[1])
 manifest = tomllib.loads((root / "extension.toml").read_text())
+assert manifest["id"] == "natk" == root.name, "extension ID must match natk archive root"
 languages = [tomllib.loads((root / path / "config.toml").read_text())
              for path in manifest.get("languages", [])]
 assert [c["name"] for c in languages] == ["Natk"], "remote language registration missing Natk"

@@ -8,7 +8,7 @@ diagnostics and semantics use the existing Rust/Chumsky compiler.
 
 Download `natk-zed-extension-VERSION.zip` and its `.sha256` from
 [GitHub Releases](https://github.com/oligamiq/natk/releases).
-The archive contains exactly six installation files under `natk-local/`,
+The archive contains exactly six installation files under `natk/`,
 including the Wasm component and compiled Tree-sitter grammar. It does
 not contain the native `natk-lsp` executable.
 
@@ -16,9 +16,13 @@ not contain the native `natk-lsp` executable.
    PowerShell: `Get-FileHash -Algorithm SHA256 .\natk-zed-extension-VERSION.zip`).
 2. Extract the ZIP into Zed's installed extensions directory. On Windows
    this is `%LOCALAPPDATA%\Zed\extensions\installed`; ensure
-   `installed\natk-local\extension.toml` exists, rather than nesting
+   `installed\natk\extension.toml` exists, rather than nesting
    another ZIP directory inside installed. On Linux the usual path is
    `~/.local/share/zed/extensions/installed`.
+   Migration from v0.1.0 or v0.1.1: with Zed closed, move the old Natk
+   extension directory outside `installed` to a backup. Do not keep both
+   IDs installed; move the derived `extensions/index.json` to a backup so
+   Zed rebuilds it on restart. Do not remove other extensions or settings.
 3. Restart Zed. The installed extension needs no local Rust compiler.
    Install `natk-lsp` separately on the machine executing the project, as
    described below.
@@ -40,8 +44,8 @@ tag version must agree with `extension.toml.in` and `Cargo.toml`.
 Update both versions for the next release, commit the changes, and then:
 
 ```sh
-git tag zed-v0.1.1
-git push origin zed-v0.1.1
+git tag zed-v0.1.2
+git push origin zed-v0.1.2
 ```
 
 Use an unused version; the workflow does not overwrite an existing

@@ -31,7 +31,7 @@ build_dir=$(cd -- "$build_dir" && pwd)
 mkdir -p -- "$(dirname -- "$out")"
 tmp=$(mktemp -d "$(dirname -- "$out")/.zed-release.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
-ext="$tmp/natk-local"
+ext="$tmp/natk"
 mkdir -p "$ext/grammars" "$ext/languages/natk"
 # Zed's GrammarManifestEntry.path allows a grammar in a subdirectory. Pin
 # the actual repository revision, not the developer's absolute checkout.
@@ -63,9 +63,9 @@ grep -Fq '(export "tree_sitter_natk"' "$tmp/grammar.wat" || { echo "Missing Tree
 
 # Six explicit files only; normalize ZIP timestamps and modes. No sources,
 # local paths, credentials, target directory or toolchain binaries are shipped.
-files=(natk-local/extension.toml natk-local/extension.wasm natk-local/grammars/natk.wasm
-       natk-local/languages/natk/brackets.scm natk-local/languages/natk/config.toml
-       natk-local/languages/natk/highlights.scm)
+files=(natk/extension.toml natk/extension.wasm natk/grammars/natk.wasm
+       natk/languages/natk/brackets.scm natk/languages/natk/config.toml
+       natk/languages/natk/highlights.scm)
 archive="natk-zed-extension-$version.zip"
 (
   cd -- "$tmp"

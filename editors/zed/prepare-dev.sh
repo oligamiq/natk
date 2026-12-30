@@ -15,7 +15,7 @@ mkdir "$out/grammar" "$out/extension"
 cp -R "$here/grammar/." "$out/grammar/"
 git -C "$out/grammar" init -q
 git -C "$out/grammar" add -- grammar.js tree-sitter.json LICENSE.tree-sitter src
-git -C "$out/grammar" -c user.name='Natk local grammar' -c user.email='natk-local@invalid' -c commit.gpgsign=false commit -qm 'Local editor grammar snapshot'
+git -C "$out/grammar" -c user.name='Natk local grammar' -c user.email='natk@invalid' -c commit.gpgsign=false commit -qm 'Local editor grammar snapshot'
 rev=$(git -C "$out/grammar" rev-parse HEAD)
 grammar_path="$out/grammar"
 if command -v cygpath >/dev/null 2>&1; then
