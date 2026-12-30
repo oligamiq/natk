@@ -257,8 +257,14 @@ moved fields. Real generic replacement/branch joins, nested swap,
 positional owned Some-to-None restoration and delegated self.take
 returned unique owners and settled two real resources per fixture.
 Actual semantic Restore and physical 2/4-lane swap and 3-to-5-lane
-delegate ABI evidence recorded. Named owned variant payloads (3D),
-unique owned nominal match-expression result transfer (3E; both
+delegate ABI evidence recorded. Stage3D named owned enum payloads
+are verified in both routes: actual anonymous concrete payload owner
+class and task masks, exact named field transfer/wildcard checks,
+real restoration in named matches, nested tuple payload, imported
+generic owner and scalar/terminal nominal expression match. Existing
+explicit enum classification/effect admission remains, anonymous
+semantic report retains actual enclosing instance+variant identity.
+Unique owned nominal match-expression result transfer (3E; both
 routes currently reject nonCopy result independently of named payload)
 and any approved named default ownership policy remain OPEN. Do not
 count Stage3 as complete.

@@ -508,3 +508,33 @@ fn owned_tuple_class_and_task_mask_derive_before_enclosing_enum_ready() {
     let result=execute_with_input_and_storage(&art,100_000_000,source.as_bytes().to_vec(),1024).unwrap();
     assert_eq!(result,Value::U64(0));
 }
+
+#[test]
+fn named_owned_payload_exact_offsets_and_mask_are_inferred_from_children(){
+ let source="resource Task;resource PairRole;resource WinnerRole;#[noncopy]enum Wrapped{Owned{first:Task,stamp:bool,second:Task},Empty}fn main()->u64{return 0;}";
+ let mut inspect=String::new();
+ for (i,name) in ["Task","PairRole","WinnerRole","Wrapped","Owned"].iter().enumerate(){
+  let start=source.find(name).unwrap();inspect.push_str(&format!("let a{i}:u64={start};let b{i}:u64={};",start+name.len()));
+ }
+ inspect.push_str(r#"
+ let task:u64=type_lookup(&input,&table,0,a0,b0);
+ let pair:u64=type_lookup(&input,&table,0,a1,b1);
+ let winner:u64=type_lookup(&input,&table,0,a2,b2);
+ let wrapper:u64=type_lookup(&input,&table,0,a3,b3);
+ let member:u64=member_lookup(&input,&table,wrapper,a4,b4);
+ let payload:u64=member_type(&table,member);
+ if type_lookup(&input,&table,0,a4,b4)!=0{return 101;}
+ if type_kind(&table,payload)!=3||!type_noncopy(&table,payload)||type_lanes(&table,payload)!=3||type_lanes(&table,wrapper)!=4{return 102;}
+ if type_owner_flags(&table,payload)!=(1|(5<<8)){return 103;}
+ let second:u64=member_at(&table,payload,2);if member_offset(&table,second)!=2{return 104;}
+ let status:LayoutResult=derive_task_obligations_full(&mut table,task,pair,winner,0,0);
+ if status.code!=0{return 201+status.code;}
+ if type_owner_flags(&table,payload)!=(3|(5<<8)|(5<<24))||type_owner_flags(&table,wrapper)!=3{return 105;}
+ return 0;
+ "#);
+ let mut registry=STANDARD_MODULES.to_vec();registry.extend_from_slice(MODULES);
+ let driver=DRIVER.replace("inspect(input:&Input,table:&Block,","inspect(input:&Input,table:&mut Block,").replace("inspect(&input,&table,result)","inspect(&input,&mut table,result)").replace("/* INSPECT */",&inspect);
+ let art=compile_with_modules(&driver,&registry).unwrap();
+ let result=execute_with_input_and_storage(&art,100_000_000,source.as_bytes().to_vec(),1024).unwrap();
+ assert_eq!(result,Value::U64(0));
+}

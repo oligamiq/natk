@@ -771,6 +771,16 @@ struct TryBranch {
 }
 fn value_shape(ty: ScalarType, enums: &[EnumDef<'_>]) -> crate::semantic_lowering::ValueShape {
     let nominal = match ty {
+        ScalarType::Product { id, .. } if enums[id as usize].name.is_empty() => {
+            // The anonymous concrete named payload is identified by its
+            // actual enclosing enum instance and declared variant, not
+            // by field spellings or an empty display name.
+            enums.iter().find_map(|parent| {
+                parent.variants.iter().zip(&parent.variant_named).find_map(|((variant, payload), named)| {
+                    (*named && *payload == ty).then(|| format!("{}::{variant}::<payload>", parent.name))
+                })
+            }).unwrap_or_else(|| format!("<anonymous-product:{id}>"))
+        }
         ScalarType::Resource(id)
         | ScalarType::Enum(id)
         | ScalarType::EnumWide { id, .. }
@@ -1079,6 +1089,12 @@ impl<'src, 'sig> Body<'src, 'sig> {
                         resolved.value,
                         resolved.lane_offset,
                     ));
+                } else if self.noncopy(resolved.value) {
+                    return fail(name.span, if self.must_settle(resolved.value) {
+                        "named pattern wildcard cannot discard a MustSettle task owner"
+                    } else {
+                        "named pattern wildcard cannot discard a nonCopy owner"
+                    });
                 }
             }
         } else if let Some(name) = &arm.binding {
@@ -4178,12 +4194,6 @@ fn collect_nominal_layouts<'src>(module: &crate::Module<'src>) -> CResult<Vec<En
                             return fail(v.span, "duplicate enum variant");
                         }
                         let payload = if !v.value.named_fields.is_empty() {
-                            if e.attributes.iter().any(|a| a.value.name.value == "noncopy") {
-                                return fail(
-                                    v.span,
-                                    "nonCopy named payload transfer requires explicit owner-field support",
-                                );
-                            }
                             if v.value.named_fields.len() > 16 {
                                 return fail(v.span, "named variant exceeds logical field limit");
                             }
@@ -4197,14 +4207,12 @@ fn collect_nominal_layouts<'src>(module: &crate::Module<'src>) -> CResult<Vec<En
                                 let allowed = matches!(
                                     ty,
                                     ScalarType::U64 | ScalarType::Bool | ScalarType::Unit
-                                ) || match ty {
-                                    ScalarType::Product { id, .. } => !enums[id as usize].noncopy,
-                                    _ => ty.enum_id().is_some_and(|id| !enums[id as usize].noncopy),
-                                };
+                                    | ScalarType::Resource(_) | ScalarType::Product { .. }
+                                ) || ty.enum_id().is_some();
                                 if !allowed {
                                     return fail(
                                         field.span,
-                                        "named variant field requires finite Copy layout",
+                                        "named variant field requires finite concrete layout",
                                     );
                                 }
                                 fields.push(field.value.name.value);
@@ -4220,6 +4228,15 @@ fn collect_nominal_layouts<'src>(module: &crate::Module<'src>) -> CResult<Vec<En
                                     "named variant exceeds 15 physical payload lanes",
                                 );
                             }
+                            let owned_payload = product_types.iter().any(|ty| {
+                                matches!(ty, ScalarType::Resource(_))
+                                    || matches!(ty, ScalarType::Product { id, .. } if enums[*id as usize].noncopy)
+                                    || ty.enum_id().is_some_and(|id| enums[id as usize].noncopy)
+                            });
+                            // The enclosing explicit enum contract is checked
+                            // against this actual child class below, as with
+                            // positional products. Synthetic payload itself
+                            // cannot be named or annotated by source code.
                             let id = enums.len() as u32;
                             // Anonymous product keyed by real enclosing enum instance
                             // plus this declared variant ordinal; empty name is not a
@@ -4237,7 +4254,7 @@ fn collect_nominal_layouts<'src>(module: &crate::Module<'src>) -> CResult<Vec<En
                                 variant_payload_present: vec![],
                                 variant_named: vec![],
                                 try_tags: None,
-                                noncopy: false,
+                                noncopy: owned_payload,
                                 obligation: ObligationClass::None,
                                 fields: Some(fields),
                                 product_types,
@@ -5590,8 +5607,8 @@ pub fn compile_with_modules_profile_and_lowering(
     Ok((artifact, report))
 }
 // Named nonCopy declarations retain the existing cheap admission check.
-// Compiler-created structural tuples cannot be classified by their
-// synthetic attribute spelling: use the exact finalized child layout.
+// Compiler-created structural tuples and named variant payloads cannot
+// be classified from spelling alone: use the finalized child layout.
 // Keep those layouts for the ordinary lowerer to avoid collecting twice.
 fn owned_product_declaration<'src>(
     module: &crate::Module<'src>,
@@ -5610,7 +5627,13 @@ fn owned_product_declaration<'src>(
     if explicit.is_some() {
         return Ok((explicit, None));
     }
-    if !module.items.iter().any(|item| matches!(&item.value, Item::Struct(st) if st.tuple_layout)) {
+    let candidate = |item: &Spanned<Item<'src>>| match &item.value {
+        Item::Struct(st) => st.tuple_layout,
+        Item::Enum(e) => e.attributes.iter().any(|a| a.value.name.value == "noncopy")
+            && e.variants.iter().any(|v| !v.value.named_fields.is_empty()),
+        _ => false,
+    };
+    if !module.items.iter().any(candidate) {
         return Ok((None, None));
     }
     let layouts = collect_nominal_layouts(module)?;
@@ -5618,6 +5641,10 @@ fn owned_product_declaration<'src>(
         Item::Struct(st) if st.tuple_layout && layouts.iter().any(|def| {
             def.name == st.name.value && def.tuple_layout && def.noncopy
         }) => Some(item.span),
+        Item::Enum(e) if layouts.iter().any(|def| def.name == e.name.value
+            && def.variants.iter().zip(&def.variant_named).any(|((_, ty), named)| {
+                *named && matches!(ty, ScalarType::Product { id, .. } if layouts[*id as usize].noncopy)
+            })) => Some(item.span),
         _ => None,
     });
     Ok((inferred, Some(layouts)))

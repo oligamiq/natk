@@ -771,8 +771,8 @@ fn emit_nominal_expr(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&m
                                 if f.body_end-f.body_start!=1||source_byte(&s,f.body_start)!=95{
                                     let idx:u64=fresh(&layout,&mut decls,base,start,ft);
                                     let offset:u64=member_offset(&layout,field.member);if idx==missing()||!load(&layout,&mut out,target+1+offset,ft)||(ft==2&&!byte(&mut out,167))||!store(&layout,&mut out,idx,ft){return false;}
-                                    if bind_local(&s,&mut locals,f.body_start,f.body_end,ft,0,0,depth,idx,0).code!=0{return false;}
-                                }
+                                    if bind_local(&s,&mut locals,f.body_start,f.body_end,ft,0,0,depth,idx,type_owner_flags(&layout,ft)).code!=0{return false;}
+                                }else if type_noncopy(&layout,ft){return false;}
                                 pos=token_span(next(&s,f.end)).end;
                             },Parsed::Err(e)=>{return false;},
                         }

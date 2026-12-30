@@ -289,3 +289,101 @@ All seven corrected real source/runtime positives, Native packed
 ownership restoration including exact high bit, Rust precise source
 privacy/Try/moved-owner diagnostics and semantic restore reports
 verified again in these final gates. Stage3C bounded complete.
+
+## Stage3D — named owned enum payloads and unique field pattern transfer
+
+Anonymous concrete named payload is classified from its actual finalized
+child types, not textual names or an invented user attribute. Rust
+collects exact nominal fields and finite lane layout, synthetic payload
+owned when any child owned. Existing explicit outer nonCopy enum
+contract remains: unmarked enum containing nonCopy child rejected;
+explicit nonCopy enum containing a Copy aggregate (including named
+all-Copy variant) remains rejected under prior policy. No default
+ownership policy change. Native anonymous row flags256|64 preserve
+exact parent concrete identity and are excluded from source type
+lookup. Initialize owner/task cells8/9 to0. Final child ownership is
+derived only after readiness; exact direct owner bits and converged
+task bits are published, enclosing enum validates explicit class.
+Payload width <=15 lanes, variant discriminant separate; actual
+child fields retain private/public semantics of enclosing variant
+(no new per-field variant visibility syntax).
+
+Actual Rust/Native statement named patterns and nominal expression
+patterns bind each exact resolved field from physical layout and
+actual owner flags. Owned wildcard rejected (MustSettle precise
+diagnostic in Rust); Copy/unit wildcard still legal. Missing/duplicate
+fields and wrong nominal identity rejected. Scope exits, branch joins,
+terminal paths and transient in-flight later Try checks retain existing
+actual owner checks. Named initializer retains canonical declaration
+lane layout and actual source-written evaluation order with pending
+earlier owner protection. Existing Native graph suspension-only
+positional task paths remain explicit restrictions, ordinary CoDrive
+helper/body is verified. NonCopy nominal match-expression RESULT remains
+explicitly rejected in both compilers (Stage3E).
+
+Independent review found no correctness blocker. Anonymous owned
+payloads now participate in actual Rust effect admission via finalized
+layout and existing Native has_owned_product scan, including named-only
+enum without explicit owned struct. Existing Core synchronous supported;
+async, input/storage effect, WASI P1/P2/P3 and raw owned executable
+entry remain rejected. No new effect/host authority. Pure non-task
+resource named product function compiles; no task-mask sentinel.
+Rust report previously displayed empty anonymous payload nominal for
+distinct variants. Actual report maps payload ScalarType to exact
+enclosing enum instance and variant; two unrelated A::Own/B::Own
+fields retain distinct display identity, ordinal, value type, offset,
+source span. No changed ordinary Wasm lowering for this report fix.
+
+Actual RED Native PID1844177 exit101 status161078454663305, Rust
+PID1844619 exit101 "nonCopy named payload transfer requires explicit
+owner-field support". First actual GREEN PID1845333 exit0 53.14s:
+4/4 groups, four runtime fixtures each1122, workers/resumes/settled2/2/2,
+10 negative sources. Extended direct layout fixture initially used
+nested simultaneous &table loan prohibited by current semantics;
+split actual member lookup and offset read (test-only correction).
+Extended PID1848046 exit0 68.62s: core27 focused tests in5 groups:
+Native direct layout13 including exact mask before/after role
+derivation and source lookup exclusion, Native owner4, Native old
+Copy named3, Rust owner4, Rust old Copy named3. Six actual runtime
+paths: generic Linked.take restores ends, branch join, nested tuple
+named payload, scalar/terminal nominal match expressions, imported
+generic named owner via alias. Two real TaskOps exactly settled in
+each. Pure named-only effect boundaries, raw entry and wildcard/early
+Try precise errors, missing field/duplicate, width and unmarked owner
+negatives. Independent review no blocker. Semantic report RED
+PID1850072 assertion on missing correct nominal; actual GREEN
+PID1850260 exit0 26.38s,11/11 (named5, selector3, old named Copy3).
+Native frozen source unchanged by report-only fix.
+
+Exact frozen Native 27 source units, 1,279,290 B SHA256
+`876547ebae60044c5bc9668efb7b62ac7c105a7dcbb9276ab082a692ace4d064`.
+Actual stock PID1850947 exit0 120.47s, seed37.183s,
+new generations37.454/37.390s, no material matched-input regression.
+Three individually validated identical 663,903 B compiler binaries SHA
+`2f5cd6d39ff0d06819280d1c41d6f765482a580dff734fc7656dd361f3f3688d`.
+Six freshly stock-generated real runtime artifacts result1122 each,
+workers/resumes/settlements2/2/2, pure named-only Debug result42,
+async rejection, 12 negative stock sources nonzero and no published
+bytes. All5 production Native Flavor scripts incl341 exhaustive
+actual differential branches plus source-read pass.
+Actual physical WAT Linked func44 four i64 params/results;
+nested Multi pack func44 two i64 parameters/five i64 results;
+scalar expression/imported pack func44 two i64 params/four results;
+no physical memory or globals. Receipts
+`/mnt/xubuntu-extra/natk-list-stage3d-named-owner-evidence/`
+(stock.log, physical-layout.log, final-focus.log, report-green.log).
+
+Stage3E next actual unique owned nominal match-expression result
+slot/merge in ordinary lowering, no generic generated adapter or
+general ownership overwrite. Preserve real terminal/reachable paths.
+Named default ownership remains separate and not authorized in this
+bounded slice. No @/own, region, hidden allocation, Memory change.
+
+Final actual scoped broad gate PID1853855 exit0 411.60s: core240
+in46 logged targeted groups, selected unit/bundle filters, not
+whole workspace. One costly backing-signature/host-index test
+filtered. External stock tests explicitly ignored in ordinary
+harness, six new external artifacts independently exercised above.
+Tooling analysis24/formatter19/protocol8 =51 pass, actual installed
+WASI P1/P2/P3 CLI ignored tests separately executed PID1863043
+exit0 0.63s, 3/3. Final total294 passed. Stage3D bounded complete.

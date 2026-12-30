@@ -394,12 +394,13 @@ pub fn expression_pattern(s:&Input,layout:&Block,sc:u64,ty:u64,arm:ExprNode,env:
     if member_named(&layout,member)!=(fields>0)||(fields==0&&(be>bs)!=member_has_payload(&layout,member)){return pattern_bad();}
     if fields!=0{
         let payload:u64=member_type(&layout,member);let mut seen:u64=0;let mut pos:u64=ns;let mut i:u64=0;
-        if fields!=member_count(&layout,payload)||type_noncopy(&layout,payload){return pattern_bad();}
+        if fields!=member_count(&layout,payload){return pattern_bad();}
         while i<fields{
             match named_binding_at(&s,pos,ne){
                 Parsed::Ok(f)=>{
                     let field:ResolvedProductField=resolve_product_field(&s,&layout,payload,f.name_start,f.name_end,sc);
                     if field.code!=0{return pattern_bad();}
+                    if word(&s,f.body_start,f.body_end,"_")&&type_noncopy(&layout,field.value){return pattern_bad();}
                     let tag:u64=member_ordinal(&layout,field.member);
                     if tag>=64||(seen&(1<<tag))!=0{return pattern_bad();}
                     seen=seen|(1<<tag);pos=token_span(next(&s,f.end)).end;

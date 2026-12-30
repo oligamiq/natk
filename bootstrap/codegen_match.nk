@@ -180,7 +180,7 @@ pub fn emit_match_profile(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,loca
         }
         let arm_first:u64=length(&code);
         if named.count>0{
-            if named.count!=member_count(&layout,payload)||type_noncopy(&layout,payload){return err(5,vs.start,vs.end);}
+            if named.count!=member_count(&layout,payload){return err(5,vs.start,vs.end);}
             let mut fields_seen:u64=0;let mut at:u64=named.body_start;let mut j:u64=0;
             while j<named.count{
                 match named_binding_at(&s,at,named.body_end){
@@ -194,9 +194,9 @@ pub fn emit_match_profile(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,loca
                             let index:u64=fresh(&layout,&mut decls,base,decl_start,field_ty);
                             if index==missing(){return err(11,field.body_start,field.body_end);}
                             if !load(&layout,&mut code,target+1+offset,field_ty)||(field_ty==2&&!byte(&mut code,167))||!store(&layout,&mut code,index,field_ty){return err(100,field.body_start,field.body_end);}
-                            let binding:OwnerResult=bind_local(&s,&mut locals,field.body_start,field.body_end,field_ty,0,0,scope+1,index,0);
+                            let binding:OwnerResult=bind_local(&s,&mut locals,field.body_start,field.body_end,field_ty,0,0,scope+1,index,type_owner_flags(&layout,field_ty));
                             if binding.code!=0{return owner_error(binding);}
-                        }
+                        }else if type_noncopy(&layout,field_ty){return err(5,field.body_start,field.body_end);}
                         let sep:Token=next(&s,field.end);at=token_span(sep).end;
                     },Parsed::Err(e)=>{return err(1,e.start,e.end);},
                 }
