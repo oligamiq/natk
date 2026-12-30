@@ -217,7 +217,17 @@ fn function_hash(
         );
     }
     let params = f.parameters.iter().fold(0u64, |h, a| {
-        roll(h, roll(module_span(a.value.name.span), ty(&a.value.ty)))
+        let value = if let Some(mode) = a.value.receiver {
+            let mode = if mode == natk_core::ReceiverMode::MutableValue {
+                2
+            } else {
+                1
+            };
+            make(70, a.span, 0, mode, module_span(a.value.name.span), 0)
+        } else {
+            ty(&a.value.ty)
+        };
+        roll(h, roll(module_span(a.value.name.span), value))
     });
     let header = roll(
         roll(roll(prefix, module_span(f.name.span)), params),
@@ -229,7 +239,17 @@ fn function_hash(
         f.parameters.len() as u64,
         u64::from(f.public)
             + 2 * u64::from(f.is_async)
-            + 8 * u64::from(!f.type_parameters.is_empty()),
+            + 8 * u64::from(!f.type_parameters.is_empty())
+            + 16 * u64::from(
+                f.parameters
+                    .first()
+                    .is_some_and(|p| p.value.receiver.is_some()),
+            )
+            + 32 * u64::from(
+                f.parameters.first().is_some_and(|p| {
+                    p.value.receiver == Some(natk_core::ReceiverMode::MutableValue)
+                }),
+            ),
         header,
         block(&f.body),
     )
@@ -510,6 +530,7 @@ fn module_parser_accepts_actual_bootstrap_files_and_rejects_malformed() {
         "fn foo(x:u64)->u64 {x+1}",
         "impl A { pub fn echo<T>(x:T)->T{return x;} fn next<T,U>(x:T,y:U)->T{return x;} }",
         "impl A{}",
+        "impl A{pub fn read(self)->u64{return self.x;}pub fn mutate(mut self,v:u64)->Self{self.x=v;return self;}}",
         "impl<T> A<T>{pub fn value<U>(x:Self,y:U)->(T,U){return (x.v,y);}}",
         "impl<T,M:Memory,> List<T,M,>{fn empty()->Self{return Self{value:42};}}",
         "pub resource Handle<T, U,>; resource Different<B>;",
@@ -535,6 +556,8 @@ fn module_parser_accepts_actual_bootstrap_files_and_rejects_malformed() {
     for source in [
         "impl A{extern fn f();}",
         "pub impl A{}",
+        "fn f(self){}",
+        "impl A{fn f(a:u64,self){}}",
         "impl A<B>{}",
         "use a;",
         "use a::;",

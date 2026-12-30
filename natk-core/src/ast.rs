@@ -173,6 +173,14 @@ pub struct Function<'src> {
 pub struct Parameter<'src> {
     pub name: Spanned<&'src str>,
     pub ty: Spanned<Type<'src>>,
+    /// Source receiver syntax. Both modes are ordinary by-value Self
+    /// parameters; mutability affects only the callee's local binding.
+    pub receiver: Option<ReceiverMode>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReceiverMode {
+    Value,
+    MutableValue,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

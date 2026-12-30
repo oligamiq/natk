@@ -336,3 +336,71 @@ accepted. Bound syntax is parsed but no unregistered trait accepted; actual
 Memory semantics remains Stage6. Stage2D by-value receiver declaration +
 typed dot calls (including genuine generic external receiver demand) and
 Stage2E field selector are still OPEN. No Stage2 completion claim.
+
+## Stage2D1 — Explicit by-value receiver declaration
+
+Actual `fn method(self, ...)` and `fn method(mut self, ...)` on an impl
+parse and resolve the original owner as `Self` through the existing typed
+associated registry. Only the first parameter may be the explicit receiver;
+free/host declarations and duplicate/nonfirst receivers reject. The
+parameter has an explicit syntactic ReceiverMode marker, ordinary nominal
+type and by-value ABI (no loan/writeback or new memory representation).
+`mut self` marks only the callee binding mutable; caller Copy value stays
+unchanged and nonCopy owner must be moved or consumed according to existing
+ownership rules. Actual lowering is a normal associated function, so
+`Counter::add(a,14)` returns the new Counter and `a` remains unchanged if
+Copy. Existing `self:Type` explicit ordinary parameter is distinct.
+Native source syntax hash uses a synthetic receiver kind70, source flags
+16/32; callable parameter row10 records mode1/2 with ordinary loan
+mode0. Callable/layout discovery reads marked associated method syntax;
+native begin_function sets mutability only for mutable owned self or the
+existing mutable loan. Exact declaration metadata and source scope remain
+authoritative.
+
+Actual RED PID1674315 exit101: initial parser did not recognize mut self.
+Rust receiver2+generic impl5+static3 passed PID1676048, Native actual status151
+exposed generic signature discovery parsing associated members as free
+functions. Corrected real declared_callable dispatch by registered symbol
+kind; PID1677492 exit0 native generic impl5/module parser2/receiver2.
+Expanded broad actual PID1679393 exit0 87.27s, 63/63 across twelve suites
+(1 pre-existing expensive actual_bootstrap_backing_signatures_and_host_indices
+sweep explicitly filtered, separately passed earlier). Both actual compilers
+move real TestOp through private Held owner receiver, execute result42 and
+one worker/one resume/one settlement, reject duplicate use (native emits
+no bytes); other tests cover Copy original preservation, mutable callee
+returned value, exact generic owner, opaque resource forwarding, syntax
+and mutability/owner loss negatives. Real graph route Native Release;
+no claim that the existing protected graph runs in unsupported profile.
+Parser metadata/hash oracle, static and explicit generic associated,
+signature, original field privacy and product ownership regressions passed.
+
+Independent review found that editor rename of receiver would create an
+invalid declaration. Actual analysis and LSP protocol RED PID1682660 exit101
+(20/21 and 7/8; intended receiver rename/prepareRename assertions). Fixed by
+recording exact marked declaration symbol; both rename and prepareRename
+reject that symbol, but original navigation/definition remains local,
+and explicit ordinary `self:u64` parameter remains renamable. Final actual
+tooling PID1683571 exit0, 46/46 (analysis22, formatter16, LSP protocol8).
+Formatter compiles the result and checks idempotence. No name-only heuristic.
+
+Frozen native source bundle: 27 units, 1,252,533 B, SHA256
+`dd881ca251bdf28b6c4299c6edaf0f78ce0edc0fcc08194110f615776fcaaea7`
+in /mnt/xubuntu-extra/natk-list-stage2d-receiver-evidence/compiler.nkb.
+Fresh 3gen and actual stage3 program proof currently running; not yet
+promoted. Stage2D2 actual lexical self dot-call, D3 typed external concrete
+receiver and D4 actual external generic receiver demand remain OPEN.
+Stage2E field selector OPEN. No Stage2 closure claim.
+
+Final exact stock PID1683999 exit0 117.38s. Three actual validated,
+byte-identical 652,953 B native compiler core modules SHA256
+`7a2ccd0da8a0c7a0c3fe665dbf278085f3b7beca8acf0a4e5feba3d23c101aaa`.
+Prior verified C seed 36.514s on same frozen D1 source; new native
+stage2/3 36.602/36.515s. Stage3 actually compiles six Debug/Release
+Copy/concrete generic/opaque resource explicit-receiver programs,
+all execute result42; six negative compile attempts exit1/0B.
+All five Native Flavor regressions including 341 exhaustive differential
+cases and actual source-read parity passed. Receipts `stock-fp.log`,
+`d1-broad.log`, `tooling-rename-red.log`, `tooling-green.log` and
+three compiler outputs in evidence directory above. D1 bounded explicit
+receiver gate accepted; actual dot syntax remains D2/D3/D4, no Stage2
+completion claim.

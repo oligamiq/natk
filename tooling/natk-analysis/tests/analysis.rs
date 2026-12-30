@@ -542,3 +542,51 @@ fn generic_impl_binders_have_exact_scope_across_methods() {
         Some(other)
     );
 }
+
+#[test]
+fn receiver_name_is_the_actual_local_parameter_not_synthetic_self_type() {
+    let source = "#[copy]struct A{x:u64}impl A{pub fn add(mut self,v:u64)->Self{self.x=self.x+v;return self;}}fn main()->u64{let a:A=A{x:0};let b=A::add(a,42);return b.x;}";
+    let snapshot = Snapshot::new(source);
+    assert!(
+        snapshot.diagnostics.is_empty(),
+        "{:?}",
+        snapshot.diagnostics
+    );
+    let decl = source.find("mut self").unwrap() + "mut ".len();
+    let owner = source.find("struct A").unwrap() + "struct ".len();
+    for (offset, _) in source.match_indices("self") {
+        let id = snapshot.symbol_at(offset).unwrap();
+        assert_eq!(snapshot.symbols[id].name.start, decl);
+        assert_eq!(snapshot.symbols[id].kind, SymbolKind::Parameter);
+        assert!(snapshot.rename_local(source, offset, "other").is_err());
+        assert!(
+            snapshot
+                .rename_local_edits(source, offset, "other")
+                .is_err()
+        );
+    }
+    let type_use = source.find("->Self").unwrap() + 2;
+    assert_eq!(
+        snapshot
+            .symbol_at(type_use)
+            .map(|id| snapshot.symbols[id].name.start),
+        Some(owner)
+    );
+}
+
+#[test]
+fn ordinary_explicit_parameter_named_self_is_not_a_receiver() {
+    let source = "fn identity(self:u64)->u64{return self;}fn main()->u64{return identity(42);}";
+    let snapshot = Snapshot::new(source);
+    assert!(
+        snapshot.diagnostics.is_empty(),
+        "{:?}",
+        snapshot.diagnostics
+    );
+    let decl = source.find("self").unwrap();
+    assert!(!snapshot.is_receiver_symbol(snapshot.symbol_at(decl).unwrap()));
+    assert_eq!(
+        snapshot.rename_local(source, decl, "other").unwrap().len(),
+        2
+    );
+}

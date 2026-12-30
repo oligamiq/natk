@@ -42,6 +42,7 @@ pub struct Snapshot {
     pub partial: bool,
     pub coverage: Option<EditorCheckCoverage>,
     pub(crate) shorthand_bindings: HashSet<usize>,
+    receiver_symbols: HashSet<usize>,
     associated_symbols: HashSet<usize>,
 }
 fn range(s: Span) -> Range<usize> {
@@ -77,6 +78,9 @@ impl Snapshot {
                 result
             }
         }
+    }
+    pub fn is_receiver_symbol(&self, id: usize) -> bool {
+        self.receiver_symbols.contains(&id)
     }
     pub fn symbol_at(&self, offset: usize) -> Option<usize> {
         self.references
@@ -444,7 +448,9 @@ impl<'a> Index<'a> {
     fn function_contents(&mut self, f: &Function<'a>, extent: Span) {
         self.begin_type_parameters(&f.type_parameters, extent);
         for p in &f.parameters {
-            self.ty(&p.value.ty);
+            if p.value.receiver.is_none() {
+                self.ty(&p.value.ty);
+            }
         }
         if let Some(t) = &f.result {
             self.ty(t);
@@ -455,9 +461,14 @@ impl<'a> Index<'a> {
                 &p.value.name,
                 p.span,
                 SymbolKind::Parameter,
-                Some(range(p.value.ty.span)),
+                p.value.receiver.is_none().then(|| range(p.value.ty.span)),
                 f.body.span.start,
             );
+            if p.value.receiver.is_some()
+                && let Some(id) = self.lookup(p.value.name.value)
+            {
+                self.snapshot.receiver_symbols.insert(id);
+            }
         }
         self.block_contents(&f.body.value);
         self.pop();

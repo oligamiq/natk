@@ -263,3 +263,17 @@ fn generic_impl_owner_and_method_angles_preserve_checked_execution() {
     }
     assert_eq!(format(&out, 4, false).as_deref(), Some(out.as_str()));
 }
+
+#[test]
+fn by_value_receiver_source_formatting_preserves_local_mutability_and_copy() {
+    use natk_core::{Value, compile, execute};
+    let source = "#[copy]struct A{x:u64}impl A{pub fn add(mut self,v:u64)->Self{self.x=self.x+v;return self;}pub fn get(self)->u64{return self.x;}}fn main()->u64{let a:A=A{x:14};let b=A::add(a,14);return A::get(a)+A::get(b);}";
+    let out = format(source, 4, false).expect("receiver source formats");
+    for s in [source, out.as_str()] {
+        assert_eq!(
+            execute(&compile(s).unwrap(), 100_000).unwrap(),
+            Value::U64(42)
+        );
+    }
+    assert_eq!(format(&out, 4, false).as_deref(), Some(out.as_str()));
+}

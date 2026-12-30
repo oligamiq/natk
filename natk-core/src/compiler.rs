@@ -3775,7 +3775,8 @@ fn check_function_body<'src, 'sig>(
             Binding {
                 index: offset,
                 ty: sig.parameters[index],
-                mutable: sig.refs[index] == Some(true),
+                mutable: sig.refs[index] == Some(true)
+                    || param.value.receiver == Some(crate::ReceiverMode::MutableValue),
                 moved: false,
                 moved_fields: 0,
                 borrowed: sig.refs[index],

@@ -4,7 +4,8 @@
 // 2 owner module ID; 3/4 name span; 5 nominal result/parameter type;
 // 6 callable public/async flags, or param mode: 0 value, 1 &, 2 &mut;
 // 7 arity/parameter ordinal; 8/9 implementation body/type source span;
-// 10 primitive ID (0 ordinary, 1..15 explicit backing ABI); 11 Wasm function
+// 10 primitive ID (0 ordinary, 1..15 explicit backing ABI), or parameter
+// receiver mode (0 ordinary, 1 self, 2 mut self); 11 Wasm function
 // index (all hosts first). Parameters are contiguous after each callable.
 // Code 1 malformed, 2 type/reference, 3 duplicate parameter/main,
 // 4 unsupported host primitive/attribute, 5 incomplete/duplicate capability,
@@ -39,6 +40,8 @@ use bootstrap::syntax::statement;
 use bootstrap::module_parser::item;
 use bootstrap::module_parser::generic_parameters;
 use bootstrap::module_parser::impl_parameter_at;
+use bootstrap::module_parser::receiver_parameter;
+use bootstrap::module_parser::associated_method;
 use bootstrap::resolve::record_count as symbol_count;
 use bootstrap::resolve::record_field as symbol_field;
 use bootstrap::resolve::lookup;
@@ -302,33 +305,39 @@ fn associated_header(s:&Input,symbols:&Block,scope:u64,n:SyntaxNode,g:SyntaxNode
     if symbol(&s,open)!=40{return false;}
     let mut pos:u64=start;let mut i:u64=0;
     while i<n.count{
-        let name:Token=next(&s,pos);let p:Span=token_span(name);
-        if !identity(name){return false;}
-        let mut earlier:u64=start;let mut j:u64=0;
-        while j<i{
-            let previous:Span=token_span(next(&s,earlier));
-            if same(&s,p.start,p.end,previous.start,previous.end){return false;}
-            let colon:Span=token_span(next(&s,previous.end));
-            match type_parse(&s,colon.end,n.body_start){
-                Parsed::Ok(q)=>{earlier=token_span(next(&s,q.end)).end;},
+        let mut p:Span=token_span(next(&s,pos));let mut end:u64=p.end;
+        if i==0&&(n.aux&16)!=0{
+            match receiver_parameter(&s,pos,n.body_start){
+                Parsed::Ok(q)=>{p=Span{start:q.name_start,end:q.name_end};end=q.end;},
                 Parsed::Err(e)=>{return false;},
             }
-            j=j+1;
+        }else{
+            if !identity(next(&s,pos)){return false;}
+            let colon:Token=next(&s,p.end);if symbol(&s,colon)!=58{return false;}
+            match type_parse(&s,token_span(colon).end,n.body_start){
+                Parsed::Ok(q)=>{if !associated_header_type(&s,&symbols,scope,n,g,impl_params,q,0){return false;}end=q.end;},
+                Parsed::Err(e)=>{return false;},
+            }
         }
-        let colon:Token=next(&s,p.end);
-        if symbol(&s,colon)!=58{return false;}
-        match type_parse(&s,token_span(colon).end,n.body_start){
-            Parsed::Ok(q)=>{
-                if !associated_header_type(&s,&symbols,scope,n,g,impl_params,q,0){return false;}
-                let sep:Token=next(&s,q.end);pos=token_span(sep).end;
-                if symbol(&s,sep)==41{if i+1!=n.count{return false;}}
-                else if symbol(&s,sep)!=44{return false;}
-                else if i+1==n.count{
-                    let close:Token=next(&s,pos);if symbol(&s,close)!=41{return false;}pos=token_span(close).end;
+        let mut earlier:u64=start;let mut j:u64=0;
+        while j<i{
+            let mut previous:Span=token_span(next(&s,earlier));let mut prior_end:u64=previous.end;
+            if j==0&&(n.aux&16)!=0{
+                match receiver_parameter(&s,earlier,n.body_start){
+                    Parsed::Ok(q)=>{previous=Span{start:q.name_start,end:q.name_end};prior_end=q.end;},
+                    Parsed::Err(e)=>{return false;},
                 }
-            },
-            Parsed::Err(e)=>{return false;},
+            }else{
+                let colon:Span=token_span(next(&s,previous.end));
+                match type_parse(&s,colon.end,n.body_start){Parsed::Ok(q)=>{prior_end=q.end;},Parsed::Err(e)=>{return false;},}
+            }
+            if same(&s,p.start,p.end,previous.start,previous.end){return false;}
+            earlier=token_span(next(&s,prior_end)).end;j=j+1;
         }
+        let sep:Token=next(&s,end);pos=token_span(sep).end;
+        if symbol(&s,sep)==41{if i+1!=n.count{return false;}}
+        else if symbol(&s,sep)!=44{return false;}
+        else if i+1==n.count{let close:Token=next(&s,pos);if symbol(&s,close)!=41{return false;}pos=token_span(close).end;}
         i=i+1;
     }
     if n.count==0{let close:Token=next(&s,pos);if symbol(&s,close)!=41{return false;}pos=token_span(close).end;}
@@ -625,25 +634,37 @@ fn callable(s:&Input,types:&Block,t:&mut Block,sym:u64,scope:u64,n:SyntaxNode,ar
     }else if args.count!=0{return bad(2,n.start,n.end);}
     let id:u64=record_count(&t);
     let mut assoc_flag:u64=0;if associated{assoc_flag=4;}
-    if !append(&mut t,1,sym,scope,n.name_start,n.name_end,3,n.aux|assoc_flag|argument_flags(args),n.count,n.body_start,n.body_end,primitive){return bad(7,n.start,n.end);}
+    if !append(&mut t,1,sym,scope,n.name_start,n.name_end,3,(n.aux&15)|assoc_flag|argument_flags(args),n.count,n.body_start,n.body_end,primitive){return bad(7,n.start,n.end);}
     let l:Token=next(&s,params_end);let mut p:u64=token_span(l).end;
     if symbol(&s,l)!=40{return bad(1,n.name_end,p);}
     let mut ordinal:u64=0;
     while ordinal<n.count{
-        let tok:Token=next(&s,p);let np:Span=token_span(tok);
-        if !identity(tok){return bad(1,np.start,np.end);}
+        let mut np:Span=token_span(next(&s,p));let mut receiver:u64=0;
+        let mut ts:u64=0;let mut parsed:ParsedType=ParsedType{code:0,ty:0,mode:0,end:0};
+        if ordinal==0&&(n.aux&16)!=0{
+            if !associated{return bad(2,n.start,n.name_end);}
+            match receiver_parameter(&s,p,n.body_start){
+                Parsed::Ok(q)=>{
+                    np=Span{start:q.name_start,end:q.name_end};receiver=q.aux;ts=np.start;
+                    let self_ty:u64=callable_self_type(&types,args.environment);
+                    if type_kind(&types,self_ty)<2{return bad(2,np.start,np.end);}
+                    parsed=ParsedType{code:0,ty:self_ty,mode:0,end:q.end};
+                },Parsed::Err(e)=>{return bad(1,e.start,e.end);},
+            }
+        }else{
+            if !identity(next(&s,p)){return bad(1,np.start,np.end);}
+            let colon:Token=next(&s,np.end);if symbol(&s,colon)!=58{return bad(1,np.start,np.end);}
+            ts=token_span(colon).end;
+            parsed=ty_at(&s,&types,scope,ts,n.end,true,args);
+            if parsed.code!=0{return bad(parsed.code,ts,parsed.end);}
+        }
         let mut prev:u64=0;
         while prev<ordinal{
             let q:u64=parameter_at(&t,id,prev);
             if same(&s,np.start,np.end,record_field(&t,q,3),record_field(&t,q,4)){return bad(3,np.start,np.end);}
             prev=prev+1;
         }
-        let colon:Token=next(&s,np.end);
-        if symbol(&s,colon)!=58{return bad(1,np.start,np.end);}
-        let ts:u64=token_span(colon).end;
-        let parsed:ParsedType=ty_at(&s,&types,scope,ts,n.end,true,args);
-        if parsed.code!=0{return bad(parsed.code,ts,parsed.end);}
-        if !append(&mut t,2,sym,scope,np.start,np.end,parsed.ty,parsed.mode,ordinal,ts,parsed.end,0){return bad(7,np.start,parsed.end);}
+        if !append(&mut t,2,sym,scope,np.start,np.end,parsed.ty,parsed.mode,ordinal,ts,parsed.end,receiver){return bad(7,np.start,parsed.end);}
         let sep:Token=next(&s,parsed.end);p=token_span(sep).end;
         ordinal=ordinal+1;
         if symbol(&s,sep)==41{
@@ -1148,6 +1169,13 @@ pub fn classify_task_layout(types:&mut Block,t:&Block)->SignatureResult{
     let result:LayoutResult=derive_task_obligations_full(&mut types,op,pair_role,winner,task,ticket);
     if result.code!=0{return bad(6,result.start,result.end);}return ok(0);
 }
+// A registered associated declaration is parsed in its actual associated
+// source context. Receiver syntax must never be enabled for free functions.
+fn declared_callable(s:&Input,symbols:&Block,sym:u64)->Parsed{
+    let st:u64=symbol_field(&symbols,sym,4);let en:u64=symbol_field(&symbols,sym,5);
+    if symbol_field(&symbols,sym,0)==5{return associated_method(&s,st,en);}
+    return item(&s,st,en);
+}
 fn discover_instances(s:&Input,symbols:&Block,types:&mut Block,t:&mut Block,scan_associated:bool)->SignatureResult{
     let mut owner:u64=0;let mut instances:u64=0;
     while owner<record_count(&t){
@@ -1182,7 +1210,7 @@ fn discover_instances(s:&Input,symbols:&Block,types:&mut Block,t:&mut Block,scan
                                 if sym!=missing()&&(symbol_field(&symbols,sym,7)&8)!=0&&symbol_field(&symbols,sym,6)==60{
                                     let st:u64=symbol_field(&symbols,sym,4);let en:u64=symbol_field(&symbols,sym,5);
                                     let target_scope:u64=symbol_field(&symbols,sym,1);
-                                    match item(&s,st,en){
+                                    match declared_callable(&s,&symbols,sym){
                                         Parsed::Ok(n)=>{
                                             let mut impl_params:SyntaxNode=empty();
                                             if associated{match method_impl_parameters(&s,&symbols,sym){Parsed::Ok(p)=>{impl_params=p;},Parsed::Err(e)=>{return bad(2,e.start,e.end);},}}
@@ -1223,7 +1251,7 @@ fn discover_instances(s:&Input,symbols:&Block,types:&mut Block,t:&mut Block,scan
                                             else{
                                                 let st:u64=symbol_field(&symbols,sym,4);let en:u64=symbol_field(&symbols,sym,5);
                                                 let target_scope:u64=symbol_field(&symbols,sym,1);
-                                                match item(&s,st,en){
+                                                match declared_callable(&s,&symbols,sym){
                                                     Parsed::Ok(n)=>{
                                                         let mut impl_params:SyntaxNode=empty();
                                                         match method_impl_parameters(&s,&symbols,sym){Parsed::Ok(p)=>{impl_params=p;},Parsed::Err(e)=>{return bad(2,e.start,e.end);},}
@@ -1396,7 +1424,7 @@ pub fn collect(s:&Input,symbols:&Block,types:&mut Block,t:&mut Block)->Signature
                 let owner:u64=symbol_field(&symbols,i,1);
                 let st:u64=symbol_field(&symbols,i,4);
                 let en:u64=symbol_field(&symbols,i,5);
-                match item(&s,st,en){
+                match declared_callable(&s,&symbols,i){
                     Parsed::Err(e)=>{return bad(1,e.start,e.end);},
                     Parsed::Ok(n)=>{
                         let mut impl_params:SyntaxNode=empty();

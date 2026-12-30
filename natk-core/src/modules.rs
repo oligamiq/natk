@@ -399,7 +399,17 @@ pub(crate) fn with_linked_root<'src, R>(
                     ));
                 }
                 let mut values = HashSet::new();
-                for parameter in &f.parameters {
+                for (index, parameter) in f.parameters.iter().enumerate() {
+                    if parameter.value.receiver.is_some()
+                        && (index != 0
+                            || parameter.value.name.value != "self"
+                            || !matches!(parameter.value.ty.value, Type::Named("Self")))
+                    {
+                        return Err(error(
+                            parameter.span,
+                            "invalid by-value self receiver declaration",
+                        ));
+                    }
                     if !values.insert(parameter.value.name.value) {
                         return Err(error(
                             parameter.value.name.span,

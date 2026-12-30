@@ -364,3 +364,24 @@ fn formatting_preserves_utf16_ranges_crlf_tabs_and_rejects_syntax_errors() {
     let _ = c.wait(|v| v["id"] == 9);
     c.send(json!({"jsonrpc":"2.0","method":"exit"}));
 }
+#[test]
+fn actual_receiver_definition_is_local_but_prepare_rename_rejects() {
+    let mut c = Client::start();
+    c.send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{},"processId":null}}));
+    let _ = c.wait(|v| v["id"] == 1);
+    c.send(json!({"jsonrpc":"2.0","method":"initialized","params":{}}));
+    let uri = "file:///tmp/receiver-sugar.nk";
+    let source = "#[copy]struct A{x:u64}impl A{pub fn add(mut self,v:u64)->Self{self.x=self.x+v;return self;}}fn main()->u64{let a:A=A{x:0};let b=A::add(a,42);return b.x;}";
+    c.send(json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"languageId":"natk","version":1,"text":source}}}));
+    let diag = c.wait(|v| v["method"] == "textDocument/publishDiagnostics");
+    assert_eq!(diag["params"]["diagnostics"], json!([]));
+    let decl = source.find("mut self").unwrap() + 4;
+    let usage = source.find("self.x").unwrap();
+    c.send(json!({"jsonrpc":"2.0","id":2,"method":"textDocument/definition","params":{"textDocument":{"uri":uri},"position":{"line":0,"character":usage}}}));
+    let def = c.wait(|v| v["id"] == 2);
+    assert_eq!(def["result"]["range"]["start"]["character"], decl);
+    c.send(json!({"jsonrpc":"2.0","id":3,"method":"textDocument/prepareRename","params":{"textDocument":{"uri":uri},"position":{"line":0,"character":usage}}}));
+    assert!(c.wait(|v| v["id"] == 3)["result"].is_null());
+    c.send(json!({"jsonrpc":"2.0","id":4,"method":"textDocument/rename","params":{"textDocument":{"uri":uri},"position":{"line":0,"character":usage},"newName":"other"}}));
+    assert!(c.wait(|v| v["id"] == 4).get("error").is_some());
+}

@@ -1167,7 +1167,7 @@ fn begin_function(s:&Input,layout:&Block,sigs:&Block,locals:&mut Block,states:&m
     while i<sig_field(&sigs,owner,7){
         let p:u64=parameter_at(&sigs,owner,i);
         let ty:u64=sig_field(&sigs,p,5);let mode:u64=sig_field(&sigs,p,6);
-        let mut mutable:u64=0;if mode==2{mutable=1;}
+        let mut mutable:u64=0;if mode==2||sig_field(&sigs,p,10)==2{mutable=1;}
         let a:u64=sig_field(&sigs,p,3);let b:u64=sig_field(&sigs,p,4);
         let nc:u64=noncopy_flag(&layout,ty);
         let r:OwnerResult=bind_local(&s,&mut locals,a,b,ty,mode,mutable,0,index,nc);

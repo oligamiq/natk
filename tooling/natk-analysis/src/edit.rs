@@ -55,6 +55,9 @@ impl Snapshot {
         }
         let id = self.symbol_at(offset).ok_or("no resolved local binding")?;
         let symbol = &self.symbols[id];
+        if self.is_receiver_symbol(id) {
+            return Err("receiver declaration has fixed spelling self");
+        }
         if !matches!(symbol.kind, SymbolKind::Local | SymbolKind::Parameter) {
             return Err(
                 "only local and parameter rename is supported until workspace identity is available",

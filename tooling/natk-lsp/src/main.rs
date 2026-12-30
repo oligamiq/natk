@@ -320,6 +320,7 @@ impl Server {
                 if doc.snapshot.partial
                     || !doc.snapshot.diagnostics.is_empty()
                     || !matches!(s.kind, SymbolKind::Local | SymbolKind::Parameter)
+                    || doc.snapshot.is_receiver_symbol(id)
                 {
                     return Ok(Value::Null);
                 }

@@ -425,9 +425,39 @@ where
         .then_ignore(sym(":"))
         .then(ty.clone())
         .map_with(|(name, ty), e| Spanned {
-            value: Parameter { name, ty },
+            value: Parameter {
+                name,
+                ty,
+                receiver: None,
+            },
             span: e.span(),
         });
+    let receiver_parameter =
+        kw("mut")
+            .or_not()
+            .then(ident.clone())
+            .try_map(|(mutable, name), span| {
+                if name.value != "self" {
+                    return Err(Rich::custom(name.span, "by-value receiver must be self"));
+                }
+                let ty = Spanned {
+                    value: Type::Named("Self"),
+                    span: name.span,
+                };
+                Ok(Spanned {
+                    value: Parameter {
+                        name,
+                        ty,
+                        receiver: Some(if mutable.is_some() {
+                            ReceiverMode::MutableValue
+                        } else {
+                            ReceiverMode::Value
+                        }),
+                    },
+                    span,
+                })
+            });
+    let method_parameter = parameter.clone().or(receiver_parameter);
     let function = attr
         .repeated()
         .collect()
@@ -437,8 +467,7 @@ where
         .then(ident)
         .then(type_parameters.clone())
         .then(
-            parameter
-                .clone()
+            method_parameter
                 .separated_by(sym(","))
                 .allow_trailing()
                 .collect()
@@ -499,7 +528,7 @@ where
             function
                 .clone()
                 .repeated()
-                .collect()
+                .collect::<Vec<Spanned<Function<'src>>>>()
                 .delimited_by(sym("{"), sym("}")),
         )
         .try_map(
@@ -509,6 +538,16 @@ where
                         target.span,
                         "generic impl requires declared binders and applied owner",
                     ));
+                }
+                for method in &methods {
+                    for (index, param) in method.value.parameters.iter().enumerate() {
+                        if param.value.receiver.is_some() && index != 0 {
+                            return Err(Rich::custom(
+                                param.span,
+                                "receiver must be first associated parameter",
+                            ));
+                        }
+                    }
                 }
                 Ok(Spanned {
                     value: Item::Impl(ImplDecl {
@@ -679,9 +718,22 @@ where
             span: e.span(),
         });
     function
-        .map(|f| Spanned {
-            value: Item::Function(f.value),
-            span: f.span,
+        .try_map(|f, _| {
+            if let Some(p) = f
+                .value
+                .parameters
+                .iter()
+                .find(|p| p.value.receiver.is_some())
+            {
+                return Err(Rich::custom(
+                    p.span,
+                    "receiver requires actual associated method",
+                ));
+            }
+            Ok(Spanned {
+                value: Item::Function(f.value),
+                span: f.span,
+            })
         })
         .or(impl_decl)
         .or(enum_decl)
