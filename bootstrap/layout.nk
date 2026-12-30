@@ -2,7 +2,7 @@
 // never move and nominal/member IDs remain stable as scopes are collected.
 // Type IDs 1..4 are built-ins; 0 means absent; IDs >=16 index twelve-word rows.
 // Row: kind, scope, name_start, name_end, owner, type_or_lanes,
-// ordinal_or_count, flags (noncopy=1/public=2/task=4/owned-product payload=8), try_success, try_residual,
+// ordinal_or_count, flags (noncopy=1/public=2/task=4/owned-product payload=8/instance=16/tuple=32/members-ready=64/layout-ready=128), try_success/member-offset, try_residual,
 // declaration_start, declaration_end. Member IDs are in a separate API domain.
 // Public layout is the actual stage0 scalar Wasm ABI, not a guest pointer model.
 use std::io::input::Input;
@@ -140,13 +140,13 @@ fn bound_generic(s:&Input,b:&Block,owner:u64,start:u64,end:u64)->u64{
 // compares every resolved concrete argument row. No implicit bare template.
 // Structural tuple identity is distinct from nominal product identity.
 pub fn is_tuple(b:&Block,id:u64)->bool{return type_kind(&b,id)==3&&(cell(&b,id,7)&32)!=0;}
-pub fn applied_type(s:&Input,b:&Block,scope:u64,n:SyntaxNode)->u64{return applied_type_depth(&s,&b,scope,n,0);}
-fn applied_type_depth(s:&Input,b:&Block,scope:u64,n:SyntaxNode,depth:u64)->u64{
+pub fn applied_type(s:&Input,b:&Block,scope:u64,n:SyntaxNode)->u64{return applied_type_depth(&s,&b,scope,n,0,0);}
+fn applied_type_depth(s:&Input,b:&Block,scope:u64,n:SyntaxNode,owner:u64,depth:u64)->u64{
     if depth>=64{return 0;}
-    if n.kind==20{return type_lookup(&s,&b,scope,n.name_start,n.name_end);}
+    if n.kind==20{if owner!=0{let bound:u64=bound_generic(&s,&b,owner,n.name_start,n.name_end);if bound!=0{return bound;}}return type_lookup(&s,&b,scope,n.name_start,n.name_end);}
     if n.kind!=23&&n.kind!=24{return 0;}
     let mut template:u64=0;
-    if n.kind==23{template=generic_template(&b,&s,scope,n.name_start,n.name_end);if template==0||n.count!=cell(&b,template,6){return 0;}}
+    if n.kind==23{if owner!=0&&bound_generic(&s,&b,owner,n.name_start,n.name_end)!=0{return 0;}template=generic_template(&b,&s,scope,n.name_start,n.name_end);if template==0||n.count!=cell(&b,template,6){return 0;}}
     else if n.count==0{return 0;}
     let mut id:u64=16;let end_id:u64=rows(&b)+16;
     while id<end_id{
@@ -154,7 +154,7 @@ fn applied_type_depth(s:&Input,b:&Block,scope:u64,n:SyntaxNode,depth:u64)->u64{
             let mut at:u64=n.body_start;let mut ord:u64=0;let mut matches:bool=true;
             while ord<n.count{
                 match type_parse(&s,at,n.end){
-                    Parsed::Ok(child)=>{let ty:u64=applied_type_depth(&s,&b,scope,child,depth+1);if ty==0||ty!=argument(&b,id,ord){matches=false;}let sep:Token=next(&s,child.end);at=token_span(sep).end;},
+                    Parsed::Ok(child)=>{let ty:u64=applied_type_depth(&s,&b,scope,child,owner,depth+1);if ty==0||ty!=argument(&b,id,ord){matches=false;}let sep:Token=next(&s,child.end);at=token_span(sep).end;},
                     Parsed::Err(e)=>{return 0;},
                 }ord=ord+1;
             }
@@ -245,6 +245,14 @@ pub fn member_type(b:&Block,id:u64)->u64{
 pub fn member_ordinal(b:&Block,id:u64)->u64{
     if cell(&b,id,0)!=5{return missing();}
     return cell(&b,id,6);
+}
+pub fn member_offset(b:&Block,id:u64)->u64{
+    if cell(&b,id,0)!=5{return missing();}
+    return cell(&b,id,8);
+}
+fn layout_ready(b:&Block,id:u64)->bool{
+    let kind:u64=type_kind(&b,id);
+    return kind==1||kind==2||((kind==3||kind==4)&&(cell(&b,id,7)&128)!=0);
 }
 pub fn member_public(b:&Block,id:u64)->bool{return cell(&b,id,0)==5&&(cell(&b,id,7)&2)!=0;}
 pub fn try_success(b:&Block,id:u64)->u64{
@@ -399,17 +407,16 @@ fn aggregate(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode,decl:u64)->LayoutResul
     // A zero enum width is an unfinished identity, never a usable layout.
     // Products remain independent fixed Copy scalar aggregates.
     let mut kind:u64=4;
-    let mut lanes:u64=0;let mut flags:u64=n.aux*2;
+    let lanes:u64=0;let mut flags:u64=n.aux*2;
     if n.kind==65{
-        kind=3;lanes=n.count;
+        kind=3;
         let attr:u64=product_attribute(&s,n);
         if n.count>16||attr==0{return bad(5,n.start,n.end);}
         if attr==2{flags=flags|1;}
     }else if n.kind!=64{return bad(1,n.start,n.end);}
     let id:u64=rows(&b)+16;
     if !append(&mut b,kind,scope,n.name_start,n.name_end,decl,lanes,n.count,flags,n.start,n.end){return bad(11,n.start,n.end);}
-    if kind==4{return ok(id);}
-    return aggregate_members(&s,&mut b,scope,n,id,kind);
+    return ok(id);
 }
 fn aggregate_members(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode,id:u64,kind:u64)->LayoutResult{
     let open:Token=next(&s,n.body_start);
@@ -433,20 +440,12 @@ fn aggregate_members(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode,id:u64,kind:u6
         if kind==3||symbol(&s,marker)==40{
             match type_parse(&s,token_span(marker).end,n.body_end){
                 Parsed::Ok(parsed)=>{
-                    if parsed.kind==20{ty=bound_generic(&s,&b,id,parsed.name_start,parsed.name_end);}else{ty=0;}
-                    if ty==0&&parsed.kind==24{
-                        let tuple:LayoutResult=instantiate_type(&s,&mut b,scope,parsed);
-                        if tuple.code!=0{return tuple;}ty=tuple.value;
-                    }
-                    if ty==0{ty=parse_named_type(&s,&b,scope,parsed);}
+                    let concrete:LayoutResult=instantiate_type_depth(&s,&mut b,scope,parsed,id,0);
+                    if concrete.code!=0{return concrete;}ty=concrete.value;
                     let tk:u64=type_kind(&b,ty);
-                    if kind==3&&ty!=1&&ty!=2{
-                        if !product_owned||tk!=2{return bad(7,parsed.start,parsed.end);}
-                        owned=owned|(1<<index);
-                    }
-                    // Enum identities are already reserved, but their width
-                    // and flags are finalized after all member rows exist.
-                    if kind==4&&ty!=1&&tk!=2&&tk!=3&&tk!=4{return bad(7,parsed.start,parsed.end);}
+                    if kind==3&&product_owned&&tk==2{owned=owned|(1<<index);}
+                    // Real member identities exist now; validate class and
+                    // physical width only after the full dependency graph.
                     if kind==4{
                         let close:Token=next(&s,parsed.end);
                         at=token_span(close).end;
@@ -460,42 +459,48 @@ fn aggregate_members(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode,id:u64,kind:u6
         at=token_span(sep).end;
         index=index+1;
     }
-    if kind==4{return enum_attributes(&s,&mut b,id,n);}
-    if product_owned&&owned==0{return bad(7,n.start,n.end);}
-    if !change(&mut b,id,8,owned)||!change(&mut b,id,9,0){return bad(11,n.start,n.end);}
+    if kind==4{
+        let attr:LayoutResult=enum_attributes(&s,&mut b,id,n);
+        if attr.code!=0{return attr;}
+    }else{
+        if product_owned&&owned==0{return bad(7,n.start,n.end);}
+        if !change(&mut b,id,8,owned)||!change(&mut b,id,9,0){return bad(11,n.start,n.end);}
+    }
+    let flags:u64=cell(&b,id,7);
+    if !change(&mut b,id,7,flags|64){return bad(11,n.start,n.end);}
     return ok(id);
 }
 // Allocate a compiler layout row (not a guest allocation) for an exact
 // concrete template key. Only the already verified scalar product member
 // classes are admitted in this slice; nested nominal members fail closed.
-fn instantiate_type(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode)->LayoutResult{return instantiate_type_depth(&s,&mut b,scope,n,0);}
-fn instantiate_type_depth(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode,depth:u64)->LayoutResult{
+fn instantiate_type(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode)->LayoutResult{return instantiate_type_depth(&s,&mut b,scope,n,0,0);}
+fn instantiate_type_depth(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode,owner:u64,depth:u64)->LayoutResult{
     if depth>=64{return bad(7,n.start,n.end);}
-    if n.kind==20{let ty:u64=type_lookup(&s,&b,scope,n.name_start,n.name_end);if ty==0{return bad(7,n.start,n.end);}return ok(ty);}
+    if n.kind==20{let ty:u64=applied_type_depth(&s,&b,scope,n,owner,depth);if ty==0{return bad(7,n.start,n.end);}return ok(ty);}
     if n.kind!=23&&n.kind!=24{return bad(7,n.start,n.end);}
     let mut template:u64=0;
-    if n.kind==23{template=generic_template(&b,&s,scope,n.name_start,n.name_end);if template==0||n.count!=cell(&b,template,6){return bad(7,n.start,n.end);}}
+    if n.kind==23{if owner!=0&&bound_generic(&s,&b,owner,n.name_start,n.name_end)!=0{return bad(7,n.start,n.end);}template=generic_template(&b,&s,scope,n.name_start,n.name_end);if template==0||n.count!=cell(&b,template,6){return bad(7,n.start,n.end);}}
     else if n.count==0||n.count>16{return bad(7,n.start,n.end);}
     let mut at:u64=n.body_start;let mut i:u64=0;
     // Resolve nested argument keys first; then actual lookup can detect a
     // previously materialized key without duplicating it.
     while i<n.count{
         match type_parse(&s,at,n.end){
-            Parsed::Ok(child)=>{let r:LayoutResult=instantiate_type_depth(&s,&mut b,scope,child,depth+1);if r.code!=0{return r;}let sep:Token=next(&s,child.end);at=token_span(sep).end;},
+            Parsed::Ok(child)=>{let r:LayoutResult=instantiate_type_depth(&s,&mut b,scope,child,owner,depth+1);if r.code!=0{return r;}let sep:Token=next(&s,child.end);at=token_span(sep).end;},
             Parsed::Err(e)=>{return bad(1,e.start,e.end);},
         }i=i+1;
     }
-    let found:u64=applied_type(&s,&b,scope,n);if found!=0{return ok(found);}
+    let found:u64=applied_type_depth(&s,&b,scope,n,owner,depth);if found!=0{return ok(found);}
     let mut candidates:u64=0;let mut row:u64=16;let end_row:u64=rows(&b)+16;
     while row<end_row{if ((type_kind(&b,row)==3||type_kind(&b,row)==4)&&(cell(&b,row,7)&16)!=0)||is_tuple(&b,row){candidates=candidates+1;}row=row+1;}
     if candidates>=256{return bad(7,n.start,n.end);}
     if n.kind==24{
         let id:u64=rows(&b)+16;
-        if !append(&mut b,3,scope,n.start,n.end,0,n.count,n.count,32,n.start,n.end){return bad(11,n.start,n.end);}
+        if !append(&mut b,3,scope,n.start,n.end,0,0,n.count,32|64,n.start,n.end){return bad(11,n.start,n.end);}
         i=0;at=n.body_start;
         while i<n.count{
             match type_parse(&s,at,n.end){
-                Parsed::Ok(child)=>{let ty:u64=applied_type(&s,&b,scope,child);if ty!=1&&ty!=2{return bad(7,child.start,child.end);}if !append(&mut b,8,scope,child.start,child.end,id,ty,i,0,child.start,child.end)||!append(&mut b,5,scope,child.start,child.end,id,ty,i,0,child.start,child.end){return bad(11,child.start,child.end);}let sep:Token=next(&s,child.end);at=token_span(sep).end;},
+                Parsed::Ok(child)=>{let ty:u64=applied_type_depth(&s,&b,scope,child,owner,depth+1);if ty==0{return bad(7,child.start,child.end);}if !append(&mut b,8,scope,child.start,child.end,id,ty,i,0,child.start,child.end)||!append(&mut b,5,scope,child.start,child.end,id,ty,i,0,child.start,child.end){return bad(11,child.start,child.end);}let sep:Token=next(&s,child.end);at=token_span(sep).end;},
                 Parsed::Err(e)=>{return bad(1,e.start,e.end);},
             }i=i+1;
         }
@@ -504,10 +509,10 @@ fn instantiate_type_depth(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode,depth:u64
     let ds:u64=cell(&b,template,10);let de:u64=cell(&b,template,11);
     match item(&s,ds,de){
         Parsed::Ok(st)=>{
-            let sc:u64=cell(&b,template,1);let mut kind:u64=4;let mut lanes:u64=0;
+            let sc:u64=cell(&b,template,1);let mut kind:u64=4;let lanes:u64=0;
             let mut flags:u64=(st.aux&1)*2+16;
             if st.count==0{return bad(7,ds,de);}
-            if st.kind==65{let attr:u64=product_attribute(&s,st);if attr==0||st.count>16{return bad(7,ds,de);}kind=3;lanes=st.count;if attr==2{flags=flags|1;}}
+            if st.kind==65{let attr:u64=product_attribute(&s,st);if attr==0||st.count>16{return bad(7,ds,de);}kind=3;if attr==2{flags=flags|1;}}
             else if st.kind!=64{return bad(7,ds,de);}
             let id:u64=rows(&b)+16;
             if !append(&mut b,kind,sc,st.name_start,st.name_end,template,lanes,st.count,flags,ds,de){return bad(11,ds,de);}
@@ -517,15 +522,14 @@ fn instantiate_type_depth(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode,depth:u64
                 let token:Token=next(&s,p);let param:Span=token_span(token);
                 if !identity(token)||word(&s,param.start,param.end,"u64")||word(&s,param.start,param.end,"bool")||word(&s,param.start,param.end,"str16")||bound_generic(&s,&b,id,param.start,param.end)!=0{return bad(7,param.start,param.end);}
                 match type_parse(&s,at,n.end){
-                    Parsed::Ok(child)=>{let ty:u64=applied_type(&s,&b,scope,child);if ty==0||!append(&mut b,8,sc,param.start,param.end,id,ty,i,0,child.start,child.end){return bad(7,child.start,child.end);}let sep:Token=next(&s,child.end);at=token_span(sep).end;},
+                    Parsed::Ok(child)=>{let ty:u64=applied_type_depth(&s,&b,scope,child,owner,depth+1);if ty==0||!append(&mut b,8,sc,param.start,param.end,id,ty,i,0,child.start,child.end){return bad(7,child.start,child.end);}let sep:Token=next(&s,child.end);at=token_span(sep).end;},
                     Parsed::Err(e)=>{return bad(1,e.start,e.end);},
                 }
                 let sep:Token=next(&s,param.end);p=token_span(sep).end;i=i+1;
             }
-            // Sum headers remain incomplete until the common dependency
-            // pass, which sees all nominal instance IDs and exact payloads.
-            if kind==4{return ok(id);}
-            return aggregate_members(&s,&mut b,sc,st,id,3);
+            // Both product and sum headers remain exact identities until
+            // the dependency pass resolves every member and width.
+            return ok(id);
         },
         Parsed::Err(e)=>{return bad(1,e.start,e.end);},
     }
@@ -577,11 +581,9 @@ fn enum_width(b:&Block,id:u64)->LayoutResult{
         if ty!=1&&ty!=3&&kind!=2&&kind!=3&&kind!=4{return bad(7,ms,me);}
         if kind==2&&!outer{return bad(9,start,end);}
         if kind==3&&outer!=type_noncopy(&b,ty){return bad(9,start,end);}
-        // The admitted nested feature is explicitly nonCopy on both
-        // inner and outer. Ordinary Copy nested sums remain unsupported.
-        if kind==4&&(!outer||!type_noncopy(&b,ty)){return bad(9,start,end);}
+        if kind==4&&outer!=type_noncopy(&b,ty){return bad(9,start,end);}
         let size:u64=type_lanes(&b,ty);
-        if kind==4&&size==0{ready=false;}
+        if !layout_ready(&b,ty){ready=false;}
         else{
             if size>15{return bad(7,ms,me);}
             if size+1>width{width=size+1;}
@@ -601,48 +603,61 @@ fn enum_contains_owned_product(b:&Block,id:u64)->bool{
     }
     return false;
 }
-fn complete_enum_layouts(s:&Input,b:&mut Block)->LayoutResult{
-    // Only headers already reserved at entry; appended member rows cannot
-    // become candidates. Existing completed scopes are not filled twice.
-    let limit:u64=rows(&b)+16;
+fn product_width(b:&Block,id:u64)->LayoutResult{
+    let outer:bool=type_noncopy(&b,id);let count:u64=member_count(&b,id);
+    let mut width:u64=0;let mut i:u64=0;
+    while i<count{
+        let m:u64=member_at(&b,id,i);let ty:u64=member_type(&b,m);let kind:u64=type_kind(&b,ty);
+        let st:u64=cell(&b,m,10);let en:u64=cell(&b,m,11);
+        if m==0||ty==0{return bad(7,st,en);}
+        if ty!=1&&ty!=2&&!(outer&&kind==2)&&!(!outer&&(kind==3||kind==4)&&!type_noncopy(&b,ty)){return bad(7,st,en);}
+        if !layout_ready(&b,ty){return ok(0);}
+        let lanes:u64=type_lanes(&b,ty);if lanes>16-width{return bad(7,st,en);}
+        width=width+lanes;i=i+1;
+    }
+    return ok(width);
+}
+fn finish_product_offsets(b:&mut Block,id:u64)->bool{
+    let count:u64=member_count(&b,id);let mut i:u64=0;let mut offset:u64=0;
+    while i<count{let m:u64=member_at(&b,id,i);let ty:u64=member_type(&b,m);let width:u64=type_lanes(&b,ty);if !change(&mut b,m,8,offset){return false;}offset=offset+width;i=i+1;}
+    return true;
+}
+fn complete_layouts(s:&Input,b:&mut Block)->LayoutResult{
+    // A declaration may discover new exact applied keys in its members.
+    // Their newly appended headers are visited in the same bounded pass.
     let mut id:u64=16;
-    while id<limit{
-        if type_kind(&b,id)==4&&type_lanes(&b,id)==0{
-            let st:u64=cell(&b,id,10);let en:u64=cell(&b,id,11);
-            let scope:u64=cell(&b,id,1);
+    while id<rows(&b)+16{
+        let kind:u64=type_kind(&b,id);
+        if (kind==3||kind==4)&&(cell(&b,id,7)&64)==0{
+            let st:u64=cell(&b,id,10);let en:u64=cell(&b,id,11);let scope:u64=cell(&b,id,1);
             match item(&s,st,en){
                 Parsed::Ok(n)=>{
-                    if n.kind!=64||n.end!=en||n.count!=member_count(&b,id){return bad(1,st,en);}
-                    let r:LayoutResult=aggregate_members(&s,&mut b,scope,n,id,4);
-                    if r.code!=0{return r;}
+                    if (kind==3&&n.kind!=65)||(kind==4&&n.kind!=64)||n.end!=en||n.count!=member_count(&b,id){return bad(1,st,en);}
+                    let r:LayoutResult=aggregate_members(&s,&mut b,scope,n,id,kind);if r.code!=0{return r;}
                 },
                 Parsed::Err(e)=>{return bad(1,e.start,e.end);},
             }
         }
         id=id+1;
     }
-    // Every member and every noncopy flag is now available. Each progress
-    // pass finalizes real acyclic dependencies; no-progress means a cycle.
-    // Width only changes 0 -> exact final value once, bounding the loop.
+    let limit:u64=rows(&b)+16;
+    // No ready layout is ever changed. Any unresolved inline recursion
+    // results in a no-progress pass; no implicit backing or pointer.
     while true{
-        let mut pending:bool=false;let mut progress:bool=false;
-        let mut first:u64=0;
+        let mut pending:bool=false;let mut progress:bool=false;let mut first:u64=0;
         id=16;
         while id<limit{
-            if type_kind(&b,id)==4&&type_lanes(&b,id)==0{
-                let r:LayoutResult=enum_width(&b,id);
+            let kind:u64=type_kind(&b,id);
+            if (kind==3||kind==4)&&!layout_ready(&b,id){
+                let mut r:LayoutResult=ok(0);
+                if kind==3{r=product_width(&b,id);}else{r=enum_width(&b,id);}
                 if r.code!=0{return r;}
-                if r.value==0{
-                    pending=true;
-                    if first==0{first=id;}
-                }else{
-                    // No recursion or repeated expansion: ready members
-                    // already hold exact widths and their containment bit.
-                    if enum_contains_owned_product(&b,id){
-                        let flags:u64=cell(&b,id,7);
-                        if !change(&mut b,id,7,flags|8){return bad(11,cell(&b,id,10),cell(&b,id,11));}
-                    }
-                    if !change(&mut b,id,5,r.value){return bad(11,cell(&b,id,10),cell(&b,id,11));}
+                if r.value==0{pending=true;if first==0{first=id;}}
+                else{
+                    let mut flags:u64=cell(&b,id,7)|128;
+                    if kind==4&&enum_contains_owned_product(&b,id){flags=flags|8;}
+                    if kind==3&&!finish_product_offsets(&mut b,id){return bad(11,cell(&b,id,10),cell(&b,id,11));}
+                    if !change(&mut b,id,5,r.value)||!change(&mut b,id,7,flags){return bad(11,cell(&b,id,10),cell(&b,id,11));}
                     progress=true;
                 }
             }
@@ -653,6 +668,7 @@ fn complete_enum_layouts(s:&Input,b:&mut Block)->LayoutResult{
     }
     return bad(12,0,0);
 }
+
 fn pass(s:&Input,b:&mut Block,scope:u64,start:u64,end:u64,kind:u64)->LayoutResult{
     let mut at:u64=start;
     while at<end{
@@ -689,7 +705,7 @@ pub fn collect_layouts(s:&Input,b:&mut Block,scope:u64,start:u64,end:u64)->Layou
     if p.code!=0{return p;}
     let e:LayoutResult=pass(&s,&mut b,scope,start,end,64);
     if e.code!=0{return e;}
-    return complete_enum_layouts(&s,&mut b);
+    return complete_layouts(&s,&mut b);
 }
 
 // Pass using resolved declaration records. Alias records are source-backed and
@@ -759,5 +775,5 @@ pub fn collect_resolved_layouts(s:&Input,symbols:&Block,b:&mut Block)->LayoutRes
             }i=i+1;
         }
     }
-    return complete_enum_layouts(&s,&mut b);
+    return complete_layouts(&s,&mut b);
 }

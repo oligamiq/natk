@@ -63,6 +63,7 @@ use bootstrap::layout::applied_type;
 use bootstrap::layout::is_tuple;
 use bootstrap::layout::try_success;
 use bootstrap::layout::member_ordinal;
+use bootstrap::layout::member_offset;
 use bootstrap::signatures::host_count;
 use bootstrap::signatures::flavor_relation;
 use bootstrap::signatures::flavor_profitable;
@@ -680,10 +681,10 @@ fn emit_stmt_mode(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut 
         let mut at:u64=n.name_start;let mut i:u64=0;
         while i<n.count{
             let token:Token=next(&s,at);let p:Span=token_span(token);if !identity(token)||p.end>n.name_end{return bad(1,p.start,p.end);}
-            let member:u64=member_at(&layout,ty,i);let field:u64=member_type(&layout,member);
+            let member:u64=member_at(&layout,ty,i);let field:u64=member_type(&layout,member);let offset:u64=member_offset(&layout,member);
             if p.end-p.start!=1||source_byte(&s,p.start)!=95{
                 let local:u64=fresh(&layout,&mut decls,base,decl_start,field);
-                if local==missing()||!local_get(&mut code,temp+i)||(field==2&&!byte(&mut code,167))||!store(&layout,&mut code,local,field){return emit_error(n);}
+                if local==missing()||!load(&layout,&mut code,temp+offset,field)||(field==2&&!byte(&mut code,167))||!store(&layout,&mut code,local,field){return emit_error(n);}
                 let bound:OwnerResult=bind_local(&s,&mut locals,p.start,p.end,field,0,n.aux,scope,local,0);if bound.code!=0{return owner_error(bound);}
             }
             let sep:Token=next(&s,p.end);at=token_span(sep).end;i=i+1;
@@ -711,14 +712,14 @@ fn emit_stmt_mode(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut 
                     if type_kind(&layout,ty)==3{
                         if type_noncopy(&layout,ty){return bad(2,lhs.start,lhs.end);}
                         let m:u64=member_lookup(&s,&layout,ty,lhs.right_start,lhs.right_end);
-                        offset=member_ordinal(&layout,m);expected=member_type(&layout,m);
+                        offset=member_offset(&layout,m);expected=member_type(&layout,m);
                     }else if type_kind(&layout,ty)!=4||!type_noncopy(&layout,ty){return bad(2,lhs.start,lhs.end);}
                     let lv:CheckResult=typed(&s,&symbols,&layout,&sigs,&locals,owner,lhs,expected);
                     if lv.code!=0{return lv;}
                     if !emit_span_profile(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,decl_start,n.body_start,n.body_end,expected,policy)||(expected==2&&!byte(&mut code,173)){return emit_error(n);}
                     let after:OwnerResult=can_mutate(&locals,row);if after.code!=0{return owner_error(after);}
                     let index:u64=local_index(&locals,row);
-                    if index==missing()||!local_set(&mut code,index+offset){return emit_error(n);}return good(0);
+                    if index==missing()||!store(&layout,&mut code,index+offset,expected){return emit_error(n);}return good(0);
                 }
                 return bad(2,lhs.start,lhs.end);
             },

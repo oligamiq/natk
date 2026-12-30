@@ -326,7 +326,7 @@ fn owner_product_exact_sixteen_lane_mask_and_high_field_must_settle() {
     );
     assert_product_error(
         &wide_product_source(true, false),
-        "initial product needs 1..16 scalar fields",
+        "product needs 1..16 logical fields",
     );
 }
 

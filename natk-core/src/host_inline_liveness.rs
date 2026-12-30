@@ -96,7 +96,12 @@ impl<'src> Live<'src> {
         fields
             .iter()
             .enumerate()
-            .filter_map(|(index, field)| demand.wants(field).then_some(index as u32))
+            .filter(|(_, field)| demand.wants(field))
+            .flat_map(|(index, _)| {
+                let def = &enums[id as usize];
+                let offset = product_lane_offset(def, index);
+                offset..offset + def.product_types[index].layout().len() as u32
+            })
             .collect()
     }
 }

@@ -301,6 +301,8 @@ pub enum ScalarType {
     Resource(u32),
     Enum(u32),
     EnumWide { id: u32, payload: u8 },
+    // Historical ABI field name: this is the physical lane count, not
+    // the number of logical members (held by the concrete EnumDef).
     Product { id: u32, fields: u8 },
     Str16,
     Bool,
@@ -458,6 +460,15 @@ struct EnumDef<'src> {
     product_types: Vec<ScalarType>,
     resource: bool,
 }
+fn product_lane_count(def: &EnumDef<'_>) -> usize {
+    def.product_types.iter().map(|t| t.layout().len()).sum()
+}
+fn product_lane_offset(def: &EnumDef<'_>, ordinal: usize) -> u32 {
+    def.product_types[..ordinal]
+        .iter()
+        .map(|t| t.layout().len() as u32)
+        .sum()
+}
 fn task_obligation(ty: ScalarType, enums: &[EnumDef<'_>]) -> bool {
     let id = match ty {
         ScalarType::Resource(id) | ScalarType::Product { id, .. } => Some(id),
@@ -563,10 +574,10 @@ fn scalar(ty: &Spanned<Type<'_>>, enums: &[EnumDef<'_>]) -> CResult<ScalarType> 
             let id = enums.iter().position(|e| e.name == name).unwrap();
             Ok(if enums[id].resource {
                 ScalarType::Resource(id as u32)
-            } else if let Some(fields) = &enums[id].fields {
+            } else if enums[id].fields.is_some() {
                 ScalarType::Product {
                     id: id as u32,
-                    fields: fields.len() as u8,
+                    fields: product_lane_count(&enums[id]) as u8,
                 }
             } else {
                 enum_type(id as u32, &enums[id])
@@ -1275,12 +1286,12 @@ impl<'src, 'sig> Body<'src, 'sig> {
             span: name.span,
             message: "unknown product".into(),
         })?;
-        let Some(fields) = &self.enums[id].fields else {
+        let Some(_) = &self.enums[id].fields else {
             return fail(name.span, "not a product type");
         };
         Ok(ScalarType::Product {
             id: id as u32,
-            fields: fields.len() as u8,
+            fields: product_lane_count(&self.enums[id]) as u8,
         })
     }
     fn product_member(
@@ -1775,9 +1786,10 @@ impl<'src, 'sig> Body<'src, 'sig> {
             Expr::StructLiteral { name, fields } => {
                 let product = self.product_context(name, Some(ty))?;
                 require_type(node.span, ty, product)?;
-                let ScalarType::Product { id, fields: count } = product else {
+                let ScalarType::Product { id, .. } = product else {
                     unreachable!()
                 };
+                let count = self.enums[id as usize].product_types.len();
                 let local = self.fresh_local(product);
                 let mut seen = 0u32;
                 // The already initialized fields are real transient owners
@@ -1815,7 +1827,10 @@ impl<'src, 'sig> Body<'src, 'sig> {
                             self.active_task_args += 1;
                         }
                     }
-                    self.push(I::LocalSet(local + index));
+                    self.store(
+                        local + product_lane_offset(&self.enums[id as usize], index as usize),
+                        field_ty,
+                    );
                 }
                 if seen != (1u32 << count) - 1 {
                     return fail(node.span, "missing product initializer");
@@ -1826,17 +1841,21 @@ impl<'src, 'sig> Body<'src, 'sig> {
             }
             Expr::Member { value, name } => {
                 if let Some((product, index, field_ty)) = self.product_member(value, name)? {
+                    let ScalarType::Product { id, .. } = product else {
+                        unreachable!()
+                    };
+                    let offset = product_lane_offset(&self.enums[id as usize], index as usize);
                     if let Expr::Name(binding) = value.value {
                         let b = self.lookup_live(binding, value.span)?;
                         if self.noncopy(field_ty) {
                             self.mark_product_field_moved(binding, index);
                         }
-                        self.push(I::LocalGet(b.index + index));
+                        self.load(b.index + offset, field_ty);
                     } else {
                         self.expr(value, Some(product))?;
                         let local = self.fresh_local(product);
                         self.store(local, product);
-                        self.push(I::LocalGet(local + index));
+                        self.load(local + offset, field_ty);
                     }
                     if field_ty == ScalarType::Bool {
                         self.push(I::I32WrapI64);
@@ -2851,7 +2870,10 @@ impl<'src, 'sig> Body<'src, 'sig> {
                     }
                     let field = self.enums[id as usize].product_types[i];
                     let index = self.fresh_local(field);
-                    self.push(I::LocalGet(temp + i as u32));
+                    self.load(
+                        temp + product_lane_offset(&self.enums[id as usize], i),
+                        field,
+                    );
                     if field == ScalarType::Bool {
                         self.push(I::I32WrapI64);
                     }
@@ -2872,6 +2894,10 @@ impl<'src, 'sig> Body<'src, 'sig> {
             Statement::Assign { target, value } => {
                 if let Expr::Member { value: owner, name } = &target.value {
                     if let Some((product, index, field_ty)) = self.product_member(owner, name)? {
+                        let ScalarType::Product { id, .. } = product else {
+                            unreachable!()
+                        };
+                        let offset = product_lane_offset(&self.enums[id as usize], index as usize);
                         if self.noncopy(product) {
                             return fail(
                                 target.span,
@@ -2892,7 +2918,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
                         if field_ty == ScalarType::Bool {
                             self.push(I::I64ExtendI32U);
                         }
-                        self.push(I::LocalSet(b.index + index));
+                        self.store(b.index + offset, field_ty);
                         return Ok(false);
                     }
                     let b = self.projection(owner, name.value)?;
@@ -3549,214 +3575,235 @@ fn collect_nominal_layouts<'src>(module: &crate::Module<'src>) -> CResult<Vec<En
             });
         }
     }
-    for item in &module.items {
-        if let Item::Struct(st) = &item.value {
-            if enums.iter().any(|d| d.name == st.name.value)
-                || matches!(st.name.value, "u64" | "bool" | "str16")
-            {
-                return fail(st.name.span, "duplicate/reserved type name");
-            }
-            if st.attributes.len() != 1
-                || !matches!(st.attributes[0].value.name.value, "copy" | "noncopy")
-                || !st.attributes[0].value.arguments.is_empty()
-            {
-                return fail(
-                    st.name.span,
-                    "initial product subset requires explicit #[copy] or #[noncopy]",
-                );
-            }
-            if st.fields.is_empty() || st.fields.len() > 16 {
-                return fail(item.span, "initial product needs 1..16 scalar fields");
-            }
-            let noncopy = st.attributes[0].value.name.value == "noncopy";
-            let mut fields = Vec::new();
-            let mut product_types = Vec::new();
-            for field in &st.fields {
-                if st.public && !field.value.public {
-                    return fail(
-                        field.span,
-                        "initial public product requires explicitly public fields",
-                    );
-                }
-                if fields.contains(&field.value.name.value) {
-                    return fail(field.span, "duplicate product field");
-                }
-                let ty = scalar(&field.value.ty, &enums)?;
-                if !matches!(ty, ScalarType::U64 | ScalarType::Bool)
-                    && !(noncopy && matches!(ty, ScalarType::Resource(_)))
-                {
-                    return fail(
-                        field.span,
-                        "initial product fields must be u64, bool, or explicitly nonCopy opaque resource",
-                    );
-                }
-                fields.push(field.value.name.value);
-                product_types.push(ty);
-            }
-            if noncopy
-                && !product_types
-                    .iter()
-                    .any(|ty| matches!(ty, ScalarType::Resource(_)))
-            {
-                return fail(
-                    item.span,
-                    "initial nonCopy product requires at least one opaque resource field",
-                );
-            }
-            enums.push(EnumDef {
-                name: st.name.value,
-                generic_origin: st.generic_origin,
-                tuple_layout: st.tuple_layout,
-                variants: vec![],
-                try_tags: None,
-                noncopy,
-                obligation: ObligationClass::None,
-                fields: Some(fields),
-                product_types,
-                resource: false,
-            });
-        }
-    }
-    // Linked modules are root-first, so a root wrapper may refer to a
-    // module's later enum. Resolve only declared acyclic dependencies in
-    // stable source order; never invent a placeholder layout or permit a
-    // recursively-sized nominal. Existing already-ordered layouts retain
-    // their relative order and all linked names remain exact.
+    // Preserve existing products-first order for independent declarations,
+    // but complete only layouts whose concrete dependencies are known.
     let mut declared = std::collections::HashSet::new();
     let mut remaining = Vec::new();
-    for item in &module.items {
-        if let Item::Enum(e) = &item.value {
-            if !declared.insert(e.name.value)
-                || enums.iter().any(|d| d.name == e.name.value)
-                || matches!(e.name.value, "u64" | "bool" | "str16")
+    for kind in [true, false] {
+        for item in &module.items {
+            let name = match &item.value {
+                Item::Struct(st) if kind => &st.name,
+                Item::Enum(e) if !kind => &e.name,
+                _ => continue,
+            };
+            if !declared.insert(name.value)
+                || enums.iter().any(|d| d.name == name.value)
+                || matches!(name.value, "u64" | "bool" | "str16")
             {
-                return fail(e.name.span, "duplicate/reserved type name");
+                return fail(name.span, "duplicate/reserved type name");
             }
-            remaining.push((item, e));
+            remaining.push(item);
         }
     }
     while !remaining.is_empty() {
         let count = remaining.len();
         let mut deferred = Vec::new();
-        for (item, e) in remaining {
-            if e.variants.iter().any(|v|matches!(
-                v.value.payload.as_ref().map(|t|&t.value),
-                Some(Type::Named(name)) if declared.contains(name) && !enums.iter().any(|d|d.name==*name)
-            )){
-                deferred.push((item,e));continue;
+        for item in remaining {
+            let unfinished = |ty: &Spanned<Type<'_>>| {
+                matches!(&ty.value,
+                Type::Named(name) if declared.contains(name) && !enums.iter().any(|d| d.name == *name))
+            };
+            let pending = match &item.value {
+                Item::Struct(st) => st.fields.iter().any(|f| unfinished(&f.value.ty)),
+                Item::Enum(e) => e
+                    .variants
+                    .iter()
+                    .any(|v| v.value.payload.as_ref().is_some_and(unfinished)),
+                _ => unreachable!(),
+            };
+            if pending {
+                deferred.push(item);
+                continue;
             }
-            let mut variants = Vec::new();
-            for v in &e.variants {
-                if variants.iter().any(|(name, _)| *name == v.value.name.value) {
-                    return fail(v.span, "duplicate enum variant");
+            match &item.value {
+                Item::Struct(st) => {
+                    if st.attributes.len() != 1
+                        || !matches!(st.attributes[0].value.name.value, "copy" | "noncopy")
+                        || !st.attributes[0].value.arguments.is_empty()
+                    {
+                        return fail(
+                            st.name.span,
+                            "initial product subset requires explicit #[copy] or #[noncopy]",
+                        );
+                    }
+                    if st.fields.is_empty() || st.fields.len() > 16 {
+                        return fail(item.span, "product needs 1..16 logical fields");
+                    }
+                    let noncopy = st.attributes[0].value.name.value == "noncopy";
+                    let mut fields = Vec::new();
+                    let mut product_types = Vec::new();
+                    for field in &st.fields {
+                        if st.public && !field.value.public {
+                            return fail(
+                                field.span,
+                                "initial public product requires explicitly public fields",
+                            );
+                        }
+                        if fields.contains(&field.value.name.value) {
+                            return fail(field.span, "duplicate product field");
+                        }
+                        let ty = scalar(&field.value.ty, &enums)?;
+                        if !matches!(ty, ScalarType::U64 | ScalarType::Bool)
+                            && !(noncopy && matches!(ty, ScalarType::Resource(_)))
+                            && !(!noncopy
+                                && match ty {
+                                    ScalarType::Product { id, .. } => !enums[id as usize].noncopy,
+                                    _ => ty.enum_id().is_some_and(|id| !enums[id as usize].noncopy),
+                                })
+                        {
+                            return fail(
+                                field.span,
+                                "product fields must have supported finite Copy layout or be explicitly nonCopy opaque resource",
+                            );
+                        }
+                        fields.push(field.value.name.value);
+                        product_types.push(ty);
+                    }
+                    if noncopy
+                        && !product_types
+                            .iter()
+                            .any(|ty| matches!(ty, ScalarType::Resource(_)))
+                    {
+                        return fail(
+                            item.span,
+                            "initial nonCopy product requires at least one opaque resource field",
+                        );
+                    }
+                    if product_types
+                        .iter()
+                        .map(|t| t.layout().len())
+                        .sum::<usize>()
+                        > 16
+                    {
+                        return fail(item.span, "product exceeds 16 physical lanes");
+                    }
+                    enums.push(EnumDef {
+                        name: st.name.value,
+                        generic_origin: st.generic_origin,
+                        tuple_layout: st.tuple_layout,
+                        variants: vec![],
+                        try_tags: None,
+                        noncopy,
+                        obligation: ObligationClass::None,
+                        fields: Some(fields),
+                        product_types,
+                        resource: false,
+                    });
                 }
-                let payload = v
-                    .value
-                    .payload
-                    .as_ref()
-                    .map(|t| scalar(t, &enums))
-                    .transpose()?
-                    .unwrap_or(ScalarType::Unit);
-                if !matches!(
-                    payload,
-                    ScalarType::Unit
-                        | ScalarType::U64
-                        | ScalarType::Product { .. }
-                        | ScalarType::Resource(_)
-                ) && !payload
-                    .enum_id()
-                    .is_some_and(|id| enums[id as usize].noncopy)
-                    || payload.layout().len() > 15
-                {
-                    return fail(
-                        v.span,
-                        "enum payload must be unit, u64, resource, explicit scalar product, or acyclic nonCopy enum (<=15 payload lanes)",
-                    );
+                Item::Enum(e) => {
+                    let mut variants = Vec::new();
+                    for v in &e.variants {
+                        if variants.iter().any(|(name, _)| *name == v.value.name.value) {
+                            return fail(v.span, "duplicate enum variant");
+                        }
+                        let payload = v
+                            .value
+                            .payload
+                            .as_ref()
+                            .map(|t| scalar(t, &enums))
+                            .transpose()?
+                            .unwrap_or(ScalarType::Unit);
+                        if !matches!(
+                            payload,
+                            ScalarType::Unit
+                                | ScalarType::U64
+                                | ScalarType::Product { .. }
+                                | ScalarType::Resource(_)
+                        ) && payload.enum_id().is_none()
+                            || payload.layout().len() > 15
+                        {
+                            return fail(
+                                v.span,
+                                "enum payload must be unit, u64, resource, explicit product, or acyclic enum (<=15 payload lanes)",
+                            );
+                        }
+                        variants.push((v.value.name.value, payload));
+                    }
+                    if variants.is_empty() {
+                        return fail(item.span, "empty enums unsupported");
+                    }
+                    let mut try_tags = None;
+                    let mut noncopy = false;
+                    for attr in &e.attributes {
+                        if attr.value.name.value == "noncopy"
+                            && attr.value.arguments.is_empty()
+                            && !noncopy
+                        {
+                            noncopy = true;
+                            continue;
+                        }
+                        if attr.value.name.value != "try"
+                            || attr.value.arguments.len() != 2
+                            || try_tags.is_some()
+                            || variants.len() != 2
+                        {
+                            return fail(
+                                attr.span,
+                                "supported enum contract is #[try(success,residual)] for two variants",
+                            );
+                        }
+                        let tag = |n| variants.iter().position(|v| v.0 == n);
+                        let Some(a) = tag(attr.value.arguments[0].value) else {
+                            return fail(attr.span, "unknown Try success variant");
+                        };
+                        let Some(b) = tag(attr.value.arguments[1].value) else {
+                            return fail(attr.span, "unknown Try residual variant");
+                        };
+                        if a == b {
+                            return fail(attr.span, "Try success and residual must differ");
+                        }
+                        try_tags = Some((a, b));
+                    }
+                    // The already-validated one-lane resource/u64 product is
+                    // an ordinary owned payload. Its active variant carries every
+                    // original field; inactive payload padding is not an owner.
+                    if variants.iter().any(|(_, p)| {
+                        matches!(p, ScalarType::Resource(_))
+                            || matches!(p,ScalarType::Product{id,..} if enums[*id as usize].noncopy)
+                            || p.enum_id().is_some_and(|id| enums[id as usize].noncopy)
+                    }) && !noncopy
+                    {
+                        return fail(
+                            item.span,
+                            "resource or nonCopy payload requires explicit nonCopy enum",
+                        );
+                    }
+                    if noncopy
+                        && variants.iter().any(|(_, p)| {
+                            matches!(p,ScalarType::Product{id,..} if !enums[*id as usize].noncopy)
+                                || p.enum_id().is_some_and(|id| !enums[id as usize].noncopy)
+                        })
+                    {
+                        // Do not silently broaden the older unrelated Copy-product
+                        // payload contract in an explicit nonCopy enum.
+                        return fail(
+                            item.span,
+                            "nonCopy aggregate payload handling not yet supported for Copy aggregate",
+                        );
+                    }
+                    // A two-variant explicit Try sum may be nonCopy. The early
+                    // return moves the complete residual enum of the exact same
+                    // nominal result type; it is not a Drop or a task settlement.
+                    // The ordinary Body::expr Try path checks every other owner,
+                    // in-flight operand and outstanding loan before that return.
+                    enums.push(EnumDef {
+                        name: e.name.value,
+                        generic_origin: e.generic_origin,
+                        tuple_layout: false,
+                        variants,
+                        try_tags,
+                        noncopy,
+                        obligation: ObligationClass::None,
+                        fields: None,
+                        product_types: vec![],
+                        resource: false,
+                    });
                 }
-                variants.push((v.value.name.value, payload));
+                _ => unreachable!(),
             }
-            if variants.is_empty() {
-                return fail(item.span, "empty enums unsupported");
-            }
-            let mut try_tags = None;
-            let mut noncopy = false;
-            for attr in &e.attributes {
-                if attr.value.name.value == "noncopy" && attr.value.arguments.is_empty() && !noncopy
-                {
-                    noncopy = true;
-                    continue;
-                }
-                if attr.value.name.value != "try"
-                    || attr.value.arguments.len() != 2
-                    || try_tags.is_some()
-                    || variants.len() != 2
-                {
-                    return fail(
-                        attr.span,
-                        "supported enum contract is #[try(success,residual)] for two variants",
-                    );
-                }
-                let tag = |n| variants.iter().position(|v| v.0 == n);
-                let Some(a) = tag(attr.value.arguments[0].value) else {
-                    return fail(attr.span, "unknown Try success variant");
-                };
-                let Some(b) = tag(attr.value.arguments[1].value) else {
-                    return fail(attr.span, "unknown Try residual variant");
-                };
-                if a == b {
-                    return fail(attr.span, "Try success and residual must differ");
-                }
-                try_tags = Some((a, b));
-            }
-            // The already-validated one-lane resource/u64 product is
-            // an ordinary owned payload. Its active variant carries every
-            // original field; inactive payload padding is not an owner.
-            if variants.iter().any(|(_, p)| {
-                matches!(p, ScalarType::Resource(_))
-                    || matches!(p,ScalarType::Product{id,..} if enums[*id as usize].noncopy)
-                    || p.enum_id().is_some_and(|id| enums[id as usize].noncopy)
-            }) && !noncopy
-            {
-                return fail(
-                    item.span,
-                    "resource or nonCopy payload requires explicit nonCopy enum",
-                );
-            }
-            if noncopy
-                && variants.iter().any(
-                    |(_, p)| matches!(p,ScalarType::Product{id,..} if !enums[*id as usize].noncopy),
-                )
-            {
-                // Do not silently broaden the older unrelated Copy-product
-                // payload contract in an explicit nonCopy enum.
-                return fail(
-                    item.span,
-                    "nonCopy aggregate payload handling not yet supported for Copy product",
-                );
-            }
-            // A two-variant explicit Try sum may be nonCopy. The early
-            // return moves the complete residual enum of the exact same
-            // nominal result type; it is not a Drop or a task settlement.
-            // The ordinary Body::expr Try path checks every other owner,
-            // in-flight operand and outstanding loan before that return.
-            enums.push(EnumDef {
-                name: e.name.value,
-                generic_origin: e.generic_origin,
-                tuple_layout: false,
-                variants,
-                try_tags,
-                noncopy,
-                obligation: ObligationClass::None,
-                fields: None,
-                product_types: vec![],
-                resource: false,
-            });
         }
         if deferred.len() == count {
-            return fail(
-                deferred[0].1.name.span,
-                "cyclic nominal enum payload dependency",
-            );
+            return fail(deferred[0].span, "cyclic nominal layout dependency");
         }
         remaining = deferred;
     }
