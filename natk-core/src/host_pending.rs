@@ -1135,11 +1135,12 @@ pub(super) fn try_lower(
         require_type(item_span, result, ScalarType::U64)?;
         let mut prep = input_support::prepare(module, &enums, profile)?;
         let sigs = &prep.sigs;
-        let mut body = Body::new(sigs, &enums, Some(ScalarType::U64));
+        let mut body = Body::new(sigs, &enums, Some(ScalarType::U64), f.source_module);
         body.profile = profile;
         body.is_async = true;
         let mut known = KnownScalars::new();
         for (caller, callee, prefix, args) in &chain {
+            body.source_module = caller.source_module;
             if !caller.is_async || !callee.is_async || !caller.attributes.is_empty() {
                 return fail(caller.body.span, "unsupported tail-await source contract");
             }
@@ -1229,6 +1230,7 @@ pub(super) fn try_lower(
                 }
             }
         }
+        body.source_module = f.source_module;
         let mut widths = [0u8; MAX_PENDING_STAGES];
         let mut masks = [0u16; MAX_PENDING_STAGES];
         let mut bodies = Vec::new();
@@ -1358,7 +1360,7 @@ pub(super) fn try_lower(
                 );
             }
             bodies.push(body.finish());
-            body = Body::new(sigs, &enums, Some(ScalarType::U64));
+            body = Body::new(sigs, &enums, Some(ScalarType::U64), f.source_module);
             body.profile = profile;
             body.is_async = true;
             body.params = 1 + widths[stage] as u32;
@@ -1466,7 +1468,7 @@ pub(super) fn try_lower(
             }
             widths[stage] = (offset - 1) as u8;
             bodies.push(body.finish());
-            let mut terminal = Body::new(sigs, &enums, Some(ScalarType::U64));
+            let mut terminal = Body::new(sigs, &enums, Some(ScalarType::U64), f.source_module);
             terminal.profile = profile;
             terminal.is_async = true;
             terminal.params = offset;
@@ -1578,7 +1580,7 @@ pub(super) fn try_lower(
                 );
             }
             bodies.push(body.finish());
-            let mut terminal = Body::new(sigs, &enums, Some(ScalarType::U64));
+            let mut terminal = Body::new(sigs, &enums, Some(ScalarType::U64), f.source_module);
             terminal.profile = profile;
             terminal.params = 1;
             terminal.push(I::LocalGet(0));
@@ -1606,7 +1608,7 @@ pub(super) fn try_lower(
                 );
             }
             bodies.push(body.finish());
-            let mut terminal = Body::new(sigs, &enums, Some(ScalarType::U64));
+            let mut terminal = Body::new(sigs, &enums, Some(ScalarType::U64), f.source_module);
             terminal.profile = profile;
             terminal.params = 1;
             terminal.push(I::LocalGet(0));

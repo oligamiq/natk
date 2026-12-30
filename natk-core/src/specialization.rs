@@ -786,6 +786,7 @@ pub(crate) fn with_associated_functions<R>(
         concrete.items.push(Spanned {
             span: *span,
             value: Item::Struct(StructDecl {
+                source_module: None,
                 public: false,
                 attributes: vec![Spanned {
                     span: *span,

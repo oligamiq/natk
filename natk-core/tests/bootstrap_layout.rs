@@ -62,6 +62,9 @@ use bootstrap::layout::lane_type;
 use bootstrap::layout::type_noncopy;
 use bootstrap::layout::member_count;
 use bootstrap::layout::member_lookup;
+use bootstrap::layout::member_accessible;
+use bootstrap::layout::member_public;
+use bootstrap::layout::type_public;
 use bootstrap::layout::member_at;
 use bootstrap::layout::member_type;
 use bootstrap::layout::member_ordinal;
@@ -153,7 +156,6 @@ fn invalid_layouts_rejected() {
         "#[copy] struct P {x:str16}",
         "#[copy] struct P {x:u64,x:u64}",
         "#[copy] struct P {}",
-        "#[copy] pub struct P {x:u64}",
         "resource X; #[copy] struct X {x:u64}",
         "resource u64;",
         "enum E {A,A}",
@@ -251,8 +253,7 @@ fn actual_bootstrap_declarations_have_expected_lanes_and_visibility() {
         if !type_public(&table,span)||!type_public(&table,syntax)||!member_public(&table,start){return 123;}
         if type_lookup(&input,&table,1,a0,b0)!=0{return 124;}
     "#);
-    let driver=driver.replace("/* INSPECT */",&inspect)
-        .replace("use bootstrap::layout::type_kind;","use bootstrap::layout::type_kind;\nuse bootstrap::layout::type_public;\nuse bootstrap::layout::member_public;");
+    let driver = driver.replace("/* INSPECT */", &inspect);
     let art = compile_with_modules(&driver, &registry).unwrap();
     assert_eq!(
         execute_with_input_and_storage(&art, 100_000_000, source.into_bytes(), 1024).unwrap(),
@@ -377,4 +378,27 @@ return 42;
     assert_eq!(run(source, &inspect), 42);
     assert_eq!(run("resource Handle<T>;resource Handle;", ""), 3);
     assert_eq!(run("resource Handle;resource Handle<T>;", ""), 3);
+}
+
+#[test]
+fn public_product_preserves_private_members_and_exact_source_scope() {
+    let source = "#[copy]pub struct Mixed{hidden:u64,pub shown:bool}fn main()->u64{let v:Mixed=Mixed{hidden:42,shown:true};if v.shown{return v.hidden;}return 0;}";
+    let artifact = compile(source).unwrap();
+    assert_eq!(
+        natk_core::execute(&artifact, 100_000).unwrap(),
+        Value::U64(42)
+    );
+    let start = source.find("Mixed").unwrap();
+    let inspect = format!(
+        r#"
+    let t:u64=type_lookup(&input,&table,0,{start},{end});
+    if t==0||!type_public(&table,t)||type_lanes(&table,t)!=2{{return 101;}}
+    let x:u64=member_at(&table,t,0);let y:u64=member_at(&table,t,1);
+    if x==0||y==0||member_public(&table,x)||!member_public(&table,y){{return 102;}}
+    if !member_accessible(&table,x,0)||member_accessible(&table,x,1)||!member_accessible(&table,y,1){{return 103;}}
+    if member_accessible(&table,0,0)||member_accessible(&table,y,18446744073709551615){{return 104;}}
+    "#,
+        end = start + 5
+    );
+    assert_eq!(run(source, &inspect), 0);
 }

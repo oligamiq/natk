@@ -34,6 +34,7 @@ use bootstrap::layout::type_kind;
 use bootstrap::layout::type_noncopy;
 use bootstrap::layout::member_count;
 use bootstrap::layout::member_lookup;
+use bootstrap::layout::member_accessible;
 use bootstrap::layout::member_at;
 use bootstrap::layout::is_tuple;
 use bootstrap::layout::member_type;
@@ -350,7 +351,7 @@ pub fn expression_pattern(s:&Input,layout:&Block,sc:u64,ty:u64,arm:ExprNode,env:
             match named_binding_at(&s,pos,ne){
                 Parsed::Ok(f)=>{
                     let m:u64=member_lookup(&s,&layout,payload,f.name_start,f.name_end);
-                    if m==0{return pattern_bad();}
+                    if !member_accessible(&layout,m,sc){return pattern_bad();}
                     let tag:u64=member_ordinal(&layout,m);
                     if tag>=64||(seen&(1<<tag))!=0{return pattern_bad();}
                     seen=seen|(1<<tag);pos=token_span(next(&s,f.end)).end;
@@ -378,7 +379,7 @@ fn infer_pattern_result(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals
             match named_binding_at(&s,at,p.named_end){
                 Parsed::Ok(f)=>{
                     let m:u64=member_lookup(&s,&layout,payload,f.name_start,f.name_end);
-                    if m==0{failure=5;}
+                    if !member_accessible(&layout,m,scope(&sigs,owner)){failure=5;}
                     else if !word(&s,f.body_start,f.body_end,"_"){
                         let ty:u64=member_type(&layout,m);
                         if bind_probe(&s,&mut locals,f.body_start,f.body_end,ty,depth).code!=0{failure=5;}
@@ -478,6 +479,7 @@ pub fn known(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block
         if type_kind(&layout,a.value)==3{
             let m:u64=member_lookup(&s,&layout,a.value,n.right_start,n.right_end);
             if m==0{return bad(4,n.right_start,n.right_end);}
+            if !member_accessible(&layout,m,sc){return bad(6,n.right_start,n.right_end);}
             return good(member_type(&layout,m));
         }
         return good(1);
@@ -638,6 +640,7 @@ pub fn typed(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block
             let field:Token=next(&s,at);let p:Span=token_span(field);
             let m:u64=member_lookup(&s,&layout,product,p.start,p.end);
             if m==0{return bad(4,p.start,p.end);}
+            if !member_accessible(&layout,m,sc){return bad(6,p.start,p.end);}
             let ord:u64=member_ordinal(&layout,m);
             if (seen&(1<<ord))!=0{return bad(3,p.start,p.end);}seen=seen|(1<<ord);
             let colon:Token=next(&s,p.end);

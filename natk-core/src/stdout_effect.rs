@@ -825,7 +825,7 @@ fn compile_policy(function: &Function<'_>, profile: BuildProfile) -> CResult<Tra
             flavor: None,
         },
     );
-    let mut body = Body::new(&sigs, &[], Some(ScalarType::U64));
+    let mut body = Body::new(&sigs, &[], Some(ScalarType::U64), function.source_module);
     body.profile = profile;
     body.params = 2;
     for (i, p) in function.parameters.iter().enumerate() {

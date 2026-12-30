@@ -452,6 +452,7 @@ where
                 body,
             )| {
                 Function {
+                    source_module: Some(0),
                     public: public.is_some(),
                     is_async: is_async.is_some(),
                     attributes,
@@ -531,6 +532,7 @@ where
         .map_with(
             |((((attributes, public), name), type_parameters), variants), e| Spanned {
                 value: Item::Enum(EnumDecl {
+                    source_module: Some(0),
                     public: public.is_some(),
                     attributes,
                     name,
@@ -571,6 +573,7 @@ where
         .map_with(
             |((((attributes, public), name), type_parameters), fields), e| Spanned {
                 value: Item::Struct(StructDecl {
+                    source_module: Some(0),
                     public: public.is_some(),
                     attributes,
                     name,

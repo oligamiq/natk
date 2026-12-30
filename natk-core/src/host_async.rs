@@ -172,7 +172,7 @@ pub(super) fn try_lower(
             return fail(expr.span, "pending_once takes exactly one u64");
         };
         let sigs = HashMap::new();
-        let mut body = Body::new(&sigs, &[], Some(ScalarType::U64));
+        let mut body = Body::new(&sigs, &[], Some(ScalarType::U64), f.source_module);
         body.profile = profile;
         body.push(I::I64Const(1)); // Pending discriminator, protected below the block height.
         body.push(I::Block(BlockType::Result(ValType::I64)));

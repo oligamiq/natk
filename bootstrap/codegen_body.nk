@@ -57,6 +57,7 @@ use bootstrap::layout::type_noncopy;
 use bootstrap::layout::type_owner_flags;
 use bootstrap::layout::type_task_obligation;
 use bootstrap::layout::member_lookup;
+use bootstrap::layout::member_accessible;
 use bootstrap::layout::member_count;
 use bootstrap::layout::member_type;
 use bootstrap::layout::member_has_payload;
@@ -713,6 +714,7 @@ fn emit_stmt_mode(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut 
                     if type_kind(&layout,ty)==3{
                         if type_noncopy(&layout,ty){return bad(2,lhs.start,lhs.end);}
                         let m:u64=member_lookup(&s,&layout,ty,lhs.right_start,lhs.right_end);
+                        if !member_accessible(&layout,m,function_scope(&sigs,owner)){return bad(6,lhs.right_start,lhs.right_end);}
                         offset=member_offset(&layout,m);expected=member_type(&layout,m);
                     }else if type_kind(&layout,ty)!=4||!type_noncopy(&layout,ty){return bad(2,lhs.start,lhs.end);}
                     let lv:CheckResult=typed(&s,&symbols,&layout,&sigs,&mut locals,owner,lhs,expected);

@@ -44,7 +44,7 @@ pub(super) fn try_lower(
                  policy,
              }| {
                 let sigs = HashMap::new();
-                let mut body = Body::new(&sigs, &[], None);
+                let mut body = Body::new(&sigs, &[], None, None);
                 let ready_only = len == 0 && !destination.is_file();
                 let value = body.fresh_local(ScalarType::U64);
                 let status = body.fresh_local(ScalarType::U64);
@@ -100,7 +100,7 @@ pub(super) fn try_lower(
                     append_result(&mut body, value, ok, err);
                 }
                 let start = body.finish();
-                let mut resume_body = Body::new(&sigs, &[], None);
+                let mut resume_body = Body::new(&sigs, &[], None, None);
                 resume_body.params = 1;
                 let completion = resume_body.fresh_local(ScalarType::U64);
                 resume_body.push(I::LocalGet(0));

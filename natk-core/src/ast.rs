@@ -53,6 +53,8 @@ pub struct ImportDecl<'src> {
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnumDecl<'src> {
+    /// Internal declaring source unit; linker sets this before specialization.
+    pub(crate) source_module: Option<usize>,
     pub public: bool,
     pub attributes: Vec<Spanned<Attribute<'src>>>,
     pub name: Spanned<&'src str>,
@@ -63,6 +65,8 @@ pub struct EnumDecl<'src> {
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StructDecl<'src> {
+    /// Internal declaring source unit; linker sets this before specialization.
+    pub(crate) source_module: Option<usize>,
     pub public: bool,
     pub attributes: Vec<Spanned<Attribute<'src>>>,
     pub name: Spanned<&'src str>,
@@ -144,6 +148,8 @@ pub struct Attribute<'src> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Function<'src> {
+    /// Internal declaring source unit; linker sets this before specialization.
+    pub(crate) source_module: Option<usize>,
     pub public: bool,
     pub is_async: bool,
     pub attributes: Vec<Spanned<Attribute<'src>>>,

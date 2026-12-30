@@ -146,3 +146,101 @@ evidence directory. Whole-source native performance remains restored.
 Stage2A concrete static associated declarations and exact lexical Self
 accepted. Field privacy, generic impl owners/bounds, value receiver and
 typed selector remain OPEN; Stage2 is not complete.
+
+## Stage2B — private product fields and original source authority
+
+Implemented field access from exact declaring source unit in both compiler
+routes. Rust parser initializes internal provenance for entry source, linker
+replaces it with actual reachable module identity, generic specialization
+retains declaration provenance, and anonymous structural tuple has no source
+authorization requirement. Body constructors now explicitly carry source
+module (or None for purely synthetic runtime generation); unknown source
+does not gain entry authority. Field projection, initialization, assignment
+and nominal-pattern access check concrete declaration identity before any
+field owner move, expression or store. Source body checks include unselected
+branches and match type-only probes. Inline Frozen caller, composed Caller,
+graph Region (exact function identity), tail wrapper and captured resume
+retain or restore lexical scope independently of runtime local/owner frames.
+Native actual member lookup first identifies exact nominal member row, then
+checks its public bit or original declaring module ID; unknown row/scope
+fails. `known` validates before typed raw emission/optimization; statement
+assignment and named pattern emission have their separate access checks.
+No extra memory or ownership representation has been introduced. Generic
+impl and value receiver remain subsequent gates.
+
+Named enum payload fields have no explicit per-field visibility syntax.
+Anonymous payload member access follows the already-resolved variant, not
+the new declared product field visibility rule. In particular inferred
+nonpublic enum bare named matching retains preexisting behavior (same as
+positional variants), rather than introducing accidental asymmetry.
+A future enum-variant visibility design is separate and has not been
+silently applied here.
+
+Actual RED PID1625061 exit101: Rust positive/foreign/inline fail the former
+all-fields-public declaration guard; Native positive fails same bounded
+layout restriction. Rejection without corresponding accepted source is
+not treated as privacy proof. First focused actual gate PID1628117 exit0
+5/5. Expanded actual Rust nested inline, reverse borrowed source authority
+and match type-probe negative tests passed; after matching Native supported
+substrates, final focused PID1637015 exit0 10/10 (Rust6/Native4).
+The existing native closed tail subset rejects all-public nonterminal
+resumed product construction with status202 (verified prior exact Stage2A
+stock PID1636769); Native CoDrive Debug rejects status108 for this source
+profile. No extension to those unrelated subsets was claimed. Instead,
+Native actual private wrapper and terminal pending field checks run42,
+one real pending/resume, foreign private initializer fails and exact
+public-field control runs42. Actual Native Release protected TestOp owner
+transfer through declaring-module accessor executes42 with worker/resume/
+settled=1/1/1 and stop_requests0, while direct foreign field move is
+rejected without publication. Rust actual pending and post-resume source
+scope restoration and real TestOp transfer pass. Rust actual CoDrive
+cross-module graph/ordinary wrapper positive and reverse private-field
+negative PID1638092 1/1; worker/resume/settled=2/1/2. Same PID tooling
+analysis19 + formatter14 + LSP7=40/40. Independent read-only review found
+no concrete ordinary/inline/graph private access leak; enhanced negative
+fixtures were added based on review. All fixture results concern actual
+compiled programs and host runtime, not just AST or uncalled declarations.
+
+Frozen exact native compiler input 27 source units, 1,234,871 bytes
+SHA256 `fa1c3f217897848764f4c46f566ae4496f4436a044932f2746ca973956f30760`.
+Previous verified Stage2A command seed SHA256
+`6d5e92469273b2c7c0760fb7e27a687b5620f720011a6867413f99ee0429ae48`.
+PID1639256 exit0 116.24s fresh valid three-generation selfhost identical
+641,257-byte modules SHA256
+`048cf1ab56e5da57f3a56aed8c467cd09cdbf34a4dccb269a4aa237eebd50213`.
+Same exact input compiled with official prior seed in35.668s; new
+stage2/3 runs35.957/36.219s. This is a bounded matched-source observation,
+not a claim of general performance improvement. Stage3 built six
+Debug/Release programs (private mixed visibility, generic private product,
+legacy inferred enum variant) and each actual _start returned42. Four
+foreign read/initializer/write/generic negative cases exit1/0 bytes.
+All five Native production Flavor scripts (including 341 actual differential
+guard cases) plus source-read parity passed. Evidence directory
+`/mnt/xubuntu-extra/natk-list-stage2b-privacy-evidence`
+contains exact `compiler.nkb`, `stage1.wasm`, `stage2.wasm`, `stage3.wasm`,
+`stage3-command.wasm`, `stock-fp.log`, and focused RED/GREEN logs.
+
+Broad actual regression gate: PID1642663 first 12 suites 62/62 then
+stopped on the explicitly obsolete layout negative `#[copy] pub struct
+P {x:u64}`. This is the newly supported declaration, not an unexplained
+regression. Replaced only that invalid case with actual Rust execution42,
+Native exact mixed visibility/lanes, correct declaring-source access,
+foreign denial and unknown-scope rejection in `bootstrap_layout.rs`.
+Initial corrected layout test driver accidentally duplicated its visibility
+imports (PID1645564 8/9); corrected shared fixture imports. Final
+PID1646473 exit0 15 suites175/175 including corrected layout9/9, existing
+Native tail chain/protected sequence, nominal patterns, static calls,
+Rust CoDrive101 actual programs, modules, owner and async compatibility.
+Combined scoped gate 27 suites237/237 (no ignored or filtered). Additional
+same-spelled products in distinct source modules positive/negative in both
+compilers: final PID1649862 exit0 Rust7 + Native5=12/12 focused privacy,
+two new tests on top of broad for total239 unique regression tests.
+Tooling40/40 above. Logs `broad.log`, `broad-resume.log`,
+`layout-corrected.log`, `final-privacy.log`. No Native source changes
+after the exact stock compiler input freeze.
+
+Stage2B private product field gate accepted in actual Rust and Native.
+Stage2C generic impl owner concrete key/explicit bound handling, Stage2D
+typed by-value receiver and Stage2E typed field selectors remain OPEN.
+No claim that target LinkedList/Slab storage, owner states or witness
+optimization is implemented.

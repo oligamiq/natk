@@ -169,6 +169,7 @@ fn result_type(
 }
 
 struct Frozen<'src> {
+    source_module: Option<usize>,
     scopes: Scopes<'src>,
     live: Live<'src>,
     result: Option<ScalarType>,
@@ -506,7 +507,12 @@ impl<'src, 'sig> Inline<'src, 'sig> {
             }
         }
         let mut current = std::mem::take(&mut self.body.scopes);
-        let mut resumed = Body::new(self.body.signatures, self.body.enums, self.body.result);
+        let mut resumed = Body::new(
+            self.body.signatures,
+            self.body.enums,
+            self.body.result,
+            self.body.source_module,
+        );
         resumed.profile = self.body.profile;
         resumed.is_async = true;
         resumed.params = 1 + self.widths[stage] as u32;
@@ -606,11 +612,13 @@ impl<'src, 'sig> Inline<'src, 'sig> {
         // Keep the caller's own lexical environment in a compile-time frame.
         // The callee cannot refer to it by name, even when local names coincide.
         let caller = Frozen {
+            source_module: self.body.source_module,
             scopes: std::mem::replace(&mut self.body.scopes, vec![HashMap::new()]),
             live,
             result: self.body.result,
         };
         self.frozen.push(caller);
+        self.body.source_module = callee.source_module;
         self.body.result = Some(result);
         for (p, b) in parameters {
             self.body.bind(p, b)?;
@@ -626,6 +634,7 @@ impl<'src, 'sig> Inline<'src, 'sig> {
         let caller = self.frozen.pop().expect("compile-time inline caller");
         self.body.scopes = caller.scopes;
         self.body.result = caller.result;
+        self.body.source_module = caller.source_module;
         // The callee result is already on the operand stack; it becomes the
         // call site's result directly, with no runtime guest call frame.
         Ok(actual)
@@ -858,7 +867,12 @@ pub(super) fn try_lower<'src>(
             span: root.body.span,
             message: "too many synchronous helpers".into(),
         })?;
-        let mut body = Body::new(&prepared.sigs, &enums, Some(ScalarType::U64));
+        let mut body = Body::new(
+            &prepared.sigs,
+            &enums,
+            Some(ScalarType::U64),
+            root.source_module,
+        );
         body.profile = profile;
         body.is_async = true;
         body.scopes.push(HashMap::new());

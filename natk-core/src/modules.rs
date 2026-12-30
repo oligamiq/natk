@@ -178,10 +178,25 @@ pub(crate) fn with_linked<R>(
 /// Reuse a frontend AST that has already been obtained from this source
 /// snapshot rather than repeating the same lex/parse pass.
 pub(crate) fn with_linked_root<'src, R>(
-    root: Module<'src>,
+    mut root: Module<'src>,
     registry: &[SourceModule<'src>],
     run: impl FnOnce(&Module<'_>) -> Result<R, Vec<Diagnostic>>,
 ) -> Result<R, Vec<Diagnostic>> {
+    // Only actual linked unit identity confers source field access.  Never
+    // trust caller-supplied or previously linked metadata as entry authority.
+    for item in &mut root.items {
+        match &mut item.value {
+            Item::Function(f) => f.source_module = Some(0),
+            Item::Struct(s) => s.source_module = Some(0),
+            Item::Enum(e) => e.source_module = Some(0),
+            Item::Impl(i) => {
+                for method in &mut i.methods {
+                    method.value.source_module = Some(0);
+                }
+            }
+            _ => {}
+        }
+    }
     if !root
         .items
         .iter()
@@ -445,6 +460,7 @@ pub(crate) fn with_linked_root<'src, R>(
                         .set(Some(declarations[owner].canonical()));
                     for method in &mut block.methods {
                         let f = &mut method.value;
+                        f.source_module = Some(idx);
                         let (_, _, _, _, name) = associated
                             .iter()
                             .find(|(m, t, n, _, _)| *m == idx && *t == owner && *n == f.name.value)
@@ -469,11 +485,13 @@ pub(crate) fn with_linked_root<'src, R>(
                     continue;
                 }
                 Item::Function(f) => {
+                    f.source_module = Some(idx);
                     f.name.value = resolver.lookup(f.name.value, Kind::Function).unwrap();
                     source_modules.insert(f.name.value, idx);
                     resolver.function_body(f);
                 }
                 Item::Enum(e) => {
+                    e.source_module = Some(idx);
                     e.name.value = resolver.lookup(e.name.value, Kind::Type).unwrap();
                     for v in &mut e.variants {
                         if let Some(ty) = &mut v.value.payload {
@@ -485,6 +503,7 @@ pub(crate) fn with_linked_root<'src, R>(
                     }
                 }
                 Item::Struct(s) => {
+                    s.source_module = Some(idx);
                     s.name.value = resolver.lookup(s.name.value, Kind::Type).unwrap();
                     for f in &mut s.fields {
                         resolver.ty(&mut f.value.ty);

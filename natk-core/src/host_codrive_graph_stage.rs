@@ -463,7 +463,7 @@ pub(in crate::compiler) fn lower<'src, 'sig>(
             },
         );
     }
-    let mut start = Body::new(sigs, enums, Some(result));
+    let mut start = Body::new(sigs, enums, Some(result), root.source_module);
     start.ready_functions = Some(functions);
     start.folded_scalars = Some(HashMap::new());
     start.folded_nominals = Some(HashMap::new());
@@ -563,6 +563,15 @@ fn emit_region<'src, 'sig>(
     graph: &mut Graph<'src, 'sig>,
 ) -> CResult<()> {
     graph.tick(region.span)?;
+    body.source_module = graph
+        .functions
+        .get(region.function)
+        .ok_or_else(|| Diagnostic {
+            phase: Phase::Type,
+            span: region.span,
+            message: "missing lexical graph source declaration".into(),
+        })?
+        .source_module;
     let statements = region.statements;
     let named = next_named(statements, graph);
     if let Some((direct, _, _)) = next_direct(statements, graph.authority)
@@ -714,6 +723,8 @@ fn emit_region<'src, 'sig>(
         span: helper.body.span,
     };
     let old_result = body.result;
+    let old_module = body.source_module;
+    body.source_module = helper.source_module;
     body.result = Some(result);
     for (name, ty, index, nominal, constant) in params {
         if let Some(value) = constant {
@@ -971,6 +982,7 @@ fn emit_region<'src, 'sig>(
     // Every branch above physically returns or traps; no helper-owned
     // authority has an implicit fallthrough into the previous scope.
     body.result = old_result;
+    body.source_module = old_module;
     Ok(())
 }
 // Every branch is terminal in the current source function. The original
@@ -1186,6 +1198,7 @@ fn deliver_at<'src, 'sig>(
     require_type(span, ty, frame.ty)?;
     let saved = std::mem::replace(&mut body.scopes, frame.scopes.clone());
     let old_result = body.result;
+    let old_module = body.source_module;
     body.result = Some(frame.remaining.result);
     body.bind(
         frame.name,
@@ -1203,6 +1216,7 @@ fn deliver_at<'src, 'sig>(
     // compile-time active callee bookkeeping for other source arm checks.
     body.scopes = saved;
     body.result = old_result;
+    body.source_module = old_module;
     Ok(())
 }
 fn split_edge<'src, 'sig>(
@@ -1325,7 +1339,12 @@ fn split_edge<'src, 'sig>(
     });
     start.push(I::Call(edge_sentinel(edge)));
     start.push(I::Return);
-    let mut resume = Body::new(start.signatures, start.enums, Some(region.result));
+    let mut resume = Body::new(
+        start.signatures,
+        start.enums,
+        Some(region.result),
+        start.source_module,
+    );
     let reason_index = graph.mode.owner_prefix() as u32 + lanes.len() as u32;
     // Set complete parameter width BEFORE any fresh local or restoration.
     // Parent graph's final i64 is injected after real host wait, not saved.

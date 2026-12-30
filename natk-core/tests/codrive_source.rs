@@ -6069,3 +6069,58 @@ fn zero_lane_unit_does_not_alias_a_later_rematerialized_scalar_in_resume() {
     assert_eq!(v, Value::U64(1049));
     assert_eq!(r.guest_resume_calls, 1);
 }
+
+#[test]
+fn graph_source_private_field_authority_follows_actual_async_wrapper_modules() {
+    let dynamic = r10_standard_known_ready_source()
+        .replace(
+            "use std::task::select2_async::select2 as select_owned;",
+            "use demo::chain_outer::choose as select_owned;",
+        )
+        .replace("await select_owned(p)", "await select_owned(p,7)")
+        .replace(
+            "acquire_op(&mut pool,false,42)",
+            "acquire_op(&mut pool,true,42)",
+        );
+    let outer = format!(
+        "{}\n{}",
+        R11_OUTER.replace(
+            "let carried:u64=n+1;",
+            "let own:Secret=make(n,0);let carried:u64=own.hidden+1;"
+        ),
+        r#"
+        #[copy]pub struct Secret{hidden:u64,pub shown:u64}
+        pub fn make(x:u64,y:u64)->Secret{return Secret{hidden:x,shown:y};}
+    "#
+    );
+    let permitted = format!(
+        "use demo::chain_outer::make;\n{}",
+        R11_INNER.replace(
+            "let ignored:u64=n+1;",
+            "let v=make(n,0);let ignored:u64=v.shown+1;"
+        )
+    );
+    let artifact = r11_compile_modules(&dynamic, &outer, &permitted).unwrap();
+    let (value, report) = natk_core::execute_with_codrive_wake(
+        &artifact,
+        1_000_000,
+        natk_core::codrive::TestWake::Right,
+    )
+    .unwrap();
+    assert_eq!(value, Value::U64(1099));
+    assert_eq!(
+        (
+            report.workers_started,
+            report.guest_resume_calls,
+            report.settled
+        ),
+        (2, 1, 2)
+    );
+    // Same receiver and call chain, only the foreign field differs.
+    let denied = permitted.replace("v.shown", "v.hidden");
+    let errors = r11_compile_modules(&dynamic, &outer, &denied).unwrap_err();
+    assert!(
+        errors.iter().any(|e| e.message.contains("private")),
+        "{errors:?}"
+    );
+}

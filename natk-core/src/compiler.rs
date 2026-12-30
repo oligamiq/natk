@@ -449,6 +449,8 @@ enum ObligationClass {
 
 #[derive(Debug)]
 struct EnumDef<'src> {
+    declaring_module: Option<usize>,
+    field_public: Vec<bool>,
     name: &'src str,
     generic_origin: Option<&'src str>,
     tuple_layout: bool,
@@ -828,6 +830,7 @@ impl TerminalValue {
     }
 }
 struct Body<'src, 'sig> {
+    source_module: Option<usize>,
     profile: BuildProfile,
     signatures: &'sig HashMap<&'src str, Signature>,
     flavor_rules: Option<&'sig HashMap<u32, flavor::StableRead>>,
@@ -876,8 +879,10 @@ impl<'src, 'sig> Body<'src, 'sig> {
         signatures: &'sig HashMap<&'src str, Signature>,
         enums: &'sig [EnumDef<'src>],
         result: Option<ScalarType>,
+        source_module: Option<usize>,
     ) -> Self {
         Self {
+            source_module,
             profile: BuildProfile::Release,
             signatures,
             flavor_rules: None,
@@ -1038,6 +1043,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 let Some(ordinal) = declared.iter().position(|f| *f == field.value) else {
                     return fail(field.span, "unknown named variant pattern field");
                 };
+                self.check_field_access(id, ordinal, field.span)?;
                 if seen_fields & (1 << ordinal) != 0 {
                     return fail(field.span, "duplicate named variant pattern field");
                 }
@@ -1107,7 +1113,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
             let pattern = Self::nominal_expr_arm(arm, Statement::Expr(arm.value.clone()));
             let (actual, tag, payload) = self.match_variant(&pattern, input)?;
             require_type(pattern.variant.span, actual, input)?;
-            let mut probe = Body::new(self.signatures, self.enums, self.result);
+            let mut probe = Body::new(self.signatures, self.enums, self.result, self.source_module);
             probe.scopes = self.scopes.clone();
             probe.scopes.push(HashMap::new());
             for (name, field, _) in self.pattern_bindings(&pattern, input, tag, payload)? {
@@ -1498,6 +1504,21 @@ impl<'src, 'sig> Body<'src, 'sig> {
             fields: product_lane_count(&self.enums[id]) as u8,
         })
     }
+    /// Private access is checked against the lexical source declaration
+    /// before lowering reads, writes, initialization or owner transfers.
+    /// A synthetic/unknown source unit has no private field authority.
+    fn check_field_access(&self, id: u32, ordinal: usize, span: Span) -> CResult<()> {
+        let def = &self.enums[id as usize];
+        let same_unit = self.source_module.is_some() && self.source_module == def.declaring_module;
+        if def.tuple_layout || same_unit || def.field_public.get(ordinal) == Some(&true) {
+            Ok(())
+        } else {
+            fail(
+                span,
+                "private product field is inaccessible from this source module",
+            )
+        }
+    }
     fn product_member(
         &self,
         value: &Spanned<Expr<'src>>,
@@ -1528,6 +1549,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 span: field.span,
                 message: "unknown product field".into(),
             })?;
+        self.check_field_access(id, index, field.span)?;
         let field_ty = def.product_types[index];
         if def.noncopy {
             let Some(b) = named else {
@@ -1948,6 +1970,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
                     span: field.span,
                     message: "unknown product initializer".into(),
                 })? as u32;
+            self.check_field_access(id, index as usize, field.span)?;
             if seen & (1 << index) != 0 {
                 return fail(field.span, "duplicate product initializer");
             }
@@ -3735,7 +3758,7 @@ fn check_function_body<'src, 'sig>(
 ) -> CResult<Body<'src, 'sig>> {
     let (semantic_report, profile, flavor_rules) = options;
     let sig = &signatures[function.name.value];
-    let mut body = Body::new(signatures, enums, Some(sig.result));
+    let mut body = Body::new(signatures, enums, Some(sig.result), function.source_module);
     body.flavor_rules = flavor_rules;
     body.semantic_operations = semantic_report.then(Vec::new);
     body.profile = profile;
@@ -3837,6 +3860,8 @@ fn collect_nominal_layouts<'src>(module: &crate::Module<'src>) -> CResult<Vec<En
             }
             enums.push(EnumDef {
                 name: r.name.value,
+                declaring_module: None,
+                field_public: vec![],
                 generic_origin: None,
                 tuple_layout: false,
                 variants: vec![],
@@ -3909,12 +3934,6 @@ fn collect_nominal_layouts<'src>(module: &crate::Module<'src>) -> CResult<Vec<En
                     let mut fields = Vec::new();
                     let mut product_types = Vec::new();
                     for field in &st.fields {
-                        if st.public && !field.value.public {
-                            return fail(
-                                field.span,
-                                "initial public product requires explicitly public fields",
-                            );
-                        }
                         if fields.contains(&field.value.name.value) {
                             return fail(field.span, "duplicate product field");
                         }
@@ -3955,6 +3974,8 @@ fn collect_nominal_layouts<'src>(module: &crate::Module<'src>) -> CResult<Vec<En
                     }
                     enums.push(EnumDef {
                         name: st.name.value,
+                        declaring_module: st.source_module,
+                        field_public: st.fields.iter().map(|f| f.value.public).collect(),
                         generic_origin: st.generic_origin,
                         tuple_layout: st.tuple_layout,
                         variants: vec![],
@@ -4023,6 +4044,11 @@ fn collect_nominal_layouts<'src>(module: &crate::Module<'src>) -> CResult<Vec<En
                             // source identifier and cannot be resolved by type lookup.
                             enums.push(EnumDef {
                                 name: "",
+                                declaring_module: e.source_module,
+                                // Variant fields have no per-field visibility
+                                // syntax. Preserve existing access to a resolved
+                                // variant, including inferred bare matching.
+                                field_public: vec![true; fields.len()],
                                 generic_origin: None,
                                 tuple_layout: false,
                                 variants: vec![],
@@ -4132,6 +4158,8 @@ fn collect_nominal_layouts<'src>(module: &crate::Module<'src>) -> CResult<Vec<En
                     // in-flight operand and outstanding loan before that return.
                     enums.push(EnumDef {
                         name: e.name.value,
+                        declaring_module: e.source_module,
+                        field_public: vec![],
                         generic_origin: e.generic_origin,
                         tuple_layout: false,
                         variants,
@@ -6459,6 +6487,8 @@ mod task_obligation_tests {
     fn task_obligation_roots_are_distinct_from_pool_and_pure_noncopies() {
         let resource = |name| EnumDef {
             name,
+            declaring_module: None,
+            field_public: vec![],
             generic_origin: None,
             tuple_layout: false,
             variants: vec![],
@@ -6473,6 +6503,8 @@ mod task_obligation_tests {
         };
         let sum = |name, payload| EnumDef {
             name,
+            declaring_module: None,
+            field_public: vec![],
             generic_origin: None,
             tuple_layout: false,
             variants: vec![("Held", payload), ("Empty", ScalarType::Unit)],

@@ -170,7 +170,7 @@ fn split<'src, 'sig>(
     }
     let return_origin = start.next_origin;
     start.push(I::Return);
-    let mut resume = Body::new(sigs, enums, Some(result));
+    let mut resume = Body::new(sigs, enums, Some(result), start.source_module);
     resume.profile = start.profile;
     resume.params = 1 + lanes.len() as u32;
     resume.scopes = vec![HashMap::new(); start.scopes.len()];
@@ -388,7 +388,7 @@ pub(super) fn lower<'src, 'sig>(
             host_contracts,
         );
     }
-    let mut start = Body::new(sigs, enums, Some(result));
+    let mut start = Body::new(sigs, enums, Some(result), f.source_module);
     start.profile = profile;
     start.folded_scalars = Some(HashMap::new());
     start.folded_nominals = Some(HashMap::new());
@@ -611,6 +611,7 @@ pub(super) fn lower<'src, 'sig>(
 // Neither frame is in the other's source name lookup chain.
 type Scopes<'src> = Vec<HashMap<&'src str, Binding>>;
 struct Caller<'a, 'src> {
+    source_module: Option<usize>,
     scopes: Scopes<'src>,
     suffix: &'a [Spanned<Statement<'src>>],
     tail: Option<&'a Spanned<Expr<'src>>>,
@@ -682,6 +683,8 @@ fn finish_caller<'src>(
     body.store(local, caller.ty);
     let saved = std::mem::replace(&mut body.scopes, scopes);
     let old_result = body.result;
+    let old_module = body.source_module;
+    body.source_module = caller.source_module;
     body.result = Some(ScalarType::U64);
     body.bind(
         caller.name,
@@ -699,6 +702,7 @@ fn finish_caller<'src>(
     body.push(I::Return);
     body.scopes = saved;
     body.result = old_result;
+    body.source_module = old_module;
     Ok(origin)
 }
 type FrameBinding<'src> = (usize, &'src str, Binding, bool);
@@ -933,7 +937,12 @@ fn split_composed<'src, 'sig>(
     )?;
     let return_origin = start.next_origin;
     start.push(I::Return);
-    let mut resume = Body::new(start.signatures, start.enums, Some(caller.ty));
+    let mut resume = Body::new(
+        start.signatures,
+        start.enums,
+        Some(caller.ty),
+        start.source_module,
+    );
     resume.params = 1 + lanes.len() as u32;
     resume.ready_functions = start.ready_functions;
     resume.folded_scalars = Some(HashMap::new());
@@ -980,6 +989,7 @@ fn split_composed<'src, 'sig>(
         // the current resume's parameters/locals, then recaptured across
         // the next callee suspension; only the final result reaches it.
         let next_caller = Caller {
+            source_module: caller.source_module,
             scopes: caller_scopes,
             suffix: caller.suffix,
             tail: caller.tail,
@@ -1181,7 +1191,7 @@ fn lower_composed<'src, 'sig>(
     if let Some(t) = ty {
         require_type(t.span, scalar(t, enums)?, result)?;
     }
-    let mut start = Body::new(sigs, enums, Some(ScalarType::U64));
+    let mut start = Body::new(sigs, enums, Some(ScalarType::U64), f.source_module);
     start.ready_functions = Some(functions);
     start.folded_scalars = Some(HashMap::new());
     start.folded_nominals = Some(HashMap::new());
@@ -1246,6 +1256,7 @@ fn lower_composed<'src, 'sig>(
         }
         if position == 0 {
             caller = Some(Caller {
+                source_module: start.source_module,
                 scopes: std::mem::replace(&mut start.scopes, vec![HashMap::new()]),
                 suffix: &statements[at + 1..],
                 tail: f.body.value.tail.as_deref(),
@@ -1260,6 +1271,7 @@ fn lower_composed<'src, 'sig>(
             start.no_live_owned(hop.callee.span)?;
             start.scopes = vec![HashMap::new()];
         }
+        start.source_module = helper.source_module;
         start.result = Some(result);
         for (name, ty, index, nominal, constant) in parameters {
             if let Some(value) = constant {

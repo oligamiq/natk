@@ -277,6 +277,16 @@ pub fn member_has_payload(b:&Block,id:u64)->bool{
 }
 pub fn member_named(b:&Block,id:u64)->bool{return cell(&b,id,0)==5&&(cell(&b,id,7)&8)!=0;}
 pub fn member_public(b:&Block,id:u64)->bool{return cell(&b,id,0)==5&&(cell(&b,id,7)&2)!=0;}
+// Member must be the actual row returned by member_lookup on that concrete
+// nominal owner. Compare declaring-unit identity, not source spelling or
+// caller environment. No source name can resolve a structural tuple row.
+pub fn member_accessible(b:&Block,member:u64,scope:u64)->bool{
+    if member==0||scope==missing(){return false;}
+    let flags:u64=cell(&b,member,7);
+    if flags==missing(){return false;}
+    if (flags&2)!=0{return true;}
+    return cell(&b,member,1)==scope;
+}
 pub fn try_success(b:&Block,id:u64)->u64{
     if type_kind(&b,id)!=4{return missing();}
     return cell(&b,id,8);
@@ -453,6 +463,8 @@ fn named_payload_layout(s:&Input,b:&mut Block,scope:u64,parent:u64,variant:Span,
     if fields.count==0||fields.count>16{return bad(7,fields.start,fields.end);}
     let id:u64=rows(&b)+16;
     if !append(&mut b,3,scope,variant.start,variant.end,parent,0,fields.count,256|64,fields.start,fields.end){return bad(11,fields.start,fields.end);}
+    // Variant fields have no per-field visibility; preserve resolved variant semantics.
+    let flags:u64=2;
     let mut at:u64=fields.body_start;let mut i:u64=0;
     while i<fields.count{
         let field:Token=next(&s,at);let fp:Span=token_span(field);
@@ -462,7 +474,7 @@ fn named_payload_layout(s:&Input,b:&mut Block,scope:u64,parent:u64,variant:Span,
             Parsed::Ok(ty)=>{
                 let result:LayoutResult=instantiate_type_depth(&s,&mut b,scope,ty,parent,0);
                 if result.code!=0{return result;}
-                if !append(&mut b,5,scope,fp.start,fp.end,id,result.value,i,0,fp.start,ty.end){return bad(11,fp.start,ty.end);}
+                if !append(&mut b,5,scope,fp.start,fp.end,id,result.value,i,flags,fp.start,ty.end){return bad(11,fp.start,ty.end);}
                 let sep:Token=next(&s,ty.end);at=token_span(sep).end;
             },
             Parsed::Err(e)=>{return bad(1,e.start,e.end);},
@@ -484,7 +496,6 @@ fn aggregate_members(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode,id:u64,kind:u6
             public=1;t=next(&s,p.end);p=token_span(t);
         }
         if !identity(t){return bad(1,p.start,p.end);}
-        if kind==3&&n.aux==1&&public==0{return bad(6,p.start,p.end);}
         if member_lookup(&s,&b,id,p.start,p.end)!=0{return bad(3,p.start,p.end);}
         let marker:Token=next(&s,p.end);
         at=p.end;

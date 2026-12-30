@@ -35,6 +35,7 @@ use bootstrap::layout::type_kind;
 use bootstrap::layout::type_owner_flags;
 use bootstrap::layout::member_count;
 use bootstrap::layout::member_lookup;
+use bootstrap::layout::member_accessible;
 use bootstrap::layout::member_type;
 use bootstrap::layout::member_has_payload;
 use bootstrap::layout::member_named;
@@ -185,6 +186,7 @@ pub fn emit_match_profile(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,loca
                     Parsed::Ok(field)=>{
                         let m:u64=member_lookup(&s,&layout,payload,field.name_start,field.name_end);
                         if m==0{return err(4,field.name_start,field.name_end);}
+                        if !member_accessible(&layout,m,sc){return err(6,field.name_start,field.name_end);}
                         let ordinal:u64=member_ordinal(&layout,m);
                         if (fields_seen&(1<<ordinal))!=0{return err(3,field.name_start,field.name_end);}fields_seen=fields_seen|(1<<ordinal);
                         let field_ty:u64=member_type(&layout,m);let offset:u64=member_offset(&layout,m);
