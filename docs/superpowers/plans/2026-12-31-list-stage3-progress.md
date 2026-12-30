@@ -196,3 +196,96 @@ installed Wasmtime P1/P2/P3 CLI ignored tests deliberately executed
 PID1819997 exit0 0.39s, 3/3 (real default run output and failure).
 Total this final regression 254 actual pass. Receipts broad.log and
 wasi-real.log. Stage3B bounded gate verified, continue Stage3C.
+
+## Stage3C — exact moved-field restoration in ordinary by-value products
+
+Actual named member assignment is a place, not a move/read of its
+current value. Resolve concrete nominal owner/field, check original
+source-unit visibility, exact named mutable unborrowed local. If
+nonCopy field, require the corresponding bit already moved. Evaluate
+RHS once with actual concrete field type, revalidate same owner and
+physical local and still-moved target before emitting the typed store.
+Then clear exactly this bit. Other moves performed by RHS remain (e.g.
+swap). Copy field writes to partial product preserve all moved bits.
+Whole overwrite of owned value remains rejected; no implicit Drop,
+borrow, memory or ownership reinterpretation. Rust actual semantic
+FieldAccessKind::Restore records concrete owner and value shapes,
+field name, exact ordinal, physical lane offset, original source span;
+an ordinary Copy write remains Write. No post-hoc inferred report.
+
+Native uses existing packed owner/task/moved masks, actual mutable
+state1/mode0, checked field ordinal. can_restore_product_field before
+RHS, after RHS, then restore_product_field after real lane store.
+Identity/type/index revalidated. Existing enum payload projection
+path retains typed LHS check; concrete product place resolver already
+does exact field identity/type/visibility so no invalid READ on moved
+lvalue is needed. Existing branch snapshots track the full mask
+already and continue rejecting inconsistent joins. No change to
+graph capture policy: partial owners may not cross suspension.
+Independent read-only review found no correctness blocker.
+
+Actual RED native PID1821497 exit101, status175509544881354 on
+generic Cell replacement source, Rust PID1822397 actual diagnostic
+"owned product mutation or field reinitialization is outside this
+verified subset". Both routes first GREEN PID1823702 exit0 69.61s:
+generic Cell true/false replacement two TestOps distinct11/22 result1122,
+Pair swap result2211, actual worker/resume/settled 2/2/2; ten negatives
+including occupied overwrite, double, immutable, incomplete, copied
+moved field. Added branch join both true/false including Copy stamp
+write before/after restoration; actual failures for unequal masks.
+Actual private lvalue and RHS moving whole owner while assigning Copy
+field reject. Try same nominal residual edge with another live owned
+field must reject MustSettle, not unrelated parse/type mismatch. Two
+test-only fixture corrections: unsupported free `mut x` parameter
+replaced with local mut binding; Try residual uses same enum as
+function result. Rust exact four tests PID1827688 green. Native direct
+mask test checks bits0/15, readonly, live overwrite, stale snapshot
+and exact restored bit, 13/13. Extended nested two-lane swap uses
+actual bool field and resource lanes; original graph-entry terminal
+if after task consume failed status301 with exact if span (existing
+graph restriction), moved boolean validation to ordinary pure helper.
+Actual Native six runtime cases GREEN PID1830062 exit0 29.63s;
+no production code changed during these fixture corrections.
+
+Exact frozen Native compiler bundle 27 source units, 1,278,881 B,
+SHA256 `1a2ed3dfd3fc43659da9c0169e16c8e15957b59f62dba8fbd3a3dc8d2152328a`.
+Actual three stock generations PID1830880 exit0 120.38s.
+All individually validated and byte-identical 663,712 B, SHA256
+`457856de35a267cb91a84c87fd98b6f845ce3a0eb3c39086e21a52433f36161a`.
+Matched input Stage3B seed37.374s, new generations37.467/37.143s:
+no material stock regression measured. Six freshly stock-generated
+artifacts independently validated/executed: Cell true/false and join
+true/false1122, swap and nested swap2211, all exactly2/2/2 actual
+worker/resume/settlement. Thirteen actual stock negatives nonzero
+exit and zero published bytes. All five production Native Flavor
+scripts, 341 exhaustive differential paths and source read passed.
+Extra stock proof PID1834732 exit0 0.25s: move positional owned
+Maybe::Some, restore None, by-value self.pop delegates self.take
+once, actual result1122 and two settlements. Thus seven actual
+freshly generated positive programs. Exact WAT physical layout
+swap.wasm1885 B func43 two i64 params/results; nested_swap.wasm2091 B
+func44 four i64 params/results; option_take.wasm2234 B func44/45
+three i64 params and five i64 results, no memory or globals.
+Semantic Restore reports actual field ordinal and lane offset in Rust.
+Receipts `/mnt/xubuntu-extra/natk-list-stage3c-restore-evidence/`
+(stock.log, extra-proof.log, physical-layout.log).
+
+Next separate Stage3D named owned variant payloads and exact pattern
+transfer, Stage3E unique owned nominal match-expression results (both
+routes currently reject nonCopy result independently of named payload),
+approved named default ownership policy remain open. Existing bounded
+Native direct aggregate Pending or graph-entry limitations unchanged.
+No @/own syntax, memory defaults, or region implementation.
+
+Final broad actual PID1834952 exit0 387.67s: core224 in42 logged
+targeted groups (selected unit/bundle filters, not whole workspace);
+one costly backing-signature/host-index test filtered, existing
+external stock tests ignored in ordinary harness (all seven new
+external artifacts separately executed as recorded above). Tooling
+analysis24, formatter19, LSP protocol8 =51/51. Actual installed
+WASI P1/P2/P3 CLI ignored tests then separately executed
+PID1842789 exit0 0.51s, 3/3. Total final scoped regression278 pass.
+All seven corrected real source/runtime positives, Native packed
+ownership restoration including exact high bit, Rust precise source
+privacy/Try/moved-owner diagnostics and semantic restore reports
+verified again in these final gates. Stage3C bounded complete.

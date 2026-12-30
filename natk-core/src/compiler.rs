@@ -3299,30 +3299,52 @@ impl<'src, 'sig> Body<'src, 'sig> {
             }
             Statement::Assign { target, value } => {
                 if let Expr::Member { value: owner, name } = &target.value {
-                    if let Some(resolved) = self.product_member(owner, name)? {
-                        let ResolvedProductField { owner: product, value: field_ty, lane_offset: offset, .. } = resolved;
-                        if self.noncopy(product) {
-                            return fail(
-                                target.span,
-                                "owned product mutation or field reinitialization is outside this verified subset",
-                            );
-                        }
-                        let Expr::Name(binding) = owner.value else {
-                            return fail(
-                                owner.span,
-                                "product mutation requires a named mutable local",
-                            );
+                    // A member assignment is a place, not a field read.
+                    // Only a previously moved nonCopy field is writable.
+                    let named = if let Expr::Name(binding) = owner.value {
+                        Some((binding, self.lookup_live(binding, owner.span)?))
+                    } else {
+                        None
+                    };
+                    let known = if let Some((_, b)) = named { Some(b.ty) } else { self.known(owner)? };
+                    if let Some(product @ ScalarType::Product { .. }) = known {
+                        let resolved = self.resolve_product_field(product, name, "unknown product field")?;
+                        let ResolvedProductField { value: field_ty, lane_offset: offset, ordinal, .. } = resolved;
+                        let Some((binding, b)) = named else {
+                            return fail(owner.span, "product mutation requires a named mutable local");
                         };
-                        let b = self.lookup(binding, owner.span)?;
-                        if !b.mutable {
-                            return fail(target.span, "readonly product field");
-                        }
+                        let restore = self.noncopy(field_ty);
+                        let bit = 1u16 << ordinal;
+                        let check = |current: Binding| -> CResult<()> {
+                            if !current.mutable || current.borrowed.is_some() {
+                                return fail(target.span, "readonly or borrowed product field");
+                            }
+                            if current.index != b.index || current.ty != product {
+                                return fail(target.span, "product assignment owner changed");
+                            }
+                            if restore && current.moved_fields & bit == 0 {
+                                return fail(target.span, "cannot overwrite a live nonCopy product field; move it out first");
+                            }
+                            Ok(())
+                        };
+                        check(b)?;
                         self.expr(value, Some(field_ty))?;
+                        // RHS may move another field of this same owner (swap).
+                        // Recheck the actual place before storing, then restore
+                        // only this field; unrelated moved bits remain intact.
+                        check(self.lookup_live(binding, owner.span)?)?;
                         if field_ty == ScalarType::Bool {
                             self.push(I::I64ExtendI32U);
                         }
                         self.store(b.index + offset, field_ty);
-                        self.record_product_field(resolved, name, crate::semantic_lowering::FieldAccessKind::Write);
+                        let kind = if restore {
+                            self.scopes.iter_mut().rev().find_map(|s| s.get_mut(binding))
+                                .unwrap().moved_fields &= !bit;
+                            crate::semantic_lowering::FieldAccessKind::Restore
+                        } else {
+                            crate::semantic_lowering::FieldAccessKind::Write
+                        };
+                        self.record_product_field(resolved, name, kind);
                         return Ok(false);
                     }
                     let b = self.projection(owner, name.value)?;

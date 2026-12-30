@@ -250,9 +250,18 @@ are verified in both routes, including nested generic and by-value Self
 results, exact owner transfer and in-flight/terminal edge rejection,
 real two-resource settlement and no guest memory. The actual
 finalized tuple ownership participates in existing effect admission.
-Partial field restoration (3C), named owned variant payloads and any
-approved named default ownership policy remain OPEN. Do not count
-Stage3 as complete.
+Stage3C moved-field restoration is verified in both compiler routes:
+mutable named owner only, exact moved slot checked before/after RHS,
+one-bit restoration after actual store, Copy writes preserve other
+moved fields. Real generic replacement/branch joins, nested swap,
+positional owned Some-to-None restoration and delegated self.take
+returned unique owners and settled two real resources per fixture.
+Actual semantic Restore and physical 2/4-lane swap and 3-to-5-lane
+delegate ABI evidence recorded. Named owned variant payloads (3D),
+unique owned nominal match-expression result transfer (3E; both
+routes currently reject nonCopy result independently of named payload)
+and any approved named default ownership policy remain OPEN. Do not
+count Stage3 as complete.
 
 - [ ] RED `partial_move_restore_both_early_edges`: move memory field,
   return owner with unchanged other field on both Result paths, use distinct

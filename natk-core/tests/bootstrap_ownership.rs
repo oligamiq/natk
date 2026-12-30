@@ -40,6 +40,8 @@ use bootstrap::ownership::remap_copy_index;
 use bootstrap::ownership::virtualize_copy_index;
 use bootstrap::ownership::use_value;
 use bootstrap::ownership::use_product_field;
+use bootstrap::ownership::can_restore_product_field;
+use bootstrap::ownership::restore_product_field;
 use bootstrap::ownership::borrow_local;
 use bootstrap::ownership::restore_local;
 use bootstrap::ownership::no_live_owned;
@@ -496,4 +498,32 @@ return 42;
 "#),
         42
     );
+}
+
+
+#[test]
+fn packed_field_restoration_clears_only_exact_moved_bit_and_preserves_snapshot(){
+ assert_eq!(run(r#"
+ let flags:u64=3|(32769<<8)|(1<<24);
+ let readonly:OwnerResult=bind_local(&s,&mut b,0,1,42,0,0,1,3,flags);
+ if readonly.code!=0||use_product_field(&mut b,readonly.value,0).code!=0{return 1097;}
+ if restore_product_field(&mut b,readonly.value,0).code!=5{return 1098;}
+ if use_product_field(&mut b,readonly.value,15).code!=0{return 1099;}
+ let init:OwnerResult=bind_local(&s,&mut b,4,5,42,0,1,1,7,flags);
+ if init.code!=0{return 1100;}
+ let row:u64=init.value;
+ if can_restore_product_field(&b,row,0).code==0{return 1101;}
+ if restore_product_field(&mut b,row,0).code==0||local_field(&b,row,8)!=flags{return 1102;}
+ if use_product_field(&mut b,row,0).code!=0||use_product_field(&mut b,row,15).code!=0{return 1103;}
+ let partial:OwnerResult=snapshot(&b,&mut state);if partial.code!=0{return 1104;}
+ if restore_product_field(&mut b,row,0).code!=0||local_field(&b,row,8)!=(flags|(32768<<40)){return 1105;}
+ if restore_product_field(&mut b,row,0).code==0||restore_product_field(&mut b,row,7).code==0{return 1106;}
+ if local_field(&b,row,8)!=(flags|(32768<<40))||use_value(&mut b,row).code==0{return 1107;}
+ if join_snapshot(&b,&state,partial.value).code==0{return 1108;}
+ if restore_snapshot(&mut b,&state,partial.value).code!=0||local_field(&b,row,8)!=(flags|(32769<<40)){return 1109;}
+ if restore_product_field(&mut b,row,15).code!=0||local_field(&b,row,8)!=(flags|(1<<40)){return 1110;}
+ if restore_product_field(&mut b,row,0).code!=0||local_field(&b,row,8)!=flags{return 1111;}
+ if use_value(&mut b,row).code!=0||restore_product_field(&mut b,row,0).code==0{return 1112;}
+ if local_field(&b,row,8)!=flags||local_state(&b,row)!=2{return 1113;}
+ "#),0);
 }

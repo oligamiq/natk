@@ -101,6 +101,23 @@ pub fn use_product_field(b:&mut Block,row:u64,ordinal:u64)->OwnerResult{
     if !change(&mut b,row,8,flags|(bit<<40)){return row_error(&b,row,11);}
     return ok(row);
 }
+// Exact lvalue check: restoring a field requires an existing moved bit.
+// A Copy-field write never changes any of the owner transfer bits.
+pub fn can_restore_product_field(b:&Block,row:u64,ordinal:u64)->OwnerResult{
+    let can:OwnerResult=can_mutate(&b,row);if can.code!=0{return can;}
+    let flags:u64=local_owner_flags(&b,row);
+    if ordinal>=16||!valid_owner_flags(flags)||local_mode(&b,row)!=0{return row_error(&b,row,4);}
+    let bit:u64=1<<ordinal;
+    if (owned_mask(flags)&bit)==0{return row_error(&b,row,1);}
+    if (moved_mask(flags)&bit)==0{return owner_loss(&b,row,7);}
+    return ok(row);
+}
+pub fn restore_product_field(b:&mut Block,row:u64,ordinal:u64)->OwnerResult{
+    let can:OwnerResult=can_restore_product_field(&b,row,ordinal);if can.code!=0{return can;}
+    let flags:u64=local_owner_flags(&b,row);let bit:u64=1<<ordinal;
+    if !change(&mut b,row,8,flags&~(bit<<40)){return row_error(&b,row,11);}
+    return ok(row);
+}
 fn owner_loss(b:&Block,row:u64,ordinary:u64)->OwnerResult{
     if local_task_obligation(&b,row){return row_error(&b,row,12);}return row_error(&b,row,ordinary);
 }

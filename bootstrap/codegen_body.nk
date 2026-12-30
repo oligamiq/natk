@@ -101,6 +101,8 @@ use bootstrap::ownership::leave_scope;
 use bootstrap::ownership::no_live_owned;
 use bootstrap::ownership::can_assign;
 use bootstrap::ownership::can_mutate;
+use bootstrap::ownership::can_restore_product_field;
+use bootstrap::ownership::restore_product_field;
 use bootstrap::ownership::snapshot;
 use bootstrap::ownership::restore_snapshot;
 use bootstrap::ownership::join_snapshot;
@@ -714,19 +716,36 @@ fn emit_stmt_mode(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut 
                     let ty:u64=local_type(&locals,row);
                     let mut expected:u64=1;
                     let mut offset:u64=1;
+                    let mut ordinal:u64=missing();
+                    let mut restoring:bool=false;
                     if type_kind(&layout,ty)==3{
-                        if type_noncopy(&layout,ty){return bad(2,lhs.start,lhs.end);}
                         let resolved:ResolvedProductField=resolve_product_field(&s,&layout,ty,lhs.right_start,lhs.right_end,function_scope(&sigs,owner));
                         if resolved.code!=0{return bad(resolved.code,lhs.right_start,lhs.right_end);}
                         offset=member_offset(&layout,resolved.member);expected=resolved.value;
-                    }else if type_kind(&layout,ty)!=4||!type_noncopy(&layout,ty){return bad(2,lhs.start,lhs.end);}
-                    let lv:CheckResult=typed(&s,&symbols,&layout,&sigs,&mut locals,owner,lhs,expected);
-                    if lv.code!=0{return lv;}
+                        if type_noncopy(&layout,ty){
+                            if local_mode(&locals,row)!=0{return bad(2,lhs.start,lhs.end);}
+                            if type_noncopy(&layout,expected){
+                                ordinal=member_ordinal(&layout,resolved.member);restoring=true;
+                                let slot:OwnerResult=can_restore_product_field(&locals,row,ordinal);if slot.code!=0{return owner_error(slot);}
+                            }
+                        }
+                    }else{
+                        if type_kind(&layout,ty)!=4||!type_noncopy(&layout,ty){return bad(2,lhs.start,lhs.end);}
+                        let lv:CheckResult=typed(&s,&symbols,&layout,&sigs,&mut locals,owner,lhs,expected);if lv.code!=0{return lv;}
+                    }
+                    let index:u64=local_index(&locals,row);
                     if policy.probe==1{let checked:CheckResult=typed_span(&s,&symbols,&layout,&sigs,&mut locals,owner,n.body_start,n.body_end,expected);if checked.code!=0{return checked;}}
                     if !emit_span_profile(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,decl_start,n.body_start,n.body_end,expected,policy)||(expected==2&&!byte(&mut code,173)){return emit_error(n);}
                     let after:OwnerResult=can_mutate(&locals,row);if after.code!=0{return owner_error(after);}
-                    let index:u64=local_index(&locals,row);
-                    if index==missing()||!store(&layout,&mut code,index+offset,expected){return emit_error(n);}return good(0);
+                    if local_type(&locals,row)!=ty||local_index(&locals,row)!=index{return bad(2,lhs.start,lhs.end);}
+                    if restoring{
+                        let pending:OwnerResult=can_restore_product_field(&locals,row,ordinal);if pending.code!=0{return owner_error(pending);}
+                    }
+                    if index==missing()||!store(&layout,&mut code,index+offset,expected){return emit_error(n);}
+                    if restoring{
+                        let done:OwnerResult=restore_product_field(&mut locals,row,ordinal);if done.code!=0{return owner_error(done);}
+                    }
+                    return good(0);
                 }
                 return bad(2,lhs.start,lhs.end);
             },

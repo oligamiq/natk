@@ -37,6 +37,7 @@ pub enum FieldAccessKind {
     Write,
     Initialize,
     Move,
+    Restore,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Operation {
@@ -229,6 +230,7 @@ impl fmt::Display for Report {
                             FieldAccessKind::Write => "field_write",
                             FieldAccessKind::Initialize => "field_initialize",
                             FieldAccessKind::Move => "field_move",
+                            FieldAccessKind::Restore => "field_restore",
                         };
                         writeln!(f, "  {operation} {owner}.{field} ordinal={ordinal} lane_offset={lane_offset} value={value} span={}..{}", span.0, span.1)?;
                     }
