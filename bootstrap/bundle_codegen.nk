@@ -1104,7 +1104,7 @@ pub fn prepare_bundle(s:&Input,symbols:&mut Block,layout:&mut Block,sigs:&mut Bl
     if r.code!=0{return preparation(pack_status(110+r.code,r.start,r.end),0);}
     let l:LayoutResult=collect_resolved_layouts(&s,&symbols,&mut layout);
     if l.code!=0{return preparation(pack_status(130+l.code,l.start,l.end),0);}
-    let sig:SignatureResult=collect(&s,&symbols,&layout,&mut sigs);
+    let sig:SignatureResult=collect(&s,&symbols,&mut layout,&mut sigs);
     if sig.code!=0{return preparation(pack_status(150+sig.code,sig.start,sig.end),0);}
     let target:u64=request_target(&s,&symbols);
     if target>3||(target!=0&&!io_group(&sigs))||(!request_optimize(&s,&symbols)&&!debug_output_supported(&s,&symbols,&sigs,target)){return preparation(108,0);}

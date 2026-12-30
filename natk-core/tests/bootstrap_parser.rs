@@ -48,6 +48,7 @@ fn natk_pratt_parser_matches_stage0_expression_ast_shapes() {
         "a!=b && c<=d",
         "-x*y",
         "R::Ok(a)",
+        "M::reserve<Node<T,B>>(memory)",
         "foo(1,2+3,).bar[0]?",
         "await send(&mut s)",
         "frozen a",

@@ -43,9 +43,7 @@ use bootstrap::layout::try_success;
 use bootstrap::layout::try_residual;
 use bootstrap::signatures::record_field as signature_field;
 use bootstrap::signatures::find_callable;
-use bootstrap::signatures::find_instance;
-use bootstrap::signatures::parse_arguments;
-use bootstrap::signatures::TypeArguments;
+use bootstrap::signatures::find_callsite;
 use bootstrap::signatures::parameter_at;
 use bootstrap::ownership::find_local;
 use bootstrap::ownership::probe_depth;
@@ -78,9 +76,10 @@ pub fn function_at(s:&Input,symbols:&Block,sigs:&Block,locals:&Block,owner:u64,s
     if p.end==end{return find_callable(&sigs,sym);}
     match generic_callee(&s,start,end){
         Parse::Ok(callee)=>{
-            if callee.end!=end{return missing();}
-            let args:TypeArguments=parse_arguments(&s,&sigs,owner,callee);
-            return find_instance(&sigs,sym,args);
+            // Qualified generic heads are retained until a declared
+            // associated-call registry exists. Never guess a free callee.
+            if callee.end!=end||callee.left_end!=p.end{return missing();}
+            return find_callsite(&sigs,owner,sym,callee.start,callee.end);
         },
         Parse::Err(e)=>{return missing();},
     }

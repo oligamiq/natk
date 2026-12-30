@@ -145,16 +145,26 @@ pub fn type_node(s:&Input,at:u64,limit:u64)->Parse{
         Parse::Err(e)=>{return Parse::Err(e);},
     }
 }
-// Inspect a complete explicit free-function generic callee by its own
-// span, independently of the following call. Body checking and signature
-// discovery reuse the parser's actual type-list grammar, not a text regex.
+// Inspect a complete explicit generic callee by its own span, independently
+// of the following call. Preserve the entire qualified path head in the
+// same AST shape as ordinary postfix parsing. Discovery must not reinterpret
+// an associated name as an unrelated free function.
 pub fn generic_callee(s:&Input,at:u64,limit:u64)->Parse{
     let token:Token=next(&s,at);let p:Span=token_span(token);
     if !identity(token)||p.start!=at||p.end>limit{return Parse::Err(p);}
-    let open:Token=next(&s,p.end);let o:Span=token_span(open);
-    if symbol(&s,open)!=60||o.start!=p.end||o.end>limit{return Parse::Err(o);}
+    let mut head:ExprNode=leaf(3,0,p);
+    let mut open:Token=next(&s,p.end);
+    if symbol(&s,open)==14906{
+        let name:Token=next(&s,token_span(open).end);let q:Span=token_span(name);
+        if !identity(name)||q.end>limit{return Parse::Err(q);}
+        let rhs:ExprNode=leaf(3,0,q);
+        head=node(5,0,p.start,q.end,p.start,p.end,q.start,q.end,2,head.hash,rhs.hash);
+        open=next(&s,q.end);
+    }
+    let o:Span=token_span(open);
+    if symbol(&s,open)!=60||o.start!=head.end||o.end>limit{return Parse::Err(o);}
     match type_list(&s,o.end,limit,23,o.start,0,0){
-        Parse::Ok(args)=>{return Parse::Ok(node(23,0,p.start,args.end,p.start,p.end,o.start,args.end,args.arity,leaf(3,0,p).hash,args.hash));},
+        Parse::Ok(args)=>{return Parse::Ok(node(23,0,p.start,args.end,p.start,head.end,o.start,args.end,args.arity,head.hash,args.hash));},
         Parse::Err(e)=>{return Parse::Err(e);},
     }
 }

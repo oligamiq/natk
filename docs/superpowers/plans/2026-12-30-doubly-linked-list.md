@@ -121,6 +121,15 @@ Resolve associated generic call syntax `M::reserve<Node<T,B>>` into typed
 form after declaration resolution; backend semantics later, not a hardcoded
 list rewrite.
 
+**Current gate:** Stage 1 core finite layout and ordinary generic callable
+parity verified (see `2026-12-30-list-stage1-progress.md`). Actual associated
+generic dispatch is OPEN: its identity comes from the Stage 2 impl/declaration
+registry. Execute the minimum Stage 2 static declaration registration and
+concrete receiver/associated-generic lookup prerequisite below, then complete
+Stage 1 parity before broader Stage 2 work. Source syntax/rejection alone does
+not close Stage 1. The finite opaque generic resource gate is not actual
+Outstate allocation or ownership-bearing aggregate support.
+
 - [ ] RED `generic_nested_result_option_and_tuple`: parse/check
   `Pair<u64,bool>`, nested Option/Result and explicit tuple return; run
   fixture expecting 42 and independent lanes. `named_variant_destructure`:
@@ -158,6 +167,16 @@ single owner and returning updated Self plus result. Private methods and
 fields are checked at original source boundary, not after mangling.
 While field/method names are resolved, `init_field(.value, value)` records
 a typed field selector (actual initialization later).
+
+- [ ] **Stage 1 closure prerequisite (minimum Stage 2 declaration registry):**
+  register real static associated functions by exact resolved nominal owner
+  and member declaration, resolve a generic receiver type through its actual
+  concrete substitution, select the checked generic signature, enforce source
+  module visibility, and reject missing/nonmatching declarations even if a
+  same-named free function exists. Verify actual Rust and Native compiled
+  direct/imported/parameterized receiver calls and negatives, ordinary
+  regression, and fresh stock fixedpoint. Only then close Stage 1. Generic
+  impl owners, receiver sugar and full field encapsulation remain Stage 2.
 
 - [ ] RED `private_product_import_methods` uses separate `SourceModule` and
   public method with private field; main must receive updated object and

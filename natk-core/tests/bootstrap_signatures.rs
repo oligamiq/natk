@@ -56,9 +56,11 @@ use bootstrap::resolve::lookup;
 use bootstrap::layout::LayoutResult;
 use bootstrap::layout::collect_resolved_layouts;
 use bootstrap::layout::type_lookup;
+use bootstrap::layout::type_kind;
 use bootstrap::signatures::SignatureResult;
 use bootstrap::signatures::collect;
 use bootstrap::signatures::find_callable;
+use bootstrap::signatures::find_callsite;
 use bootstrap::signatures::parameter_at;
 use bootstrap::signatures::record_field;
 use bootstrap::signatures::callable_count;
@@ -69,7 +71,7 @@ use bootstrap::signatures::primitive_abi;
 fn check(s:&Input,symbols:&mut Block,types:&mut Block,sigs:&mut Block)->u64{
     let r:Resolution=build(&s,&mut symbols);if r.code!=0{return 100+r.code;}
     let l:LayoutResult=collect_resolved_layouts(&s,&symbols,&mut types);if l.code!=0{return 200+l.code;}
-    let collected:SignatureResult=collect(&s,&symbols,&types,&mut sigs);if collected.code!=0{return collected.code;}
+    let collected:SignatureResult=collect(&s,&symbols,&mut types,&mut sigs);if collected.code!=0{return collected.code;}
     QUERY
 }
 fn third(s:&Input,p:&Provider,a:&mut Block,b:&mut Block)->u64{
@@ -392,4 +394,54 @@ use std::task::test::TestOp as Actual;
         ),
         0
     );
+}
+
+#[test]
+fn qualified_generic_callee_never_materializes_unrelated_free_function() {
+    let root = "fn reserve<T>(x:T)->T{return x;} #[copy] struct M{x:u64} fn main()->u64{return M::reserve<u64>(42);}";
+    let query = artifact("return callable_count(&sigs);");
+    // Associated registry is not implemented yet. Preparation must retain
+    // the source path and not instantiate the unrelated free declaration.
+    assert_eq!(run(&query, &[("", root)]), 1);
+    assert_eq!(
+        run(
+            &query,
+            &[(
+                "",
+                "fn reserve<T>(x:T)->T{return x;}fn main()->u64{return reserve<u64>(42);}"
+            )]
+        ),
+        2
+    );
+}
+
+#[test]
+fn concrete_generic_callsite_rows_keep_same_source_different_caller_instances_exact() {
+    let root = r#"#[copy] struct Pair<A,B>{first:A,second:B}
+    fn id<T>(x:T)->T{return x;} fn relay<T>(x:T)->T{return id<T>(x);}
+    fn main()->u64{let a:Pair<u64,bool> = Pair{first:35,second:true};let b:Pair<bool,u64> = Pair{first:true,second:7};let x=relay<Pair<u64,bool>>(a);let y=relay<Pair<bool,u64>>(b);if x.second&&y.first{return x.first+y.second;}return 0;}"#;
+    let query = artifact(
+        r#"
+if callable_count(&sigs)!=5{return 90;}
+let mut row:u64=0;let mut maps:u64=0;let mut nested:u64=0;let mut first_source:u64=0;let mut first_end:u64=0;let mut first_caller:u64=0;let mut first_target:u64=0;let mut first_type:u64=0;
+while row<record_count(&sigs){
+    if record_field(&sigs,row,0)==3{
+        maps=maps+1;
+        let caller:u64=record_field(&sigs,row,1);let sym:u64=record_field(&sigs,row,2);let sa:u64=record_field(&sigs,row,3);let se:u64=record_field(&sigs,row,4);let target:u64=record_field(&sigs,row,5);
+        if find_callsite(&sigs,caller,sym,sa,se)!=target||record_field(&sigs,target,0)!=1||record_field(&sigs,target,1)!=sym{return 91;}
+        let env:u64=record_field(&sigs,target,6)>>9;
+        if env==0||type_kind(&types,env)!=0{return 92;}
+        if (record_field(&sigs,caller,6)&8)!=0{
+            nested=nested+1;
+            if nested==1{first_source=sa;first_end=se;first_caller=caller;first_target=target;first_type=record_field(&sigs,target,5);}
+            else{if sa!=first_source||se!=first_end||caller==first_caller||target==first_target||record_field(&sigs,target,5)==first_type{return 93;}}
+        }
+    }
+    row=row+1;
+}
+if maps!=4||nested!=2{return 94;}
+return 42;
+"#,
+    );
+    assert_eq!(run(&query, &[("", root)]), 42);
 }

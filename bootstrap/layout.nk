@@ -20,11 +20,13 @@ use bootstrap::lexer::Token;
 use bootstrap::lexer_input::next;
 use bootstrap::lexer_input::valid_utf8;
 use bootstrap::parser::token_span;
+use bootstrap::parser::ExprNode;
 use bootstrap::parser::symbol;
 use bootstrap::parser::keyword;
 use bootstrap::parser::identity;
 use bootstrap::syntax::SyntaxNode;
 use bootstrap::syntax::Parsed;
+use bootstrap::syntax::empty;
 use bootstrap::syntax::type_parse;
 use bootstrap::module_parser::item;
 use bootstrap::module_parser::generic_parameters;
@@ -586,22 +588,119 @@ fn instantiate_type_depth(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode,owner:u64
         Parsed::Err(e)=>{return bad(1,e.start,e.end);},
     }
 }
-// Scan only true type contexts in ordinary function signatures and let
-// declarations. A comparison or a struct-literal value is not a type use.
-fn discover_function_types(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode)->LayoutResult{
-    if n.kind!=60||(n.aux&8)!=0{return ok(0);}
-    let open:Token=next(&s,n.name_end);let mut at:u64=token_span(open).end;
+// Generic callable environments are compiler metadata, not types or values.
+// Kind9 has a concrete declaration key and exact kind8 argument rows, with
+// the same lexical substitution machinery as concrete nominal templates.
+pub fn applied_type_in_env(s:&Input,b:&Block,scope:u64,n:SyntaxNode,env:u64)->u64{
+    return applied_type_depth(&s,&b,scope,n,env,0);
+}
+pub fn bound_type_in_env(s:&Input,b:&Block,env:u64,start:u64,end:u64)->u64{
+    if env==0{return 0;}
+    if cell(&b,env,0)!=9{return 0;}
+    return bound_generic(&s,&b,env,start,end);
+}
+fn next_argument(s:&Input,callee:ExprNode,end:u64,ordinal:u64)->u64{
+    let mut sep:Token=next(&s,end);let mut p:Span=token_span(sep);
+    if ordinal+1==callee.arity{
+        if symbol(&s,sep)==44{sep=next(&s,p.end);p=token_span(sep);}
+        if symbol(&s,sep)!=62||p.end!=callee.right_end{return missing();}
+    }else if symbol(&s,sep)!=44{return missing();}
+    return p.end;
+}
+fn callable_env_matches(s:&Input,b:&Block,scope:u64,caller_env:u64,callee:ExprNode,candidate:u64)->bool{
+    let open:Token=next(&s,callee.right_start);let mut at:u64=token_span(open).end;let mut i:u64=0;
+    while i<callee.arity{
+        match type_parse(&s,at,callee.right_end-1){
+            Parsed::Ok(child)=>{
+                let ty:u64=applied_type_depth(&s,&b,scope,child,caller_env,0);
+                if ty==0||ty!=argument(&b,candidate,i){return false;}
+                at=next_argument(&s,callee,child.end,i);if at==missing(){return false;}
+            },Parsed::Err(e)=>{return false;},
+        }
+        i=i+1;
+    }
+    return at==callee.right_end;
+}
+pub fn intern_callable_env(s:&Input,b:&mut Block,caller_scope:u64,caller_env:u64,target:u64,target_scope:u64,decl:SyntaxNode,callee:ExprNode)->LayoutResult{
+    if callee.kind!=23||callee.arity==0||callee.arity>16||target==missing()||decl.kind!=60||(decl.aux&8)==0{return bad(7,callee.start,callee.end);}
+    let mut params:SyntaxNode=empty();
+    match generic_parameters(&s,decl.name_end,decl.end){
+        Parsed::Ok(g)=>{if !valid_generic_parameters(&s,g)||g.count!=callee.arity{return bad(7,callee.start,callee.end);}params=g;},
+        Parsed::Err(e)=>{return bad(1,e.start,e.end);},
+    }
+    let open:Token=next(&s,callee.right_start);
+    if symbol(&s,open)!=60{return bad(1,callee.start,callee.end);}
+    let mut at:u64=token_span(open).end;let mut i:u64=0;
+    // Materialize complete concrete argument identities before comparing a
+    // caller's key. Their members/width may still be pending at this point.
+    while i<callee.arity{
+        match type_parse(&s,at,callee.right_end-1){
+            Parsed::Ok(child)=>{
+                let r:LayoutResult=instantiate_type_depth(&s,&mut b,caller_scope,child,caller_env,0);
+                if r.code!=0{return r;}
+                at=next_argument(&s,callee,child.end,i);if at==missing(){return bad(1,child.start,child.end);}
+            },Parsed::Err(e)=>{return bad(1,e.start,e.end);},
+        }
+        i=i+1;
+    }
+    let mut row:u64=16;let end:u64=rows(&b)+16;let mut count:u64=0;
+    while row<end{
+        if cell(&b,row,0)==9{
+            count=count+1;
+            if cell(&b,row,4)==target+1&&cell(&b,row,6)==callee.arity&&callable_env_matches(&s,&b,caller_scope,caller_env,callee,row){return ok(row);}
+        }
+        row=row+1;
+    }
+    if count>=256||end>281474976710655{return bad(7,callee.start,callee.end);}
+    let env:u64=end;
+    if !append(&mut b,9,target_scope,decl.name_start,decl.name_end,target+1,0,callee.arity,16,decl.start,decl.end){return bad(11,callee.start,callee.end);}
+    let mut p:u64=params.body_start;at=token_span(open).end;i=0;
+    while i<callee.arity{
+        let param:Token=next(&s,p);let pp:Span=token_span(param);
+        if !identity(param){return bad(1,pp.start,pp.end);}
+        match type_parse(&s,at,callee.right_end-1){
+            Parsed::Ok(child)=>{
+                let ty:u64=applied_type_depth(&s,&b,caller_scope,child,caller_env,0);
+                if ty==0||!append(&mut b,8,target_scope,pp.start,pp.end,env,ty,i,0,child.start,child.end){return bad(11,child.start,child.end);}
+                at=next_argument(&s,callee,child.end,i);if at==missing(){return bad(1,child.start,child.end);}
+            },Parsed::Err(e)=>{return bad(1,e.start,e.end);},
+        }
+        p=token_span(next(&s,pp.end)).end;i=i+1;
+    }
+    return ok(env);
+}
+// Materialize type uses under the real concrete substitution before any
+// width-dependent signature or local body is emitted. Reference children
+// use the same exact nominal identity; loan eligibility is checked later.
+fn discover_type_use(s:&Input,b:&mut Block,scope:u64,t:SyntaxNode,env:u64)->LayoutResult{
+    if t.kind==22{
+        match type_parse(&s,t.body_start,t.body_end){
+            Parsed::Ok(child)=>{return discover_type_use(&s,&mut b,scope,child,env);},
+            Parsed::Err(e)=>{return bad(1,e.start,e.end);},
+        }
+    }
+    if t.kind==23||t.kind==24{return instantiate_type_depth(&s,&mut b,scope,t,env,0);}
+    return ok(0);
+}
+fn discover_function_types_env(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode,env:u64)->LayoutResult{
+    if n.kind!=60{return ok(0);}
+    let mut params_end:u64=n.name_end;
+    if (n.aux&8)!=0{
+        if env==0{return ok(0);}
+        match generic_parameters(&s,n.name_end,n.end){Parsed::Ok(g)=>{params_end=g.end;},Parsed::Err(e)=>{return bad(1,e.start,e.end);},}
+    }
+    let open:Token=next(&s,params_end);let mut at:u64=token_span(open).end;
     let mut i:u64=0;
     while i<n.count{
         let param:Token=next(&s,at);let colon:Token=next(&s,token_span(param).end);
         match type_parse(&s,token_span(colon).end,n.body_start){
-            Parsed::Ok(t)=>{if t.kind==23||t.kind==24{let r:LayoutResult=instantiate_type(&s,&mut b,scope,t);if r.code!=0{return r;}}let sep:Token=next(&s,t.end);at=token_span(sep).end;},
+            Parsed::Ok(t)=>{let r:LayoutResult=discover_type_use(&s,&mut b,scope,t,env);if r.code!=0{return r;}let sep:Token=next(&s,t.end);at=token_span(sep).end;},
             Parsed::Err(e)=>{return bad(1,e.start,e.end);},
         }i=i+1;
     }
     let close:Token=next(&s,at);if symbol(&s,close)==41{at=token_span(close).end;}
     let arrow:Token=next(&s,at);
-    if symbol(&s,arrow)==15917{match type_parse(&s,token_span(arrow).end,n.body_start){Parsed::Ok(t)=>{if t.kind==23||t.kind==24{let r:LayoutResult=instantiate_type(&s,&mut b,scope,t);if r.code!=0{return r;}}},Parsed::Err(e)=>{return bad(1,e.start,e.end);},}}
+    if symbol(&s,arrow)==15917{match type_parse(&s,token_span(arrow).end,n.body_start){Parsed::Ok(t)=>{let r:LayoutResult=discover_type_use(&s,&mut b,scope,t,env);if r.code!=0{return r;}},Parsed::Err(e)=>{return bad(1,e.start,e.end);},}}
     at=n.body_start;
     while at<n.body_end{
         let tok:Token=next(&s,at);let span:Span=token_span(tok);if span.end<=at||span.start>=n.body_end{break;}at=span.end;
@@ -609,10 +708,19 @@ fn discover_function_types(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode)->Layout
             let mut name:Token=next(&s,at);if keyword(&s,name,"mut"){name=next(&s,token_span(name).end);}
             if symbol(&s,name)==40{let mut offset:u64=token_span(name).end;while offset<n.body_end{let part:Token=next(&s,offset);let q:Span=token_span(part);if q.end<=offset{break;}if symbol(&s,part)==41{name=part;break;}offset=q.end;}}
             let colon:Token=next(&s,token_span(name).end);
-            if symbol(&s,colon)==58{match type_parse(&s,token_span(colon).end,n.body_end){Parsed::Ok(t)=>{if t.kind==23||t.kind==24{let r:LayoutResult=instantiate_type(&s,&mut b,scope,t);if r.code!=0{return r;}}at=t.end;},Parsed::Err(e)=>{return bad(1,e.start,e.end);},}}
+            if symbol(&s,colon)==58{match type_parse(&s,token_span(colon).end,n.body_end){Parsed::Ok(t)=>{let r:LayoutResult=discover_type_use(&s,&mut b,scope,t,env);if r.code!=0{return r;}at=t.end;},Parsed::Err(e)=>{return bad(1,e.start,e.end);},}}
         }
     }
     return ok(0);
+}
+fn discover_function_types(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode)->LayoutResult{
+    return discover_function_types_env(&s,&mut b,scope,n,0);
+}
+pub fn prepare_callable_types(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode,env:u64)->LayoutResult{
+    if cell(&b,env,0)!=9{return bad(7,n.start,n.end);}
+    let discovered:LayoutResult=discover_function_types_env(&s,&mut b,scope,n,env);
+    if discovered.code!=0{return discovered;}
+    return complete_layouts(&s,&mut b);
 }
 // Validate payload classes and return exact width if every dependency has
 // already completed, or zero when another real enum header is unfinished.

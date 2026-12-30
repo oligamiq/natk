@@ -30,7 +30,7 @@ const MODULES: &[SourceModule<'static>] = &[
 ];
 const COMMON: &str = r#"
 use std::io::input::Input;use std::io::input::Open;use std::io::input::acquire;use std::io::input::release;use std::io::input::length;
-use bootstrap::syntax::Parsed;use bootstrap::syntax::type_parse;use bootstrap::module_parser::item;use bootstrap::parser::expression;use bootstrap::parser::Parse;
+use bootstrap::syntax::Parsed;use bootstrap::syntax::type_parse;use bootstrap::module_parser::item;use bootstrap::parser::expression;use bootstrap::parser::generic_callee;use bootstrap::parser::Parse;
 fn main()->u64{match acquire(){Open::Ok(input)=>{let result:u64=probe(&input);release(input);return result;},Open::Err(e)=>{return e;},}}
 "#;
 fn artifact(probe: &str) -> Artifact {
@@ -158,4 +158,23 @@ fn native_compiler_mixed_scalar_product_bool_field_is_typed() {
         assert_ne!(status, Value::U64(0), "{invalid}");
         assert!(publication.is_none());
     }
+}
+
+#[test]
+fn native_generic_callee_helper_keeps_qualified_head_identity() {
+    let driver = artifact(
+        r#"fn probe(s:&Input)->u64{let n:u64=length(&s);match generic_callee(&s,0,n){Parse::Ok(t)=>{if t.end!=n{return 0;}return t.kind*1000000+t.left_end*1000+t.arity;},Parse::Err(e)=>{return 0;},}}"#,
+    );
+    for (source, head, count) in [
+        ("f<Pair<u64>>", "f", 1),
+        ("M::reserve<Node<T,B>>", "M::reserve", 1),
+        ("M::reserve<u64,bool>", "M::reserve", 2),
+    ] {
+        assert_eq!(
+            run(&driver, source),
+            23_000_000 + head.len() as u64 * 1000 + count,
+            "{source}"
+        );
+    }
+    assert_eq!(run(&driver, "M::reserve <Node<T,B>>"), 0);
 }
