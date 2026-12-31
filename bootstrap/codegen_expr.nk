@@ -251,6 +251,9 @@ fn emit_callable(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut B
         i=i+1;
     }
     let fidx:u64=sig_field(&sigs,f,11);
+    // Private typed reserve has one additional compiler-owned operand.
+    // Signature sealing validated the concrete type and registration.
+    if sig_field(&sigs,f,10)==76&&!i64_const(&mut out,sig_field(&sigs,f,9)){return false;}
     if !byte(&mut out,16)||!uleb(&mut out,fidx){return false;}
     while i>offset{
         i=i-1;let p:u64=parameter_at(&sigs,f,i);

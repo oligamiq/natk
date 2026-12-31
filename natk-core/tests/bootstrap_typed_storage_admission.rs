@@ -1,5 +1,5 @@
-//! Native compiler private admission only. No typed source output admitted
-//! until concrete checked Native lowering is implemented.
+//! Native compiler private admission and bounded typed reserve lowering.
+//! Ordinary artifacts cannot acquire the private test ABI.
 #[path = "support/native_graph_helper.rs"]
 mod native;
 use natk_core::{SourceModule, Value};
@@ -19,7 +19,7 @@ fn status(source: &str, modules: &[SourceModule<'_>], marker: &str) -> u64 {
     let (s, out) = native::run_with_modules_profile(source, modules, marker);
     assert!(
         out.is_none(),
-        "admission-only private mode must not publish any Wasm"
+        "negative private request must not publish any Wasm"
     );
     let Value::U64(s) = s else {
         panic!("unexpected status")
@@ -122,4 +122,72 @@ fn native_default_and_private_mode_reject_untrusted_generic_hosts_even_unused() 
     assert_eq!(status(SIMPLE, &[BASE], "@typed-copy-bogus"), 114);
     let a = native::compile(SIMPLE, &[]);
     assert_eq!(natk_core::execute(&a, 100_000).unwrap(), Value::U64(42));
+}
+
+#[test]
+fn native_private_reserve_monomorphizes_distinct_nominal_layouts_and_deduplicates_imports() {
+    use wasmparser::{Operator, Parser, Payload};
+    let source = include_str!("fixtures/native-typed-reserve.nk");
+    for mode in ["@typed-copy", "@typed-copy-dbg"] {
+        let (status, output) = native::run_with_modules_profile(source, &[BASE], mode);
+        assert_eq!(status, Value::U64(0), "{mode}");
+        let wasm = output.expect("actual Native source output");
+        wasmparser::Validator::new().validate_all(&wasm).unwrap();
+        let mut imports = Vec::new();
+        let mut ordinals = Vec::new();
+        let mut descriptor = None;
+        for payload in Parser::new(0).parse_all(&wasm) {
+            match payload.unwrap() {
+                Payload::ImportSection(section) => {
+                    for import in section.into_imports() {
+                        let import = import.unwrap();
+                        assert_eq!(import.module, "natk.typed_storage.v1");
+                        imports.push(import.name);
+                    }
+                }
+                Payload::CodeSectionEntry(body) => {
+                    let mut previous = None;
+                    let mut ops = body.get_operators_reader().unwrap();
+                    while !ops.eof() {
+                        let op = ops.read().unwrap();
+                        if let Operator::Call { function_index } = op {
+                            if imports.get(function_index as usize) == Some(&"reserve") {
+                                ordinals.push(previous.expect("compiler-owned immediate"));
+                            }
+                        }
+                        previous = match op {
+                            Operator::I64Const { value } => Some(value),
+                            _ => None,
+                        };
+                    }
+                }
+                Payload::CustomSection(s) if s.name() == "natk.typed.layout.v1" => {
+                    assert!(descriptor.replace(s.data()).is_none());
+                }
+                Payload::MemorySection(_)
+                | Payload::TableSection(_)
+                | Payload::GlobalSection(_)
+                | Payload::StartSection { .. }
+                | Payload::DataSection(_) => {
+                    panic!("typed source output must remain memoryless")
+                }
+                _ => {}
+            }
+        }
+        let mut sorted = imports;
+        sorted.sort_unstable();
+        assert_eq!(
+            sorted,
+            ["domain_close", "domain_open", "release_empty", "reserve"]
+        );
+        assert_eq!(ordinals, [0, 1, 1]);
+        assert_eq!(
+            descriptor.unwrap(),
+            [
+                2, 0, 0, 4, b'C', b'e', b'l', b'l', 1, 1, 1, 0, 1, 0, 1, 0, 5, b'O', b't', b'h',
+                b'e', b'r', 1, 1, 1, 0, 1, 0,
+            ]
+        );
+        assert!(natk_core::load_bootstrap_artifact(wasm).is_err());
+    }
 }

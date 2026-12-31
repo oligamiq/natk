@@ -690,3 +690,140 @@ generic specialization, concrete layout metadata independently
 checked against host-authorized fixture, logical-to-physical
 import dedup and real reserve/release. No private draft/public
 general typed API/production authority.
+
+## Stage4A3c2 — Native exact typed reserve and empty release
+
+Bounded private Copy request now compiles actual source open/reserve<T>/
+release_empty<T>/close in both profiles, rather than the C1 unsupported
+gate. A3c1's whole source/path exact contract check tags only the resolved
+module record. Signature discovery materializes concrete host headers
+under the existing exact callable argument environment, skipping the
+nonexistent extern body. No generic host body or phantom source adapter.
+Only actual private mode, verified base module and explicit concrete
+generic callsites can reach specialized host roles. Untrusted ordinary
+and private generic hosts remain rejected even if unused; untrusted
+non-generic and unrelated host groups are also refused.
+
+Logical signatures retain exact Memory/InitSlot<T>/ReserveResult<T>/
+Closing identities. Sealing verifies the concrete declaration-derived
+tuple/enum payload and phase types, the exact matching release
+specialization, and concrete T's actual finite product layout. Typed
+Memory and each concrete InitSlot are independently marked settlement
+roots, then the existing aggregate fixed point propagates obligation
+bits before actual Body checking. The restricted private raw backend
+retains runtime domain/slot/role/staleness checks; source identity does
+not make arbitrary host-issued capabilities interchangeable.
+
+A distinct physical function table maps specialized logical reserve/
+release rows to one each of four validated typed ABI imports. Source
+arguments and ordinary ownership checking remain unchanged; only the
+actual reserve Call appends its compiler-assigned layout ordinal.
+Ordinary host tables and import counting retain their existing meanings.
+The dedicated header/body route emits a memoryless artifact with one
+entry export. No ordinary Core/WASI runtime loader admission. No
+generic host privileges outside the exact contract.
+
+Versioned custom section natk.typed.layout.v1 encodes the ordered
+concrete layout count, compiler ordinal, exact module path (empty for
+root), actual nominal declaration name, size/alignment in words, field
+count and each actual offset/width/role. This is **untrusted compiler
+output**, not authorization. Test-only host policy is independently
+supplied from exact known source fixtures; precise expected bytes and
+actual reserve operands are compared before the allowed HostLayouts
+are supplied to raw execution. The descriptor cannot mint host
+capabilities or establish production admission. C2 has no field access:
+names of individual fields and generalized layouts are not yet part of
+this bounded raw descriptor. This slice allows named, non-generic,
+finite Copy products of u64 fields. Applied generic product layouts,
+other field kinds, field init/read/take/commit, owner-bearing target5,
+brand/member/mask and general typed API remain OPEN. First reserve
+demand must be discovered in explicit free/helper generic calls;
+first demand exclusively inside a lazily selected receiver method
+cannot yet pass the private complete-role gate before receiver closure.
+That is a known bounded completeness restriction, not an alternate
+unchecked dispatch mechanism.
+C2 ordinary owner transfer remains linear and every supported reserve
+returns an empty slot; the separate partial-state/no-ordinary-escape
+proof required when field operations are admitted is still C3, not
+claimed by this reserve-only milestone.
+
+TDD actual exact previous C1 stock PID2437484 (status108, no published
+bytes) on the real source in natk-core/tests/fixtures/native-typed-reserve.nk.
+Causal candidate compilation failures: PID2440735 actual native stock
+code301 on nested borrowed local used in a second argument; separated
+loans; PID2441864 actual typed source code152 at reserve<Cell> because
+existing callable-environment gate recognized body kind60 only; enabled
+real checked extern header kind63. PID2443266 actual Native candidate
+compiled both budgets/profiles and body negatives; PID2444443 independent
+raw execution of four initial artifacts yielded42/10000 and two real
+allocations/releases each, zero live capabilities. Final narrower
+concrete_argument accessor rejects arbitrary metadata owners.
+Independent read-only review found no concrete authority/ownership/
+physical-import-index issue in the checked bounded direct-call path;
+review identified lazy receiver-only demand restriction above.
+
+Final frozen exact source bundle PID2446255 exit0 124.81s:
+28 modules, 1,318,359 bytes SHA256
+a129c2038c80a910d33b07dbc93eca7c8d12b68be50e3aed7c79f010d5956345.
+Three fresh Native generations (C1 previously verified Stage3 seed)
+each 690,968 bytes; SHA256
+304efd550f809e8910e4dbe7f60f6b0647e90a797ebc6b7015fb95b79a82b044,
+byte-for-byte cmp, wasm1+multivalue validation, 39.19/39.37/38.97s.
+Final stage3-command runs actual reserve fixture and independent
+same-name imported declarations first::Cell/second::Cell with one/two
+word widths. Four Debug/Release root artifacts each828B, four imported
+artifacts each841B; every artifact validated. Same nominal spelling
+across distinct module identities does not merge; unequal layout
+offsets and exact ordinal order are independently authorized in raw
+test. Wrong concrete T=205, lost slot=212, duplicated/moved slot=301,
+bad layout=156, lost Memory=212; both profiles zero publication.
+Forged non-generic typed/ordinary hosts=154 no publication; ordinary
+Core/WASI request with private modules=114. C1 whole admission corpus
+continues exact negative and ordinary scalar42; five actual Native
+Flavor suites green, including 341 exhaustive dynamic branch/input
+cases. Evidence directory:
+`/mnt/xubuntu-extra/natk-list-stage4a3c2-reserve-evidence/final/`.
+Receipts compiler.nkb, stage1/2/3.wasm, stage1/2/3-command.wasm and
+stderr, stock-hashes.log, native-source.log, admission.log, flavor.log,
+eight Native artifacts. Debug/Release actual artifact hashes agree
+within each budget/family (not a blanket profile-equivalence claim).
+
+Final external raw test first portion of PID2449560, raw-execution.log
+one test (eight executions) actual Stage3 artifacts, independent
+expected descriptors and host layouts: both Debug/Release root
+budget1=42/refusal1, budget2=10000/refusal0; imported budget2=42/
+refusal1, budget3=10000/refusal0. Every execution allocations/releases
+2/2, reserved words0, no live capabilities and no workers.
+Ordinary loader rejects all eight outputs. Root layout hashes:
+budget1 23bf6914db1e280f5c8b2cb500bbb25e447c2ed4f6df58486cb5359727b01617,
+budget2 6bf8d4c144128cc2e565df0346ca98a0ab3f684f3938a1e12f57a1d1eaba7e1e.
+Imported budget2
+7fd490fc6d7713dd436148685f404c5e6b594b15040b141c0f96f29a073dccc8,
+budget3
+e3b7c8baa6daa208b8ebc0c62be6fabdbad3474c9afc1bc87978ea0c21ae33a8.
+The same raw execution test is nonignored by default for CI: without
+external stock directory it builds the actual Natk-written compiler
+with stage0, executes that Wasm on each test fixture, and checks the
+actual output under separately authorized host policy. No Rust lowering
+of tested typed source on either Native acceptance path. Core lib gate
+118 passed, one existing ignored external test (19.49s), including this
+actual default Native source execution.
+
+Final PID2449560 exit0 322.64s, `C2_RUST_NATIVE_REGRESSION_GREEN`:
+197 scoped passes, four explicitly ignored preexisting external tests,
+including Core lib118 (new default actual Native raw test), actual
+Native associated3/resource3/layout13/owned match3/owned tuple4/
+resolver6/signatures7/tuple3/typed admission4, Core I/O5, owner
+product18, source read5, storage5. Full ordinary backing signature/
+physical import index case100.26s. External raw test1 was a distinct
+run of eight exact final Stage3 outputs before this broad test.
+PID2457028 exit0 16.22s, `C2_ORDINARY_STOCK_SOURCE_TOOLING_GREEN`:
+actual ordinary Native Ready async bundle1, actual final Stage3 source
+read parity1, analysis25/formatter20/LSP protocol8 =53. Total253 scoped
+test passes across runs plus direct stock/Flavor corpus (not entire
+workspace test claim); one of the four ignored external tests was
+explicitly rerun, three remain not rerun. Existing typed backend
+non-test-only dead-code warnings unchanged. Generator --check,
+git diff --check green. C2 bounded Native reserve/release gate verified;
+next C3 actual typed field selector/mask/phase proof before permitting
+init/rollback/commit/read/take. Owner mode5 remains unsupported.

@@ -5,7 +5,7 @@
 // The delimiter is checked at the supplied length, not searched within source.
 // No filesystem lookup or source copies. All supplied modules are validated.
 // Each table record has ten words. Module records (kind=1) use field1=self,
-// 2/3=path span, 4/5=source span; declaration records (kind=2) use field1=
+// 2/3=path span, 4/5=source span, 7=verified private contract kind; declaration records (kind=2) use field1=
 // module ID, 2/3=name span, 4/5=item span, 6=item kind, 7=flags, 8=self;
 // aliases (kind=3) use owner, alias span, target path span, field8=target ID.
 // Pending impl (kind4) retains source block; associated method (kind5)
@@ -365,7 +365,7 @@ pub fn build(s:&Input,t:&mut Block)->Resolution{
             if contract==1{base=true;}else{owner=true;}
         }
         let id:u64=record_count(&t);
-        if !add(&mut t,1,id,path_start,path_end,start,end,0,0,id){return err(8,start,end);}
+        if !add(&mut t,1,id,path_start,path_end,start,end,0,contract,id){return err(8,start,end);}
         let scanned:Resolution=scan_source(&s,&mut t,id,start,end,contract!=0);
         if scanned.code!=0{return scanned;}
         p=end+3;

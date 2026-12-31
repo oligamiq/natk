@@ -21,7 +21,8 @@ Debug targets are rejected by the compiler (status108), never substituted.
 This is not Natk source syntax and is not an inferred capability.
 Private admission-test transport --private-typed-test copy|owner selects
 @typed-copy/@typed-owner (or -dbg). These are requests, never runtime authority;
-actual typed emission is not yet supported. CRLF/source bytes are preserved.
+Copy mode supports bounded reserve/release; owner mode remains admission-only.
+CRLF/source bytes are preserved.
 
 A nonzero compiler status encodes code in low 10 bits, source start in the
 next 27 bits, source end in the top 27 bits. Offsets are absolute bundle byte
@@ -119,7 +120,7 @@ def main() -> None:
     parser.add_argument("--source", type=Path, help="pack an explicit user root source instead of bootstrap compiler sources")
     parser.add_argument("--module", action="append", nargs=2, metavar=("PATH", "FILE"), default=[])
     parser.add_argument("--target", choices=("core-memoryless", "wasi-p1", "wasi-p2", "wasi-p3"), default="core-memoryless")
-    parser.add_argument("--private-typed-test", choices=("copy","owner"), help="private explicit typed admission-test request (not authority)")
+    parser.add_argument("--private-typed-test", choices=("copy","owner"), help="private explicit typed test request (not authority)")
     profile = parser.add_mutually_exclusive_group()
     profile.add_argument("--profile", choices=("release", "debug"))
     profile.add_argument("--debug", dest="profile", action="store_const", const="debug")

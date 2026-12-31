@@ -60,6 +60,10 @@ use bootstrap::layout::bound_type_in_env;
 use bootstrap::layout::intern_callable_env;
 use bootstrap::layout::prepare_callable_types;
 use bootstrap::layout::type_kind;
+use bootstrap::layout::concrete_argument as layout_argument;
+use bootstrap::layout::is_tuple;
+use bootstrap::layout::mark_task_root;
+use bootstrap::layout::propagate_task_obligations;
 use bootstrap::layout::type_noncopy;
 use bootstrap::layout::has_owned_product;
 use bootstrap::layout::contains_owned_product;
@@ -573,6 +577,11 @@ fn host_id(s:&Input,n:SyntaxNode)->u64{
     if word(&s,p.start,p.end,"source_open"){io=72;}
     if word(&s,p.start,p.end,"source_read"){io=73;}
     if word(&s,p.start,p.end,"source_close"){io=74;}
+    if word_parts(&s,p.start,p.end,"typed_domain_","open"){io=75;}
+    if word(&s,p.start,p.end,"typed_reserve"){io=76;}
+    if word_parts(&s,p.start,p.end,"typed_release_","empty"){io=77;}
+    // Two exact literal fragments, no prefix recognition.
+    if word_parts(&s,p.start,p.end,"typed_domain_","close"){io=78;}
     let mut rp:Token=next(&s,p.end);
     if io==71{
         if symbol(&s,rp)!=44{return 0;}
@@ -1055,7 +1064,97 @@ fn check_source_hosts(s:&Input,types:&Block,t:&mut Block)->SignatureResult{
         }i=i+1;
     }return ok(count);
 }
+// Private typed V1 logical signatures retain exact concrete T and phase
+// identity. Fields 8/9 on specialized typed host rows (no executable body)
+// become concrete layout type / compiler-assigned physical layout ordinal.
+pub fn typed_group(t:&Block)->bool{
+    let mut i:u64=0;while i<record_count(&t){
+        if record_field(&t,i,0)==1&&record_field(&t,i,10)>=75{return true;}i=i+1;
+    }return false;
+}
+pub fn typed_import_count(t:&Block)->u64{
+    let mut n:u64=0;let mut i:u64=0;while i<record_count(&t){
+        if record_field(&t,i,0)==1&&record_field(&t,i,10)>=75{
+            let idx:u64=record_field(&t,i,11);if idx>=n{n=idx+1;}
+        }i=i+1;
+    }return n;
+}
+fn typed_layout_valid(types:&Block,ty:u64)->bool{
+    if type_kind(&types,ty)!=3||is_tuple(&types,ty)||type_noncopy(&types,ty)||instance_owner_arity(&types,ty)!=0||type_declaration_symbol(&types,ty)==missing(){return false;}
+    let n:u64=member_count(&types,ty);
+    if n==0||n>16||type_lanes(&types,ty)!=n{return false;}
+    let mut i:u64=0;while i<n{
+        let field:u64=member_at(&types,ty,i);if member_type(&types,field)!=1{return false;}i=i+1;
+    }return true;
+}
+fn check_typed_hosts(s:&Input,types:&Block,t:&mut Block)->SignatureResult{
+    let mut open:u64=missing();let mut close:u64=missing();let mut i:u64=0;
+    let mut roles:u64=0;let mut count:u64=0;let mut layouts:u64=0;
+    while i<record_count(&t){
+        if record_field(&t,i,0)==1{
+            let prim:u64=record_field(&t,i,10);let a:u64=record_field(&t,i,3);let b:u64=record_field(&t,i,4);
+            if (record_field(&t,i,6)&2)!=0{return bad(6,a,b);}
+            if prim!=0{
+                if prim<75||prim>78{return bad(5,a,b);}
+                if prim==75{if open!=missing(){return bad(5,a,b);}open=i;}
+                if prim==78{if close!=missing(){return bad(5,a,b);}close=i;}
+                let bit:u64=1<<(prim-75);let mut idx:u64=count;
+                if (roles&bit)==0{roles=roles|bit;count=count+1;}
+                else{
+                    let mut j:u64=0;while j<i{
+                        if record_field(&t,j,0)==1&&record_field(&t,j,10)==prim{idx=record_field(&t,j,11);break;}j=j+1;
+                    }
+                }
+                if !change(&mut t,i,11,idx){return bad(7,a,b);}
+            }
+        }i=i+1;
+    }
+    if open==missing()||close==missing()||roles!=15{return bad(5,0,0);}
+    let memory:u64=record_field(&t,open,5);
+    let closing:u64=record_field(&t,close,5);
+    if type_kind(&types,memory)!=2||!type_noncopy(&types,memory)||record_field(&t,open,7)!=1||!param(&t,open,0,1,0){return bad(6,0,0);}
+    if record_field(&t,close,7)!=1||!param(&t,close,0,memory,0)||type_kind(&types,closing)!=4||member_count(&types,closing)!=2||!type_noncopy(&types,closing){return bad(6,0,0);}
+    let closed:u64=member_at(&types,closing,0);let busy:u64=member_at(&types,closing,1);
+    if !member_word(&s,&types,closed,"Closed")||member_has_payload(&types,closed)||!member_word(&s,&types,busy,"Busy")||!member_has_payload(&types,busy)||member_type(&types,busy)!=memory{return bad(6,0,0);}
+    // First actual reserve declaration demand order defines the ordinal,
+    // independent of physical shape and release call discovery order.
+    i=0;while i<record_count(&t){
+        if record_field(&t,i,0)==1&&record_field(&t,i,10)==76{
+            let a:u64=record_field(&t,i,3);let b:u64=record_field(&t,i,4);
+            let env:u64=instance_environment(&t,i);let ty:u64=layout_argument(&types,env,0);
+            let rt:u64=record_field(&t,i,5);let first:u64=member_at(&types,rt,0);
+            if !typed_layout_valid(&types,ty)||record_field(&t,i,7)!=1||!param(&t,i,0,memory,0)||!is_tuple(&types,rt)||member_count(&types,rt)!=2||member_type(&types,first)!=memory{return bad(6,a,b);}
+            let second:u64=member_at(&types,rt,1);let res:u64=member_type(&types,second);
+            if type_kind(&types,res)!=4||!type_noncopy(&types,res)||member_count(&types,res)!=2||layout_argument(&types,res,0)!=ty{return bad(6,a,b);}
+            let good:u64=member_at(&types,res,0);let err:u64=member_at(&types,res,1);let slot:u64=member_type(&types,good);
+            if !member_word(&s,&types,good,"Ok")||!member_has_payload(&types,good)||type_kind(&types,slot)!=2||!type_noncopy(&types,slot)||layout_argument(&types,slot,0)!=ty||!member_word(&s,&types,err,"Err")||!member_has_payload(&types,err)||member_type(&types,err)!=1||type_lanes(&types,rt)!=3{return bad(6,a,b);}
+            let mut j:u64=0;while j<i{
+                if record_field(&t,j,0)==1&&record_field(&t,j,10)==76&&record_field(&t,j,8)==ty{return bad(6,a,b);}j=j+1;
+            }
+            if !change(&mut t,i,8,ty)||!change(&mut t,i,9,layouts){return bad(7,a,b);}layouts=layouts+1;
+        }i=i+1;
+    }
+    i=0;while i<record_count(&t){
+        if record_field(&t,i,0)==1&&record_field(&t,i,10)==77{
+            let a:u64=record_field(&t,i,3);let b:u64=record_field(&t,i,4);
+            let ty:u64=layout_argument(&types,instance_environment(&t,i),0);let mut reserve:u64=missing();let mut j:u64=0;
+            while j<record_count(&t){
+                if record_field(&t,j,0)==1&&record_field(&t,j,10)==76&&record_field(&t,j,8)==ty{reserve=j;break;}j=j+1;
+            }
+            if reserve==missing(){return bad(6,a,b);}
+            let rt:u64=record_field(&t,reserve,5);let second:u64=member_at(&types,rt,1);let res:u64=member_type(&types,second);
+            let good:u64=member_at(&types,res,0);let slot:u64=member_type(&types,good);
+            if record_field(&t,i,7)!=2||!param(&t,i,0,memory,0)||!param(&t,i,1,slot,0)||record_field(&t,i,5)!=memory{return bad(6,a,b);}
+            let ordinal:u64=record_field(&t,reserve,9);if !change(&mut t,i,8,ty)||!change(&mut t,i,9,ordinal){return bad(7,a,b);}
+        }
+        if record_field(&t,i,0)==1&&record_field(&t,i,10)==0{
+            if !change(&mut t,i,11,count){return bad(7,0,0);}count=count+1;
+        }i=i+1;
+    }
+    return ok(count);
+}
 fn check_hosts(s:&Input,types:&Block,t:&mut Block)->SignatureResult{
+    if typed_group(&t){return check_typed_hosts(&s,&types,&mut t);}
     if source_group(&t){return check_source_hosts(&s,&types,&mut t);}
     if io_group(&t){return check_io_hosts(&types,&mut t);}
     if scoped_group(&t){return check_scoped_hosts(&s,&types,&mut t);}
@@ -1140,6 +1239,22 @@ fn check_hosts(s:&Input,types:&Block,t:&mut Block)->SignatureResult{
 // Run only on the compiler's complete validated registry from collect.
 // Validated actual opaque role identities, never source type spellings.
 pub fn classify_task_layout(types:&mut Block,t:&Block)->SignatureResult{
+    if typed_group(&t){
+        let mut id:u64=0;while id<record_count(&t){
+            if record_field(&t,id,0)==1{
+                let prim:u64=record_field(&t,id,10);
+                if prim==75&&!mark_task_root(&mut types,record_field(&t,id,5)){return bad(6,0,0);}
+                if prim==76{
+                    let rt:u64=record_field(&t,id,5);
+                    let second:u64=member_at(&types,rt,1);let res:u64=member_type(&types,second);
+                    let good:u64=member_at(&types,res,0);let slot:u64=member_type(&types,good);
+                    if !mark_task_root(&mut types,slot){return bad(6,0,0);}
+                }
+            }id=id+1;
+        }
+        let proof:LayoutResult=propagate_task_obligations(&mut types);
+        if proof.code!=0{return bad(6,proof.start,proof.end);}return ok(0);
+    }
     if io_group(&t)||source_group(&t){return ok(0);}
     if scoped_group(&t){
         let r:ScopedRoles=scoped_roles(&types,&t);
@@ -1207,7 +1322,12 @@ fn discover_instances(s:&Input,symbols:&Block,types:&mut Block,t:&mut Block,scan
                                         sym=find_associated(&s,&symbols,scope,owner_symbol,m.start,m.end);
                                     }
                                 }
-                                if sym!=missing()&&(symbol_field(&symbols,sym,7)&8)!=0&&symbol_field(&symbols,sym,6)==60{
+                                let mut typed_host:bool=false;
+                                if sym!=missing()&&symbol_field(&symbols,sym,6)==63{
+                                    let module:u64=symbol_field(&symbols,sym,1);
+                                    typed_host=request_target(&s,&symbols)==4&&symbol_field(&symbols,module,7)==1;
+                                }
+                                if sym!=missing()&&(symbol_field(&symbols,sym,7)&8)!=0&&(symbol_field(&symbols,sym,6)==60||typed_host){
                                     let st:u64=symbol_field(&symbols,sym,4);let en:u64=symbol_field(&symbols,sym,5);
                                     let target_scope:u64=symbol_field(&symbols,sym,1);
                                     match declared_callable(&s,&symbols,sym){
@@ -1492,6 +1612,11 @@ pub fn collect_initial(s:&Input,symbols:&Block,types:&mut Block,t:&mut Block)->S
                 match declared_callable(&s,&symbols,i){
                     Parsed::Err(e)=>{return bad(1,e.start,e.end);},
                     Parsed::Ok(n)=>{
+                        if n.kind==63{
+                            let role:u64=host_id(&s,n);
+                            if role>=75&&(request_target(&s,&symbols)!=4||symbol_field(&symbols,owner,7)!=1){return bad(4,n.start,n.name_end);}
+                            if request_target(&s,&symbols)==4&&symbol_field(&symbols,owner,7)!=1{return bad(4,n.start,n.name_end);}
+                        }
                         let mut impl_params:SyntaxNode=empty();
                         if associated{match method_impl_parameters(&s,&symbols,i){Parsed::Ok(p)=>{impl_params=p;},Parsed::Err(e)=>{return bad(2,e.start,e.end);},}}
                         if (n.aux&8)!=0||impl_params.count!=0{
@@ -1558,7 +1683,7 @@ pub fn seal(s:&Input,symbols:&Block,types:&mut Block,t:&mut Block,main:u64)->Sig
     }else if host_count(&t)>0&&record_field(&t,main,5)!=1{return bad(6,record_field(&t,main,3),record_field(&t,main,4));}
     let entry_ty:u64=record_field(&t,main,5);
     if contains_owned_product(&types,entry_ty){return bad(6,record_field(&t,main,3),record_field(&t,main,4));}
-    if has_owned_product(&types){
+    if has_owned_product(&types)&&!typed_group(&t){
         // check_hosts validated exclusivity/group/roles first. Owned
         // products enter async only under this bounded complete-set mode.
         let mut set_mode:bool=false;let mut scoped_parent:bool=false;let mut row:u64=0;

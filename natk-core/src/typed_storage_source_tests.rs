@@ -1183,3 +1183,214 @@ fn owner_fields_reject_copy_read_wrong_kind_duplicate_and_lost_mustsettle() {
         owner_source_rejects(&source, reason);
     }
 }
+
+// The Native descriptor is evidence only, not permission. This test's
+// independently supplied concrete identities and approved field layout are
+// fixed before reading any Native output. No Rust source compilation or
+// descriptor-derived host registration occurs on this path.
+#[test]
+fn actual_native_typed_reserve_executes_independently_authorized_layouts() {
+    use super::host_typed_storage::{FieldKind, FieldLayout};
+    use super::host_typed_storage_abi::HostLayout;
+    use wasmparser::{Parser, Payload};
+
+    let dir = std::env::var("NATK_NATIVE_TYPED_RESERVE_EVIDENCE").ok();
+    // CI without the stock evidence path builds the Natk-written compiler
+    // once with stage0, then executes that Wasm to compile every actual
+    // source fixture. Stage0 never compiles a tested typed source directly.
+    let native = if dir.is_none() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut files: Vec<_> = std::fs::read_dir(root.join("bootstrap"))
+            .unwrap()
+            .filter_map(|entry| {
+                let path = entry.unwrap().path();
+                (path.extension().and_then(|x| x.to_str()) == Some("nk")).then(|| {
+                    (
+                        format!("bootstrap::{}", path.file_stem().unwrap().to_str().unwrap()),
+                        std::fs::read_to_string(path).unwrap(),
+                    )
+                })
+            })
+            .collect();
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut modules = crate::STANDARD_MODULES.to_vec();
+        modules.extend(
+            files
+                .iter()
+                .map(|(path, source)| crate::SourceModule { path, source }),
+        );
+        let driver =
+            std::fs::read_to_string(root.join("examples/codes/bootstrap-compile-bundle.nk"))
+                .unwrap();
+        Some(crate::compile_with_modules(&driver, &modules).unwrap())
+    } else {
+        None
+    };
+    // version v1: number of layouts; each ordinal, module name, nominal
+    // name, size/alignment words, field count, (offset,width,role) triples.
+    // This fixture explicitly authorizes root Cell and root Other.
+    let expected_descriptor = [
+        2, 0, 0, 4, b'C', b'e', b'l', b'l', 1, 1, 1, 0, 1, 0, 1, 0, 5, b'O', b't', b'h', b'e',
+        b'r', 1, 1, 1, 0, 1, 0,
+    ];
+    let imported_descriptor = [
+        2, 0, 5, b'f', b'i', b'r', b's', b't', 4, b'C', b'e', b'l', b'l', 1, 1, 1, 0, 1, 0, 1, 6,
+        b's', b'e', b'c', b'o', b'n', b'd', 4, b'C', b'e', b'l', b'l', 2, 1, 2, 0, 1, 0, 1, 1, 0,
+    ];
+    let allowed_layouts = |imported: bool| {
+        let mut result = vec![
+            HostLayout {
+                size: 1,
+                alignment: 1,
+                fields: vec![FieldLayout {
+                    offset: 0,
+                    width: 1,
+                    alignment: 1,
+                    kind: FieldKind::CopyWords,
+                }],
+            },
+            HostLayout {
+                size: 1,
+                alignment: 1,
+                fields: vec![FieldLayout {
+                    offset: 0,
+                    width: 1,
+                    alignment: 1,
+                    kind: FieldKind::CopyWords,
+                }],
+            },
+        ];
+        if imported {
+            result[1].size = 2;
+            result[1].fields.push(FieldLayout {
+                offset: 1,
+                width: 1,
+                alignment: 1,
+                kind: FieldKind::CopyWords,
+            });
+        }
+        result
+    };
+    for imported in [false, true] {
+        let base_budget = if imported { 2 } else { 1 };
+        let family = if imported {
+            "native-imported"
+        } else {
+            "native"
+        };
+        let expected_bytes = if imported {
+            imported_descriptor.as_slice()
+        } else {
+            expected_descriptor.as_slice()
+        };
+        for profile in ["debug", "release"] {
+            for (budget, expected, refusals) in [(base_budget, 42, 1), (base_budget + 1, 10000, 0)]
+            {
+                let wasm = if let Some(dir) = dir.as_ref() {
+                    std::fs::read(
+                        std::path::Path::new(dir).join(format!("{family}-{profile}-{budget}.wasm")),
+                    )
+                    .unwrap()
+                } else {
+                    let mut source = include_str!("../tests/fixtures/native-typed-reserve.nk")
+                        .replace("open(1)", &format!("open({budget})"));
+                    let mut modules = vec![crate::SourceModule {
+                        path: "alloc::typed",
+                        source: include_str!("../../library/alloc/typed.nk"),
+                    }];
+                    if imported {
+                        source = source.replace(
+                            "struct Cell{value:u64}\nstruct Other{value:u64}",
+                            "use first::Cell;\nuse second::Cell as Other;",
+                        );
+                        modules.extend([
+                            crate::SourceModule {
+                                path: "first",
+                                source: "pub struct Cell{value:u64}",
+                            },
+                            crate::SourceModule {
+                                path: "second",
+                                source: "pub struct Cell{first:u64,second:u64}",
+                            },
+                        ]);
+                    }
+                    let marker = if profile == "debug" {
+                        "@typed-copy-dbg"
+                    } else {
+                        "@typed-copy"
+                    };
+                    let mut request = format!("{marker}\n{}\n{source}\n@\n", source.len());
+                    for module in modules {
+                        request.push_str(&format!(
+                            "{}\n{}\n{}\n@\n",
+                            module.path,
+                            module.source.len(),
+                            module.source
+                        ));
+                    }
+                    let budget = request.len() * 32 + 32768;
+                    let (status, publication) = crate::execute_with_artifact_output(
+                        native.as_ref().unwrap(),
+                        2_000_000_000,
+                        Some(request.into_bytes()),
+                        budget,
+                    )
+                    .unwrap();
+                    assert_eq!(status, crate::Value::U64(0));
+                    publication
+                        .expect("actual Native typed source publication")
+                        .into_bytes()
+                };
+                let mut descriptor = None;
+                for item in Parser::new(0).parse_all(&wasm) {
+                    if let Payload::CustomSection(section) = item.unwrap() {
+                        if section.name() == "natk.typed.layout.v1" {
+                            assert!(
+                                descriptor.replace(section.data()).is_none(),
+                                "duplicate descriptor"
+                            );
+                        }
+                    }
+                }
+                assert_eq!(
+                    descriptor,
+                    Some(expected_bytes),
+                    "Native output is not the independently authorized concrete identity/layout order"
+                );
+                exact_physical_layout_operands(&wasm);
+                let report = execute_test(
+                    &wasm,
+                    100_000,
+                    &TestAuthority {
+                        words: budget,
+                        capabilities: 64,
+                        owner_capacity: None,
+                        layouts: allowed_layouts(imported),
+                    },
+                )
+                .unwrap();
+                assert_eq!(report.value, expected);
+                assert_eq!(
+                    (
+                        report.storage.allocations,
+                        report.storage.releases,
+                        report.storage.reserve_refusals,
+                        report.storage.reserved_words
+                    ),
+                    (2, 2, refusals, 0)
+                );
+                assert_eq!(report.live_capabilities, 0);
+                assert_eq!(report.drive.workers_started, 0);
+                assert!(crate::load_bootstrap_artifact(wasm).is_err());
+                println!(
+                    "{family} {profile} budget{budget}: value={} allocation/release/refusal={}/{}/{} live={}",
+                    report.value,
+                    report.storage.allocations,
+                    report.storage.releases,
+                    report.storage.reserve_refusals,
+                    report.live_capabilities
+                );
+            }
+        }
+    }
+}

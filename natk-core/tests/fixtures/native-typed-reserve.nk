@@ -1,0 +1,35 @@
+
+use alloc::typed::Memory;
+use alloc::typed::ReserveResult;
+use alloc::typed::Closing;
+use alloc::typed::open;
+use alloc::typed::reserve;
+use alloc::typed::release_empty;
+use alloc::typed::close;
+struct Cell{value:u64}
+struct Other{value:u64}
+fn finish(m:Memory)->u64 {
+    match close(m){Closing::Closed=>{return 0;},Closing::Busy(m)=>{return finish(m);},}
+}
+
+fn main()->u64 {
+ let m0:Memory=open(1);
+ let (m1,r)=reserve<Cell>(m0);
+ match r{
+  ReserveResult::Err(e)=>{return finish(m1)+100000+e;},
+  ReserveResult::Ok(slot)=>{
+   let (m2,r2)=reserve<Other>(m1);
+   match r2{
+    ReserveResult::Ok(other)=>{let m3=release_empty<Other>(m2,other);let m4=release_empty<Cell>(m3,slot);return finish(m4)+10000;},
+    ReserveResult::Err(e)=>{
+     let m3=release_empty<Cell>(m2,slot);
+     let (m4,r3)=reserve<Other>(m3);
+     match r3{
+      ReserveResult::Err(e)=>{return finish(m4)+200000+e;},
+      ReserveResult::Ok(other)=>{let m5=release_empty<Other>(m4,other);return finish(m5)+42;},
+     }
+    },
+   }
+  },
+ }
+}
