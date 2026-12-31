@@ -40,6 +40,7 @@ use bootstrap::type_checker::known_span;
 use bootstrap::type_checker::ExprPattern;
 use bootstrap::type_checker::expression_pattern;
 use bootstrap::type_checker::typed;
+use bootstrap::type_checker::typed_selector;
 use bootstrap::type_checker::typed_span;
 use bootstrap::type_checker::finite_input;
 use bootstrap::type_checker::FiniteBounds;
@@ -234,7 +235,11 @@ fn emit_callable(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut B
         let pty:u64=sig_field(&sigs,p,5);let mode:u64=sig_field(&sigs,p,6);
         match expression(&s,pos,1,n.right_end){
             Parse::Ok(arg)=>{
-                if mode==0{
+                if mode==3{
+                    if i!=1{return false;}
+                    let selector:CheckResult=typed_selector(&s,&layout,&sigs,owner,f,arg);
+                    if selector.code!=0||!i64_const(&mut out,sig_field(&sigs,f,9))||!i64_const(&mut out,selector.value){return false;}
+                }else if mode==0{
                     if !emit_expr_inflight(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,arg,pty,policy,pending_owner){return false;}
                     if type_noncopy(&layout,pty){pending_owner=true;}
                 }else{
@@ -258,7 +263,7 @@ fn emit_callable(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut B
     while i>offset{
         i=i-1;let p:u64=parameter_at(&sigs,f,i);
         let pty:u64=sig_field(&sigs,p,5);let mode:u64=sig_field(&sigs,p,6);
-        if mode!=0{
+        if mode==1||mode==2{
             match nth_arg(&s,n.right_start,n.right_end,i-offset){
                 Parse::Ok(arg)=>{
                     let row:u64=reference_row(&s,&locals,arg,pty,mode);

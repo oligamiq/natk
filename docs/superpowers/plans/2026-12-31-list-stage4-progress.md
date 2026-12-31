@@ -827,3 +827,144 @@ non-test-only dead-code warnings unchanged. Generator --check,
 git diff --check green. C2 bounded Native reserve/release gate verified;
 next C3 actual typed field selector/mask/phase proof before permitting
 init/rollback/commit/read/take. Owner mode5 remains unsupported.
+
+## Stage4A3c3a — Native typed selector and InitSlot mask proof
+
+C2 reserve/release remains the physical substrate. Native already had
+the Stage2E actual prefix field-selector AST (kind29) and ordinary
+typing rejects it. Reuse it without adding new user grammar. In the
+exact verified private generic extern header, FieldSelector<T> is a
+semantic parameter kind (signature mode3 and exact concrete owner
+T), not a runtime resource, value, loan, nominal layout or Wasm lane.
+Its actual parsed child resolves under the concrete header
+specialization. Only sealed roles79/80 (init_word/rollback_word)
+consume it, with the same real product field resolver and source
+privacy used by the ordinary compiler. Erase it to compiler-owned
+layout/field ordinal operands; slot/value evaluated once; the normal
+Body consumes the actual owner and emits the exact physical Call.
+Physical imports dedup by checked role, including multiple concrete
+T instances. Existing typed reserve descriptor and raw host policy
+remain independent, no public admission, no descriptor authority.
+
+New bootstrap/typed_flow.nk is a private **compile-time** phase/mask
+proof using caller-owned explicit scratch Blocks. Facts use immutable
+records (Plain/Moved, actual Reserved acquisition, actual InitSlot
+with layout/acquisition/mask/phase, and active structural tuple
+children). Binding rows hold exact source spans and lexical depth;
+a move invalidates only that row, tuple moves preserve each fact.
+One acquired Ok result makes one empty InitSlot fact. Init rejects an
+already set bit; rollback requires that bit and clears it; empty
+release requires the original exact acquired slot, phase Init and
+zero mask. Distinct same-T acquisitions retain separate facts.
+Fact IDs are not runtime values and never emitted. Control-flow
+snapshots retain semantic state per binding; structurally compare
+nonterminal joins; independently check every terminal arm and every
+lexical scope exit; reject live escape, wildcard discard, moved use,
+unverified dead remainder and short-circuit RHS state mutation.
+Ordinary function boundaries recursively reject exact trusted
+InitSlot/Outstate type identities including nominal/tuple carriers.
+Actual normal Body checker remains separate and runs with cleared
+scratch after proof, before publication. Existing ordinary language
+statement/ownership semantics are not weakened. Source proof is
+conservative like Rust typed_storage_flow: unsupported private
+assignment/loops/indirect receiver/other value joins are rejected;
+known conditions still require both source arms, and C2 receiver-only
+first reserve-demand restriction remains. Existing ordinary Body
+conditional-owner restriction is preserved. No commit/read/take
+or owner target5 yet.
+
+TDD exact prior C2 stage3 PID2459628 RED: fixture source failed code152
+at actual trusted FieldSelector<T> header, no publication.
+Candidate Native compile PID2463521 exit0 40.56s: first real basic
+init+rollback output659B in both profiles. Expanded candidate actual
+source exposed known ordinary Body restriction: short-circuit with
+unsettled live owners returned301 (joined fixture PID2464993);
+positive fixture now tests lexical shadow-preserving branch join
+while slot is live and pure short-circuit only after actual release/
+domain settlement; unchanged ordinary semantics. PID2465454 actual
+release-nonempty negative initially rejected at overly broad role
+pair requirement155. Allow either validated init or rollback import
+independently while retaining the four base roles; actual mask proof
+must reject init-only nonempty release and rollback-only uninit.
+PID2466970 candidate v2 exit0 validates source positives, exact
+phase/ownership negatives, and complete C2 reserve corpus. Independent
+read-only review found no concrete mask/lexical/selector/authority
+bypass in bounded path; limitations above remain explicit.
+
+Candidate raw execution PID2470368 exit0 27.91s: 18 actual Native
+artifacts (nine original source cases × Debug/Release) independently
+matched descriptor/physical field operands, raw backend actual result
+and counters, then separate Rust parity compile+raw execution. One/
+two fields, structural tuple move, terminal branches, lexical shadow
+join, imported public field all result42; same-type simultaneous
+slots42 allocation/release2/2 writes/rollback2/2; initial refusal1000
+no allocation/write; second refusal1017 after initialized first slot,
+allocation/release1/1 writes/rollback1/1, refusal1; zero live
+capabilities every time. Added actual distinct concrete T concurrent
+slots (candidate PID2475256 actual961B), final raw route additionally
+checks hidden ordinal0/1 and physical field import dedup for both
+specializations with independently authorized same-shaped layouts.
+Evidence: `/mnt/xubuntu-extra/natk-list-stage4a3c3a-native-init-evidence/`.
+
+Final frozen exact source stock PID2472942 exit0 132.28s:
+29 modules, 1,349,605 bytes SHA256
+d3b8d0dd5d1443bc445d52732fb9ee84c6bb7959f5a3c5d26007c3108c1f2cb9.
+Three fresh generations from exact prior C2 stock each708,636 bytes,
+SHA256 7d4538f05d30008665942940784c632e25fc587582bf0d62abb4e28f4d80bd27;
+wasm1+multivalue validate, byte-for-byte cmp, times40.81/41.07/41.02s.
+Stage3 actual source emitted20 independently validated artifacts:
+basic/refusal659B, two-field728B, tuple696B, terminal branch713B,
+lexical join709B, same-T/second refusal944B, distinct-T961B, imported
+public field664B, each actual both profiles. 18 distinct typed
+negative source cases × both profiles: field mask/identity/phase217,
+active escape/move/wildcard/boundary218, incompatible control219,
+standalone selector or unchecked remainder220, non-selector205,
+missing field204, private field206. Ordinary .field attempts
+Core205, WASI bounded target108; non-existent ordinary semantic
+FieldSelector type137, all no publication. Actual C2 reserve source
+corpus rerun (now exact mask proof rejects wrong T217/lost or moved
+slot218 before ordinary Body), C1 full admission corpus and ordinary
+scalar42, five actual Flavor regressions green including341 exhaustive
+runtime branch/input combinations. Actual later COPY_COMMIT source
+still denied154 in both Copy profiles; owner mode108, zero
+publication PID2483615, later-phase-denied.log.
+
+Final independent raw gate first portion PID2477873, 3/3 actual tests
+(47.75s): all20 exact Stage3 init artifacts, all8 Stage3 reserve
+artifacts, actual separately authorized raw execution and explicit
+separate Rust parity for init. Distinct T layout ordinals0/1 and same
+physical deduplicated reserve/init/rollback/release imports are
+checked in actual bytes; distinct and same-T dynamic slots both
+result42 allocations/releases2/2 writes/rollback2/2. Second refusal
+1017 allocation/release1/1 writes/rollback1/1 refusals1; initial
+refusal1000 no allocation/writes, refusal1. All live capabilities0.
+Same actual Native checker negative CI test uses Stage0 only to build
+Natk-written compiler; all typed fixtures execute that compiler.
+No fallback. Final receipts in final/stock-hashes.log,
+native-init-source.log, reserve/source.log, admission.log, flavor.log,
+raw-execution.log, artifact-hashes.log, later-phase-denied.log.
+Twenty existing explicit Native bundle test registries each add
+exact typed_flow dependency once; source audit PID2478622.
+
+Final scoped tests PID2477873 exit0 415.15s,
+C3A_RUST_NATIVE_REGRESSION_GREEN: 199 passes, four explicitly ignored
+preexisting external tests. Core lib120 including new Native actual
+init/raw/parity and state-negative tests, default actual source route
+without external evidence env (47.48s). Native associated3/resource3/
+layout13/owned match3/owned tuple4/resolver6/signatures7/tuple3/
+typed admission4, Core I/O5, owner product18, source read5, storage5.
+Full backing signature/index gate102.79s. First independent raw
+execution/negative gate3 was distinct from the broad default run.
+PID2487154 exit0 31.59s, C3A_ORDINARY_STOCK_SOURCE_TOOLING_GREEN:
+actual ordinary Native Ready async bundle1, ordinary branch owner/
+checked trap regression1, final Stage3 source read parity1,
+analysis25/formatter20/LSP protocol8=53. Total258 scoped passes
+across these runs plus direct source/stock/Flavor corpus (not whole
+workspace claim); three other preexisting external-stock ignored
+tests not rerun. Existing non-test-only backend dead-code warnings
+unchanged. All ten actual fixture Debug/Release artifact pairs
+byte-identical in these measured cases, no general profile-equivalence
+claim. C3A bounded init/rollback gate verified. Next C3B actual
+commit/full mask, Live-only nonconsuming read with exact retained
+owner token, take/residual mask, drain+release physical import dedup.
+Owner target5 remains unsupported.

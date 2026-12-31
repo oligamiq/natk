@@ -1,0 +1,20 @@
+
+use alloc::typed::Memory;
+use alloc::typed::ReserveResult;
+use alloc::typed::Closing;
+use alloc::typed::open;
+use alloc::typed::reserve;
+use alloc::typed::init_field;
+use alloc::typed::rollback_field;
+use alloc::typed::release_empty;
+use alloc::typed::close;
+struct Cell{left:u64,right:u64}
+fn finish(m:Memory)->u64 {match close(m){Closing::Closed=>{return 0;},Closing::Busy(m)=>{return finish(m);},}}
+fn main()->u64 {
+ let m0=open(2);let (m1,r)=reserve<Cell>(m0);
+ match r{ReserveResult::Err(e)=>{return finish(m1)+1000+e;},ReserveResult::Ok(s0)=>{
+  let s1=init_field<Cell>(s0,.left,42);
+  let (s2,n)=rollback_field<Cell>(s1,.left);
+  if n==42 {let s2=n;}else{let y=n;}let m2=release_empty<Cell>(m1,s2);let done=finish(m2);let check=(n==42)&&(n>0);return done+n;
+ },}
+}

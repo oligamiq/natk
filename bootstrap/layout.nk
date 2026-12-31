@@ -793,6 +793,16 @@ fn discover_type_use(s:&Input,b:&mut Block,scope:u64,t:SyntaxNode,env:u64)->Layo
     if t.kind==23||t.kind==24{return instantiate_type_depth(&s,&mut b,scope,t,env,0);}
     return ok(0);
 }
+// FieldSelector<T> is a compiler-only parameter kind. The parsed child
+// resolves through the exact concrete callable environment. No storage
+// type, resource, layout row or ordinary value is allocated for it.
+pub fn selector_owner_in_env(s:&Input,b:&Block,scope:u64,t:SyntaxNode,env:u64)->u64{
+    if env==0||t.kind!=23||t.count!=1||!word(&s,t.name_start,t.name_end,"FieldSelector"){return 0;}
+    match type_parse(&s,t.body_start,t.body_end){
+        Parsed::Ok(arg)=>{return applied_type_in_env(&s,&b,scope,arg,env);},
+        Parsed::Err(e)=>{return 0;},
+    }
+}
 fn discover_function_types_env(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode,env:u64)->LayoutResult{
     if n.kind!=60&&n.kind!=63{return ok(0);}
     let mut header_limit:u64=n.body_start;if n.kind==63{header_limit=n.end;}
@@ -810,7 +820,14 @@ fn discover_function_types_env(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode,env:
         }else{
             let param:Token=next(&s,at);let colon:Token=next(&s,token_span(param).end);
             match type_parse(&s,token_span(colon).end,header_limit){
-                Parsed::Ok(t)=>{let r:LayoutResult=discover_type_use(&s,&mut b,scope,t,env);if r.code!=0{return r;}let sep:Token=next(&s,t.end);at=token_span(sep).end;},
+                Parsed::Ok(t)=>{
+                    // Concrete extern headers reach this function only via
+                    // the exact private contract specialization gate.
+                    let mut marker:bool=false;
+                    if n.kind==63&&i==1{marker=selector_owner_in_env(&s,&b,scope,t,env)!=0;}
+                    if !marker{let r:LayoutResult=discover_type_use(&s,&mut b,scope,t,env);if r.code!=0{return r;}}
+                    let sep:Token=next(&s,t.end);at=token_span(sep).end;
+                },
                 Parsed::Err(e)=>{return bad(1,e.start,e.end);},
             }
         }i=i+1;

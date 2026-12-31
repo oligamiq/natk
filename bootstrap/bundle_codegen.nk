@@ -61,6 +61,7 @@ use bootstrap::signatures::callable_count;
 use bootstrap::signatures::host_count;
 use bootstrap::signatures::scoped_primitive;
 use bootstrap::signatures::typed_group;
+use bootstrap::typed_flow::verify_typed_function;
 use bootstrap::signatures::typed_import_count;
 use bootstrap::layout::member_offset;
 use bootstrap::layout::member_at;
@@ -1417,7 +1418,7 @@ fn typed_import_row(sigs:&Block,index:u64)->u64{
 }
 fn typed_import_type(out:&mut Block,prim:u64)->bool{
     let mut inputs:u64=1;let mut results:u64=1;
-    if prim==76{inputs=2;results=3;}else if prim==77{inputs=2;}else if prim==78{results=2;}else if prim!=75{return false;}
+    if prim==76{inputs=2;results=3;}else if prim==77{inputs=2;}else if prim==78{results=2;}else if prim==79{inputs=4;}else if prim==80{inputs=3;results=2;}else if prim!=75{return false;}
     if !byte(&mut out,96)||!uleb(&mut out,inputs){return false;}
     let mut i:u64=0;while i<inputs{if !byte(&mut out,126){return false;}i=i+1;}
     if !uleb(&mut out,results){return false;}
@@ -1430,11 +1431,13 @@ fn typed_import_name(out:&mut Block,prim:u64)->bool{
     if prim==76{return emit_name(&mut out,"reserve");}
     if prim==77{return emit_name(&mut out,"release_empty");}
     if prim==78{return emit_name(&mut out,"domain_close");}
+    if prim==79{return emit_name(&mut out,"init_word");}
+    if prim==80{return emit_name(&mut out,"rollback_word");}
     return false;
 }
 fn typed_header(s:&Input,layout:&Block,sigs:&Block,out:&mut Block)->bool{
     let imports:u64=typed_import_count(&sigs);let defined:u64=callable_count(&sigs)-host_count(&sigs);let main:u64=main_index(&s,&sigs);
-    if imports!=4||defined==0||main<imports||main>=imports+defined||!magic(&mut out){return false;}
+    if imports<4||imports>6||defined==0||main<imports||main>=imports+defined||!magic(&mut out){return false;}
     let ts:u64=begin_section(&mut out,1);if ts==missing()||!uleb(&mut out,imports+defined){return false;}
     let mut i:u64=0;while i<imports{
         let row:u64=typed_import_row(&sigs,i);if row==missing()||!typed_import_type(&mut out,record_field(&sigs,row,10)){return false;}i=i+1;
@@ -1490,6 +1493,16 @@ fn typed_descriptor(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,out:&mut B
     return ordinal==count&&end_section(&mut out,section);
 }
 fn emit_typed_copy(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,optimize:bool)->u64{
+    // Independently verify all source bodies before any typed artifact
+    // bytes are emitted. The real Body traversal uses cleared scratch.
+    let mut proof_owner:u64=0;
+    while proof_owner<record_count(&sigs){
+        if record_field(&sigs,proof_owner,0)==1&&record_field(&sigs,proof_owner,10)==0{
+            let checked:CheckResult=verify_typed_function(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,proof_owner);
+            if checked.code!=0{return pack_status(200+checked.code,checked.start,checked.end);}
+            if !clear_scratch(&mut locals)||!clear_scratch(&mut states)||!clear_scratch(&mut decls){return 105;}
+        }proof_owner=proof_owner+1;
+    }
     if !typed_header(&s,&layout,&sigs,&mut out){return 102;}
     let bodies:u64=begin_section(&mut out,10);
     if bodies==missing()||!uleb(&mut out,callable_count(&sigs)-host_count(&sigs)){return 102;}

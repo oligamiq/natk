@@ -1184,21 +1184,12 @@ fn owner_fields_reject_copy_read_wrong_kind_duplicate_and_lost_mustsettle() {
     }
 }
 
-// The Native descriptor is evidence only, not permission. This test's
-// independently supplied concrete identities and approved field layout are
-// fixed before reading any Native output. No Rust source compilation or
-// descriptor-derived host registration occurs on this path.
-#[test]
-fn actual_native_typed_reserve_executes_independently_authorized_layouts() {
-    use super::host_typed_storage::{FieldKind, FieldLayout};
-    use super::host_typed_storage_abi::HostLayout;
-    use wasmparser::{Parser, Payload};
-
-    let dir = std::env::var("NATK_NATIVE_TYPED_RESERVE_EVIDENCE").ok();
-    // CI without the stock evidence path builds the Natk-written compiler
-    // once with stage0, then executes that Wasm to compile every actual
-    // source fixture. Stage0 never compiles a tested typed source directly.
-    let native = if dir.is_none() {
+// CI without stock evidence builds the Natk-written compiler once with
+// stage0, then executes that Wasm to compile all actual typed fixtures.
+// Stage0 never compiles the typed test program on this Native path.
+fn native_typed_compiler() -> &'static crate::Artifact {
+    static NATIVE: std::sync::OnceLock<crate::Artifact> = std::sync::OnceLock::new();
+    NATIVE.get_or_init(|| {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let mut files: Vec<_> = std::fs::read_dir(root.join("bootstrap"))
             .unwrap()
@@ -1222,10 +1213,46 @@ fn actual_native_typed_reserve_executes_independently_authorized_layouts() {
         let driver =
             std::fs::read_to_string(root.join("examples/codes/bootstrap-compile-bundle.nk"))
                 .unwrap();
-        Some(crate::compile_with_modules(&driver, &modules).unwrap())
-    } else {
-        None
-    };
+        crate::compile_with_modules(&driver, &modules).unwrap()
+    })
+}
+
+fn native_typed_publication(
+    source: &str,
+    modules: &[crate::SourceModule<'_>],
+    marker: &str,
+) -> (crate::Value, Option<Vec<u8>>) {
+    let mut request = format!("{marker}\n{}\n{source}\n@\n", source.len());
+    for module in modules {
+        request.push_str(&format!(
+            "{}\n{}\n{}\n@\n",
+            module.path,
+            module.source.len(),
+            module.source
+        ));
+    }
+    let budget = request.len() * 32 + 32768;
+    let (status, publication) = crate::execute_with_artifact_output(
+        native_typed_compiler(),
+        2_000_000_000,
+        Some(request.into_bytes()),
+        budget,
+    )
+    .unwrap();
+    (status, publication.map(|p| p.into_bytes()))
+}
+
+// The Native descriptor is evidence only, not permission. This test's
+// independently supplied concrete identities and approved field layout are
+// fixed before reading any Native output. No Rust source compilation or
+// descriptor-derived host registration occurs on this path.
+#[test]
+fn actual_native_typed_reserve_executes_independently_authorized_layouts() {
+    use super::host_typed_storage::{FieldKind, FieldLayout};
+    use super::host_typed_storage_abi::HostLayout;
+    use wasmparser::{Parser, Payload};
+
+    let dir = std::env::var("NATK_NATIVE_TYPED_RESERVE_EVIDENCE").ok();
     // version v1: number of layouts; each ordinal, module name, nominal
     // name, size/alignment words, field count, (offset,width,role) triples.
     // This fixture explicitly authorizes root Cell and root Other.
@@ -1319,27 +1346,9 @@ fn actual_native_typed_reserve_executes_independently_authorized_layouts() {
                     } else {
                         "@typed-copy"
                     };
-                    let mut request = format!("{marker}\n{}\n{source}\n@\n", source.len());
-                    for module in modules {
-                        request.push_str(&format!(
-                            "{}\n{}\n{}\n@\n",
-                            module.path,
-                            module.source.len(),
-                            module.source
-                        ));
-                    }
-                    let budget = request.len() * 32 + 32768;
-                    let (status, publication) = crate::execute_with_artifact_output(
-                        native.as_ref().unwrap(),
-                        2_000_000_000,
-                        Some(request.into_bytes()),
-                        budget,
-                    )
-                    .unwrap();
+                    let (status, publication) = native_typed_publication(&source, &modules, marker);
                     assert_eq!(status, crate::Value::U64(0));
-                    publication
-                        .expect("actual Native typed source publication")
-                        .into_bytes()
+                    publication.expect("actual Native typed source publication")
                 };
                 let mut descriptor = None;
                 for item in Parser::new(0).parse_all(&wasm) {
@@ -1393,4 +1402,335 @@ fn actual_native_typed_reserve_executes_independently_authorized_layouts() {
             }
         }
     }
+}
+
+// Native compiler output is inspected and executed with independent test
+// authority, not with a Rust recompiled artifact or descriptor-minted role.
+#[test]
+fn actual_native_typed_init_masks_and_rollback_match_rust_on_both_profiles() {
+    use super::host_typed_storage::{FieldKind, FieldLayout};
+    use super::host_typed_storage_abi::{HostLayout, Report};
+    use wasmparser::{Operator, Parser, Payload};
+    const BASE: &str = include_str!("../tests/fixtures/native-typed-init-rollback.nk");
+    const SLOTS: &str = include_str!("../tests/fixtures/native-typed-init-two-slots.nk");
+    const MODEL: &str = "pub struct Cell{left:u64,pub right:u64}";
+    let dir = std::env::var("NATK_NATIVE_TYPED_INIT_EVIDENCE").ok();
+    let cases = [
+        ("one", BASE.to_string(), 2, (42, 1, 1, 1, 1, 0)),
+        (
+            "two",
+            include_str!("../tests/fixtures/native-typed-init-two-fields.nk").to_string(),
+            2,
+            (42, 1, 1, 2, 2, 0),
+        ),
+        (
+            "tuple",
+            include_str!("../tests/fixtures/native-typed-init-tuple-move.nk").to_string(),
+            2,
+            (42, 1, 1, 1, 1, 0),
+        ),
+        (
+            "branch",
+            include_str!("../tests/fixtures/native-typed-init-terminal-branch.nk").to_string(),
+            2,
+            (42, 1, 1, 1, 1, 0),
+        ),
+        (
+            "joined",
+            include_str!("../tests/fixtures/native-typed-init-joined-shadow.nk").to_string(),
+            2,
+            (42, 1, 1, 1, 1, 0),
+        ),
+        (
+            "refusal",
+            BASE.replace("open(2)", "open(1)"),
+            1,
+            (1000, 0, 0, 0, 0, 1),
+        ),
+        ("same-type-slots", SLOTS.to_string(), 4, (42, 2, 2, 2, 2, 0)),
+        (
+            "distinct-type-slots",
+            include_str!("../tests/fixtures/native-typed-init-distinct-types.nk").to_string(),
+            4,
+            (42, 2, 2, 2, 2, 0),
+        ),
+        (
+            "second-refusal",
+            SLOTS.replace("open(4)", "open(2)"),
+            2,
+            (1017, 1, 1, 1, 1, 1),
+        ),
+        (
+            "imported-public-field",
+            include_str!("../tests/fixtures/native-typed-init-imported-field.nk").to_string(),
+            2,
+            (42, 1, 1, 1, 1, 0),
+        ),
+    ];
+    let authority = |words, distinct| {
+        let mut result = TestAuthority {
+            words,
+            capabilities: 96,
+            owner_capacity: None,
+            layouts: vec![HostLayout {
+                size: 2,
+                alignment: 1,
+                fields: vec![
+                    FieldLayout {
+                        offset: 0,
+                        width: 1,
+                        alignment: 1,
+                        kind: FieldKind::CopyWords,
+                    },
+                    FieldLayout {
+                        offset: 1,
+                        width: 1,
+                        alignment: 1,
+                        kind: FieldKind::CopyWords,
+                    },
+                ],
+            }],
+        };
+        if distinct {
+            result.layouts.push(result.layouts[0].clone());
+        }
+        result
+    };
+    let root_descriptor = [
+        1, 0, 0, 4, b'C', b'e', b'l', b'l', 2, 1, 2, 0, 1, 0, 1, 1, 0,
+    ];
+    let distinct_descriptor = [
+        2, 0, 0, 4, b'C', b'e', b'l', b'l', 2, 1, 2, 0, 1, 0, 1, 1, 0, 1, 0, 5, b'O', b't', b'h',
+        b'e', b'r', 2, 1, 2, 0, 1, 0, 1, 1, 0,
+    ];
+    let imported_descriptor = [
+        1, 0, 5, b'm', b'o', b'd', b'e', b'l', 4, b'C', b'e', b'l', b'l', 2, 1, 2, 0, 1, 0, 1, 1, 0,
+    ];
+    let measured = |r: &Report| {
+        assert_eq!(r.storage.reserved_words, 0);
+        assert_eq!(r.live_capabilities, 0);
+        assert_eq!(r.drive.workers_started, 0);
+        (
+            r.value,
+            r.storage.allocations,
+            r.storage.releases,
+            r.storage.field_writes,
+            r.storage.rollback_takes,
+            r.storage.reserve_refusals,
+        )
+    };
+    for (name, source, budget, expected) in cases {
+        for (profile, marker, build) in [
+            ("debug", "@typed-copy-dbg", BuildProfile::Debug),
+            ("release", "@typed-copy", BuildProfile::Release),
+        ] {
+            let imported = name == "imported-public-field";
+            let distinct = name == "distinct-type-slots";
+            let wasm = if let Some(dir) = dir.as_ref() {
+                std::fs::read(
+                    std::path::Path::new(dir).join(format!("native-init-{name}-{profile}.wasm")),
+                )
+                .unwrap()
+            } else {
+                let mut modules = vec![crate::SourceModule {
+                    path: "alloc::typed",
+                    source: include_str!("../../library/alloc/typed.nk"),
+                }];
+                if imported {
+                    modules.push(crate::SourceModule {
+                        path: "model",
+                        source: MODEL,
+                    });
+                }
+                let (status, publication) = native_typed_publication(&source, &modules, marker);
+                assert_eq!(status, crate::Value::U64(0), "{name} {profile}");
+                publication.expect("actual Native init/rollback output")
+            };
+            let mut descriptor = None;
+            let mut imports = Vec::new();
+            let mut writes = Vec::new();
+            let mut rollbacks = Vec::new();
+            let mut reserves = Vec::new();
+            for part in Parser::new(0).parse_all(&wasm) {
+                match part.unwrap() {
+                    Payload::CustomSection(s) if s.name() == "natk.typed.layout.v1" => {
+                        assert!(descriptor.replace(s.data()).is_none());
+                    }
+                    Payload::ImportSection(section) => {
+                        for imp in section.into_imports() {
+                            let imp = imp.unwrap();
+                            assert_eq!(imp.module, "natk.typed_storage.v1");
+                            imports.push(imp.name);
+                        }
+                    }
+                    Payload::CodeSectionEntry(body) => {
+                        let mut constants = Vec::new();
+                        let mut ops = body.get_operators_reader().unwrap();
+                        while !ops.eof() {
+                            match ops.read().unwrap() {
+                                Operator::I64Const { value } => constants.push(value),
+                                Operator::Call { function_index } => {
+                                    match imports.get(function_index as usize).copied() {
+                                        Some("init_word") => writes.push(constants.clone()),
+                                        Some("rollback_word") => rollbacks.push(constants.clone()),
+                                        Some("reserve") => reserves.push(constants.clone()),
+                                        _ => {}
+                                    }
+                                    constants.clear();
+                                }
+                                _ => constants.clear(),
+                            }
+                        }
+                    }
+                    Payload::MemorySection(_)
+                    | Payload::TableSection(_)
+                    | Payload::GlobalSection(_)
+                    | Payload::StartSection { .. }
+                    | Payload::DataSection(_) => panic!("not memoryless"),
+                    _ => {}
+                }
+            }
+            let selected = if imported {
+                imported_descriptor.as_slice()
+            } else if distinct {
+                distinct_descriptor.as_slice()
+            } else {
+                root_descriptor.as_slice()
+            };
+            assert_eq!(
+                descriptor,
+                Some(selected),
+                "{name}: independently authorized descriptor"
+            );
+            imports.sort_unstable();
+            assert_eq!(
+                imports,
+                [
+                    "domain_close",
+                    "domain_open",
+                    "init_word",
+                    "release_empty",
+                    "reserve",
+                    "rollback_word"
+                ]
+            );
+            writes.sort();
+            rollbacks.sort();
+            let two_slots = matches!(name, "same-type-slots" | "second-refusal");
+            if distinct {
+                assert_eq!(writes, [vec![0, 0, 17], vec![1, 1, 25]]);
+                assert_eq!(rollbacks, [vec![0, 0], vec![0, 0], vec![1, 1]]);
+                assert_eq!(reserves, [vec![0], vec![1]]);
+            } else if name == "two" || two_slots {
+                assert_eq!(writes, [vec![0, 0, 17], vec![0, 1, 25]], "{name}");
+                if two_slots {
+                    assert_eq!(rollbacks, [vec![0, 0], vec![0, 0], vec![0, 1]], "{name}");
+                    assert_eq!(reserves, [vec![0], vec![0]]);
+                } else {
+                    assert_eq!(rollbacks, [vec![0, 0], vec![0, 1]]);
+                    assert_eq!(reserves, [vec![0]]);
+                }
+            } else {
+                let ordinal = i64::from(imported);
+                assert_eq!(writes, [vec![0, ordinal, 42]], "{name}");
+                assert_eq!(rollbacks, [vec![0, ordinal]], "{name}");
+                assert_eq!(reserves, [vec![0]]);
+            }
+            let native = execute_test(&wasm, 100_000, &authority(budget, distinct)).unwrap();
+            assert_eq!(measured(&native), expected, "{name} {profile}");
+            assert!(crate::load_bootstrap_artifact(wasm).is_err());
+            // Explicit separate Rust parity route. Its output never
+            // substitutes for the Native bytes inspected and run above.
+            let rust = if imported {
+                let mut registry = crate::STANDARD_MODULES.to_vec();
+                registry.push(crate::SourceModule {
+                    path: "model",
+                    source: MODEL,
+                });
+                crate::modules::with_linked(&source, &registry, |module| {
+                    super::typed_storage_source::lower(module, (0..source.len()).into(), build)
+                        .map_err(|e| vec![e])
+                })
+                .unwrap()
+            } else {
+                compile_typed_storage_test(&source, build).unwrap()
+            };
+            let rust = execute_test(&rust.wasm, 100_000, &authority(budget, distinct)).unwrap();
+            assert_eq!(measured(&rust), expected, "Rust parity {name} {profile}");
+            println!(
+                "{name} {profile}: Native and Rust value={} alloc/release={}/{} writes/rollback={}/{} refusals={} live=0",
+                expected.0, expected.1, expected.2, expected.3, expected.4, expected.5
+            );
+        }
+    }
+}
+
+#[test]
+fn actual_native_typed_init_rejects_field_state_escapes_and_untrusted_selectors() {
+    const SOURCE: &str = include_str!("../tests/fixtures/native-typed-init-rollback.nk");
+    const SLOTS: &str = include_str!("../tests/fixtures/native-typed-init-two-slots.nk");
+    let cases=[
+        (SOURCE.replace("let (s2,n)=rollback_field<Cell>(s1,.left);","let again=init_field<Cell>(s1,.left,1);let (s2,n)=rollback_field<Cell>(again,.left);"),217),
+        (SOURCE.replace("rollback_field<Cell>(s1,.left)","rollback_field<Cell>(s1,.right)"),217),
+        (SOURCE.replace("let s1=init_field<Cell>(s0,.left,42);","let s1=s0;"),217),
+        (SOURCE.replace("let (s2,n)=rollback_field<Cell>(s1,.left);","let s2=s1;let n=42;"),217),
+        (SOURCE.replace("init_field<Cell>(s0,.left,42)","init_field<Cell>(s0,0,42)"),205),
+        (SOURCE.replace("init_field<Cell>(s0,.left,42)","init_field<Cell>(s0,.absent,42)"),204),
+        (SOURCE.replace("let s1=init_field","let erased=.left;let s1=init_field"),220),
+        (SOURCE.replace("let (s2,n)=rollback_field<Cell>(s1,.left);","let hidden=hide(s1);let (s2,n)=rollback_field<Cell>(hidden,.left);").replace("fn main()","use alloc::typed::InitSlot;fn hide(s:InitSlot<Cell>)->InitSlot<Cell>{return s;}fn main()"),218),
+        (SOURCE.replace("let (s2,n)=rollback_field<Cell>(s1,.left);","let hidden=(s1,42);return 42;let (s2,n)=rollback_field<Cell>(s1,.left);"),218),
+        (SOURCE.replace("let m2=release_empty<Cell>(m1,s2);return finish(m2)+n;","if n==42{let m2=release_empty<Cell>(m1,s2);let x=finish(m2);}return 0;"),219),
+        (SOURCE.replace("let m2=release_empty<Cell>(m1,s2);return finish(m2)+n;","let conditional=false&&finish(release_empty<Cell>(m1,s2))==0;return n;"),219),
+        (SOURCE.replace("return finish(m2)+n;","return finish(m2)+n;let dead:u64=0;"),220),
+        (SOURCE.replace("let (s2,n)=rollback_field<Cell>(s1,.left);","let (s2,n)=rollback_field<Cell>(s1,.left);let (s3,k)=rollback_field<Cell>(s1,.left);"),218),
+        (SLOTS.replace("rollback_field<Cell>(b1,.right)","rollback_field<Cell>(b1,.left)"),217),
+        (SOURCE.replace("let (s2,n)=rollback_field<Cell>(s1,.left);","let pair:(InitSlot<Cell>,u64)=(s1,0);let (_,plain)=pair;let (s2,n)=rollback_field<Cell>(s1,.left);").replace("use alloc::typed::Memory;","use alloc::typed::Memory;use alloc::typed::InitSlot;"),218),
+        (SOURCE.replace("fn main()","use alloc::typed::InitSlot;struct Holder{s:InitSlot<Cell>}fn hide(x:Holder)->Holder{return x;}fn main()"),218),
+        (SLOTS.replace("struct Cell{left:u64,right:u64}","struct Cell{left:u64,right:u64}struct Other{left:u64,right:u64}").replace("reserve<Cell>(m1)","reserve<Other>(m1)").replace("rollback_field<Cell>(b1,.right)","rollback_field<Other>(b1,.right)").replace("release_empty<Cell>(m3,b2)","release_empty<Other>(m3,b2)"),217),
+    ];
+    let base = crate::SourceModule {
+        path: "alloc::typed",
+        source: include_str!("../../library/alloc/typed.nk"),
+    };
+    let assert_status =
+        |src: &str, modules: &[crate::SourceModule<'_>], marker: &str, expected: u64| {
+            let (status, publication) = native_typed_publication(src, modules, marker);
+            assert!(publication.is_none(), "{src}");
+            let crate::Value::U64(actual) = status else {
+                panic!("status")
+            };
+            assert_eq!(actual & 1023, expected, "{src}");
+        };
+    for marker in ["@typed-copy", "@typed-copy-dbg"] {
+        for (source, expected) in &cases {
+            assert_status(source, &[base], marker, *expected);
+        }
+        let private = SOURCE.replace("struct Cell{left:u64,right:u64}", "use model::Cell;");
+        assert_status(
+            &private,
+            &[
+                base,
+                crate::SourceModule {
+                    path: "model",
+                    source: "pub struct Cell{left:u64,pub right:u64}",
+                },
+            ],
+            marker,
+            206,
+        );
+    }
+    for marker in ["", "@core-debug", "@core-release"] {
+        assert_status(
+            "fn main()->u64{let erased=.left;return 42;}",
+            &[],
+            marker,
+            205,
+        );
+    }
+    assert_status(
+        "struct Cell{left:u64}fn misuse(x:FieldSelector<Cell>)->u64{return 42;}fn main()->u64{return 42;}",
+        &[],
+        "",
+        137,
+    );
 }

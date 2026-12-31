@@ -599,6 +599,21 @@ pub fn reference_row(s:&Input,locals:&Block,n:ExprNode,expect:u64,mode:u64)->u64
     if mode==2&&local_mutable(&locals,row)!=1{return missing();}
     return row;
 }
+// The selector has no ordinary value type. Only a sealed private host
+// parameter may resolve a prefix AST node against its actual concrete
+// owner, using normal declaration scope and member privacy.
+pub fn typed_selector(s:&Input,layout:&Block,sigs:&Block,owner:u64,f:u64,n:ExprNode)->CheckResult{
+    let prim:u64=signature_field(&sigs,f,10);
+    if (prim!=79&&prim!=80)||n.kind!=29{return bad(5,n.start,n.end);}
+    let p:u64=parameter_at(&sigs,f,1);let ty:u64=signature_field(&sigs,f,8);
+    if signature_field(&sigs,p,6)!=3||signature_field(&sigs,p,5)!=ty{return bad(5,n.start,n.end);}
+    let field:ResolvedProductField=resolve_product_field(&s,&layout,ty,n.right_start,n.right_end,scope(&sigs,owner));
+    if field.code!=0{return bad(field.code,n.right_start,n.right_end);}
+    if field.value!=1{return bad(5,n.right_start,n.right_end);}
+    let ordinal:u64=member_ordinal(&layout,field.member);
+    if ordinal>=16{return bad(5,n.right_start,n.right_end);}
+    return good(ordinal);
+}
 fn typed_callable(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,owner:u64,n:ExprNode,f:u64,ty:u64,receiver:bool)->CheckResult{
     let mut count:u64=n.arity;let mut i:u64=0;let mut pos:u64=n.right_start;
     if receiver{count=count+1;}
@@ -618,7 +633,11 @@ fn typed_callable(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut 
         let mode:u64=signature_field(&sigs,param,6);
         match expression(&s,pos,1,n.right_end){
             Parse::Ok(arg)=>{
-                if mode==0{
+                if mode==3{
+                    if i!=1{return bad(5,arg.start,arg.end);}
+                    let selector:CheckResult=typed_selector(&s,&layout,&sigs,owner,f,arg);
+                    if selector.code!=0{return selector;}
+                }else if mode==0{
                     let r:CheckResult=typed(&s,&symbols,&layout,&sigs,&mut locals,owner,arg,expected);
                     if r.code!=0{return r;}
                 }else{
