@@ -6,12 +6,29 @@
 //! No source-language API or unverified guest import is exposed here yet.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAX_FIELDS: usize = 16;
 const MAX_WORDS: usize = 16;
 // Bounds host bookkeeping independently of the caller word budget.
 const MAX_LAYOUTS: usize = 256;
 const MAX_DOMAINS: usize = 256;
+// Local keys intentionally repeat in distinct storage instances. This
+// process-private non-reused namespace separates their identities; it
+// is not a guest capability, cryptographic token or source brand.
+static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
+fn next_storage_instance(counter: &AtomicU64) -> Result<u64, StorageError> {
+    let mut current = counter.load(Ordering::Relaxed);
+    loop {
+        let next = current
+            .checked_add(1)
+            .ok_or(StorageError::HandleExhausted)?;
+        match counter.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return Ok(current),
+            Err(actual) => current = actual,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct DomainId(u64);
@@ -19,6 +36,18 @@ pub(super) struct DomainId(u64);
 pub(super) struct LayoutId(u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct SlotId(u64);
+// Nonowning identity of a fully initialized allocation. The allocation
+// key never changes when its owner bearer rotates and is never reused
+// by this backend. The identity provides no access or settlement authority.
+// No raw constructor or guest import; stale copies are intentionally
+// possible inside the host and validation remains mandatory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct MemberId {
+    instance: u64,
+    domain: DomainId,
+    layout: LayoutId,
+    allocation: u64,
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct FieldKey {
     layout: LayoutId,
@@ -43,6 +72,8 @@ pub(super) enum StorageError {
     InvalidLayout,
     InvalidDomain,
     InvalidSlot,
+    InvalidMember,
+    WrongInstance,
     InvalidField,
     WrongLayout,
     WrongDomain,
@@ -140,6 +171,7 @@ struct Slot<R> {
     owners: Vec<Option<R>>,
 }
 pub(super) struct TypedStorage<R> {
+    instance: u64,
     budget: usize,
     next_id: u64,
     layouts: HashMap<LayoutId, Layout>,
@@ -156,7 +188,9 @@ impl<R: TypedOwner> TypedStorage<R> {
         if budget > super::host_storage::MAX_STORAGE_WORDS {
             return Err(StorageError::Capacity);
         }
+        let instance = next_storage_instance(&NEXT_INSTANCE)?;
         Ok(Self {
+            instance,
             budget,
             next_id: 1,
             layouts: HashMap::new(),
@@ -350,6 +384,83 @@ impl<R: TypedOwner> TypedStorage<R> {
     fn slot(&self, id: SlotId) -> Result<&Slot<R>, StorageError> {
         let key = self.slot_key(id)?;
         Ok(&self.slots[&key])
+    }
+    // Identity membership and liveness are deliberately independent
+    // from possession of the rotating unique allocation owner bearer.
+    // Both operations validate exact registered domain and layout.
+    fn member_scope(&self, domain: DomainId, layout: LayoutId) -> Result<(), StorageError> {
+        self.domains
+            .get(&domain)
+            .ok_or(StorageError::InvalidDomain)?;
+        self.layouts
+            .get(&layout)
+            .ok_or(StorageError::InvalidLayout)?;
+        Ok(())
+    }
+    fn live_member(
+        &self,
+        allocation: u64,
+        domain: DomainId,
+        layout: LayoutId,
+    ) -> Result<(), StorageError> {
+        let slot = self
+            .slots
+            .get(&allocation)
+            .ok_or(StorageError::InvalidMember)?;
+        if slot.domain != domain {
+            return Err(StorageError::WrongDomain);
+        }
+        if slot.layout != layout {
+            return Err(StorageError::WrongLayout);
+        }
+        if slot.phase != Phase::Live {
+            return Err(StorageError::WrongState);
+        }
+        if slot.initialized != self.layouts[&layout].full {
+            return Err(StorageError::Incomplete);
+        }
+        Ok(())
+    }
+    // Current SlotId has already been checked by the instance-local
+    // owner binding. Its numeric key is not an instance-scoped guest
+    // proof. Cross-instance validation below applies to MemberId itself,
+    // and a future guest adapter must separately authenticate its input.
+    pub(super) fn member_id(
+        &self,
+        domain: DomainId,
+        layout: LayoutId,
+        current: SlotId,
+    ) -> Result<MemberId, StorageError> {
+        self.member_scope(domain, layout)?;
+        let allocation = self.slot_key(current)?;
+        self.live_member(allocation, domain, layout)?;
+        Ok(MemberId {
+            instance: self.instance,
+            domain,
+            layout,
+            allocation,
+        })
+    }
+    pub(super) fn validate_member(
+        &self,
+        domain: DomainId,
+        layout: LayoutId,
+        member: MemberId,
+    ) -> Result<(), StorageError> {
+        if member.instance != self.instance {
+            return Err(StorageError::WrongInstance);
+        }
+        self.member_scope(domain, layout)?;
+        if member.domain != domain {
+            return Err(StorageError::WrongDomain);
+        }
+        if member.layout != layout {
+            return Err(StorageError::WrongLayout);
+        }
+        // Checking the actual backing entry is required even when the
+        // identity metadata matches. This returns neither SlotId nor a
+        // reference to its object; subsequent access needs separate authority.
+        self.live_member(member.allocation, domain, layout)
     }
     fn field(&self, slot: &Slot<R>, key: FieldKey) -> Result<FieldLayout, StorageError> {
         if key.layout != slot.layout {

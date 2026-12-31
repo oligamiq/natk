@@ -513,3 +513,315 @@ fn live_copy_write_rotates_only_token_and_preserves_physical_slot_and_real_owner
         (1, 1, 1)
     );
 }
+
+#[test]
+fn member_identity_survives_live_owner_rotation_and_rejects_reuse() {
+    let mut driver = Driver::new();
+    let mut store = TypedStorage::new(3).unwrap();
+    let layout = layout(&mut store);
+    let field = store.selector(layout, 0).unwrap();
+    let resource = store.selector(layout, 1).unwrap();
+    let domain = store.open_domain(3).unwrap();
+
+    let initial = store.reserve(domain, layout).unwrap().unwrap();
+    assert_eq!(
+        store.member_id(domain, layout, initial),
+        Err(StorageError::WrongState)
+    );
+    let slot = store.init_field(initial, field, words(41, 73)).unwrap();
+    let slot = store
+        .init_field(slot, resource, FieldValue::Owner(park(&mut driver, 11)))
+        .unwrap();
+    // A complete Init mask is still not Live.
+    assert_eq!(
+        store.member_id(domain, layout, slot),
+        Err(StorageError::WrongState)
+    );
+    let live = store.commit(slot).unwrap();
+    let before = store.report();
+    let id = store.member_id(domain, layout, live).unwrap();
+    let second_name = id;
+    assert_eq!(store.validate_member(domain, layout, second_name), Ok(()));
+    assert_eq!(
+        store.report(),
+        before,
+        "identity grants no access, allocation or ownership operation"
+    );
+
+    // The actual owner bearer rotates while the physical allocation lives.
+    let renamed_owner = live;
+    let updated = store
+        .write_copy(
+            renamed_owner,
+            field,
+            CopyWords::from_slice(&[42, 73]).unwrap(),
+        )
+        .unwrap();
+    assert_ne!(updated, live);
+    assert_eq!(
+        store.member_id(domain, layout, live),
+        Err(StorageError::InvalidSlot)
+    );
+    assert_eq!(store.member_id(domain, layout, updated).unwrap(), id);
+    assert_eq!(store.validate_member(domain, layout, id), Ok(()));
+    assert_eq!(
+        store.read_copy(updated, field).unwrap().as_slice(),
+        &[42, 73]
+    );
+
+    let (residual, payload) = store.take_field(updated, resource).unwrap();
+    settle(&mut driver, take_owner(payload), 11);
+    assert_eq!(
+        store.validate_member(domain, layout, id),
+        Err(StorageError::WrongState)
+    );
+    assert_eq!(
+        store.member_id(domain, layout, residual),
+        Err(StorageError::WrongState)
+    );
+    let (empty, value) = store.take_field(residual, field).unwrap();
+    take_words(value, &[42, 73]);
+    store.release_empty(domain, empty).unwrap();
+    assert_eq!(
+        store.validate_member(domain, layout, id),
+        Err(StorageError::InvalidMember)
+    );
+
+    // Exact budget is reusable, identity is not: fresh allocation even
+    // if the allocator happens to reuse the same physical address.
+    let again = store.reserve(domain, layout).unwrap().unwrap();
+    let again = store.init_field(again, field, words(91, 92)).unwrap();
+    let again = store
+        .init_field(again, resource, FieldValue::Owner(park(&mut driver, 22)))
+        .unwrap();
+    let again = store.commit(again).unwrap();
+    let fresh = store.member_id(domain, layout, again).unwrap();
+    assert_ne!(fresh, id);
+    assert_eq!(
+        store.validate_member(domain, layout, id),
+        Err(StorageError::InvalidMember)
+    );
+    assert_eq!(store.validate_member(domain, layout, fresh), Ok(()));
+    let (rest, payload) = store.take_field(again, resource).unwrap();
+    settle(&mut driver, take_owner(payload), 22);
+    let (rest, value) = store.take_field(rest, field).unwrap();
+    take_words(value, &[91, 92]);
+    store.release_empty(domain, rest).unwrap();
+    assert!(store.close_domain(domain).unwrap());
+    assert_eq!(
+        store.validate_member(domain, layout, fresh),
+        Err(StorageError::InvalidDomain)
+    );
+    // Stale nonowning identities do not keep a backend domain alive.
+    assert_eq!(store.ensure_drained(), Ok(()));
+    let report = store.report();
+    assert_eq!(
+        (
+            report.allocations,
+            report.releases,
+            report.commits,
+            report.field_writes,
+            report.live_copy_writes,
+            report.copy_reads,
+            report.field_takes,
+            report.reserved_words,
+            report.live_slots
+        ),
+        (2, 2, 2, 5, 1, 1, 4, 0, 0)
+    );
+    assert_eq!(
+        (driver.report().workers_started, driver.report().settled),
+        (2, 2)
+    );
+}
+
+#[test]
+fn member_identity_rejects_foreign_domain_layout_instance_and_forgery() {
+    // Three simultaneous real owners, explicitly authorized by this
+    // host-only test (default Driver capacity remains two).
+    let mut driver = Driver::with_capacity(3).unwrap();
+    // Equal local numeric keys in two actual backend instances must
+    // never imply equal members, even with simultaneous lifetimes.
+    let mut a = TypedStorage::new(6).unwrap();
+    let mut b = TypedStorage::new(3).unwrap();
+    let la = layout(&mut a);
+    let lb = layout(&mut b);
+    let da = a.open_domain(3).unwrap();
+    let db = b.open_domain(3).unwrap();
+    let fa = a.selector(la, 0).unwrap();
+    let oa = a.selector(la, 1).unwrap();
+    let fb = b.selector(lb, 0).unwrap();
+    let ob = b.selector(lb, 1).unwrap();
+    let x = a.reserve(da, la).unwrap().unwrap();
+    let y = b.reserve(db, lb).unwrap().unwrap();
+    assert_eq!(
+        (da, la, x),
+        (db, lb, y),
+        "intentional equal per-instance internal keys"
+    );
+    let x = a.init_field(x, fa, words(1, 2)).unwrap();
+    let x = a
+        .init_field(x, oa, FieldValue::Owner(park(&mut driver, 11)))
+        .unwrap();
+    let x = a.commit(x).unwrap();
+    let y = b.init_field(y, fb, words(3, 4)).unwrap();
+    let y = b
+        .init_field(y, ob, FieldValue::Owner(park(&mut driver, 22)))
+        .unwrap();
+    let y = b.commit(y).unwrap();
+    assert_eq!(x, y, "owner bearer numeric keys also coincide locally");
+    let ida = a.member_id(da, la, x).unwrap();
+    let idb = b.member_id(db, lb, y).unwrap();
+    assert_ne!(ida, idb);
+    assert_eq!(
+        a.validate_member(da, la, idb),
+        Err(StorageError::WrongInstance)
+    );
+    assert_eq!(
+        b.validate_member(db, lb, ida),
+        Err(StorageError::WrongInstance)
+    );
+
+    let other_domain = a.open_domain(3).unwrap();
+    let other_layout = layout(&mut a);
+    let of = a.selector(other_layout, 0).unwrap();
+    let oo = a.selector(other_layout, 1).unwrap();
+    let z = a.reserve(other_domain, other_layout).unwrap().unwrap();
+    let z = a.init_field(z, of, words(5, 6)).unwrap();
+    let z = a
+        .init_field(z, oo, FieldValue::Owner(park(&mut driver, 33)))
+        .unwrap();
+    let z = a.commit(z).unwrap();
+    let idz = a.member_id(other_domain, other_layout, z).unwrap();
+    assert_ne!(ida, idz);
+    let before = a.report();
+    assert_eq!(
+        a.member_id(other_domain, la, x),
+        Err(StorageError::WrongDomain)
+    );
+    assert_eq!(
+        a.member_id(da, other_layout, x),
+        Err(StorageError::WrongLayout)
+    );
+    assert_eq!(
+        a.validate_member(other_domain, la, ida),
+        Err(StorageError::WrongDomain)
+    );
+    assert_eq!(
+        a.validate_member(da, other_layout, ida),
+        Err(StorageError::WrongLayout)
+    );
+    assert_eq!(
+        a.validate_member(other_domain, other_layout, ida),
+        Err(StorageError::WrongDomain)
+    );
+    assert_eq!(
+        a.validate_member(da, la, idz),
+        Err(StorageError::WrongDomain)
+    );
+    assert_eq!(
+        a.validate_member(
+            da,
+            la,
+            MemberId {
+                allocation: u64::MAX,
+                ..ida
+            }
+        ),
+        Err(StorageError::InvalidMember)
+    );
+    // Forged existing physical key cannot borrow another domain/layout's
+    // membership; check the actual allocation, not just the ID fields.
+    assert_eq!(
+        a.validate_member(
+            da,
+            la,
+            MemberId {
+                allocation: idz.allocation,
+                ..ida
+            }
+        ),
+        Err(StorageError::WrongDomain)
+    );
+    assert_eq!(
+        a.validate_member(
+            other_domain,
+            la,
+            MemberId {
+                domain: other_domain,
+                allocation: idz.allocation,
+                ..ida
+            }
+        ),
+        Err(StorageError::WrongLayout)
+    );
+    assert_eq!(
+        a.validate_member(
+            da,
+            la,
+            MemberId {
+                instance: u64::MAX,
+                ..ida
+            }
+        ),
+        Err(StorageError::WrongInstance)
+    );
+    assert_eq!(
+        a.validate_member(DomainId(u64::MAX), la, ida),
+        Err(StorageError::InvalidDomain)
+    );
+    assert_eq!(
+        a.validate_member(da, LayoutId(u64::MAX), ida),
+        Err(StorageError::InvalidLayout)
+    );
+    assert_eq!(a.validate_member(da, la, ida), Ok(()));
+    assert_eq!(a.report(), before);
+
+    for (slot, domain, copy, owned, expected, expected_words) in [
+        (x, da, fa, oa, 11, [1, 2]),
+        (z, other_domain, of, oo, 33, [5, 6]),
+    ] {
+        let (slot, payload) = a.take_field(slot, owned).unwrap();
+        settle(&mut driver, take_owner(payload), expected);
+        let (slot, value) = a.take_field(slot, copy).unwrap();
+        take_words(value, &expected_words);
+        a.release_empty(domain, slot).unwrap();
+        assert!(a.close_domain(domain).unwrap());
+    }
+    let (y, payload) = b.take_field(y, ob).unwrap();
+    settle(&mut driver, take_owner(payload), 22);
+    let (y, value) = b.take_field(y, fb).unwrap();
+    take_words(value, &[3, 4]);
+    b.release_empty(db, y).unwrap();
+    assert!(b.close_domain(db).unwrap());
+    assert_eq!(a.ensure_drained(), Ok(()));
+    assert_eq!(b.ensure_drained(), Ok(()));
+    assert_eq!(
+        (
+            a.report().allocations,
+            a.report().releases,
+            b.report().allocations,
+            b.report().releases
+        ),
+        (2, 2, 1, 1)
+    );
+    assert_eq!(
+        (driver.report().workers_started, driver.report().settled),
+        (3, 3)
+    );
+}
+
+#[test]
+fn member_identity_instance_namespace_refuses_wrap_without_reuse() {
+    let local = AtomicU64::new(u64::MAX - 1);
+    assert_eq!(next_storage_instance(&local), Ok(u64::MAX - 1));
+    assert_eq!(
+        next_storage_instance(&local),
+        Err(StorageError::HandleExhausted)
+    );
+    assert_eq!(
+        next_storage_instance(&local),
+        Err(StorageError::HandleExhausted)
+    );
+    assert_eq!(local.load(Ordering::Relaxed), u64::MAX);
+}
