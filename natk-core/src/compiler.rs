@@ -36,6 +36,8 @@ mod host_input;
 mod host_source;
 #[path = "../../runtime/core-wasm/storage.rs"]
 mod host_storage;
+#[path = "../../runtime/core-wasm/typed_storage.rs"]
+mod host_typed_storage;
 pub use host_source::{MAX_SOURCE_FILES, MAX_SOURCE_READ_BYTES, SourceBinding};
 const CODRIVE_ABI: &str = "natk.codrive.test.v1";
 pub use host_storage::{DiagnosticRecord, MAX_STORAGE_WORDS, PublishedBytes, PublishedDiagnostics};
