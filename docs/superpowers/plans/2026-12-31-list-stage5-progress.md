@@ -743,3 +743,116 @@ reviewed promotion. Stage5A is still open: user/compiler-facing
 generative lifetime binder/dependency signature/inference/return
 and async contracts require next-stage design review; local exact
 Copy result consensus does not imply those capabilities.
+
+## Stage 5A3A — independent live region owner and allocation dependency
+
+Bounded source semantic proof only: not public region/lifetime grammar,
+not a new host bridge. The previous checker required a Live slot but
+could accept an ID copy after the actual manager was moved through an
+ordinary helper that erased its proven origin. Distinct internal
+RegionOrigin and AllocationOrigin types and RegionDependency relation
+in region_dependencies.rs are scoped to the current checked invocation,
+not runtime generation or a physical storage/layout type. Current
+lexical facts supply the live graph roots; do not maintain a duplicate
+mutable graph. A member use must find both the exact manager origin
+root and separate fully initialized Live allocation root with exact
+layout/acquisition. A real manager rename or owner tuple transfer
+retains its origin; another same-layout domain/slot does not establish
+the missing root. A pending Closing fact is not a usable manager until
+actual Busy binding restores it. Taking the allocation invalidates
+its individual dependents while the manager can survive.
+
+Rust Check::check_member_use obtains both independent roots recursively;
+for the actual moved Memory argument of the trusted MemberValidate
+operation, a scoped transient origin witnesses that owner during ID
+argument evaluation only (save/restore even on diagnostic). Native
+typed_flow.nk mirrors the relation over separate fact fields, including
+manager roots inside owner tuples. A private fact scratch prefix now
+retains only that genuine in-flight region, restores it after argument
+evaluation, independently checks exact origin and live slot at actual
+operation, requires scratch clear at function exit. Existing placed
+fact/demand offsets updated consistently; no emitted guest lane or
+new authority. Ordinary helper returns do not mint provenance; all
+ordinary source, physical layout, ownership and runtime generation
+checks remain. No general interprocedural lifetime inference, public
+ID syntax, token access or asynchronous lifetime regime.
+
+Actual minimal prior-stock RED PID3730476: earlier compiler accepted
+both Debug/Release 1220B artifact for valid earlier MemberValidate,
+ordinary manager pass, then subsequent ID copy while slot remains
+Live and unknown manager release. Rust actual source rejection test
+failed101 because old implementation admitted it. Rust initial
+GREEN PID3733538. Native candidate1 actual compiler source failed
+301 at nested borrowed Block argument (PID3735121, decoded line237
+PID3736113); replaced expression with existing local-child form, no
+semantic change. Candidate2 actual source compiler PID3736632 exit0,
+valid1228B artifact and exact later id rejection218/no publication.
+
+Expanded four real controls: manager rename; manager held in explicitly
+typed owner tuple while dependent ID copied, then moved out and
+validated; unrelated second-domain close does not kill original
+root; two simultaneously Live equal-layout independent domains and
+distinct member validation, both drain. Initial unannotated owner
+tuple was unsupported by *both* prior and candidate ordinary checker
+(status205); existing explicit (Memory,u64) annotation confirmed
+old/current real acceptance PID3740137. Candidate Native actual all
+four families and four negatives both profiles PID3740446 GREEN:
+unknown helper return218 at id; pending close218 at id; wrong origin
+217 at actual validation of another live domain's ID; stale individual
+allocation218 at id, all negative publication zero. Same exact
+pending-close source on previous stock rejected only later
+return999 because the impossible Closed branch would leave a Live
+slot (PID3738855); new failure is the earlier pending-root ID copy.
+Do not claim positive same-live-slot Busy source continuation: both
+arms still checked conservatively. Existing raw Busy bearer/rollback
+contract is unchanged and included in full lib gate.
+
+Existing seven actual Native source suites (identity, aggregate,
+known enum/branch, domain, placement+independent placement)
+PID3741011 GREEN. Expanded Rust/Native test first compilation
+PID3743238 rejected only test assertion's usize/u64 mismatch;
+correct test types, no changed expected behavior. Actual final
+candidate focused PID3744616 exit0 two tests, all16 real executions
+(four families × two engines × two profiles) results427311 and
+4527311, actual 2 or3 validations, exact original allocation/
+release/write/read/take and no live capabilities/reserved words.
+All four actual Rust source negatives, including exact id diagnostic
+span on unknown/pending/stale, passed. Rust root scan exits once both
+roots are proven; no repeated graph allocation.
+
+Final compiler bundle29 units/1420709B SHA256
+2c567031de282d1f8bbb5f27f406e3d297ee55137db7a5c4ded7844e5799bf16,
+exact current candidate source. Three fresh validated/cmp identical
+actual Native compiler generations PID3747867 exit0 each745799B
+SHA256 e131ea1db9ed71b42e268efb1c83a5f852e58a39780c08d2f83c89c68def2afb,
+43.75/43.50/43.37s. All14 actual Native source suites and five
+Flavor suites passed, including old placement gates after internal
+scratch-prefix offset shift and private/default admission. Actual
+ordinary scalar42. Current-source stock owned-match emitted identical
+2171B SHA256 63eb4d4615285d15874b8bd0e5d776dcfcb2247de36b472c4b358560307e6fe7.
+124 actual fixture artifacts validated wasm1/multi-value, no physical
+linear memory/global, SHA256 manifest check PID3758534 exit0.
+Evidence:
+`/mnt/xubuntu-extra/natk-list-stage5a3a-region-root-evidence/final/`.
+Final exact current-stock lib run (actual private source fixture
+outputs and negative gates verified separately above, reuse those
+exact artifacts through existing evidence hooks): 153 passes/0
+failures/one prior external raw ignore, 162.51s. Both actual
+typed_reserve_independent_layout_and_noncopy_init and
+actual_raw_wasm_reserve_refusal_rollback_and_retry passed, including
+Busy close returning the original manager bearer and later actual
+owner rollback/retry/settlement. Final source-root pair of tests and
+all16 actual runtime positive executions ran within this lib gate.
+Nine relevant actual integration suites45 passes/0 failures,
+ordinary Native debug branch/semantic-owner regression1 passed.
+The one integration external-stock ignore was explicitly run on this
+exact new final stock-owned-match artifact: actual1122 and
+workers/resume/settlement2/2/2. Combined PID3757707 exit0,
+327.61s, 200 scoped actual checks (153 lib +45 integrations +1
+ordinary +1 explicit stock ignore rerun), zero failures, one
+pre-existing unrelated external lib ignore. No parser/tooling source
+changes. Exact current-source/manifest verification precedes
+reviewed promotion. No more private bridge is proposed: next public
+function signature stage requires the actual region binder and owner
+dependency/return relation contract, including independent elision,
+manager creation and co-return, to be reviewed before new grammar.

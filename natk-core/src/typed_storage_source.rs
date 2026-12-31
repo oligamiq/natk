@@ -10,6 +10,8 @@ use super::*;
 use crate::ast::{TypedStorageHost as Role, TypedStorageTestMode as Mode};
 #[path = "typed_storage_flow.rs"]
 mod flow;
+#[path = "region_dependencies.rs"]
+mod region_dependencies;
 
 pub(super) struct TypedStorageTestArtifact {
     pub(super) wasm: Vec<u8>,

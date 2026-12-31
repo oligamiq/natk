@@ -2,6 +2,9 @@
 //! specialized source. The ordinary Body checker separately validates all
 //! value types, evaluation, owner consumption, exhaustive matches and code.
 //! No dynamic mask lane or untyped guest proof is manufactured here.
+use super::region_dependencies::{
+    AllocationOrigin, DependencyRoots, RegionDependency, RegionOrigin,
+};
 use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,29 +20,28 @@ enum Fact {
     // Only a resolved trusted open in this checked acyclic invocation
     // assigns a known origin. Body still enforces actual Memory ownership.
     Domain {
-        origin: usize,
+        origin: RegionOrigin,
     },
     Closing {
-        origin: usize,
+        origin: RegionOrigin,
     },
     // Local Copy identity fact, deliberately not an owning Slot.
     Member {
         layout: usize,
-        acquired: usize,
-        domain: usize,
+        dependency: RegionDependency,
         stale: bool,
     },
     Slot {
         layout: usize,
-        acquired: usize,
-        domain: Option<usize>,
+        acquired: AllocationOrigin,
+        domain: Option<RegionOrigin>,
         mask: u16,
         phase: SlotPhase,
     },
     Reserved {
         layout: usize,
-        acquired: usize,
-        domain: Option<usize>,
+        acquired: AllocationOrigin,
+        domain: Option<RegionOrigin>,
     },
     Tuple(Vec<Fact>),
     // Exact named Copy product, local nonowning identity only.
@@ -76,29 +78,47 @@ impl Fact {
     fn plain(&self) -> bool {
         !self.active() && !self.contains_member() && *self != Self::Moved
     }
-    fn member_slot_live(&self, layout: usize, acquired: usize, domain: usize, full: u16) -> bool {
+    fn observe_dependency(
+        &self,
+        dependency: RegionDependency,
+        layout: usize,
+        full: u16,
+        roots: &mut DependencyRoots,
+    ) {
         match self {
+            Self::Domain { origin } => roots.observe_manager(dependency, *origin),
             Self::Slot {
-                layout: l,
-                acquired: a,
-                domain: Some(d),
+                layout: actual,
+                acquired,
+                domain: Some(region),
                 mask,
                 phase: SlotPhase::Live,
-            } => *l == layout && *a == acquired && *d == domain && *mask == full,
-            Self::Tuple(facts) => facts
-                .iter()
-                .any(|f| f.member_slot_live(layout, acquired, domain, full)),
-            _ => false,
+            } if *actual == layout && *mask == full => roots.observe_allocation(
+                dependency,
+                RegionDependency {
+                    region: *region,
+                    allocation: *acquired,
+                },
+            ),
+            Self::Tuple(facts) => {
+                for fact in facts {
+                    fact.observe_dependency(dependency, layout, full, roots);
+                }
+            }
+            // A pending Closing result is not a proven usable manager.
+            // Only the actual Busy binding restores the independent root.
+            _ => {}
         }
     }
-    fn invalidate_members(&mut self, domain: usize, acquisition: Option<usize>) {
+    fn invalidate_members(&mut self, domain: RegionOrigin, acquisition: Option<AllocationOrigin>) {
         match self {
             Self::Member {
-                domain: d,
-                acquired,
-                stale,
-                ..
-            } if *d == domain && acquisition.is_none_or(|a| a == *acquired) => *stale = true,
+                dependency, stale, ..
+            } if dependency.region == domain
+                && acquisition.is_none_or(|a| a == dependency.allocation) =>
+            {
+                *stale = true
+            }
             Self::Tuple(facts) | Self::Product { fields: facts, .. } => {
                 for f in facts {
                     f.invalidate_members(domain, acquisition);
@@ -117,7 +137,7 @@ impl Fact {
             _ => self.active(),
         }
     }
-    fn domain_origin(&self) -> Option<usize> {
+    fn domain_origin(&self) -> Option<RegionOrigin> {
         match self {
             Self::Domain { origin } => Some(*origin),
             _ => None,
@@ -147,6 +167,10 @@ struct Check<'a, 'b> {
     functions: &'b HashMap<&'a str, &'b Function<'a>>,
     current: &'a str,
     placed: Option<Fact>,
+    // The actual first argument of a trusted validation has moved out
+    // of lexical bindings but remains a live owner during evaluation of
+    // its ID argument. Only that exact temporary region may witness it.
+    inflight_region: Option<RegionOrigin>,
     reads: bool,
     writes: bool,
     calls: Vec<PlacementCall<'a>>,
@@ -172,23 +196,34 @@ impl<'a, 'b> Check<'a, 'b> {
         match fact {
             Fact::Member {
                 layout,
-                acquired,
-                domain,
+                dependency,
                 stale,
             } => {
-                if *stale
-                    || !self.scopes.iter().flat_map(|s| s.values()).any(|f| {
-                        f.member_slot_live(
-                            *layout,
-                            *acquired,
-                            *domain,
-                            self.reservations[*layout].full,
-                        )
-                    })
-                {
+                let mut roots = DependencyRoots::default();
+                if let Some(region) = self.inflight_region {
+                    roots.observe_manager(*dependency, region);
+                }
+                for fact in self.scopes.iter().flat_map(|s| s.values()) {
+                    fact.observe_dependency(
+                        *dependency,
+                        *layout,
+                        self.reservations[*layout].full,
+                        &mut roots,
+                    );
+                    if roots.manager && roots.allocation {
+                        break;
+                    }
+                }
+                if *stale || !roots.allocation {
                     return fail(
                         span,
                         "member identity is stale or has no matching live allocation",
+                    );
+                }
+                if !roots.manager {
+                    return fail(
+                        span,
+                        "member identity has no verified live region owner root",
                     );
                 }
             }
@@ -202,7 +237,7 @@ impl<'a, 'b> Check<'a, 'b> {
         }
         Ok(())
     }
-    fn invalidate_members(&mut self, domain: usize, acquisition: Option<usize>) {
+    fn invalidate_members(&mut self, domain: RegionOrigin, acquisition: Option<AllocationOrigin>) {
         for fact in self.scopes.iter_mut().flat_map(|s| s.values_mut()) {
             fact.invalidate_members(domain, acquisition);
         }
@@ -335,6 +370,7 @@ impl<'a, 'b> Check<'a, 'b> {
             functions: self.functions,
             current: name,
             placed: Some(input.clone()),
+            inflight_region: None,
             reads: false,
             writes: false,
             calls: Vec::new(),
@@ -479,7 +515,9 @@ impl<'a, 'b> Check<'a, 'b> {
                 };
                 let value = self.expr(budget)?;
                 self.ordinary(value, budget.span)?;
-                Ok(Fact::Domain { origin: span.start })
+                Ok(Fact::Domain {
+                    origin: RegionOrigin(span.start),
+                })
             }
             Role::Close => {
                 let [domain] = args else {
@@ -511,7 +549,7 @@ impl<'a, 'b> Check<'a, 'b> {
                     returned,
                     Fact::Reserved {
                         layout: layout.expect("verified reserve"),
-                        acquired: span.start,
+                        acquired: AllocationOrigin(span.start),
                         domain: origin,
                     },
                 ]))
@@ -601,8 +639,10 @@ impl<'a, 'b> Check<'a, 'b> {
                     },
                     Fact::Member {
                         layout: actual,
-                        acquired,
-                        domain,
+                        dependency: RegionDependency {
+                            region: domain,
+                            allocation: acquired,
+                        },
                         stale: false,
                     },
                 ]))
@@ -618,20 +658,21 @@ impl<'a, 'b> Check<'a, 'b> {
                         "member validation requires known domain origin",
                     );
                 };
-                let member = self.expr(id)?;
+                let previous = self.inflight_region.replace(origin);
+                let member = self.expr(id);
+                self.inflight_region = previous;
                 let Fact::Member {
                     layout: actual,
-                    domain,
+                    dependency,
                     stale: false,
-                    ..
-                } = member
+                } = member?
                 else {
                     return fail(
                         id.span,
                         "member validation requires actual nonowning identity proof",
                     );
                 };
-                if Some(actual) != layout || origin != domain {
+                if Some(actual) != layout || origin != dependency.region {
                     return fail(
                         span,
                         "member validation domain origin or exact layout differs",
@@ -1575,6 +1616,7 @@ pub(super) fn verify<'a>(
                 functions: &functions,
                 current: f.name.value,
                 placed: None,
+                inflight_region: None,
                 reads: false,
                 writes: false,
                 calls: Vec::new(),

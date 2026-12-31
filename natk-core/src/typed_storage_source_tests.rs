@@ -4378,3 +4378,182 @@ fn actual_native_member_copy_match_expression_requires_equal_result() {
         }
     }
 }
+
+fn region_root_lost_source() -> String {
+    MEMBER_SOURCE
+        .replace(
+            "let renamed=out1;",
+            "let unproven=pass(m3);let late=id;let renamed=out1;",
+        )
+        .replace(
+            "let(m4,second)=validate_member<Counter>(m3,id);",
+            "let second:u64=1;",
+        )
+        .replace(
+            "release_outstate<Counter>(m4,empty)",
+            "release_outstate<Counter>(unproven,empty)",
+        )
+}
+
+fn region_root_pending_source() -> String {
+    // The earlier source checker already rejects the impossible Closed
+    // branch with a live slot. Compare the *earlier ID-use span* of this
+    // same source, not an alleged valid same-slot Busy continuation.
+    let s=MEMBER_SOURCE.replace("let renamed=out1;",
+        "let pending=close(m3);let late=id;match pending{Closing::Closed=>{return 999;},Closing::Busy(restored)=>{let renamed=out1;")
+        .replace("validate_member<Counter>(m3,id)", "validate_member<Counter>(restored,id)");
+    let point = s.rfind("        },").unwrap();
+    format!("{} }},}}\n{}", &s[..point], &s[point..])
+}
+
+fn region_root_cross_control() -> String {
+    member_join_cross_control()
+        .replace("let(other_residual,ov)=take_field<Counter>(other_slot,.value);",
+            "let(other_manager,probe)=validate_member<Counter>(m3,other_id);let(other_residual,ov)=take_field<Counter>(other_slot,.value);")
+        .replace("release_outstate<Counter>(m3,other_empty)", "release_outstate<Counter>(other_manager,other_empty)")
+}
+
+fn region_root_programs() -> Vec<(&'static str, String, u64, usize, u64, u64)> {
+    let s = MEMBER_SOURCE;
+    vec![
+        ("renamed",s.replace("let alias=id;","let manager=m2;let alias=id;")
+            .replace("validate_member<Counter>(m2,alias)","validate_member<Counter>(manager,alias)"),427311,2,0,2),
+        ("owner-tuple",s.replace("let alias=id;", "let owner_pair:(Memory,u64)=(m2,7);let alias=id;let(manager,stamp)=owner_pair;")
+            .replace("validate_member<Counter>(m2,alias)","validate_member<Counter>(manager,alias)"),427311,2,0,2),
+        ("unrelated-close",s.replace("let alias=id;",
+            "let other=open(2);let pending=close(other);match pending{Closing::Closed=>{let closed:u64=0;},Closing::Busy(returned)=>{let c=finish(returned);},}let alias=id;"),427311,4,0,2),
+        ("two-domains",region_root_cross_control(),4527311,4,1,3),
+    ]
+}
+
+fn region_root_negatives() -> Vec<(&'static str, String, &'static str, &'static str)> {
+    vec![
+        (
+            "unknown-return",
+            region_root_lost_source(),
+            "live region owner root",
+            "id",
+        ),
+        (
+            "pending-close",
+            region_root_pending_source(),
+            "live region owner root",
+            "id",
+        ),
+        (
+            "wrong-origin",
+            region_root_cross_control().replace(
+                "validate_member<Counter>(m3,other_id)",
+                "validate_member<Counter>(m3,id)",
+            ),
+            "domain origin",
+            "",
+        ),
+        (
+            "stale-allocation",
+            MEMBER_SOURCE.replace(
+                "let(empty,p)=take_field<Counter>(residual,.sentinel);",
+                "let late=id;let(empty,p)=take_field<Counter>(residual,.sentinel);",
+            ),
+            "stale",
+            "id",
+        ),
+    ]
+}
+
+fn assert_region_root_wasm(wasm: &[u8], expected: u64, words: usize, reads: u64, validations: u64) {
+    let authority = member_source_authority(words);
+    assert!(crate::load_bootstrap_artifact(wasm.to_vec()).is_err());
+    assert!(execute_test(wasm, 250_000, &authority).is_err());
+    let r = super::host_typed_storage_abi::execute_member_test(wasm, 250_000, &authority).unwrap();
+    assert_eq!(r.value, expected);
+    let slots = if reads == 1 { 2 } else { 1 };
+    assert_eq!(
+        (
+            r.storage.allocations,
+            r.storage.releases,
+            r.storage.field_writes,
+            r.storage.live_copy_writes,
+            r.storage.copy_reads,
+            r.storage.field_takes,
+            r.live_capabilities,
+            r.storage.reserved_words
+        ),
+        (slots, slots, slots * 2 + 1, 1, reads, slots * 2, 0, 0)
+    );
+    assert_eq!(
+        (r.member_handles, r.member_validations),
+        (slots as usize, validations)
+    );
+}
+
+#[test]
+fn actual_rust_member_requires_known_live_region_owner_root() {
+    use super::typed_storage_source::compile_typed_storage_member_test;
+    for profile in [BuildProfile::Debug, BuildProfile::Release] {
+        for (name, src, expected, words, reads, validations) in region_root_programs() {
+            let a = compile_typed_storage_member_test(&src, profile)
+                .unwrap_or_else(|e| panic!("{name} {profile:?}: {e:?}"));
+            assert_region_root_wasm(&a.wasm, expected, words, reads, validations);
+        }
+        for (name, src, expected, span) in region_root_negatives() {
+            assert_ne!(src, MEMBER_SOURCE, "missing mutation: {name}");
+            let error = compile_typed_storage_member_test(&src, profile)
+                .err()
+                .unwrap_or_else(|| panic!("invalid manager dependency accepted: {name}"));
+            assert!(
+                error.iter().any(|d| d.message.contains(expected)
+                    && (span.is_empty() || src.get(d.span.start..d.span.end) == Some(span))),
+                "{name}: {error:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn actual_native_member_requires_known_live_region_owner_root() {
+    use super::typed_storage_source::compile_typed_storage_member_test;
+    let modules = [
+        crate::SourceModule {
+            path: "alloc::typed",
+            source: include_str!("../../library/alloc/typed.nk"),
+        },
+        crate::SourceModule {
+            path: "alloc::typed::test_member",
+            source: crate::modules::TYPED_TEST_MEMBER_SOURCE,
+        },
+    ];
+    let evidence = std::env::var("NATK_NATIVE_REGION_ROOT_EVIDENCE").ok();
+    for (profile, marker, build) in [
+        ("release", "@typed-member", BuildProfile::Release),
+        ("debug", "@typed-member-dbg", BuildProfile::Debug),
+    ] {
+        for (name, src, expected, words, reads, validations) in region_root_programs() {
+            let native = if let Some(dir) = evidence.as_ref() {
+                std::fs::read(std::path::Path::new(dir).join(format!("{name}-{profile}.wasm")))
+                    .unwrap()
+            } else {
+                let (status, out) = native_typed_publication(&src, &modules, marker);
+                assert_eq!(status, crate::Value::U64(0), "{name} {profile}");
+                out.unwrap()
+            };
+            let rust = compile_typed_storage_member_test(&src, build).unwrap();
+            for (engine, wasm) in [
+                ("Native", native.as_slice()),
+                ("Rust", rust.wasm.as_slice()),
+            ] {
+                assert_region_root_wasm(wasm, expected, words, reads, validations);
+                println!(
+                    "{engine} {name} {profile}: {expected}, actual manager/allocation roots, {validations} validations, all owners drained"
+                );
+            }
+        }
+        if evidence.is_none() {
+            for (name, src, _, _) in region_root_negatives() {
+                let (status, out) = native_typed_publication(&src, &modules, marker);
+                assert_ne!(status, crate::Value::U64(0), "{name} {profile}");
+                assert!(out.is_none(), "{name} {profile}");
+            }
+        }
+    }
+}
