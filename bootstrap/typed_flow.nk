@@ -5,7 +5,9 @@
 // caller-owned Block. Kind2 Reserved, kind3 typed slot, kind4 tuple (only
 // active if a child is active), kind5 Domain, kind6 Closing, kind7 Member
 // identity (Copy, nonowning, valid only alongside exact Live slot),
-// kind8 exact named Copy product (field1 concrete type, field2 count). Header: kind,
+// kind8 exact named Copy product (field1 concrete type, field2 count),
+// kind9 exact Copy enum (field1 concrete type, field2 known variant tag,
+// field3 actual payload fact; may be Plain for None). Header: kind,
 // layout/count, acquisition, initialized mask, phase, domain origin;
 // tuple children follow the header. Domain origin is a checked open-site
 // span + 1 in this invocation, or 0 unknown. Slot phases:
@@ -51,6 +53,7 @@ use bootstrap::signatures::placed_or_callable;
 use bootstrap::signatures::placement_row;
 use bootstrap::signatures::typed_reserve_row;
 use bootstrap::signatures::instance_parsed_type;
+use bootstrap::signatures::instance_environment;
 use bootstrap::syntax::type_parse;
 use bootstrap::layout::type_noncopy;
 use bootstrap::layout::resolve_product_field;
@@ -59,11 +62,20 @@ use bootstrap::layout::type_kind;
 use bootstrap::layout::type_for_symbol;
 use bootstrap::layout::is_tuple;
 use bootstrap::layout::member_ordinal;
+use bootstrap::layout::member_lookup;
+use bootstrap::layout::member_has_payload;
+use bootstrap::layout::member_named;
 use bootstrap::layout::type_declaration_symbol;
 use bootstrap::layout::member_count;
 use bootstrap::layout::member_at;
 use bootstrap::layout::member_type;
 use bootstrap::type_checker::typed_selector;
+use bootstrap::type_checker::Variant;
+use bootstrap::type_checker::PatternHead;
+use bootstrap::type_checker::variant_context;
+use bootstrap::type_checker::call_variant_context;
+use bootstrap::type_checker::bare_variant_context;
+use bootstrap::type_checker::nominal_pattern_head;
 use bootstrap::type_checker::short;
 
 fn missing()->u64{return 18446744073709551615;}
@@ -140,6 +152,11 @@ fn fact_equal(f:&Block,a:u64,b:u64,depth:u64)->bool{
             if !fact_equal(&f,left,right,depth+1){return false;}i=i+1;
         }return true;
     }
+    if k==9{
+        if field(&f,a,2)!=field(&f,b,2){return false;}
+        let left:u64=field(&f,a,3);let right:u64=field(&f,b,3);
+        return fact_equal(&f,left,right,depth+1);
+    }
     return field(&f,a,2)==field(&f,b,2)&&field(&f,a,3)==field(&f,b,3)&&field(&f,a,4)==field(&f,b,4)&&field(&f,a,5)==field(&f,b,5);
 }
 // Known domain provenance, unlike a partial slot, may cross ordinary
@@ -150,7 +167,7 @@ fn active_fact(f:&Block,id:u64,depth:u64)->bool{
     if id==missing()||depth>=32{return true;}
     let k:u64=field(&f,id,0);
     if k==2||k==3{return true;}
-    if k==5||k==6||k==7{return false;}
+    if k==5||k==6||k==7||k==9{return false;}
     if k==4||k==8{
         let n:u64=aggregate_count(&f,id);if n==0||n>16{return true;}
         let mut i:u64=0;while i<n{
@@ -163,7 +180,7 @@ fn active_fact(f:&Block,id:u64,depth:u64)->bool{
 fn contains_member(f:&Block,id:u64,depth:u64)->bool{
     if id<2{return false;}
     if id==missing()||depth>=32{return true;}
-    let k:u64=field(&f,id,0);if k==7{return true;}
+    let k:u64=field(&f,id,0);if k==7||k==9{return true;}
     if k==4||k==8{let n:u64=aggregate_count(&f,id);let mut i:u64=0;while i<n{
         let child:u64=field(&f,id,6+i);if contains_member(&f,child,depth+1){return true;}i=i+1;
     }}return false;
@@ -171,7 +188,7 @@ fn contains_member(f:&Block,id:u64,depth:u64)->bool{
 fn tracked_fact(f:&Block,id:u64,depth:u64)->bool{
     if id<2{return false;}
     if id==missing()||depth>=32{return true;}
-    let k:u64=field(&f,id,0);if k==7{return false;}
+    let k:u64=field(&f,id,0);if k==7||k==9{return false;}
     if k==4||k==8{let n:u64=aggregate_count(&f,id);let mut i:u64=0;while i<n{
         let child:u64=field(&f,id,6+i);if tracked_fact(&f,child,depth+1){return true;}i=i+1;
     }return false;}return true;
@@ -217,6 +234,9 @@ fn member_use(b:&Block,f:&Block,id:u64,depth:u64)->bool{
     if k==7{let mut i:u64=0;while i<row_count(&b){
         let candidate:u64=read(&b,i*4+3);if live_member_slot(&f,candidate,id,0){return true;}i=i+1;
     }return false;}
+    if k==9{
+        let child:u64=field(&f,id,3);return member_use(&b,&f,child,depth+1);
+    }
     if k==4||k==8{let n:u64=aggregate_count(&f,id);let mut i:u64=0;while i<n{
         let child:u64=field(&f,id,6+i);if !member_use(&b,&f,child,depth+1){return false;}i=i+1;
     }}return true;
@@ -449,7 +469,7 @@ fn member_fact_matches(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,f:&Bloc
             }i=i+1;
         }return false;
     }
-    if k==8{return field(&f,id,1)==ty;}
+    if k==8||k==9{return field(&f,id,1)==ty;}
     if k==4{
         let count:u64=aggregate_count(&f,id);
         if !is_tuple(&layout,ty)||type_noncopy(&layout,ty)||count!=member_count(&layout,ty){return false;}
@@ -624,7 +644,7 @@ fn flow_match(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,sta
     let scrutinee:CheckResult=flow_span(&s,&symbols,&layout,&sigs,&mut b,&mut states,&mut f,owner,n.name_start,n.name_end,0);
     if scrutinee.code!=0{return scrutinee;}
     let fact:u64=scrutinee.value;
-    if fact!=0&&field(&f,fact,0)!=2&&field(&f,fact,0)!=6{return bad(18,n.name_start,n.name_end);}
+    if fact!=0&&field(&f,fact,0)!=2&&field(&f,fact,0)!=6&&field(&f,fact,0)!=9{return bad(18,n.name_start,n.name_end);}
     let initial:u64=snapshot(&b,&mut states);if initial==missing(){return bad(11,n.start,n.end);}
     let mut kept:u64=missing();let mut at:u64=n.body_start;let mut i:u64=0;
     while i<n.count{
@@ -647,6 +667,16 @@ fn flow_match(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,sta
                     payload=make_fact(&mut f,3,ordinal,acquired,0,1,origin);
                     if payload==missing(){return bad(11,variant.start,variant.end);}
                 }else if !word(&s,variant.start,variant.end,"Err"){return bad(17,variant.start,variant.end);}
+            }else if field(&f,fact,0)==9{
+                let ty:u64=field(&f,fact,1);let sc:u64=sig_field(&sigs,owner,2);let env:u64=instance_environment(&sigs,owner);
+                let resolved:PatternHead=nominal_pattern_head(&s,&layout,sc,ty,at,n.body_end,env);
+                if resolved.code!=0||resolved.variant_start!=variant.start||resolved.variant_end!=variant.end{return bad(18,variant.start,variant.end);}
+                let member:u64=member_lookup(&s,&layout,ty,variant.start,variant.end);
+                if member==0||member_named(&layout,member){return bad(18,variant.start,variant.end);}
+                let tag:u64=member_ordinal(&layout,member);
+                // Check every arm. Only the actual known declaration tag
+                // has a payload proof; an impossible Some cannot issue ID.
+                if tag==field(&f,fact,2){payload=field(&f,fact,3);}
             }else{
                 if word(&s,variant.start,variant.end,"Busy"){
                     let origin:u64=field(&f,fact,5);
@@ -724,10 +754,87 @@ fn check_member_tuple_initializer(s:&Input,symbols:&Block,layout:&Block,sigs:&Bl
         },Parsed::Err(e)=>{return bad(18,n.body_start,n.body_end);},
     }
 }
+// Existing exact source type identity, not name-only membership.
+fn type_contains_member(s:&Input,symbols:&Block,layout:&Block,ty:u64,depth:u64)->bool{
+    if depth>=32{return true;}
+    let k:u64=type_kind(&layout,ty);
+    if k==3{
+        let sym:u64=type_declaration_symbol(&layout,ty);
+        if sym!=missing(){
+            let module:u64=symbol_field(&symbols,sym,1);
+            let a:u64=symbol_field(&symbols,sym,2);let z:u64=symbol_field(&symbols,sym,3);
+            if symbol_field(&symbols,module,7)==3&&word(&s,a,z,"MemberId"){return true;}
+        }
+    }
+    if k==3||k==4{
+        let count:u64=member_count(&layout,ty);let mut i:u64=0;
+        while i<count{let member:u64=member_at(&layout,ty,i);let child:u64=member_type(&layout,member);
+            if type_contains_member(&s,&symbols,&layout,child,depth+1){return true;}i=i+1;
+        }
+    }return false;
+}
+fn explicit_member_enum_type(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,owner:u64,n:SyntaxNode)->u64{
+    if n.kind!=31{return 0;}
+    let tok:Token=next(&s,n.name_end);if symbol(&s,tok)!=58{return 0;}
+    match type_parse(&s,token_span(tok).end,n.body_start){
+        Parsed::Ok(t)=>{
+            let ty:u64=instance_parsed_type(&s,&layout,&sigs,owner,t);
+            if type_kind(&layout,ty)==4&&type_contains_member(&s,&symbols,&layout,ty,0){return ty;}return 0;
+        },Parsed::Err(e)=>{return 0;},
+    }
+}
+fn flow_member_enum_initializer(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,states:&mut Block,f:&mut Block,owner:u64,a:u64,z:u64,ty:u64,depth:u64)->CheckResult{
+    if depth>=64||type_noncopy(&layout,ty){return bad(18,a,z);}
+    match expression(&s,a,1,z){
+        Parse::Ok(n)=>{
+            if n.start!=a||n.end!=z{return bad(18,a,z);}
+            if n.kind==6{return flow_member_enum_initializer(&s,&symbols,&layout,&sigs,&mut b,&mut states,&mut f,owner,n.left_start,n.left_end,ty,depth+1);}
+            let sc:u64=sig_field(&sigs,owner,2);let env:u64=instance_environment(&sigs,owner);
+            let mut v:Variant=Variant{code:2,ty:0,member:missing(),payload:0};
+            if n.kind==5{v=variant_context(&s,&layout,sc,n,ty,env);}
+            if n.kind==3&&find_binding(&s,&b,n.start,n.end)==missing(){v=bare_variant_context(&s,&layout,ty,n.start,n.end);}
+            if n.kind==9{
+                v=call_variant_context(&s,&layout,sc,n.left_start,n.left_end,ty,env);
+                if v.code!=0&&direct_target(&s,&symbols,&sigs,&b,owner,n)==missing(){
+                    match expression(&s,n.left_start,1,n.left_end){
+                        Parse::Ok(head)=>{
+                            if head.kind==3&&find_binding(&s,&b,head.start,head.end)==missing(){v=bare_variant_context(&s,&layout,ty,head.start,head.end);}
+                        },Parse::Err(e)=>{},
+                    }
+                }
+            }
+            if v.code!=0{
+                let alias:CheckResult=flow_expr(&s,&symbols,&layout,&sigs,&mut b,&mut states,&mut f,owner,n,depth);
+                if alias.code!=0{return alias;}
+                if field(&f,alias.value,0)!=9||!member_fact_matches(&s,&symbols,&layout,&sigs,&f,alias.value,ty,0){return bad(18,a,z);}return alias;
+            }
+            if v.ty!=ty||member_named(&layout,v.member){return bad(18,a,z);}
+            let mut payload:u64=0;let mut expected:u64=0;
+            if member_has_payload(&layout,v.member){expected=1;}
+            if n.kind==9{
+                if n.arity!=expected{return bad(18,a,z);}
+                if expected==1{
+                    match expression(&s,n.right_start,1,n.right_end){
+                        Parse::Ok(arg)=>{
+                            let actual:CheckResult=flow_expr(&s,&symbols,&layout,&sigs,&mut b,&mut states,&mut f,owner,arg,depth+1);
+                            if actual.code!=0{return actual;}payload=actual.value;
+                        },Parse::Err(e)=>{return bad(18,e.start,e.end);},
+                    }
+                }
+            }else if expected!=0{return bad(18,a,z);}
+            if tracked_fact(&f,payload,0)||!member_fact_matches(&s,&symbols,&layout,&sigs,&f,payload,v.payload,0){return bad(18,a,z);}
+            let tag:u64=member_ordinal(&layout,v.member);let id:u64=make_fact(&mut f,9,ty,tag,payload,0,0);
+            if id==missing(){return bad(11,a,z);}return okay(id);
+        },Parse::Err(e)=>{return bad(18,e.start,e.end);},
+    }
+}
 fn flow_stmt(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,states:&mut Block,f:&mut Block,owner:u64,n:SyntaxNode,depth:u64)->CheckResult{
     if depth>=64{return bad(20,n.start,n.end);}
     if n.kind==31||n.kind==46{
-        let fact:CheckResult=flow_span(&s,&symbols,&layout,&sigs,&mut b,&mut states,&mut f,owner,n.body_start,n.body_end,0);
+        let ty:u64=explicit_member_enum_type(&s,&symbols,&layout,&sigs,owner,n);
+        let mut fact:CheckResult=okay(0);
+        if ty!=0{fact=flow_member_enum_initializer(&s,&symbols,&layout,&sigs,&mut b,&mut states,&mut f,owner,n.body_start,n.body_end,ty,0);}
+        else{fact=flow_span(&s,&symbols,&layout,&sigs,&mut b,&mut states,&mut f,owner,n.body_start,n.body_end,0);}
         if fact.code!=0{return fact;}
         let carrier:CheckResult=check_member_tuple_initializer(&s,&symbols,&layout,&sigs,&f,owner,n,fact.value);
         if carrier.code!=0{return carrier;}

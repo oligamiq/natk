@@ -513,3 +513,131 @@ claimed. Earlier Stage5A2b tooling passes do not substitute for
 current parser tooling verification. Stage5A2c1 only: the
 local Copy aggregate proof and parenthesized parser fix,
 no aggregate enum/Option Stage5A2c2 implementation yet.
+
+## Stage5A2c2 — explicit local Copy known enum / Option carriers
+
+Continues only the bounded source aggregate proof. Actual concrete
+enum with a member-containing type must be Copy and explicitly
+typed at the constructor binding. Rust uses existing
+Body::enum_variant_context, bare_variant, match_variant and
+actual specialized payload type; Native uses the existing
+variant_context/call_variant_context/bare_variant_context,
+instance_parsed_type, and nominal_pattern_head. Exact enum type
+and declaration tag and actual payload fact form new private
+compiler proof, not runtime authority/host import. Rust Fact::Enum
+and Native immutable kind9 remain nonowning Copy, no mutation.
+Known None has no identity payload, but remains a checked carrier
+boundary; known Some can hold exact local ID or nested proved
+Copy product. Explicit contextual bare variant and qualified
+constructor syntax both preserved; explicit previously checked
+same-type alias supported. NonCopy enum, mismatched concrete
+MemberId<T>, named payload, untyped constructor or arbitrary
+unknown expression fail closed. No new grammar, role or runtime.
+
+Every actual match arm is checked, including unselected arms.
+Only the branch whose exact concrete declaration and tag match
+the known constructor receives the actual payload proof; another
+Some arm in known None receives Plain, never a fabricated ID.
+Ordinary Body retains actual exhaustive match, payload forms,
+source privacy and ownership verification. Copy carrier
+lookup requires any contained actual ID still Live; stale
+after take, cross-domain validate, mismatched nominal constructor
+or pattern namespace, ordinary escape, carrier mutation, untyped
+or nonCopy carrier reject. Unselected branch still checks real
+owner release/domain rules. No general unknown-variant unions,
+match-expression joins, async-boundary implementation, public
+lifetime syntax or cross-function generative signature approval.
+
+Fixture natk-core/tests/fixtures/native-member-copy-enum.nk:
+first known None match; wrong Some arm real owner drain would
+return9999, actual None falls through. Known Some alias and
+matching payload then actual member validation, Live write41->42,
+second validation and two takes/release/close. Both owner paths
+checked. Four families direct qualified generic, contextual bare
+generic with explicit alias, concrete nongeneric enum, generic
+nested Copy product, all Debug/Release. Actual previous-stock
+Native RED PID3541529 exit1 zero publication status218 at Some(id)
+payload, Rust RED PID3543873 exit101 exact span1268..1270 original
+source member escape. Rust first positive and negative scope
+GREEN PID3546610. Native actual candidate1 built PID3550613 and
+initial gates PID3553161 green. Expanded None wrong branch
+fixture initially double comma, real parser112 rejected
+PID3554250; fixed only fixture delimiter, expanded four-family
+Native both profiles passed PID3555089, direct/bare/concrete1622B
+and nested1634B. Expanded raw positive parity PID3555906
+both engines/profiles all four actual427311, but Rust harness
+failed because its old multiline mutation of None branch was
+not targeting expanded source; corrected literal, added mandatory
+nonidentical-negative source checks and named failures.
+PID3559144 exit0 two candidate parity tests 0.36s, all
+16 actual positive executions (4 families x2 engines x2
+profiles), actual one alloc/release, 3 field writes including
+1 Live write, read0, takes2, zero owning live capability/words,
+one nonowning ID/two validations. Existing raw ordinary/default
+authority denied. Negative now additionally materializes foreign
+same-shaped concrete enum rather than merely unknown template,
+and wrong-domain real release in unselected Some arm. Native
+expanded10 causal negative gates both profiles PID3561880
+all exact217/218 zero publication, source spans actual invalid
+validate, alias, ordinary argument, mismatched constructor,
+mutated carrier, wrong variant, nonCopy enum, untyped payload,
+and wrong-domain release in unselected branch. Actual native
+harness tools/test_native_member_copy_enum.py checks these.
+Evidence directory
+/mnt/xubuntu-extra/natk-list-stage5a2c2-copy-enum-evidence/.
+
+Disk guard: root-authorized exact six old generated test/
+fingerprint directories after active-use/membership/nlink checks
+PID3543634, free5,531,590,656->6,456,344,576 bytes, reclaimed
+924,753,920. No user source/evidence removed.
+
+Final frozen stock PID3562919 exit0 144.80s. Exact 29 units,
+1,413,576B bundle SHA256
+8268f1dac66fd6e31f6ea308411bb34a2b7edb82d1ce0464630e61e9a803eb83.
+Three freshly validated byte-equal Native compiler artifacts
+742,401B, SHA256
+aba5def50351a5f173e51534db5f3909866d8820fc8187c1d96bdb5699ad71c7,
+generation43.60/42.77/43.00s. All12 actual Native source
+scripts and five Flavor scripts pass. Four known enum families
+both profiles direct/bare/concrete1622B, nested1634B; 10 exact
+negative gates each profile, all no publication. Previous
+aggregate (including deep group negative), bare member/refusal,
+domain, placement/independent parameter, phase/write/owner and
+ordinary admission gates all green. PID3571478 independently
+validated/hash-checked 101 actual memoryless artifacts,
+separate from stock compiler components, and compared three
+stock outputs.
+
+Final actual exact-stock raw enum2/2 passed0.39s (all four
+families each engine/profile plus all10 Rust causal negatives);
+previous aggregate and member raw1/1 each passed. Full default
+core lib149 passed/0 failed/1 existing external raw ignore,
+356.16s, actual Rust-rebuilt Native source and independent
+negative/positive fixture route; PID3571219 total384.60s exit0.
+Relevant nine integration suites (Native/Rust nominal enum
+generic, owned match, exact layout, resolve, typed admission,
+tuples, core I/O and storage)45 passed, plus ordinary Native
+debug semantic ownership/branch check1, PID3648433 exit0
+169.91s. Previously ignored external actual stock owned-match
+test explicitly run on exact new final stage3 emitted source
+from existing REPLACE/REAL_OWNER_COMMON fixture, actual2171B
+artifact SHA256
+63eb4d4615285d15874b8bd0e5d776dcfcb2247de36b472c4b358560307e6fe7;
+independent raw PID3655223 result1122 and actual workers/
+resumes/settlements2/2/2, memory/global absent. Manifest now102
+actual memoryless artifacts, SHA256 verified. Thus 200 scoped
+actual Rust checks (149 default lib +4 raw +45 integrations
++1 ordinary branch +1 explicit stock match), zero failures,
+one prior external raw ignore remains. No parser or tooling
+implementation change in this slice; prior8c59552 GitHub CI
+52989657979 successful including parser-related tooling. Current
+exact CI follows reviewed push. Scope not complete Stage5A:
+branch-result unions, explicit lifetime/brand signatures and
+async boundaries remain open; no new public syntax, API,
+allocator/host authority, or Token development.
+
+During verification old duplicate repository/target inventory
+requested separately by owner/root; no change to active isolated
+checkout or shared reusable build target. Root's separate
+independently authorized cleanup recovered disk headroom, so
+no additional worktree or target copy used by this stage.

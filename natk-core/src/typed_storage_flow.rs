@@ -47,6 +47,14 @@ enum Fact {
         ty: ScalarType,
         fields: Vec<Fact>,
     },
+    // Explicit concrete Copy enum containing a member identity type.
+    // The actual known declaration tag, never an inferred potential
+    // payload, controls which arm receives the nonowning proof.
+    Enum {
+        ty: ScalarType,
+        tag: usize,
+        payload: Box<Fact>,
+    },
 }
 impl Fact {
     fn active(&self) -> bool {
@@ -58,7 +66,7 @@ impl Fact {
     }
     fn contains_member(&self) -> bool {
         match self {
-            Self::Member { .. } => true,
+            Self::Member { .. } | Self::Enum { .. } => true,
             Self::Tuple(facts) | Self::Product { fields: facts, .. } => {
                 facts.iter().any(Self::contains_member)
             }
@@ -96,6 +104,7 @@ impl Fact {
                     f.invalidate_members(domain, acquisition);
                 }
             }
+            Self::Enum { payload, .. } => payload.invalidate_members(domain, acquisition),
             _ => {}
         }
     }
@@ -188,6 +197,7 @@ impl<'a, 'b> Check<'a, 'b> {
                     self.check_member_use(f, span)?;
                 }
             }
+            Fact::Enum { payload, .. } => self.check_member_use(payload, span)?,
             _ => {}
         }
         Ok(())
@@ -807,7 +817,7 @@ impl<'a, 'b> Check<'a, 'b> {
         }
         match fact {
             Fact::Member { layout, .. } => self.reservations[*layout].member == Some(ty),
-            Fact::Product { ty: actual, .. } => *actual == ty,
+            Fact::Product { ty: actual, .. } | Fact::Enum { ty: actual, .. } => *actual == ty,
             Fact::Tuple(facts) => {
                 let ScalarType::Product { id, .. } = ty else {
                     return false;
@@ -821,24 +831,102 @@ impl<'a, 'b> Check<'a, 'b> {
                         .zip(&def.product_types)
                         .all(|(f, t)| self.member_fact_matches(f, *t, depth + 1))
             }
-            Fact::Plain => {
-                let members: Vec<_> = self
-                    .enums
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(id, def)| {
-                        (def.generic_origin == Some("alloc::typed::test_member::MemberId")
-                            && def.fields.is_some())
-                        .then(|| ScalarType::Product {
-                            id: id as u32,
-                            fields: product_lane_count(def) as u8,
-                        })
-                    })
-                    .collect();
-                !contains_partial(ty, self.enums, &members, 0)
-            }
+            Fact::Plain => !self.type_contains_member(ty),
             _ => false,
         }
+    }
+    fn type_contains_member(&self, ty: ScalarType) -> bool {
+        let members: Vec<_> = self
+            .enums
+            .iter()
+            .enumerate()
+            .filter_map(|(id, def)| {
+                (def.generic_origin == Some("alloc::typed::test_member::MemberId")
+                    && def.fields.is_some())
+                .then(|| ScalarType::Product {
+                    id: id as u32,
+                    fields: product_lane_count(def) as u8,
+                })
+            })
+            .collect();
+        !members.is_empty() && contains_partial(ty, self.enums, &members, 0)
+    }
+    // A source enum initializer has a real explicit concrete type
+    // context. Resolve the actual variant with existing Body rules.
+    // A typed alias already possessing a fact remains a separate case.
+    fn member_enum_initializer(
+        &mut self,
+        value: &Spanned<Expr<'a>>,
+        annotation: Option<&Spanned<Type<'a>>>,
+    ) -> CResult<Option<Fact>> {
+        let Some(annotation) = annotation else {
+            return Ok(None);
+        };
+        let Ok(ty) = scalar(annotation, self.enums) else {
+            return Ok(None);
+        };
+        let Some(id) = ty.enum_id() else {
+            return Ok(None);
+        };
+        if !self.type_contains_member(ty) {
+            return Ok(None);
+        }
+        if self.enums[id as usize].noncopy {
+            return fail(
+                value.span,
+                "member carrier requires explicit concrete Copy enum",
+            );
+        }
+        let mut node = value;
+        while let Expr::Group(inner) = &node.value {
+            node = inner;
+        }
+        let (head, args): (&Spanned<Expr<'a>>, &[Spanned<Expr<'a>>]) = match &node.value {
+            Expr::Call { callee, arguments } => (callee, arguments),
+            _ => (node, &[]),
+        };
+        let body = Body::new(self.signatures, self.enums, None, self.module);
+        let (actual, tag, payload_ty) = match &head.value {
+            Expr::Path { namespace, name } => {
+                body.enum_variant_context(namespace, name.value, head.span, Some(ty))?
+            }
+            Expr::Name(name)
+                if !self.scopes.iter().any(|scope| scope.contains_key(name))
+                    && !self.signatures.contains_key(name) =>
+            {
+                let Ok(resolved) = body.bare_variant(ty, name, head.span) else {
+                    return Ok(None);
+                };
+                resolved
+            }
+            _ => return Ok(None),
+        };
+        let has_payload = body.variant_has_payload(actual, tag);
+        if actual != ty
+            || body.variant_is_named(actual, tag)
+            || args.len() != usize::from(has_payload)
+        {
+            return fail(
+                value.span,
+                "member enum requires exact concrete enum variant and payload form",
+            );
+        }
+        let payload = if let Some(arg) = args.first() {
+            self.expr(arg)?
+        } else {
+            Fact::Plain
+        };
+        if payload.tracked() || !self.member_fact_matches(&payload, payload_ty, 0) {
+            return fail(
+                value.span,
+                "member enum payload requires exact concrete identity and Copy type",
+            );
+        }
+        Ok(Some(Fact::Enum {
+            ty,
+            tag,
+            payload: Box::new(payload),
+        }))
     }
     fn member_assignment_target(&self, target: &Spanned<Expr<'a>>) -> bool {
         match &target.value {
@@ -1070,7 +1158,22 @@ impl<'a, 'b> Check<'a, 'b> {
             Statement::Let {
                 name, value, ty, ..
             } => {
-                let x = self.expr(value)?;
+                let x = if let Some(fact) = self.member_enum_initializer(value, ty.as_ref())? {
+                    fact
+                } else {
+                    self.expr(value)?
+                };
+                if let Some(ty) = ty.as_ref().and_then(|t| scalar(t, self.enums).ok()) {
+                    if ty.enum_id().is_some()
+                        && self.type_contains_member(ty)
+                        && !self.member_fact_matches(&x, ty, 0)
+                    {
+                        return fail(
+                            value.span,
+                            "member enum requires exact known concrete variant or previously checked alias",
+                        );
+                    }
+                }
                 self.check_member_tuple_initializer(value, ty.as_ref(), &x)?;
                 self.bind(name, x)?;
             }
@@ -1204,6 +1307,27 @@ impl<'a, 'b> Check<'a, 'b> {
                                 );
                             }
                         },
+                        Fact::Enum {
+                            ty,
+                            tag,
+                            ref payload,
+                        } => {
+                            let body = Body::new(self.signatures, self.enums, None, self.module);
+                            let (actual, selected, _) = body.match_variant(&arm.value, ty)?;
+                            if actual != ty || body.variant_is_named(actual, selected) {
+                                return fail(
+                                    arm.span,
+                                    "member enum pattern requires exact concrete enum and positional variant",
+                                );
+                            }
+                            // Still check every actual arm. An unselected
+                            // variant has no member fact and no authority.
+                            if selected == tag {
+                                payload.as_ref().clone()
+                            } else {
+                                Fact::Plain
+                            }
+                        }
                         Fact::Plain => Fact::Plain,
                         _ => {
                             return fail(

@@ -3953,3 +3953,186 @@ fn actual_native_member_copy_products_and_tuples_preserve_local_identity() {
         }
     }
 }
+
+const MEMBER_ENUM: &str = include_str!("../tests/fixtures/native-member-copy-enum.nk");
+
+fn member_enum_programs() -> Vec<(&'static str, String)> {
+    let s = MEMBER_ENUM;
+    vec![
+        ("direct",s.to_owned()),
+        ("bare-context",s.replace("Maybe::None","None").replace("Maybe::Some","Some").replace("let alias=present;","let alias:Maybe<MemberId<Counter>> = present;")),
+        ("concrete",s.replace("enum Maybe<T>{None,Some(T)}","enum Maybe{None,Some(MemberId<Counter>)}").replace("Maybe<MemberId<Counter>>","Maybe")),
+        ("nested-product",s.replace("enum Maybe<T>{None,Some(T)}","struct Envelope{member:MemberId<Counter>}enum Maybe<T>{None,Some(T)}")
+            .replace("let present:Maybe<MemberId<Counter>> = Maybe::Some(id);","let wrapped=Envelope{member:id};let present:Maybe<Envelope> = Maybe::Some(wrapped);")
+            .replace("validate_member<Counter>(m2,member_alias)","validate_member<Counter>(m2,member_alias.member)")),
+    ]
+}
+fn member_enum_negatives() -> Vec<(&'static str, String, &'static str)> {
+    let s = MEMBER_ENUM;
+    vec![
+        (
+            "absent-no-payload",
+            s.replace(
+                "Maybe::Some(no_id)=>{",
+                "Maybe::Some(no_id)=>{let(m2,tag)=validate_member<Counter>(m2,no_id);",
+            ),
+            "actual nonowning identity proof",
+        ),
+        (
+            "stale-enum",
+            s.replace(
+                "let(empty,p)=take_field<Counter>(residual,.sentinel);",
+                "let late=alias;let(empty,p)=take_field<Counter>(residual,.sentinel);",
+            ),
+            "stale",
+        ),
+        (
+            "cross-domain",
+            s.replace(
+                "validate_member<Counter>(m2,member_alias)",
+                "validate_member<Counter>(open(2),member_alias)",
+            ),
+            "domain origin",
+        ),
+        (
+            "ordinary-escape",
+            s.replace(
+                "fn main()->u64{",
+                "fn leak(v:Maybe<MemberId<Counter>>)->u64{return 0;}fn main()->u64{",
+            )
+            .replace(
+                "let alias=present;",
+                "let alias=present;let escaped=leak(alias);",
+            ),
+            "member identity cannot cross an ordinary function boundary",
+        ),
+        (
+            "wrong-nominal",
+            s.replace(
+                "struct Counter{value:u64,sentinel:u64}",
+                "struct Counter{value:u64,sentinel:u64}struct Other{value:u64,sentinel:u64}",
+            )
+            .replace(
+                "let present:Maybe<MemberId<Counter>>",
+                "let present:Maybe<MemberId<Other>>",
+            ),
+            "exact concrete identity",
+        ),
+        (
+            "mutable-enum",
+            s.replace("let present:Maybe", "let mut present:Maybe")
+                .replace(
+                    "let alias=present;",
+                    "present=Maybe::None;let alias=present;",
+                ),
+            "mutable member carrier assignment",
+        ),
+        (
+            "wrong-variant",
+            s.replace(
+                "enum Maybe<T>{None,Some(T)}",
+                "enum Maybe<T>{None,Some(T)}enum Foreign<T>{None,Some(T)}",
+            )
+            .replace(
+                "let alias=present;",
+                "let foreign:Foreign<MemberId<Counter>> = Foreign::None;let alias=present;",
+            )
+            .replace("Maybe::Some(member_alias)", "Foreign::Some(member_alias)"),
+            "enum",
+        ),
+        (
+            "owner-enum",
+            s.replace(
+                "enum Maybe<T>{None,Some(T)}",
+                "enum Maybe<T>{None,Some(T),Owner(Memory)}",
+            ),
+            "Copy enum",
+        ),
+        (
+            "untyped-variant",
+            s.replace(
+                "let present:Maybe<MemberId<Counter>> = Maybe::Some(id);",
+                "let present=Maybe::Some(id);",
+            ),
+            "member identity",
+        ),
+        (
+            "unselected-real-owner",
+            s.replace(
+                "let wrong=release_outstate<Counter>(m2,empty);",
+                "let wrong=release_outstate<Counter>(open(2),empty);",
+            ),
+            "domain origin",
+        ),
+    ]
+}
+
+#[test]
+fn actual_rust_member_copy_known_enum_variant_and_match() {
+    use super::typed_storage_source::compile_typed_storage_member_test;
+    for profile in [BuildProfile::Debug, BuildProfile::Release] {
+        for (name, src) in member_enum_programs() {
+            let artifact = compile_typed_storage_member_test(&src, profile)
+                .unwrap_or_else(|e|panic!("exact local Copy enum known variant and payload {name} must survive match: {e:?}"));
+            assert_member_source_wasm(&artifact.wasm);
+        }
+        for (name, src, expected) in member_enum_negatives() {
+            assert_ne!(src, MEMBER_ENUM, "negative source mutation absent: {name}");
+            let err = compile_typed_storage_member_test(&src, profile)
+                .err()
+                .unwrap_or_else(|| panic!("invalid local member enum accepted: {name}"));
+            assert!(
+                err.iter().any(|e| e.message.contains(expected)),
+                "{name}: {err:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn actual_native_member_copy_known_enum_variant_and_match() {
+    use super::typed_storage_source::compile_typed_storage_member_test;
+    let modules = [
+        crate::SourceModule {
+            path: "alloc::typed",
+            source: include_str!("../../library/alloc/typed.nk"),
+        },
+        crate::SourceModule {
+            path: "alloc::typed::test_member",
+            source: crate::modules::TYPED_TEST_MEMBER_SOURCE,
+        },
+    ];
+    let evidence = std::env::var("NATK_NATIVE_MEMBER_ENUM_EVIDENCE").ok();
+    for (profile, marker, build) in [
+        ("release", "@typed-member", BuildProfile::Release),
+        ("debug", "@typed-member-dbg", BuildProfile::Debug),
+    ] {
+        for (name, src) in member_enum_programs() {
+            let native = if let Some(dir) = evidence.as_ref() {
+                std::fs::read(std::path::Path::new(dir).join(format!("{name}-{profile}.wasm")))
+                    .unwrap()
+            } else {
+                let (status, out) = native_typed_publication(&src, &modules, marker);
+                assert_eq!(status, crate::Value::U64(0), "{name} {profile}");
+                out.unwrap()
+            };
+            let rust = compile_typed_storage_member_test(&src, build).unwrap();
+            for (engine, wasm) in [
+                ("Native", native.as_slice()),
+                ("Rust", rust.wasm.as_slice()),
+            ] {
+                assert_member_source_wasm(wasm);
+                println!(
+                    "{engine} {name} {profile}: 427311 actual known None branch (wrong branch returns9999) and known Some exact member payload, one identity/two validations, same owner, drained"
+                );
+            }
+        }
+        if evidence.is_none() {
+            for (name, src, _) in member_enum_negatives() {
+                let (status, out) = native_typed_publication(&src, &modules, marker);
+                assert_ne!(status, crate::Value::U64(0), "{name} {profile}");
+                assert!(out.is_none(), "{name} {profile}");
+            }
+        }
+    }
+}
