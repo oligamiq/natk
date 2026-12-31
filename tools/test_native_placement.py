@@ -17,9 +17,9 @@ def negative_cases() -> list[tuple[str, str, int]]:
         ("moved-input", s.replace("let updated=increment(out);",
                                   "let updated=increment(out);let second=increment(out);"), 218),
         ("init-phase", s.replace("let out=commit<Counter>(s2);", "let out=s2;"), 218),
-        ("two-params", s.replace("fn increment(x:Counter)", "fn increment(x:Counter,y:Counter)").replace(
+        ("two-params-wrong-origin", s.replace("fn increment(x:Counter)", "fn increment(x:Counter,y:Counter)").replace(
             "increment(Counter{value:41,sentinel:19})", "increment(Counter{value:41,sentinel:19},Counter{value:0,sentinel:0})").replace(
-            "increment(out)", "increment(out,Counter{value:0,sentinel:0})"), 218),
+            "increment(out)", "increment(Counter{value:0,sentinel:0},out)"), 218),
         ("wrong-logical", s.replace("struct Counter{value:u64,sentinel:u64}",
                                       "struct Counter{value:u64,sentinel:u64}struct Other{value:u64,sentinel:u64}").replace(
             "fn increment(x:Counter)->Counter", "fn increment(x:Other)->Other").replace(

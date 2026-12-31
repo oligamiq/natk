@@ -1824,9 +1824,15 @@ pub fn requires_placement_probe(types:&Block,t:&Block)->bool{
         if record_field(&t,i,0)==1{
             let prim:u64=record_field(&t,i,10);
             if prim==81{committed=true;}
-            if prim==0&&record_field(&t,i,7)==1{
-                let p:u64=parameter_at(&t,i,0);let ty:u64=record_field(&t,p,5);
-                if type_kind(&types,ty)==3&&!type_noncopy(&types,ty)&&record_field(&t,p,6)==0&&record_field(&t,i,5)==ty{candidate=true;}
+            if prim==0{
+                let ty:u64=record_field(&t,i,5);
+                if type_kind(&types,ty)==3&&!type_noncopy(&types,ty){
+                    let mut pi:u64=0;let count:u64=record_field(&t,i,7);
+                    while pi<count{
+                        if param(&t,i,pi,ty,0){candidate=true;}
+                        pi=pi+1;
+                    }
+                }
             }
         }i=i+1;
     }return committed&&candidate;
@@ -1834,14 +1840,22 @@ pub fn requires_placement_probe(types:&Block,t:&Block)->bool{
 // One actual full Live acquisition demand verified from the caller's
 // lexical facts. The original ordinary callable is unchanged; another
 // physical row uses exactly the actual committed slot, not a source wrapper.
-pub fn materialize_placement_demand(s:&Input,symbols:&Block,types:&Block,t:&mut Block,caller:u64,a:u64,b:u64,ordinal:u64)->SignatureResult{
+pub fn materialize_placement_demand(s:&Input,symbols:&Block,types:&Block,t:&mut Block,caller:u64,a:u64,b:u64,demand:u64)->SignatureResult{
+    // Internal proof request only: exact layout ordinal low32 and
+    // independently selected logical parameter index high32.
+    let ordinal:u64=demand&4294967295;let selected:u64=demand>>32;
     let head:Token=next(&s,a);let ns:Span=token_span(head);
     if !identity(head)||ns.start!=a||ns.end!=b||record_field(&t,caller,0)!=1{return bad(6,a,b);}
     let sc:u64=record_field(&t,caller,2);let sym:u64=lookup(&s,&symbols,sc,a,b);
     let original:u64=find_callable(&t,sym);let reserve:u64=typed_reserve_row(&t,ordinal);
-    if original==missing()||reserve==missing()||record_field(&t,original,10)!=0||record_field(&t,original,7)!=1||(record_field(&t,original,6)&14)!=0{return bad(6,a,b);}
-    let ty:u64=record_field(&t,reserve,8);let p:u64=parameter_at(&t,original,0);
-    if type_kind(&types,ty)!=3||type_noncopy(&types,ty)||record_field(&t,original,5)!=ty||!param(&t,original,0,ty,0){return bad(6,a,b);}
+    if original==missing()||reserve==missing()||record_field(&t,original,10)!=0||(record_field(&t,original,6)&14)!=0{return bad(6,a,b);}
+    let count:u64=record_field(&t,original,7);
+    let ty:u64=record_field(&t,reserve,8);
+    if selected>=count||type_kind(&types,ty)!=3||type_noncopy(&types,ty)||record_field(&t,original,5)!=ty||!param(&t,original,selected,ty,0){return bad(6,a,b);}
+    let mut pi:u64=0;while pi<count{
+        let pr:u64=parameter_at(&t,original,pi);if pr==missing()||record_field(&t,pr,6)!=0{return bad(6,a,b);}
+        pi=pi+1;
+    }
     let mut storage:u64=0;let mut i:u64=0;
     while i<record_count(&t){
         if record_field(&t,i,0)==1&&record_field(&t,i,10)==81&&record_field(&t,i,8)==ty{
@@ -1853,7 +1867,7 @@ pub fn materialize_placement_demand(s:&Input,symbols:&Block,types:&Block,t:&mut 
     while i<record_count(&t){
         if record_field(&t,i,0)==4{
             total=total+1;
-            if record_field(&t,i,2)==original&&record_field(&t,i,3)==ty&&record_field(&t,i,4)==ordinal{chosen=record_field(&t,i,1);}
+            if record_field(&t,i,2)==original&&record_field(&t,i,3)==ty&&record_field(&t,i,4)==ordinal&&record_field(&t,i,9)==selected{chosen=record_field(&t,i,1);}
         }i=i+1;
     }
     if chosen==missing(){
@@ -1861,10 +1875,15 @@ pub fn materialize_placement_demand(s:&Input,symbols:&Block,types:&Block,t:&mut 
         chosen=record_count(&t);
         let decl_scope:u64=record_field(&t,original,2);let decl_a:u64=record_field(&t,original,3);let decl_b:u64=record_field(&t,original,4);
         let flags:u64=record_field(&t,original,6)|placement_flag();let body_a:u64=record_field(&t,original,8);let body_b:u64=record_field(&t,original,9);
-        let param_scope:u64=record_field(&t,p,2);let param_a:u64=record_field(&t,p,3);let param_b:u64=record_field(&t,p,4);let type_a:u64=record_field(&t,p,8);let type_b:u64=record_field(&t,p,9);
-        if !append(&mut t,1,sym,decl_scope,decl_a,decl_b,storage,flags,1,body_a,body_b,0){return bad(7,a,b);}
-        if !append(&mut t,2,sym,param_scope,param_a,param_b,storage,0,0,type_a,type_b,0){return bad(7,a,b);}
-        if !append(&mut t,4,chosen,original,ty,ordinal,storage,0,missing(),missing(),0,0){return bad(7,a,b);}
+        if !append(&mut t,1,sym,decl_scope,decl_a,decl_b,storage,flags,count,body_a,body_b,0){return bad(7,a,b);}
+        pi=0;while pi<count{
+            let p:u64=parameter_at(&t,original,pi);
+            let param_scope:u64=record_field(&t,p,2);let param_a:u64=record_field(&t,p,3);let param_b:u64=record_field(&t,p,4);let type_a:u64=record_field(&t,p,8);let type_b:u64=record_field(&t,p,9);
+            let mut physical:u64=record_field(&t,p,5);if pi==selected{physical=storage;}
+            if !append(&mut t,2,sym,param_scope,param_a,param_b,physical,0,pi,type_a,type_b,0){return bad(7,a,b);}
+            pi=pi+1;
+        }
+        if !append(&mut t,4,chosen,original,ty,ordinal,storage,0,missing(),missing(),selected,0){return bad(7,a,b);}
     }
     if placed_callsite(&t,caller,sym,a,b)!=missing()||!append(&mut t,5,caller,sym,a,b,chosen,0,0,0,0,0){return bad(7,a,b);}
     let old_flags:u64=record_field(&t,original,6);if !change(&mut t,original,6,old_flags|9223372036854775808){return bad(7,a,b);}

@@ -1365,3 +1365,109 @@ typed/placement artifacts independently validated again, recorded
 SHA256 manifest `final/actual-artifacts.sha256`. This completes only
 bounded single-input 4B2. General placement propagation and target
 application list remain later stages.
+
+### Stage4B3a: independent argument forms and input-derived return
+
+Draft Stage4B gate `independent_parameters_and_return_origin`:
+same type does not imply same storage or authority. Actual two-argument
+logical function with one unique externally placed Counter and one
+ordinary Counter, in either parameter position:
+
+```natk
+fn increment(x:Counter,y:Counter)->Counter {
+    let mut state=x;
+    state.value=state.value+y.value;
+    return state;
+}
+```
+
+`native-placement-independent.nk` exercises plain x and y then a
+placed x with independent plain y, both values initially41 and y
+contribution1. A second version reverses declaration parameter order
+and call arguments, proving that placement is not fixed to index0.
+Both use same concrete logical Counter identity, but physical
+ordinary signature is four i64 parameter lanes / two result lanes,
+external signature is three parameter lanes (one bearer, two
+ordinary lanes) / one result lane. The body stays one logical source
+definition with its own lexical parameter origins. No generic
+source adapter, whole-value take/restore, extra allocation, copied
+external bearer, shared mutable authority or new ABI/grammar.
+
+Rust PlacementCall records exact active fact and concrete parameter
+index; a sole Live acquisition may coexist with independent ordinary
+arguments. Placement instance key is definition + concrete layout +
+parameter index, rather than unifying all same nominal arguments.
+Ordinary signature and unchanged siblings' types remain exact; only
+proved input parameter and its derived return use physical storage.
+verify_placed_body binds selected input to original acquired fact,
+other arguments ordinary; terminal same-input return and cleanup
+rules unchanged. Role-demand prefilter now permits any matching
+named by-value input, but actual flow/signature proofs still decide.
+Native independently records parameter index in compiler-private
+placement meta row and checked internal demand payload; clones
+exact original parameter rows, changing only selected one. It
+validates exact arity/by-value signature, full Live layout, single
+actual owner and exact current origin at callsite; verifies source
+body afresh with only that parameter bound to acquisition fact.
+No user supplied layout or owner metadata is trusted.
+
+The previously correct unary-only failure fixture was updated to
+a true wrong-origin case: placing y when x is returned now rejects
+for loss/mismatched original owner, not merely argument count.
+Ambiguous return across x and y branches, newly constructed return,
+and two actually acquired owners passed to a one-owner-return
+function reject before publication. Ordinary-only function returning
+y instead of x remains valid and executes7; no external role or
+memory section. Multiple actual external inputs with explicit
+independent returned owner lanes, owner-bearing product placement,
+nested placed calls and public memory selection/Token remain later
+work. In this slice both-active call explicitly rejects and must
+not be counted as general multi-placement support.
+
+TDD Rust PID3069733 exit101 sole-live-owner guard on real two-argument
+fixture; previous exact Native stock PID3071267 both profiles218
+zero publication. First Rust candidate PID3072033 one genuine
+role-prefilter failure (unary guard), three prior tests passed.
+Corrected Rust PID3073547 4/4. First Native candidate PID3074956
+failed old compiler body source borrow rule301 at nested same-table
+parameter lookup; separated into sequential verified lookup. Native
+v2 PID3076924 exit0 42.99s with four1189B placed outputs, ordinary-y
+controls and four negatives×2. Actual independently authorized
+Rust/Native raw parity PID3078881 exit0 28.31s two tests:
+both profiles and positions result424273, exactly one allocation,
+one release, two initialization writes, one direct Live write, one
+direct read, two terminal takes, no rollback/refusal/live capability/
+reserved words. Exact Wasm ordinary4/2 vs placed3/1 signatures, same
+start callsite uses both, direct read/write only on actual selected
+external field with exact physical layout/field selector, no hidden
+guest memory/global/data/table. Ordinary return-y controls execute7.
+
+Final stock PID3080950 exit0 141.27s: frozen 29-unit
+1,385,603-byte bundle SHA256
+`6a57db36aec2c3ac8071036c58575fd8368d42569639a7eb3ad4f218c99d8e58`,
+three fresh validated equal 725,690B Wasm compiler artifacts SHA256
+`6ec7e36858ad12d1dca81168d76ecae27ba9d53fec4c308720ad88f950553a25`.
+Same-source generation times42.40/42.18/42.16s. Final actual source
+gate has exact failure spans (wrong-origin 'state', ambiguous 'y',
+new concrete Counter expression, two owners 'second'), status218
+and no publication in both profiles. Previous single-input placement,
+typed write/owner/live/init/reserve/admission and five actual Flavor
+suites passed. Evidence:
+`/mnt/xubuntu-extra/natk-list-stage4b3a-independent-evidence/final/`.
+
+Final exact raw/broad PID3091258 exit0 586.12s: nine focused tests
+against final current Native outputs and separately compiled Rust source
+(including both new independent-placement tests); default lib136 and
+thirteen integrations total215 core passes/0 failures. Default Native
+path reconstructs actual compiler from Rust and executes independent
+positive/negative origin checks. Same four preexisting explicit
+external ignores as B2 (raw assembled fixture, real stock owned
+match, real stock owned tuple, exact Native source_read), no new
+ignore. Extra ordinary bundle/branch, exact-current-stock source_read
+and tooling53 PID3105559 exit0 33.63s (56 additional Rust passes);
+Python transport2 and exact embedded contract check also passed.
+Total280 scoped Rust checks plus2 Python, no failures, remaining three
+previous external ignores, not whole workspace. All78 typed/placement
+actual artifact hashes and Wasm validators rechecked in
+`final/actual-artifacts.sha256`. No claim of generalized multi-owner
+placement, tuple return inference or later Token/region semantics.

@@ -216,7 +216,7 @@ fn flow_call(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,stat
         }
     }
     let mut at:u64=n.right_start;let mut i:u64=0;
-    let mut first:u64=0;let mut second:u64=0;let mut bit:u64=0;
+    let mut first:u64=0;let mut second:u64=0;let mut bit:u64=0;let mut selected_parameter:u64=missing();
     while i<n.arity{
         match expression(&s,at,1,n.right_end){
             Parse::Ok(arg)=>{
@@ -228,30 +228,39 @@ fn flow_call(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,stat
                     if r.code!=0{return r;}
                     if ((role==77||role==84)&&i==1)||(((role>=79&&role<=83)||role>=87)&&i==0){
                         if i==0{first=r.value;}else{second=r.value;}
-                    }else if role==0&&target!=missing()&&i==0{first=r.value;}
-                    else if r.value!=0{return bad(18,arg.start,arg.end);}
+                    }else if role==0&&target!=missing(){
+                        if r.value!=0{
+                            if selected_parameter!=missing(){return bad(18,arg.start,arg.end);}
+                            first=r.value;selected_parameter=i;
+                        }
+                    }else if r.value!=0{return bad(18,arg.start,arg.end);}
                 }
                 let sep:Token=next(&s,arg.end);at=token_span(sep).end;
             },Parse::Err(e)=>{return bad(20,e.start,e.end);},
         }i=i+1;
     }
     if role==0&&first!=0{
-        if placement_row(&sigs,owner)!=missing()||n.arity!=1||field(&f,first,0)!=3||field(&f,first,4)!=2{return bad(18,n.start,n.end);}
+        if placement_row(&sigs,owner)!=missing()||n.arity!=sig_field(&sigs,target,7)||selected_parameter>=n.arity||field(&f,first,0)!=3||field(&f,first,4)!=2{return bad(18,n.start,n.end);}
         let layout_id:u64=field(&f,first,1);let reserved:u64=typed_reserve_row(&sigs,layout_id);
         if reserved==missing(){return bad(18,n.start,n.end);}
         let logical:u64=sig_field(&sigs,reserved,8);let members:u64=member_count(&layout,logical);
         if type_noncopy(&layout,logical)||members==0||members>16||field(&f,first,3)!=((1<<members)-1){return bad(18,n.start,n.end);}
         let meta:u64=placement_row(&sigs,target);
         if meta!=missing(){
-            if sig_field(&sigs,meta,3)!=logical||sig_field(&sigs,meta,4)!=layout_id{return bad(18,n.start,n.end);}
+            if sig_field(&sigs,meta,3)!=logical||sig_field(&sigs,meta,4)!=layout_id||sig_field(&sigs,meta,9)!=selected_parameter{return bad(18,n.start,n.end);}
             return okay(first);
         }
-        let parameter:u64=parameter_at(&sigs,target,0);
-        if sig_field(&sigs,target,7)!=1||sig_field(&sigs,target,5)!=logical||sig_field(&sigs,parameter,5)!=logical||sig_field(&sigs,parameter,6)!=0||(sig_field(&sigs,target,6)&14)!=0{return bad(18,n.start,n.end);}
+        let parameter:u64=parameter_at(&sigs,target,selected_parameter);
+        if sig_field(&sigs,target,5)!=logical||sig_field(&sigs,parameter,5)!=logical||sig_field(&sigs,parameter,6)!=0||(sig_field(&sigs,target,6)&14)!=0{return bad(18,n.start,n.end);}
+        let mut pi:u64=0;while pi<n.arity{
+            let pr:u64=parameter_at(&sigs,target,pi);if pr==missing()||sig_field(&sigs,pr,6)!=0{return bad(18,n.start,n.end);}
+            pi=pi+1;
+        }
         // Only an actual fully Live acquisition and exact logical
         // declaration can request a physical instance. Caller reruns
         // after materialization, before final artifact proof.
-        return CheckResult{code:21,start:n.left_start,end:n.left_end,value:layout_id};
+        if layout_id>4294967295||selected_parameter>4294967295{return bad(18,n.start,n.end);}
+        return CheckResult{code:21,start:n.left_start,end:n.left_end,value:layout_id|(selected_parameter<<32)};
     }
     if role==76{
         if n.arity!=1{return bad(17,n.start,n.end);}
@@ -568,20 +577,24 @@ fn partial_type(s:&Input,symbols:&Block,layout:&Block,ty:u64,depth:u64)->bool{
 pub fn verify_typed_function(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,states:&mut Block,f:&mut Block,owner:u64)->CheckResult{
     let a:u64=sig_field(&sigs,owner,8);let z:u64=sig_field(&sigs,owner,9);
     if length(&b)!=0||length(&states)!=0||length(&f)!=0||sig_field(&sigs,owner,10)!=0{return bad(20,a,z);}
-    let result:u64=sig_field(&sigs,owner,5);let meta:u64=placement_row(&sigs,owner);let mut placed:u64=0;
+    let result:u64=sig_field(&sigs,owner,5);let meta:u64=placement_row(&sigs,owner);let mut placed:u64=0;let mut selected:u64=missing();
     if meta!=missing(){
         let logical:u64=sig_field(&sigs,meta,3);let ordinal:u64=sig_field(&sigs,meta,4);let storage:u64=sig_field(&sigs,meta,5);
         let count:u64=member_count(&layout,logical);
-        if sig_field(&sigs,owner,7)!=1||result!=storage||count==0||count>16||type_noncopy(&layout,logical){return bad(18,a,z);}
+        selected=sig_field(&sigs,meta,9);
+        if selected>=sig_field(&sigs,owner,7)||result!=storage||count==0||count>16||type_noncopy(&layout,logical){return bad(18,a,z);}
         placed=make_fact(&mut f,3,ordinal,a,(1<<count)-1,2);
         if placed!=2||!put(&mut f,0){return bad(11,a,z);}
     }else if partial_type(&s,&symbols,&layout,result,0){return bad(18,a,z);}
     let mut i:u64=0;while i<sig_field(&sigs,owner,7){
         let p:u64=parameter_at(&sigs,owner,i);let ty:u64=sig_field(&sigs,p,5);
         let ns:u64=sig_field(&sigs,p,3);let ne:u64=sig_field(&sigs,p,4);
-        if meta!=missing(){if i!=0||ty!=result{return bad(18,ns,ne);}}
-        else if partial_type(&s,&symbols,&layout,ty,0){return bad(18,ns,ne);}
-        let bound:CheckResult=bind(&s,&mut b,ns,ne,0,placed);if bound.code!=0{return bound;}i=i+1;
+        let mut fact:u64=0;
+        if i==selected{
+            if ty!=result||sig_field(&sigs,p,6)!=0{return bad(18,ns,ne);}
+            fact=placed;
+        }else if partial_type(&s,&symbols,&layout,ty,0){return bad(18,ns,ne);}
+        let bound:CheckResult=bind(&s,&mut b,ns,ne,0,fact);if bound.code!=0{return bound;}i=i+1;
     }
     let proof:CheckResult=flow_block(&s,&symbols,&layout,&sigs,&mut b,&mut states,&mut f,owner,a,z,0);
     if proof.code!=0{return proof;}

@@ -2829,6 +2829,14 @@ fn actual_rust_same_logical_function_direct_and_external_placement() {
 // ordinary product lanes remain local, placed variant has one actual
 // owner lane and only verified direct field host operations.
 fn exact_placement_artifact(wasm: &[u8], external: bool, invocations: usize) {
+    exact_placement_artifact_arity(wasm, external, invocations, 1)
+}
+fn exact_placement_artifact_arity(
+    wasm: &[u8],
+    external: bool,
+    invocations: usize,
+    logical_parameters: usize,
+) {
     use wasmparser::{Operator, Parser, Payload, TypeRef, ValType};
     let mut types = Vec::new();
     let mut imports = Vec::new();
@@ -2934,14 +2942,14 @@ fn exact_placement_artifact(wasm: &[u8], external: bool, invocations: usize) {
     let (placed_idx, placed_calls) = placed[0];
     assert_eq!(placed_calls.as_slice(), [read, write]);
     let ty = &types[defs[placed_idx] as usize];
-    assert_eq!(ty.params(), [ValType::I64]);
+    assert_eq!(ty.params(), vec![ValType::I64; logical_parameters * 2 - 1]);
     assert_eq!(ty.results(), [ValType::I64]);
     let ordinary = defs
         .iter()
         .enumerate()
         .filter(|(idx, id)| {
             let ty = &types[**id as usize];
-            ty.params() == [ValType::I64; 2]
+            ty.params() == vec![ValType::I64; logical_parameters * 2]
                 && ty.results() == [ValType::I64; 2]
                 && bodies[*idx].is_empty()
         })
@@ -2979,7 +2987,7 @@ fn actual_rust_placement_requires_exact_input_origin_and_preserves_ordinary_impo
             source.replace("return state;","return Counter{value:42,sentinel:73};"),
             source.replace("let updated=increment(out);","let updated=increment(out);let second=increment(out);"),
             source.replace("let out=commit<Counter>(s2);","let out=s2;"),
-            source.replace("fn increment(x:Counter)","fn increment(x:Counter,y:Counter)").replace("increment(Counter{value:41,sentinel:19})","increment(Counter{value:41,sentinel:19},Counter{value:0,sentinel:0})").replace("increment(out)","increment(out,Counter{value:0,sentinel:0})"),
+            source.replace("fn increment(x:Counter)","fn increment(x:Counter,y:Counter)").replace("increment(Counter{value:41,sentinel:19})","increment(Counter{value:41,sentinel:19},Counter{value:0,sentinel:0})").replace("increment(out)","increment(Counter{value:0,sentinel:0},out)"),
             source.replace("struct Counter{value:u64,sentinel:u64}","struct Counter{value:u64,sentinel:u64}struct Other{value:u64,sentinel:u64}").replace("fn increment(x:Counter)->Counter","fn increment(x:Other)->Other").replace("increment(Counter{value:41,sentinel:19})","increment(Other{value:41,sentinel:19})"),
             source.replace("let mut state=x;","let state=x;"),
             source.replace("state.value=state.value+1;","state=Counter{value:42,sentinel:73};"),
@@ -3220,7 +3228,7 @@ fn actual_native_placement_only_demands_accessed_roles_and_rejects_invalid_origi
         (s.replace("return state;","return Counter{value:42,sentinel:73};"),218),
         (s.replace("let updated=increment(out);","let updated=increment(out);let second=increment(out);"),218),
         (s.replace("let out=commit<Counter>(s2);","let out=s2;"),218),
-        (s.replace("fn increment(x:Counter)","fn increment(x:Counter,y:Counter)").replace("increment(Counter{value:41,sentinel:19})","increment(Counter{value:41,sentinel:19},Counter{value:0,sentinel:0})").replace("increment(out)","increment(out,Counter{value:0,sentinel:0})"),218),
+        (s.replace("fn increment(x:Counter)","fn increment(x:Counter,y:Counter)").replace("increment(Counter{value:41,sentinel:19})","increment(Counter{value:41,sentinel:19},Counter{value:0,sentinel:0})").replace("increment(out)","increment(Counter{value:0,sentinel:0},out)"),218),
         (s.replace("struct Counter{value:u64,sentinel:u64}","struct Counter{value:u64,sentinel:u64}struct Other{value:u64,sentinel:u64}").replace("fn increment(x:Counter)->Counter","fn increment(x:Other)->Other").replace("increment(Counter{value:41,sentinel:19})","increment(Other{value:41,sentinel:19})"),218),
         (s.replace("let mut state=x;","let state=x;"),205),
         (s.replace("state.value=state.value+1;","state=Counter{value:42,sentinel:73};"),218),
@@ -3235,6 +3243,207 @@ fn actual_native_placement_only_demands_accessed_roles_and_rejects_invalid_origi
             };
             assert_eq!(status & 1023, expected);
             assert!(out.is_none());
+        }
+    }
+}
+
+// Distinct placement indices are tested from the same logical body.
+fn independent_placement_examples() -> [(&'static str, String); 2] {
+    let source = include_str!("../tests/fixtures/native-placement-independent.nk");
+    let right = source
+        .replace(
+            "fn increment(x:Counter,y:Counter)",
+            "fn increment(y:Counter,x:Counter)",
+        )
+        .replace(
+            "increment(Counter{value:41,sentinel:19},Counter{value:1,sentinel:11})",
+            "increment(Counter{value:1,sentinel:11},Counter{value:41,sentinel:19})",
+        )
+        .replace(
+            "increment(out,Counter{value:1,sentinel:11})",
+            "increment(Counter{value:1,sentinel:11},out)",
+        );
+    [("left", source.to_owned()), ("right", right)]
+}
+fn independent_ordinary_y() -> String {
+    let s = include_str!("../tests/fixtures/native-placement-independent.nk");
+    s[s.find("struct Counter").unwrap()..s.find("fn finish").unwrap()]
+        .replace("return state;", "return y;")
+        + "fn main()->u64{let z=increment(Counter{value:41,sentinel:19},Counter{value:7,sentinel:11});return z.value;}"
+}
+fn independent_placement_negatives() -> [(&'static str, String); 4] {
+    let source = include_str!("../tests/fixtures/native-placement-independent.nk");
+    let wrong = source.replace(
+        "increment(out,Counter{value:1,sentinel:11})",
+        "increment(Counter{value:1,sentinel:11},out)",
+    );
+    let ambiguous = source.replace(
+        "return state;",
+        "if y.value==1{return state;}else{return y;}",
+    );
+    let new_value = source.replace("return state;", "return Counter{value:42,sentinel:73};");
+    let two = source.replace("open(2)", "open(4)");
+    let (prefix, suffix) = two
+        .split_once("let updated=increment(out,Counter{value:1,sentinel:11});")
+        .unwrap();
+    let (body, end) = suffix.split_once("        },").unwrap();
+    let both = prefix.to_owned()
+        + r#"let(m2,r2)=reserve<Counter>(m1);
+        match r2{
+            ReserveResult::Err(e)=>{
+                let(r,v)=take_field<Counter>(out,.value);
+                let(empty,y)=take_field<Counter>(r,.sentinel);
+                let m3=release_outstate<Counter>(m2,empty);
+                return finish(m3)+1000+e+v+y;
+            },
+            ReserveResult::Ok(s)=>{
+                let s1=init_field<Counter>(s,.value,1);
+                let s2=init_field<Counter>(s1,.sentinel,11);
+                let second=commit<Counter>(s2);
+                let updated=increment(out,second);
+"# + &body.replace("(m1,empty)", "(m2,empty)")
+        + "\n            },\n        }\n        },"
+        + end;
+    [
+        ("wrong-origin", wrong),
+        ("ambiguous", ambiguous),
+        ("new-value", new_value),
+        ("two-owners", both),
+    ]
+}
+fn independent_placement_grant() -> TestAuthority {
+    use super::host_typed_storage::{FieldKind, FieldLayout};
+    use super::host_typed_storage_abi::HostLayout;
+    TestAuthority {
+        words: 2,
+        capabilities: 64,
+        owner_capacity: None,
+        layouts: vec![HostLayout {
+            size: 2,
+            alignment: 1,
+            fields: vec![
+                FieldLayout {
+                    offset: 0,
+                    width: 1,
+                    alignment: 1,
+                    kind: FieldKind::CopyWords,
+                },
+                FieldLayout {
+                    offset: 1,
+                    width: 1,
+                    alignment: 1,
+                    kind: FieldKind::CopyWords,
+                },
+            ],
+        }],
+    }
+}
+fn assert_independent_placement(wasm: &[u8]) {
+    exact_placement_artifact_arity(wasm, true, 1, 2);
+    let r = execute_test(wasm, 250_000, &independent_placement_grant()).unwrap();
+    assert_eq!(r.value, 424273);
+    assert_eq!(
+        (
+            r.storage.allocations,
+            r.storage.releases,
+            r.storage.field_writes,
+            r.storage.live_copy_writes,
+            r.storage.copy_reads,
+            r.storage.field_takes,
+            r.storage.rollback_takes,
+            r.storage.reserve_refusals,
+            r.live_capabilities,
+            r.storage.reserved_words
+        ),
+        (1, 1, 3, 1, 1, 2, 0, 0, 0, 0)
+    );
+    assert!(crate::load_bootstrap_artifact(wasm.to_vec()).is_err());
+}
+#[test]
+fn actual_rust_independent_parameter_placement_and_return_origin() {
+    for profile in [BuildProfile::Debug, BuildProfile::Release] {
+        for (_, s) in independent_placement_examples() {
+            let a = compile_typed_storage_test(&s, profile)
+                .expect("independent ordinary argument does not change placed input");
+            assert_independent_placement(&a.wasm);
+        }
+        let ordinary = crate::compile_with_profile(&independent_ordinary_y(), profile).unwrap();
+        exact_placement_artifact_arity(ordinary.wasm(), false, 0, 2);
+        assert_eq!(
+            crate::execute(&ordinary, 100_000).unwrap(),
+            crate::Value::U64(7)
+        );
+        for (name, s) in independent_placement_negatives() {
+            let error = compile_typed_storage_test(&s, profile)
+                .err()
+                .expect("invalid origin admitted");
+            let expected = if name == "two-owners" {
+                "multiple external owners"
+            } else {
+                "placed return is not derived from the original unique input"
+            };
+            assert!(
+                error.iter().any(|e| e.message.contains(expected)),
+                "{name}: {error:?}"
+            );
+        }
+    }
+}
+#[test]
+fn actual_native_independent_parameter_placement_and_return_origin() {
+    let modules = [crate::SourceModule {
+        path: "alloc::typed",
+        source: include_str!("../../library/alloc/typed.nk"),
+    }];
+    let evidence = std::env::var("NATK_NATIVE_INDEPENDENT_PLACEMENT_EVIDENCE").ok();
+    for (name, marker, plain, profile) in [
+        ("release", "@typed-copy", "", BuildProfile::Release),
+        (
+            "debug",
+            "@typed-copy-dbg",
+            "@core-debug",
+            BuildProfile::Debug,
+        ),
+    ] {
+        for (family, s) in independent_placement_examples() {
+            let native = if let Some(dir) = evidence.as_ref() {
+                std::fs::read(std::path::Path::new(dir).join(format!("{family}-{name}.wasm")))
+                    .unwrap()
+            } else {
+                let (status, out) = native_typed_publication(&s, &modules, marker);
+                assert_eq!(status, crate::Value::U64(0));
+                out.unwrap()
+            };
+            assert_independent_placement(&native);
+            let rust = compile_typed_storage_test(&s, profile).unwrap();
+            assert_independent_placement(&rust.wasm);
+            println!(
+                "Native/Rust {family} {name}: 424273 actual allocation/release1/1 initial2 live1 read1 take2, no live bearer"
+            );
+        }
+        let ordinary = if let Some(dir) = evidence.as_ref() {
+            std::fs::read(std::path::Path::new(dir).join(format!("ordinary-y-{name}.wasm")))
+                .unwrap()
+        } else {
+            let (status, out) = native_typed_publication(&independent_ordinary_y(), &[], plain);
+            assert_eq!(status, crate::Value::U64(0));
+            out.unwrap()
+        };
+        exact_placement_artifact_arity(&ordinary, false, 0, 2);
+        let ordinary = crate::load_bootstrap_artifact(ordinary).unwrap();
+        assert_eq!(
+            crate::execute(&ordinary, 100_000).unwrap(),
+            crate::Value::U64(7)
+        );
+        if evidence.is_none() {
+            for (family, s) in independent_placement_negatives() {
+                let (status, out) = native_typed_publication(&s, &modules, marker);
+                let crate::Value::U64(status) = status else {
+                    panic!("Native status")
+                };
+                assert_eq!(status & 1023, 218, "{family} {name}");
+                assert!(out.is_none());
+            }
         }
     }
 }

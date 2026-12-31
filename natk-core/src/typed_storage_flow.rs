@@ -47,6 +47,7 @@ pub(super) struct PlacementCall<'a> {
     pub callee: &'a str,
     pub callee_span: Span,
     pub layout: usize,
+    pub parameter: usize,
     pub reads: bool,
     pub writes: bool,
 }
@@ -178,15 +179,21 @@ impl<'a, 'b> Check<'a, 'b> {
         Ok(None)
     }
 
-    fn verify_placed_body(&self, name: &'a str, input: &Fact, span: Span) -> CResult<(bool, bool)> {
+    fn verify_placed_body(
+        &self,
+        name: &'a str,
+        input: &Fact,
+        parameter: usize,
+        span: Span,
+    ) -> CResult<(bool, bool)> {
         let f = self.functions.get(name).ok_or_else(|| Diagnostic {
             phase: Phase::Type,
             span,
             message: "placement requires actual ordinary source declaration".into(),
         })?;
-        let [param] = f.parameters.as_slice() else {
-            return fail(span, "placement currently requires one by-value parameter");
-        };
+        if parameter >= f.parameters.len() {
+            return fail(span, "placement parameter is outside the exact declaration");
+        }
         let mut check = Check {
             scopes: vec![HashMap::new()],
             signatures: self.signatures,
@@ -201,7 +208,14 @@ impl<'a, 'b> Check<'a, 'b> {
             writes: false,
             calls: Vec::new(),
         };
-        check.bind(&param.value.name, input.clone())?;
+        for (index, param) in f.parameters.iter().enumerate() {
+            let fact = if index == parameter {
+                input.clone()
+            } else {
+                Fact::Plain
+            };
+            check.bind(&param.value.name, fact)?;
+        }
         if !check.block_contents(&f.body)? {
             return fail(
                 f.body.span,
@@ -253,17 +267,30 @@ impl<'a, 'b> Check<'a, 'b> {
                 .map(|a| self.expr(a))
                 .collect::<CResult<Vec<_>>>()?;
             if facts.iter().any(Fact::active) {
-                let [
+                let mut active = facts.iter().enumerate().filter(|(_, fact)| fact.active());
+                let Some((
+                    parameter,
                     fact @ Fact::Slot {
                         layout,
                         mask,
                         phase: SlotPhase::Live,
                         ..
                     },
-                ] = facts.as_slice()
+                )) = active.next()
                 else {
-                    return fail(span, "placement requires a sole fully Live external owner");
+                    return fail(span, "placement requires a fully Live external owner");
                 };
+                if active.next().is_some() {
+                    return fail(
+                        span,
+                        "multiple external owners are outside this placement slice",
+                    );
+                }
+                for (index, (arg, sibling)) in args.iter().zip(&facts).enumerate() {
+                    if index != parameter {
+                        self.ordinary(sibling.clone(), arg.span)?;
+                    }
+                }
                 if self.placed.is_some() {
                     return fail(span, "nested placed calls are not admitted in this slice");
                 }
@@ -279,9 +306,10 @@ impl<'a, 'b> Check<'a, 'b> {
                 if r.owner_bearing
                     || *mask != r.full
                     || r.outstate.is_none()
-                    || sig.parameters != [r.ty]
+                    || sig.parameters.len() != facts.len()
+                    || sig.parameters.get(parameter) != Some(&r.ty)
                     || sig.result != r.ty
-                    || sig.refs != [None]
+                    || sig.refs.iter().any(Option::is_some)
                     || sig.is_async
                     || sig.receiver.is_some()
                 {
@@ -290,12 +318,13 @@ impl<'a, 'b> Check<'a, 'b> {
                         "incompatible logical type or unsupported external placement signature",
                     );
                 }
-                let (reads, writes) = self.verify_placed_body(name, fact, span)?;
+                let (reads, writes) = self.verify_placed_body(name, fact, parameter, span)?;
                 self.calls.push(PlacementCall {
                     caller: self.current,
                     callee: name,
                     callee_span: callee.span,
                     layout: *layout,
+                    parameter,
                     reads,
                     writes,
                 });

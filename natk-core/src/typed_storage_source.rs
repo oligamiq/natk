@@ -167,16 +167,14 @@ pub(super) fn probe_placement_demand<'src>(
     allow_test_owner: bool,
 ) -> CResult<Option<(Role, &'src str, Span)>> {
     // Keep the existing private operation-only path cheap. A candidate
-    // needs an ordinary one-parameter named same-type logical return and
-    // an actual committed external slot specialization.
+    // needs a named logical return matching at least one ordinary
+    // parameter, and an actual committed external slot specialization.
+    // Other arguments are validated independently by the exact flow proof.
     let candidate = module.items.iter().any(|i| match &i.value {
-        Item::Function(f) => {
-            f.parameters.len() == 1
-                && matches!(f.parameters[0].value.ty.value, Type::Named(_))
-                && f.result
-                    .as_ref()
-                    .is_some_and(|r| r.value == f.parameters[0].value.ty.value)
-        }
+        Item::Function(f) => f.result.as_ref().is_some_and(|r| {
+            matches!(r.value, Type::Named(_))
+                && f.parameters.iter().any(|p| p.value.ty.value == r.value)
+        }),
         _ => false,
     });
     if !candidate
@@ -725,7 +723,7 @@ fn lower_mode<'src>(
     // Keep the original logical signature in the ordinary registry.
     // Each proven placed callsite selects the physical specialization of
     // the same source declaration, not a generated source adapter.
-    let mut instances: Vec<(&'src str, usize, Signature, PhysicalPlacement)> = Vec::new();
+    let mut instances: Vec<(&'src str, usize, usize, Signature, PhysicalPlacement)> = Vec::new();
     let mut calls = PlacementCallMap::new();
     for place in &placements {
         let r = &reservations[place.layout];
@@ -771,10 +769,10 @@ fn lower_mode<'src>(
             read: field_role(place.reads, Role::ReadField)?,
             write: field_role(place.writes, Role::WriteField)?,
         };
-        let chosen = if let Some((_, _, sig, existing)) = instances
-            .iter()
-            .find(|(name, layout, _, _)| *name == place.callee && *layout == place.layout)
-        {
+        let chosen = if let Some((_, _, _, sig, existing)) =
+            instances.iter().find(|(name, layout, parameter, _, _)| {
+                *name == place.callee && *layout == place.layout && *parameter == place.parameter
+            }) {
             if existing.read != physical.read || existing.write != physical.write {
                 return fail(
                     place.callee_span,
@@ -785,12 +783,18 @@ fn lower_mode<'src>(
         } else {
             let mut sig = sigs[place.callee].clone();
             sig.index = index;
-            sig.parameters = vec![slot];
+            sig.parameters[place.parameter] = slot;
             sig.result = slot;
             types.ty().function(sig.abi_parameters(), sig.abi_results());
             funcs.function(index);
             index += 1;
-            instances.push((place.callee, place.layout, sig.clone(), physical));
+            instances.push((
+                place.callee,
+                place.layout,
+                place.parameter,
+                sig.clone(),
+                physical,
+            ));
             sig
         };
         if calls
@@ -836,7 +840,7 @@ fn lower_mode<'src>(
             code.function(&body);
         }
     }
-    for (name, _, sig, physical) in &instances {
+    for (name, _, _, sig, physical) in &instances {
         let f = ready[name];
         let (body, trace) = lower_function_with_placement(
             f,
