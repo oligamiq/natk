@@ -108,7 +108,7 @@ impl<'a, 'b> Check<'a, 'b> {
         }
         Ok(())
     }
-    fn field(&self, layout: usize, expr: &Spanned<Expr<'a>>) -> CResult<u16> {
+    fn field(&self, layout: usize, expr: &Spanned<Expr<'a>>, value: ScalarType) -> CResult<u16> {
         let Expr::FieldSelector { field } = &expr.value else {
             return fail(
                 expr.span,
@@ -121,7 +121,7 @@ impl<'a, 'b> Check<'a, 'b> {
             field,
             "unknown typed storage field",
         )?;
-        require_type(field.span, resolved.value, ScalarType::U64)?;
+        require_type(field.span, resolved.value, value)?;
         1u16.checked_shl(resolved.ordinal)
             .ok_or_else(|| Diagnostic {
                 phase: Phase::Type,
@@ -135,6 +135,10 @@ impl<'a, 'b> Check<'a, 'b> {
         args: &[Spanned<Expr<'a>>],
         span: Span,
     ) -> CResult<Fact> {
+        let signature = match callee.value {
+            Expr::Name(name) => self.signatures.get(name),
+            _ => None,
+        };
         let role = match callee.value {
             Expr::Name(name) => self.roles.get(name).copied(),
             _ => None,
@@ -154,7 +158,7 @@ impl<'a, 'b> Check<'a, 'b> {
             return Ok(Fact::Plain);
         };
         match role {
-            Role::Open | Role::Close => {
+            Role::Open | Role::Close | Role::OwnerNew | Role::OwnerSettle => {
                 for a in args {
                     let x = self.expr(a)?;
                     self.ordinary(x, a.span)?;
@@ -228,12 +232,25 @@ impl<'a, 'b> Check<'a, 'b> {
                     phase: SlotPhase::Live,
                 })
             }
-            Role::InitField | Role::RollbackField | Role::ReadField | Role::TakeField => {
+            Role::InitField
+            | Role::RollbackField
+            | Role::ReadField
+            | Role::TakeField
+            | Role::InitOwnerField
+            | Role::TakeOwnerField
+            | Role::RollbackOwnerField => {
                 let (slot, selector, value) = match (role, args) {
-                    (Role::InitField, [slot, selector, value]) => (slot, selector, Some(value)),
-                    (Role::RollbackField | Role::ReadField | Role::TakeField, [slot, selector]) => {
-                        (slot, selector, None)
+                    (Role::InitField | Role::InitOwnerField, [slot, selector, value]) => {
+                        (slot, selector, Some(value))
                     }
+                    (
+                        Role::RollbackField
+                        | Role::ReadField
+                        | Role::TakeField
+                        | Role::RollbackOwnerField
+                        | Role::TakeOwnerField,
+                        [slot, selector],
+                    ) => (slot, selector, None),
                     _ => return fail(span, "typed field operation arity"),
                 };
                 let Fact::Slot {
@@ -255,9 +272,14 @@ impl<'a, 'b> Check<'a, 'b> {
                     );
                 }
                 let valid_phase = match role {
-                    Role::InitField | Role::RollbackField => phase == SlotPhase::Init,
+                    Role::InitField
+                    | Role::RollbackField
+                    | Role::InitOwnerField
+                    | Role::RollbackOwnerField => phase == SlotPhase::Init,
                     Role::ReadField => phase == SlotPhase::Live,
-                    Role::TakeField => matches!(phase, SlotPhase::Live | SlotPhase::Residual),
+                    Role::TakeField | Role::TakeOwnerField => {
+                        matches!(phase, SlotPhase::Live | SlotPhase::Residual)
+                    }
                     _ => false,
                 };
                 if !valid_phase {
@@ -270,7 +292,15 @@ impl<'a, 'b> Check<'a, 'b> {
                         },
                     );
                 }
-                let bit = self.field(actual, selector)?;
+                let expected = signature
+                    .and_then(|sig| sig.typed_field.as_ref())
+                    .ok_or_else(|| Diagnostic {
+                        phase: Phase::Type,
+                        span: selector.span,
+                        message: "missing verified typed field parameter".into(),
+                    })?
+                    .value;
+                let bit = self.field(actual, selector, expected)?;
                 if let Some(value) = value {
                     if mask & bit != 0 {
                         return fail(selector.span, "typed slot field already initialized");
@@ -288,11 +318,13 @@ impl<'a, 'b> Check<'a, 'b> {
                         return fail(
                             selector.span,
                             match role {
-                                Role::RollbackField => {
+                                Role::RollbackField | Role::RollbackOwnerField => {
                                     "typed slot rollback requires initialized field"
                                 }
                                 Role::ReadField => "typed slot read requires initialized field",
-                                Role::TakeField => "typed slot take requires initialized field",
+                                Role::TakeField | Role::TakeOwnerField => {
+                                    "typed slot take requires initialized field"
+                                }
                                 _ => unreachable!("checked extraction"),
                             },
                         );
@@ -306,7 +338,7 @@ impl<'a, 'b> Check<'a, 'b> {
                             } else {
                                 mask & !bit
                             },
-                            phase: if role == Role::TakeField {
+                            phase: if matches!(role, Role::TakeField | Role::TakeOwnerField) {
                                 SlotPhase::Residual
                             } else {
                                 phase

@@ -454,3 +454,124 @@ copy-{Debug,Release}-{2,4}.wasm.
 A3b2 bounded Copy gate complete, nonCopy actual source owner
 operations and Native parity still open. No default production
 admission or public push.
+
+## Stage4A3b3 — actual source nonCopy owner fields and settlement
+
+Exact parent 4fb9a8492ec480acec4968e21344ba57ef1b98a1.
+Adds the separate embedded private test-only
+`library/alloc/typed_test_owner.nk` (canonical module
+`alloc::typed::test_owner`). Its byte-identical exact source+path
+alone permits its defined host roles; not arbitrary name, generic
+extern, or unrelated CoDrive authority. Separate private
+`compile_typed_storage_owner_test` entry explicitly admits the
+actual owner-test role group; normal private Copy compilation
+rejects any such roles, owner-test mode requires actual roles,
+ordinary Core/WASI targets remain denied. Exact resource identity
+and actual acquisition/settlement source role pair checked before
+admitting source layouts, signatures or MustSettle obligation.
+Actual raw `natk.typed_storage.test_owner.v1` imports owner_new
+and owner_settle are independently gated by explicit TestAuthority
+owner capacity in the A2 verifier/linker. No new public target,
+ordinary source API or default host group.
+
+Concrete TestOp is a genuine opaque nonCopy role backed by actual
+Driver/ParkedOp, not a numerical scalar placeholder; OwnerResult
+Ok carries this resource, Err is raw discriminant1 payload0,
+no worker started/no guest owner issued for acquisition refusal.
+Exact new/settle role pair validates actual canonical resource
+identity, result tags/value types and source signatures. Mark
+MustSettle roots from validated TestOp and conservatively from
+exact concrete InitSlot<T>/Outstate<T> resources whose registered
+T contains this owner role (even when slot empty); inherited
+nominal/tuple/enum obligation propagation uses real layout graph,
+never TestOp spelling. Actual ordinary Body independently checks
+each owner move, transfer, and settlement/return; bounded slot
+flow checks acquisition, field initialized bits, phase and release.
+Test owner itself uses ordinary nonCopy/MustSettle checking, not a
+fake Copy slot-proof lane.
+
+Bounded actual source layout admits named product fields only
+one-word u64 or the exact authorized TestOp role; owner field
+registered as FieldKind::Owner(1), physically actual owner
+stored in backing; u64 fields remain CopyWords. Wrong nominal
+same-spelling resource rejected, no nested/wider/other resource
+layout admitted. Exact host field selectors use existing .field
+AST with concrete T and actual selected field type: separate
+init_owner_field/take_owner_field/rollback_owner_field expect
+TestOp, commit and empty release preserve common physical ABI.
+Copy init/read/take/rollback cannot operate on owner field, source
+read of nonCopy denied. Raw test-owner roles retain separate
+namespace while typed storage init_owner/take_owner/rollback_owner
+use exact storage namespace, both authority gates enforced.
+Actual raw verifier checks signatures and uniqueness; ordinary
+owner checker rejects use after move and unconsumed actual owner.
+
+TDD baseline RED PID2414813 exit101 absence of explicit owner
+compiler entry; first actual GREEN PID2415766 exit0 16/16.
+Independent read-only reviewer found no concrete owner duplication,
+forgery or marker bypass; requested actual owner capacity refusal
+plus wrong-kind/spoof/obligation/escape negatives. Extended test
+PID2417347 18/19: all these additional negatives and actual early
+errors passed, but import-list count assertion expected 12 instead
+of the actual exact whitelist's 13. Corrected fixture count
+(11 storage+2 separate owner imports), no compiler semantics change.
+Final focused actual GREEN PID2418404 exit0 19/19, including
+reuse after owner moved into slot and premature nonempty release
+negative; actual raw import/type/layout check and deny absent raw
+owner authority. All exact occurrence mutations asserted to change
+source. Extra negatives cover Copy read/take of owner, owner init
+on Copy field, duplicate owner, lost taken/rolled-back real
+MustSettle values, duplicate initialization, live partial slot
+escape, default/private-mode mismatch and public Core/WASI,
+fake same-spelled root TestOp and tampered embedded owner module.
+
+Actual source fixture two live independent allocations and two
+real workers (11,22) output1122:
+- words4 Debug/Release alloc/release2/2, refusal0, commit2,
+  rollback0, field takes4, owner writes/takes2/2,
+  real workers/resumes/settled2/2/2.
+- words2 Debug/Release first slot already has actual owner+Copy
+  fields, second reserve refused; move original real owner back
+  via rollback, rollback Copy field, release, retry and commit
+  second actual allocation, take real owner and settle both.
+  alloc/release2/2, refusal1, commit1, rollback2, field takes2,
+  owner writes/takes2/2, real workers/resumes/settled2/2/2.
+- early words4 worker capacity1 second acquisition refused,
+  first actual worker settled, no storage allocation/refusal,
+  output20011, real workers/resumes/settled1/1/1.
+- early words1 workers2 initial reserve refused, no allocated
+  slot and both original actual inputs settled, output1122,
+  real workers/resumes/settled2/2/2. All successful executions
+  drain backing and live capabilities, not merely host Drop.
+Actual emitted artifact inspection verifies exact role1 owner
+field offset0 width1, Copy u64 offset1 width1, 13 precise imports
+with raw signatures, no hidden guest memory/global/table.
+Independent validator PID2421491 validates six actual 1,660B
+Wasm artifacts, SHA256:
+words2 (both profiles) 59a9a3494b961bcebc549a3aa569430bca707264506fa5ffa792dbc7ba87eeda
+words4 (both profiles, also absent-second-worker run)
+d6fe2666368103ebab9c39c5debc5f353b475947890ab3a25f4e1d109717bad1
+early words1 workers2
+0653f9a52b6fd30ee72dad665a7a30d3f0ed99d5e6f730e1aec72dd7bbb90923.
+Profile/host-capacity artifact equality here is limited to these
+fixtures; runtime effects remain measured separately.
+Evidence `/mnt/xubuntu-extra/natk-list-stage4a3b3-owner-evidence/`.
+
+Final exact gate PID2419153 exit0 63.40s
+`A3B3_ACTUAL_OWNED_STORAGE_GREEN`: 208 scoped Core/unit/integration
+checks, actual prior Native source-read1, actual external Wasmtime
+p1/p2/p3 3, actual tooling analysis25/formatter20/protocol8 =53,
+total265 passed. A2 raw external fixture ignored by ordinary suite
+and not counted again. All six actual owner source artifacts
+independently validated and hashes rechecked. Native input bundle
+byte-identical to prior verified Stage3G 27 units, 1,280,539B
+SHA256 5bfa00e1b4576cc816dbcd3babd33138ea31211793c4fdab749fb5207c956359.
+No new Native code, parity or fresh stock fixedpoint claimed.
+Receipts red.log, first-green.log, extended-green.log,
+final-focused-green.log, regression.log, stock-source-read.log,
+wasi-external.log, tooling.log, artifacts.log, compiler.nkb,
+owner-{Debug,Release}-{2,4}.wasm, early-owner-words{1,4}-workers{2,1}.wasm.
+A3b3 bounded private Rust owner source gate complete. A3c actual
+Native compiler admission/typed backing/field and owner-state parity
+remains OPEN; Stage4A itself is not complete. No user-visible
+general typed memory API or production default import admission.

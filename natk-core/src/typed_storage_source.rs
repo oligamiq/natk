@@ -21,6 +21,7 @@ struct Reservation {
     outstate: Option<ScalarType>,
     layout: u64,
     full: u16,
+    owner_bearing: bool,
 }
 fn nominal_argument<'src>(
     h: &crate::HostDecl<'src>,
@@ -41,30 +42,43 @@ fn nominal_argument<'src>(
     )?;
     Ok((*name, ty))
 }
-fn copy_layout(ty: ScalarType, enums: &[EnumDef<'_>], span: Span) -> CResult<HostLayout> {
+fn source_layout(
+    ty: ScalarType,
+    enums: &[EnumDef<'_>],
+    test_owner: Option<ScalarType>,
+    span: Span,
+) -> CResult<HostLayout> {
     let ScalarType::Product { id, .. } = ty else {
         return fail(span, "typed reserve requires a concrete named product");
     };
     let def = &enums[id as usize];
+    let owner_bearing = def.product_types.iter().any(|t| Some(*t) == test_owner);
     if def.tuple_layout
-        || def.noncopy
+        || def.noncopy != owner_bearing
         || def.product_types.is_empty()
-        || def.product_types.iter().any(|t| *t != ScalarType::U64)
+        || def
+            .product_types
+            .iter()
+            .any(|t| *t != ScalarType::U64 && Some(*t) != test_owner)
     {
         return fail(
             span,
-            "typed reserve source slice requires named Copy u64 fields",
+            "typed reserve source slice requires named u64 fields or exact authorized TestOp fields",
         );
     }
     let fields = def
         .product_types
         .iter()
         .enumerate()
-        .map(|(i, _)| FieldLayout {
+        .map(|(i, ty)| FieldLayout {
             offset: product_lane_offset(def, i) as usize,
             width: 1,
             alignment: 1,
-            kind: FieldKind::CopyWords,
+            kind: if Some(*ty) == test_owner {
+                FieldKind::Owner(1)
+            } else {
+                FieldKind::CopyWords
+            },
         })
         .collect();
     Ok(HostLayout {
@@ -130,7 +144,15 @@ pub(super) fn lower<'src>(
     span: Span,
     profile: BuildProfile,
 ) -> CResult<TypedStorageTestArtifact> {
-    let enums = collect_nominal_layouts(module)?;
+    lower_with_owner(module, span, profile, false)
+}
+pub(super) fn lower_with_owner<'src>(
+    module: &crate::Module<'src>,
+    span: Span,
+    profile: BuildProfile,
+    allow_test_owner: bool,
+) -> CResult<TypedStorageTestArtifact> {
+    let mut enums = collect_nominal_layouts(module)?;
     let hosts: Vec<_> = module
         .items
         .iter()
@@ -154,6 +176,70 @@ pub(super) fn lower<'src>(
             "typed storage test backend requires ordinary synchronous source without optimization assertions",
         );
     }
+    let has_test_owner = hosts
+        .iter()
+        .any(|h| h.typed_storage.is_some_and(Role::test_owner));
+    if has_test_owner != allow_test_owner {
+        return fail(
+            span,
+            "typed test owner authority requires separate explicit mode",
+        );
+    }
+    let test_owner = if allow_test_owner {
+        let new = hosts
+            .iter()
+            .find(|h| h.typed_storage == Some(Role::OwnerNew))
+            .ok_or_else(|| Diagnostic {
+                phase: Phase::Type,
+                span,
+                message: "missing exact test owner acquisition role".into(),
+            })?;
+        let settle = hosts
+            .iter()
+            .find(|h| h.typed_storage == Some(Role::OwnerSettle))
+            .ok_or_else(|| Diagnostic {
+                phase: Phase::Type,
+                span,
+                message: "missing exact test owner settlement role".into(),
+            })?;
+        let n = host_signature(new, &enums)?;
+        let s = host_signature(settle, &enums)?;
+        let Some(id) = n.result.enum_id() else {
+            return fail(
+                new.name.span,
+                "test owner acquisition requires exact result variants",
+            );
+        };
+        let sum = &enums[id as usize];
+        let [("Ok", owner), ("Err", ScalarType::U64)] = sum.variants.as_slice() else {
+            return fail(new.name.span, "test owner acquisition result mismatch");
+        };
+        let owner = *owner;
+        let ScalarType::Resource(owner_id) = owner else {
+            return fail(
+                new.name.span,
+                "test owner role requires actual opaque resource",
+            );
+        };
+        // Provenance from byte-identical embedded role pair; verify concrete
+        // declared resource identity and both source signatures before marking.
+        if enums[owner_id as usize].name != "alloc::typed::test_owner::TestOp"
+            || !sum.noncopy
+            || n.parameters != [ScalarType::U64]
+            || s.parameters != [owner]
+            || s.result != ScalarType::U64
+            || !new.concrete_arguments.is_empty()
+            || !settle.concrete_arguments.is_empty()
+        {
+            return fail(
+                new.name.span,
+                "invalid exact actual test owner host role pair",
+            );
+        }
+        Some(owner)
+    } else {
+        None
+    };
     let open = hosts
         .iter()
         .find(|h| h.typed_storage == Some(Role::Open))
@@ -230,7 +316,11 @@ pub(super) fn lower<'src>(
             );
         }
         slot_template.get_or_insert(origin);
-        let layout = copy_layout(ty, &enums, h.name.span)?;
+        let layout = source_layout(ty, &enums, test_owner, h.name.span)?;
+        let owner_bearing = layout
+            .fields
+            .iter()
+            .any(|f| matches!(f.kind, FieldKind::Owner(1)));
         if layouts.len() >= 256 {
             return fail(h.name.span, "typed storage layout registry bound");
         }
@@ -269,6 +359,7 @@ pub(super) fn lower<'src>(
             outstate,
             layout: layout_index,
             full,
+            owner_bearing,
         });
     }
     if reservations.is_empty() {
@@ -277,15 +368,30 @@ pub(super) fn lower<'src>(
             "typed storage test backend requires actual reserve specialization",
         );
     }
+    if let Some(owner) = test_owner {
+        let mut roots = vec![owner];
+        for r in &reservations {
+            if r.owner_bearing {
+                roots.push(r.slot);
+                if let Some(outstate) = r.outstate {
+                    roots.push(outstate);
+                }
+            }
+        }
+        derive_task_roots(&mut enums, &roots, span)?;
+    }
     let mut sigs = HashMap::new();
     let mut types = TypeSection::new();
     let mut imports = wasm_encoder::ImportSection::new();
     let mut flow_roles = HashMap::new();
-    let mut physical: HashMap<&'static str, (u32, Vec<ValType>, Vec<ValType>)> = HashMap::new();
+    let mut physical: HashMap<(&'static str, &'static str), (u32, Vec<ValType>, Vec<ValType>)> =
+        HashMap::new();
     for h in hosts {
         let role = h.typed_storage.expect("validated host role");
         let mut sig = host_signature(h, &enums)?;
         let primitive = match role {
+            Role::OwnerNew => "owner_new",
+            Role::OwnerSettle => "owner_settle",
             Role::Open => {
                 if sig.parameters != [ScalarType::U64]
                     || sig.result != memory
@@ -345,7 +451,13 @@ pub(super) fn lower<'src>(
                 }
                 "commit"
             }
-            Role::InitField | Role::RollbackField | Role::ReadField | Role::TakeField => {
+            Role::InitField
+            | Role::RollbackField
+            | Role::ReadField
+            | Role::TakeField
+            | Role::InitOwnerField
+            | Role::TakeOwnerField
+            | Role::RollbackOwnerField => {
                 let (_, ty) = nominal_argument(h, &enums)?;
                 let Some(r) = reservations.iter().find(|r| r.ty == ty) else {
                     return fail(
@@ -353,21 +465,33 @@ pub(super) fn lower<'src>(
                         "field operation requires corresponding exact reserved type",
                     );
                 };
+                let value = if role.test_owner() {
+                    test_owner.ok_or_else(|| Diagnostic {
+                        phase: Phase::Type,
+                        span: h.name.span,
+                        message: "owner field requires explicit test authority".into(),
+                    })?
+                } else {
+                    ScalarType::U64
+                };
                 sig.typed_field = Some(TypedFieldOperand {
                     owner: ty,
+                    value,
                     layout: r.layout,
                     parameter: role.selector().unwrap(),
                     retain_slot: role == Role::ReadField,
                 });
-                if role == Role::InitField {
-                    if sig.parameters != [r.slot, ScalarType::U64, ScalarType::U64]
-                        || sig.result != r.slot
-                    {
+                if matches!(role, Role::InitField | Role::InitOwnerField) {
+                    if sig.parameters != [r.slot, ScalarType::U64, value] || sig.result != r.slot {
                         return fail(h.name.span, "invalid exact typed init signature");
                     }
-                    "init_word"
+                    if role == Role::InitOwnerField {
+                        "init_owner"
+                    } else {
+                        "init_word"
+                    }
                 } else {
-                    let slot = if role == Role::RollbackField {
+                    let slot = if matches!(role, Role::RollbackField | Role::RollbackOwnerField) {
                         r.slot
                     } else {
                         r.outstate.ok_or_else(|| Diagnostic {
@@ -385,7 +509,7 @@ pub(super) fn lower<'src>(
                     let product = &enums[id as usize];
                     if sig.parameters != [slot, ScalarType::U64]
                         || !product.tuple_layout
-                        || product.product_types != [slot, ScalarType::U64]
+                        || product.product_types != [slot, value]
                     {
                         return fail(h.name.span, "invalid exact typed field result signature");
                     }
@@ -393,6 +517,8 @@ pub(super) fn lower<'src>(
                         Role::RollbackField => "rollback_word",
                         Role::ReadField => "read_word",
                         Role::TakeField => "take_word",
+                        Role::TakeOwnerField => "take_owner",
+                        Role::RollbackOwnerField => "rollback_owner",
                         _ => unreachable!("checked extraction role"),
                     }
                 }
@@ -428,7 +554,12 @@ pub(super) fn lower<'src>(
         } else {
             sig.abi_results()
         };
-        let index = if let Some((index, p, r)) = physical.get(primitive) {
+        let abi = if matches!(role, Role::OwnerNew | Role::OwnerSettle) {
+            "natk.typed_storage.test_owner.v1"
+        } else {
+            "natk.typed_storage.v1"
+        };
+        let index = if let Some((index, p, r)) = physical.get(&(abi, primitive)) {
             if p != &params || r != &results {
                 return fail(
                     h.name.span,
@@ -439,12 +570,8 @@ pub(super) fn lower<'src>(
         } else {
             let index = physical.len() as u32;
             types.ty().function(params.clone(), results.clone());
-            imports.import(
-                "natk.typed_storage.v1",
-                primitive,
-                wasm_encoder::EntityType::Function(index),
-            );
-            physical.insert(primitive, (index, params, results));
+            imports.import(abi, primitive, wasm_encoder::EntityType::Function(index));
+            physical.insert((abi, primitive), (index, params, results));
             index
         };
         sig.index = index;
@@ -534,7 +661,7 @@ pub(super) fn lower<'src>(
     let authority = TestAuthority {
         words: 0,
         capabilities: 1,
-        owner_capacity: None,
+        owner_capacity: if allow_test_owner { Some(2) } else { None },
         layouts: layouts.clone(),
     };
     super::host_typed_storage_abi::verify(&wasm, &authority).map_err(|e| Diagnostic {
@@ -550,5 +677,14 @@ pub(super) fn compile_typed_storage_test(
 ) -> Result<TypedStorageTestArtifact, Vec<Diagnostic>> {
     crate::modules::with_linked(source, crate::STANDARD_MODULES, |module| {
         lower(module, (0..source.len()).into(), profile).map_err(|e| vec![e])
+    })
+}
+
+pub(super) fn compile_typed_storage_owner_test(
+    source: &str,
+    profile: BuildProfile,
+) -> Result<TypedStorageTestArtifact, Vec<Diagnostic>> {
+    crate::modules::with_linked(source, crate::STANDARD_MODULES, |module| {
+        lower_with_owner(module, (0..source.len()).into(), profile, true).map_err(|e| vec![e])
     })
 }

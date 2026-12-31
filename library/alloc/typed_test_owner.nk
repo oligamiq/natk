@@ -1,0 +1,16 @@
+// Private test-only actual ParkedOp authority, not ordinary CoDrive API.
+// This precise embedded module is admitted only in explicit owner-test mode.
+use alloc::typed::InitSlot;
+use alloc::typed::Outstate;
+pub resource TestOp;
+pub enum OwnerResult{Ok(TestOp),Err(u64)}
+#[host(typed_test_owner_new)]
+pub extern fn owner_new(value:u64)->OwnerResult;
+#[host(typed_test_owner_settle)]
+pub extern fn owner_settle(owner:TestOp)->u64;
+#[host(typed_init_owner)]
+pub extern fn init_owner_field<T>(slot:InitSlot<T>,field:FieldSelector<T>,value:TestOp)->InitSlot<T>;
+#[host(typed_take_owner)]
+pub extern fn take_owner_field<T>(slot:Outstate<T>,field:FieldSelector<T>)->(Outstate<T>,TestOp);
+#[host(typed_rollback_owner)]
+pub extern fn rollback_owner_field<T>(slot:InitSlot<T>,field:FieldSelector<T>)->(InitSlot<T>,TestOp);

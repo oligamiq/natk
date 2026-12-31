@@ -9,6 +9,7 @@ pub struct SourceModule<'src> {
     pub source: &'src str,
 }
 const TYPED_STORAGE_SOURCE: &str = include_str!("../../library/alloc/typed.nk");
+const TYPED_TEST_OWNER_SOURCE: &str = include_str!("../../library/alloc/typed_test_owner.nk");
 pub const STANDARD_MODULES: &[SourceModule<'static>] = &[
     SourceModule {
         path: "std::task::test",
@@ -133,6 +134,10 @@ pub const STANDARD_MODULES: &[SourceModule<'static>] = &[
     SourceModule {
         path: "alloc::typed",
         source: TYPED_STORAGE_SOURCE,
+    },
+    SourceModule {
+        path: "alloc::typed::test_owner",
+        source: TYPED_TEST_OWNER_SOURCE,
     },
 ];
 fn error(span: Span, message: impl Into<String>) -> Vec<Diagnostic> {
@@ -542,6 +547,36 @@ pub(crate) fn with_linked_root<'src, R>(
                                     }
                                     "typed_domain_close" => {
                                         Some(crate::ast::TypedStorageHost::Close)
+                                    }
+                                    _ => None,
+                                }
+                            }
+                            _ => None,
+                        }
+                    } else if idx != 0
+                        && resolver.path == "alloc::typed::test_owner"
+                        && registry[idx - 1].source == TYPED_TEST_OWNER_SOURCE
+                    {
+                        match h.attributes.as_slice() {
+                            [attr]
+                                if attr.value.name.value == "host"
+                                    && attr.value.arguments.len() == 1 =>
+                            {
+                                match attr.value.arguments[0].value {
+                                    "typed_test_owner_new" => {
+                                        Some(crate::ast::TypedStorageHost::OwnerNew)
+                                    }
+                                    "typed_test_owner_settle" => {
+                                        Some(crate::ast::TypedStorageHost::OwnerSettle)
+                                    }
+                                    "typed_init_owner" => {
+                                        Some(crate::ast::TypedStorageHost::InitOwnerField)
+                                    }
+                                    "typed_take_owner" => {
+                                        Some(crate::ast::TypedStorageHost::TakeOwnerField)
+                                    }
+                                    "typed_rollback_owner" => {
+                                        Some(crate::ast::TypedStorageHost::RollbackOwnerField)
                                     }
                                     _ => None,
                                 }

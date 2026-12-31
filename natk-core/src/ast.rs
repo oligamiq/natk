@@ -61,11 +61,32 @@ pub(crate) enum TypedStorageHost {
     ReadField,
     TakeField,
     ReleaseOutstate,
+    OwnerNew,
+    OwnerSettle,
+    InitOwnerField,
+    TakeOwnerField,
+    RollbackOwnerField,
 }
 impl TypedStorageHost {
+    pub(crate) fn test_owner(self) -> bool {
+        matches!(
+            self,
+            Self::OwnerNew
+                | Self::OwnerSettle
+                | Self::InitOwnerField
+                | Self::TakeOwnerField
+                | Self::RollbackOwnerField
+        )
+    }
     pub(crate) fn selector(self) -> Option<usize> {
         match self {
-            Self::InitField | Self::RollbackField | Self::ReadField | Self::TakeField => Some(1),
+            Self::InitField
+            | Self::RollbackField
+            | Self::ReadField
+            | Self::TakeField
+            | Self::InitOwnerField
+            | Self::TakeOwnerField
+            | Self::RollbackOwnerField => Some(1),
             _ => None,
         }
     }

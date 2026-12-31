@@ -728,6 +728,7 @@ struct ReceiverSignature {
 #[derive(Debug, Clone)]
 struct TypedFieldOperand {
     owner: ScalarType,
+    value: ScalarType,
     layout: u64,
     parameter: usize,
     // Only the exact nonconsuming typed read returns the original owner
@@ -2495,7 +2496,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
                             return fail(arg.span, "typed field operation requires a compile-time .field selector");
                         };
                         let selected = self.resolve_product_field(field.owner, selector, "unknown typed storage field")?;
-                        require_type(selector.span, selected.value, ScalarType::U64)?;
+                        require_type(selector.span, selected.value, field.value)?;
                         self.push(I::I64Const(field.layout as i64));
                         self.push(I::I64Const(selected.ordinal as i64));
                         continue;
