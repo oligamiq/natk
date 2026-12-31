@@ -84,3 +84,93 @@ build warns the module is not yet used by any guest adapter, an
 intentional visible limitation at this private backend milestone.
 Stage4A1 bounded host gate complete; Stage4A language/ABI/Native
 gates OPEN. No new user-visible syntax, no push.
+
+## Stage4A2 — actual raw Wasm boundary, test-only explicit authority
+
+Exact parent f93139cd1969d23fe9aa5868692558bba3f45630.
+Adds `runtime/core-wasm/typed_storage_abi.rs` and its independent tests.
+The module is compiled only for native POSIX tests; the ordinary
+Artifact loader/runtime has no new import admission and explicitly
+rejects this test ABI. No language syntax or Native compiler feature
+is claimed by A2. Portable production entropy/authorization and
+compiler-derived layout metadata will need their own verified gate.
+
+Actual Core Wasm import authorities are separate and versioned:
+`natk.typed_storage.v1` (domain_open, reserve, init_word, init_owner,
+commit, read_word, take_word, take_owner, rollback_word,
+rollback_owner, release_empty, domain_close) and explicitly authorized
+`natk.typed_storage.test_owner.v1` (owner_new, owner_settle).
+The latter is test-only, uses real `Driver`/`ParkedOp`, does not
+mix or expose unrelated CoDrive operations. Without its explicit
+authorization, verifier and linker both exclude owner-field and test
+owner imports; supplying unused authority also rejects. Host authorization
+contains concrete layout descriptors, word/capability/worker budgets;
+each layout ordinal maps to an actual registered distinct layout ID,
+each field ordinal to the exact registered descriptor. A2 only admits
+single-word Copy fields and actual test role1 owner fields; no arbitrary
+guest physical offset or guest-provided layout registration. Wider/zero
+payload/other owner roles remain unadmitted. Full validator admits only
+Wasm1+multi-value, exact duplicate-free integer function imports,
+single locally-defined _start()->i64 export, no guest memory/table/
+global/data/element/start/tag. Test artifact and fuel bounded.
+
+Actual external guest tokens are not deterministic private storage IDs:
+bounded per-execution pool of random nonzero distinct 64-bit bearer
+tokens from host OS /dev/urandom, generated and table-preallocated before
+guest execution, never reused in that instance (max4096). No claim of
+absolute guess resistance or cryptographic holder identity; membership
+in the exact executing state's live typed token table establishes
+authority, wrong instance/kind/phase/layout/domain/expired tokens reject.
+On successful move rotate slot and memory token, revoke old actual owner
+capability on store, issue fresh owner capability on extract; preserve
+original live capability and exact ParkedOp on backend refused init.
+Reserve refusal and busy close return same M token/identity, zero slot
+on refusal. Exhausted issuer before action traps with state unchanged;
+distinct from ordinary recoverable word-capacity refusal and not
+reported as successful cleanup. Exit requires storage fully drained,
+no live capabilities, and actual workers_started=resumes=settled.
+
+Actual TDD RED PID2286798 exit101 absent raw adapter. First actual
+GREEN PID2316921 exit0 5/5. Extended PID2360258 exit0 8/8:
+actual two independent Wasm allocations, result1122 with exact2/2/2
+workers/resumes/settled; exact reserve-refusal preserved M and held
+input, rollback3 and retry, busy close; raw negative diagnostic
+causality, wrong domain/type/layout/ordinal/phase/expired/replayed
+owner, incomplete commit, uninitialized read, duplicate init,
+unsettled exit. Copy-only raw authority yields42 and zero workers,
+capability exhaustion preflight preserves real owner and slot before
+fatal gate, actual third worker refused. Independent review found
+unused owner-field imports accepted without explicit owner authority
+(though descriptor check prevented their use). New actual RED
+PID2370451 exit101, fixed both verifier and linker, final GREEN
+PID2371513 exit0 8/8. Actual raw foreign-instance token rejected.
+Independent review confirmed no successful owner-loss/duplication
+path and preserved exact transaction checks.
+
+Independent `wasm-tools parse` of exact fixture WAT and
+`wasm-tools validate --features=wasm1,multi-value` PID2372002:
+success1054B SHA256
+1bbf23d573017544fd22c4d7ffaf72a05a0969cfa4fa7337f10f74d1860813b1;
+refusal1041B SHA256
+57eb21c70717f22edc10251ba853d149d143a11a4f36872de29bfece21be3456.
+Actual external artifacts executed through separately validated
+test adapter, success1122 allocations2/releases2/commits2,
+refusal1122 allocations2/releases2/commits0/rollback3, both actual
+workers/resumes/settled2/2/2 and no live capability. These are raw
+fixture Wasm, not Natk source compiler output.
+
+Final gate PID2372814 exit0 52.68s: full library98/98 (+1 explicit
+external artifact ignored in ordinary run then independently run
+twice), old owner_product18/storage5/source_read5, exact prior
+Stage3G Native stock source-read parity1; total129 passed.
+Rebundled Native source unchanged SHA256
+5bfa00e1b4576cc816dbcd3babd33138ea31211793c4fdab749fb5207c956359,
+exact cmp to Stage3G verified 3gen; no new selfhost claim.
+Receipts `/mnt/xubuntu-extra/natk-list-stage4a2-typed-abi-evidence/`:
+red.log, first-green.log, extended-green.log, owner-import-red.log,
+final-green.log, regression-lib.log, external-{success,refusal}.log,
+success/refusal.wat/.wasm, regression-integration.log,
+stock-source-read.log, compiler.nkb.
+Stage4A2 bounded test-only raw ABI gate complete; actual Rust source
+checker/emission and Native parity remain OPEN. No production default
+import expansion or public push.
