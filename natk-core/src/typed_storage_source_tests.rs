@@ -452,3 +452,321 @@ fn field_selector_kind_has_no_ordinary_value_or_untrusted_host_authority() {
     );
     assert!(compile_typed_storage_test(&forged, BuildProfile::Release).is_err());
 }
+
+const COPY_COMMIT: &str = r#"
+use alloc::typed::Memory;
+use alloc::typed::ReserveResult;
+use alloc::typed::Closing;
+use alloc::typed::open;
+use alloc::typed::reserve;
+use alloc::typed::init_field;
+use alloc::typed::commit;
+use alloc::typed::read_field;
+use alloc::typed::take_field;
+use alloc::typed::release_outstate;
+use alloc::typed::close;
+struct Cell{left:u64,right:u64}
+fn finish(m:Memory)->u64 {match close(m){Closing::Closed=>{return 0;},Closing::Busy(m)=>{return finish(m);},}}
+fn main()->u64 {
+ let m0=open(2);let (m1,r)=reserve<Cell>(m0);
+ match r{ReserveResult::Err(e)=>{return finish(m1)+1000+e;},ReserveResult::Ok(s0)=>{
+  let s1=init_field<Cell>(s0,.left,17);
+  let s2=init_field<Cell>(s1,.right,25);
+  let out=commit<Cell>(s2);
+  let (out1,v)=read_field<Cell>(out,.left);
+  let (out2,x)=take_field<Cell>(out1,.left);
+  let (out3,y)=take_field<Cell>(out2,.right);
+  let m2=release_outstate<Cell>(m1,out3);
+  return finish(m2)+v+x+y;
+ },}
+}
+"#;
+#[test]
+fn actual_copy_commit_read_take_preserves_one_owner_and_drains() {
+    for profile in [BuildProfile::Debug, BuildProfile::Release] {
+        let a = compile_typed_storage_test(COPY_COMMIT, profile)
+            .expect("actual full typed storage source");
+        let r = execute_test(
+            &a.wasm,
+            100_000,
+            &TestAuthority {
+                words: 2,
+                capabilities: 64,
+                owner_capacity: None,
+                layouts: a.layouts,
+            },
+        )
+        .unwrap();
+        assert_eq!(r.value, 59);
+        assert_eq!(
+            (
+                r.storage.allocations,
+                r.storage.releases,
+                r.storage.field_writes,
+                r.storage.commits,
+                r.storage.copy_reads,
+                r.storage.field_takes,
+                r.storage.rollback_takes,
+                r.storage.reserved_words
+            ),
+            (1, 1, 2, 1, 1, 2, 0, 0)
+        );
+        assert_eq!(r.live_capabilities, 0);
+    }
+}
+
+#[test]
+fn no_read_of_even_untaken_field_after_slot_becomes_residual() {
+    let source = COPY_COMMIT
+        .replace(
+            "let (out1,v)=read_field<Cell>(out,.left);",
+            "let (out1,x)=take_field<Cell>(out,.left);",
+        )
+        .replace(
+            "let (out2,x)=take_field<Cell>(out1,.left);",
+            "let (out2,v)=read_field<Cell>(out1,.right);",
+        );
+    assert_ne!(source, COPY_COMMIT);
+    let taken = source.replace(
+        "read_field<Cell>(out1,.right)",
+        "read_field<Cell>(out1,.left)",
+    );
+    assert_ne!(taken, source);
+    // The actual A1 backend rejects all residual reads even if the selected
+    // right field still has a live bit. The source checker must reject first.
+    for source in [&source, &taken] {
+        match compile_typed_storage_test(source, BuildProfile::Release) {
+            Err(diags) => assert!(
+                diags
+                    .iter()
+                    .any(|d| d.message.contains("read requires fully live")),
+                "{diags:?}"
+            ),
+            Ok(a) => {
+                let result = execute_test(
+                    &a.wasm,
+                    100_000,
+                    &TestAuthority {
+                        words: 2,
+                        capabilities: 64,
+                        owner_capacity: None,
+                        layouts: a.layouts,
+                    },
+                );
+                assert!(result.is_err(), "backend admitted residual read");
+                panic!("compiler admitted residual read that traps at actual backend");
+            }
+        }
+    }
+}
+#[test]
+fn copy_commit_phase_and_mask_fail_closed() {
+    let cases=[
+        (COPY_COMMIT.replace("let s2=init_field<Cell>(s1,.right,25);","let s2=s1;"),"complete initialized-field mask"),
+        (COPY_COMMIT.replace("take_field<Cell>(out2,.right)","take_field<Cell>(out2,.left)"),"take requires initialized field"),
+        (COPY_COMMIT.replace("take_field<Cell>(out1,.left)","take_field<Cell>(out,.left)"),"already moved"),
+        (COPY_COMMIT.replace("let (out3,y)=take_field<Cell>(out2,.right);","let out3=out2;let y:u64=0;"),"empty initialized-field mask"),
+        (COPY_COMMIT.replace("let out=commit<Cell>(s2);","let out=s2;"),"matching slot phase"),
+        (COPY_COMMIT.replace("let (out1,v)=read_field<Cell>(out,.left);","let again=commit<Cell>(out);let (out1,v)=read_field<Cell>(again,.left);"),"actual acquired InitSlot proof"),
+        (COPY_COMMIT.replace("read_field<Cell>(out,.left)","read_field<Cell>(out,0)"),"compile-time .field selector"),
+        (COPY_COMMIT.replace("let (out2,x)=take_field<Cell>(out1,.left);","let (out2,x)=rollback_field<Cell>(out1,.left);").replace("use alloc::typed::commit;","use alloc::typed::commit;use alloc::typed::rollback_field;"),"matching slot phase"),
+        (COPY_COMMIT.replace("let (out3,y)=take_field<Cell>(out2,.right);","let escaped=hide(out2);let (out3,y)=take_field<Cell>(escaped,.right);").replace("fn main()","use alloc::typed::Outstate;fn hide(s:Outstate<Cell>)->Outstate<Cell>{return s;}fn main()"),"cannot cross an ordinary function boundary"),
+    ];
+    for (source, reason) in cases {
+        assert_ne!(source, COPY_COMMIT);
+        rejects_source_with(&source, reason);
+    }
+}
+
+const MIXED_COMMIT_ROLLBACK: &str = r#"
+use alloc::typed::Memory;
+use alloc::typed::ReserveResult;
+use alloc::typed::Closing;
+use alloc::typed::open;
+use alloc::typed::reserve;
+use alloc::typed::init_field;
+use alloc::typed::commit;
+use alloc::typed::read_field;
+use alloc::typed::take_field;
+use alloc::typed::rollback_field;
+use alloc::typed::release_empty;
+use alloc::typed::release_outstate;
+use alloc::typed::close;
+struct Cell{left:u64,right:u64}
+fn finish(m:Memory)->u64 {match close(m){Closing::Closed=>{return 0;},Closing::Busy(m)=>{return finish(m);},}}
+fn main()->u64 {
+ let m0=open(4);let (m1,r)=reserve<Cell>(m0);
+ match r{ReserveResult::Err(e)=>{return finish(m1)+1000+e;},ReserveResult::Ok(first)=>{
+  let f1=init_field<Cell>(first,.left,17);
+  let (m2,r2)=reserve<Cell>(m1);
+  match r2 {
+   ReserveResult::Err(e)=>{
+    let (f2,old)=rollback_field<Cell>(f1,.left);
+    let m3=release_empty<Cell>(m2,f2);
+    let (m4,r3)=reserve<Cell>(m3);
+    match r3 {
+      ReserveResult::Err(e)=>{return finish(m4)+2000+e;},
+      ReserveResult::Ok(s)=>{
+       let s1=init_field<Cell>(s,.left,17);
+       let s2=init_field<Cell>(s1,.right,25);
+       let o=commit<Cell>(s2);
+       let (o1,x)=take_field<Cell>(o,.left);
+       let (o2,y)=take_field<Cell>(o1,.right);
+       let m5=release_outstate<Cell>(m4,o2);
+       return finish(m5)+old+x+y;
+      },
+    }
+   },
+   ReserveResult::Ok(second)=>{
+    let s1=init_field<Cell>(second,.right,25);
+    let (s2,extra)=rollback_field<Cell>(s1,.right);
+    let m3=release_empty<Cell>(m2,s2);
+    let f2=init_field<Cell>(f1,.right,25);
+    let o=commit<Cell>(f2);
+    let (o1,v)=read_field<Cell>(o,.left);
+    let (o2,w)=read_field<Cell>(o1,.left);
+    let (o3,x)=take_field<Cell>(o2,.left);
+    let (o4,y)=take_field<Cell>(o3,.right);
+    let m4=release_outstate<Cell>(m3,o4);
+    return finish(m4)+v+w+x+y+extra;
+   },
+  }
+ },}
+}
+"#;
+fn exact_read_preserves_original_physical_owner(wasm: &[u8]) {
+    use wasmparser::{Operator, Parser, Payload, TypeRef, ValType};
+    let mut types = Vec::new();
+    let mut read = None;
+    let mut release = 0;
+    let mut index = 0;
+    let mut reads = 0;
+    for part in Parser::new(0).parse_all(wasm) {
+        match part.unwrap() {
+            Payload::TypeSection(section) => {
+                for ty in section.into_iter_err_on_gc_types() {
+                    types.push(ty.unwrap());
+                }
+            }
+            Payload::ImportSection(section) => {
+                for imp in section.into_imports() {
+                    let imp = imp.unwrap();
+                    assert_eq!(imp.module, "natk.typed_storage.v1");
+                    let TypeRef::Func(ty) = imp.ty else {
+                        panic!("nonfunction import")
+                    };
+                    if imp.name == "release_empty" {
+                        release += 1;
+                        assert_eq!(types[ty as usize].params(), [ValType::I64; 2]);
+                        assert_eq!(types[ty as usize].results(), [ValType::I64]);
+                    }
+                    if imp.name == "read_word" {
+                        assert!(read.replace(index).is_none());
+                        assert_eq!(types[ty as usize].params(), [ValType::I64; 3]);
+                        assert_eq!(types[ty as usize].results(), [ValType::I64]);
+                    }
+                    assert_ne!(imp.name, "release_outstate");
+                    index += 1;
+                }
+            }
+            Payload::CodeSectionEntry(body) => {
+                let mut ops = body.get_operators_reader().unwrap();
+                let mut history = Vec::new();
+                while !ops.eof() {
+                    let op = ops.read().unwrap();
+                    if let Operator::Call { function_index } = op {
+                        if Some(function_index) == read {
+                            let [
+                                Operator::LocalSet { local_index: set },
+                                Operator::LocalGet {
+                                    local_index: retained,
+                                },
+                                Operator::LocalGet {
+                                    local_index: passed,
+                                },
+                                Operator::I64Const { value: 0 },
+                                Operator::I64Const { value: 0 },
+                            ] = &history[history.len() - 5..]
+                            else {
+                                panic!(
+                                    "read must retain exact evaluated token and pass same token once"
+                                );
+                            };
+                            assert_eq!(set, retained);
+                            assert_eq!(set, passed);
+                            reads += 1;
+                        }
+                    }
+                    history.push(op);
+                }
+            }
+            Payload::MemorySection(_)
+            | Payload::GlobalSection(_)
+            | Payload::TableSection(_)
+            | Payload::DataSection(_) => panic!("no hidden memory in typed backing"),
+            _ => {}
+        }
+    }
+    assert!(read.is_some());
+    assert_eq!(
+        release, 1,
+        "both source release roles dedup one actual raw import"
+    );
+    assert_eq!(reads, 2);
+}
+#[test]
+fn real_two_slots_mixed_commit_rollback_refusal_retry_and_repeat_read() {
+    for profile in [BuildProfile::Debug, BuildProfile::Release] {
+        for (words, result, refusals, reads) in [(4, 101, 0, 2), (2, 59, 1, 0)] {
+            let source = MIXED_COMMIT_ROLLBACK.replace("open(4)", &format!("open({words})"));
+            let a = compile_typed_storage_test(&source, profile).unwrap();
+            exact_read_preserves_original_physical_owner(&a.wasm);
+            let r = execute_test(
+                &a.wasm,
+                250_000,
+                &TestAuthority {
+                    words,
+                    capabilities: 128,
+                    owner_capacity: None,
+                    layouts: a.layouts,
+                },
+            )
+            .unwrap();
+            assert_eq!(r.value, result);
+            assert_eq!(
+                (
+                    r.storage.allocations,
+                    r.storage.releases,
+                    r.storage.reserve_refusals,
+                    r.storage.field_writes,
+                    r.storage.commits,
+                    r.storage.copy_reads,
+                    r.storage.field_takes,
+                    r.storage.rollback_takes,
+                    r.storage.reserved_words
+                ),
+                (2, 2, refusals, 3, 1, reads, 2, 1, 0)
+            );
+            assert_eq!(r.live_capabilities, 0);
+            if let Ok(dir) = std::env::var("NATK_TYPED_STORAGE_A3B2_EVIDENCE") {
+                std::fs::write(
+                    std::path::Path::new(&dir).join(format!("copy-{profile:?}-{words}.wasm")),
+                    a.wasm,
+                )
+                .unwrap();
+                println!(
+                    "actual {profile:?} words{words} result{} allocations/releases={}/{} refusal={} write/commit/read/take/rollback={}/{}/{}/{}/{}",
+                    r.value,
+                    r.storage.allocations,
+                    r.storage.releases,
+                    r.storage.reserve_refusals,
+                    r.storage.field_writes,
+                    r.storage.commits,
+                    r.storage.copy_reads,
+                    r.storage.field_takes,
+                    r.storage.rollback_takes
+                );
+            }
+        }
+    }
+}

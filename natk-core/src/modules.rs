@@ -530,6 +530,16 @@ pub(crate) fn with_linked_root<'src, R>(
                                     "typed_rollback_word" => {
                                         Some(crate::ast::TypedStorageHost::RollbackField)
                                     }
+                                    "typed_commit" => Some(crate::ast::TypedStorageHost::Commit),
+                                    "typed_read_word" => {
+                                        Some(crate::ast::TypedStorageHost::ReadField)
+                                    }
+                                    "typed_take_word" => {
+                                        Some(crate::ast::TypedStorageHost::TakeField)
+                                    }
+                                    "typed_release_outstate" => {
+                                        Some(crate::ast::TypedStorageHost::ReleaseOutstate)
+                                    }
                                     "typed_domain_close" => {
                                         Some(crate::ast::TypedStorageHost::Close)
                                     }

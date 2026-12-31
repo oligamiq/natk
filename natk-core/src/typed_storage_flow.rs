@@ -4,6 +4,12 @@
 //! No dynamic mask lane or untyped guest proof is manufactured here.
 use super::*;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotPhase {
+    Init,
+    Live,
+    Residual,
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Fact {
     Plain,
@@ -12,6 +18,7 @@ enum Fact {
         layout: usize,
         acquired: usize,
         mask: u16,
+        phase: SlotPhase,
     },
     Reserved {
         layout: usize,
@@ -168,18 +175,24 @@ impl<'a, 'b> Check<'a, 'b> {
                     },
                 ]))
             }
-            Role::ReleaseEmpty => {
+            Role::ReleaseEmpty | Role::ReleaseOutstate => {
                 let [domain, slot] = args else {
                     return fail(span, "release requires domain and slot");
                 };
                 let value = self.expr(domain)?;
                 self.ordinary(value, domain.span)?;
+                let required = if role == Role::ReleaseEmpty {
+                    SlotPhase::Init
+                } else {
+                    SlotPhase::Residual
+                };
                 match self.expr(slot)? {
                     Fact::Slot {
                         layout: actual,
                         mask: 0,
+                        phase,
                         ..
-                    } if Some(actual) == layout => Ok(Fact::Plain),
+                    } if Some(actual) == layout && phase == required => Ok(Fact::Plain),
                     Fact::Slot { mask, .. } if mask != 0 => {
                         fail(slot.span, "release requires empty initialized-field mask")
                     }
@@ -189,16 +202,45 @@ impl<'a, 'b> Check<'a, 'b> {
                     ),
                 }
             }
-            Role::InitField | Role::RollbackField => {
+            Role::Commit => {
+                let [slot] = args else {
+                    return fail(span, "commit requires exact acquired InitSlot");
+                };
+                let Fact::Slot {
+                    layout: actual,
+                    acquired,
+                    mask,
+                    phase: SlotPhase::Init,
+                } = self.expr(slot)?
+                else {
+                    return fail(slot.span, "commit requires actual acquired InitSlot proof");
+                };
+                if Some(actual) != layout {
+                    return fail(slot.span, "commit requires exact concrete slot identity");
+                }
+                if mask != self.reservations[actual].full {
+                    return fail(slot.span, "commit requires complete initialized-field mask");
+                }
+                Ok(Fact::Slot {
+                    layout: actual,
+                    acquired,
+                    mask,
+                    phase: SlotPhase::Live,
+                })
+            }
+            Role::InitField | Role::RollbackField | Role::ReadField | Role::TakeField => {
                 let (slot, selector, value) = match (role, args) {
                     (Role::InitField, [slot, selector, value]) => (slot, selector, Some(value)),
-                    (Role::RollbackField, [slot, selector]) => (slot, selector, None),
+                    (Role::RollbackField | Role::ReadField | Role::TakeField, [slot, selector]) => {
+                        (slot, selector, None)
+                    }
                     _ => return fail(span, "typed field operation arity"),
                 };
                 let Fact::Slot {
                     layout: actual,
                     acquired,
                     mask,
+                    phase,
                 } = self.expr(slot)?
                 else {
                     return fail(
@@ -212,6 +254,22 @@ impl<'a, 'b> Check<'a, 'b> {
                         "typed field operation wrong concrete slot identity",
                     );
                 }
+                let valid_phase = match role {
+                    Role::InitField | Role::RollbackField => phase == SlotPhase::Init,
+                    Role::ReadField => phase == SlotPhase::Live,
+                    Role::TakeField => matches!(phase, SlotPhase::Live | SlotPhase::Residual),
+                    _ => false,
+                };
+                if !valid_phase {
+                    return fail(
+                        slot.span,
+                        if role == Role::ReadField && phase == SlotPhase::Residual {
+                            "typed slot read requires fully live committed state, not residual after take"
+                        } else {
+                            "typed field operation requires matching slot phase"
+                        },
+                    );
+                }
                 let bit = self.field(actual, selector)?;
                 if let Some(value) = value {
                     if mask & bit != 0 {
@@ -223,19 +281,36 @@ impl<'a, 'b> Check<'a, 'b> {
                         layout: actual,
                         acquired,
                         mask: mask | bit,
+                        phase,
                     })
                 } else {
                     if mask & bit == 0 {
                         return fail(
                             selector.span,
-                            "typed slot rollback requires initialized field",
+                            match role {
+                                Role::RollbackField => {
+                                    "typed slot rollback requires initialized field"
+                                }
+                                Role::ReadField => "typed slot read requires initialized field",
+                                Role::TakeField => "typed slot take requires initialized field",
+                                _ => unreachable!("checked extraction"),
+                            },
                         );
                     }
                     Ok(Fact::Tuple(vec![
                         Fact::Slot {
                             layout: actual,
                             acquired,
-                            mask: mask & !bit,
+                            mask: if role == Role::ReadField {
+                                mask
+                            } else {
+                                mask & !bit
+                            },
+                            phase: if role == Role::TakeField {
+                                SlotPhase::Residual
+                            } else {
+                                phase
+                            },
                         },
                         Fact::Plain,
                     ]))
@@ -411,6 +486,7 @@ impl<'a, 'b> Check<'a, 'b> {
                                 layout,
                                 acquired,
                                 mask: 0,
+                                phase: SlotPhase::Init,
                             },
                             "Err" => Fact::Plain,
                             _ => {

@@ -57,11 +57,15 @@ pub(crate) enum TypedStorageHost {
     Close,
     InitField,
     RollbackField,
+    Commit,
+    ReadField,
+    TakeField,
+    ReleaseOutstate,
 }
 impl TypedStorageHost {
     pub(crate) fn selector(self) -> Option<usize> {
         match self {
-            Self::InitField | Self::RollbackField => Some(1),
+            Self::InitField | Self::RollbackField | Self::ReadField | Self::TakeField => Some(1),
             _ => None,
         }
     }

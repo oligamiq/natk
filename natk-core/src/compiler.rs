@@ -730,6 +730,9 @@ struct TypedFieldOperand {
     owner: ScalarType,
     layout: u64,
     parameter: usize,
+    // Only the exact nonconsuming typed read returns the original owner
+    // lane alongside its actual host-produced Copy value.
+    retain_slot: bool,
 }
 #[derive(Debug, Clone)]
 struct Signature {
@@ -2527,6 +2530,15 @@ impl<'src, 'sig> Body<'src, 'sig> {
                         returned.push(owner);
                     } else {
                         self.expr(arg, Some(*arg_ty))?;
+                        if index == 0 && sig.typed_field.as_ref().is_some_and(|f| f.retain_slot) {
+                            // One evaluated source owner is consumed. Preserve its
+                            // exact token as the first result lane across the
+                            // nonconsuming read import, not a second logical owner.
+                            let original = self.fresh_local(*arg_ty);
+                            self.store(original, *arg_ty);
+                            self.load(original, *arg_ty);
+                            self.load(original, *arg_ty);
+                        }
                         if self.noncopy(*arg_ty) {
                             self.active_owned_args += 1;
                             if self.must_settle(*arg_ty) {

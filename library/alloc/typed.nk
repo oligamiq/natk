@@ -21,3 +21,12 @@ pub extern fn close(memory:Memory)->Closing;
 pub extern fn init_field<T>(slot:InitSlot<T>,field:FieldSelector<T>,value:u64)->InitSlot<T>;
 #[host(typed_rollback_word)]
 pub extern fn rollback_field<T>(slot:InitSlot<T>,field:FieldSelector<T>)->(InitSlot<T>,u64);
+
+#[host(typed_commit)]
+pub extern fn commit<T>(slot:InitSlot<T>)->Outstate<T>;
+#[host(typed_read_word)]
+pub extern fn read_field<T>(slot:Outstate<T>,field:FieldSelector<T>)->(Outstate<T>,u64);
+#[host(typed_take_word)]
+pub extern fn take_field<T>(slot:Outstate<T>,field:FieldSelector<T>)->(Outstate<T>,u64);
+#[host(typed_release_outstate)]
+pub extern fn release_outstate<T>(memory:Memory,slot:Outstate<T>)->Memory;

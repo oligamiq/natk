@@ -366,3 +366,91 @@ stock-source-read.log, tooling.log, artifacts.log, compiler.nkb,
 init-rollback-{Debug,Release}.wasm. Only A3b1 init/rollback bounded
 Copy gate complete. A3b2 full commit/Outstate read/take/empty release,
 then actual nonCopy field source operations and Native parity remain.
+
+## Stage4A3b2 — full Copy commit/read/take/residual release
+
+Exact parent 873eb6bd0a2ea1279488e3b993d3f03a7566239e.
+Adds exact private embedded `commit<T>(InitSlot<T>)->Outstate<T>`,
+`read_field<T>(Outstate<T>,FieldSelector<T>)->(Outstate<T>,u64)`,
+`take_field<T>(Outstate<T>,FieldSelector<T>)->(Outstate<T>,u64)`,
+and `release_outstate<T>(Memory,Outstate<T>)->Memory`.
+Actual concrete resource origin and T argument validated for both
+phases, never inferred from one-lane Wasm representation. Full mask
+derived from finalized registered product field count. Distinguish
+Init, fully Live, and Residual states in local proof: commit Init
+requires exact full mask; read only Live, initialized field; take
+Live/Residual requires live bit and clears it, transitions to Residual;
+rollback only Init; release matches phase and exact empty mask.
+Outstate type is an opaque owner; phase proof is separate from
+its physical token. Static cross-domain brands later, raw host
+already checks exact domain. Return/ordinary partial escape rejects.
+
+Actual source read consumes one logical source owner once and returns
+the original token plus actual read value. Body saves the evaluated
+one-lane token in a fresh compiler temporary, keeps that token as
+first result lane and passes same token to raw nonconsuming reader
+with exact layout/field ordinals, which returns the actual u64 only.
+No second logical owner or fake second host result; old binding is
+moved, raw host token remains same on read. Actual artifact inspection
+checks LocalSet and two LocalGet of same local before the two exact
+metadata operands and raw call, raw signature (i64,i64,i64)->i64.
+Both logical empty release roles map to one physical raw release_empty
+import, dedup by actual primitive and signature. Take/commit/rollback
+rotate actual raw capabilities, read does not; A2 rejects stale raw
+tokens, ordinary owner check and local proof reject source reuse.
+No public Artifact or ordinary host import admission, no new syntax.
+
+Actual baseline RED PID2406566 exit101 unknown imported commit;
+first actual GREEN PID2407621 exit0 12/12, full source result59,
+actual one allocation/release, two writes, one commit/read, two
+takes, zero rollback. Independent reviewer confirmed owner lane and
+physical import proof; found concrete mismatch static Outstate bit
+check admitted read of remaining right field after taking left,
+but A1 raw read permits only Live. Causal RED PID2408685 exit101
+13/14, that accepted source actually trapped at raw backend. Fixed
+explicit Init/Live/Residual rather than weakening backend; actual
+extended GREEN PID2409474 exit0 15/15. Full-mask commit, double take,
+stale post-read source owner, nonempty release, wrong phase,
+duplicate commit, raw selector, rollback-after-commit, ordinary
+Outstate escape, and residual read negative diagnostics. Also
+same-field residual read included in final exact gate. Prior init/
+rollback/mask/privacy/short-circuit/dead-remainder negatives retained.
+
+Actual mixed source two simultaneous independent allocations,
+initializes and rolls back second slot, releases both Init and
+Outstate through same dedup raw import, repeated read of same live
+field (exact original token each), full commit/take. In budget4
+Debug and Release actual result101, allocations/releases2/2,
+refusals0, writes3, commit1, reads2, takes2, rollback1. Budget2
+first slot already partially initialized, second reserve refused,
+first actual value rolled back and released, retry succeeds and is
+fully committed/taken/released. Both profiles output59,
+allocations/releases2/2, refusals1, writes3, commit1, reads0,
+takes2, rollback1. Both no reserved words or live capabilities.
+Actual physical read witness and dedup release checked on each
+artifact, including refused run's validated other branch; only
+executed reads are counted in runtime counters. Actual source
+Wasm independently validated PID2410269, each 1,217B:
+budget2 SHA256 cc3ca210537d6c8aefbf99f6172766854dfab4d164111ea3a48f2053edb6a586;
+budget4 SHA256 48d6c235e4c1d4ee907a1cba0aa727672f77c0e5e70e7c03aca5c7e089b4d8ca.
+Profile equality on these bounded fixtures only.
+Evidence `/mnt/xubuntu-extra/natk-list-stage4a3b2-copy-commit-evidence/`.
+
+Final exact gate PID2410493 exit0 89.12s
+`A3B2_ACTUAL_COPY_COMMIT_GREEN`: 204 scoped Core/unit/integration,
+actual prior Native source-read1, actual external Wasmtime p1/p2/p3
+3, tooling analysis25/formatter20/protocol8 =53, total261 passed.
+A2 raw external fixture ignored by ordinary unit gate (its actual
+external runs previously proven), no duplicate claim. Actual four
+source artifact parent hashes independently validated again.
+Native source bundle exact previous verified Stage3G 27 units,
+1,280,539B SHA256
+5bfa00e1b4576cc816dbcd3babd33138ea31211793c4fdab749fb5207c956359,
+no new Native typed-storage support or fresh three generations
+claimed. Logs red.log, first-green.log, residual-red.log,
+extended-green.log, regression.log, stock-source-read.log,
+wasi-external.log, tooling.log, artifacts.log, compiler.nkb,
+copy-{Debug,Release}-{2,4}.wasm.
+A3b2 bounded Copy gate complete, nonCopy actual source owner
+operations and Native parity still open. No default production
+admission or public push.

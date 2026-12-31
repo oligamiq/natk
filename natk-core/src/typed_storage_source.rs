@@ -18,7 +18,9 @@ pub(super) struct TypedStorageTestArtifact {
 struct Reservation {
     ty: ScalarType,
     slot: ScalarType,
+    outstate: Option<ScalarType>,
     layout: u64,
+    full: u16,
 }
 fn nominal_argument<'src>(
     h: &crate::HostDecl<'src>,
@@ -215,7 +217,8 @@ pub(super) fn lower<'src>(
                 "typed reserve must return actual exact InitSlot<T> instance",
             );
         };
-        if !sum.noncopy
+        if origin != "alloc::typed::InitSlot"
+            || !sum.noncopy
             || slot_template.as_ref().is_some_and(|old| old != &origin)
             || reservations
                 .iter()
@@ -232,11 +235,40 @@ pub(super) fn lower<'src>(
             return fail(h.name.span, "typed storage layout registry bound");
         }
         let layout_index = layouts.len() as u64;
+        let full = if layout.fields.len() == 16 {
+            u16::MAX
+        } else {
+            (1u16 << layout.fields.len()) - 1
+        };
+        let mut outstate = None;
+        for item in &module.items {
+            if let Item::Resource(r) = &item.value {
+                if r.generic_origin == Some("alloc::typed::Outstate")
+                    && r.concrete_arguments == [arg]
+                {
+                    let concrete = scalar(
+                        &Spanned {
+                            value: Type::Named(r.name.value),
+                            span: r.name.span,
+                        },
+                        &enums,
+                    )?;
+                    if !matches!(concrete, ScalarType::Resource(_))
+                        || concrete == slot
+                        || outstate.replace(concrete).is_some()
+                    {
+                        return fail(r.name.span, "invalid exact Outstate<T> identity");
+                    }
+                }
+            }
+        }
         layouts.push(layout);
         reservations.push(Reservation {
             ty,
             slot,
+            outstate,
             layout: layout_index,
+            full,
         });
     }
     if reservations.is_empty() {
@@ -249,7 +281,7 @@ pub(super) fn lower<'src>(
     let mut types = TypeSection::new();
     let mut imports = wasm_encoder::ImportSection::new();
     let mut flow_roles = HashMap::new();
-    let mut physical: HashMap<Role, (u32, Vec<ValType>, Vec<ValType>)> = HashMap::new();
+    let mut physical: HashMap<&'static str, (u32, Vec<ValType>, Vec<ValType>)> = HashMap::new();
     for h in hosts {
         let role = h.typed_storage.expect("validated host role");
         let mut sig = host_signature(h, &enums)?;
@@ -272,7 +304,7 @@ pub(super) fn lower<'src>(
                 sig.typed_layout = Some(r.layout);
                 "reserve"
             }
-            Role::ReleaseEmpty => {
+            Role::ReleaseEmpty | Role::ReleaseOutstate => {
                 let (_, ty) = nominal_argument(h, &enums)?;
                 let Some(r) = reservations.iter().find(|r| r.ty == ty) else {
                     return fail(
@@ -280,15 +312,40 @@ pub(super) fn lower<'src>(
                         "release requires exact corresponding reserve slot identity in bounded source",
                     );
                 };
-                if sig.parameters != [memory, r.slot] || sig.result != memory {
+                let slot = if role == Role::ReleaseEmpty {
+                    r.slot
+                } else {
+                    r.outstate.ok_or_else(|| Diagnostic {
+                        phase: Phase::Type,
+                        span: h.name.span,
+                        message: "release requires exact Outstate<T>".into(),
+                    })?
+                };
+                if sig.parameters != [memory, slot] || sig.result != memory {
                     return fail(
                         h.name.span,
-                        "release requires actual exact Memory and InitSlot<T> owners",
+                        "release requires actual exact Memory and matching phase owner",
                     );
                 }
                 "release_empty"
             }
-            Role::InitField | Role::RollbackField => {
+            Role::Commit => {
+                let (_, ty) = nominal_argument(h, &enums)?;
+                let Some(r) = reservations.iter().find(|r| r.ty == ty) else {
+                    return fail(
+                        h.name.span,
+                        "commit requires corresponding exact reserved type",
+                    );
+                };
+                if sig.parameters != [r.slot] || Some(sig.result) != r.outstate {
+                    return fail(
+                        h.name.span,
+                        "commit must transition exact InitSlot<T> to Outstate<T>",
+                    );
+                }
+                "commit"
+            }
+            Role::InitField | Role::RollbackField | Role::ReadField | Role::TakeField => {
                 let (_, ty) = nominal_argument(h, &enums)?;
                 let Some(r) = reservations.iter().find(|r| r.ty == ty) else {
                     return fail(
@@ -300,6 +357,7 @@ pub(super) fn lower<'src>(
                     owner: ty,
                     layout: r.layout,
                     parameter: role.selector().unwrap(),
+                    retain_slot: role == Role::ReadField,
                 });
                 if role == Role::InitField {
                     if sig.parameters != [r.slot, ScalarType::U64, ScalarType::U64]
@@ -309,17 +367,34 @@ pub(super) fn lower<'src>(
                     }
                     "init_word"
                 } else {
+                    let slot = if role == Role::RollbackField {
+                        r.slot
+                    } else {
+                        r.outstate.ok_or_else(|| Diagnostic {
+                            phase: Phase::Type,
+                            span: h.name.span,
+                            message: "field operation requires exact Outstate<T>".into(),
+                        })?
+                    };
                     let ScalarType::Product { id, .. } = sig.result else {
-                        return fail(h.name.span, "rollback must return residual slot and value");
+                        return fail(
+                            h.name.span,
+                            "field operation must return matching slot and Copy value",
+                        );
                     };
                     let product = &enums[id as usize];
-                    if sig.parameters != [r.slot, ScalarType::U64]
+                    if sig.parameters != [slot, ScalarType::U64]
                         || !product.tuple_layout
-                        || product.product_types != [r.slot, ScalarType::U64]
+                        || product.product_types != [slot, ScalarType::U64]
                     {
-                        return fail(h.name.span, "invalid exact typed rollback signature");
+                        return fail(h.name.span, "invalid exact typed field result signature");
                     }
-                    "rollback_word"
+                    match role {
+                        Role::RollbackField => "rollback_word",
+                        Role::ReadField => "read_word",
+                        Role::TakeField => "take_word",
+                        _ => unreachable!("checked extraction role"),
+                    }
                 }
             }
             Role::Close => {
@@ -346,8 +421,14 @@ pub(super) fn lower<'src>(
             }
         };
         let params = sig.abi_parameters();
-        let results = sig.abi_results();
-        let index = if let Some((index, p, r)) = physical.get(&role) {
+        // The raw nonconsuming read returns only the actual word; Body
+        // preserves the original slot lane in the logical result tuple.
+        let results = if role == Role::ReadField {
+            vec![ValType::I64]
+        } else {
+            sig.abi_results()
+        };
+        let index = if let Some((index, p, r)) = physical.get(primitive) {
             if p != &params || r != &results {
                 return fail(
                     h.name.span,
@@ -363,7 +444,7 @@ pub(super) fn lower<'src>(
                 primitive,
                 wasm_encoder::EntityType::Function(index),
             );
-            physical.insert(role, (index, params, results));
+            physical.insert(primitive, (index, params, results));
             index
         };
         sig.index = index;
