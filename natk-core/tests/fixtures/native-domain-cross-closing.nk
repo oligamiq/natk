@@ -1,0 +1,29 @@
+use alloc::typed::Memory;
+use alloc::typed::ReserveResult;
+use alloc::typed::Closing;
+use alloc::typed::open;
+use alloc::typed::reserve;
+use alloc::typed::release_empty;
+use alloc::typed::close;
+struct Counter{value:u64,sentinel:u64}
+fn finish(m:Memory)->u64{match close(m){Closing::Closed=>{return 0;},Closing::Busy(m)=>{return finish(m);},}}
+fn main()->u64 {
+    let left=open(2);let right=open(2);
+    let (left1,r)=reserve<Counter>(left);
+    match r{
+        ReserveResult::Err(e)=>{return e+finish(left1)+finish(right);},
+        ReserveResult::Ok(s)=>{
+            let closing=close(right);
+            match closing{
+                Closing::Closed=>{
+                    let left2=release_empty<Counter>(left1,s);
+                    return finish(left2)+42;
+                },
+                Closing::Busy(recovered)=>{
+                    let wrong=release_empty<Counter>(recovered,s);
+                    return finish(left1)+finish(wrong)+42;
+                },
+            }
+        },
+    }
+}

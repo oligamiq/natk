@@ -1,0 +1,53 @@
+use alloc::typed::Memory;
+use alloc::typed::ReserveResult;
+use alloc::typed::Closing;
+use alloc::typed::open;
+use alloc::typed::reserve;
+use alloc::typed::init_field;
+use alloc::typed::commit;
+use alloc::typed::read_field;
+use alloc::typed::write_field;
+use alloc::typed::take_field;
+use alloc::typed::release_outstate;
+use alloc::typed::close;
+struct Counter{value:u64,sentinel:u64}
+fn finish(m:Memory)->u64{match close(m){Closing::Closed=>{return 0;},Closing::Busy(m)=>{return finish(m);},}}
+fn pass(m:Memory)->Memory{return m;}
+fn main()->u64{
+    let left0=open(2);
+    let right0=open(2);
+    let (left1,lr)=reserve<Counter>(left0);
+    match lr{
+        ReserveResult::Err(e)=>{return finish(left1)+finish(right0)+1000+e;},
+        ReserveResult::Ok(ls)=>{
+            let ls1=init_field<Counter>(ls,.value,41);
+            let ls2=init_field<Counter>(ls1,.sentinel,73);
+            let live=commit<Counter>(ls2);
+            let(live1,v0)=read_field<Counter>(live,.value);
+            let live2=write_field<Counter>(live1,.value,v0+1);
+            let (right1,rr)=reserve<Counter>(right0);
+            match rr{
+                ReserveResult::Err(e)=>{
+                    let(rest,v)=take_field<Counter>(live2,.value);
+                    let(empty,p)=take_field<Counter>(rest,.sentinel);
+                    let left2=release_outstate<Counter>(left1,empty);
+                    return finish(left2)+finish(right1)+1000+e+v+p;
+                },
+                ReserveResult::Ok(rs)=>{
+                    let rs1=init_field<Counter>(rs,.value,17);
+                    let rs2=init_field<Counter>(rs1,.sentinel,37);
+                    let rlive=commit<Counter>(rs2);
+                    let (lrest,lv)=take_field<Counter>(live2,.value);
+                    let (lempty,lp)=take_field<Counter>(lrest,.sentinel);
+                    let (rrest,rv)=take_field<Counter>(rlive,.value);
+                    let (rempty,rp)=take_field<Counter>(rrest,.sentinel);
+                    let left=left1;
+                    let right=right1;
+                    let left2=release_outstate<Counter>(left,lempty);
+                    let right2=release_outstate<Counter>(right,rempty);
+                    return finish(left2)+finish(right2)+lv*1000000+lp*10000+rv*100+rp;
+                },
+            }
+        },
+    }
+}

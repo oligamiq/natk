@@ -3447,3 +3447,203 @@ fn actual_native_independent_parameter_placement_and_return_origin() {
         }
     }
 }
+
+fn domain_origin_programs() -> (String, String, String, String) {
+    let source = include_str!("../tests/fixtures/native-domain-provenance.nk");
+    let crossed = source
+        .replace(
+            "release_outstate<Counter>(left,lempty)",
+            "release_outstate<Counter>(left,rempty)",
+        )
+        .replace(
+            "release_outstate<Counter>(right,rempty)",
+            "release_outstate<Counter>(right,lempty)",
+        );
+    let unknown = source.replace("let left=left1;", "let left=pass(left1);");
+    let unknown_cross = crossed
+        .replace("let left=left1;", "let left=pass(left1);")
+        .replace("let right=right1;", "let right=pass(right1);");
+    (source.to_owned(), crossed, unknown, unknown_cross)
+}
+fn domain_origin_grant(words: usize) -> TestAuthority {
+    use super::host_typed_storage::{FieldKind, FieldLayout};
+    use super::host_typed_storage_abi::HostLayout;
+    TestAuthority {
+        words,
+        capabilities: 64,
+        owner_capacity: None,
+        layouts: vec![HostLayout {
+            size: 2,
+            alignment: 1,
+            fields: vec![
+                FieldLayout {
+                    offset: 0,
+                    width: 1,
+                    alignment: 1,
+                    kind: FieldKind::CopyWords,
+                },
+                FieldLayout {
+                    offset: 1,
+                    width: 1,
+                    alignment: 1,
+                    kind: FieldKind::CopyWords,
+                },
+            ],
+        }],
+    }
+}
+const DOMAIN_CROSS_INIT: &str = include_str!("../tests/fixtures/native-domain-cross-init.nk");
+const DOMAIN_CROSS_CLOSING: &str = include_str!("../tests/fixtures/native-domain-cross-closing.nk");
+fn domain_closing_positive() -> String {
+    DOMAIN_CROSS_CLOSING
+        .replace(
+            "let wrong=release_empty<Counter>(recovered,s);",
+            "let wrong=release_empty<Counter>(left1,s);",
+        )
+        .replace(
+            "finish(left1)+finish(wrong)+42",
+            "finish(recovered)+finish(wrong)+42",
+        )
+}
+fn assert_domain_positive(wasm: &[u8]) {
+    for (budget, value, expected) in [
+        (4, 42731737, (2, 2, 5, 1, 1, 4, 0)),
+        (2, 1115, (1, 1, 3, 1, 1, 2, 1)),
+    ] {
+        let r = execute_test(wasm, 250_000, &domain_origin_grant(budget)).unwrap();
+        assert_eq!(r.value, value);
+        assert_eq!(
+            (
+                r.storage.allocations,
+                r.storage.releases,
+                r.storage.field_writes,
+                r.storage.live_copy_writes,
+                r.storage.copy_reads,
+                r.storage.field_takes,
+                r.storage.reserve_refusals
+            ),
+            expected
+        );
+        assert_eq!((r.live_capabilities, r.storage.reserved_words), (0, 0));
+    }
+    assert!(crate::load_bootstrap_artifact(wasm.to_vec()).is_err());
+}
+fn assert_domain_unknown_cross(wasm: &[u8]) {
+    let err = execute_test(wasm, 250_000, &domain_origin_grant(4))
+        .err()
+        .expect("unknown origin must not bypass actual host domain check");
+    assert!(
+        err.to_string()
+            .contains("typed ABI slot belongs to a different domain"),
+        "{err}"
+    );
+}
+fn assert_domain_close_positive(wasm: &[u8]) {
+    let r = execute_test(wasm, 250_000, &domain_origin_grant(2)).unwrap();
+    assert_eq!(r.value, 42);
+    assert_eq!(
+        (
+            r.storage.allocations,
+            r.storage.releases,
+            r.storage.field_writes,
+            r.live_capabilities,
+            r.storage.reserved_words
+        ),
+        (1, 1, 0, 0, 0)
+    );
+}
+#[test]
+fn actual_rust_known_domain_origin_cannot_cross_after_slot_lifecycle() {
+    let (source, crossed, unknown, unknown_cross) = domain_origin_programs();
+    for profile in [BuildProfile::Debug, BuildProfile::Release] {
+        for s in [&source, &unknown] {
+            let a = compile_typed_storage_test(s, profile).unwrap();
+            assert_domain_positive(&a.wasm);
+        }
+        let unknown_bad = compile_typed_storage_test(&unknown_cross, profile).unwrap();
+        assert_domain_unknown_cross(&unknown_bad.wasm);
+        let closing = compile_typed_storage_test(&domain_closing_positive(), profile).unwrap();
+        assert_domain_close_positive(&closing.wasm);
+        for s in [&crossed, DOMAIN_CROSS_INIT, DOMAIN_CROSS_CLOSING] {
+            let error = compile_typed_storage_test(s, profile)
+                .err()
+                .expect("distinct known domains must fail before artifact publication");
+            assert!(
+                error.iter().any(|e| e.message.contains("domain origin")),
+                "{error:?}"
+            );
+        }
+        let moved = source.replace(
+            "release_outstate<Counter>(left,lempty)",
+            "release_outstate<Counter>(left1,lempty)",
+        );
+        assert!(compile_typed_storage_test(&moved, profile).is_err());
+    }
+}
+#[test]
+fn actual_native_known_domain_origin_cannot_cross_after_slot_lifecycle() {
+    let (source, crossed, unknown, unknown_cross) = domain_origin_programs();
+    let modules = [crate::SourceModule {
+        path: "alloc::typed",
+        source: include_str!("../../library/alloc/typed.nk"),
+    }];
+    let evidence = std::env::var("NATK_NATIVE_DOMAIN_ORIGIN_EVIDENCE").ok();
+    for (profile, marker, build) in [
+        ("release", "@typed-copy", BuildProfile::Release),
+        ("debug", "@typed-copy-dbg", BuildProfile::Debug),
+    ] {
+        let closing = domain_closing_positive();
+        for (family, s) in [
+            ("known", &source),
+            ("unknown-helper", &unknown),
+            ("unknown-cross-host-rejects", &unknown_cross),
+            ("closing", &closing),
+        ] {
+            let native = if let Some(dir) = evidence.as_ref() {
+                std::fs::read(std::path::Path::new(dir).join(format!("{family}-{profile}.wasm")))
+                    .unwrap()
+            } else {
+                let (status, out) = native_typed_publication(s, &modules, marker);
+                assert_eq!(status, crate::Value::U64(0), "{family} {profile}");
+                out.unwrap()
+            };
+            let rust = compile_typed_storage_test(s, build).unwrap();
+            for (engine, wasm) in [
+                ("Native", native.as_slice()),
+                ("Rust", rust.wasm.as_slice()),
+            ] {
+                if family == "unknown-cross-host-rejects" {
+                    assert_domain_unknown_cross(wasm);
+                    println!("{engine} {family} {profile}: exact dynamic domain rejection");
+                } else if family == "closing" {
+                    assert_domain_close_positive(wasm);
+                    println!("{engine} {family} {profile}: actual empty reservation and close42");
+                } else {
+                    assert_domain_positive(wasm);
+                    println!(
+                        "{engine} {family} {profile}: actual two domains42731737 and one-slot refusal1115, exact cleanup"
+                    );
+                }
+            }
+        }
+        if evidence.is_none() {
+            let moved = source.replace(
+                "release_outstate<Counter>(left,lempty)",
+                "release_outstate<Counter>(left1,lempty)",
+            );
+            for (s, expected) in [
+                (crossed.as_str(), 217),
+                (DOMAIN_CROSS_INIT, 217),
+                (DOMAIN_CROSS_CLOSING, 217),
+                (moved.as_str(), 218),
+            ] {
+                let (status, out) = native_typed_publication(s, &modules, marker);
+                let crate::Value::U64(status) = status else {
+                    panic!("Native status")
+                };
+                assert_eq!(status & 1023, expected);
+                assert!(out.is_none());
+            }
+        }
+    }
+}

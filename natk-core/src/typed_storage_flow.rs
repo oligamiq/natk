@@ -14,15 +14,25 @@ enum SlotPhase {
 enum Fact {
     Plain,
     Moved,
+    // Only a resolved trusted open in this checked acyclic invocation
+    // assigns a known origin. Body still enforces actual Memory ownership.
+    Domain {
+        origin: usize,
+    },
+    Closing {
+        origin: usize,
+    },
     Slot {
         layout: usize,
         acquired: usize,
+        domain: Option<usize>,
         mask: u16,
         phase: SlotPhase,
     },
     Reserved {
         layout: usize,
         acquired: usize,
+        domain: Option<usize>,
     },
     Tuple(Vec<Fact>),
 }
@@ -36,6 +46,21 @@ impl Fact {
     }
     fn plain(&self) -> bool {
         !self.active() && *self != Self::Moved
+    }
+    // Domain/Closing provenance is not partial-slot ownership, but
+    // lexical transfer must preserve it only on the actual moved value.
+    fn tracked(&self) -> bool {
+        match self {
+            Self::Domain { .. } | Self::Closing { .. } => true,
+            Self::Tuple(facts) => facts.iter().any(Self::tracked),
+            _ => self.active(),
+        }
+    }
+    fn domain_origin(&self) -> Option<usize> {
+        match self {
+            Self::Domain { origin } => Some(*origin),
+            _ => None,
+        }
     }
 }
 type Scope<'a> = HashMap<&'a str, Fact>;
@@ -82,7 +107,7 @@ impl<'a, 'b> Check<'a, 'b> {
                 if *fact == Fact::Moved {
                     return fail(span, "typed slot state was already moved");
                 }
-                if fact.active() {
+                if fact.tracked() {
                     return Ok(std::mem::replace(fact, Fact::Moved));
                 }
                 return Ok(fact.clone());
@@ -342,7 +367,26 @@ impl<'a, 'b> Check<'a, 'b> {
             );
         }
         match role {
-            Role::Open | Role::Close | Role::OwnerNew | Role::OwnerSettle => {
+            Role::Open => {
+                let [budget] = args else {
+                    return fail(span, "open requires exact budget");
+                };
+                let value = self.expr(budget)?;
+                self.ordinary(value, budget.span)?;
+                Ok(Fact::Domain { origin: span.start })
+            }
+            Role::Close => {
+                let [domain] = args else {
+                    return fail(span, "close requires exact domain");
+                };
+                let value = self.expr(domain)?;
+                self.ordinary(value.clone(), domain.span)?;
+                Ok(match value {
+                    Fact::Domain { origin } => Fact::Closing { origin },
+                    _ => Fact::Plain,
+                })
+            }
+            Role::OwnerNew | Role::OwnerSettle => {
                 for a in args {
                     let x = self.expr(a)?;
                     self.ordinary(x, a.span)?;
@@ -354,12 +398,15 @@ impl<'a, 'b> Check<'a, 'b> {
                     return fail(span, "reserve requires exact domain");
                 };
                 let value = self.expr(domain)?;
-                self.ordinary(value, domain.span)?;
+                self.ordinary(value.clone(), domain.span)?;
+                let origin = value.domain_origin();
+                let returned = origin.map_or(Fact::Plain, |origin| Fact::Domain { origin });
                 Ok(Fact::Tuple(vec![
-                    Fact::Plain,
+                    returned,
                     Fact::Reserved {
                         layout: layout.expect("verified reserve"),
                         acquired: span.start,
+                        domain: origin,
                     },
                 ]))
             }
@@ -368,7 +415,8 @@ impl<'a, 'b> Check<'a, 'b> {
                     return fail(span, "release requires domain and slot");
                 };
                 let value = self.expr(domain)?;
-                self.ordinary(value, domain.span)?;
+                self.ordinary(value.clone(), domain.span)?;
+                let origin = value.domain_origin();
                 let required = if role == Role::ReleaseEmpty {
                     SlotPhase::Init
                 } else {
@@ -379,8 +427,21 @@ impl<'a, 'b> Check<'a, 'b> {
                         layout: actual,
                         mask: 0,
                         phase,
+                        domain: acquired_domain,
                         ..
-                    } if Some(actual) == layout && phase == required => Ok(Fact::Plain),
+                    } if Some(actual) == layout && phase == required => {
+                        if let (Some(expected), Some(given)) = (acquired_domain, origin) {
+                            if expected != given {
+                                return fail(
+                                    domain.span,
+                                    "release domain origin differs from actual acquired slot domain origin",
+                                );
+                            }
+                        }
+                        // Unknown helper boundaries do not invent a brand;
+                        // the existing host still validates the real domain.
+                        Ok(origin.map_or(Fact::Plain, |origin| Fact::Domain { origin }))
+                    }
                     Fact::Slot { mask, .. } if mask != 0 => {
                         fail(slot.span, "release requires empty initialized-field mask")
                     }
@@ -397,6 +458,7 @@ impl<'a, 'b> Check<'a, 'b> {
                 let Fact::Slot {
                     layout: actual,
                     acquired,
+                    domain,
                     mask,
                     phase: SlotPhase::Init,
                 } = self.expr(slot)?
@@ -412,6 +474,7 @@ impl<'a, 'b> Check<'a, 'b> {
                 Ok(Fact::Slot {
                     layout: actual,
                     acquired,
+                    domain,
                     mask,
                     phase: SlotPhase::Live,
                 })
@@ -442,6 +505,7 @@ impl<'a, 'b> Check<'a, 'b> {
                 let Fact::Slot {
                     layout: actual,
                     acquired,
+                    domain,
                     mask,
                     phase,
                 } = self.expr(slot)?
@@ -508,6 +572,7 @@ impl<'a, 'b> Check<'a, 'b> {
                     Ok(Fact::Slot {
                         layout: actual,
                         acquired,
+                        domain,
                         mask: mask | bit,
                         phase,
                     })
@@ -531,6 +596,7 @@ impl<'a, 'b> Check<'a, 'b> {
                         Fact::Slot {
                             layout: actual,
                             acquired,
+                            domain,
                             mask: if role == Role::ReadField {
                                 mask
                             } else {
@@ -645,7 +711,7 @@ impl<'a, 'b> Check<'a, 'b> {
             self.scopes = base;
             for scope in &mut self.scopes {
                 for f in scope.values_mut() {
-                    if f.active() {
+                    if f.tracked() {
                         *f = Fact::Moved;
                     }
                 }
@@ -746,10 +812,15 @@ impl<'a, 'b> Check<'a, 'b> {
                     self.scopes = base.clone();
                     self.scopes.push(HashMap::new());
                     let payload = match fact {
-                        Fact::Reserved { layout, acquired } => match arm.value.variant.value {
+                        Fact::Reserved {
+                            layout,
+                            acquired,
+                            domain,
+                        } => match arm.value.variant.value {
                             "Ok" => Fact::Slot {
                                 layout,
                                 acquired,
+                                domain,
                                 mask: 0,
                                 phase: SlotPhase::Init,
                             },
@@ -758,6 +829,16 @@ impl<'a, 'b> Check<'a, 'b> {
                                 return fail(
                                     arm.span,
                                     "reserve result must use actual Ok/Err variant",
+                                );
+                            }
+                        },
+                        Fact::Closing { origin } => match arm.value.variant.value {
+                            "Busy" => Fact::Domain { origin },
+                            "Closed" => Fact::Plain,
+                            _ => {
+                                return fail(
+                                    arm.span,
+                                    "domain close result requires exact Busy/Closed variant",
                                 );
                             }
                         },
