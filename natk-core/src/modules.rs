@@ -226,12 +226,32 @@ pub(crate) fn with_linked_member<R>(
     )
 }
 
+fn reject_unlowered_region_signature(module:&Module<'_>)->Result<(),Vec<Diagnostic>>{
+    fn function(f:&Function<'_>)->Option<Span>{
+        f.region_parameters.first().map(|p|p.span).or_else(|| f.parameters.iter()
+            .map(|p|&p.value.ty).chain(f.result.iter())
+            .find_map(|t|matches!(t.value,Type::RegionId{..}).then_some(t.span)))
+    }
+    for item in &module.items {
+        let region=match &item.value {
+            Item::Function(f)=>function(f),
+            Item::Impl(i)=>i.methods.iter().find_map(|m|function(&m.value)),
+            _=>None,
+        };
+        if let Some(span)=region {
+            return Err(error(span,"region signature parsed; public representation and owner provenance are not established"));
+        }
+    }
+    Ok(())
+}
+
 fn with_linked_root_mode<'src, R>(
     mut root: Module<'src>,
     registry: &[SourceModule<'src>],
     placement_mode: Option<crate::ast::TypedStorageTestMode>,
     run: impl FnOnce(&Module<'_>) -> Result<R, Vec<Diagnostic>>,
 ) -> Result<R, Vec<Diagnostic>> {
+    reject_unlowered_region_signature(&root)?;
     // Only actual linked unit identity confers source field access.  Never
     // trust caller-supplied or previously linked metadata as entry authority.
     for item in &mut root.items {
@@ -282,6 +302,14 @@ fn with_linked_root_mode<'src, R>(
     while cursor < queue.len() {
         let index = queue[cursor];
         cursor += 1;
+        if index!=0 {
+            reject_unlowered_region_signature(units[index].as_ref().unwrap()).map_err(|mut diagnostics| {
+                for d in &mut diagnostics {
+                    d.message = format!("module {}: {}",registry[index-1].path,d.message);
+                }
+                diagnostics
+            })?;
+        }
         let uses: Vec<_> = units[index]
             .as_ref()
             .unwrap()
@@ -849,7 +877,7 @@ impl<'a, 'src: 'a> Resolver<'a, 'src> {
                     self.associated_header_type(item);
                 }
             }
-            Type::Frozen(inner) | Type::Reference { inner, .. } => {
+            Type::Frozen(inner) | Type::Reference { inner, .. } | Type::RegionId { logical: inner, .. } => {
                 self.associated_header_type(inner)
             }
         }
@@ -905,7 +933,7 @@ impl<'a, 'src: 'a> Resolver<'a, 'src> {
                     self.ty(item);
                 }
             }
-            Type::Frozen(inner) | Type::Reference { inner, .. } => self.ty(inner),
+            Type::Frozen(inner) | Type::Reference { inner, .. } | Type::RegionId { logical: inner, .. } => self.ty(inner),
         }
     }
     fn block(&self, b: &mut Spanned<Block<'a>>, scope: &mut Vec<HashSet<&'a str>>) {

@@ -55,6 +55,46 @@ where
     })
     .boxed();
 
+    // Named region binders are explicit. Their span includes the
+    // apostrophe, while the name is the identifier only.
+    let region_name = sym("'").ignore_then(ident.clone()).map_with(|name, e| Spanned {
+        value: name.value,
+        span: e.span(),
+    });
+    let region_marker = ident.clone().try_map(|name, _| {
+        if name.value == "id" { Ok(name) } else {
+            Err(Rich::custom(name.span, "expected id region type marker"))
+        }
+    });
+    // First public syntax slice is direct function signature types, not
+    // a general allocation/ID expression grammar or an arbitrary cast.
+    let signature_ty = ty.clone().then(
+        sym("@").ignore_then(region_marker)
+            .then(region_name.clone().delimited_by(sym("<"), sym(">")).or_not())
+            .or_not(),
+    ).map_with(|(logical,suffix),e| match suffix {
+        Some((marker,region)) => Spanned {
+            value: Type::RegionId { logical: Box::new(logical), marker, region },
+            span:e.span(),
+        },
+        None => logical,
+    }).boxed();
+    let function_parameters = region_name
+        .map(|p| (true,p))
+        .or(ident.clone().map(|p| (false,p)))
+        .separated_by(sym(","))
+        .at_least(1)
+        .allow_trailing()
+        .collect::<Vec<_>>()
+        .delimited_by(sym("<"),sym(">"))
+        .or_not()
+        .map(|parameters|{
+            let mut types=Vec::new();let mut regions=Vec::new();
+            for (is_region,parameter) in parameters.unwrap_or_default(){
+                if is_region { regions.push(parameter); } else { types.push(parameter); }
+            }
+            (types,regions)
+        }).boxed();
     let type_parameters = ident
         .separated_by(sym(","))
         .at_least(1)
@@ -478,7 +518,14 @@ where
                     span,
                 })
             });
-    let method_parameter = parameter.clone().or(receiver_parameter);
+    let function_parameter = ident.clone()
+        .then_ignore(sym(":"))
+        .then(signature_ty.clone())
+        .map_with(|(name,ty),e|Spanned {
+            value:Parameter { name,ty,receiver:None },
+            span:e.span(),
+        });
+    let method_parameter = function_parameter.or(receiver_parameter);
     let function = attr
         .repeated()
         .collect()
@@ -486,7 +533,7 @@ where
         .then(kw("async").or_not())
         .then_ignore(kw("fn"))
         .then(ident)
-        .then(type_parameters.clone())
+        .then(function_parameters.clone())
         .then(
             method_parameter
                 .separated_by(sym(","))
@@ -494,11 +541,11 @@ where
                 .collect()
                 .delimited_by(sym("("), sym(")")),
         )
-        .then(sym("->").ignore_then(ty.clone()).or_not())
+        .then(sym("->").ignore_then(signature_ty.clone()).or_not())
         .then(block)
         .map(
             |(
-                ((((((attributes, public), is_async), name), type_parameters), parameters), result),
+                ((((((attributes, public), is_async), name), (type_parameters,region_parameters)), parameters), result),
                 body,
             )| {
                 Function {
@@ -509,6 +556,7 @@ where
                     attributes,
                     name,
                     type_parameters,
+                    region_parameters,
                     parameters,
                     result,
                     body,

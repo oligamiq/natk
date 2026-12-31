@@ -29,6 +29,7 @@ use bootstrap::syntax::SyntaxNode;
 use bootstrap::syntax::Parsed;
 use bootstrap::syntax::make;
 use bootstrap::syntax::type_parse;
+use bootstrap::syntax::signature_type_parse;
 use bootstrap::syntax::block;
 use bootstrap::syntax::statement;
 use bootstrap::syntax::attributes;
@@ -117,6 +118,42 @@ pub fn generic_parameters(s:&Input,at:u64,limit:u64)->Parsed {
     }
     return Parsed::Err(o);
 }
+// Explicit region binders belong only to ordinary function signatures.
+// The old generic list remains unchanged for aggregate/host declarations.
+// count is the number of *type* parameters, aux the number of regions.
+pub fn function_generic_parameters(s:&Input,at:u64,limit:u64)->Parsed{
+    let open:Token=next(&s,at);let o:Span=token_span(open);
+    if symbol(&s,open)!=60{return generic_parameters(&s,at,limit);}
+    let mut pos:u64=o.end;let mut count:u64=0;let mut regions:u64=0;let mut digest:u64=0;
+    while pos<limit{
+        let t:Token=next(&s,pos);let p:Span=token_span(t);
+        if p.start>=limit||p.end>limit{return Parsed::Err(p);}
+        if symbol(&s,t)==62&&count+regions>0{return Parsed::Ok(make(26,o.start,p.end,0,0,o.end,p.start,count,regions,digest,0));}
+        let mut final_span:Span=p;
+        if symbol(&s,t)==39{
+            let name:Token=next(&s,p.end);let n:Span=token_span(name);
+            if !identity(name)||n.end>limit{return Parsed::Err(n);}
+            regions=regions+1;final_span=Span{start:p.start,end:n.end};
+        }else{
+            if !identity(t){return Parsed::Err(p);}
+            count=count+1;
+        }
+        digest=roll(digest,span_hash(final_span));
+        let sep:Token=next(&s,final_span.end);let q:Span=token_span(sep);
+        if q.end>limit{return Parsed::Err(q);}
+        if symbol(&s,sep)==62{return Parsed::Ok(make(26,o.start,q.end,0,0,o.end,q.start,count,regions,digest,0));}
+        if symbol(&s,sep)!=44{return Parsed::Err(q);}pos=q.end;
+    }
+    return Parsed::Err(o);
+}
+fn function_binders(s:&Input,at:u64,limit:u64,host:bool)->Parsed{
+    if host{return generic_parameters(&s,at,limit);}
+    return function_generic_parameters(&s,at,limit);
+}
+fn function_type(s:&Input,at:u64,limit:u64,host:bool)->Parsed{
+    if host{return type_parse(&s,at,limit);}
+    return signature_type_parse(&s,at,limit);
+}
 // Exact source receiver syntax, no type annotation and no implicit loan.
 // It is recognized only at the first associated parameter by callers.
 // Ordinary explicit name: type parameters retain the old grammar/hash.
@@ -133,10 +170,11 @@ fn function_item(s:&Input,start:u64,at:u64,limit:u64,flags:u64,attrs:u64,host:bo
     let name:Span=token_span(n);
     if !identity(n)||name.end>limit{return Parsed::Err(name);}
     let mut after_name:u64=name.end;let mut prefix:u64=attrs;let mut item_flags:u64=flags;
-    match generic_parameters(&s,name.end,limit){
+    match function_binders(&s,name.end,limit,host){
         Parsed::Ok(g)=>{
             after_name=g.end;
-            if g.count>0{prefix=roll(prefix,g.hash);item_flags=item_flags|8;}
+            if g.count+g.aux>0{prefix=roll(prefix,g.hash);}
+            if g.count>0{item_flags=item_flags|8;}if g.aux>0{item_flags=item_flags|64;}
         },
         Parsed::Err(e)=>{return Parsed::Err(e);},
     }
@@ -164,8 +202,8 @@ fn function_item(s:&Input,start:u64,at:u64,limit:u64,flags:u64,attrs:u64,host:bo
             let colon:Token=next(&s,p.end);
             let cp:Span=token_span(colon);
             if symbol(&s,colon)!=58||cp.end>limit{return Parsed::Err(cp);}
-            match type_parse(&s,cp.end,limit){
-                Parsed::Ok(ty)=>{count=count+1;params=roll(params,roll(span_hash(p),ty.hash));pos=ty.end;},
+            match function_type(&s,cp.end,limit,host){
+                Parsed::Ok(ty)=>{if ty.kind==25{item_flags=item_flags|64;}count=count+1;params=roll(params,roll(span_hash(p),ty.hash));pos=ty.end;},
                 Parsed::Err(e)=>{return Parsed::Err(e);},
             }
         }
@@ -180,8 +218,8 @@ fn function_item(s:&Input,start:u64,at:u64,limit:u64,flags:u64,attrs:u64,host:bo
     let ap:Span=token_span(arrow);
     let mut result:u64=0;
     if symbol(&s,arrow)==15917{
-        match type_parse(&s,ap.end,limit){
-            Parsed::Ok(ty)=>{result=ty.hash;pos=ty.end;},
+        match function_type(&s,ap.end,limit,host){
+            Parsed::Ok(ty)=>{if ty.kind==25{item_flags=item_flags|64;}result=ty.hash;pos=ty.end;},
             Parsed::Err(e)=>{return Parsed::Err(e);},
         }
     }

@@ -856,3 +856,90 @@ reviewed promotion. No more private bridge is proposed: next public
 function signature stage requires the actual region binder and owner
 dependency/return relation contract, including independent elision,
 manager creation and co-return, to be reviewed before new grammar.
+
+## Stage 5A3B1 — explicit region binder and direct signature syntax
+
+The latest user correction supersedes the earlier proposed implicit
+first occurrence of a named lifetime:
+「それは明示宣言にして。例がないから何が言いたいのかわからないんだよ」
+(2027-01-01 JST 01:27:53). Record exact accepted/superseded decision,
+signature examples and remaining physical contract in
+docs/superpowers/specs/2027-01-01-region-signature-binders.md.
+No implicit named binder implementation was made.
+
+Actual source forms: fn choose<'a>(a:Counter @ id<'a>,
+b:Counter @ id<'a>,left:bool)->Counter @ id<'a> and direct elided
+T @ id, separate Function.region_parameters versus existing positional
+ordinary type parameters. Rust AST Type::RegionId retains logical
+type, exact id marker and optional region name span (including
+apostrophe). Stage B1 parser recognizes the direct function signature
+positions only; no new @token expression grammar, no region host
+signature, no local/aggregate nested ID annotation or explicit
+call-site lifetime arguments. Trailing malformed or unsupported
+syntax fails parse. Native function_generic_parameters retains old
+type-template counts and fingerprints, separates explicit region
+binder count, source-backed signature_type_parse retains exact
+logical and region ranges, function metadata flag64. Ordinary generic
+and type parser behavior is unchanged. Rust linker preflight rejects
+region signatures before unused template specialization; Native
+resolver flag gate119 independently rejects ordinary/imported/
+associated region source before actual physical representation.
+This is syntax acceptance with fail-closed physical lowering, not
+semantic signature proof or executable region ID ABI yet. Named
+binding/elision relations and actual body checking belong to B2.
+
+Actual baseline RED PID3786052, Rust actual lex @ failure
+span50..51, Native actual source module-parser returned error
+sentinel, both tests exit101. Rust parser first GREEN PID3792104;
+Native parser actual linked module metadata + ordinary structural
+module regression, explicit/elided/mixed binder AST and physical
+Rust gate tests GREEN PID3794971 (3 +3). Initial test harness
+borrow mismatch before running found PID3794618, adjusted reference
+only. Formatter AST preserves region marker and mixed binder
+angle delimiters, actual parser+idempotent output test GREEN
+PID3798156 (correct existing tooling workspace manifest; earlier
+PID3797579 package lookup used wrong workspace). First broad frontend
+found old malformed @ lexer expectation PID3800388; @ is now valid
+lex token, keep unsupported $ malformed and expression @ still
+Parse-phase refusal, add actual positive bounded token parity. No
+unapproved expression syntax. Actual complete frontend+syntax+
+Native physical-gate integration tests PID3803212 exit0:
+2 bounded lexer +3 Input lexer +3 module metadata +4 expression
+parser +2 statements/types +9 frontend +5 region syntax/admission
+=28 core tests. Tooling analysis25+formatter21 =46 pass. Actual
+independent Native module parser structural fingerprint with new
+explicit/mixed/elided source cases PID3807605, 1 pass; LSP actual
+protocol8 passes. Total83 observed frontend/tooling checks (including
+one final structural recheck, not 83 distinct test names). No
+public representation selected, no private MemberId ABI fallback.
+Final frozen source29 units/1424685B SHA256
+5087a6606138ec3596504e3028ae47f206bd9d02a1698b8ea49ee22e18e5071b;
+three fresh validated/cmp identical actual Native compiler
+generations PID3810781 exit0, each747727B SHA256
+c7f0605572047e90ea464ffcb2bb6e342a1bb87b1037b8db11e6243b665fd40a,
+44.08/44.03/43.72s. Existing stock ordinary type/hash behavior
+unchanged; no general performance claim. Exact final stock actual
+region signature admission proof: explicit/elided/mixed types,
+unused imported template and associated function in both profiles
+all119 at declaration name, unapproved host and value @token
+both112 at @, all14 zero-publication. All14 previously established
+actual Native source suites + five Flavor suites green, ordinary
+control42. Actual current-source owned-match fixture emitted
+same2171B SHA256 63eb4d4615285d15874b8bd0e5d776dcfcb2247de36b472c4b358560307e6fe7.
+124 actual memoryless artifact files checked validators,
+SHA256 and absence memory/global PID3819681 exit0.
+
+Final exact broad lib153/0 fail/one existing external raw ignore
+(including independently rebuilt actual Native owner-negative test),
+162.01s, nine relevant integration suites45/0 plus ordinary Native
+debug ownership-branch1, and prior ignored stock owned-match
+explicitly executed on new current artifact1 (actual1122, 2/2/2
+workers/resume/settle), PID3819373 exit0 total364.02s. 200 broad
+actual checks; with83 scoped frontend/tooling executions above,
+283 observed checks (includes one structural recheck). No public
+physical representation, user-facing runtime region execution or
+explicit lifetime semantic relation proof claimed from this syntax
+substep. Stage B2 source semantic graph/actual synchronous
+return/call/body proof next, approved as distinct step. Frozen
+evidence:
+`/mnt/xubuntu-extra/natk-list-stage5a3b1-region-syntax-evidence/final/`.

@@ -108,8 +108,11 @@ fn precedence_and_borrowed_literal() {
 #[test]
 fn comments_and_eof_errors() {
     assert!(parse("// line comment\n/* block */ let x = 1; // eof").is_ok());
-    let e = parse("let x = @;").unwrap_err();
+    let e = parse("let x = $;").unwrap_err();
     assert_eq!(e[0].phase, Phase::Lex);
+    assert_eq!(e[0].span.start, 8);
+    let e = parse("let x = @;").unwrap_err();
+    assert_eq!(e[0].phase, Phase::Parse);
     assert_eq!(e[0].span.start, 8);
     let e = parse("fn f() { let x = 1;").unwrap_err();
     assert_eq!(e[0].phase, Phase::Parse);

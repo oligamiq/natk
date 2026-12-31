@@ -328,3 +328,17 @@ fn generic_extern_format_keeps_angle_list_attached() {
     assert!(natk_core::parse(&out).is_ok());
     assert_eq!(format(&out, 4, false).as_deref(), Some(out.as_str()));
 }
+
+#[test]
+fn explicit_region_signature_format_preserves_binder_and_id_marker() {
+    let s =
+        "fn same<T,'a>(x:T @ id<'a>)->T @ id<'a>{return x;}fn elide(x:T @ id)->T @ id{return x;}";
+    let out = format(s, 4, false).expect("new signature parses without a physical backend");
+    assert!(
+        out.contains("fn same<T, 'a>(x: T @ id<'a>) -> T @ id<'a>"),
+        "{out}"
+    );
+    assert!(out.contains("fn elide(x: T @ id) -> T @ id"), "{out}");
+    assert!(natk_core::parse(&out).is_ok());
+    assert_eq!(format(&out, 4, false).as_deref(), Some(out.as_str()));
+}

@@ -101,7 +101,8 @@ fn metadata_oracle(source: &str) -> u64 {
                 f.parameters.len(),
                 usize::from(f.public)
                     + 2 * usize::from(f.is_async)
-                    + 8 * usize::from(!f.type_parameters.is_empty()),
+                    + 8 * usize::from(!f.type_parameters.is_empty())
+                    + 64 * usize::from(region_signature(&f)),
             ),
             Item::Impl(v) => (
                 68,
@@ -169,6 +170,15 @@ fn module_span(p: Span) -> u64 {
 fn roll(a: u64, b: u64) -> u64 {
     a.rotate_left(7) ^ b
 }
+fn region_signature(f: &natk_core::Function<'_>) -> bool {
+    !f.region_parameters.is_empty()
+        || f.parameters
+            .iter()
+            .map(|p| &p.value.ty)
+            .chain(f.result.iter())
+            .any(|t| matches!(t.value, natk_core::Type::RegionId { .. }))
+}
+
 fn function_hash(
     f: &natk_core::Function<'_>,
     span: Span,
@@ -181,7 +191,7 @@ fn function_hash(
     } else {
         attrs(&f.attributes)
     };
-    if !f.type_parameters.is_empty() {
+    if !f.type_parameters.is_empty() || !f.region_parameters.is_empty() {
         let first = tokens
             .iter()
             .find(|t| {
@@ -200,9 +210,14 @@ fn function_hash(
             })
             .unwrap()
             .span;
-        let digest = f
+        let mut binders: Vec<_> = f
             .type_parameters
             .iter()
+            .chain(f.region_parameters.iter())
+            .collect();
+        binders.sort_by_key(|p| p.span.start);
+        let digest = binders
+            .into_iter()
             .fold(0, |h, t| roll(h, module_span(t.span)));
         prefix = roll(
             prefix,
@@ -210,7 +225,7 @@ fn function_hash(
                 26,
                 (first.start..last.end).into(),
                 f.type_parameters.len() as u64,
-                0,
+                f.region_parameters.len() as u64,
                 digest,
                 0,
             ),
@@ -240,6 +255,7 @@ fn function_hash(
         u64::from(f.public)
             + 2 * u64::from(f.is_async)
             + 8 * u64::from(!f.type_parameters.is_empty())
+            + 64 * u64::from(region_signature(f))
             + 16 * u64::from(
                 f.parameters
                     .first()
@@ -528,6 +544,8 @@ fn module_parser_accepts_actual_bootstrap_files_and_rejects_malformed() {
         include_str!("../../bootstrap/module_parser.nk"),
         include_str!("../../examples/codes/bootstrap-module-file.nk"),
         "fn foo(x:u64)->u64 {x+1}",
+        "fn same<'a>(x:Counter @ id<'a>)->Counter @ id<'a>{return x;}",
+        "fn same<T,'a>(x:T @ id<'a>)->T @ id<'a>{return x;}fn elide(x:Counter @ id)->Counter @ id{return x;}",
         "impl A { pub fn echo<T>(x:T)->T{return x;} fn next<T,U>(x:T,y:U)->T{return x;} }",
         "impl A{}",
         "impl A{pub fn read(self)->u64{return self.x;}pub fn mutate(mut self,v:u64)->Self{self.x=v;return self;}}",
@@ -576,5 +594,35 @@ fn module_parser_accepts_actual_bootstrap_files_and_rejects_malformed() {
     ] {
         assert!(parse(source).is_err(), "stage0 accepted {source}");
         assert_eq!(run(&art, source), u64::MAX, "module accepted {source}");
+    }
+}
+
+#[test]
+fn actual_native_explicit_region_signature_syntax() {
+    let art = artifact(META);
+    for source in [
+        "fn choose<'a>(a:Counter @ id<'a>,b:Counter @ id<'a>,left:bool)->Counter @ id<'a>{if left{return a;}return b;}",
+        "fn same(x:Counter @ id)->Counter @ id{return x;}",
+        "fn same<T,'a>(x:T @ id<'a>)->T @ id<'a>{return x;}",
+    ] {
+        assert_eq!(
+            run(&art, source),
+            metadata_oracle(source),
+            "native actual parser metadata differs {source}"
+        );
+    }
+    for source in [
+        "fn f<'>(x:Counter @ id)->Counter @ id{return x;}",
+        "fn f<'a>(x:Counter @ id<a>)->Counter @ id{return x;}",
+        "fn f<'a>(x:Counter @ id<'a,'b>)->Counter @ id{return x;}",
+        "fn f(x:Counter @ token)->Counter @ id{return x;}",
+        "fn f(x:Counter @ id @ id)->Counter @ id{return x;}",
+        "fn f(x:u64)->u64{return x @ token;}",
+    ] {
+        assert_eq!(
+            run(&art, source),
+            u64::MAX,
+            "native accepted malformed or unapproved syntax {source}"
+        );
     }
 }

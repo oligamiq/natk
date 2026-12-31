@@ -28,6 +28,7 @@ fn natk_written_lexer_matches_stage0_ascii_token_and_span_subset() {
         "0b101_01 0o7",
         "fn f()->u64",
         "struct S{x:u64}",
+        "T @ id<'a>",
     ] {
         let tokens = lex(source).unwrap();
         let mut at = 0;
@@ -57,7 +58,7 @@ fn natk_written_lexer_matches_stage0_ascii_token_and_span_subset() {
 }
 #[test]
 fn natk_written_lexer_reports_malformed_bounded_input() {
-    for source in ["\"unterminated", "/* unfinished", "@", "0x"] {
+    for source in ["\"unterminated", "/* unfinished", "$", "0x"] {
         assert!(lex(source).is_err(), "{source:?}");
         assert_eq!(natk_next(source, 0).0, 6, "{source:?}");
     }

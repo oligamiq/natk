@@ -642,7 +642,9 @@ impl<'a> Index<'a> {
                     self.ty(a);
                 }
             }
-            Type::Frozen(inner) | Type::Reference { inner, .. } => self.ty(inner),
+            Type::Frozen(inner)
+            | Type::Reference { inner, .. }
+            | Type::RegionId { logical: inner, .. } => self.ty(inner),
         }
     }
     fn block(&mut self, b: &Spanned<Block<'a>>) {

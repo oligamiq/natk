@@ -157,8 +157,15 @@ impl Visit for StructDecl<'_> {
 }
 impl Visit for Function<'_> {
     fn visit(&mut self, ctx: &mut Context<'_, '_>) -> Result<()> {
-        ctx.angle_list(self.name.span, &self.type_parameters)?;
-        visit_fields!(self.attributes, self.name, self.type_parameters, self.parameters, self.result, self.body; ctx)
+        let mut binders: Vec<_> = self
+            .type_parameters
+            .iter()
+            .chain(self.region_parameters.iter())
+            .cloned()
+            .collect();
+        binders.sort_by_key(|p| p.span.start);
+        ctx.angle_list(self.name.span, &binders)?;
+        visit_fields!(self.attributes, self.name, self.type_parameters, self.region_parameters, self.parameters, self.result, self.body; ctx)
     }
 }
 impl Visit for Type<'_> {
@@ -171,6 +178,16 @@ impl Visit for Type<'_> {
             }
             Type::Tuple(elements) => elements.visit(ctx),
             Type::Frozen(inner) | Type::Reference { inner, .. } => inner.visit(ctx),
+            Type::RegionId {
+                logical,
+                marker,
+                region,
+            } => {
+                if let Some(name) = region.as_ref() {
+                    ctx.angle_list(marker.span, std::slice::from_ref(name))?;
+                }
+                visit_fields!(logical,marker,region;ctx)
+            }
         }
     }
 }

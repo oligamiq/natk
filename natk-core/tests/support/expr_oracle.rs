@@ -42,6 +42,9 @@ fn type_hash(t: &natk_core::Spanned<natk_core::Type<'_>>) -> u64 {
         Type::Named(_) => (20, 0, 0, 0),
         Type::Frozen(inner) => (21, 1, 0, type_hash(inner)),
         Type::Reference { mutable, inner } => (22, 1, u64::from(*mutable), type_hash(inner)),
+        Type::RegionId { .. } => {
+            unreachable!("region types are not expression generic arguments in this slice")
+        }
         Type::Applied { arguments, .. } => (
             23,
             arguments.len() as u64,

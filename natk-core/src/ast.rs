@@ -229,6 +229,9 @@ pub struct Function<'src> {
     pub attributes: Vec<Spanned<Attribute<'src>>>,
     pub name: Spanned<&'src str>,
     pub type_parameters: Vec<Spanned<&'src str>>,
+    /// Explicit signature-local region binders, separate from logical
+    /// type parameters and physical representation.
+    pub region_parameters: Vec<Spanned<&'src str>>,
     pub parameters: Vec<Spanned<Parameter<'src>>>,
     pub result: Option<Spanned<Type<'src>>>,
     pub body: Spanned<Block<'src>>,
@@ -257,6 +260,13 @@ pub enum Type<'src> {
     },
     Tuple(Vec<Spanned<Self>>),
     Frozen(Box<Spanned<Self>>),
+    /// Nonowning logical identity type. No runtime representation or
+    /// permission is implied by parsing the optional named region.
+    RegionId {
+        logical: Box<Spanned<Self>>,
+        marker: Spanned<&'src str>,
+        region: Option<Spanned<&'src str>>,
+    },
     Reference {
         mutable: bool,
         inner: Box<Spanned<Self>>,

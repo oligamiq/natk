@@ -15,6 +15,22 @@ pub fn make(kind: u64, p: Span, count: u64, aux: u64, l: u64, r: u64) -> u64 {
         ^ r.rotate_left(31)
 }
 pub fn ty(t: &Spanned<Type<'_>>) -> u64 {
+    if let Type::RegionId {
+        logical, region, ..
+    } = &t.value
+    {
+        let r = region
+            .as_ref()
+            .map_or(0, |v| ((v.span.start as u64) << 28) | v.span.end as u64);
+        return make(
+            25,
+            t.span,
+            region.is_some() as u64,
+            region.is_some() as u64,
+            ty(logical),
+            r,
+        );
+    }
     let (kind, count, aux, l) = match &t.value {
         Type::Named(_) => (20, 0, 0, 0),
         Type::Applied { arguments, .. } => (
@@ -31,6 +47,7 @@ pub fn ty(t: &Spanned<Type<'_>>) -> u64 {
         ),
         Type::Frozen(x) => (21, 1, 0, ty(x)),
         Type::Reference { mutable, inner } => (22, 1, u64::from(*mutable), ty(inner)),
+        Type::RegionId { .. } => unreachable!("handled above"),
     };
     make(kind, t.span, count, aux, l, 0)
 }

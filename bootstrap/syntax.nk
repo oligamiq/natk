@@ -37,6 +37,28 @@ pub fn type_parse(s:&Input,at:u64,limit:u64)->Parsed{
         Parse::Err(e)=>{return Parsed::Err(e);},
     }
 }
+// Direct function signature identity type. The logical type's actual
+// source range remains separate from the optional explicit region name
+// (including its apostrophe). Other type positions retain old grammar.
+pub fn signature_type_parse(s:&Input,at:u64,limit:u64)->Parsed{
+    match type_parse(&s,at,limit){
+        Parsed::Ok(logical)=>{
+            let marker:Token=next(&s,logical.end);let mp:Span=token_span(marker);
+            if symbol(&s,marker)!=64{return Parsed::Ok(logical);}
+            let name:Token=next(&s,mp.end);let p:Span=token_span(name);
+            if !identity(name)||p.end>limit||p.end-p.start!=2||byte(&s,p.start)!=105||byte(&s,p.start+1)!=100{return Parsed::Err(p);}
+            let angle:Token=next(&s,p.end);let o:Span=token_span(angle);
+            if symbol(&s,angle)!=60{return Parsed::Ok(make(25,logical.start,p.end,0,0,logical.start,logical.end,0,0,logical.hash,0));}
+            let quote:Token=next(&s,o.end);let q:Span=token_span(quote);
+            if symbol(&s,quote)!=39||q.end>limit{return Parsed::Err(q);}
+            let region:Token=next(&s,q.end);let r:Span=token_span(region);
+            if !identity(region)||r.end>limit{return Parsed::Err(r);}
+            let close:Token=next(&s,r.end);let c:Span=token_span(close);
+            if symbol(&s,close)!=62||c.end>limit{return Parsed::Err(c);}
+            return Parsed::Ok(make(25,logical.start,c.end,q.start,r.end,logical.start,logical.end,1,1,logical.hash,span_hash(Span{start:q.start,end:r.end})));
+        },Parsed::Err(e)=>{return Parsed::Err(e);},
+    }
+}
 fn cost_attribute(s:&Input,p:Span)->bool{
     let word:str16="flavor_cost";
     if p.end-p.start!=word.byte_len{return false;}
