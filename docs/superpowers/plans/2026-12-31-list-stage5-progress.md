@@ -641,3 +641,105 @@ requested separately by owner/root; no change to active isolated
 checkout or shared reusable build target. Root's separate
 independently authorized cleanup recovered disk headroom, so
 no additional worktree or target copy used by this stage.
+
+## Stage 5A2c3 — explicit local Copy match-expression result consensus
+
+Scope: only existing nominal match expressions in an explicitly concrete
+member-containing Copy local. Rust source checker and Native typed_flow
+evaluate the scrutinee, check every positional yielding arm in an
+independent lexical scope, and accept a result only when its concrete
+type, known variant tag/payload and nonowning provenance facts agree
+exactly. The owner state must equal entry after each scope exits.
+An ordinary scrutinee or an unselected known variant binds only Plain,
+even when the name shadows a real outer identity; known variant payload
+requires exact resolved nominal identity. The ordinary typed Body still
+checks all actual patterns, exhaustiveness, Copy types and code generation.
+No new grammar, owner transfer in yielding arms, terminal/named arms,
+arbitrary branch-result unions, external member function signatures,
+public lifetime syntax or Token authority. Ordinary return escape and
+post-free stale aliases are refused; ID identity and physical owner are
+still separate.
+
+Actual prior-stock Native RED PID3668661 status220, zero publication,
+exact match-expression span; Rust RED PID3668937 exit101/0 passes,
+exact span1296..1408 unsupported bounded expression. Rust first positive
+GREEN PID3671692: real host read41/43 selects the two ordinary Gate
+branches, both Debug/Release, result4527311/4727311. Candidate Native
+PID3673751 exit0 built actual updated compiler from exact previous
+stock, both branch profiles published valid artifacts. Expanded source
+gate PID3676492 actual positive direct MemberId, known payload,
+two simultaneously live distinct same-domain allocations plus branch
+cases; separate scalar-shadow and live-return-escape negatives
+PID3679778 zero publication. Rust/Native parity PID3679018 exit0
+20 actual executions, both profiles, original owner/mask unchanged.
+Expanded to a second actual independently opened domain with its own
+slot, including fully drained success and refusal paths; candidate
+Native initially rejected a same-scope duplicate name in the
+fixture (PID3683245), renamed that local only, final actual Native
+PID3683776 exit0 all six families in both profiles, all ten causal
+negatives zero publication. Distinct identity within one domain,
+distinct domain, or different variant tag each rejects status219 at
+actual yielding arm; unselected payload/scalar shadow/terminal,
+ordinary call/return escape and stale copies reject218; untyped
+initializer rejects220. Actual both engines/profile parity
+PID3684509 exit0, all24 real raw executions (4527311 and4727311);
+one or two original allocations/release, exactly one Live write,
+one read, two takes per slot, one member per slot and two validations,
+zero live capabilities/reserved words after drain. Separate test layouts
+are independently authorized, ordinary/default loader refuses.
+
+Final current-source bundle29 units/1418807 bytes SHA256
+1a9bf972ae2921fda0130db28c96dbc20d91da9d509810445f1126bfc0351edb,
+same bytes as the actual candidate. Three fresh actual stock Native
+generations (PID3685899) validation/cmp passed, each745102B SHA256
+2df6912f4d10247f095f19107bf47116252627f800545381b26b24f440b561f2,
+45.29/44.23/45.48s. Source scripts12 typed-storage/placement/domain/
+member gates all GREEN; final admission orchestration passed a directory
+rather than the script's required output filename (PID3685899 exit1),
+rerun only that untouched stock artifact with correct output path
+PID3696201 exit0 actual ordinary42, default/unknown marker114 and
+zero publication, five actual Flavor suites GREEN. No stock rebuild
+or duplicate repository/target required. Final fresh stock owned
+match current unchanged REPLACE/REAL_OWNER_COMMON source emitted2171B
+SHA256 63eb4d4615285d15874b8bd0e5d776dcfcb2247de36b472c4b358560307e6fe7.
+All114 actual emitted fixture files independently SHA256 recorded,
+wasm1,multi-value validated and physical memory/global absence checked
+PID3699229 exit0. Evidence:
+`/mnt/xubuntu-extra/natk-list-stage5a2c3-copy-join-evidence/final/`.
+Exact guarded negative for ownership-state equality added before
+promotion without changing either compiler: same nested Copy payload
+member with differing plain stamp is accepted; changing the first
+arm's scalar stamp to finish(m2) consumes the manager and rejects219
+at that actual yielding arm. Both profiles actual current frozen stock
+PID3704076, 1796B control each, zero publication negatives. Therefore
+seven positive families and eleven causal negatives; final manifest116
+actual files checked independently with validators, physical memory/
+global absence and SHA readback PID3708786 exit0.
+Full lib run with exact current independently validated stock artifacts
+for the existing private native evidence hooks (rather than repeating
+all Native source compilation): PID3698203 151 passed/0 failed/1
+pre-existing external raw ignore, 167.31s. All previous ordinary
+and Rust tests ran, dedicated native owner negative test independently
+recompiled/tested actual source within the suite and passed. The separate
+13 actual Native source-suite outputs and negative-publication gates
+above are independently observed, not inferred from this evidence-hook
+run. Additional final focused tests execute the newly added ownership
+negative and nested control.
+Nine relevant actual integration suites45 passes/0 failures, with
+one prior external-stock ignore subsequently executed on this exact
+current stock-owned-match output: value1122, workers/resume/settle
+2/2/2. Ordinary Native debug semantic ownership/branch regression
+also passed. Combined broad PID3698203 exit0 total335.98s (151
+full-lib +45 integrations +1 ordinary branch +1 explicit actual
+stock result =198 passes, remaining one pre-existing external lib
+ignore). Final exact expanded dedicated Rust+Native join tests
+PID3716244 exit0, two tests, all28 actual runtime positive executions
+(seven families, two profiles, two engines) and all eleven Rust
+causal negative source checks. Actual zero-publication Native negatives
+separately demonstrated in both profiles above. 200 total observed
+scoped check executions (198 broad plus final two rechecks, not 200
+distinct test names). No parser/tooling source change; exact CI follows
+reviewed promotion. Stage5A is still open: user/compiler-facing
+generative lifetime binder/dependency signature/inference/return
+and async contracts require next-stage design review; local exact
+Copy result consensus does not imply those capabilities.

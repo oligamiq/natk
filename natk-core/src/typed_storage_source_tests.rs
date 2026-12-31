@@ -4136,3 +4136,245 @@ fn actual_native_member_copy_known_enum_variant_and_match() {
         }
     }
 }
+
+const MEMBER_JOIN: &str = include_str!("../tests/fixtures/native-member-copy-join.nk");
+const MEMBER_JOIN_DISTINCT: &str =
+    include_str!("../tests/fixtures/native-member-copy-join-distinct.nk");
+const JOIN_PREFIX: &str = "let present:Maybe<MemberId<Counter>> = match g{";
+
+fn member_join_cross_control() -> String {
+    MEMBER_JOIN_DISTINCT
+        .replace("open(4)", "open(2)")
+        .replace("reserve<Counter>(m2)", "reserve<Counter>(open(2))")
+        .replace(
+            "release_outstate<Counter>(m3,e0)",
+            "release_outstate<Counter>(m2,e0)",
+        )
+        .replace(
+            "return finish(m4)+2000+e;",
+            "return finish(m4)+finish(m3)+2000+e;",
+        )
+        .replace(
+            "let m2=release_outstate<Counter>(m3,other_empty);",
+            "let second_done=release_outstate<Counter>(m3,other_empty);let c=finish(second_done);",
+        )
+}
+fn member_join_nested_control() -> String {
+    MEMBER_JOIN
+        .replace(
+            "enum Maybe<T>",
+            "struct Envelope{member:MemberId<Counter>,stamp:u64}enum Maybe<T>",
+        )
+        .replace(
+            "let present:Maybe<MemberId<Counter>>",
+            "let present:Maybe<Envelope>",
+        )
+        .replace(
+            "Gate::Left=>Maybe::Some(id)",
+            "Gate::Left=>Maybe::Some(Envelope{member:id,stamp:0})",
+        )
+        .replace(
+            "Gate::Right=>Maybe::Some(id)",
+            "Gate::Right=>Maybe::Some(Envelope{member:id,stamp:1})",
+        )
+        .replace(
+            "validate_member<Counter>(m2,member_alias)",
+            "validate_member<Counter>(m2,member_alias.member)",
+        )
+}
+fn member_join_programs() -> Vec<(&'static str, String, u64, usize)> {
+    let s = MEMBER_JOIN;
+    vec![
+        ("left",s.to_owned(),4527311,2),
+        ("right",s.replace("s,.value,41","s,.value,43"),4727311,2),
+        ("direct",s.replace(JOIN_PREFIX,"let merged:MemberId<Counter> = match g{")
+            .replace("Gate::Left=>Maybe::Some(id)","Gate::Left=>id")
+            .replace("Gate::Right=>Maybe::Some(id)","Gate::Right=>id")
+            .replace("let alias=present;","let present:Maybe<MemberId<Counter>> = Maybe::Some(merged);let alias=present;"),4527311,2),
+        ("known-payload",s.replace(JOIN_PREFIX,"let known:Maybe<MemberId<Counter>> = Maybe::Some(id);let present:Maybe<MemberId<Counter>> = match known{")
+            .replace("Gate::Left=>Maybe::Some(id)","Maybe::Some(bound)=>Maybe::Some(bound)")
+            .replace("Gate::Right=>Maybe::Some(id)","Maybe::None=>Maybe::Some(id)"),4527311,2),
+        ("distinct-control",MEMBER_JOIN_DISTINCT.to_owned(),4527311,4),
+        ("cross-control",member_join_cross_control(),4527311,4),
+        ("nested-control",member_join_nested_control(),4527311,2),
+    ]
+}
+fn member_join_negatives() -> Vec<(&'static str, String, &'static str)> {
+    let s = MEMBER_JOIN;
+    vec![
+        (
+            "changed-owner",
+            member_join_nested_control().replace("stamp:0", "stamp:finish(m2)"),
+            "changes owner state",
+        ),
+        (
+            "different-tag",
+            s.replace("Gate::Right=>Maybe::Some(id)", "Gate::Right=>Maybe::None"),
+            "unequal identity",
+        ),
+        (
+            "different-member",
+            MEMBER_JOIN_DISTINCT.replace(
+                "Gate::Right=>Maybe::Some(id)",
+                "Gate::Right=>Maybe::Some(other_id)",
+            ),
+            "unequal identity",
+        ),
+        (
+            "different-domain",
+            member_join_cross_control().replace(
+                "Gate::Right=>Maybe::Some(id)",
+                "Gate::Right=>Maybe::Some(other_id)",
+            ),
+            "unequal identity",
+        ),
+        (
+            "unselected-payload",
+            member_join_programs()[3].1.replace(
+                "let known:Maybe<MemberId<Counter>> = Maybe::Some(id)",
+                "let known:Maybe<MemberId<Counter>> = Maybe::None",
+            ),
+            "exact concrete identity",
+        ),
+        (
+            "plain-shadow",
+            s.replace("enum Gate{Left,Right}", "enum Gate{Left(u64),Right}")
+                .replace("return Gate::Left;", "return Gate::Left(41);")
+                .replace(
+                    "Gate::Left=>Maybe::Some(id)",
+                    "Gate::Left(id)=>Maybe::Some(id)",
+                ),
+            "exact concrete identity",
+        ),
+        (
+            "untyped",
+            s.replace(JOIN_PREFIX, "let present=match g{"),
+            "bounded state proof",
+        ),
+        (
+            "terminal-arm",
+            s.replace("Gate::Right=>Maybe::Some(id)", "Gate::Right=>return 0"),
+            "unsupported member match result arm",
+        ),
+        (
+            "ordinary-escape",
+            s.replace(
+                "fn main()->u64{",
+                "fn leak(v:Maybe<MemberId<Counter>>)->u64{return 0;}fn main()->u64{",
+            )
+            .replace(
+                "let alias=present;",
+                "let alias=present;let escaped=leak(alias);",
+            ),
+            "ordinary function boundary",
+        ),
+        (
+            "return-escape",
+            s.replace("let alias=present;", "let alias=present;return alias;"),
+            "member identity",
+        ),
+        (
+            "stale-join",
+            s.replace(
+                "let(empty,p)=take_field<Counter>(residual,.sentinel);",
+                "let late=alias;let(empty,p)=take_field<Counter>(residual,.sentinel);",
+            ),
+            "stale",
+        ),
+    ]
+}
+
+#[test]
+fn actual_rust_member_copy_match_expression_requires_equal_result() {
+    use super::typed_storage_source::compile_typed_storage_member_test;
+    for profile in [BuildProfile::Debug, BuildProfile::Release] {
+        for (name, src, expected, words) in member_join_programs() {
+            let artifact = compile_typed_storage_member_test(&src, profile)
+                .unwrap_or_else(|e| panic!("{name} {profile:?} exact equal match results: {e:?}"));
+            assert_member_join_wasm(&artifact.wasm, expected, words);
+        }
+        for (name, src, expected) in member_join_negatives() {
+            assert_ne!(src, MEMBER_JOIN, "missing mutation: {name}");
+            assert_ne!(src, MEMBER_JOIN_DISTINCT, "missing mutation: {name}");
+            let e = compile_typed_storage_member_test(&src, profile)
+                .err()
+                .unwrap_or_else(|| panic!("invalid member match result accepted: {name}"));
+            assert!(
+                e.iter().any(|e| e.message.contains(expected)),
+                "{name}: {e:?}"
+            );
+        }
+    }
+}
+
+fn assert_member_join_wasm(wasm: &[u8], expected: u64, words: usize) {
+    let authority = member_source_authority(words);
+    assert!(crate::load_bootstrap_artifact(wasm.to_vec()).is_err());
+    assert!(execute_test(wasm, 250_000, &authority).is_err());
+    let r = super::host_typed_storage_abi::execute_member_test(wasm, 250_000, &authority).unwrap();
+    assert_eq!(r.value, expected);
+    let slots = words / 2;
+    let count = slots as u64;
+    assert_eq!(
+        (
+            r.storage.allocations,
+            r.storage.releases,
+            r.storage.field_writes,
+            r.storage.live_copy_writes,
+            r.storage.copy_reads,
+            r.storage.field_takes,
+            r.live_capabilities,
+            r.storage.reserved_words
+        ),
+        (count, count, count * 2 + 1, 1, 1, count * 2, 0, 0)
+    );
+    assert_eq!((r.member_handles, r.member_validations), (slots, 2));
+}
+
+#[test]
+fn actual_native_member_copy_match_expression_requires_equal_result() {
+    use super::typed_storage_source::compile_typed_storage_member_test;
+    let modules = [
+        crate::SourceModule {
+            path: "alloc::typed",
+            source: include_str!("../../library/alloc/typed.nk"),
+        },
+        crate::SourceModule {
+            path: "alloc::typed::test_member",
+            source: crate::modules::TYPED_TEST_MEMBER_SOURCE,
+        },
+    ];
+    let evidence = std::env::var("NATK_NATIVE_MEMBER_JOIN_EVIDENCE").ok();
+    for (profile, marker, build) in [
+        ("release", "@typed-member", BuildProfile::Release),
+        ("debug", "@typed-member-dbg", BuildProfile::Debug),
+    ] {
+        for (name, src, expected, words) in member_join_programs() {
+            let native = if let Some(dir) = evidence.as_ref() {
+                std::fs::read(std::path::Path::new(dir).join(format!("{name}-{profile}.wasm")))
+                    .unwrap()
+            } else {
+                let (status, out) = native_typed_publication(&src, &modules, marker);
+                assert_eq!(status, crate::Value::U64(0), "{name} {profile}");
+                out.unwrap()
+            };
+            let rust = compile_typed_storage_member_test(&src, build).unwrap();
+            for (engine, wasm) in [
+                ("Native", native.as_slice()),
+                ("Rust", rust.wasm.as_slice()),
+            ] {
+                assert_member_join_wasm(wasm, expected, words);
+                println!(
+                    "{engine} {name} {profile}: {expected}, actual equal branch identity, {words} words, all owner slots drained"
+                );
+            }
+        }
+        if evidence.is_none() {
+            for (name, src, _) in member_join_negatives() {
+                let (status, out) = native_typed_publication(&src, &modules, marker);
+                assert_ne!(status, crate::Value::U64(0), "{name} {profile}");
+                assert!(out.is_none(), "{name} {profile}");
+            }
+        }
+    }
+}

@@ -865,12 +865,28 @@ impl<'a, 'b> Check<'a, 'b> {
         let Ok(ty) = scalar(annotation, self.enums) else {
             return Ok(None);
         };
-        let Some(id) = ty.enum_id() else {
-            return Ok(None);
-        };
         if !self.type_contains_member(ty) {
             return Ok(None);
         }
+        let mut node = value;
+        while let Expr::Group(inner) = &node.value {
+            node = inner;
+        }
+        if let Expr::NominalMatch { value: input, arms } = &node.value {
+            return self
+                .member_match_initializer(input, arms, ty, node.span)
+                .map(Some);
+        }
+        self.member_enum_initializer_type(node, ty)
+    }
+    fn member_enum_initializer_type(
+        &mut self,
+        value: &Spanned<Expr<'a>>,
+        ty: ScalarType,
+    ) -> CResult<Option<Fact>> {
+        let Some(id) = ty.enum_id() else {
+            return Ok(None);
+        };
         if self.enums[id as usize].noncopy {
             return fail(
                 value.span,
@@ -927,6 +943,84 @@ impl<'a, 'b> Check<'a, 'b> {
             tag,
             payload: Box::new(payload),
         }))
+    }
+    // Only explicitly typed local Copy results are admitted here. Check
+    // every arm in its own lexical scope; ordinary Body independently
+    // verifies exhaustive patterns and actual value typing. Neither a
+    // plain pattern nor an unselected known variant can create identity.
+    fn member_match_initializer(
+        &mut self,
+        input: &Spanned<Expr<'a>>,
+        arms: &[Spanned<crate::NominalExprArm<'a>>],
+        ty: ScalarType,
+        span: Span,
+    ) -> CResult<Fact> {
+        if Body::new(self.signatures, self.enums, None, self.module).noncopy(ty) {
+            return fail(span, "member match result requires concrete Copy type");
+        }
+        let scrutinee = self.expr(input)?;
+        let base = self.scopes.clone();
+        let mut common = None;
+        for arm in arms {
+            if arm.value.returns || arm.value.named_bindings.is_some() {
+                return fail(arm.span, "unsupported member match result arm");
+            }
+            self.scopes = base.clone();
+            self.scopes.push(HashMap::new());
+            let payload = match &scrutinee {
+                Fact::Plain => Fact::Plain,
+                Fact::Enum { ty, tag, payload } => {
+                    let body = Body::new(self.signatures, self.enums, None, self.module);
+                    let (actual, selected, _) =
+                        body.resolve_match_variant(NominalPattern::expression(&arm.value), *ty)?;
+                    if actual != *ty || body.variant_is_named(actual, selected) {
+                        return fail(
+                            arm.span,
+                            "member match expression requires exact positional variant",
+                        );
+                    }
+                    if selected == *tag {
+                        payload.as_ref().clone()
+                    } else {
+                        Fact::Plain
+                    }
+                }
+                _ => return fail(input.span, "unsupported member match input"),
+            };
+            if let Some(binding) = &arm.value.binding {
+                self.bind(binding, payload)?;
+            } else {
+                self.ordinary(payload, arm.span)?;
+            }
+            let result = if let Some(f) = self.member_enum_initializer_type(&arm.value.value, ty)? {
+                f
+            } else {
+                self.expr(&arm.value.value)?
+            };
+            self.scope_exit(arm.span)?;
+            // This bounded Copy merge permits no owner transfer in a
+            // yielding arm. Equality to entry also prevents retaining a
+            // result fact after the corresponding physical slot changed.
+            if self.scopes != base {
+                return fail(arm.span, "member match result changes owner state");
+            }
+            if result.tracked() || !self.member_fact_matches(&result, ty, 0) {
+                return fail(
+                    arm.span,
+                    "member match result requires exact concrete identity",
+                );
+            }
+            self.check_member_use(&result, arm.span)?;
+            if common.as_ref().is_some_and(|first| first != &result) {
+                return fail(arm.span, "member match results have unequal identity");
+            }
+            common = Some(result);
+        }
+        common.ok_or_else(|| Diagnostic {
+            phase: Phase::Type,
+            span,
+            message: "member match has no yielding identity".into(),
+        })
     }
     fn member_assignment_target(&self, target: &Spanned<Expr<'a>>) -> bool {
         match &target.value {

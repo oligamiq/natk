@@ -31,6 +31,7 @@ use bootstrap::lexer_input::next;
 use bootstrap::parser::ExprNode;
 use bootstrap::parser::Parse;
 use bootstrap::parser::expression;
+use bootstrap::parser::nominal_expr_arm;
 use bootstrap::parser::generic_callee;
 use bootstrap::parser::token_span;
 use bootstrap::parser::identity;
@@ -773,13 +774,22 @@ fn type_contains_member(s:&Input,symbols:&Block,layout:&Block,ty:u64,depth:u64)-
         }
     }return false;
 }
-fn explicit_member_enum_type(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,owner:u64,n:SyntaxNode)->u64{
+fn member_match_expression(s:&Input,a:u64,z:u64,depth:u64)->bool{
+    if depth>=64{return false;}
+    match expression(&s,a,1,z){
+        Parse::Ok(n)=>{
+            if n.kind==27{return true;}
+            if n.kind==6{return member_match_expression(&s,n.left_start,n.left_end,depth+1);}return false;
+        },Parse::Err(e)=>{return false;},
+    }
+}
+fn explicit_member_initializer_type(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,owner:u64,n:SyntaxNode)->u64{
     if n.kind!=31{return 0;}
     let tok:Token=next(&s,n.name_end);if symbol(&s,tok)!=58{return 0;}
     match type_parse(&s,token_span(tok).end,n.body_start){
         Parsed::Ok(t)=>{
             let ty:u64=instance_parsed_type(&s,&layout,&sigs,owner,t);
-            if type_kind(&layout,ty)==4&&type_contains_member(&s,&symbols,&layout,ty,0){return ty;}return 0;
+            if type_contains_member(&s,&symbols,&layout,ty,0)&&(type_kind(&layout,ty)==4||member_match_expression(&s,n.body_start,n.body_end,0)){return ty;}return 0;
         },Parsed::Err(e)=>{return 0;},
     }
 }
@@ -828,12 +838,75 @@ fn flow_member_enum_initializer(s:&Input,symbols:&Block,layout:&Block,sigs:&Bloc
         },Parse::Err(e)=>{return bad(18,e.start,e.end);},
     }
 }
+// Exact Copy result consensus; immutable fact records preserve the
+// selected concrete payload identity, never a union of possible owners.
+// Ordinary typing independently verifies all patterns/exhaustiveness.
+fn flow_member_match_initializer(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,states:&mut Block,f:&mut Block,owner:u64,n:ExprNode,ty:u64,depth:u64)->CheckResult{
+    if depth>=64||type_noncopy(&layout,ty){return bad(18,n.start,n.end);}
+    let input:CheckResult=flow_span(&s,&symbols,&layout,&sigs,&mut b,&mut states,&mut f,owner,n.left_start,n.left_end,depth+1);
+    if input.code!=0{return input;}
+    if input.value!=0&&field(&f,input.value,0)!=9{return bad(18,n.left_start,n.left_end);}
+    let initial:u64=snapshot(&b,&mut states);if initial==missing(){return bad(11,n.start,n.end);}
+    let mut common:u64=missing();let mut at:u64=n.right_start;let mut i:u64=0;
+    while i<n.arity{
+        if i!=0&&!restore(&mut b,&states,initial){return bad(11,n.start,n.end);}
+        let base:u64=row_count(&b);
+        match nominal_expr_arm(&s,at,n.right_end){
+            Parse::Ok(arm)=>{
+                if arm.op!=0||arm.arity>1{return bad(18,arm.start,arm.end);}
+                let first:Token=next(&s,arm.left_start);let mut variant:Span=token_span(first);
+                let path:Token=next(&s,variant.end);
+                if symbol(&s,path)==14906{variant=token_span(next(&s,token_span(path).end));}
+                let mut payload:u64=0;
+                if input.value!=0{
+                    let input_ty:u64=field(&f,input.value,1);
+                    let resolved:PatternHead=nominal_pattern_head(&s,&layout,sig_field(&sigs,owner,2),input_ty,arm.start,arm.left_end,instance_environment(&sigs,owner));
+                    if resolved.code!=0||resolved.variant_start!=variant.start||resolved.variant_end!=variant.end{return bad(18,arm.start,arm.end);}
+                    let member:u64=member_lookup(&s,&layout,input_ty,variant.start,variant.end);
+                    if member==0||member_named(&layout,member){return bad(18,arm.start,arm.end);}
+                    if member_ordinal(&layout,member)==field(&f,input.value,2){payload=field(&f,input.value,3);}
+                }
+                if arm.arity==1{
+                    let paren:Token=next(&s,variant.end);let name:Token=next(&s,token_span(paren).end);let p:Span=token_span(name);
+                    if symbol(&s,paren)!=40||!identity(name){return bad(20,arm.start,arm.end);}
+                    let bound:CheckResult=bind(&s,&mut b,p.start,p.end,depth+1,payload);if bound.code!=0{return bound;}
+                }else if !plain_fact(&f,payload){return bad(18,arm.start,arm.end);}
+                let mut result:CheckResult=okay(0);
+                if type_kind(&layout,ty)==4{
+                    result=flow_member_enum_initializer(&s,&symbols,&layout,&sigs,&mut b,&mut states,&mut f,owner,arm.right_start,arm.right_end,ty,depth+1);
+                }else{
+                    result=flow_span(&s,&symbols,&layout,&sigs,&mut b,&mut states,&mut f,owner,arm.right_start,arm.right_end,depth+1);
+                }
+                if result.code!=0{return result;}
+                let exited:CheckResult=scope_exit(&mut b,&f,base,arm.start,arm.end);if exited.code!=0{return exited;}
+                if !equivalent(&b,&states,&f,initial){return bad(19,arm.start,arm.end);}
+                if tracked_fact(&f,result.value,0)||!member_fact_matches(&s,&symbols,&layout,&sigs,&f,result.value,ty,0)||!member_use(&b,&f,result.value,0){return bad(18,arm.start,arm.end);}
+                if common==missing(){common=result.value;}
+                else if !fact_equal(&f,common,result.value,0){return bad(19,arm.start,arm.end);}
+                at=token_span(next(&s,arm.end)).end;
+            },Parse::Err(e)=>{return bad(20,e.start,e.end);},
+        }i=i+1;
+    }
+    if common==missing(){return bad(18,n.start,n.end);}
+    if !restore(&mut b,&states,initial)||!trim(&mut states,initial){return bad(11,n.start,n.end);}
+    return okay(common);
+}
+fn flow_member_initializer(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,states:&mut Block,f:&mut Block,owner:u64,a:u64,z:u64,ty:u64,depth:u64)->CheckResult{
+    if depth>=64{return bad(20,a,z);}
+    match expression(&s,a,1,z){
+        Parse::Ok(n)=>{
+            if n.kind==6{return flow_member_initializer(&s,&symbols,&layout,&sigs,&mut b,&mut states,&mut f,owner,n.left_start,n.left_end,ty,depth+1);}
+            if n.kind==27{return flow_member_match_initializer(&s,&symbols,&layout,&sigs,&mut b,&mut states,&mut f,owner,n,ty,depth+1);}
+        },Parse::Err(e)=>{return bad(20,e.start,e.end);},
+    }
+    return flow_member_enum_initializer(&s,&symbols,&layout,&sigs,&mut b,&mut states,&mut f,owner,a,z,ty,depth);
+}
 fn flow_stmt(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,states:&mut Block,f:&mut Block,owner:u64,n:SyntaxNode,depth:u64)->CheckResult{
     if depth>=64{return bad(20,n.start,n.end);}
     if n.kind==31||n.kind==46{
-        let ty:u64=explicit_member_enum_type(&s,&symbols,&layout,&sigs,owner,n);
+        let ty:u64=explicit_member_initializer_type(&s,&symbols,&layout,&sigs,owner,n);
         let mut fact:CheckResult=okay(0);
-        if ty!=0{fact=flow_member_enum_initializer(&s,&symbols,&layout,&sigs,&mut b,&mut states,&mut f,owner,n.body_start,n.body_end,ty,0);}
+        if ty!=0{fact=flow_member_initializer(&s,&symbols,&layout,&sigs,&mut b,&mut states,&mut f,owner,n.body_start,n.body_end,ty,0);}
         else{fact=flow_span(&s,&symbols,&layout,&sigs,&mut b,&mut states,&mut f,owner,n.body_start,n.body_end,0);}
         if fact.code!=0{return fact;}
         let carrier:CheckResult=check_member_tuple_initializer(&s,&symbols,&layout,&sigs,&f,owner,n,fact.value);

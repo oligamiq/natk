@@ -1,0 +1,59 @@
+use alloc::typed::Memory;
+use alloc::typed::ReserveResult;
+use alloc::typed::Closing;
+use alloc::typed::open;
+use alloc::typed::reserve;
+use alloc::typed::init_field;
+use alloc::typed::commit;
+use alloc::typed::write_field;
+use alloc::typed::read_field;
+use alloc::typed::take_field;
+use alloc::typed::release_outstate;
+use alloc::typed::close;
+use alloc::typed::test_member::MemberId;
+use alloc::typed::test_member::member;
+use alloc::typed::test_member::validate_member;
+struct Counter{value:u64,sentinel:u64}
+enum Maybe<T>{None,Some(T)}
+enum Gate{Left,Right}
+fn gate(v:u64)->Gate{if v==41{return Gate::Left;}return Gate::Right;}
+fn finish(m:Memory)->u64{match close(m){Closing::Closed=>{return 0;},Closing::Busy(m)=>{return finish(m);},}}
+fn main()->u64{
+    let m0=open(2);
+    let(m1,r)=reserve<Counter>(m0);
+    match r{
+        ReserveResult::Err(e)=>{return finish(m1)+1000+e;},
+        ReserveResult::Ok(s)=>{
+            let s1=init_field<Counter>(s,.value,41);
+            let s2=init_field<Counter>(s1,.sentinel,73);
+            let out=commit<Counter>(s2);
+            let(m2,out1,id)=member<Counter>(m1,out);
+            let(out2,n)=read_field<Counter>(out1,.value);
+            let g=gate(n);
+            let branch:u64=n*100000;
+            let present:Maybe<MemberId<Counter>> = match g{
+                Gate::Left=>Maybe::Some(id),
+                Gate::Right=>Maybe::Some(id)
+            };
+            let alias=present;
+            match alias{
+                Maybe::Some(member_alias)=>{
+                    let(m3,first)=validate_member<Counter>(m2,member_alias);
+                    let renamed=out2;
+                    let updated=write_field<Counter>(renamed,.value,42);
+                    let(m4,second)=validate_member<Counter>(m3,id);
+                    let(residual,v)=take_field<Counter>(updated,.value);
+                    let(empty,p)=take_field<Counter>(residual,.sentinel);
+                    let m5=release_outstate<Counter>(m4,empty);
+                    return finish(m5)+branch+v*10000+p*100+first*10+second;
+                },
+                Maybe::None=>{
+                    let(residual,v)=take_field<Counter>(out2,.value);
+                    let(empty,p)=take_field<Counter>(residual,.sentinel);
+                    let m5=release_outstate<Counter>(m2,empty);
+                    return finish(m5)+branch+v*10000+p*100;
+                },
+            }
+        },
+    }
+}
