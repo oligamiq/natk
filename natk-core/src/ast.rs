@@ -67,8 +67,19 @@ pub(crate) enum TypedStorageHost {
     InitOwnerField,
     TakeOwnerField,
     RollbackOwnerField,
+    MemberMint,
+    MemberValidate,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TypedStorageTestMode {
+    Copy,
+    Owner,
+    Member,
 }
 impl TypedStorageHost {
+    pub(crate) fn test_member(self) -> bool {
+        matches!(self, Self::MemberMint | Self::MemberValidate)
+    }
     pub(crate) fn test_owner(self) -> bool {
         matches!(
             self,

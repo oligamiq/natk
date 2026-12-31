@@ -351,14 +351,91 @@ fn owner_source(s:&Input,a:u64,b:u64)->bool{
     return true;
 }
 
+// alloc::typed::test_member: library/alloc/typed_test_member.nk
+
+fn member_path(s:&Input,a:u64,b:u64)->bool{
+    if b<a||b-a!=25{return false;}
+    if !exact_chunk(&s,a+0,8375070655794408545,8){return false;}
+    if !exact_chunk(&s,a+8,7310532117596041337,8){return false;}
+    if !exact_chunk(&s,a+16,7305521827942462579,8){return false;}
+    if !exact_chunk(&s,a+24,114,1){return false;}
+    return true;
+}
+
+fn member_source(s:&Input,a:u64,b:u64)->bool{
+    if b<a||b-a!=467{return false;}
+    if !exact_chunk(&s,a+0,7306916072670637871,8){return false;}
+    if !exact_chunk(&s,a+8,7598258805716173109,8){return false;}
+    if !exact_chunk(&s,a+16,8390328290722996598,8){return false;}
+    if !exact_chunk(&s,a+24,8391162080156084525,8){return false;}
+    if !exact_chunk(&s,a+32,7161130726890365728,8){return false;}
+    if !exact_chunk(&s,a+40,7599383957995531892,8){return false;}
+    if !exact_chunk(&s,a+48,8295749679336876403,8){return false;}
+    if !exact_chunk(&s,a+56,2334956330884556144,8){return false;}
+    if !exact_chunk(&s,a+64,3399947494244511343,8){return false;}
+    if !exact_chunk(&s,a+72,8079564523522977312,8){return false;}
+    if !exact_chunk(&s,a+80,8030798171874288245,8){return false;}
+    if !exact_chunk(&s,a+88,3405927621687734901,8){return false;}
+    if !exact_chunk(&s,a+96,7161056990890914402,8){return false;}
+    if !exact_chunk(&s,a+104,5282793970537293155,8){return false;}
+    if !exact_chunk(&s,a+112,8007521500899995424,8){return false;}
+    if !exact_chunk(&s,a+120,2340027244185478258,8){return false;}
+    if !exact_chunk(&s,a+128,8101246892822982504,8){return false;}
+    if !exact_chunk(&s,a+136,7310315306741953135,8){return false;}
+    if !exact_chunk(&s,a+144,4195775333060600096,8){return false;}
+    if !exact_chunk(&s,a+152,5564824492442679668,8){return false;}
+    if !exact_chunk(&s,a+160,8433618645001661797,8){return false;}
+    if !exact_chunk(&s,a+168,7165064744911529331,8){return false;}
+    if !exact_chunk(&s,a+176,4207599485619288634,8){return false;}
+    if !exact_chunk(&s,a+184,8386112020364480314,8){return false;}
+    if !exact_chunk(&s,a+192,8026359166954781541,8){return false;}
+    if !exact_chunk(&s,a+200,2333556681002023280,8){return false;}
+    if !exact_chunk(&s,a+208,5557569910696211571,8){return false;}
+    if !exact_chunk(&s,a+216,4351683895622790501,8){return false;}
+    if !exact_chunk(&s,a+224,8462652310340451924,8){return false;}
+    if !exact_chunk(&s,a+232,723528353351809637,8){return false;}
+    if !exact_chunk(&s,a+240,8370067946607237923,8){return false;}
+    if !exact_chunk(&s,a+248,7882826979255611513,8){return false;}
+    if !exact_chunk(&s,a+256,8389759074311497058,8){return false;}
+    if !exact_chunk(&s,a+264,7286932453615885609,8){return false;}
+    if !exact_chunk(&s,a+272,7955081450534302840,8){return false;}
+    if !exact_chunk(&s,a+280,4355655263037254944,8){return false;}
+    if !exact_chunk(&s,a+288,8245929725129145940,8){return false;}
+    if !exact_chunk(&s,a+296,8751179541575973497,8){return false;}
+    if !exact_chunk(&s,a+304,8453039297357706028,8){return false;}
+    if !exact_chunk(&s,a+312,6069837948314219380,8){return false;}
+    if !exact_chunk(&s,a+320,7882791558019098942,8){return false;}
+    if !exact_chunk(&s,a+328,8319403394569171567,8){return false;}
+    if !exact_chunk(&s,a+336,3188078204601786740,8){return false;}
+    if !exact_chunk(&s,a+344,7226432856861271373,8){return false;}
+    if !exact_chunk(&s,a+352,6567103930847614012,8){return false;}
+    if !exact_chunk(&s,a+360,8104636721531154280,8){return false;}
+    if !exact_chunk(&s,a+368,7305521827942458469,8){return false;}
+    if !exact_chunk(&s,a+376,7017850033562607474,8){return false;}
+    if !exact_chunk(&s,a+384,7094699977807062388,8){return false;}
+    if !exact_chunk(&s,a+392,2336931036723176736,8){return false;}
+    if !exact_chunk(&s,a+400,7235433442196876902,8){return false;}
+    if !exact_chunk(&s,a+408,7092436508604724321,8){return false;}
+    if !exact_chunk(&s,a+416,7308542018458514021,8){return false;}
+    if !exact_chunk(&s,a+424,7882791636322905965,8){return false;}
+    if !exact_chunk(&s,a+432,5564870692450169455,8){return false;}
+    if !exact_chunk(&s,a+440,4351683895622790501,8){return false;}
+    if !exact_chunk(&s,a+448,7299534818548203092,8){return false;}
+    if !exact_chunk(&s,a+456,3762323372591181677,8){return false;}
+    if !exact_chunk(&s,a+464,670505,3){return false;}
+    return true;
+}
+
 pub fn typed_contract_path(s:&Input,a:u64,b:u64)->u64{
     if base_path(&s,a,b){return 1;}
     if owner_path(&s,a,b){return 2;}
+    if member_path(&s,a,b){return 3;}
     return 0;
 }
 
 pub fn typed_contract_matches(s:&Input,kind:u64,a:u64,b:u64)->bool{
     if kind==1{return base_source(&s,a,b);}
     if kind==2{return owner_source(&s,a,b);}
+    if kind==3{return member_source(&s,a,b);}
     return false;
 }

@@ -1,0 +1,12 @@
+// Stage5A2b private opt-in test contract. Provisional spelling only;
+// not a public source ID/brand/access API or an ordinary host import.
+use alloc::typed::Memory;
+use alloc::typed::Outstate;
+
+#[copy]
+pub struct MemberId<T>{opaque:u64}
+
+#[host(typed_member_mint)]
+pub extern fn member<T>(memory:Memory,slot:Outstate<T>)->(Memory,Outstate<T>,MemberId<T>);
+#[host(typed_member_validate)]
+pub extern fn validate_member<T>(memory:Memory,id:MemberId<T>)->(Memory,u64);

@@ -5,7 +5,7 @@
 //! The raw guest receives random bearer tokens, never private backend IDs.
 
 use super::host_typed_storage::{
-    CopyWords, DomainId, FieldKey, FieldKind, FieldLayout, FieldValue, LayoutId, SlotId,
+    CopyWords, DomainId, FieldKey, FieldKind, FieldLayout, FieldValue, LayoutId, MemberId, SlotId,
     StorageReport, TypedStorage,
 };
 use crate::codrive::{ColdOp, Completion, DriveReport, Driver, ParkedOp, Step};
@@ -14,6 +14,7 @@ use wasmi::{Caller, Config, Engine, Error, Linker, Module, Store};
 
 const ABI: &str = "natk.typed_storage.v1";
 const OWNER_ABI: &str = "natk.typed_storage.test_owner.v1";
+const MEMBER_ABI: &str = "natk.typed_storage.test_member.v1";
 const MAX_CAPABILITIES: usize = 4096;
 const MAX_ARTIFACT_BYTES: usize = 256 * 1024;
 const MAX_TEST_FUEL: u64 = 2_000_000;
@@ -35,6 +36,10 @@ pub(super) struct Report {
     pub(super) storage: StorageReport,
     pub(super) drive: DriveReport,
     pub(super) live_capabilities: usize,
+    // Issued nonowning member handles, including stale ones. They are
+    // not resources requiring guest settlement.
+    pub(super) member_handles: usize,
+    pub(super) member_validations: u64,
 }
 #[derive(Clone, Copy, Debug)]
 struct SlotRef {
@@ -47,6 +52,7 @@ enum Capability {
     Init(SlotRef),
     Outstate(SlotRef),
     Owner(ParkedOp),
+    Member(MemberId),
 }
 struct Entry {
     token: i64,
@@ -140,7 +146,17 @@ impl Capabilities {
     fn live(&self) -> usize {
         self.entries[..self.next]
             .iter()
-            .filter(|e| e.value.is_some())
+            .filter(|e| {
+                e.value
+                    .as_ref()
+                    .is_some_and(|v| !matches!(v, Capability::Member(_)))
+            })
+            .count()
+    }
+    fn member_handles(&self) -> usize {
+        self.entries[..self.next]
+            .iter()
+            .filter(|e| matches!(e.value.as_ref(), Some(Capability::Member(_))))
             .count()
     }
 }
@@ -154,6 +170,8 @@ struct State {
     registered: Vec<Registered>,
     capabilities: Capabilities,
     driver: Option<Driver>,
+    allow_member: bool,
+    member_validations: u64,
 }
 fn host_error(e: impl std::fmt::Debug) -> Error {
     Error::new(format!("typed ABI {e:?}"))
@@ -163,6 +181,17 @@ fn index(raw: i64) -> Result<usize, Error> {
 }
 impl State {
     fn new(authority: &TestAuthority) -> Result<Self, Error> {
+        Self::new_mode(authority, false)
+    }
+    fn new_member(authority: &TestAuthority) -> Result<Self, Error> {
+        Self::new_mode(authority, true)
+    }
+    fn new_mode(authority: &TestAuthority, allow_member: bool) -> Result<Self, Error> {
+        if allow_member && authority.owner_capacity.is_some() {
+            return Err(Error::new(
+                "typed ABI member mode is separate from test owner authority",
+            ));
+        }
         if authority.owner_capacity.is_some_and(|n| n == 0 || n > 2) {
             return Err(Error::new("typed ABI test-owner capacity invalid"));
         }
@@ -201,6 +230,8 @@ impl State {
             registered,
             capabilities,
             driver,
+            allow_member,
+            member_validations: 0,
         })
     }
     fn layout(&self, raw: i64) -> Result<&Registered, Error> {
@@ -323,6 +354,53 @@ impl State {
         slot.id = self.storage.commit(slot.id).map_err(host_error)?;
         self.capabilities.revoke(si);
         Ok(self.capabilities.publish(Capability::Outstate(slot)))
+    }
+    // Separate explicitly authorized test-only identity operations.
+    // Neither owner bearer is consumed or regenerated, and an identity
+    // cannot obtain the current slot or read/write capability.
+    fn member_mint(
+        &mut self,
+        domain: i64,
+        token: i64,
+        layout: i64,
+    ) -> Result<(i64, i64, i64), Error> {
+        if !self.allow_member {
+            return Err(Error::new("typed ABI member authority not granted"));
+        }
+        let (_, d) = self.domain(domain)?;
+        let (_, slot) = self.slot(token, false)?;
+        if slot.domain != d {
+            return Err(Error::new("typed ABI slot belongs to a different domain"));
+        }
+        let layout = self.layout(layout)?.id;
+        self.capabilities.prepare(1)?;
+        let member = self
+            .storage
+            .member_id(d, layout, slot.id)
+            .map_err(host_error)?;
+        let handle = self.capabilities.publish(Capability::Member(member));
+        Ok((domain, token, handle))
+    }
+    fn member_validate(
+        &mut self,
+        domain: i64,
+        handle: i64,
+        layout: i64,
+    ) -> Result<(i64, i64), Error> {
+        if !self.allow_member {
+            return Err(Error::new("typed ABI member authority not granted"));
+        }
+        let (_, d) = self.domain(domain)?;
+        let (_, cap) = self.capabilities.lookup(handle)?;
+        let Capability::Member(member) = cap else {
+            return Err(Error::new("typed ABI expected nonowning member"));
+        };
+        let layout = self.layout(layout)?.id;
+        self.storage
+            .validate_member(d, layout, *member)
+            .map_err(host_error)?;
+        self.member_validations = self.member_validations.saturating_add(1);
+        Ok((domain, 1))
     }
     fn read_word(&mut self, token: i64, layout: i64, ordinal: i64) -> Result<i64, Error> {
         let (_, slot) = self.slot(token, false)?;
@@ -460,11 +538,19 @@ impl State {
             storage: self.storage.report(),
             drive,
             live_capabilities: live,
+            member_handles: self.capabilities.member_handles(),
+            member_validations: self.member_validations,
         })
     }
 }
 
 pub(super) fn verify(bytes: &[u8], authority: &TestAuthority) -> Result<(), Error> {
+    verify_mode(bytes, authority, false)
+}
+pub(super) fn verify_member(bytes: &[u8], authority: &TestAuthority) -> Result<(), Error> {
+    verify_mode(bytes, authority, true)
+}
+fn verify_mode(bytes: &[u8], authority: &TestAuthority, allow_member: bool) -> Result<(), Error> {
     use wasmparser::{Encoding, ExternalKind, Parser, Payload, TypeRef, ValType, WasmFeatures};
     if bytes.len() > MAX_ARTIFACT_BYTES {
         return Err(Error::new("typed ABI artifact byte budget exceeded"));
@@ -524,6 +610,16 @@ pub(super) fn verify(bytes: &[u8], authority: &TestAuthority) -> Result<(), Erro
                         (ABI, "domain_close") => (1, 2),
                         (OWNER_ABI, "owner_new") if authority.owner_capacity.is_some() => (1, 2),
                         (OWNER_ABI, "owner_settle") if authority.owner_capacity.is_some() => (1, 1),
+                        (MEMBER_ABI, "member_mint")
+                            if allow_member && authority.owner_capacity.is_none() =>
+                        {
+                            (3, 3)
+                        }
+                        (MEMBER_ABI, "member_validate")
+                            if allow_member && authority.owner_capacity.is_none() =>
+                        {
+                            (3, 2)
+                        }
                         _ => return Err(Error::new("typed ABI unknown or unauthorized import")),
                     };
                     let sig = (
@@ -567,7 +663,14 @@ pub(super) fn verify(bytes: &[u8], authority: &TestAuthority) -> Result<(), Erro
             _ => {}
         }
     }
-    if !has_storage || has_owner != authority.owner_capacity.is_some() {
+    let mint = seen.contains(&(MEMBER_ABI, "member_mint"));
+    let validate = seen.contains(&(MEMBER_ABI, "member_validate"));
+    if !has_storage
+        || has_owner != authority.owner_capacity.is_some()
+        || mint != allow_member
+        || validate != allow_member
+        || (allow_member && has_owner)
+    {
         return Err(Error::new(
             "typed ABI explicit authority does not match imports",
         ));
@@ -587,15 +690,41 @@ pub(super) fn execute_test(
     fuel: u64,
     authority: &TestAuthority,
 ) -> Result<Report, Error> {
+    execute_mode(bytes, fuel, authority, false)
+}
+pub(super) fn execute_member_test(
+    bytes: &[u8],
+    fuel: u64,
+    authority: &TestAuthority,
+) -> Result<Report, Error> {
+    execute_mode(bytes, fuel, authority, true)
+}
+fn execute_mode(
+    bytes: &[u8],
+    fuel: u64,
+    authority: &TestAuthority,
+    allow_member: bool,
+) -> Result<Report, Error> {
     if fuel == 0 || fuel > MAX_TEST_FUEL {
         return Err(Error::new("typed ABI test fuel budget invalid"));
     }
-    verify(bytes, authority)?;
+    if allow_member {
+        verify_member(bytes, authority)?;
+    } else {
+        verify(bytes, authority)?;
+    }
     let mut config = Config::default();
     config.consume_fuel(true);
     let engine = Engine::new(&config);
     let module = Module::new(&engine, bytes)?;
-    let mut store = Store::new(&engine, State::new(authority)?);
+    let mut store = Store::new(
+        &engine,
+        if allow_member {
+            State::new_member(authority)?
+        } else {
+            State::new(authority)?
+        },
+    );
     store.set_fuel(fuel)?;
     let mut l = Linker::<State>::new(&engine);
     l.func_wrap(ABI, "domain_open", |mut c: Caller<'_, State>, b: i64| {
@@ -681,6 +810,20 @@ pub(super) fn execute_test(
             OWNER_ABI,
             "owner_settle",
             |mut c: Caller<'_, State>, o: i64| c.data_mut().owner_settle(o),
+        )?;
+    }
+    if allow_member {
+        l.func_wrap(
+            MEMBER_ABI,
+            "member_mint",
+            |mut c: Caller<'_, State>, d: i64, s: i64, t: i64| c.data_mut().member_mint(d, s, t),
+        )?;
+        l.func_wrap(
+            MEMBER_ABI,
+            "member_validate",
+            |mut c: Caller<'_, State>, d: i64, m: i64, t: i64| {
+                c.data_mut().member_validate(d, m, t)
+            },
         )?;
     }
     let instance = l.instantiate_and_start(&mut store, &module)?;

@@ -612,3 +612,210 @@ fn live_write_capability_exhaustion_is_atomic_and_owner_field_is_forbidden() {
     assert_eq!(state.capabilities.live(), 0);
     assert!(state.storage.ensure_drained().is_ok());
 }
+
+fn member_auth(capabilities: usize) -> TestAuthority {
+    let fields = vec![
+        FieldLayout {
+            offset: 0,
+            width: 1,
+            alignment: 1,
+            kind: FieldKind::CopyWords,
+        },
+        FieldLayout {
+            offset: 1,
+            width: 1,
+            alignment: 1,
+            kind: FieldKind::CopyWords,
+        },
+    ];
+    TestAuthority {
+        words: 4,
+        capabilities,
+        owner_capacity: None,
+        layouts: vec![
+            HostLayout {
+                size: 2,
+                alignment: 1,
+                fields: fields.clone(),
+            },
+            HostLayout {
+                size: 2,
+                alignment: 1,
+                fields,
+            },
+        ],
+    }
+}
+const MEMBER_IMPORTS: &str = r#"
+(import "natk.typed_storage.v1" "domain_open" (func $open (param i64) (result i64)))
+(import "natk.typed_storage.v1" "reserve" (func $reserve (param i64 i64) (result i64 i64 i64)))
+(import "natk.typed_storage.v1" "init_word" (func $init (param i64 i64 i64 i64) (result i64)))
+(import "natk.typed_storage.v1" "commit" (func $commit (param i64) (result i64)))
+(import "natk.typed_storage.v1" "write_word" (func $write (param i64 i64 i64 i64) (result i64)))
+(import "natk.typed_storage.v1" "take_word" (func $take (param i64 i64 i64) (result i64 i64)))
+(import "natk.typed_storage.v1" "release_empty" (func $release (param i64 i64) (result i64)))
+(import "natk.typed_storage.v1" "domain_close" (func $close (param i64) (result i64 i64)))
+(import "natk.typed_storage.test_member.v1" "member_mint" (func $mint (param i64 i64 i64) (result i64 i64 i64)))
+(import "natk.typed_storage.test_member.v1" "member_validate" (func $validate (param i64 i64 i64) (result i64 i64)))
+"#;
+fn member_wasm(body: &str) -> Vec<u8> {
+    wat::parse_str(format!(
+        r#"(module {MEMBER_IMPORTS}
+    (func (export "_start") (result i64)
+        (local $d i64)(local $other i64)(local $s i64)(local $old_d i64)(local $old_s i64)
+        (local $id i64)(local $alias i64)(local $tag i64)(local $v i64)(local $p i64)
+        {body}))"#
+    ))
+    .unwrap()
+}
+const MEMBER_START: &str = r#"
+ i64.const 2 call $open local.set $d
+ local.get $d i64.const 0 call $reserve local.set $s local.set $tag local.set $d
+ local.get $tag i64.eqz if else unreachable end
+ local.get $s i64.const 0 i64.const 0 i64.const 41 call $init local.set $s
+ local.get $s i64.const 0 i64.const 1 i64.const 73 call $init local.set $s
+ local.get $s call $commit local.set $s
+ "#;
+const MEMBER_MINT: &str = r#"
+ local.get $d local.set $old_d local.get $s local.set $old_s
+ local.get $d local.get $s i64.const 0 call $mint local.set $id local.set $s local.set $d
+ local.get $d local.get $old_d i64.ne if unreachable end
+ local.get $s local.get $old_s i64.ne if unreachable end
+ local.get $id local.set $alias
+ "#;
+const MEMBER_ROTATE: &str = r#"
+ local.get $d local.get $alias i64.const 0 call $validate local.set $tag local.set $d
+ local.get $tag i64.const 1 i64.ne if unreachable end
+ local.get $d local.get $old_d i64.ne if unreachable end
+ local.get $s i64.const 0 i64.const 0 i64.const 42 call $write local.set $s
+ local.get $s local.get $old_s i64.eq if unreachable end
+ local.get $d local.get $id i64.const 0 call $validate local.set $tag local.set $d
+ local.get $tag i64.const 1 i64.ne if unreachable end
+ "#;
+const MEMBER_DRAIN: &str = r#"
+ local.get $s i64.const 0 i64.const 0 call $take local.set $v local.set $s
+ local.get $s i64.const 0 i64.const 1 call $take local.set $p local.set $s
+ local.get $d local.get $s call $release local.set $d
+ "#;
+#[test]
+fn actual_raw_member_identity_requires_explicit_authority_and_preserves_bearers() {
+    let body = format!(
+        "{MEMBER_START}{MEMBER_MINT}{MEMBER_ROTATE}{MEMBER_DRAIN} local.get $d call $close drop local.set $tag local.get $tag i64.eqz if else unreachable end local.get $v i64.const 100 i64.mul local.get $p i64.add"
+    );
+    let bytes = member_wasm(&body);
+    assert!(
+        verify(&bytes, &member_auth(32)).is_err(),
+        "ordinary typed copy authority must not admit member imports"
+    );
+    let r = execute_member_test(&bytes, 100_000, &member_auth(32)).unwrap();
+    assert_eq!(r.value, 4273);
+    assert_eq!(
+        (
+            r.storage.allocations,
+            r.storage.releases,
+            r.storage.field_writes,
+            r.storage.live_copy_writes,
+            r.storage.copy_reads,
+            r.storage.field_takes,
+            r.live_capabilities,
+            r.storage.reserved_words
+        ),
+        (1, 1, 3, 1, 0, 2, 0, 0)
+    );
+    assert_eq!((r.member_handles, r.member_validations), (1, 2));
+}
+#[test]
+fn actual_raw_member_identity_rejects_forged_foreign_stale_and_wrong_kind() {
+    let pre = format!("{MEMBER_START}{MEMBER_MINT}");
+    let cases = [
+        (
+            format!("{pre} local.get $d i64.const 0 i64.const 0 call $validate drop"),
+            "invalid, foreign or expired capability",
+        ),
+        (
+            format!("{pre} local.get $id i64.const 0 i64.const 0 i64.const 5 call $write"),
+            "wrong slot phase or capability kind",
+        ),
+        (
+            format!("{pre} local.get $d local.get $s i64.const 0 call $validate drop"),
+            "expected nonowning member",
+        ),
+        (
+            format!("{pre} local.get $d local.get $id i64.const 1 call $validate drop"),
+            "WrongLayout",
+        ),
+        (
+            format!(
+                "{pre} i64.const 2 call $open local.set $other local.get $other local.get $id i64.const 0 call $validate drop"
+            ),
+            "WrongDomain",
+        ),
+        (
+            format!(
+                "{pre} i64.const 2 call $open local.set $other local.get $other local.get $s i64.const 0 call $mint drop drop"
+            ),
+            "different domain",
+        ),
+        (
+            format!(
+                "{pre} local.get $s i64.const 0 i64.const 0 call $take drop local.set $s local.get $d local.get $alias i64.const 0 call $validate drop"
+            ),
+            "WrongState",
+        ),
+        (
+            format!(
+                "{pre}{MEMBER_DRAIN} local.get $d local.get $id i64.const 0 call $validate drop"
+            ),
+            "InvalidMember",
+        ),
+        (
+            format!(
+                "{pre}{MEMBER_DRAIN} local.get $d i64.const 0 call $reserve local.set $s drop local.set $d local.get $s i64.const 0 i64.const 0 i64.const 99 call $init local.set $s local.get $s i64.const 0 i64.const 1 i64.const 88 call $init local.set $s local.get $s call $commit local.set $s local.get $d local.get $alias i64.const 0 call $validate drop"
+            ),
+            "InvalidMember",
+        ),
+        (
+            format!(
+                "{pre}{MEMBER_ROTATE} local.get $d local.get $old_s i64.const 0 call $mint drop drop"
+            ),
+            "invalid, foreign or expired capability",
+        ),
+    ];
+    for (body, expected) in cases {
+        let r = execute_member_test(&member_wasm(&body), 100_000, &member_auth(32));
+        let err = r.err().expect("invalid raw member operation admitted");
+        assert!(err.to_string().contains(expected), "{expected}: {err}");
+    }
+    // New raw adapter must not obtain identity authority simply from a
+    // foreign instance's token or exhaust issuer budget and mutate owners.
+    let mut a = State::new_member(&member_auth(7)).unwrap();
+    let d = a.domain_open(2).unwrap();
+    let (d, tag, s) = a.reserve(d, 0).unwrap();
+    assert_eq!(tag, 0);
+    let s = a.init_word(s, 0, 0, 41).unwrap();
+    let s = a.init_word(s, 0, 1, 73).unwrap();
+    let s = a.commit(s).unwrap();
+    let (d, s, id) = a.member_mint(d, s, 0).unwrap();
+    let mut b = State::new_member(&member_auth(8)).unwrap();
+    let other = b.domain_open(2).unwrap();
+    assert!(
+        b.member_validate(other, id, 0)
+            .unwrap_err()
+            .to_string()
+            .contains("invalid, foreign or expired capability")
+    );
+    let before = a.storage.report();
+    let n = a.capabilities.next;
+    assert!(
+        a.member_mint(d, s, 0)
+            .unwrap_err()
+            .to_string()
+            .contains("capability budget exhausted")
+    );
+    assert_eq!(a.storage.report(), before);
+    assert_eq!(a.capabilities.next, n);
+    assert_eq!(a.read_word(s, 0, 0).unwrap(), 41);
+    assert_eq!(a.member_validate(d, id, 0).unwrap(), (d, 1));
+    // These are intentionally failure fixtures, not successful exits.
+    // No unique host worker is allocated or silently settled through IDs.
+}

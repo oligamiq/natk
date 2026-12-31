@@ -22,6 +22,13 @@ enum Fact {
     Closing {
         origin: usize,
     },
+    // Local Copy identity fact, deliberately not an owning Slot.
+    Member {
+        layout: usize,
+        acquired: usize,
+        domain: usize,
+        stale: bool,
+    },
     Slot {
         layout: usize,
         acquired: usize,
@@ -44,8 +51,46 @@ impl Fact {
             _ => false,
         }
     }
+    fn contains_member(&self) -> bool {
+        match self {
+            Self::Member { .. } => true,
+            Self::Tuple(facts) => facts.iter().any(Self::contains_member),
+            _ => false,
+        }
+    }
     fn plain(&self) -> bool {
-        !self.active() && *self != Self::Moved
+        !self.active() && !self.contains_member() && *self != Self::Moved
+    }
+    fn member_slot_live(&self, layout: usize, acquired: usize, domain: usize, full: u16) -> bool {
+        match self {
+            Self::Slot {
+                layout: l,
+                acquired: a,
+                domain: Some(d),
+                mask,
+                phase: SlotPhase::Live,
+            } => *l == layout && *a == acquired && *d == domain && *mask == full,
+            Self::Tuple(facts) => facts
+                .iter()
+                .any(|f| f.member_slot_live(layout, acquired, domain, full)),
+            _ => false,
+        }
+    }
+    fn invalidate_members(&mut self, domain: usize, acquisition: Option<usize>) {
+        match self {
+            Self::Member {
+                domain: d,
+                acquired,
+                stale,
+                ..
+            } if *d == domain && acquisition.is_none_or(|a| a == *acquired) => *stale = true,
+            Self::Tuple(facts) => {
+                for f in facts {
+                    f.invalidate_members(domain, acquisition);
+                }
+            }
+            _ => {}
+        }
     }
     // Domain/Closing provenance is not partial-slot ownership, but
     // lexical transfer must preserve it only on the actual moved value.
@@ -92,6 +137,12 @@ struct Check<'a, 'b> {
 }
 impl<'a, 'b> Check<'a, 'b> {
     fn ordinary(&self, fact: Fact, span: Span) -> CResult<()> {
+        if fact.contains_member() {
+            return fail(
+                span,
+                "member identity cannot escape into ordinary value or call in this bounded lifetime proof",
+            );
+        }
         if fact.plain() {
             Ok(())
         } else {
@@ -101,20 +152,58 @@ impl<'a, 'b> Check<'a, 'b> {
             )
         }
     }
-    fn lookup(&mut self, name: &str, span: Span) -> CResult<Fact> {
-        for scope in self.scopes.iter_mut().rev() {
-            if let Some(fact) = scope.get_mut(name) {
-                if *fact == Fact::Moved {
-                    return fail(span, "typed slot state was already moved");
+    fn check_member_use(&self, fact: &Fact, span: Span) -> CResult<()> {
+        match fact {
+            Fact::Member {
+                layout,
+                acquired,
+                domain,
+                stale,
+            } => {
+                if *stale
+                    || !self.scopes.iter().flat_map(|s| s.values()).any(|f| {
+                        f.member_slot_live(
+                            *layout,
+                            *acquired,
+                            *domain,
+                            self.reservations[*layout].full,
+                        )
+                    })
+                {
+                    return fail(
+                        span,
+                        "member identity is stale or has no matching live allocation",
+                    );
                 }
-                if fact.tracked() {
-                    return Ok(std::mem::replace(fact, Fact::Moved));
-                }
-                return Ok(fact.clone());
             }
+            Fact::Tuple(facts) => {
+                for f in facts {
+                    self.check_member_use(f, span)?;
+                }
+            }
+            _ => {}
         }
-        // An actual ordinary name is checked independently by Body.
-        Ok(Fact::Plain)
+        Ok(())
+    }
+    fn invalidate_members(&mut self, domain: usize, acquisition: Option<usize>) {
+        for fact in self.scopes.iter_mut().flat_map(|s| s.values_mut()) {
+            fact.invalidate_members(domain, acquisition);
+        }
+    }
+    fn lookup(&mut self, name: &str, span: Span) -> CResult<Fact> {
+        let Some(index) = self.scopes.iter().rposition(|s| s.contains_key(name)) else {
+            // An actual ordinary name is checked independently by Body.
+            return Ok(Fact::Plain);
+        };
+        let fact = self.scopes[index].get(name).unwrap().clone();
+        if fact == Fact::Moved {
+            return fail(span, "typed slot state was already moved");
+        }
+        self.check_member_use(&fact, span)?;
+        if fact.tracked() {
+            *self.scopes[index].get_mut(name).unwrap() = Fact::Moved;
+        }
+        Ok(fact)
     }
     fn bind(&mut self, name: &Spanned<&'a str>, fact: Fact) -> CResult<()> {
         if name.value == "_" {
@@ -451,6 +540,88 @@ impl<'a, 'b> Check<'a, 'b> {
                     ),
                 }
             }
+            Role::MemberMint => {
+                let [memory, slot] = args else {
+                    return fail(span, "member mint requires exact domain and live owner");
+                };
+                let m = self.expr(memory)?;
+                let Fact::Domain { origin } = m else {
+                    return fail(memory.span, "member mint requires known domain origin");
+                };
+                let current = self.expr(slot)?;
+                let Fact::Slot {
+                    layout: actual,
+                    acquired,
+                    domain: Some(domain),
+                    mask,
+                    phase: SlotPhase::Live,
+                } = current
+                else {
+                    return fail(
+                        slot.span,
+                        "member mint requires known fully live acquired slot origin",
+                    );
+                };
+                let r = &self.reservations[actual];
+                if Some(actual) != layout
+                    || r.member.is_none()
+                    || mask != r.full
+                    || domain != origin
+                {
+                    return fail(
+                        span,
+                        "member mint domain origin or exact live layout differs",
+                    );
+                }
+                Ok(Fact::Tuple(vec![
+                    Fact::Domain { origin },
+                    Fact::Slot {
+                        layout: actual,
+                        acquired,
+                        domain: Some(domain),
+                        mask,
+                        phase: SlotPhase::Live,
+                    },
+                    Fact::Member {
+                        layout: actual,
+                        acquired,
+                        domain,
+                        stale: false,
+                    },
+                ]))
+            }
+            Role::MemberValidate => {
+                let [memory, id] = args else {
+                    return fail(span, "member validation requires exact domain and identity");
+                };
+                let m = self.expr(memory)?;
+                let Fact::Domain { origin } = m else {
+                    return fail(
+                        memory.span,
+                        "member validation requires known domain origin",
+                    );
+                };
+                let member = self.expr(id)?;
+                let Fact::Member {
+                    layout: actual,
+                    domain,
+                    stale: false,
+                    ..
+                } = member
+                else {
+                    return fail(
+                        id.span,
+                        "member validation requires actual nonowning identity proof",
+                    );
+                };
+                if Some(actual) != layout || origin != domain {
+                    return fail(
+                        span,
+                        "member validation domain origin or exact layout differs",
+                    );
+                }
+                Ok(Fact::Tuple(vec![Fact::Domain { origin }, Fact::Plain]))
+            }
             Role::Commit => {
                 let [slot] = args else {
                     return fail(span, "commit requires exact acquired InitSlot");
@@ -591,6 +762,13 @@ impl<'a, 'b> Check<'a, 'b> {
                                 _ => unreachable!("checked extraction"),
                             },
                         );
+                    }
+                    if phase == SlotPhase::Live
+                        && matches!(role, Role::TakeField | Role::TakeOwnerField)
+                    {
+                        if let Some(origin) = domain {
+                            self.invalidate_members(origin, Some(acquired));
+                        }
                     }
                     Ok(Fact::Tuple(vec![
                         Fact::Slot {
@@ -834,7 +1012,10 @@ impl<'a, 'b> Check<'a, 'b> {
                         },
                         Fact::Closing { origin } => match arm.value.variant.value {
                             "Busy" => Fact::Domain { origin },
-                            "Closed" => Fact::Plain,
+                            "Closed" => {
+                                self.invalidate_members(origin, None);
+                                Fact::Plain
+                            }
                             _ => {
                                 return fail(
                                     arm.span,
@@ -931,6 +1112,23 @@ pub(super) fn verify<'a>(
             }
         }
     }
+    let members: Vec<_> = module
+        .items
+        .iter()
+        .filter_map(|item| match &item.value {
+            Item::Struct(s) if s.generic_origin == Some("alloc::typed::test_member::MemberId") => {
+                scalar(
+                    &Spanned {
+                        value: Type::Named(s.name.value),
+                        span: s.name.span,
+                    },
+                    enums,
+                )
+                .ok()
+            }
+            _ => None,
+        })
+        .collect();
     let functions: HashMap<_, _> = module
         .items
         .iter()
@@ -953,6 +1151,19 @@ pub(super) fn verify<'a>(
                 return fail(
                     f.name.span,
                     "typed partial slot cannot cross an ordinary function boundary",
+                );
+            }
+            if !members.is_empty()
+                && sig
+                    .parameters
+                    .iter()
+                    .copied()
+                    .chain(std::iter::once(sig.result))
+                    .any(|ty| contains_partial(ty, enums, &members, 0))
+            {
+                return fail(
+                    f.name.span,
+                    "member identity cannot cross an ordinary function boundary in this bounded lifetime proof",
                 );
             }
             let mut check = Check {

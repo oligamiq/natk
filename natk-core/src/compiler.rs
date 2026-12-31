@@ -52,9 +52,9 @@ pub use host_source::{MAX_SOURCE_FILES, MAX_SOURCE_READ_BYTES, SourceBinding};
 use typed_storage_source::compile_typed_storage_test;
 #[cfg(all(test, unix))]
 pub(crate) fn probe_typed_placement_demand<'src>(
-    module: &crate::Module<'src>, owner_mode: bool,
+    module: &crate::Module<'src>, mode: crate::ast::TypedStorageTestMode,
 ) -> CResult<Option<(crate::ast::TypedStorageHost, &'src str, Span)>> {
-    typed_storage_source::probe_placement_demand(module, owner_mode)
+    typed_storage_source::probe_placement_demand(module, mode)
 }
 
 const CODRIVE_ABI: &str = "natk.codrive.test.v1";

@@ -767,7 +767,7 @@ pub(crate) fn with_associated_functions_mode<R>(
     module: &Module<'_>,
     associated: &[AssociatedDecl<'_>],
     source_modules: &HashMap<&str, usize>,
-    _placement_mode: Option<bool>,
+    _placement_mode: Option<crate::ast::TypedStorageTestMode>,
     run: impl FnOnce(&Module<'_>) -> ResultT<R>,
 ) -> ResultT<R> {
     for item in &module.items {

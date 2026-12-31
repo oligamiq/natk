@@ -76,6 +76,10 @@ fn word(s:&Input,a:u64,b:u64,w:str16)->bool{
     while i<w.byte_len{if byte(&s,a+i)!=w[i]{return false;}i=i+1;}
     return true;
 }
+fn word_parts(s:&Input,a:u64,b:u64,x:str16,y:str16)->bool{
+    if b<a||b-a!=x.byte_len+y.byte_len{return false;}
+    return word(&s,a,a+x.byte_len,x)&&word(&s,a+x.byte_len,b,y);
+}
 // The root frame path is transport metadata, not language source or module
 // identity. The caller explicitly chooses the target; all source spans
 // remain absolute offsets in the same immutable request.
@@ -86,6 +90,7 @@ fn target_path(s:&Input,a:u64,b:u64)->u64{
     if word(&s,a,b,"@wasi-p3")||word(&s,a,b,"@wasi-p3-debug"){return 3;}
     if word(&s,a,b,"@typed-copy")||word(&s,a,b,"@typed-copy-dbg"){return 4;}
     if word(&s,a,b,"@typed-owner")||word(&s,a,b,"@typed-owner-dbg"){return 5;}
+    if word(&s,a,b,"@typed-member")||word_parts(&s,a,b,"@typed-member","-dbg"){return 6;}
     return missing();
 }
 pub fn request_target(s:&Input,t:&Block)->u64{
@@ -97,7 +102,7 @@ pub fn request_target(s:&Input,t:&Block)->u64{
 pub fn request_optimize(s:&Input,t:&Block)->bool{
     let a:u64=record_field(&t,0,2);let b:u64=record_field(&t,0,3);
     if a!=0||b==missing(){return false;}
-    return !word(&s,a,b,"@core-debug")&&!word(&s,a,b,"@wasi-p1-debug")&&!word(&s,a,b,"@wasi-p2-debug")&&!word(&s,a,b,"@wasi-p3-debug")&&!word(&s,a,b,"@typed-copy-dbg")&&!word(&s,a,b,"@typed-owner-dbg");
+    return !word(&s,a,b,"@core-debug")&&!word(&s,a,b,"@wasi-p1-debug")&&!word(&s,a,b,"@wasi-p2-debug")&&!word(&s,a,b,"@wasi-p3-debug")&&!word(&s,a,b,"@typed-copy-dbg")&&!word(&s,a,b,"@typed-owner-dbg")&&!word_parts(&s,a,b,"@typed-member","-dbg");
 }
 fn reserved(s:&Input,a:u64,b:u64)->bool{return word(&s,a,b,"u64")||word(&s,a,b,"bool")||word(&s,a,b,"str16");}
 pub fn find_module(s:&Input,t:&Block,a:u64,b:u64)->u64{
@@ -330,7 +335,7 @@ pub fn build(s:&Input,t:&mut Block)->Resolution{
     if table_length(&t)!=0{return err(8,0,0);}
     if !valid_utf8(&s)||len==0{return err(1,0,len);}
     let mut p:u64=0;
-    let mut mode:u64=0;let mut base:bool=false;let mut owner:bool=false;
+    let mut mode:u64=0;let mut base:bool=false;let mut owner:bool=false;let mut member:bool=false;
     while p<len{
         let path_start:u64=p;
         while p<len&&byte(&s,p)!=10{p=p+1;}
@@ -361,8 +366,8 @@ pub fn build(s:&Input,t:&mut Block)->Resolution{
         // No ordinary module or generic host gets a name-based privilege.
         let mut contract:u64=0;if path_start!=0{contract=typed_contract_path(&s,path_start,path_end);}
         if contract!=0{
-            if mode<4||(contract==2&&mode!=5)||!typed_contract_matches(&s,contract,start,end){return err(4,path_start,path_end);}
-            if contract==1{base=true;}else{owner=true;}
+            if mode<4||(contract==2&&mode!=5)||(contract==3&&mode!=6)||!typed_contract_matches(&s,contract,start,end){return err(4,path_start,path_end);}
+            if contract==1{base=true;}else if contract==2{owner=true;}else{member=true;}
         }
         let id:u64=record_count(&t);
         if !add(&mut t,1,id,path_start,path_end,start,end,0,contract,id){return err(8,start,end);}
@@ -370,7 +375,7 @@ pub fn build(s:&Input,t:&mut Block)->Resolution{
         if scanned.code!=0{return scanned;}
         p=end+3;
     }
-    if mode>=4&&(!base||(mode==5&&!owner)){return err(4,0,0);}
+    if mode>=4&&(!base||(mode==5&&!owner)||(mode==6&&!member)){return err(4,0,0);}
     let mut i:u64=0;
     while i<record_count(&t){
         if record_field(&t,i,0)==3{

@@ -7,7 +7,7 @@
 use super::host_typed_storage::{FieldKind, FieldLayout};
 use super::host_typed_storage_abi::{HostLayout, TestAuthority};
 use super::*;
-use crate::ast::TypedStorageHost as Role;
+use crate::ast::{TypedStorageHost as Role, TypedStorageTestMode as Mode};
 #[path = "typed_storage_flow.rs"]
 mod flow;
 
@@ -19,6 +19,7 @@ struct Reservation {
     ty: ScalarType,
     slot: ScalarType,
     outstate: Option<ScalarType>,
+    member: Option<ScalarType>,
     layout: u64,
     full: u16,
     owner_bearing: bool,
@@ -152,7 +153,20 @@ pub(super) fn lower_with_owner<'src>(
     profile: BuildProfile,
     allow_test_owner: bool,
 ) -> CResult<TypedStorageTestArtifact> {
-    match lower_mode(module, span, profile, allow_test_owner, false)? {
+    let mode = if allow_test_owner {
+        Mode::Owner
+    } else {
+        Mode::Copy
+    };
+    lower_test_mode(module, span, profile, mode)
+}
+fn lower_test_mode<'src>(
+    module: &crate::Module<'src>,
+    span: Span,
+    profile: BuildProfile,
+    mode: Mode,
+) -> CResult<TypedStorageTestArtifact> {
+    match lower_mode(module, span, profile, mode, false)? {
         Lowered::Artifact(a) => Ok(a),
         _ => fail(span, "placement demand not sealed before final lowering"),
     }
@@ -164,7 +178,7 @@ enum Lowered<'src> {
 }
 pub(super) fn probe_placement_demand<'src>(
     module: &crate::Module<'src>,
-    allow_test_owner: bool,
+    mode: Mode,
 ) -> CResult<Option<(Role, &'src str, Span)>> {
     // Keep the existing private operation-only path cheap. A candidate
     // needs a named logical return matching at least one ordinary
@@ -185,13 +199,7 @@ pub(super) fn probe_placement_demand<'src>(
     {
         return Ok(None);
     }
-    match lower_mode(
-        module,
-        (0..0).into(),
-        BuildProfile::Release,
-        allow_test_owner,
-        true,
-    )? {
+    match lower_mode(module, (0..0).into(), BuildProfile::Release, mode, true)? {
         Lowered::Demand(role, ty, span) => Ok(Some((role, ty, span))),
         Lowered::Ready => Ok(None),
         Lowered::Artifact(_) => fail((0..0).into(), "placement probe must not publish artifact"),
@@ -201,9 +209,11 @@ fn lower_mode<'src>(
     module: &crate::Module<'src>,
     span: Span,
     profile: BuildProfile,
-    allow_test_owner: bool,
+    mode: Mode,
     probe: bool,
 ) -> CResult<Lowered<'src>> {
+    let allow_test_owner = mode == Mode::Owner;
+    let allow_test_member = mode == Mode::Member;
     let mut enums = collect_nominal_layouts(module)?;
     let hosts: Vec<_> = module
         .items
@@ -236,6 +246,12 @@ fn lower_mode<'src>(
             span,
             "typed test owner authority requires separate explicit mode",
         );
+    }
+    let has_test_member = hosts
+        .iter()
+        .any(|h| h.typed_storage.is_some_and(Role::test_member));
+    if has_test_member != allow_test_member {
+        return fail(span, "typed test member requires separate explicit mode");
     }
     let test_owner = if allow_test_owner {
         let new = hosts
@@ -409,6 +425,7 @@ fn lower_mode<'src>(
             ty,
             slot,
             outstate,
+            member: None,
             layout: layout_index,
             full,
             owner_bearing,
@@ -419,6 +436,90 @@ fn lower_mode<'src>(
             span,
             "typed storage test backend requires actual reserve specialization",
         );
+    }
+    // Exact member declaration is reachable only through private mode
+    // and byte-identical trusted test source. Derive each concrete
+    // opaque Copy type from the actual linked mint result; verify the
+    // paired validate specialization against exactly that identity.
+    if allow_test_member {
+        for &h in &hosts {
+            if h.typed_storage != Some(Role::MemberMint) {
+                continue;
+            }
+            let (_, ty) = nominal_argument(h, &enums)?;
+            let sig = host_signature(h, &enums)?;
+            let r = reservations
+                .iter_mut()
+                .find(|r| r.ty == ty)
+                .ok_or_else(|| Diagnostic {
+                    phase: Phase::Type,
+                    span: h.name.span,
+                    message: "member mint requires exact reserved product".into(),
+                })?;
+            let slot = r.outstate.ok_or_else(|| Diagnostic {
+                phase: Phase::Type,
+                span: h.name.span,
+                message: "member mint requires exact Outstate<T>".into(),
+            })?;
+            let ScalarType::Product { id, .. } = sig.result else {
+                return fail(
+                    h.name.span,
+                    "member mint requires exact owner and identity tuple",
+                );
+            };
+            let result = &enums[id as usize];
+            let [m, s, member] = result.product_types.as_slice() else {
+                return fail(h.name.span, "member mint tuple shape");
+            };
+            let ScalarType::Product {
+                id: member_id,
+                fields: 1,
+            } = *member
+            else {
+                return fail(
+                    h.name.span,
+                    "member requires opaque Copy one-lane nominal identity",
+                );
+            };
+            let def = &enums[member_id as usize];
+            let exact = module.items.iter().any(|item| match &item.value {
+                Item::Struct(st) => {
+                    st.name.value == def.name
+                        && st.generic_origin == Some("alloc::typed::test_member::MemberId")
+                        && st.fields.len() == 1
+                        && !st.fields[0].value.public
+                }
+                _ => false,
+            });
+            if r.owner_bearing
+                || sig.parameters != [memory, slot]
+                || !result.tuple_layout
+                || *m != memory
+                || *s != slot
+                || !exact
+                || def.tuple_layout
+                || def.noncopy
+                || def.product_types != [ScalarType::U64]
+                || r.member.replace(*member).is_some()
+            {
+                return fail(
+                    h.name.span,
+                    "invalid exact private member identity contract",
+                );
+            }
+        }
+        if !hosts
+            .iter()
+            .any(|h| h.typed_storage == Some(Role::MemberMint))
+            || !hosts
+                .iter()
+                .any(|h| h.typed_storage == Some(Role::MemberValidate))
+        {
+            return fail(
+                span,
+                "member mode requires exact mint and validation declarations",
+            );
+        }
     }
     if let Some(owner) = test_owner {
         let mut roots = vec![owner];
@@ -486,6 +587,42 @@ fn lower_mode<'src>(
                     );
                 }
                 "release_empty"
+            }
+            Role::MemberMint | Role::MemberValidate => {
+                let (_, ty) = nominal_argument(h, &enums)?;
+                let Some(r) = reservations.iter().find(|r| r.ty == ty) else {
+                    return fail(
+                        h.name.span,
+                        "member requires exact corresponding reserved product",
+                    );
+                };
+                let Some(member) = r.member else {
+                    return fail(
+                        h.name.span,
+                        "member validation requires actual exact mint specialization",
+                    );
+                };
+                sig.typed_layout = Some(r.layout);
+                if role == Role::MemberMint {
+                    // Actual mint signature was checked against Memory,
+                    // Outstate<T> and private nominal result above.
+                    "member_mint"
+                } else {
+                    let ScalarType::Product { id, .. } = sig.result else {
+                        return fail(
+                            h.name.span,
+                            "member validation result requires exact owner tuple",
+                        );
+                    };
+                    let product = &enums[id as usize];
+                    if sig.parameters != [memory, member]
+                        || !product.tuple_layout
+                        || product.product_types != [memory, ScalarType::U64]
+                    {
+                        return fail(h.name.span, "invalid exact member validation signature");
+                    }
+                    "member_validate"
+                }
             }
             Role::Commit => {
                 let (_, ty) = nominal_argument(h, &enums)?;
@@ -619,7 +756,9 @@ fn lower_mode<'src>(
         } else {
             sig.abi_results()
         };
-        let abi = if matches!(role, Role::OwnerNew | Role::OwnerSettle) {
+        let abi = if role.test_member() {
+            "natk.typed_storage.test_member.v1"
+        } else if matches!(role, Role::OwnerNew | Role::OwnerSettle) {
             "natk.typed_storage.test_owner.v1"
         } else {
             "natk.typed_storage.v1"
@@ -873,7 +1012,12 @@ fn lower_mode<'src>(
         owner_capacity: if allow_test_owner { Some(2) } else { None },
         layouts: layouts.clone(),
     };
-    super::host_typed_storage_abi::verify(&wasm, &authority).map_err(|e| Diagnostic {
+    let verification = if allow_test_member {
+        super::host_typed_storage_abi::verify_member(&wasm, &authority)
+    } else {
+        super::host_typed_storage_abi::verify(&wasm, &authority)
+    };
+    verification.map_err(|e| Diagnostic {
         phase: Phase::Verify,
         span,
         message: e.to_string(),
@@ -898,5 +1042,20 @@ pub(super) fn compile_typed_storage_owner_test(
 ) -> Result<TypedStorageTestArtifact, Vec<Diagnostic>> {
     crate::modules::with_linked_typed(source, crate::STANDARD_MODULES, true, |module| {
         lower_with_owner(module, (0..source.len()).into(), profile, true).map_err(|e| vec![e])
+    })
+}
+
+pub(super) fn compile_typed_storage_member_test(
+    source: &str,
+    profile: BuildProfile,
+) -> Result<TypedStorageTestArtifact, Vec<Diagnostic>> {
+    let mut registry = crate::STANDARD_MODULES.to_vec();
+    registry.push(crate::SourceModule {
+        path: "alloc::typed::test_member",
+        source: crate::modules::TYPED_TEST_MEMBER_SOURCE,
+    });
+    crate::modules::with_linked_member(source, &registry, |module| {
+        lower_test_mode(module, (0..source.len()).into(), profile, Mode::Member)
+            .map_err(|e| vec![e])
     })
 }

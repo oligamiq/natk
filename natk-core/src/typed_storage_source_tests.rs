@@ -3647,3 +3647,183 @@ fn actual_native_known_domain_origin_cannot_cross_after_slot_lifecycle() {
         }
     }
 }
+
+const MEMBER_SOURCE: &str = include_str!("../tests/fixtures/native-member-identity.nk");
+fn member_source_authority(words: usize) -> TestAuthority {
+    // One independently registered concrete two-word Counter layout.
+    domain_origin_grant(words)
+}
+fn member_source_negatives() -> Vec<(&'static str, String, &'static str)> {
+    let s = MEMBER_SOURCE;
+    vec![
+        ("unknown-mint",s.replace("member<Counter>(m1,out)","member<Counter>(pass(m1),out)"),"known domain origin"),
+        ("unknown-validate",s.replace("validate_member<Counter>(m2,alias)","validate_member<Counter>(pass(m2),alias)"),"known domain origin"),
+        ("cross-mint",s.replace("let(m2,out1,id)=member<Counter>(m1,out);","let other=open(2);let(m2,out1,id)=member<Counter>(other,out);"),"domain origin"),
+        ("cross-validate",s.replace("validate_member<Counter>(m2,alias)","validate_member<Counter>(open(2),alias)"),"domain origin"),
+        ("stale-copy",s.replace("let(empty,p)=take_field<Counter>(residual,.sentinel);",
+                                "let(m4,again)=validate_member<Counter>(m4,alias);let(empty,p)=take_field<Counter>(residual,.sentinel);"),"stale"),
+        ("forged",s.replace("let alias=id;","let alias:MemberId<Counter> = MemberId{opaque:123};"),"member validation requires actual nonowning identity proof"),
+        ("ordinary-escape",s.replace("fn main()->u64{","fn leak(id:MemberId<Counter>)->u64{return 0;}fn main()->u64{")
+             .replace("let alias=id;","let alias=id;let escaped=leak(alias);"),"member identity cannot cross an ordinary function boundary"),
+        ("owner-kind",s.replace("write_field<Counter>(renamed,.value,42)","write_field<Counter>(id,.value,42)"),"typed field operation requires actual acquired slot proof"),
+        ("init-phase",s.replace("let out=commit<Counter>(s2);","let out=s2;"),"member mint requires known fully live acquired slot origin"),
+    ]
+}
+fn assert_member_refusal_wasm(wasm: &[u8]) {
+    let r = super::host_typed_storage_abi::execute_member_test(
+        wasm,
+        250_000,
+        &member_source_authority(2),
+    )
+    .unwrap();
+    assert_eq!(r.value, 1000);
+    assert_eq!(
+        (
+            r.storage.allocations,
+            r.storage.releases,
+            r.storage.reserve_refusals,
+            r.storage.reserved_words,
+            r.live_capabilities,
+            r.member_handles,
+            r.member_validations
+        ),
+        (0, 0, 1, 0, 0, 0, 0)
+    );
+}
+fn assert_member_source_wasm(wasm: &[u8]) {
+    // Actual raw member bridge is distinct from normal typed storage;
+    // no ordinary production artifact or typed-copy authority admits it.
+    let authority = member_source_authority(2);
+    assert!(crate::load_bootstrap_artifact(wasm.to_vec()).is_err());
+    assert!(execute_test(wasm, 250_000, &authority).is_err());
+    let r = super::host_typed_storage_abi::execute_member_test(wasm, 250_000, &authority).unwrap();
+    assert_eq!(r.value, 427311);
+    assert_eq!(
+        (
+            r.storage.allocations,
+            r.storage.releases,
+            r.storage.field_writes,
+            r.storage.live_copy_writes,
+            r.storage.copy_reads,
+            r.storage.field_takes,
+            r.live_capabilities,
+            r.storage.reserved_words
+        ),
+        (1, 1, 3, 1, 0, 2, 0, 0)
+    );
+    assert_eq!((r.member_handles, r.member_validations), (1, 2));
+}
+#[test]
+fn actual_rust_member_identity_local_lifetime_is_not_owner_authority() {
+    use super::typed_storage_source::compile_typed_storage_member_test;
+    for profile in [BuildProfile::Debug, BuildProfile::Release] {
+        let artifact=compile_typed_storage_member_test(MEMBER_SOURCE,profile)
+            .expect("exact private member source contract requires its own implemented authority and lifetime proof");
+        assert_member_source_wasm(&artifact.wasm);
+        let refusal = compile_typed_storage_member_test(
+            &MEMBER_SOURCE.replace("open(2)", "open(1)"),
+            profile,
+        )
+        .unwrap();
+        assert_member_refusal_wasm(&refusal.wasm);
+        for (name, source, expected) in member_source_negatives() {
+            let error = compile_typed_storage_member_test(&source, profile)
+                .err()
+                .expect("invalid member source admitted");
+            assert!(
+                error.iter().any(|e| e.message.contains(expected)),
+                "{name}: {error:?}"
+            );
+        }
+        // Private nominal value cannot be constructed even if never
+        // passed to an identity API: ordinary Body checks field privacy.
+        let forged = MEMBER_SOURCE.replace(
+            "let alias=id;",
+            "let alias=id;let fake:MemberId<Counter> = MemberId{opaque:123};",
+        );
+        let errors = compile_typed_storage_member_test(&forged, profile)
+            .err()
+            .expect("private member literal accepted");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.message.contains("private product field")),
+            "{errors:?}"
+        );
+    }
+    assert!(crate::compile(MEMBER_SOURCE).is_err());
+    assert!(compile_typed_storage_test(MEMBER_SOURCE, BuildProfile::Release).is_err());
+    let spoof = crate::modules::TYPED_TEST_MEMBER_SOURCE.to_owned() + "\n// changed bytes";
+    let mut registry = crate::STANDARD_MODULES.to_vec();
+    registry.push(crate::SourceModule {
+        path: "alloc::typed::test_member",
+        source: &spoof,
+    });
+    let result = crate::modules::with_linked_member(MEMBER_SOURCE, &registry, |_| Ok(()));
+    assert!(
+        result.is_err(),
+        "same module path with modified declaration cannot confer member authority"
+    );
+}
+
+#[test]
+fn actual_native_member_identity_local_lifetime_is_not_owner_authority() {
+    use super::typed_storage_source::compile_typed_storage_member_test;
+    let modules = [
+        crate::SourceModule {
+            path: "alloc::typed",
+            source: include_str!("../../library/alloc/typed.nk"),
+        },
+        crate::SourceModule {
+            path: "alloc::typed::test_member",
+            source: crate::modules::TYPED_TEST_MEMBER_SOURCE,
+        },
+    ];
+    let evidence = std::env::var("NATK_NATIVE_MEMBER_EVIDENCE").ok();
+    for (profile, marker, build) in [
+        ("release", "@typed-member", BuildProfile::Release),
+        ("debug", "@typed-member-dbg", BuildProfile::Debug),
+    ] {
+        let native = if let Some(dir) = evidence.as_ref() {
+            std::fs::read(std::path::Path::new(dir).join(format!("member-{profile}.wasm"))).unwrap()
+        } else {
+            let (status, out) = native_typed_publication(MEMBER_SOURCE, &modules, marker);
+            assert_eq!(status, crate::Value::U64(0), "member {profile}");
+            out.unwrap()
+        };
+        let refusal_source = MEMBER_SOURCE.replace("open(2)", "open(1)");
+        let refused = if let Some(dir) = evidence.as_ref() {
+            std::fs::read(std::path::Path::new(dir).join(format!("refusal-{profile}.wasm")))
+                .unwrap()
+        } else {
+            let (status, out) = native_typed_publication(&refusal_source, &modules, marker);
+            assert_eq!(status, crate::Value::U64(0));
+            out.unwrap()
+        };
+        let rust_refusal = compile_typed_storage_member_test(&refusal_source, build).unwrap();
+        assert_member_refusal_wasm(&refused);
+        assert_member_refusal_wasm(&rust_refusal.wasm);
+        let rust = compile_typed_storage_member_test(MEMBER_SOURCE, build).unwrap();
+        for (engine, wasm) in [
+            ("Native", native.as_slice()),
+            ("Rust", rust.wasm.as_slice()),
+        ] {
+            assert_member_source_wasm(wasm);
+            println!(
+                "{engine} {profile}: actual427311, same bearer, exactly1 allocation/release, 1 identity/2 validations, no field read, drained"
+            );
+        }
+        if evidence.is_none() {
+            for (name, source, _) in member_source_negatives() {
+                let (status, out) = native_typed_publication(&source, &modules, marker);
+                assert_ne!(status, crate::Value::U64(0), "{name} {profile}");
+                assert!(out.is_none(), "{name} {profile}");
+            }
+            for wrong in ["", "@typed-copy", "@typed-owner"] {
+                let (status, out) = native_typed_publication(MEMBER_SOURCE, &modules, wrong);
+                assert_ne!(status, crate::Value::U64(0));
+                assert!(out.is_none());
+            }
+        }
+    }
+}

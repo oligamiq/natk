@@ -19,10 +19,11 @@ profile through root-only transport metadata: @core-debug, @core-release,
 @wasi-p1, @wasi-p2, @wasi-p3 and their -debug variants. Unsupported native
 Debug targets are rejected by the compiler (status108), never substituted.
 This is not Natk source syntax and is not an inferred capability.
-Private admission-test transport --private-typed-test copy|owner selects
-@typed-copy/@typed-owner (or -dbg). These are requests, never runtime authority;
-Both private modes support bounded typed-storage phases; owner mode requires
-an actual authorized TestOp-bearing layout.
+Private admission-test transport --private-typed-test copy|owner|member selects
+@typed-copy/@typed-owner/@typed-member (or -dbg). These are requests, never runtime authority;
+The private modes support bounded typed-storage phases; owner mode requires
+an actual authorized TestOp-bearing layout, member mode a Copy layout and
+exact private nonowning identity operations.
 CRLF/source bytes are preserved.
 
 A nonzero compiler status encodes code in low 10 bits, source start in the
@@ -121,7 +122,7 @@ def main() -> None:
     parser.add_argument("--source", type=Path, help="pack an explicit user root source instead of bootstrap compiler sources")
     parser.add_argument("--module", action="append", nargs=2, metavar=("PATH", "FILE"), default=[])
     parser.add_argument("--target", choices=("core-memoryless", "wasi-p1", "wasi-p2", "wasi-p3"), default="core-memoryless")
-    parser.add_argument("--private-typed-test", choices=("copy","owner"), help="private explicit typed test request (not authority)")
+    parser.add_argument("--private-typed-test", choices=("copy","owner","member"), help="private explicit typed test request (not authority)")
     profile = parser.add_mutually_exclusive_group()
     profile.add_argument("--profile", choices=("release", "debug"))
     profile.add_argument("--debug", dest="profile", action="store_const", const="debug")

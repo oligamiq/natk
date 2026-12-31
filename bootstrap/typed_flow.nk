@@ -3,7 +3,8 @@
 // separately validates every ordinary type, branch, owner and operation.
 // Fact IDs 0 Plain, 1 Moved; >=2 refer to immutable records in an explicit
 // caller-owned Block. Kind2 Reserved, kind3 typed slot, kind4 tuple (only
-// active if a child is active), kind5 Domain, kind6 Closing. Header: kind,
+// active if a child is active), kind5 Domain, kind6 Closing, kind7 Member
+// identity (Copy, nonowning, valid only alongside exact Live slot). Header: kind,
 // layout/count, acquisition, initialized mask, phase, domain origin;
 // tuple children follow the header. Domain origin is a checked open-site
 // span + 1 in this invocation, or 0 unknown. Slot phases:
@@ -127,7 +128,7 @@ fn active_fact(f:&Block,id:u64,depth:u64)->bool{
     if id==missing()||depth>=32{return true;}
     let k:u64=field(&f,id,0);
     if k==2||k==3{return true;}
-    if k==5||k==6{return false;}
+    if k==5||k==6||k==7{return false;}
     if k==4{
         let n:u64=field(&f,id,1);if n==0||n>16{return true;}
         let mut i:u64=0;while i<n{
@@ -137,7 +138,23 @@ fn active_fact(f:&Block,id:u64,depth:u64)->bool{
     }
     return true;
 }
-fn plain_fact(f:&Block,id:u64)->bool{return id!=1&&!active_fact(&f,id,0);}
+fn contains_member(f:&Block,id:u64,depth:u64)->bool{
+    if id<2{return false;}
+    if id==missing()||depth>=32{return true;}
+    let k:u64=field(&f,id,0);if k==7{return true;}
+    if k==4{let n:u64=field(&f,id,1);let mut i:u64=0;while i<n{
+        let child:u64=field(&f,id,6+i);if contains_member(&f,child,depth+1){return true;}i=i+1;
+    }}return false;
+}
+fn tracked_fact(f:&Block,id:u64,depth:u64)->bool{
+    if id<2{return false;}
+    if id==missing()||depth>=32{return true;}
+    let k:u64=field(&f,id,0);if k==7{return false;}
+    if k==4{let n:u64=field(&f,id,1);let mut i:u64=0;while i<n{
+        let child:u64=field(&f,id,6+i);if tracked_fact(&f,child,depth+1){return true;}i=i+1;
+    }return false;}return true;
+}
+fn plain_fact(f:&Block,id:u64)->bool{return id!=1&&!active_fact(&f,id,0)&&!contains_member(&f,id,0);}
 fn domain_origin(f:&Block,id:u64)->u64{
     if id>=2&&id!=missing()&&field(&f,id,0)==5{return field(&f,id,5);}
     return 0;
@@ -159,11 +176,34 @@ fn bind(s:&Input,b:&mut Block,a:u64,z:u64,depth:u64,v:u64)->CheckResult{
     if r!=missing()&&read(&b,r*4+2)==depth{return bad(18,a,z);}
     if !put(&mut b,a)||!put(&mut b,z)||!put(&mut b,depth)||!put(&mut b,v){return bad(11,a,z);}return okay(0);
 }
-fn moved(s:&Input,b:&mut Block,a:u64,z:u64)->CheckResult{
+// Allocation identity must still be Live in the current lexical facts.
+// Each acquisition is unique in this bounded acyclic proof; no transition
+// from Residual back to Live is allowed. Immutable proof records need no
+// mutation on take/branch restoration.
+fn live_member_slot(f:&Block,id:u64,member:u64,depth:u64)->bool{
+    if id<2||id==missing()||depth>=32{return false;}
+    let k:u64=field(&f,id,0);
+    if k==3{return field(&f,id,1)==field(&f,member,1)&&field(&f,id,2)==field(&f,member,2)&&field(&f,id,3)==field(&f,member,3)&&field(&f,id,4)==2&&field(&f,id,5)==field(&f,member,5);}
+    if k==4{let n:u64=field(&f,id,1);let mut i:u64=0;while i<n{
+        let child:u64=field(&f,id,6+i);if live_member_slot(&f,child,member,depth+1){return true;}i=i+1;
+    }}return false;
+}
+fn member_use(b:&Block,f:&Block,id:u64,depth:u64)->bool{
+    if id<2{return true;}
+    if id==missing()||depth>=32{return false;}
+    let k:u64=field(&f,id,0);
+    if k==7{let mut i:u64=0;while i<row_count(&b){
+        let candidate:u64=read(&b,i*4+3);if live_member_slot(&f,candidate,id,0){return true;}i=i+1;
+    }return false;}
+    if k==4{let n:u64=field(&f,id,1);let mut i:u64=0;while i<n{
+        let child:u64=field(&f,id,6+i);if !member_use(&b,&f,child,depth+1){return false;}i=i+1;
+    }}return true;
+}
+fn moved(s:&Input,b:&mut Block,f:&Block,a:u64,z:u64)->CheckResult{
     let r:u64=find_binding(&s,&b,a,z);if r==missing(){return okay(0);}
     let v:u64=read(&b,r*4+3);
-    if v==1{return bad(18,a,z);}
-    if v>=2&&!change(&mut b,r*4+3,1){return bad(11,a,z);}return okay(v);
+    if v==1||!member_use(&b,&f,v,0){return bad(18,a,z);}
+    if tracked_fact(&f,v,0)&&!change(&mut b,r*4+3,1){return bad(11,a,z);}return okay(v);
 }
 fn no_active(b:&Block,f:&Block,base:u64)->bool{
     let mut i:u64=base;while i<row_count(&b){
@@ -235,7 +275,7 @@ fn flow_call(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,stat
     let target:u64=direct_target(&s,&symbols,&sigs,&b,owner,n);
     let mut role:u64=0;let mut ordinal:u64=0;
     if target!=missing(){role=sig_field(&sigs,target,10);ordinal=sig_field(&sigs,target,9);}
-    if role!=0&&(role<75||role>90||placement_row(&sigs,owner)!=missing()){return bad(20,n.start,n.end);}
+    if role!=0&&(role<75||role>92||placement_row(&sigs,owner)!=missing()){return bad(20,n.start,n.end);}
     if role==0&&target==missing(){
         match expression(&s,n.left_start,1,n.left_end){
             Parse::Ok(head)=>{if head.kind!=3&&head.kind!=5&&head.kind!=23{return bad(20,head.start,head.end);}},
@@ -247,16 +287,16 @@ fn flow_call(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,stat
     while i<n.arity{
         match expression(&s,at,1,n.right_end){
             Parse::Ok(arg)=>{
-                if (role==79||role==80||role==82||role==83||role>=87)&&i==1{
+                if (role==79||role==80||role==82||role==83||(role>=87&&role<=90))&&i==1{
                     let selected:CheckResult=typed_selector(&s,&layout,&sigs,owner,target,arg);
                     if selected.code!=0{return selected;}bit=1<<selected.value;
                 }else{
                     let r:CheckResult=flow_expr(&s,&symbols,&layout,&sigs,&mut b,&mut states,&mut f,owner,arg,depth+1);
                     if r.code!=0{return r;}
-                    if (role==76||role==77||role==78||role==84)&&i==0{
+                    if (role==76||role==77||role==78||role==84||role==91||role==92)&&i==0{
                         if !plain_fact(&f,r.value){return bad(18,arg.start,arg.end);}
                         if domain_origin(&f,r.value)!=0{domain=r.value;}
-                    }else if ((role==77||role==84)&&i==1)||(((role>=79&&role<=83)||role>=87)&&i==0){
+                    }else if ((role==77||role==84||role==91||role==92)&&i==1)||(((role>=79&&role<=83)||(role>=87&&role<=90))&&i==0){
                         if i==0{first=r.value;}else{second=r.value;}
                     }else if role==0&&target!=missing(){
                         if !plain_fact(&f,r.value){
@@ -319,7 +359,23 @@ fn flow_call(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,stat
         if expected!=0&&given!=0&&expected!=given{return bad(17,n.right_start,n.right_end);}
         return okay(domain);
     }
-    if (role>=79&&role<=83)||role>=87{
+    if role==91||role==92{
+        let origin:u64=domain_origin(&f,domain);
+        if n.arity!=2||origin==0||field(&f,second,1)!=ordinal||field(&f,second,5)!=origin{return bad(17,n.start,n.end);}
+        if role==91{
+            let ty:u64=sig_field(&sigs,target,8);let count:u64=member_count(&layout,ty);
+            if field(&f,second,0)!=3||field(&f,second,4)!=2||count==0||count>16||field(&f,second,3)!=((1<<count)-1){return bad(17,n.start,n.end);}
+            let acquired:u64=field(&f,second,2);let mask:u64=field(&f,second,3);
+            let id:u64=make_fact(&mut f,7,ordinal,acquired,mask,0,origin);
+            let result:u64=tuple_fact(&mut f,3);
+            if id==missing()||result==missing()||!tuple_set(&mut f,result,0,domain)||!tuple_set(&mut f,result,1,second)||!tuple_set(&mut f,result,2,id){return bad(11,n.start,n.end);}
+            return okay(result);
+        }
+        if field(&f,second,0)!=7||!member_use(&b,&f,second,0){return bad(17,n.start,n.end);}
+        let result:u64=pair(&mut f,domain,0);if result==missing(){return bad(11,n.start,n.end);}
+        return okay(result);
+    }
+    if (role>=79&&role<=83)||(role>=87&&role<=90){
         if field(&f,first,0)!=3||field(&f,first,1)!=ordinal{return bad(17,n.start,n.end);}
         let prior:u64=field(&f,first,3);let acquired:u64=field(&f,first,2);let origin:u64=field(&f,first,5);
         let phase:u64=field(&f,first,4);let mut next_phase:u64=phase;
@@ -360,7 +416,7 @@ fn flow_call(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,stat
 fn flow_expr(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,states:&mut Block,f:&mut Block,owner:u64,n:ExprNode,depth:u64)->CheckResult{
     if depth>=64{return bad(20,n.start,n.end);}
     if n.kind==1||n.kind==2||n.kind==4||n.kind==5{return okay(0);}
-    if n.kind==3{return moved(&s,&mut b,n.start,n.end);}
+    if n.kind==3{return moved(&s,&mut b,&f,n.start,n.end);}
     if n.kind==6{return flow_span(&s,&symbols,&layout,&sigs,&mut b,&mut states,&mut f,owner,n.left_start,n.left_end,depth+1);}
     if n.kind==9{return flow_call(&s,&symbols,&layout,&sigs,&mut b,&mut states,&mut f,owner,n,depth);}
     if n.kind==25{
@@ -617,6 +673,14 @@ fn partial_type(s:&Input,symbols:&Block,layout:&Block,ty:u64,depth:u64)->bool{
         if symbol_field(&symbols,module,7)!=1{return false;}
         let a:u64=symbol_field(&symbols,sym,2);let z:u64=symbol_field(&symbols,sym,3);
         return word(&s,a,z,"InitSlot")||word(&s,a,z,"Outstate");
+    }
+    if k==3{
+        let sym:u64=type_declaration_symbol(&layout,ty);
+        if sym!=missing(){
+            let module:u64=symbol_field(&symbols,sym,1);
+            let a:u64=symbol_field(&symbols,sym,2);let z:u64=symbol_field(&symbols,sym,3);
+            if symbol_field(&symbols,module,7)==3&&word(&s,a,z,"MemberId"){return true;}
+        }
     }
     if k==3||k==4{
         let count:u64=member_count(&layout,ty);let mut i:u64=0;

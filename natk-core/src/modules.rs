@@ -10,6 +10,8 @@ pub struct SourceModule<'src> {
 }
 const TYPED_STORAGE_SOURCE: &str = include_str!("../../library/alloc/typed.nk");
 const TYPED_TEST_OWNER_SOURCE: &str = include_str!("../../library/alloc/typed_test_owner.nk");
+pub(crate) const TYPED_TEST_MEMBER_SOURCE: &str =
+    include_str!("../../library/alloc/typed_test_member.nk");
 pub const STANDARD_MODULES: &[SourceModule<'static>] = &[
     SourceModule {
         path: "std::task::test",
@@ -202,13 +204,32 @@ pub(crate) fn with_linked_typed<R>(
     owner_mode: bool,
     run: impl FnOnce(&Module<'_>) -> Result<R, Vec<Diagnostic>>,
 ) -> Result<R, Vec<Diagnostic>> {
-    with_linked_root_mode(parse(source)?, registry, Some(owner_mode), run)
+    let mode = if owner_mode {
+        crate::ast::TypedStorageTestMode::Owner
+    } else {
+        crate::ast::TypedStorageTestMode::Copy
+    };
+    with_linked_root_mode(parse(source)?, registry, Some(mode), run)
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn with_linked_member<R>(
+    source: &str,
+    registry: &[SourceModule<'_>],
+    run: impl FnOnce(&Module<'_>) -> Result<R, Vec<Diagnostic>>,
+) -> Result<R, Vec<Diagnostic>> {
+    with_linked_root_mode(
+        parse(source)?,
+        registry,
+        Some(crate::ast::TypedStorageTestMode::Member),
+        run,
+    )
 }
 
 fn with_linked_root_mode<'src, R>(
     mut root: Module<'src>,
     registry: &[SourceModule<'src>],
-    placement_mode: Option<bool>,
+    placement_mode: Option<crate::ast::TypedStorageTestMode>,
     run: impl FnOnce(&Module<'_>) -> Result<R, Vec<Diagnostic>>,
 ) -> Result<R, Vec<Diagnostic>> {
     // Only actual linked unit identity confers source field access.  Never
@@ -599,6 +620,28 @@ fn with_linked_root_mode<'src, R>(
                                     }
                                     "typed_rollback_owner" => {
                                         Some(crate::ast::TypedStorageHost::RollbackOwnerField)
+                                    }
+                                    _ => None,
+                                }
+                            }
+                            _ => None,
+                        }
+                    } else if idx != 0
+                        && placement_mode == Some(crate::ast::TypedStorageTestMode::Member)
+                        && resolver.path == "alloc::typed::test_member"
+                        && registry[idx - 1].source == TYPED_TEST_MEMBER_SOURCE
+                    {
+                        match h.attributes.as_slice() {
+                            [attr]
+                                if attr.value.name.value == "host"
+                                    && attr.value.arguments.len() == 1 =>
+                            {
+                                match attr.value.arguments[0].value {
+                                    "typed_member_mint" => {
+                                        Some(crate::ast::TypedStorageHost::MemberMint)
+                                    }
+                                    "typed_member_validate" => {
+                                        Some(crate::ast::TypedStorageHost::MemberValidate)
                                     }
                                     _ => None,
                                 }

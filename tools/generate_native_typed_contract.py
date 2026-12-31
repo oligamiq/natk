@@ -15,6 +15,7 @@ OUTPUT = ROOT / "bootstrap/typed_contract.nk"
 CONTRACTS = (
     ("base", "alloc::typed", "library/alloc/typed.nk"),
     ("owner", "alloc::typed::test_owner", "library/alloc/typed_test_owner.nk"),
+    ("member", "alloc::typed::test_member", "library/alloc/typed_test_member.nk"),
 )
 
 
@@ -52,10 +53,12 @@ def render() -> str:
         "pub fn typed_contract_path(s:&Input,a:u64,b:u64)->u64{\n"
         "    if base_path(&s,a,b){return 1;}\n"
         "    if owner_path(&s,a,b){return 2;}\n"
+        "    if member_path(&s,a,b){return 3;}\n"
         "    return 0;\n}",
         "pub fn typed_contract_matches(s:&Input,kind:u64,a:u64,b:u64)->bool{\n"
         "    if kind==1{return base_source(&s,a,b);}\n"
         "    if kind==2{return owner_source(&s,a,b);}\n"
+        "    if kind==3{return member_source(&s,a,b);}\n"
         "    return false;\n}",
     ]
     return "\n\n".join(parts) + "\n"
