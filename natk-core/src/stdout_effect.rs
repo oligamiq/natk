@@ -37,6 +37,15 @@ pub(super) fn stdout_plan_with_profile(
     target: &str,
     profile: BuildProfile,
 ) -> Option<CResult<StdoutPlan>> {
+    if let Some(h) = module.items.iter().find_map(|i| match &i.value {
+        Item::Host(h) if h.typed_storage.is_some() => Some(h),
+        _ => None,
+    }) {
+        return Some(fail(
+            h.name.span,
+            "typed storage requires explicit test backend authorization",
+        ));
+    }
     match owned_product_declaration(module) {
         Ok((Some(span), _)) => return Some(fail(
             span,
@@ -832,6 +841,7 @@ fn compile_policy(function: &Function<'_>, profile: BuildProfile) -> CResult<Tra
             result: ScalarType::U64,
             flavor: None,
             receiver: None,
+            typed_layout: None,
         },
     );
     let mut body = Body::new(&sigs, &[], Some(ScalarType::U64), function.source_module);

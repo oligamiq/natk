@@ -305,3 +305,14 @@ fn core_file_profiles_explicit_create_new_and_no_hidden_runtime_authority() {
     }
     fs::remove_dir(dir).unwrap();
 }
+
+#[test]
+fn unused_typed_allocator_declaration_never_admitted_by_production_targets() {
+    let source = format!("use alloc::typed::open;\n{CUSTOM}");
+    for profile in [Debug, Release] {
+        assert!(natk_core::compile_with_profile(&source, profile).is_err());
+        assert!(natk_core::compile_wasi_p1_with_profile(&source, profile).is_err());
+        assert!(natk_core::compile_wasi_p2_with_profile(&source, profile).is_err());
+        assert!(natk_core::compile_wasi_p3_with_profile(&source, profile).is_err());
+    }
+}

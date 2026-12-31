@@ -45,6 +45,16 @@ pub struct ResourceDecl<'src> {
     pub name: Spanned<&'src str>,
     /// Type arguments distinguish opaque owner identities, not guest lanes.
     pub type_parameters: Vec<Spanned<&'src str>>,
+    /// Concrete opaque instance identity, supplied by specialization.
+    pub(crate) generic_origin: Option<&'src str>,
+    pub(crate) concrete_arguments: Vec<&'src str>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum TypedStorageHost {
+    Open,
+    Reserve,
+    ReleaseEmpty,
+    Close,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostDecl<'src> {
@@ -52,8 +62,12 @@ pub struct HostDecl<'src> {
     pub is_async: bool,
     pub attributes: Vec<Spanned<Attribute<'src>>>,
     pub name: Spanned<&'src str>,
+    pub type_parameters: Vec<Spanned<&'src str>>,
     pub parameters: Vec<Spanned<Parameter<'src>>>,
     pub result: Option<Spanned<Type<'src>>>,
+    /// Only the linker can grant a trusted exact standard-library role.
+    pub(crate) typed_storage: Option<TypedStorageHost>,
+    pub(crate) concrete_arguments: Vec<&'src str>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportDecl<'src> {

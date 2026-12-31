@@ -411,12 +411,16 @@ impl<'a> Index<'a> {
                     this.function_contents(f, item.span);
                 }
                 Item::Host(f) => {
+                    this.parent = this.globals.get(f.name.value).copied();
+                    this.begin_type_parameters(&f.type_parameters, item.span);
                     for p in &f.parameters {
                         this.ty(&p.value.ty)
                     }
                     if let Some(t) = &f.result {
                         this.ty(t)
                     }
+                    this.end_type_parameters();
+                    this.parent = None;
                 }
                 Item::Resource(r) => {
                     this.parent = this.globals.get(r.name.value).copied();

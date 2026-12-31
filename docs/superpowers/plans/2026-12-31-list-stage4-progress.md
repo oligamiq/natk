@@ -174,3 +174,105 @@ stock-source-read.log, compiler.nkb.
 Stage4A2 bounded test-only raw ABI gate complete; actual Rust source
 checker/emission and Native parity remain OPEN. No production default
 import expansion or public push.
+
+## Stage4A3a — actual Rust source reserve/release path (private test backend)
+
+Exact parent 6ff84ab82acb6f0382c7a5899c744aae05537765.
+Adds the embedded bounded `library/alloc/typed.nk` declarations, and
+private POSIX-test-only `typed_storage_source.rs`. Source parser
+recognizes generic extern declaration binders, but actual generic host
+specialization is admitted only from the exact embedded `alloc::typed`
+path AND byte-identical module text. Root parsed metadata never grants
+authority. Arbitrary generic extern declarations reject even if unused.
+Resolved concrete resource and host origins/arguments distinguish
+specializations. No public compiler target, loader, runtime, or default
+import expansion is exposed; all ordinary Core and WASI compiler
+profiles reject actual typed-storage host admission, even if unused.
+
+The actual private source path runs the ordinary module linker,
+specialization, finite nominal layout, signature/body owner checker,
+match, call and Wasm emitter. Bounded initial operations are domain
+open/close and reserve<T>/release_empty<T> (all slots provably empty
+because no init operation is available yet). T must be a finalized
+named Copy product of one or more u64 fields; no zero-size, wider
+field, nonCopy owner field, arbitrary runtime selector, partial init,
+commit, read, or take is admitted by this source slice. The actual
+host registration is derived from the concrete finalized product
+layout and distinct nominal T maps to a distinct ordinal even when
+physical shapes agree. Source types are real Memory/InitSlot<T>/
+ReserveResult<T>/Closing, not numeric guest capabilities. Need exact
+matching Memory and InitSlot<T> on release; existing owner checker
+rejects lost and duplicate owners. The A2 runtime validates actual
+domain/kind/phase/layout/staleness. Static generated brands are later.
+One physical reserve import is deduplicated across concrete source
+specializations only when physical signatures agree, exact compiler-
+owned I64Const ordinal placed immediately before each actual call.
+Actual selector sequence [0,1,1] inspected from emitted Wasm.
+
+This is a private trusted pair of raw Wasm bytes and registered layout
+descriptors, not a public Artifact ABI; no untrusted user-provided
+descriptor authority. Bind descriptor identity/order to any future
+validated production artifact/host authority before exposure.
+
+Actual RED PIDs2377263/2377404 (new entry absent, prior parser rejects
+generic extern angle). Initial source fixture same-scope shadowing
+corrected to distinct moved owner names, and a negative test mutation
+corrected to actually change the input (assert changed text).
+Actual focused GREEN PID2384657 exit0 4/4. Both Debug and Release
+compile and execute real budget1 refusal/retry result42 (allocations2,
+releases2, refusal1, reserved words0), budget2 result10000
+(allocations2/releases2/refusal0), no guest memory, table, global,
+live capabilities or workers. Exact wrong concrete same-shape slot,
+lost/duplicate owner, nonproduct layout, forged generic host,
+tampered registry path/source and ordinary Core/WASI target rejected.
+Actual generated 632B artifact per profile and budget, independently
+validated PID2386658 by wasm-tools wasm1,multi-value:
+budget1 SHA256
+0d384dba4b97a6ea5457acaddc2233b8f29b5f496a6bed2c8dcce01c5070c0bd;
+budget2 SHA256
+99a6b739addf1b54d08b112515a6fd0c0fa87db8e26700e33e3e25c3ea2ec111.
+Profiles are byte-identical within this fixture, not a general profile
+equivalence claim.
+
+Independent reviewer found no owner-forging path; identified unused
+trusted host admission via independent WASI effect path, generic
+HostDecl formatter angle list and lexical type parameter scope holes.
+Actual RED PID2385656 (unused typed allocator declaration admitted
+by p1, generic host parameter symbol missing), PID2387636 formatter
+failure. Fixed actual production WASI entry authorization, generic
+extern formatter/analysis; actual broad GREEN PID2387788 exit0 193
+passed, five explicit ignored; tooling PID2391014 exit0 analysis25,
+formatter20, protocol8 =53. Unrelated rustfmt changes were removed
+without changing the semantic patch before final verification.
+
+Native sources were not modified. Actual compiler bundle PID2386658
+27 units 1,280,539B SHA256
+5bfa00e1b4576cc816dbcd3babd33138ea31211793c4fdab749fb5207c956359
+is byte-identical to Stage3G verified stock three generations.
+No new Native typed-host support or fresh fixedpoint claimed at A3a.
+No public syntax completion claimed.
+
+Final exact post-cleanup gate PID2392047 exit0 61.70s,
+`STAGE4A3A_FINAL_GREEN`: 193 scoped Core/unit/integration pass,
+previous stock actual Native source-read parity1, actual external
+Wasmtime p1/p2/p3 tests3 (197 Core+execution checks); 53 tooling
+tests from preceding exact semantic snapshot (runtime header comment
+only afterward), total250 passed. The A2 independent external raw
+fixture remains deliberately ignored in the general unit suite; its
+two actual external runs were established in A2, not counted again.
+All four newly emitted artifact hashes and validator results
+independently rechecked in final gate.
+Evidence directory
+`/mnt/xubuntu-extra/natk-list-stage4a3a-source-reserve-evidence/`:
+red.log, parser-red.log, first/second/third/fourth-green.log,
+wasi-policy-red.log, tooling-red.log, regression.log,
+tooling-green.log, final-regression.log, stock-source-read.log,
+wasi-external.log, compiler.nkb, source-{Debug,Release}-{1,2}.wasm,
+artifacts.sha256.
+A3a bounded private source gate complete. Stage4A3b will implement
+actual field selector and slot initialized-mask transitions with
+exact existing .field AST, concrete owner T/field/privacy/ordinal,
+full-commit and rollback/release obligations; ordinary escaped or
+unsupported partial state must reject. Compile-time selector is not
+a runtime resource or constructible phantom value. Then real
+nonCopy owner fields and Native parity. Stage4A not complete.

@@ -681,6 +681,8 @@ where
                 public: public.is_some(),
                 name,
                 type_parameters,
+                generic_origin: None,
+                concrete_arguments: vec![],
             }),
             span: e.span(),
         });
@@ -692,6 +694,7 @@ where
         .then(kw("async").or_not())
         .then_ignore(kw("fn"))
         .then(ident)
+        .then(type_parameters.clone())
         .then(
             parameter
                 .separated_by(sym(","))
@@ -702,14 +705,21 @@ where
         .then(sym("->").ignore_then(ty.clone()).or_not())
         .then_ignore(sym(";"))
         .map_with(
-            |(((((attributes, public), is_async), name), parameters), result), e| Spanned {
+            |(
+                (((((attributes, public), is_async), name), type_parameters), parameters),
+                result,
+            ),
+             e| Spanned {
                 value: Item::Host(HostDecl {
                     attributes,
                     public: public.is_some(),
                     is_async: is_async.is_some(),
                     name,
+                    type_parameters,
                     parameters,
                     result,
+                    typed_storage: None,
+                    concrete_arguments: vec![],
                 }),
                 span: e.span(),
             },

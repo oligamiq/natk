@@ -315,3 +315,16 @@ fn field_selector_formatting_preserves_distinct_syntax_without_inventing_owner()
     assert_eq!(format(&formatted, 4, false).as_deref(), Some(formatted.as_str()));
     assert!(natk_core::compile(&formatted).is_err());
 }
+
+#[test]
+fn generic_extern_format_keeps_angle_list_attached() {
+    let source =
+        "resource Handle<T>;#[host(typed_reserve)] extern fn reserve<T>(x:Handle<T>)->Handle<T>;";
+    let out = format(source, 4, false).expect("generic host declaration parses");
+    assert!(
+        out.contains("extern fn reserve<T>(x: Handle<T>) -> Handle<T>;"),
+        "{out}"
+    );
+    assert!(natk_core::parse(&out).is_ok());
+    assert_eq!(format(&out, 4, false).as_deref(), Some(out.as_str()));
+}

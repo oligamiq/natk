@@ -8,6 +8,7 @@ pub struct SourceModule<'src> {
     pub path: &'src str,
     pub source: &'src str,
 }
+const TYPED_STORAGE_SOURCE: &str = include_str!("../../library/alloc/typed.nk");
 pub const STANDARD_MODULES: &[SourceModule<'static>] = &[
     SourceModule {
         path: "std::task::test",
@@ -129,6 +130,10 @@ pub const STANDARD_MODULES: &[SourceModule<'static>] = &[
         path: "std::fs::source",
         source: include_str!("../../library/std/fs/source.nk"),
     },
+    SourceModule {
+        path: "alloc::typed",
+        source: TYPED_STORAGE_SOURCE,
+    },
 ];
 fn error(span: Span, message: impl Into<String>) -> Vec<Diagnostic> {
     vec![Diagnostic {
@@ -192,6 +197,14 @@ pub(crate) fn with_linked_root<'src, R>(
             }
             Item::Struct(s) => s.source_module = Some(0),
             Item::Enum(e) => e.source_module = Some(0),
+            Item::Host(h) => {
+                h.typed_storage = None;
+                h.concrete_arguments.clear();
+            }
+            Item::Resource(r) => {
+                r.generic_origin = None;
+                r.concrete_arguments.clear();
+            }
             Item::Impl(i) => {
                 for method in &mut i.methods {
                     method.value.source_module = Some(0);
@@ -484,6 +497,7 @@ pub(crate) fn with_linked_root<'src, R>(
                 Item::Struct(s) => s.type_parameters.iter().map(|p| p.value).collect(),
                 Item::Enum(e) => e.type_parameters.iter().map(|p| p.value).collect(),
                 Item::Resource(r) => r.type_parameters.iter().map(|p| p.value).collect(),
+                Item::Host(h) => h.type_parameters.iter().map(|p| p.value).collect(),
                 _ => HashSet::new(),
             };
             match &mut item.value {
@@ -492,6 +506,36 @@ pub(crate) fn with_linked_root<'src, R>(
                     r.name.value = resolver.lookup(r.name.value, Kind::Type).unwrap()
                 }
                 Item::Host(h) => {
+                    // Actual resolved canonical embedded source only. A caller
+                    // registry entry sharing the path or role spelling has no
+                    // trusted allocator authority.
+                    h.typed_storage = if idx != 0
+                        && resolver.path == "alloc::typed"
+                        && registry[idx - 1].source == TYPED_STORAGE_SOURCE
+                    {
+                        match h.attributes.as_slice() {
+                            [attr]
+                                if attr.value.name.value == "host"
+                                    && attr.value.arguments.len() == 1 =>
+                            {
+                                match attr.value.arguments[0].value {
+                                    "typed_domain_open" => Some(crate::ast::TypedStorageHost::Open),
+                                    "typed_reserve" => Some(crate::ast::TypedStorageHost::Reserve),
+                                    "typed_release_empty" => {
+                                        Some(crate::ast::TypedStorageHost::ReleaseEmpty)
+                                    }
+                                    "typed_domain_close" => {
+                                        Some(crate::ast::TypedStorageHost::Close)
+                                    }
+                                    _ => None,
+                                }
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    h.concrete_arguments.clear();
                     h.name.value = resolver.lookup(h.name.value, Kind::Function).unwrap();
                     for p in &mut h.parameters {
                         resolver.ty(&mut p.value.ty);

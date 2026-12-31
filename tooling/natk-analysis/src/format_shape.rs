@@ -118,7 +118,12 @@ impl Visit for ResourceDecl<'_> {
         visit_fields!(self.name, self.type_parameters; ctx)
     }
 }
-product!(HostDecl, attributes, name, parameters, result);
+impl Visit for HostDecl<'_> {
+    fn visit(&mut self, ctx: &mut Context<'_, '_>) -> Result<()> {
+        ctx.angle_list(self.name.span, &self.type_parameters)?;
+        visit_fields!(self.attributes, self.name, self.type_parameters, self.parameters, self.result; ctx)
+    }
+}
 product!(ImportDecl, path, alias);
 product!(Field, name, ty);
 product!(ImplParameter, name, bound);

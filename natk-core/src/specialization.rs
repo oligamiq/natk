@@ -64,6 +64,7 @@ fn template_info<'m, 'a>(item: &'m Item<'a>) -> Option<(&'a str, &'m [Spanned<&'
         Item::Struct(st) => Some((st.name.value, &st.type_parameters)),
         Item::Enum(e) => Some((e.name.value, &e.type_parameters)),
         Item::Resource(r) => Some((r.name.value, &r.type_parameters)),
+        Item::Host(h) => Some((h.name.value, &h.type_parameters)),
         _ => None,
     }
 }
@@ -233,6 +234,9 @@ impl<'a> Context<'a> {
     fn template(&self, name: &str, nominal: bool) -> Option<usize> {
         self.module.items.iter().position(|item| match &item.value {
             Item::Function(f) if !nominal => f.name.value == name && !f.type_parameters.is_empty(),
+            Item::Host(h) if !nominal => {
+                h.typed_storage.is_some() && h.name.value == name && !h.type_parameters.is_empty()
+            }
             Item::Struct(st) if nominal => st.name.value == name && !st.type_parameters.is_empty(),
             Item::Enum(e) if nominal => e.name.value == name && !e.type_parameters.is_empty(),
             Item::Resource(r) if nominal => r.name.value == name && !r.type_parameters.is_empty(),
@@ -738,6 +742,14 @@ pub(crate) fn with_associated_functions<R>(
     run: impl FnOnce(&Module<'_>) -> ResultT<R>,
 ) -> ResultT<R> {
     for item in &module.items {
+        if let Item::Host(h) = &item.value {
+            if !h.type_parameters.is_empty() && h.typed_storage.is_none() {
+                return Err(error(
+                    h.name.span,
+                    "generic host declaration requires exact authorized typed storage contract",
+                ));
+            }
+        }
         let generic = template_info(&item.value).is_some_and(|(_, p)| !p.is_empty());
         if generic && let Some(span) = crate::compiler::flavor::item_flavor_span(&item.value) {
             return Err(error(
@@ -876,8 +888,15 @@ pub(crate) fn with_associated_functions<R>(
                 Item::Resource(r) => {
                     // Exact concrete opaque key, independent of its argument's
                     // unfinished payload layout. No allocation or constructor.
+                    r.generic_origin = Some(r.name.value);
+                    r.concrete_arguments = key.arguments.clone();
                     r.name.value = name;
                     r.type_parameters.clear();
+                }
+                Item::Host(h) if h.typed_storage.is_some() => {
+                    h.concrete_arguments = key.arguments.clone();
+                    h.name.value = name;
+                    h.type_parameters.clear();
                 }
                 _ => return Err(error(item.span, "invalid template registry")),
             }

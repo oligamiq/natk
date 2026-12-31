@@ -1,0 +1,17 @@
+// Stage4A3a bounded source declaration contract. Explicit typed backend
+// authorization is required; these are not legacy scalar Blocks.
+// Incomplete slot field operations follow in the next Stage4A slice.
+pub resource Memory;
+pub resource InitSlot<T>;
+pub resource Outstate<T>;
+pub enum ReserveResult<T>{Ok(InitSlot<T>),Err(u64)}
+pub enum Closing{Closed,Busy(Memory)}
+
+#[host(typed_domain_open)]
+pub extern fn open(budget:u64)->Memory;
+#[host(typed_reserve)]
+pub extern fn reserve<T>(memory:Memory)->(Memory,ReserveResult<T>);
+#[host(typed_release_empty)]
+pub extern fn release_empty<T>(memory:Memory,slot:InitSlot<T>)->Memory;
+#[host(typed_domain_close)]
+pub extern fn close(memory:Memory)->Closing;

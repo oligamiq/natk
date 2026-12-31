@@ -627,3 +627,22 @@ fn typed_value_receiver_source_check_accepts_real_method_and_rejects_wrong_owner
     let bad = source.replace("make().get()", "42.get()");
     assert!(!Snapshot::new(&bad).diagnostics.is_empty());
 }
+
+#[test]
+fn generic_extern_parameter_shadows_global_and_resolves_both_signature_sites() {
+    let source = "struct T{value:u64}resource Handle<T>;extern fn reserve<T>(x:T)->Handle<T>;fn main()->u64{return 42;}";
+    let snapshot = Snapshot::new(source);
+    let decl = source.find("reserve<T>").unwrap() + "reserve<".len();
+    for offset in [
+        decl,
+        source.find("x:T").unwrap() + 2,
+        source.find("->Handle<T>").unwrap() + "->Handle<".len(),
+    ] {
+        assert_eq!(
+            snapshot
+                .symbol_at(offset)
+                .map(|i| snapshot.symbols[i].name.start),
+            Some(decl)
+        );
+    }
+}

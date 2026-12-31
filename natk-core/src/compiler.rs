@@ -41,7 +41,15 @@ mod host_typed_storage;
 #[cfg(all(test, unix))]
 #[path = "../../runtime/core-wasm/typed_storage_abi.rs"]
 mod host_typed_storage_abi;
+#[cfg(all(test, unix))]
+#[path = "typed_storage_source.rs"]
+mod typed_storage_source;
+#[cfg(all(test, unix))]
+#[path = "typed_storage_source_tests.rs"]
+mod typed_storage_source_tests;
 pub use host_source::{MAX_SOURCE_FILES, MAX_SOURCE_READ_BYTES, SourceBinding};
+#[cfg(all(test, unix))]
+use typed_storage_source::compile_typed_storage_test;
 const CODRIVE_ABI: &str = "natk.codrive.test.v1";
 pub use host_storage::{DiagnosticRecord, MAX_STORAGE_WORDS, PublishedBytes, PublishedDiagnostics};
 #[path = "../../runtime/core-wasm/stdout.rs"]
@@ -726,12 +734,16 @@ struct Signature {
     result: ScalarType,
     flavor: Option<flavor::StableRead>,
     receiver: Option<ReceiverSignature>,
+    // Compiler-supplied actual finalized layout ordinal for the
+    // exact typed reserve host operation. No ordinary source value.
+    typed_layout: Option<u64>,
 }
 impl Signature {
     fn abi_parameters(&self) -> Vec<ValType> {
         self.parameters
             .iter()
             .flat_map(|ty| ty.layout().iter().copied())
+            .chain(self.typed_layout.map(|_| ValType::I64))
             .collect()
     }
     fn abi_results(&self) -> Vec<ValType> {
@@ -2502,12 +2514,22 @@ impl<'src, 'sig> Body<'src, 'sig> {
                     }
                 }
                 self.record(|this| crate::semantic_lowering::Operation::Call {
-                    name: this
-                        .signatures
-                        .iter()
-                        .find(|(_, entry)| entry.index == sig.index)
-                        .map(|(name, _)| (*name).to_owned())
-                        .expect("validated signature"),
+                    name: match &callee.value {
+                        Expr::Name(name)
+                            if this
+                                .signatures
+                                .get(name)
+                                .is_some_and(|entry| entry.index == sig.index) =>
+                        {
+                            (*name).to_owned()
+                        }
+                        _ => this
+                            .signatures
+                            .iter()
+                            .find(|(_, entry)| entry.index == sig.index)
+                            .map(|(name, _)| (*name).to_owned())
+                            .expect("validated signature"),
+                    },
                     index: sig.index,
                 });
                 if sig.flavor.is_some() {
@@ -2539,6 +2561,9 @@ impl<'src, 'sig> Body<'src, 'sig> {
                             })
                             .collect(),
                     });
+                }
+                if let Some(layout) = sig.typed_layout {
+                    self.push(I::I64Const(layout as i64));
                 }
                 self.push(I::Call(sig.index));
                 self.active_owned_args = outer_owned_args;
@@ -4529,6 +4554,7 @@ fn typed_signature_shape(
         result,
         flavor: None,
         receiver: None,
+        typed_layout: None,
     })
 }
 fn ordinary_signature<'src>(
@@ -5226,6 +5252,7 @@ fn lower<'src>(
             result,
             flavor: None,
             receiver: None,
+            typed_layout: None,
         };
         types.ty().function(sig.abi_parameters(), sig.abi_results());
         let abi = if typed_scope_primitive(primitive) {
@@ -5762,6 +5789,16 @@ fn compile_module<'src>(
     mut report: Option<&mut crate::semantic_lowering::Report>,
     profile: BuildProfile,
 ) -> Result<Artifact, Vec<Diagnostic>> {
+    if let Some(h) = module.items.iter().find_map(|i| match &i.value {
+        Item::Host(h) if h.typed_storage.is_some() => Some(h),
+        _ => None,
+    }) {
+        return fail(
+            h.name.span,
+            "typed storage requires explicit test backend authorization",
+        )
+        .map_err(|e| vec![e]);
+    }
     // Stage 1 syntax can be inspected, but never silently lower an
     // unspecialized generic declaration. Concrete elaboration follows.
     for item in &module.items {

@@ -1,5 +1,5 @@
 //! Native POSIX test-only adapter for the versioned typed storage ABI.
-//! No production Artifact import admission or source-language API yet.
+//! No production Artifact import admission or public source-language API.
 //! Trusted host authorization provides the exact registered shape list,
 //! word and capability budgets, and optional real test-worker authority.
 //! The raw guest receives random bearer tokens, never private backend IDs.
@@ -19,22 +19,22 @@ const MAX_ARTIFACT_BYTES: usize = 256 * 1024;
 const MAX_TEST_FUEL: u64 = 2_000_000;
 
 #[derive(Clone)]
-struct HostLayout {
-    size: usize,
-    alignment: usize,
-    fields: Vec<FieldLayout>,
+pub(super) struct HostLayout {
+    pub(super) size: usize,
+    pub(super) alignment: usize,
+    pub(super) fields: Vec<FieldLayout>,
 }
-struct TestAuthority {
-    words: usize,
-    capabilities: usize,
-    owner_capacity: Option<usize>,
-    layouts: Vec<HostLayout>,
+pub(super) struct TestAuthority {
+    pub(super) words: usize,
+    pub(super) capabilities: usize,
+    pub(super) owner_capacity: Option<usize>,
+    pub(super) layouts: Vec<HostLayout>,
 }
-struct Report {
-    value: u64,
-    storage: StorageReport,
-    drive: DriveReport,
-    live_capabilities: usize,
+pub(super) struct Report {
+    pub(super) value: u64,
+    pub(super) storage: StorageReport,
+    pub(super) drive: DriveReport,
+    pub(super) live_capabilities: usize,
 }
 #[derive(Clone, Copy, Debug)]
 struct SlotRef {
@@ -446,7 +446,7 @@ impl State {
     }
 }
 
-fn verify(bytes: &[u8], authority: &TestAuthority) -> Result<(), Error> {
+pub(super) fn verify(bytes: &[u8], authority: &TestAuthority) -> Result<(), Error> {
     use wasmparser::{Encoding, ExternalKind, Parser, Payload, TypeRef, ValType, WasmFeatures};
     if bytes.len() > MAX_ARTIFACT_BYTES {
         return Err(Error::new("typed ABI artifact byte budget exceeded"));
@@ -564,7 +564,7 @@ fn verify(bytes: &[u8], authority: &TestAuthority) -> Result<(), Error> {
     Ok(())
 }
 
-fn execute_test(bytes: &[u8], fuel: u64, authority: &TestAuthority) -> Result<Report, Error> {
+pub(super) fn execute_test(bytes: &[u8], fuel: u64, authority: &TestAuthority) -> Result<Report, Error> {
     if fuel == 0 || fuel > MAX_TEST_FUEL {
         return Err(Error::new("typed ABI test fuel budget invalid"));
     }
