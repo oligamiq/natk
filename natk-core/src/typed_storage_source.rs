@@ -152,6 +152,60 @@ pub(super) fn lower_with_owner<'src>(
     profile: BuildProfile,
     allow_test_owner: bool,
 ) -> CResult<TypedStorageTestArtifact> {
+    match lower_mode(module, span, profile, allow_test_owner, false)? {
+        Lowered::Artifact(a) => Ok(a),
+        _ => fail(span, "placement demand not sealed before final lowering"),
+    }
+}
+enum Lowered<'src> {
+    Artifact(TypedStorageTestArtifact),
+    Demand(Role, &'src str, Span),
+    Ready,
+}
+pub(super) fn probe_placement_demand<'src>(
+    module: &crate::Module<'src>,
+    allow_test_owner: bool,
+) -> CResult<Option<(Role, &'src str, Span)>> {
+    // Keep the existing private operation-only path cheap. A candidate
+    // needs an ordinary one-parameter named same-type logical return and
+    // an actual committed external slot specialization.
+    let candidate = module.items.iter().any(|i| match &i.value {
+        Item::Function(f) => {
+            f.parameters.len() == 1
+                && matches!(f.parameters[0].value.ty.value, Type::Named(_))
+                && f.result
+                    .as_ref()
+                    .is_some_and(|r| r.value == f.parameters[0].value.ty.value)
+        }
+        _ => false,
+    });
+    if !candidate
+        || !module
+            .items
+            .iter()
+            .any(|i| matches!(&i.value,Item::Host(h) if h.typed_storage==Some(Role::Commit)))
+    {
+        return Ok(None);
+    }
+    match lower_mode(
+        module,
+        (0..0).into(),
+        BuildProfile::Release,
+        allow_test_owner,
+        true,
+    )? {
+        Lowered::Demand(role, ty, span) => Ok(Some((role, ty, span))),
+        Lowered::Ready => Ok(None),
+        Lowered::Artifact(_) => fail((0..0).into(), "placement probe must not publish artifact"),
+    }
+}
+fn lower_mode<'src>(
+    module: &crate::Module<'src>,
+    span: Span,
+    profile: BuildProfile,
+    allow_test_owner: bool,
+    probe: bool,
+) -> CResult<Lowered<'src>> {
     let mut enums = collect_nominal_layouts(module)?;
     let hosts: Vec<_> = module
         .items
@@ -386,7 +440,7 @@ pub(super) fn lower_with_owner<'src>(
     let mut flow_roles = HashMap::new();
     let mut physical: HashMap<(&'static str, &'static str), (u32, Vec<ValType>, Vec<ValType>)> =
         HashMap::new();
-    for h in hosts {
+    for h in &hosts {
         let role = h.typed_storage.expect("validated host role");
         let mut sig = host_signature(h, &enums)?;
         let primitive = match role {
@@ -636,7 +690,124 @@ pub(super) fn lower_with_owner<'src>(
             }
         }
     }
-    flow::verify(module, &sigs, &enums, &reservations, &flow_roles)?;
+    let placements = flow::verify(module, &sigs, &enums, &reservations, &flow_roles)?;
+    for place in &placements {
+        let r = &reservations[place.layout];
+        let ScalarType::Product { id, .. } = r.ty else {
+            return fail(
+                place.callee_span,
+                "placement requires same concrete named product",
+            );
+        };
+        let nominal = enums[id as usize].name;
+        for (needed, role) in [
+            (place.reads, Role::ReadField),
+            (place.writes, Role::WriteField),
+        ] {
+            if needed
+                && !hosts
+                    .iter()
+                    .any(|h| h.typed_storage == Some(role) && h.concrete_arguments == [nominal])
+            {
+                if probe {
+                    return Ok(Lowered::Demand(role, nominal, place.callee_span));
+                }
+                return fail(
+                    place.callee_span,
+                    "missing exact placement field host specialization",
+                );
+            }
+        }
+    }
+    if probe {
+        return Ok(Lowered::Ready);
+    }
+    // Keep the original logical signature in the ordinary registry.
+    // Each proven placed callsite selects the physical specialization of
+    // the same source declaration, not a generated source adapter.
+    let mut instances: Vec<(&'src str, usize, Signature, PhysicalPlacement)> = Vec::new();
+    let mut calls = PlacementCallMap::new();
+    for place in &placements {
+        let r = &reservations[place.layout];
+        let ScalarType::Product { id, .. } = r.ty else {
+            return fail(place.callee_span, "invalid placed logical product");
+        };
+        let nominal = enums[id as usize].name;
+        let slot = r.outstate.ok_or_else(|| Diagnostic {
+            phase: Phase::Type,
+            span: place.callee_span,
+            message: "missing actual placed storage type".into(),
+        })?;
+        let field_role = |needed: bool, role: Role| -> CResult<Option<u32>> {
+            if !needed {
+                return Ok(None);
+            }
+            let h = hosts
+                .iter()
+                .find(|h| h.typed_storage == Some(role) && h.concrete_arguments == [nominal])
+                .ok_or_else(|| Diagnostic {
+                    phase: Phase::Type,
+                    span: place.callee_span,
+                    message: "missing validated placement host role".into(),
+                })?;
+            let sig = &sigs[h.name.value];
+            let operand = sig.typed_field.as_ref().ok_or_else(|| Diagnostic {
+                phase: Phase::Type,
+                span: h.name.span,
+                message: "missing exact placement selector contract".into(),
+            })?;
+            if operand.owner != r.ty
+                || operand.layout != r.layout
+                || operand.value != ScalarType::U64
+            {
+                return fail(h.name.span, "placement role uses wrong concrete layout");
+            }
+            Ok(Some(sig.index))
+        };
+        let physical = PhysicalPlacement {
+            logical: r.ty,
+            storage: slot,
+            layout: r.layout,
+            read: field_role(place.reads, Role::ReadField)?,
+            write: field_role(place.writes, Role::WriteField)?,
+        };
+        let chosen = if let Some((_, _, sig, existing)) = instances
+            .iter()
+            .find(|(name, layout, _, _)| *name == place.callee && *layout == place.layout)
+        {
+            if existing.read != physical.read || existing.write != physical.write {
+                return fail(
+                    place.callee_span,
+                    "inconsistent placement contract for actual source",
+                );
+            }
+            sig.clone()
+        } else {
+            let mut sig = sigs[place.callee].clone();
+            sig.index = index;
+            sig.parameters = vec![slot];
+            sig.result = slot;
+            types.ty().function(sig.abi_parameters(), sig.abi_results());
+            funcs.function(index);
+            index += 1;
+            instances.push((place.callee, place.layout, sig.clone(), physical));
+            sig
+        };
+        if calls
+            .insert(
+                (
+                    place.caller,
+                    place.callee,
+                    place.callee_span.start,
+                    place.callee_span.end,
+                ),
+                chosen,
+            )
+            .is_some()
+        {
+            return fail(place.callee_span, "ambiguous concrete placement callsite");
+        }
+    }
     let main = sigs.get("main").ok_or_else(|| Diagnostic {
         phase: Phase::Type,
         span,
@@ -646,14 +817,15 @@ pub(super) fn lower_with_owner<'src>(
     exports.export(ENTRY, ExportKind::Func, main.index);
     for item in &module.items {
         if let Item::Function(f) = &item.value {
-            let (body, trace) = lower_function(
+            let (body, trace) = lower_function_with_placement(
                 f,
                 &sigs,
                 &enums,
                 &ready,
-                false,
-                false,
-                (false, profile, None),
+                profile,
+                None,
+                None,
+                Some(&calls),
             )?;
             if !trace.requests.is_empty() {
                 return fail(
@@ -663,6 +835,26 @@ pub(super) fn lower_with_owner<'src>(
             }
             code.function(&body);
         }
+    }
+    for (name, _, sig, physical) in &instances {
+        let f = ready[name];
+        let (body, trace) = lower_function_with_placement(
+            f,
+            &sigs,
+            &enums,
+            &ready,
+            profile,
+            Some(sig),
+            Some(*physical),
+            None,
+        )?;
+        if !trace.requests.is_empty() {
+            return fail(
+                f.name.span,
+                "placement instance cannot publish unsupported assertions",
+            );
+        }
+        code.function(&body);
     }
     let mut wasm = Module::new();
     wasm.section(&types)
@@ -682,13 +874,16 @@ pub(super) fn lower_with_owner<'src>(
         span,
         message: e.to_string(),
     })?;
-    Ok(TypedStorageTestArtifact { wasm, layouts })
+    Ok(Lowered::Artifact(TypedStorageTestArtifact {
+        wasm,
+        layouts,
+    }))
 }
 pub(super) fn compile_typed_storage_test(
     source: &str,
     profile: BuildProfile,
 ) -> Result<TypedStorageTestArtifact, Vec<Diagnostic>> {
-    crate::modules::with_linked(source, crate::STANDARD_MODULES, |module| {
+    crate::modules::with_linked_typed(source, crate::STANDARD_MODULES, false, |module| {
         lower(module, (0..source.len()).into(), profile).map_err(|e| vec![e])
     })
 }
@@ -697,7 +892,7 @@ pub(super) fn compile_typed_storage_owner_test(
     source: &str,
     profile: BuildProfile,
 ) -> Result<TypedStorageTestArtifact, Vec<Diagnostic>> {
-    crate::modules::with_linked(source, crate::STANDARD_MODULES, |module| {
+    crate::modules::with_linked_typed(source, crate::STANDARD_MODULES, true, |module| {
         lower_with_owner(module, (0..source.len()).into(), profile, true).map_err(|e| vec![e])
     })
 }

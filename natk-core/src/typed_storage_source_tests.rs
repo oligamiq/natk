@@ -2768,3 +2768,473 @@ fn actual_native_typed_write_rejects_phase_selector_role_and_old_owner() {
         assert!(output.is_none());
     }
 }
+
+#[test]
+fn actual_rust_same_logical_function_direct_and_external_placement() {
+    let source = include_str!("../tests/fixtures/native-placement-increment.nk");
+    let ordinary = "struct Counter{value:u64,sentinel:u64}fn increment(x:Counter)->Counter{let mut state=x;state.value=state.value+1;return state;}fn main()->u64{let x=increment(Counter{value:41,sentinel:19});return x.value;}";
+    let ordinary = crate::compile(ordinary).expect("existing ordinary logical function");
+    assert_eq!(
+        crate::execute(&ordinary, 100_000).unwrap(),
+        crate::Value::U64(42)
+    );
+    for profile in [BuildProfile::Debug, BuildProfile::Release] {
+        let a = compile_typed_storage_test(source, profile)
+            .expect("same logical source body accepts unique actual external input");
+        use super::host_typed_storage::{FieldKind, FieldLayout};
+        use super::host_typed_storage_abi::HostLayout;
+        let authority = TestAuthority {
+            words: 2,
+            capabilities: 64,
+            owner_capacity: None,
+            layouts: vec![HostLayout {
+                size: 2,
+                alignment: 1,
+                fields: vec![
+                    FieldLayout {
+                        offset: 0,
+                        width: 1,
+                        alignment: 1,
+                        kind: FieldKind::CopyWords,
+                    },
+                    FieldLayout {
+                        offset: 1,
+                        width: 1,
+                        alignment: 1,
+                        kind: FieldKind::CopyWords,
+                    },
+                ],
+            }],
+        };
+        let r = execute_test(&a.wasm, 250_000, &authority).unwrap();
+        assert_eq!(r.value, 424273);
+        assert_eq!(
+            (
+                r.storage.allocations,
+                r.storage.releases,
+                r.storage.field_writes,
+                r.storage.live_copy_writes,
+                r.storage.copy_reads,
+                r.storage.field_takes,
+                r.storage.rollback_takes
+            ),
+            (1, 1, 3, 1, 1, 2, 0)
+        );
+        assert_eq!(r.live_capabilities, 0);
+        assert_eq!(r.storage.reserved_words, 0);
+    }
+}
+
+// Exactly two physical instances of the same original logical definition:
+// ordinary product lanes remain local, placed variant has one actual
+// owner lane and only verified direct field host operations.
+fn exact_placement_artifact(wasm: &[u8], external: bool, invocations: usize) {
+    use wasmparser::{Operator, Parser, Payload, TypeRef, ValType};
+    let mut types = Vec::new();
+    let mut imports = Vec::new();
+    let mut defs = Vec::new();
+    let mut bodies = Vec::new();
+    let mut entry = None;
+    for part in Parser::new(0).parse_all(wasm) {
+        match part.unwrap() {
+            Payload::TypeSection(s) => {
+                for ty in s.into_iter_err_on_gc_types() {
+                    types.push(ty.unwrap());
+                }
+            }
+            Payload::ImportSection(s) => {
+                for imp in s.into_imports() {
+                    let imp = imp.unwrap();
+                    assert_eq!(imp.module, "natk.typed_storage.v1");
+                    let TypeRef::Func(id) = imp.ty else {
+                        panic!("function imports only");
+                    };
+                    let (p, r) = match imp.name {
+                        "reserve" => (2, 3),
+                        "init_word" | "write_word" => (4, 1),
+                        "read_word" => (3, 1),
+                        "take_word" => (3, 2),
+                        "commit" | "domain_open" => (1, 1),
+                        "release_empty" => (2, 1),
+                        "domain_close" => (1, 2),
+                        _ => panic!("unexpected import {}", imp.name),
+                    };
+                    assert_eq!(types[id as usize].params(), vec![ValType::I64; p]);
+                    assert_eq!(types[id as usize].results(), vec![ValType::I64; r]);
+                    assert!(!imports.contains(&imp.name));
+                    imports.push(imp.name);
+                }
+            }
+            Payload::FunctionSection(s) => {
+                for id in s {
+                    defs.push(id.unwrap());
+                }
+            }
+            Payload::ExportSection(s) => {
+                for ex in s {
+                    let ex = ex.unwrap();
+                    if ex.name == "_start" {
+                        entry = Some(ex.index);
+                    }
+                }
+            }
+            Payload::CodeSectionEntry(body) => {
+                let mut calls = Vec::new();
+                let mut history = Vec::new();
+                let mut ops = body.get_operators_reader().unwrap();
+                while !ops.eof() {
+                    let op = ops.read().unwrap();
+                    if let Operator::Call { function_index } = op {
+                        calls.push(function_index);
+                        match imports.get(function_index as usize).copied() {
+                            Some("read_word") => assert!(matches!(
+                                &history[history.len() - 2..],
+                                [
+                                    Operator::I64Const { value: 0 },
+                                    Operator::I64Const { value: 0 }
+                                ]
+                            )),
+                            Some("write_word") => assert!(matches!(
+                                &history[history.len() - 3..],
+                                [
+                                    Operator::I64Const { value: 0 },
+                                    Operator::I64Const { value: 0 },
+                                    Operator::LocalGet { .. }
+                                ]
+                            )),
+                            _ => {}
+                        }
+                    }
+                    history.push(op);
+                }
+                bodies.push(calls);
+            }
+            Payload::MemorySection(_)
+            | Payload::GlobalSection(_)
+            | Payload::DataSection(_)
+            | Payload::TableSection(_) => {
+                panic!("memoryless placement cannot add hidden guest backing")
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(bodies.len(), defs.len());
+    if !external {
+        assert!(imports.is_empty());
+        return;
+    }
+    let read = imports.iter().position(|n| *n == "read_word").unwrap() as u32;
+    let write = imports.iter().position(|n| *n == "write_word").unwrap() as u32;
+    let placed = bodies
+        .iter()
+        .enumerate()
+        .filter(|(_, calls)| calls.contains(&write))
+        .collect::<Vec<_>>();
+    assert_eq!(placed.len(), 1);
+    let (placed_idx, placed_calls) = placed[0];
+    assert_eq!(placed_calls.as_slice(), [read, write]);
+    let ty = &types[defs[placed_idx] as usize];
+    assert_eq!(ty.params(), [ValType::I64]);
+    assert_eq!(ty.results(), [ValType::I64]);
+    let ordinary = defs
+        .iter()
+        .enumerate()
+        .filter(|(idx, id)| {
+            let ty = &types[**id as usize];
+            ty.params() == [ValType::I64; 2]
+                && ty.results() == [ValType::I64; 2]
+                && bodies[*idx].is_empty()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(ordinary.len(), 1);
+    let (ordinary_idx, _) = ordinary[0];
+    let main = &bodies[entry.unwrap() as usize - imports.len()];
+    let ordinary_physical = (ordinary_idx + imports.len()) as u32;
+    let placed_physical = (placed_idx + imports.len()) as u32;
+    assert_eq!(main.iter().filter(|&&i| i == ordinary_physical).count(), 1);
+    assert_eq!(
+        main.iter().filter(|&&i| i == placed_physical).count(),
+        invocations
+    );
+    assert!(!main.contains(&read) && !main.contains(&write));
+}
+
+#[test]
+fn actual_rust_placement_requires_exact_input_origin_and_preserves_ordinary_imports() {
+    let source = include_str!("../tests/fixtures/native-placement-increment.nk");
+    let ordinary = source
+        [source.find("struct Counter").unwrap()..source.find("fn finish").unwrap()]
+        .to_owned()
+        + "fn main()->u64{let x=increment(Counter{value:41,sentinel:19});return x.value;}";
+    for p in [BuildProfile::Debug, BuildProfile::Release] {
+        let direct = crate::compile_with_profile(&ordinary, p).unwrap();
+        assert_eq!(
+            crate::execute(&direct, 100_000).unwrap(),
+            crate::Value::U64(42)
+        );
+        exact_placement_artifact(direct.wasm(), false, 0);
+        let placed = compile_typed_storage_test(source, p).unwrap();
+        exact_placement_artifact(&placed.wasm, true, 1);
+        for invalid in [
+            source.replace("return state;","return Counter{value:42,sentinel:73};"),
+            source.replace("let updated=increment(out);","let updated=increment(out);let second=increment(out);"),
+            source.replace("let out=commit<Counter>(s2);","let out=s2;"),
+            source.replace("fn increment(x:Counter)","fn increment(x:Counter,y:Counter)").replace("increment(Counter{value:41,sentinel:19})","increment(Counter{value:41,sentinel:19},Counter{value:0,sentinel:0})").replace("increment(out)","increment(out,Counter{value:0,sentinel:0})"),
+            source.replace("struct Counter{value:u64,sentinel:u64}","struct Counter{value:u64,sentinel:u64}struct Other{value:u64,sentinel:u64}").replace("fn increment(x:Counter)->Counter","fn increment(x:Other)->Other").replace("increment(Counter{value:41,sentinel:19})","increment(Other{value:41,sentinel:19})"),
+            source.replace("let mut state=x;","let state=x;"),
+            source.replace("state.value=state.value+1;","state=Counter{value:42,sentinel:73};"),
+            source.replace("let updated=increment(out);","let (residual0,first)=take_field<Counter>(out,.value);let updated=increment(residual0);"),
+        ]{
+            assert_ne!(invalid,source);
+            assert!(compile_typed_storage_test(&invalid,p).is_err(),"invalid placed source admitted");
+        }
+        let identity = source.replace(
+            "let mut state=x;\n    state.value=state.value+1;\n    return state;",
+            "return x;",
+        );
+        assert_ne!(identity, source);
+        let identity = compile_typed_storage_test(&identity, p).unwrap();
+        for payload in wasmparser::Parser::new(0).parse_all(&identity.wasm) {
+            if let wasmparser::Payload::ImportSection(s) = payload.unwrap() {
+                for imp in s.into_imports() {
+                    assert!(!matches!(imp.unwrap().name, "read_word" | "write_word"));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn actual_native_same_logical_function_direct_and_external_placement() {
+    let source = include_str!("../tests/fixtures/native-placement-increment.nk");
+    let modules = [crate::SourceModule {
+        path: "alloc::typed",
+        source: include_str!("../../library/alloc/typed.nk"),
+    }];
+    let dir = std::env::var("NATK_NATIVE_PLACEMENT_EVIDENCE").ok();
+    use super::host_typed_storage::{FieldKind, FieldLayout};
+    use super::host_typed_storage_abi::HostLayout;
+    use wasmparser::{Parser, Payload};
+    let authority = |words| TestAuthority {
+        words,
+        capabilities: 64,
+        owner_capacity: None,
+        layouts: vec![HostLayout {
+            size: 2,
+            alignment: 1,
+            fields: vec![
+                FieldLayout {
+                    offset: 0,
+                    width: 1,
+                    alignment: 1,
+                    kind: FieldKind::CopyWords,
+                },
+                FieldLayout {
+                    offset: 1,
+                    width: 1,
+                    alignment: 1,
+                    kind: FieldKind::CopyWords,
+                },
+            ],
+        }],
+    };
+    for (family, program, budget, result) in [
+        ("placement", source.to_string(), 2, 424273),
+        ("refusal", source.replace("open(2)", "open(1)"), 1, 1042),
+        (
+            "twice",
+            source.replace(
+                "let updated=increment(out);",
+                "let once=increment(out);let updated=increment(once);",
+            ),
+            2,
+            424373,
+        ),
+    ] {
+        for (profile, marker, build) in [
+            ("release", "@typed-copy", BuildProfile::Release),
+            ("debug", "@typed-copy-dbg", BuildProfile::Debug),
+        ] {
+            let wasm = if let Some(dir) = dir.as_ref() {
+                std::fs::read(std::path::Path::new(dir).join(format!("{family}-{profile}.wasm")))
+                    .unwrap()
+            } else {
+                let (status, output) = native_typed_publication(&program, &modules, marker);
+                assert_eq!(status, crate::Value::U64(0));
+                output.unwrap()
+            };
+            exact_placement_artifact(&wasm, true, if family == "twice" { 2 } else { 1 });
+            let mut descriptor = None;
+            for part in Parser::new(0).parse_all(&wasm) {
+                if let Payload::CustomSection(s) = part.unwrap() {
+                    if s.name() == "natk.typed.layout.v1" {
+                        assert!(descriptor.replace(s.data()).is_none());
+                    }
+                }
+            }
+            assert_eq!(
+                descriptor,
+                Some(
+                    [
+                        1, 0, 0, 7, b'C', b'o', b'u', b'n', b't', b'e', b'r', 2, 1, 2, 0, 1, 0, 1,
+                        1, 0
+                    ]
+                    .as_slice()
+                )
+            );
+            let rust = compile_typed_storage_test(&program, build).unwrap();
+            exact_placement_artifact(&rust.wasm, true, if family == "twice" { 2 } else { 1 });
+            for (implementation, artifact) in [("Native", &wasm), ("Rust", &rust.wasm)] {
+                let r = execute_test(artifact, 250_000, &authority(budget)).unwrap();
+                assert_eq!(r.value, result);
+                let counters = (
+                    r.storage.allocations,
+                    r.storage.releases,
+                    r.storage.field_writes,
+                    r.storage.live_copy_writes,
+                    r.storage.copy_reads,
+                    r.storage.field_takes,
+                    r.storage.rollback_takes,
+                    r.storage.reserve_refusals,
+                );
+                assert_eq!(
+                    counters,
+                    if family == "twice" {
+                        (1, 1, 4, 2, 2, 2, 0, 0)
+                    } else if budget == 2 {
+                        (1, 1, 3, 1, 1, 2, 0, 0)
+                    } else {
+                        (0, 0, 0, 0, 0, 0, 0, 1)
+                    }
+                );
+                assert_eq!(r.live_capabilities, 0);
+                assert_eq!(r.storage.reserved_words, 0);
+                assert_eq!(r.drive.workers_started, 0);
+                assert!(crate::load_bootstrap_artifact(artifact.clone()).is_err());
+                println!(
+                    "{implementation} {family} {profile}: result{result} counters{counters:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn actual_native_placement_only_demands_accessed_roles_and_rejects_invalid_origins() {
+    let s = include_str!("../tests/fixtures/native-placement-increment.nk");
+    let modules = [crate::SourceModule {
+        path: "alloc::typed",
+        source: include_str!("../../library/alloc/typed.nk"),
+    }];
+    let identity = s.replace(
+        "let mut state=x;\n    state.value=state.value+1;\n    return state;",
+        "return x;",
+    );
+    let ordinary = s[s.find("struct Counter").unwrap()..s.find("fn finish").unwrap()].to_owned()
+        + "fn main()->u64{let x=increment(Counter{value:41,sentinel:19});return x.value;}";
+    let dir = std::env::var("NATK_NATIVE_PLACEMENT_EVIDENCE").ok();
+    use super::host_typed_storage::{FieldKind, FieldLayout};
+    use super::host_typed_storage_abi::HostLayout;
+    let grant = TestAuthority {
+        words: 2,
+        capabilities: 64,
+        owner_capacity: None,
+        layouts: vec![HostLayout {
+            size: 2,
+            alignment: 1,
+            fields: vec![
+                FieldLayout {
+                    offset: 0,
+                    width: 1,
+                    alignment: 1,
+                    kind: FieldKind::CopyWords,
+                },
+                FieldLayout {
+                    offset: 1,
+                    width: 1,
+                    alignment: 1,
+                    kind: FieldKind::CopyWords,
+                },
+            ],
+        }],
+    };
+    for (profile, marker, plain_marker, build) in [
+        ("release", "@typed-copy", "", BuildProfile::Release),
+        (
+            "debug",
+            "@typed-copy-dbg",
+            "@core-debug",
+            BuildProfile::Debug,
+        ),
+    ] {
+        let external = if let Some(dir) = &dir {
+            std::fs::read(std::path::Path::new(dir).join(format!("identity-{profile}.wasm")))
+                .unwrap()
+        } else {
+            let (status, out) = native_typed_publication(&identity, &modules, marker);
+            assert_eq!(status, crate::Value::U64(0));
+            out.unwrap()
+        };
+        let rust = compile_typed_storage_test(&identity, build).unwrap();
+        for bytes in [&external, &rust.wasm] {
+            for part in wasmparser::Parser::new(0).parse_all(bytes) {
+                if let wasmparser::Payload::ImportSection(s) = part.unwrap() {
+                    for imp in s.into_imports() {
+                        assert!(!matches!(imp.unwrap().name, "read_word" | "write_word"));
+                    }
+                }
+            }
+            let r = execute_test(bytes, 250_000, &grant).unwrap();
+            assert_eq!(r.value, 414173);
+            assert_eq!(
+                (
+                    r.storage.allocations,
+                    r.storage.releases,
+                    r.storage.field_writes,
+                    r.storage.live_copy_writes,
+                    r.storage.copy_reads,
+                    r.storage.field_takes
+                ),
+                (1, 1, 2, 0, 0, 2)
+            );
+            assert_eq!(r.live_capabilities, 0);
+        }
+        let plain = if let Some(dir) = &dir {
+            std::fs::read(std::path::Path::new(dir).join(format!("ordinary-{profile}.wasm")))
+                .unwrap()
+        } else {
+            let (status, out) = native_typed_publication(&ordinary, &[], plain_marker);
+            assert_eq!(status, crate::Value::U64(0));
+            out.unwrap()
+        };
+        exact_placement_artifact(&plain, false, 0);
+        let a = crate::load_bootstrap_artifact(plain).unwrap();
+        assert_eq!(crate::execute(&a, 100_000).unwrap(), crate::Value::U64(42));
+    }
+    // Actual no-publication gates run with the built Natk-written compiler,
+    // unless the independent final stock runner already proved exact cases.
+    if dir.is_some() {
+        return;
+    }
+    let invalid=[
+        (s.replace("return state;","return Counter{value:42,sentinel:73};"),218),
+        (s.replace("let updated=increment(out);","let updated=increment(out);let second=increment(out);"),218),
+        (s.replace("let out=commit<Counter>(s2);","let out=s2;"),218),
+        (s.replace("fn increment(x:Counter)","fn increment(x:Counter,y:Counter)").replace("increment(Counter{value:41,sentinel:19})","increment(Counter{value:41,sentinel:19},Counter{value:0,sentinel:0})").replace("increment(out)","increment(out,Counter{value:0,sentinel:0})"),218),
+        (s.replace("struct Counter{value:u64,sentinel:u64}","struct Counter{value:u64,sentinel:u64}struct Other{value:u64,sentinel:u64}").replace("fn increment(x:Counter)->Counter","fn increment(x:Other)->Other").replace("increment(Counter{value:41,sentinel:19})","increment(Other{value:41,sentinel:19})"),218),
+        (s.replace("let mut state=x;","let state=x;"),205),
+        (s.replace("state.value=state.value+1;","state=Counter{value:42,sentinel:73};"),218),
+        (s.replace("let updated=increment(out);","let(residual0,first)=take_field<Counter>(out,.value);let updated=increment(residual0);"),218),
+    ];
+    for (source, expected) in invalid {
+        assert_ne!(source, s);
+        for marker in ["@typed-copy", "@typed-copy-dbg"] {
+            let (status, out) = native_typed_publication(&source, &modules, marker);
+            let crate::Value::U64(status) = status else {
+                panic!("Native status")
+            };
+            assert_eq!(status & 1023, expected);
+            assert!(out.is_none());
+        }
+    }
+}

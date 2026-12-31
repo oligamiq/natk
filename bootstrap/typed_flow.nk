@@ -42,6 +42,12 @@ use bootstrap::signatures::record_field as sig_field;
 use bootstrap::signatures::parameter_at;
 use bootstrap::signatures::find_callable;
 use bootstrap::signatures::find_callsite;
+use bootstrap::signatures::placed_or_callable;
+use bootstrap::signatures::placement_row;
+use bootstrap::signatures::typed_reserve_row;
+use bootstrap::layout::type_noncopy;
+use bootstrap::layout::resolve_product_field;
+use bootstrap::layout::ResolvedProductField;
 use bootstrap::layout::type_kind;
 use bootstrap::layout::type_declaration_symbol;
 use bootstrap::layout::member_count;
@@ -171,11 +177,26 @@ fn direct_target(s:&Input,symbols:&Block,sigs:&Block,b:&Block,owner:u64,n:ExprNo
     if !identity(t)||find_binding(&s,&b,p.start,p.end)!=missing(){return missing();}
     let sc:u64=sig_field(&sigs,owner,2);
     let sym:u64=lookup(&s,&symbols,sc,p.start,p.end);if sym==missing(){return missing();}
-    if p.end==n.left_end{return find_callable(&sigs,sym);}
+    if p.end==n.left_end{return placed_or_callable(&sigs,owner,sym,p.start,p.end);}
     match generic_callee(&s,n.left_start,n.left_end){
         Parse::Ok(g)=>{if g.left_end==p.end&&g.end==n.left_end{return find_callsite(&sigs,owner,sym,g.start,g.end);}return missing();},
         Parse::Err(e)=>{return missing();},
     }
+}
+// The initial placed fact is ID2, plus one compiler scratch word
+// after its header for monotone read/write demands. Field access observes
+// that exact current lexical owner without moving the whole logical value.
+fn placed_member(s:&Input,layout:&Block,sigs:&Block,b:&Block,f:&Block,owner:u64,n:ExprNode)->CheckResult{
+    let meta:u64=placement_row(&sigs,owner);
+    if meta==missing()||n.kind!=11{return okay(0);}
+    let row:u64=find_binding(&s,&b,n.left_start,n.left_end);
+    if row==missing(){return okay(0);}
+    let fact:u64=read(&b,row*4+3);
+    if fact<2||!fact_equal(&f,fact,2,0){return okay(0);}
+    let logical:u64=sig_field(&sigs,meta,3);let sc:u64=sig_field(&sigs,owner,2);
+    let selected:ResolvedProductField=resolve_product_field(&s,&layout,logical,n.right_start,n.right_end,sc);
+    if selected.code!=0||selected.value!=1{return bad(5,n.right_start,n.right_end);}
+    return okay(fact);
 }
 fn flow_span(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,states:&mut Block,f:&mut Block,owner:u64,a:u64,z:u64,depth:u64)->CheckResult{
     match expression(&s,a,1,z){
@@ -187,7 +208,7 @@ fn flow_call(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,stat
     let target:u64=direct_target(&s,&symbols,&sigs,&b,owner,n);
     let mut role:u64=0;let mut ordinal:u64=0;
     if target!=missing(){role=sig_field(&sigs,target,10);ordinal=sig_field(&sigs,target,9);}
-    if role!=0&&(role<75||role>90){return bad(20,n.start,n.end);}
+    if role!=0&&(role<75||role>90||placement_row(&sigs,owner)!=missing()){return bad(20,n.start,n.end);}
     if role==0&&target==missing(){
         match expression(&s,n.left_start,1,n.left_end){
             Parse::Ok(head)=>{if head.kind!=3&&head.kind!=5&&head.kind!=23{return bad(20,head.start,head.end);}},
@@ -207,11 +228,30 @@ fn flow_call(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,stat
                     if r.code!=0{return r;}
                     if ((role==77||role==84)&&i==1)||(((role>=79&&role<=83)||role>=87)&&i==0){
                         if i==0{first=r.value;}else{second=r.value;}
-                    }else if r.value!=0{return bad(18,arg.start,arg.end);}
+                    }else if role==0&&target!=missing()&&i==0{first=r.value;}
+                    else if r.value!=0{return bad(18,arg.start,arg.end);}
                 }
                 let sep:Token=next(&s,arg.end);at=token_span(sep).end;
             },Parse::Err(e)=>{return bad(20,e.start,e.end);},
         }i=i+1;
+    }
+    if role==0&&first!=0{
+        if placement_row(&sigs,owner)!=missing()||n.arity!=1||field(&f,first,0)!=3||field(&f,first,4)!=2{return bad(18,n.start,n.end);}
+        let layout_id:u64=field(&f,first,1);let reserved:u64=typed_reserve_row(&sigs,layout_id);
+        if reserved==missing(){return bad(18,n.start,n.end);}
+        let logical:u64=sig_field(&sigs,reserved,8);let members:u64=member_count(&layout,logical);
+        if type_noncopy(&layout,logical)||members==0||members>16||field(&f,first,3)!=((1<<members)-1){return bad(18,n.start,n.end);}
+        let meta:u64=placement_row(&sigs,target);
+        if meta!=missing(){
+            if sig_field(&sigs,meta,3)!=logical||sig_field(&sigs,meta,4)!=layout_id{return bad(18,n.start,n.end);}
+            return okay(first);
+        }
+        let parameter:u64=parameter_at(&sigs,target,0);
+        if sig_field(&sigs,target,7)!=1||sig_field(&sigs,target,5)!=logical||sig_field(&sigs,parameter,5)!=logical||sig_field(&sigs,parameter,6)!=0||(sig_field(&sigs,target,6)&14)!=0{return bad(18,n.start,n.end);}
+        // Only an actual fully Live acquisition and exact logical
+        // declaration can request a physical instance. Caller reruns
+        // after materialization, before final artifact proof.
+        return CheckResult{code:21,start:n.left_start,end:n.left_end,value:layout_id};
     }
     if role==76{
         if n.arity!=1{return bad(17,n.start,n.end);}
@@ -285,6 +325,14 @@ fn flow_expr(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,stat
             }i=i+1;
         }
         if active{return okay(id);}return okay(0);
+    }
+    if n.kind==11{
+        let placed:CheckResult=placed_member(&s,&layout,&sigs,&b,&f,owner,n);
+        if placed.code!=0{return placed;}
+        if placed.value!=0{
+            let mask:u64=read(&f,5);if !change(&mut f,5,mask|1){return bad(11,n.start,n.end);}
+            return okay(0);
+        }
     }
     if n.kind==7||n.kind==8||n.kind==10||n.kind==11{
         let a:CheckResult=flow_span(&s,&symbols,&layout,&sigs,&mut b,&mut states,&mut f,owner,n.left_start,n.left_end,depth+1);
@@ -458,19 +506,45 @@ fn flow_stmt(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,stat
             let sep:Token=next(&s,p.end);at=token_span(sep).end;i=i+1;
         }return okay(0);
     }
+    if n.kind==32{
+        match expression(&s,n.name_start,1,n.name_end){
+            Parse::Ok(lhs)=>{
+                let placed:CheckResult=placed_member(&s,&layout,&sigs,&b,&f,owner,lhs);
+                if placed.code!=0{return placed;}
+                if placed.value!=0{
+                    let rhs:CheckResult=flow_span(&s,&symbols,&layout,&sigs,&mut b,&mut states,&mut f,owner,n.body_start,n.body_end,0);
+                    if rhs.code!=0{return rhs;}if rhs.value!=0{return bad(18,n.body_start,n.body_end);}
+                    let after:CheckResult=placed_member(&s,&layout,&sigs,&b,&f,owner,lhs);
+                    if after.code!=0{return after;}
+                    if after.value==0||!fact_equal(&f,placed.value,after.value,0){return bad(18,lhs.start,lhs.end);}
+                    let mask:u64=read(&f,5);if !change(&mut f,5,mask|2){return bad(11,n.start,n.end);}
+                    return okay(0);
+                }
+            },Parse::Err(e)=>{return bad(20,e.start,e.end);},
+        }
+        let place:CheckResult=flow_span(&s,&symbols,&layout,&sigs,&mut b,&mut states,&mut f,owner,n.name_start,n.name_end,0);
+        if place.code!=0{return place;}if place.value!=0{return bad(18,n.name_start,n.name_end);}
+        let rhs:CheckResult=flow_span(&s,&symbols,&layout,&sigs,&mut b,&mut states,&mut f,owner,n.body_start,n.body_end,0);
+        if rhs.code!=0{return rhs;}if rhs.value!=0{return bad(18,n.body_start,n.body_end);}
+        return okay(0);
+    }
     if n.kind==33||n.kind==34||n.kind==45{
+        let meta:u64=placement_row(&sigs,owner);
         if n.kind!=34||n.aux!=0{
             let r:CheckResult=flow_span(&s,&symbols,&layout,&sigs,&mut b,&mut states,&mut f,owner,n.body_start,n.body_end,0);
-            if r.code!=0{return r;}if r.value!=0{return bad(18,n.body_start,n.body_end);}
-        }
+            if r.code!=0{return r;}
+            if n.kind==34&&meta!=missing(){
+                if !fact_equal(&f,r.value,2,0){return bad(18,n.body_start,n.body_end);}
+            }else if r.value!=0{return bad(18,n.body_start,n.body_end);}
+        }else if meta!=missing(){return bad(18,n.start,n.end);}
         if n.kind==34{if !no_active(&b,0){return bad(18,n.start,n.end);}return okay(1);}
         return okay(0);
     }
     if n.kind==37{return flow_block(&s,&symbols,&layout,&sigs,&mut b,&mut states,&mut f,owner,n.body_start,n.body_end,depth+1);}
     if n.kind==38{return flow_if(&s,&symbols,&layout,&sigs,&mut b,&mut states,&mut f,owner,n,depth);}
     if n.kind==42{return flow_match(&s,&symbols,&layout,&sigs,&mut b,&mut states,&mut f,owner,n,depth);}
-    // Rust bounded typed state proof also denies assignment, loop,
-    // unsupported nominal value joins and assertion wrappers in this slice.
+    // Unsupported loop, nominal value joins and assertion wrappers
+    // remain fail-closed in this bounded slice.
     return bad(20,n.start,n.end);
 }
 fn partial_type(s:&Input,symbols:&Block,layout:&Block,ty:u64,depth:u64)->bool{
@@ -494,16 +568,24 @@ fn partial_type(s:&Input,symbols:&Block,layout:&Block,ty:u64,depth:u64)->bool{
 pub fn verify_typed_function(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,states:&mut Block,f:&mut Block,owner:u64)->CheckResult{
     let a:u64=sig_field(&sigs,owner,8);let z:u64=sig_field(&sigs,owner,9);
     if length(&b)!=0||length(&states)!=0||length(&f)!=0||sig_field(&sigs,owner,10)!=0{return bad(20,a,z);}
-    let result:u64=sig_field(&sigs,owner,5);
-    if partial_type(&s,&symbols,&layout,result,0){return bad(18,a,z);}
+    let result:u64=sig_field(&sigs,owner,5);let meta:u64=placement_row(&sigs,owner);let mut placed:u64=0;
+    if meta!=missing(){
+        let logical:u64=sig_field(&sigs,meta,3);let ordinal:u64=sig_field(&sigs,meta,4);let storage:u64=sig_field(&sigs,meta,5);
+        let count:u64=member_count(&layout,logical);
+        if sig_field(&sigs,owner,7)!=1||result!=storage||count==0||count>16||type_noncopy(&layout,logical){return bad(18,a,z);}
+        placed=make_fact(&mut f,3,ordinal,a,(1<<count)-1,2);
+        if placed!=2||!put(&mut f,0){return bad(11,a,z);}
+    }else if partial_type(&s,&symbols,&layout,result,0){return bad(18,a,z);}
     let mut i:u64=0;while i<sig_field(&sigs,owner,7){
         let p:u64=parameter_at(&sigs,owner,i);let ty:u64=sig_field(&sigs,p,5);
         let ns:u64=sig_field(&sigs,p,3);let ne:u64=sig_field(&sigs,p,4);
-        if partial_type(&s,&symbols,&layout,ty,0){return bad(18,ns,ne);}
-        let bound:CheckResult=bind(&s,&mut b,ns,ne,0,0);if bound.code!=0{return bound;}i=i+1;
+        if meta!=missing(){if i!=0||ty!=result{return bad(18,ns,ne);}}
+        else if partial_type(&s,&symbols,&layout,ty,0){return bad(18,ns,ne);}
+        let bound:CheckResult=bind(&s,&mut b,ns,ne,0,placed);if bound.code!=0{return bound;}i=i+1;
     }
     let proof:CheckResult=flow_block(&s,&symbols,&layout,&sigs,&mut b,&mut states,&mut f,owner,a,z,0);
     if proof.code!=0{return proof;}
     if !no_active(&b,0)||length(&states)!=0{return bad(18,a,z);}
+    if meta!=missing(){if proof.value!=1{return bad(18,a,z);}return okay(read(&f,5));}
     return okay(0);
 }

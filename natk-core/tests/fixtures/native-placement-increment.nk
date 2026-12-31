@@ -1,0 +1,35 @@
+use alloc::typed::Memory;
+use alloc::typed::ReserveResult;
+use alloc::typed::Closing;
+use alloc::typed::open;
+use alloc::typed::reserve;
+use alloc::typed::init_field;
+use alloc::typed::commit;
+use alloc::typed::take_field;
+use alloc::typed::release_outstate;
+use alloc::typed::close;
+struct Counter{value:u64,sentinel:u64}
+fn increment(x:Counter)->Counter{
+    let mut state=x;
+    state.value=state.value+1;
+    return state;
+}
+fn finish(m:Memory)->u64{match close(m){Closing::Closed=>{return 0;},Closing::Busy(m)=>{return finish(m);},}}
+fn main()->u64{
+    let local=increment(Counter{value:41,sentinel:19});
+    let m0=open(2);
+    let(m1,r)=reserve<Counter>(m0);
+    match r{
+        ReserveResult::Err(e)=>{return finish(m1)+1000+e+local.value;},
+        ReserveResult::Ok(s)=>{
+            let s1=init_field<Counter>(s,.value,41);
+            let s2=init_field<Counter>(s1,.sentinel,73);
+            let out=commit<Counter>(s2);
+            let updated=increment(out);
+            let(residual,v)=take_field<Counter>(updated,.value);
+            let(empty,y)=take_field<Counter>(residual,.sentinel);
+            let m2=release_outstate<Counter>(m1,empty);
+            return finish(m2)+local.value*10000+v*100+y;
+        },
+    }
+}

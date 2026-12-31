@@ -730,6 +730,28 @@ pub fn intern_static_method_env(s:&Input,b:&mut Block,target:u64,scope:u64,decl:
     if !append_owner_binders(&s,&mut b,end,self_ty,scope,impl_params,0){return bad(7,decl.start,decl.end);}
     return ok(end);
 }
+// An exact placement proof supplies the finalized concrete argument;
+// do not fabricate generic source syntax to request the actual sealed
+// one-parameter host template. Use the same callable environment identity.
+pub fn intern_placement_host_env(s:&Input,b:&mut Block,target:u64,sc:u64,decl:SyntaxNode,ty:u64)->LayoutResult{
+    if target==missing()||decl.kind!=63||(decl.aux&8)==0||type_kind(&b,ty)!=3{return bad(7,decl.start,decl.end);}
+    let mut params:SyntaxNode=empty();
+    match generic_parameters(&s,decl.name_end,decl.end){
+        Parsed::Ok(g)=>{if !valid_generic_parameters(&s,g)||g.count!=1{return bad(7,decl.start,decl.end);}params=g;},
+        Parsed::Err(e)=>{return bad(1,e.start,e.end);},
+    }
+    let mut row:u64=16;let end:u64=rows(&b)+16;let mut count:u64=0;
+    while row<end{
+        if dynamic_callable_environment(&b,row){
+            count=count+1;
+            if cell(&b,row,4)==target+1&&cell(&b,row,5)==0&&cell(&b,row,6)==1&&argument(&b,row,0)==ty{return ok(row);}
+        }row=row+1;
+    }
+    if count>=256||end>281474976710655{return bad(7,decl.start,decl.end);}
+    let param:Token=next(&s,params.body_start);let span:Span=token_span(param);
+    if !identity(param)||!append(&mut b,9,sc,decl.name_start,decl.name_end,target+1,0,1,16,decl.start,decl.end)||!append(&mut b,8,sc,span.start,span.end,end,ty,0,0,span.start,span.end){return bad(11,decl.start,decl.end);}
+    return ok(end);
+}
 pub fn intern_callable_env(s:&Input,b:&mut Block,caller_scope:u64,caller_env:u64,target:u64,target_scope:u64,decl:SyntaxNode,callee:ExprNode,self_ty:u64,impl_params:SyntaxNode)->LayoutResult{
     if impl_params.count!=instance_owner_arity(&b,self_ty){return bad(7,callee.start,callee.end);}
     if callee.kind!=23||callee.arity==0||callee.arity>16||target==missing()||(decl.kind!=60&&decl.kind!=63)||(decl.aux&8)==0||(self_ty!=0&&type_declaration_symbol(&b,self_ty)==missing()){return bad(7,callee.start,callee.end);}

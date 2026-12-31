@@ -81,6 +81,8 @@ use bootstrap::layout::member_named;
 use bootstrap::layout::try_success;
 use bootstrap::layout::try_residual;
 use bootstrap::signatures::record_field as sig_field;
+use bootstrap::signatures::placement_row;
+use bootstrap::signatures::placed_field_host;
 use bootstrap::signatures::instance_environment;
 use bootstrap::signatures::parameter_at;
 use bootstrap::signatures::record_count as signature_count;
@@ -1104,6 +1106,21 @@ fn emit_expr_raw(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut B
             if !emit_span_inflight(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,n.left_start,n.left_end,a.value,policy,inflight){return false;}
             let idx:u64=fresh(&layout,&mut decls,base,start,a.value);
             return idx!=missing()&&store(&layout,&mut out,idx,a.value)&&load(&layout,&mut out,idx+offset,field)&&(field!=2||byte(&mut out,167));
+        }
+        if type_kind(&layout,a.value)==2{
+            let meta:u64=placement_row(&sigs,owner);
+            if meta!=missing()&&sig_field(&sigs,meta,5)==a.value{
+                if row==missing()||local_live(&locals,row)!=1{return false;}
+                let logical:u64=sig_field(&sigs,meta,3);let ordinal:u64=sig_field(&sigs,meta,4);
+                let field:ResolvedProductField=resolve_product_field(&s,&layout,logical,n.right_start,n.right_end,sc);
+                if field.code!=0||field.value!=1{return false;}
+                let member:u64=member_ordinal(&layout,field.member);let host:u64=placed_field_host(&sigs,owner,82);
+                let index:u64=local_index(&locals,row);let function:u64=sig_field(&sigs,host,11);
+                if host==missing()||index==missing(){return false;}
+                // Raw live read is nonconsuming; the unique current
+                // physical owner remains in its original local.
+                return load(&layout,&mut out,index,a.value)&&i64_const(&mut out,ordinal)&&i64_const(&mut out,member)&&byte(&mut out,16)&&uleb(&mut out,function);
+            }
         }
         if type_kind(&layout,a.value)==4&&type_noncopy(&layout,a.value){
             if row==missing()||local_live(&locals,row)!=1{return false;}

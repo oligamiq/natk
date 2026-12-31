@@ -64,6 +64,10 @@ use bootstrap::signatures::typed_group;
 use bootstrap::typed_flow::verify_typed_function;
 use bootstrap::signatures::typed_import_count;
 use bootstrap::signatures::typed_physical_role;
+use bootstrap::signatures::placement_row;
+use bootstrap::signatures::requires_placement_probe;
+use bootstrap::signatures::materialize_placement_demand;
+use bootstrap::signatures::materialize_placement_roles;
 use bootstrap::layout::member_offset;
 use bootstrap::layout::member_at;
 use bootstrap::layout::member_type;
@@ -1133,7 +1137,9 @@ pub fn prepare_bundle_initial(s:&Input,symbols:&mut Block,layout:&mut Block,sigs
         while i<record_count(&sigs){if record_field(&sigs,i,0)==1&&record_field(&sigs,i,10)==76{reserved=true;}i=i+1;}
         if !reserved{return initial_bad(108);}
     }
-    return InitialPrepared{code:0,main:sig.value,receiver_probe:requires_receiver_probe(&s,&symbols)};
+    let mut probe:bool=requires_receiver_probe(&s,&symbols);
+    if target==4||target==5{if requires_placement_probe(&layout,&sigs){probe=true;}}
+    return InitialPrepared{code:0,main:sig.value,receiver_probe:probe};
 }
 pub fn finish_prepare_bundle(s:&Input,symbols:&Block,layout:&mut Block,sigs:&mut Block,main:u64)->Prepared{
     let sig:SignatureResult=seal(&s,&symbols,&mut layout,&mut sigs,main);
@@ -1171,8 +1177,40 @@ fn clear_receiver_probe(locals:&mut Block,states:&mut Block,decls:&mut Block,cod
     let d:bool=clear_scratch(&mut decls);let c:bool=clear_scratch(&mut code);
     let p:bool=clear_scratch(&mut proofs);return l&&s&&d&&c&&p;
 }
+// Private placement demand closure uses the existing explicit caller-owned
+// probe scratch. The exact source slot proof requests one callsite and
+// the original callee proof determines the exact read/write host roles.
+// Recheck from the original source after each actual signature extension.
+fn close_placement_demands(s:&Input,symbols:&Block,layout:&mut Block,sigs:&mut Block,locals:&mut Block,states:&mut Block,decls:&mut Block)->u64{
+    let initial:SignatureResult=prepare_probe_signatures(&s,&mut layout,&mut sigs);
+    if initial.code!=0{return pack_status(150+initial.code,initial.start,initial.end);}
+    let mut owner:u64=0;
+    while owner<record_count(&sigs){
+        if record_field(&sigs,owner,0)==1&&record_field(&sigs,owner,10)==0{
+            let checked:CheckResult=verify_typed_function(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,owner);
+            if !clear_scratch(&mut locals)||!clear_scratch(&mut states)||!clear_scratch(&mut decls){return 105;}
+            if checked.code==21{
+                let instance:SignatureResult=materialize_placement_demand(&s,&symbols,&layout,&mut sigs,owner,checked.start,checked.end,checked.value);
+                if instance.code!=0{return pack_status(150+instance.code,instance.start,instance.end);}
+                let proof:CheckResult=verify_typed_function(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,instance.value);
+                if !clear_scratch(&mut locals)||!clear_scratch(&mut states)||!clear_scratch(&mut decls){return 105;}
+                if proof.code!=0{return pack_status(200+proof.code,proof.start,proof.end);}
+                let roles:SignatureResult=materialize_placement_roles(&s,&symbols,&mut layout,&mut sigs,instance.value,proof.value);
+                if roles.code!=0{return pack_status(150+roles.code,roles.start,roles.end);}
+                let valid:SignatureResult=prepare_probe_signatures(&s,&mut layout,&mut sigs);
+                if valid.code!=0{return pack_status(150+valid.code,valid.start,valid.end);}
+                continue;
+            }
+            if checked.code!=0{return pack_status(200+checked.code,checked.start,checked.end);}
+            let meta:u64=placement_row(&sigs,owner);
+            if meta!=missing()&&record_field(&sigs,meta,6)!=checked.value{return 107;}
+        }owner=owner+1;
+    }return 0;
+}
 pub fn close_receiver_demands(s:&Input,symbols:&Block,layout:&mut Block,sigs:&mut Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,proofs:&mut Block)->u64{
     if length(&locals)!=0||length(&states)!=0||length(&decls)!=0||length(&code)!=0||length(&proofs)!=0{return 100;}
+    let target:u64=request_target(&s,&symbols);
+    if (target==4||target==5)&&requires_placement_probe(&layout,&sigs){return close_placement_demands(&s,&symbols,&mut layout,&mut sigs,&mut locals,&mut states,&mut decls);}
     let initial:SignatureResult=prepare_probe_signatures(&s,&mut layout,&mut sigs);
     if initial.code!=0{return pack_status(150+initial.code,initial.start,initial.end);}
     let mut owner:u64=0;
@@ -1518,6 +1556,8 @@ fn emit_typed_private(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&
         if record_field(&sigs,proof_owner,0)==1&&record_field(&sigs,proof_owner,10)==0{
             let checked:CheckResult=verify_typed_function(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,proof_owner);
             if checked.code!=0{return pack_status(200+checked.code,checked.start,checked.end);}
+            let meta:u64=placement_row(&sigs,proof_owner);
+            if meta!=missing()&&record_field(&sigs,meta,6)!=checked.value{return 107;}
             if !clear_scratch(&mut locals)||!clear_scratch(&mut states)||!clear_scratch(&mut decls){return 105;}
         }proof_owner=proof_owner+1;
     }

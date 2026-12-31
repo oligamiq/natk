@@ -188,8 +188,27 @@ pub(crate) fn with_linked<R>(
 /// Reuse a frontend AST that has already been obtained from this source
 /// snapshot rather than repeating the same lex/parse pass.
 pub(crate) fn with_linked_root<'src, R>(
+    root: Module<'src>,
+    registry: &[SourceModule<'src>],
+    run: impl FnOnce(&Module<'_>) -> Result<R, Vec<Diagnostic>>,
+) -> Result<R, Vec<Diagnostic>> {
+    with_linked_root_mode(root, registry, None, run)
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn with_linked_typed<R>(
+    source: &str,
+    registry: &[SourceModule<'_>],
+    owner_mode: bool,
+    run: impl FnOnce(&Module<'_>) -> Result<R, Vec<Diagnostic>>,
+) -> Result<R, Vec<Diagnostic>> {
+    with_linked_root_mode(parse(source)?, registry, Some(owner_mode), run)
+}
+
+fn with_linked_root_mode<'src, R>(
     mut root: Module<'src>,
     registry: &[SourceModule<'src>],
+    placement_mode: Option<bool>,
     run: impl FnOnce(&Module<'_>) -> Result<R, Vec<Diagnostic>>,
 ) -> Result<R, Vec<Diagnostic>> {
     // Only actual linked unit identity confers source field access.  Never
@@ -704,10 +723,11 @@ pub(crate) fn with_linked_root<'src, R>(
             return Err(resolver.errors.into_inner());
         }
     }
-    crate::specialization::with_associated_functions(
+    crate::specialization::with_associated_functions_mode(
         &linked,
         &associated_registry,
         &source_modules,
+        placement_mode,
         run,
     )
 }

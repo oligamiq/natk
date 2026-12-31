@@ -1255,3 +1255,113 @@ surface grammar introduced. This is only 4B1 physical substrate:
 same logical source definition specialized to a verified external
 placement, input-derived return and separate placement inference
 remain 4B2+.
+
+### Stage4B2: one logical source function, exact input-derived placement
+
+Bounded private experiment: one by-value, synchronous, ordinary source
+function with a single concrete named Copy-u64 product input and
+same logical product result, and an explicit unique Live external
+callsite. Both ordinary and external instantiations use the same
+source body, with ordinary immutable parameter and existing local
+mutable binding syntax:
+
+```natk
+fn increment(x:Counter)->Counter {
+    let mut state=x;
+    state.value=state.value+1;
+    return state;
+}
+```
+
+See `natk-core/tests/fixtures/native-placement-increment.nk`, which
+deliberately does not import typed read/write roles. Ordinary Counter
+is a Copy product (two Wasm lanes). The external instance receives
+exactly one live owner bearer (one Wasm lane), forwards it through the
+logical local move, and returns its same acquisition after actual
+physical field mutation. No whole-value extraction/reconstruction,
+adapter source function, ordinary Copy of owner, implicit allocation,
+untrusted generic extern or public ABI admission.
+
+Rust private typed-flow proof identifies actual resolved caller,
+callee span, concrete layout, complete Live phase/mask and single
+by-value signature. It verifies the same source body under the
+external acquisition fact, including member identity/privacy, input
+provenance of every terminal return, no outstanding/escaped owner, and
+preservation during RHS evaluation. Ordinary physical Body checking
+remains responsible for mutability and typing. Demand collection
+materializes only exact trusted generic read/write declaration roles
+for the verified concrete product and place instance. Ordinary
+signature and existing emission remain unchanged; the second physical
+signature uses the same source Body with proven placement context.
+Direct read is nonconsuming; direct write receives the current bearer
+after RHS and stores the fresh returned bearer into the same owner
+local. Native independently uses existing specialization environment,
+callable/meta rows, actual field/mask proof and demand closure. No
+synthetic source call, raw offset input or Rust fallback. Existing
+ordinary callable lookup retains one table scan and checks placement
+metadata only for original rows explicitly containing proved placed
+callsites. Actual metadata cannot authorize a host capability.
+
+Scope: exact direct calls only, one external parameter, full Live
+Copy-u64 named product. Multiple actual calls may reuse the same
+physical instance. Identity function only forwards the input bearer
+without requesting a field access role; ordinary-only compilation has
+no typed storage imports. This is not multi-input selection, owned
+field placement, nested placed dispatch, arbitrary reference,
+polymorphic return origin, public memory policy or @/Token syntax.
+
+TDD actual Rust RED PID2991086 (ordinary 42 passed, private ordinary
+assignment proof rejected); demand closure diagnostic PID2994332;
+actual Rust positive PID2997473. Previous exact Native RED
+PID2991462 both profiles status220 with no publication. Candidate
+Native generation PID3013405 exit0, actual 1153-byte artifacts.
+Candidate real Native negative PID3019894 and first raw parity
+PID3020709. Expanded actual source + independent Native/Rust raw
+execution PID3026921 exit0 30.59s:
+both profiles input41 ->42 on ordinary and external; combined
+result424273 (ordinary42, external42, untouched sentinel73), exact
+physical counters alloc/release/field_writes/live_copy_writes/reads/
+takes/rollback/refusal=(1,1,3,1,1,2,0,0). Repeated external call
+424373 and counters(1,1,4,2,2,2,0,0). Capacity refusal1042 with
+(0,0,0,0,0,0,0,1). Identity414173 with no read/write roles;
+ordinary-only42 no imports or linear memory. Actual Wasm physical
+body signature (one owner lane) and exact field read/write operands,
+distinct ordinary two-lane signature, direct both callsites and
+zero guest Memory validated independently; host layout supplied
+from authorized test fixture, not inferred authority from artifact.
+Eight negative cases in both profiles: unrelated new returned value,
+moved input, Init, wrong arity, wrong nominal, whole replacement,
+Residual, and immutable update; default and WASI unauthorized requests
+publish no artifact. Evidence directory
+`/mnt/xubuntu-extra/natk-list-stage4b2-placement-evidence/`.
+
+Final optimized exact Native stock PID3030574 exit0 148.28s:
+frozen 29-module 1,384,049-byte source bundle SHA256
+`b23ba1a0f366e76fe82e6b6263db4e4c16110f41fae3d05efd73e26b1c183e91`.
+Three fresh byte-identical validated 725,158-byte compiler artifacts,
+SHA256
+`47ad197bd47d8c41da1d730351ef9477f0c529ef541250559da3fc48afffea0b`,
+same-source timings 44.47/47.76/42.29s; this single sequence does
+not establish generalized compiler performance improvement. Final
+stock stage3 source produces ten placement artifacts (five fixtures,
+two profiles) and all exact negative no-publication results, plus
+prior write4, owner6, Live24, Init20, reserve8 and ordinary admission
+control; all five actual Flavor suites green. Exact final compiler
+source bundle, actual Wasm and logs are in `final/`.
+
+Final independent raw host execution/broad PID3041794 exit0
+579.84s: seven focused actual final Native plus separately compiled
+Rust parity tests, 134 lib passes and thirteen integration fixtures
+(total 213 default core passes, 4 external ignores), no failures.
+Default closure independently rebuilds Native from Rust and actually
+runs positive and negative placement/typed tests again. Additional
+ordinary bundle/branch-fold, exact-current-stock source-read and
+tooling53 passed PID3060221 exit0 68.05s (56 additional Rust checks);
+exact embedded-contract generator --check and Python transport2
+passed. Total 276 scoped Rust passes plus2 Python, no failures;
+one of four default external ignores exact source_read rerun
+separately, three remain; not whole workspace. All 72 actual
+typed/placement artifacts independently validated again, recorded
+SHA256 manifest `final/actual-artifacts.sha256`. This completes only
+bounded single-input 4B2. General placement propagation and target
+application list remain later stages.

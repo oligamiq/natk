@@ -73,6 +73,8 @@ use bootstrap::signatures::flavor_relation;
 use bootstrap::signatures::flavor_profitable;
 use bootstrap::signatures::record_count as sig_count;
 use bootstrap::signatures::record_field as sig_field;
+use bootstrap::signatures::placement_row;
+use bootstrap::signatures::placed_field_host;
 use bootstrap::signatures::parameter_at;
 use bootstrap::signatures::find_callable;
 use bootstrap::signatures::instance_parsed_type;
@@ -714,6 +716,27 @@ fn emit_stmt_mode(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut 
                     if row==missing(){return bad(4,lhs.left_start,lhs.left_end);}
                     let check:OwnerResult=can_mutate(&locals,row);if check.code!=0{return owner_error(check);}
                     let ty:u64=local_type(&locals,row);
+                    if type_kind(&layout,ty)==2{
+                        let meta:u64=placement_row(&sigs,owner);
+                        if meta!=missing()&&sig_field(&sigs,meta,5)==ty{
+                            if local_mode(&locals,row)!=0{return bad(2,lhs.start,lhs.end);}
+                            let logical:u64=sig_field(&sigs,meta,3);let layout_id:u64=sig_field(&sigs,meta,4);
+                            let sc:u64=function_scope(&sigs,owner);
+                            let field:ResolvedProductField=resolve_product_field(&s,&layout,logical,lhs.right_start,lhs.right_end,sc);
+                            if field.code!=0||field.value!=1{return bad(5,lhs.right_start,lhs.right_end);}
+                            let member:u64=member_ordinal(&layout,field.member);let host:u64=placed_field_host(&sigs,owner,90);
+                            let index:u64=local_index(&locals,row);
+                            if host==missing()||index==missing(){return emit_error(n);}
+                            if !emit_span_profile(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut code,owner,base,decl_start,n.body_start,n.body_end,1,policy){return emit_error(n);}
+                            let rhs:u64=fresh(&layout,&mut decls,base,decl_start,1);
+                            if rhs==missing()||!local_set(&mut code,rhs){return emit_error(n);}
+                            let after:OwnerResult=can_mutate(&locals,row);if after.code!=0{return owner_error(after);}
+                            if local_type(&locals,row)!=ty||local_index(&locals,row)!=index||local_mode(&locals,row)!=0{return bad(2,lhs.start,lhs.end);}
+                            let function:u64=sig_field(&sigs,host,11);
+                            if !load(&layout,&mut code,index,ty)||!i64_const(&mut code,layout_id)||!i64_const(&mut code,member)||!local_get(&mut code,rhs)||!byte(&mut code,16)||!uleb(&mut code,function)||!store(&layout,&mut code,index,ty){return emit_error(n);}
+                            return good(0);
+                        }
+                    }
                     let mut expected:u64=1;
                     let mut offset:u64=1;
                     let mut ordinal:u64=missing();

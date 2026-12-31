@@ -39,6 +39,17 @@ impl Fact {
     }
 }
 type Scope<'a> = HashMap<&'a str, Fact>;
+// Actual caller proof and exact original declaration determine one bounded
+// unique external placement instance. No source spelling confers authority.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PlacementCall<'a> {
+    pub caller: &'a str,
+    pub callee: &'a str,
+    pub callee_span: Span,
+    pub layout: usize,
+    pub reads: bool,
+    pub writes: bool,
+}
 struct Check<'a, 'b> {
     scopes: Vec<Scope<'a>>,
     signatures: &'b HashMap<&'a str, Signature>,
@@ -46,6 +57,12 @@ struct Check<'a, 'b> {
     reservations: &'b [Reservation],
     roles: &'b HashMap<&'a str, (Role, Option<usize>)>,
     module: Option<usize>,
+    functions: &'b HashMap<&'a str, &'b Function<'a>>,
+    current: &'a str,
+    placed: Option<Fact>,
+    reads: bool,
+    writes: bool,
+    calls: Vec<PlacementCall<'a>>,
 }
 impl<'a, 'b> Check<'a, 'b> {
     fn ordinary(&self, fact: Fact, span: Span) -> CResult<()> {
@@ -129,12 +146,92 @@ impl<'a, 'b> Check<'a, 'b> {
                 message: "typed field mask bound".into(),
             })
     }
+    // A placed field is a direct physical access to a named current
+    // owner, not evaluation of (or consumption of) the whole logical value.
+    fn placed_member(
+        &self,
+        value: &Spanned<Expr<'a>>,
+        field: &Spanned<&'a str>,
+    ) -> CResult<Option<Fact>> {
+        let Some(expected) = self.placed.as_ref() else {
+            return Ok(None);
+        };
+        let Expr::Name(name) = value.value else {
+            return Ok(None);
+        };
+        let Some(actual) = self.scopes.iter().rev().find_map(|s| s.get(name)) else {
+            return Ok(None);
+        };
+        if actual == expected {
+            let Fact::Slot { layout, .. } = actual else {
+                return fail(value.span, "invalid placed field owner");
+            };
+            let body = Body::new(self.signatures, self.enums, None, self.module);
+            let resolved = body.resolve_product_field(
+                self.reservations[*layout].ty,
+                field,
+                "unknown placed logical field",
+            )?;
+            require_type(field.span, resolved.value, ScalarType::U64)?;
+            return Ok(Some(actual.clone()));
+        }
+        Ok(None)
+    }
+
+    fn verify_placed_body(&self, name: &'a str, input: &Fact, span: Span) -> CResult<(bool, bool)> {
+        let f = self.functions.get(name).ok_or_else(|| Diagnostic {
+            phase: Phase::Type,
+            span,
+            message: "placement requires actual ordinary source declaration".into(),
+        })?;
+        let [param] = f.parameters.as_slice() else {
+            return fail(span, "placement currently requires one by-value parameter");
+        };
+        let mut check = Check {
+            scopes: vec![HashMap::new()],
+            signatures: self.signatures,
+            enums: self.enums,
+            reservations: self.reservations,
+            roles: self.roles,
+            module: f.source_module,
+            functions: self.functions,
+            current: name,
+            placed: Some(input.clone()),
+            reads: false,
+            writes: false,
+            calls: Vec::new(),
+        };
+        check.bind(&param.value.name, input.clone())?;
+        if !check.block_contents(&f.body)? {
+            return fail(
+                f.body.span,
+                "placed return must explicitly return the same input-derived owner",
+            );
+        }
+        check.check_exit(f.body.span)?;
+        if !check.calls.is_empty() {
+            return fail(
+                f.body.span,
+                "nested placed calls are not admitted in this slice",
+            );
+        }
+        Ok((check.reads, check.writes))
+    }
+
     fn call(
         &mut self,
         callee: &Spanned<Expr<'a>>,
         args: &[Spanned<Expr<'a>>],
         span: Span,
     ) -> CResult<Fact> {
+        if let Expr::Name(name) = callee.value {
+            if self.scopes.iter().any(|scope| scope.contains_key(name)) {
+                return fail(
+                    callee.span,
+                    "a lexical value cannot authorize a typed or placement call",
+                );
+            }
+        }
         let signature = match callee.value {
             Expr::Name(name) => self.signatures.get(name),
             _ => None,
@@ -151,12 +248,70 @@ impl<'a, 'b> Check<'a, 'b> {
                     "typed storage source slice does not support indirect or receiver calls",
                 );
             }
-            for a in args {
-                let x = self.expr(a)?;
+            let facts = args
+                .iter()
+                .map(|a| self.expr(a))
+                .collect::<CResult<Vec<_>>>()?;
+            if facts.iter().any(Fact::active) {
+                let [
+                    fact @ Fact::Slot {
+                        layout,
+                        mask,
+                        phase: SlotPhase::Live,
+                        ..
+                    },
+                ] = facts.as_slice()
+                else {
+                    return fail(span, "placement requires a sole fully Live external owner");
+                };
+                if self.placed.is_some() {
+                    return fail(span, "nested placed calls are not admitted in this slice");
+                }
+                let Expr::Name(name) = callee.value else {
+                    return fail(callee.span, "placement requires exact ordinary callee");
+                };
+                let r = &self.reservations[*layout];
+                let sig = signature.ok_or_else(|| Diagnostic {
+                    phase: Phase::Type,
+                    span: callee.span,
+                    message: "missing ordinary logical callee".into(),
+                })?;
+                if r.owner_bearing
+                    || *mask != r.full
+                    || r.outstate.is_none()
+                    || sig.parameters != [r.ty]
+                    || sig.result != r.ty
+                    || sig.refs != [None]
+                    || sig.is_async
+                    || sig.receiver.is_some()
+                {
+                    return fail(
+                        span,
+                        "incompatible logical type or unsupported external placement signature",
+                    );
+                }
+                let (reads, writes) = self.verify_placed_body(name, fact, span)?;
+                self.calls.push(PlacementCall {
+                    caller: self.current,
+                    callee: name,
+                    callee_span: callee.span,
+                    layout: *layout,
+                    reads,
+                    writes,
+                });
+                return Ok(fact.clone());
+            }
+            for (a, x) in args.iter().zip(facts) {
                 self.ordinary(x, a.span)?;
             }
             return Ok(Fact::Plain);
         };
+        if self.placed.is_some() {
+            return fail(
+                span,
+                "explicit typed host calls are outside a placed logical function",
+            );
+        }
         match role {
             Role::Open | Role::Close | Role::OwnerNew | Role::OwnerSettle => {
                 for a in args {
@@ -392,7 +547,11 @@ impl<'a, 'b> Check<'a, 'b> {
                 self.ordinary(x, operand.span)?;
                 Ok(Fact::Plain)
             }
-            Expr::Member { value, .. } => {
+            Expr::Member { value, name } => {
+                if self.placed_member(value, name)?.is_some() {
+                    self.reads = true;
+                    return Ok(Fact::Plain);
+                }
                 let x = self.expr(value)?;
                 self.ordinary(x, value.span)?;
                 Ok(Fact::Plain)
@@ -484,6 +643,26 @@ impl<'a, 'b> Check<'a, 'b> {
                     self.bind(n, f)?;
                 }
             }
+            Statement::Assign { target, value } => {
+                if let Expr::Member { value: owner, name } = &target.value {
+                    if let Some(before) = self.placed_member(owner, name)? {
+                        let rhs = self.expr(value)?;
+                        self.ordinary(rhs, value.span)?;
+                        if self.placed_member(owner, name)? != Some(before) {
+                            return fail(
+                                target.span,
+                                "placed assignment owner changed during RHS evaluation",
+                            );
+                        }
+                        self.writes = true;
+                        return Ok(false);
+                    }
+                }
+                let place = self.expr(target)?;
+                self.ordinary(place, target.span)?;
+                let rhs = self.expr(value)?;
+                self.ordinary(rhs, value.span)?;
+            }
             Statement::Expr(e) => {
                 let x = self.expr(e)?;
                 self.ordinary(x, e.span)?;
@@ -491,7 +670,18 @@ impl<'a, 'b> Check<'a, 'b> {
             Statement::Return(e) => {
                 if let Some(e) = e {
                     let x = self.expr(e)?;
-                    self.ordinary(x, e.span)?;
+                    if let Some(placed) = &self.placed {
+                        if &x != placed {
+                            return fail(
+                                e.span,
+                                "placed return is not derived from the original unique input",
+                            );
+                        }
+                    } else {
+                        self.ordinary(x, e.span)?;
+                    }
+                } else if self.placed.is_some() {
+                    return fail(node.span, "placed return requires original input owner");
                 }
                 self.check_exit(node.span)?;
                 return Ok(true);
@@ -610,7 +800,7 @@ pub(super) fn verify<'a>(
     enums: &[EnumDef<'a>],
     reservations: &[Reservation],
     roles: &HashMap<&'a str, (Role, Option<usize>)>,
-) -> CResult<()> {
+) -> CResult<Vec<PlacementCall<'a>>> {
     // Even a user signature with a non-reserved InitSlot<T> instance
     // must fail closed. Actual module links determine resource identity.
     let mut partial: Vec<_> = reservations.iter().map(|r| r.slot).collect();
@@ -631,6 +821,15 @@ pub(super) fn verify<'a>(
             }
         }
     }
+    let functions: HashMap<_, _> = module
+        .items
+        .iter()
+        .filter_map(|i| match &i.value {
+            Item::Function(f) => Some((f.name.value, f)),
+            _ => None,
+        })
+        .collect();
+    let mut placements = Vec::new();
     for item in &module.items {
         if let Item::Function(f) = &item.value {
             let sig = &signatures[f.name.value];
@@ -653,13 +852,20 @@ pub(super) fn verify<'a>(
                 reservations,
                 roles,
                 module: f.source_module,
+                functions: &functions,
+                current: f.name.value,
+                placed: None,
+                reads: false,
+                writes: false,
+                calls: Vec::new(),
             };
             for p in &f.parameters {
                 check.bind(&p.value.name, Fact::Plain)?;
             }
             check.block_contents(&f.body)?;
             check.check_exit(f.body.span)?;
+            placements.extend(check.calls);
         }
     }
-    Ok(())
+    Ok(placements)
 }

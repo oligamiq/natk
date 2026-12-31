@@ -50,6 +50,13 @@ mod typed_storage_source_tests;
 pub use host_source::{MAX_SOURCE_FILES, MAX_SOURCE_READ_BYTES, SourceBinding};
 #[cfg(all(test, unix))]
 use typed_storage_source::compile_typed_storage_test;
+#[cfg(all(test, unix))]
+pub(crate) fn probe_typed_placement_demand<'src>(
+    module: &crate::Module<'src>, owner_mode: bool,
+) -> CResult<Option<(crate::ast::TypedStorageHost, &'src str, Span)>> {
+    typed_storage_source::probe_placement_demand(module, owner_mode)
+}
+
 const CODRIVE_ABI: &str = "natk.codrive.test.v1";
 pub use host_storage::{DiagnosticRecord, MAX_STORAGE_WORDS, PublishedBytes, PublishedDiagnostics};
 #[path = "../../runtime/core-wasm/stdout.rs"]
@@ -776,6 +783,19 @@ impl Signature {
             .collect()
     }
 }
+// The logical nominal product remains distinct from the actual opaque
+// nonCopy slot type. Only a verified concrete placement instance supplies
+// this private context; ordinary Body compilation never gets it.
+#[derive(Debug, Clone, Copy)]
+struct PhysicalPlacement {
+    logical: ScalarType,
+    storage: ScalarType,
+    layout: u64,
+    read: Option<u32>,
+    write: Option<u32>,
+}
+type PlacementCallMap<'src> = HashMap<(&'src str,&'src str,usize,usize), Signature>;
+
 #[derive(Debug, Clone, Copy)]
 struct Binding {
     index: u32,
@@ -938,6 +958,9 @@ impl<'a, 'src> NominalArms<'a, 'src> {
 }
 struct Body<'src, 'sig> {
     source_module: Option<usize>,
+    caller_name: Option<&'src str>,
+    placement: Option<PhysicalPlacement>,
+    placement_calls: Option<&'sig PlacementCallMap<'src>>,
     receiver_demand: Option<&'sig std::cell::RefCell<Option<ReceiverDemand<'src>>>>,
     profile: BuildProfile,
     signatures: &'sig HashMap<&'src str, Signature>,
@@ -991,6 +1014,9 @@ impl<'src, 'sig> Body<'src, 'sig> {
     ) -> Self {
         Self {
             source_module,
+            caller_name: None,
+            placement: None,
+            placement_calls: None,
             receiver_demand: None,
             profile: BuildProfile::Release,
             signatures,
@@ -1702,6 +1728,13 @@ impl<'src, 'sig> Body<'src, 'sig> {
         } else {
             None
         };
+        if let (Some(b),Some(place))=(named,self.placement) {
+            if b.ty==place.storage {
+                let resolved=self.resolve_product_field(place.logical,field,"unknown placed logical field")?;
+                require_type(field.span,resolved.value,ScalarType::U64)?;
+                return Ok(Some(resolved));
+            }
+        }
         let known = if let Some(b) = named {
             Some(b.ty)
         } else {
@@ -1819,6 +1852,11 @@ impl<'src, 'sig> Body<'src, 'sig> {
         // A local binding must not silently turn into a direct function call.
         if self.scopes.iter().any(|s| s.contains_key(name)) {
             return fail(callee.span, "local values are not callable");
+        }
+        if let (Some(caller),Some(calls))=(self.caller_name,self.placement_calls) {
+            if let Some(sig)=calls.get(&(caller,name,callee.span.start,callee.span.end)) {
+                return Ok(sig);
+            }
         }
         self.signatures.get(name).ok_or_else(|| Diagnostic {
             phase: Phase::Type,
@@ -2333,10 +2371,21 @@ impl<'src, 'sig> Body<'src, 'sig> {
                     };
                     if let Expr::Name(binding) = value.value {
                         let b = self.lookup_live(binding, value.span)?;
-                        if self.noncopy(field_ty) {
-                            self.mark_product_field_moved(binding, index);
+                        if let Some(place)=self.placement.filter(|p|b.ty==p.storage) {
+                            let read=place.read.ok_or_else(|| Diagnostic{phase:Phase::Type,span:name.span,message:"missing verified physical placement read role".into()})?;
+                            require_type(name.span,field_ty,ScalarType::U64)?;
+                            self.load(b.index,b.ty);
+                            self.push(I::I64Const(place.layout as i64));
+                            self.push(I::I64Const(index as i64));
+                            self.push(I::Call(read));
+                            // Raw read is nonconsuming. The same original
+                            // bearer remains the sole owner in this local.
+                        } else {
+                            if self.noncopy(field_ty) {
+                                self.mark_product_field_moved(binding, index);
+                            }
+                            self.load(b.index + offset, field_ty);
                         }
-                        self.load(b.index + offset, field_ty);
                     } else {
                         self.expr(value, Some(product))?;
                         let local = self.fresh_local(product);
@@ -3633,6 +3682,33 @@ impl<'src, 'sig> Body<'src, 'sig> {
                     } else {
                         None
                     };
+                    if let (Some((binding,b)),Some(place))=(named,self.placement) {
+                        if b.ty==place.storage {
+                            let resolved=self.resolve_product_field(place.logical,name,"unknown placed logical field")?;
+                            require_type(name.span,resolved.value,ScalarType::U64)?;
+                            if !b.mutable||b.borrowed.is_some(){return fail(target.span,"readonly or borrowed placed field");}
+                            let write=place.write.ok_or_else(|| Diagnostic{phase:Phase::Type,span:name.span,message:"missing verified physical placement write role".into()})?;
+                            // Evaluate RHS before loading the current
+                            // bearer; it may read, but cannot consume or
+                            // replace the owner. Preserve evaluation order.
+                            self.expr(value,Some(ScalarType::U64))?;
+                            let tmp=self.fresh_local(ScalarType::U64);
+                            self.store(tmp,ScalarType::U64);
+                            let current=self.lookup_live(binding,owner.span)?;
+                            if current.index!=b.index||current.ty!=b.ty||!current.mutable||current.borrowed.is_some(){return fail(target.span,"placed assignment owner changed");}
+                            self.load(current.index,current.ty);
+                            self.push(I::I64Const(place.layout as i64));
+                            self.push(I::I64Const(resolved.ordinal as i64));
+                            self.load(tmp,ScalarType::U64);
+                            self.push(I::Call(write));
+                            // Consuming raw update produces fresh current
+                            // token for same actual allocation. No copy
+                            // or hidden whole-value reconstruction.
+                            self.store(current.index,current.ty);
+                            self.record_product_field(resolved,name,crate::semantic_lowering::FieldAccessKind::Write);
+                            return Ok(false);
+                        }
+                    }
                     let known = if let Some((_, b)) = named { Some(b.ty) } else { self.known(owner)? };
                     if let Some(product @ ScalarType::Product { .. }) = known {
                         let resolved = self.resolve_product_field(product, name, "unknown product field")?;
@@ -4094,7 +4170,30 @@ fn check_function_body<'src, 'sig>(
         None,
     )
 }
-fn check_function_body_with_demand<'src, 'sig>(
+fn check_function_body_with_demand<'src,'sig>(
+    function:&Function<'src>,signatures:&'sig HashMap<&'src str,Signature>,
+    enums:&'sig [EnumDef<'src>],ready_functions:&'sig HashMap<&'src str,&'sig Function<'src>>,
+    allow_closed_sync_calls:bool,fold_nominal_matches:bool,
+    options:(bool,BuildProfile,Option<&'sig HashMap<u32,flavor::StableRead>>),
+    receiver_demand:Option<&'sig std::cell::RefCell<Option<ReceiverDemand<'src>>>>,
+)->CResult<Body<'src,'sig>>{
+    check_function_body_inner(function,signatures,enums,ready_functions,
+        allow_closed_sync_calls,fold_nominal_matches,options,receiver_demand,None,None,None)
+}
+
+#[cfg(all(test,unix))]
+fn lower_function_with_placement<'src,'sig>(
+    function:&Function<'src>,signatures:&'sig HashMap<&'src str,Signature>,
+    enums:&'sig [EnumDef<'src>],ready_functions:&'sig HashMap<&'src str,&'sig Function<'src>>,
+    profile:BuildProfile,physical_signature:Option<&'sig Signature>,
+    placement:Option<PhysicalPlacement>,calls:Option<&'sig PlacementCallMap<'src>>,
+)->CResult<(wasm_encoder::Function,optimization::Trace<'src>)>{
+    let body=check_function_body_inner(function,signatures,enums,ready_functions,
+        false,false,(false,profile,None),None,physical_signature,placement,calls)?;
+    Ok(body.finish_traced())
+}
+
+fn check_function_body_inner<'src,'sig>(
     function: &Function<'src>,
     signatures: &'sig HashMap<&'src str, Signature>,
     enums: &'sig [EnumDef<'src>],
@@ -4107,10 +4206,16 @@ fn check_function_body_with_demand<'src, 'sig>(
         Option<&'sig HashMap<u32, flavor::StableRead>>,
     ),
     receiver_demand: Option<&'sig std::cell::RefCell<Option<ReceiverDemand<'src>>>>,
-) -> CResult<Body<'src, 'sig>> {
+    physical_signature: Option<&'sig Signature>,
+    placement: Option<PhysicalPlacement>,
+    placement_calls: Option<&'sig PlacementCallMap<'src>>,
+) -> CResult<Body<'src,'sig>>{
     let (semantic_report, profile, flavor_rules) = options;
-    let sig = &signatures[function.name.value];
+    let sig = physical_signature.unwrap_or(&signatures[function.name.value]);
     let mut body = Body::new(signatures, enums, Some(sig.result), function.source_module);
+    body.caller_name=Some(function.name.value);
+    body.placement=placement;
+    body.placement_calls=placement_calls;
     body.flavor_rules = flavor_rules;
     body.receiver_demand = receiver_demand;
     body.semantic_operations = semantic_report.then(Vec::new);

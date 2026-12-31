@@ -760,6 +760,16 @@ pub(crate) fn with_associated_functions<R>(
     source_modules: &HashMap<&str, usize>,
     run: impl FnOnce(&Module<'_>) -> ResultT<R>,
 ) -> ResultT<R> {
+    with_associated_functions_mode(module, associated, source_modules, None, run)
+}
+
+pub(crate) fn with_associated_functions_mode<R>(
+    module: &Module<'_>,
+    associated: &[AssociatedDecl<'_>],
+    source_modules: &HashMap<&str, usize>,
+    _placement_mode: Option<bool>,
+    run: impl FnOnce(&Module<'_>) -> ResultT<R>,
+) -> ResultT<R> {
     for item in &module.items {
         if let Item::Host(h) = &item.value {
             if !h.type_parameters.is_empty() && h.typed_storage.is_none() {
@@ -982,6 +992,46 @@ pub(crate) fn with_associated_functions<R>(
             });
         }
         tuple_cursor = ctx.tuples.len();
+        // Only the explicit private typed-storage compilation path can
+        // request host placement roles from the real flow proof. Exact
+        // linked generic declarations remain the source of specialization.
+        #[cfg(all(test, unix))]
+        if let Some(mode) = _placement_mode {
+            if let Some((role, concrete_name, span)) =
+                crate::compiler::probe_typed_placement_demand(&concrete, mode)
+                    .map_err(|e| vec![e])?
+            {
+                let template = module
+                    .items
+                    .iter()
+                    .find_map(|item| match &item.value {
+                        Item::Host(h)
+                            if h.typed_storage == Some(role) && h.type_parameters.len() == 1 =>
+                        {
+                            Some(h.name.value)
+                        }
+                        _ => None,
+                    })
+                    .ok_or_else(|| error(span, "missing exact sealed placement host template"))?;
+                let before = ctx.keys.len();
+                ctx.instance(
+                    template,
+                    &[Spanned {
+                        value: Type::Named(concrete_name),
+                        span,
+                    }],
+                    span,
+                    false,
+                )?;
+                if ctx.keys.len() == before {
+                    return Err(error(
+                        span,
+                        "placement host demand already materialized without signature",
+                    ));
+                }
+                continue;
+            }
+        }
         if !can_demand || !ctx.has_receiver_calls {
             break;
         }

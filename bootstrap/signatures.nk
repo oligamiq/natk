@@ -59,6 +59,7 @@ use bootstrap::layout::member_lookup;
 use bootstrap::layout::applied_type_in_env;
 use bootstrap::layout::bound_type_in_env;
 use bootstrap::layout::intern_callable_env;
+use bootstrap::layout::intern_placement_host_env;
 use bootstrap::layout::prepare_callable_types;
 use bootstrap::layout::type_kind;
 use bootstrap::layout::concrete_argument as layout_argument;
@@ -102,10 +103,53 @@ fn change(t:&mut Block,id:u64,field:u64,v:u64)->bool{
 fn append(t:&mut Block,k:u64,sym:u64,scope:u64,ns:u64,ne:u64,ty:u64,flags:u64,ordinal:u64,bs:u64,be:u64,host:u64)->bool{
     return put(&mut t,k)&&put(&mut t,sym)&&put(&mut t,scope)&&put(&mut t,ns)&&put(&mut t,ne)&&put(&mut t,ty)&&put(&mut t,flags)&&put(&mut t,ordinal)&&put(&mut t,bs)&&put(&mut t,be)&&put(&mut t,host)&&put(&mut t,missing());
 }
+fn placement_flag()->u64{return 4611686018427387904;}
+// Compiler-private placement instance kind4 metadata, exact callsite
+// kind5 rows. No source type alias or caller supplied storage authority.
+pub fn placement_row(t:&Block,owner:u64)->u64{
+    if (record_field(&t,owner,6)&placement_flag())==0{return missing();}
+    let mut i:u64=0;while i<record_count(&t){
+        if record_field(&t,i,0)==4&&record_field(&t,i,1)==owner{return i;}i=i+1;
+    }return missing();
+}
+pub fn placed_callsite(t:&Block,caller:u64,sym:u64,a:u64,b:u64)->u64{
+    let mut i:u64=0;while i<record_count(&t){
+        if record_field(&t,i,0)==5&&record_field(&t,i,1)==caller&&record_field(&t,i,2)==sym&&record_field(&t,i,3)==a&&record_field(&t,i,4)==b{
+            let target:u64=record_field(&t,i,5);
+            if record_field(&t,target,1)!=sym||placement_row(&t,target)==missing(){return missing();}
+            return target;
+        }i=i+1;
+    }return missing();
+}
+pub fn placed_or_callable(t:&Block,caller:u64,sym:u64,a:u64,b:u64)->u64{
+    // One ordinary registry scan, with its existing flags read. No
+    // repeated whole-table search or extra metadata reads on the hot
+    // ordinary callable path.
+    let n:u64=record_count(&t);let mut i:u64=0;
+    while i<n{
+        if record_field(&t,i,0)==1&&record_field(&t,i,1)==sym{
+            let flags:u64=record_field(&t,i,6);
+            if (flags&4611686018427387912)==0{
+                if (flags&9223372036854775808)!=0{
+                    let target:u64=placed_callsite(&t,caller,sym,a,b);
+                    if target!=missing(){return target;}
+                }
+                return i;
+            }
+        }i=i+1;
+    }return missing();
+}
+pub fn placed_field_host(t:&Block,owner:u64,role:u64)->u64{
+    let meta:u64=placement_row(&t,owner);if meta==missing(){return missing();}
+    let mut field:u64=7;if role==90{field=8;}else if role!=82{return missing();}
+    let host:u64=record_field(&t,meta,field);
+    if record_field(&t,host,0)!=1||record_field(&t,host,10)!=role||record_field(&t,host,8)!=record_field(&t,meta,3){return missing();}
+    return host;
+}
 pub fn find_callable(t:&Block,sym:u64)->u64{
     let n:u64=record_count(&t);let mut i:u64=0;
     while i<n{
-        if record_field(&t,i,0)==1&&record_field(&t,i,1)==sym&&(record_field(&t,i,6)&8)==0{return i;}
+        if record_field(&t,i,0)==1&&record_field(&t,i,1)==sym&&(record_field(&t,i,6)&4611686018427387912)==0{return i;}
         i=i+1;
     }
     return missing();
@@ -1768,6 +1812,107 @@ pub fn collect_initial(s:&Input,symbols:&Block,types:&mut Block,t:&mut Block)->S
 // Reassign real provisional call indices and validate the currently
 // declared host contract before scratch body checking. No Flavor/final
 // artifact proof is performed until the exact demand closure is complete.
+pub fn typed_reserve_row(t:&Block,ordinal:u64)->u64{
+    let mut i:u64=0;while i<record_count(&t){
+        if record_field(&t,i,0)==1&&record_field(&t,i,10)==76&&record_field(&t,i,9)==ordinal{return i;}i=i+1;
+    }return missing();
+}
+pub fn requires_placement_probe(types:&Block,t:&Block)->bool{
+    if !typed_group(&t){return false;}
+    let mut committed:bool=false;let mut candidate:bool=false;let mut i:u64=0;
+    while i<record_count(&t){
+        if record_field(&t,i,0)==1{
+            let prim:u64=record_field(&t,i,10);
+            if prim==81{committed=true;}
+            if prim==0&&record_field(&t,i,7)==1{
+                let p:u64=parameter_at(&t,i,0);let ty:u64=record_field(&t,p,5);
+                if type_kind(&types,ty)==3&&!type_noncopy(&types,ty)&&record_field(&t,p,6)==0&&record_field(&t,i,5)==ty{candidate=true;}
+            }
+        }i=i+1;
+    }return committed&&candidate;
+}
+// One actual full Live acquisition demand verified from the caller's
+// lexical facts. The original ordinary callable is unchanged; another
+// physical row uses exactly the actual committed slot, not a source wrapper.
+pub fn materialize_placement_demand(s:&Input,symbols:&Block,types:&Block,t:&mut Block,caller:u64,a:u64,b:u64,ordinal:u64)->SignatureResult{
+    let head:Token=next(&s,a);let ns:Span=token_span(head);
+    if !identity(head)||ns.start!=a||ns.end!=b||record_field(&t,caller,0)!=1{return bad(6,a,b);}
+    let sc:u64=record_field(&t,caller,2);let sym:u64=lookup(&s,&symbols,sc,a,b);
+    let original:u64=find_callable(&t,sym);let reserve:u64=typed_reserve_row(&t,ordinal);
+    if original==missing()||reserve==missing()||record_field(&t,original,10)!=0||record_field(&t,original,7)!=1||(record_field(&t,original,6)&14)!=0{return bad(6,a,b);}
+    let ty:u64=record_field(&t,reserve,8);let p:u64=parameter_at(&t,original,0);
+    if type_kind(&types,ty)!=3||type_noncopy(&types,ty)||record_field(&t,original,5)!=ty||!param(&t,original,0,ty,0){return bad(6,a,b);}
+    let mut storage:u64=0;let mut i:u64=0;
+    while i<record_count(&t){
+        if record_field(&t,i,0)==1&&record_field(&t,i,10)==81&&record_field(&t,i,8)==ty{
+            storage=record_field(&t,i,5);
+        }i=i+1;
+    }
+    if type_kind(&types,storage)!=2||!type_noncopy(&types,storage){return bad(6,a,b);}
+    let mut chosen:u64=missing();let mut total:u64=0;i=0;
+    while i<record_count(&t){
+        if record_field(&t,i,0)==4{
+            total=total+1;
+            if record_field(&t,i,2)==original&&record_field(&t,i,3)==ty&&record_field(&t,i,4)==ordinal{chosen=record_field(&t,i,1);}
+        }i=i+1;
+    }
+    if chosen==missing(){
+        if total>=256{return bad(7,a,b);}
+        chosen=record_count(&t);
+        let decl_scope:u64=record_field(&t,original,2);let decl_a:u64=record_field(&t,original,3);let decl_b:u64=record_field(&t,original,4);
+        let flags:u64=record_field(&t,original,6)|placement_flag();let body_a:u64=record_field(&t,original,8);let body_b:u64=record_field(&t,original,9);
+        let param_scope:u64=record_field(&t,p,2);let param_a:u64=record_field(&t,p,3);let param_b:u64=record_field(&t,p,4);let type_a:u64=record_field(&t,p,8);let type_b:u64=record_field(&t,p,9);
+        if !append(&mut t,1,sym,decl_scope,decl_a,decl_b,storage,flags,1,body_a,body_b,0){return bad(7,a,b);}
+        if !append(&mut t,2,sym,param_scope,param_a,param_b,storage,0,0,type_a,type_b,0){return bad(7,a,b);}
+        if !append(&mut t,4,chosen,original,ty,ordinal,storage,0,missing(),missing(),0,0){return bad(7,a,b);}
+    }
+    if placed_callsite(&t,caller,sym,a,b)!=missing()||!append(&mut t,5,caller,sym,a,b,chosen,0,0,0,0,0){return bad(7,a,b);}
+    let old_flags:u64=record_field(&t,original,6);if !change(&mut t,original,6,old_flags|9223372036854775808){return bad(7,a,b);}
+    return ok(chosen);
+}
+fn exact_placement_host(s:&Input,symbols:&Block,types:&mut Block,t:&mut Block,ty:u64,role:u64)->SignatureResult{
+    let mut i:u64=0;while i<record_count(&t){
+        if record_field(&t,i,0)==1&&record_field(&t,i,10)==role{
+            let env:u64=instance_environment(&t,i);
+            if layout_argument(&types,env,0)==ty{return ok(i);}
+        }i=i+1;
+    }
+    if dynamic_instance_count(&types,&t)>=256{return bad(7,0,0);}
+    i=0;while i<symbol_count(&symbols){
+        if symbol_field(&symbols,i,0)==2&&symbol_field(&symbols,i,6)==63{
+            let sc:u64=symbol_field(&symbols,i,1);
+            if symbol_field(&symbols,sc,7)==1{
+                match declared_callable(&s,&symbols,i){
+                    Parsed::Ok(n)=>{
+                        if host_id(&s,n)==role&&typed_host_allowed(request_target(&s,&symbols),1,role){
+                            let env:LayoutResult=intern_placement_host_env(&s,&mut types,i,sc,n,ty);
+                            if env.code!=0{return bad(2,env.start,env.end);}
+                            let prepared:LayoutResult=prepare_callable_types(&s,&mut types,sc,n,env.value);
+                            if prepared.code!=0{return bad(2,prepared.start,prepared.end);}
+                            let args:TypeArguments=TypeArguments{valid:1,count:1,environment:env.value};
+                            return callable(&s,&types,&mut t,i,sc,n,args,false);
+                        }
+                    },Parsed::Err(e)=>{return bad(1,e.start,e.end);},
+                }
+            }
+        }i=i+1;
+    }return bad(6,0,0);
+}
+pub fn materialize_placement_roles(s:&Input,symbols:&Block,types:&mut Block,t:&mut Block,owner:u64,mask:u64)->SignatureResult{
+    let meta:u64=placement_row(&t,owner);if meta==missing()||mask>3{return bad(6,0,0);}
+    let ty:u64=record_field(&t,meta,3);let prior:u64=record_field(&t,meta,6);
+    if prior!=0&&prior!=mask{return bad(6,0,0);}
+    if (mask&1)!=0{
+        let r:SignatureResult=exact_placement_host(&s,&symbols,&mut types,&mut t,ty,82);
+        if r.code!=0{return r;}if !change(&mut t,meta,7,r.value){return bad(7,0,0);}
+    }
+    if (mask&2)!=0{
+        let r:SignatureResult=exact_placement_host(&s,&symbols,&mut types,&mut t,ty,90);
+        if r.code!=0{return r;}if !change(&mut t,meta,8,r.value){return bad(7,0,0);}
+    }
+    if !change(&mut t,meta,6,mask){return bad(7,0,0);}
+    return ok(owner);
+}
 pub fn prepare_probe_signatures(s:&Input,types:&mut Block,t:&mut Block)->SignatureResult{
     let h:SignatureResult=check_hosts(&s,&types,&mut t);
     if h.code!=0{return h;}
