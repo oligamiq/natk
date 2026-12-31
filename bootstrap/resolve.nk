@@ -185,9 +185,6 @@ fn scan_source(s:&Input,t:&mut Block,id:u64,st:u64,en:u64,trusted_typed:bool)->R
             Parsed::Err(e)=>{return err(2,e.start,e.end);},
             Parsed::Ok(n)=>{
                 if n.end<=p||n.end>en||((n.aux&8)!=0&&n.kind!=60&&n.kind!=65&&n.kind!=64&&n.kind!=62&&n.kind!=68&&!(n.kind==63&&trusted_typed)){return err(2,p,n.end);}
-                // Parsed public region signatures have no physical representation
-                // selected in this slice; refuse even unused declarations.
-                if (n.aux&64)!=0{return err(9,n.name_start,n.name_end);}
                 if n.kind==66&&id!=0{return err(2,n.start,n.end);}
                 if n.kind==68{
                     if !add(&mut t,4,id,n.name_start,n.name_end,n.start,n.end,68,n.aux,missing()){return err(8,n.start,n.end);}
@@ -318,7 +315,6 @@ fn register_impl(s:&Input,t:&mut Block,id:u64)->Resolution{
                         // Static members are actual source declarations;
                         // asynchronous or attributed methods remain unsupported.
                         let first:Token=next(&s,m.start);
-                        if (m.aux&64)!=0{return err(9,m.name_start,m.name_end);}
                         if (m.aux&2)!=0||symbol(&s,first)==35{return err(2,m.start,m.name_end);}
                         if find_associated(&s,&t,module,owner,m.name_start,m.name_end)!=missing()||((m.aux&8)==0&&enum_member_conflict(&s,&t,owner,m.name_start,m.name_end)){return err(7,m.name_start,m.name_end);}
                         let row:u64=record_count(&t);

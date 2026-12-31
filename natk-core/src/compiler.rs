@@ -685,7 +685,7 @@ fn literal_utf8_16(raw: &str, span: Span) -> CResult<([u8; 16], usize)> {
     }
     Ok((bytes, len))
 }
-fn literal_u64(raw: &str, span: Span) -> CResult<u64> {
+pub(crate) fn literal_u64(raw: &str, span: Span) -> CResult<u64> {
     // No String copies or arbitrary precision allocation for fitting a literal
     // to the *already selected* u64 type. The parser holds its raw source.
     let (radix, digits) = if let Some(x) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X"))
@@ -4780,6 +4780,8 @@ pub(crate) fn probe_receiver_demand<'src>(
 pub enum EditorCheckCoverage {
     Ordinary,
     ResolutionOnly,
+    /// Only the bounded region signatures and their bodies were checked.
+    RegionSignatureOnly,
 }
 
 /// Checks actual source rules without emitting Wasm, running a program, or
@@ -4797,7 +4799,7 @@ pub fn check_editor_parsed<'src>(
     registry: &[crate::SourceModule<'src>],
 ) -> Result<EditorCheckCoverage, Vec<Diagnostic>> {
     let has_imports = root.items.iter().any(|i| matches!(i.value, Item::Use(_)));
-    let result = crate::modules::with_linked_root(root, registry, |module| {
+    let result = crate::modules::with_linked_root_editor(root, registry, |module| {
         if module.items.iter().any(|i| match &i.value {
             Item::Host(_) => true,
             Item::Function(f) => f.is_async,

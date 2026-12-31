@@ -1,7 +1,7 @@
 // Actual source frontend: explicit named binder, elided region, ordinary
 // type generics remain separate. Public physical representation is not
 // authorized merely by successfully parsing the signature.
-use natk_core::{Item, parse};
+use natk_core::{parse, Item};
 
 const EXPLICIT: &str = "struct Counter{value:u64} fn choose<'a>(a:Counter @ id<'a>,b:Counter @ id<'a>,left:bool)->Counter @ id<'a>{if left{return a;}return b;}";
 const ELIDED: &str = "struct Counter{value:u64}fn same(x:Counter @ id)->Counter @ id{return x;}";
@@ -120,4 +120,219 @@ fn actual_native_region_syntax_is_not_physical_authority() {
             assert!(out.is_none());
         }
     }
+}
+
+#[test]
+fn signature_relation_rejects_ambiguous_elision_before_physical_gate() {
+    let source="struct Counter{value:u64}fn bad(a:Counter @ id,b:Counter @ id)->Counter @ id{return a;}fn main()->u64{return 42;}";
+    let errors = natk_core::compile(source).err().unwrap();
+    assert!(
+        errors
+            .iter()
+            .any(|d| d.message.contains("ambiguous output region")),
+        "{errors:?}"
+    );
+}
+#[test]
+fn native_signature_relation_rejects_ambiguous_elision_before_physical_gate() {
+    let source="struct Counter{value:u64}fn bad(a:Counter @ id,b:Counter @ id)->Counter @ id{return a;}fn main()->u64{return 42;}";
+    let (status, out) = native::run_with_modules_profile(source, &[], "@core-release");
+    let natk_core::Value::U64(code) = status else {
+        panic!("{status:?}")
+    };
+    assert_eq!(code & 1023, 123, "{code}");
+    assert!(out.is_none());
+}
+
+#[test]
+fn wrong_region_return_is_rejected_by_actual_source_body_checker() {
+    let source="struct Counter{value:u64}fn bad<'a,'b>(a:Counter @ id<'a>,b:Counter @ id<'b>)->Counter @ id<'a>{return b;}fn main()->u64{return 42;}";
+    let errors = natk_core::compile(source).err().unwrap();
+    assert!(
+        errors
+            .iter()
+            .any(|d| d.message.contains("return region relation")),
+        "{errors:?}"
+    );
+}
+#[test]
+fn native_wrong_region_return_is_rejected_by_actual_source_body_checker() {
+    let source="struct Counter{value:u64}fn bad<'a,'b>(a:Counter @ id<'a>,b:Counter @ id<'b>)->Counter @ id<'a>{return b;}fn main()->u64{return 42;}";
+    let (status, out) = native::run_with_modules_profile(source, &[], "@core-release");
+    let natk_core::Value::U64(code) = status else {
+        panic!("{status:?}")
+    };
+    assert_eq!(code & 1023, 126, "{code}");
+    assert!(out.is_none());
+}
+
+fn check_relation(
+    source: &str,
+    entries: &[natk_core::SourceModule<'_>],
+    expected: Option<(&str, u64)>,
+) {
+    let full = format!("{source}fn main()->u64{{return 42;}}");
+    let editor = natk_core::check_editor(&full, entries);
+    let errors = natk_core::compile_with_modules(&full, entries)
+        .err()
+        .expect("physical representation must remain unselected");
+    match expected {
+        Some((message, _)) => {
+            assert!(editor.is_err(), "{source}");
+            assert!(
+                errors.iter().any(|e| e.message.contains(message)),
+                "{source}: {errors:?}"
+            );
+        }
+        None => {
+            assert_eq!(
+                editor.unwrap(),
+                natk_core::EditorCheckCoverage::RegionSignatureOnly,
+                "{source}"
+            );
+            assert!(
+                errors.iter().any(|e| e
+                    .message
+                    .contains("public representation and owner provenance")),
+                "{source}: {errors:?}"
+            );
+        }
+    }
+    for marker in ["@core-debug", "@core-release"] {
+        let (status, out) = native::run_with_modules_profile(&full, entries, marker);
+        let natk_core::Value::U64(code) = status else {
+            panic!("{status:?}")
+        };
+        assert_eq!(
+            code & 1023,
+            expected.map_or(119, |(_, code)| code),
+            "{source} {marker}: {code}"
+        );
+        assert!(out.is_none());
+    }
+}
+
+#[test]
+fn named_and_elided_relations_are_local_and_explicit() {
+    let t = "struct Counter{value:u64}";
+    for (definition, message, code) in [
+        (
+            "fn f<'a,'a>(x:Counter @ id<'a>)->Counter @ id<'a>{return x;}",
+            "duplicate explicit region",
+            120,
+        ),
+        (
+            "fn f(x:Counter @ id<'a>)->Counter @ id{return x;}",
+            "undeclared explicit region",
+            121,
+        ),
+        (
+            "fn f<'a>(x:Counter @ id<'a>)->Counter @ id<'b>{return x;}",
+            "undeclared explicit region",
+            121,
+        ),
+        (
+            "fn f<'a,'b>(x:Counter @ id<'a>)->Counter @ id<'b>{return x;}",
+            "return-only region",
+            124,
+        ),
+        (
+            "fn f<'a>(x:Counter @ id)->Counter @ id<'a>{return x;}",
+            "return-only region",
+            124,
+        ),
+        (
+            "fn f(x:Counter @ id,y:Counter @ id)->Counter @ id{return x;}",
+            "ambiguous output region",
+            123,
+        ),
+        (
+            "fn f(x:Missing @ id)->Missing @ id{return x;}",
+            "unknown logical type",
+            125,
+        ),
+    ] {
+        check_relation(&format!("{t}{definition}"), &[], Some((message, code)));
+    }
+    for definition in [
+        "fn f<'a>(x:Counter @ id<'a>,y:Counter @ id<'a>)->Counter @ id{return y;}",
+        "fn f<'a,'b>(x:Counter @ id<'a>,y:Counter @ id<'b>)->Counter @ id<'b>{return y;}",
+        "fn f<'a>(x:Counter @ id<'a>)->Counter @ id<'a>{let alias=x;return (alias);}",
+        "fn f(x:Counter @ id)->Counter @ id{x}",
+        "fn f<'a /* binder */ >(x:Counter @ id<'a>)->Counter @ id<'a>{return x;}",
+        "fn f<'a>(x:Counter @ id<'a>)->Counter @ id<'a>{return x;}fn g<'a>(y:Counter @ id<'a>)->Counter @ id<'a>{return y;}",
+    ]{
+        check_relation(&format!("{t}{definition}"),&[],None);
+    }
+}
+
+#[test]
+fn region_body_calls_and_control_flow_use_real_input_relations() {
+    let t = "struct Counter{value:u64}struct Other{value:u64}";
+    let choose="fn choose<'r>(a:Counter @ id<'r>,b:Counter @ id<'r>,left:bool)->Counter @ id<'r>{if left{return a;}else{return b;}}";
+    for definition in [
+        "fn caller<'a>(x:Counter @ id<'a>,y:Counter @ id<'a>,flag:bool)->Counter @ id<'a>{let alias=choose(x,y,flag);return alias;}",
+        "fn caller(x:Counter @ id)->Counter @ id{return choose(x,x,true);}",
+        "fn caller<'a>(x:Counter @ id<'a>,flag:bool)->Counter @ id<'a>{if flag{let v=x;return v;}else if false{return x;}return x;}",
+        "fn caller(x:Counter @ id,flag:bool)->Counter @ id{if flag{let alias=x;}return x;}",
+    ]{check_relation(&format!("{t}{definition}{choose}"),&[],None);}
+    for (definition,message,code) in [
+        ("fn bad<'a,'b>(x:Counter @ id<'a>,y:Counter @ id<'b>)->Counter @ id<'a>{return choose(x,y,true);}","same input region",127),
+        ("fn bad<'a>(x:Counter @ id<'a>,y:Other @ id<'a>)->Counter @ id<'a>{return y;}","return logical type",126),
+        ("fn bad<'a>(x:Counter @ id<'a>,y:Other @ id<'a>)->Counter @ id<'a>{return choose(x,y,true);}","call logical type",127),
+        ("fn bad<'a,'b>(x:Counter @ id<'a>,y:Counter @ id<'b>,flag:bool)->Counter @ id<'a>{if flag{return x;}return y;}","return region relation",126),
+        ("fn bad(x:Counter @ id,flag:bool)->Counter @ id{if flag{return x;}}","every path",128),
+        ("fn bad(x:Counter @ id)->Counter @ id{if x{return x;}return x;}","condition must be bool",129),
+        ("fn bad(x:Counter @ id)->Counter @ id{let choose=x;return choose(x,x,true);}","not a region function",127),
+        ("fn bad(x:Counter @ id)->Counter @ id{let mut local=x;return local;}","unsupported statement",129),
+        ("fn bad(x:Counter @ id)->Counter @ id{if true{let alias=x;}return alias;}","unknown region value",129),
+        ("fn bad(x:Counter @ id)->Counter @ id{return x.value;}","unsupported expression",129),
+    ]{check_relation(&format!("{t}{definition}{choose}"),&[],Some((message,code)));}
+}
+
+#[test]
+fn region_calls_resolve_imported_nominal_identity_not_spelling() {
+    let entries=[
+        natk_core::SourceModule{path:"sample",source:"pub struct Counter{value:u64}pub fn keep<'a>(x:Counter @ id<'a>)->Counter @ id<'a>{return x;}"},
+        natk_core::SourceModule{path:"other",source:"pub struct Counter{value:u64}"},
+    ];
+    check_relation("use sample::Counter as C;use sample::keep;use other::Counter as D;fn forward<'a>(x:C @ id<'a>)->C @ id<'a>{return keep(x);}",&entries,None);
+    check_relation("use sample::Counter as C;use sample::keep;use other::Counter as D;fn forward<'a>(x:D @ id<'a>)->C @ id<'a>{return keep(x);}",&entries,Some(("call logical type",127)));
+}
+
+#[test]
+fn region_source_does_not_merge_duplicate_logical_declarations() {
+    check_relation("struct Counter{value:u64}struct Counter{other:bool}fn same(x:Counter @ id)->Counter @ id{return x;}",&[],Some(("duplicate/reserved module-level name",117)));
+}
+
+#[test]
+fn region_source_does_not_merge_duplicate_abstract_type_binders() {
+    check_relation(
+        "fn same<T,T,'a>(x:T @ id<'a>)->T @ id<'a>{return x;}",
+        &[],
+        Some(("duplicate/reserved logical type binder", 125)),
+    );
+}
+
+#[test]
+fn abstract_logical_type_is_not_a_same_spelled_nominal_declaration() {
+    check_relation(
+        "struct T{value:u64}fn keep(x:T @ id)->T @ id{return x;}fn bad<T,'a>(x:T @ id<'a>)->T @ id<'a>{return keep(x);}",
+        &[],Some(("call logical type mismatch",127)),
+    );
+}
+
+#[test]
+fn imported_region_diagnostic_preserves_declaring_module_path() {
+    let registry=[natk_core::SourceModule{path:"sample",source:
+        "pub struct Counter{value:u64}pub fn bad<'a,'b>(x:Counter @ id<'a>,y:Counter @ id<'b>)->Counter @ id<'a>{return y;}"}];
+    let source = "use sample::bad;fn main()->u64{return 42;}";
+    let errors = natk_core::compile_with_modules(source, &registry)
+        .err()
+        .unwrap();
+    assert!(
+        errors.iter().any(|d| d.message.contains("module sample:")
+            && d.message.contains("return region relation mismatch")),
+        "{errors:?}"
+    );
 }

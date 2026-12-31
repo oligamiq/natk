@@ -1,0 +1,78 @@
+// Exercise actual Natk-authored Native compiler source proofs in both profiles.
+// Status119 means valid *bounded* relation proof but no public physical ABI.
+// Rejections must not publish an artifact. No Rust fallback in this test.
+import fs from 'node:fs/promises';
+import assert from 'node:assert/strict';
+import {createBacking} from '../playground/host.mjs';
+const [path]=process.argv.slice(2);
+if(!path)throw Error('usage: node tools/test_native_region_signatures.mjs COMPILER.wasm');
+const compiler=await WebAssembly.compile(await fs.readFile(path));
+const frame=(name,src)=>Buffer.from(name+'\n'+Buffer.byteLength(src)+'\n'+src+'\n@\n');
+const nominal='struct Counter{value:u64}struct Other{value:u64}';
+const choose="fn choose<'r>(a:Counter @ id<'r>,b:Counter @ id<'r>,left:bool)->Counter @ id<'r>{if left{return a;}else{return b;}}";
+const cases=[
+ ['named',nominal+choose,119,'choose'],
+ ['elided',nominal+'fn same(x:Counter @ id)->Counter @ id{return x;}',119,'same'],
+ ['unique repeated input',nominal+"fn same<'a>(x:Counter @ id<'a>,y:Counter @ id<'a>)->Counter @ id{return y;}",119,'same'],
+ ['generic declaration', "fn same<T,'a>(x:T @ id<'a>)->T @ id<'a>{return x;}",119,'same'],
+ ['forward call',nominal+"fn caller<'a>(x:Counter @ id<'a>,y:Counter @ id<'a>,flag:bool)->Counter @ id<'a>{let alias=choose(x,y,flag);return alias;}"+choose,119,'caller'],
+ ['same actual independently repeated',nominal+'fn caller(x:Counter @ id)->Counter @ id{return choose(x,x,true);}'+choose,119,'caller'],
+ ['nested control',nominal+"fn caller<'a>(x:Counter @ id<'a>,flag:bool)->Counter @ id<'a>{if flag{let v=x;return v;}else if false{return x;}return x;}",119,'caller'],
+ ['tail',nominal+'fn same(x:Counter @ id)->Counter @ id{x}',119,'same'],
+ ['distinct named returned',nominal+"fn same<'a,'b>(x:Counter @ id<'a>,y:Counter @ id<'b>)->Counter @ id<'b>{return y;}",119,'same'],
+ ['duplicate binder',nominal+"fn bad<'a,'a>(x:Counter @ id<'a>)->Counter @ id<'a>{return x;}",120,"'a"],
+ ['undeclared input',nominal+"fn bad(x:Counter @ id<'a>)->Counter @ id{return x;}",121,"'a"],
+ ['undeclared output',nominal+"fn bad<'a>(x:Counter @ id<'a>)->Counter @ id<'b>{return x;}",121,"'b"],
+ ['ambiguous output',nominal+'fn bad(a:Counter @ id,b:Counter @ id)->Counter @ id{return a;}',123,'Counter @ id'],
+ ['return-only',nominal+"fn bad<'a,'b>(a:Counter @ id<'a>)->Counter @ id<'b>{return a;}",124,"Counter @ id<'b>"],
+ ['unknown logical','fn bad(x:Missing @ id)->Missing @ id{return x;}',125,'Missing'],
+ ['duplicate type binder',"fn bad<T,T,'a>(x:T @ id<'a>)->T @ id<'a>{return x;}",125,'T'],
+ ['abstract not nominal',"struct T{value:u64}fn keep(x:T @ id)->T @ id{return x;}fn bad<T,'a>(x:T @ id<'a>)->T @ id<'a>{return keep(x);}",127,'x'],
+ ['wrong return region',nominal+"fn bad<'a,'b>(a:Counter @ id<'a>,b:Counter @ id<'b>)->Counter @ id<'a>{return b;}",126,'b'],
+ ['wrong return type',nominal+"fn bad<'a>(a:Counter @ id<'a>,b:Other @ id<'a>)->Counter @ id<'a>{return b;}",126,'b'],
+ ['wrong call region',nominal+"fn bad<'a,'b>(x:Counter @ id<'a>,y:Counter @ id<'b>)->Counter @ id<'a>{return choose(x,y,true);}"+choose,127,'y'],
+ ['wrong call logical',nominal+"fn bad<'a>(x:Counter @ id<'a>,y:Other @ id<'a>)->Counter @ id<'a>{return choose(x,y,true);}"+choose,127,'y'],
+ ['wrong branch',nominal+"fn bad<'a,'b>(x:Counter @ id<'a>,y:Counter @ id<'b>,flag:bool)->Counter @ id<'a>{if flag{return x;}return y;}",126,'y'],
+ ['missing return',nominal+'fn bad(x:Counter @ id,flag:bool)->Counter @ id{if flag{return x;}}',128,'{if flag{return x;}}'],
+ ['condition not bool',nominal+'fn bad(x:Counter @ id)->Counter @ id{if x{return x;}return x;}',129,'x'],
+ ['shadowed callee',nominal+'fn bad(x:Counter @ id)->Counter @ id{let choose=x;return choose(x,x,true);}'+choose,127,'choose'],
+ ['mutable alias',nominal+'fn bad(x:Counter @ id)->Counter @ id{let mut local=x;return local;}',129,'let mut local=x;'],
+ ['escaped alias',nominal+'fn bad(x:Counter @ id)->Counter @ id{if true{let alias=x;}return alias;}',129,'alias'],
+ ['unapproved field access',nominal+'fn bad(x:Counter @ id)->Counter @ id{return x.value;}',129,'x.value'],
+ ['no new host ABI','extern fn bad(x:Counter @ id)->u64;',112,'@'],
+ ['no new token grammar','fn bad(x:u64)->u64{return x @ token;}',112,'@'],
+];
+const modules=[
+ ['sample',"pub struct Counter{value:u64}pub fn keep<'a>(x:Counter @ id<'a>)->Counter @ id<'a>{return x;}"],
+ ['other','pub struct Counter{value:u64}'],
+];
+const imports='use sample::Counter as C;use sample::keep;use other::Counter as D;';
+cases.push(
+ ['linked same nominal',imports+"fn forward<'a>(x:C @ id<'a>)->C @ id<'a>{return keep(x);}",119,'forward',modules],
+ ['linked distinct nominal',imports+"fn forward<'a>(x:D @ id<'a>)->C @ id<'a>{return keep(x);}",127,'x',modules],
+);
+const main='fn main()->u64{return 42;}';
+function run(marker,src,modules=[]){
+ const bundle=Buffer.concat([frame(marker,src+main),...modules.map(([n,s])=>frame(n,s))]);
+ const host=createBacking(Uint8Array.from(bundle));
+ const instance=new WebAssembly.Instance(compiler,host.imports);
+ const packed=BigInt.asUintN(64,instance.exports._start()),result=host.finish();
+ const start=Number((packed>>10n)&134217727n),end=Number(packed>>37n);
+ return {code:Number(packed&1023n),span:bundle.subarray(start,end).toString(),wasm:result.wasm};
+}
+for(const marker of ['@core-debug','@core-release']){
+ for(const [name,src,code,span,modules] of cases){
+  const result=run(marker,src,modules);
+  assert.equal(result.code,code,name+marker);
+  assert.equal(result.span,span,name+marker+' source range');
+  assert(!result.wasm,name+' cannot publish');
+  console.log(name,marker,'status='+code,'span='+JSON.stringify(result.span),'published=0');
+ }
+ const ordinary=run(marker,'');
+ assert.equal(ordinary.code,0);
+ assert(ordinary.wasm&&WebAssembly.validate(ordinary.wasm));
+ const h=createBacking(new Uint8Array());
+ const instance=new WebAssembly.Instance(new WebAssembly.Module(ordinary.wasm),h.imports);
+ assert.equal(instance.exports._start(),42n);h.finish();
+}
+console.log('NATIVE_REGION_SIGNATURE_SOURCE_PROOF_GREEN cases='+cases.length*2+' ordinary=42/42');

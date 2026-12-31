@@ -36,6 +36,7 @@ use bootstrap::resolve::request_target;
 use bootstrap::resolve::request_optimize;
 use bootstrap::resolve::lookup;
 use bootstrap::resolve::record_field as symbol_field;
+use bootstrap::region_signatures::check_region_signatures;
 use bootstrap::layout::LayoutResult;
 use bootstrap::layout::collect_resolved_layouts;
 use bootstrap::layout::type_lanes;
@@ -1127,6 +1128,8 @@ pub fn prepare_bundle_initial(s:&Input,symbols:&mut Block,layout:&mut Block,sigs
     if length(&symbols)!=0||length(&layout)!=0||length(&sigs)!=0{return initial_bad(100);}
     let r:Resolution=build(&s,&mut symbols);
     if r.code!=0{return initial_bad(pack_status(110+r.code,r.start,r.end));}
+    let region:Resolution=check_region_signatures(&s,&symbols,&mut layout);
+    if region.code!=0{return initial_bad(pack_status(region.code,region.start,region.end));}
     // All typed modes are private requests, never host authorization.
     let target:u64=request_target(&s,&symbols);
     let l:LayoutResult=collect_resolved_layouts(&s,&symbols,&mut layout);

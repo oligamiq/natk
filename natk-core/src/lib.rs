@@ -7,6 +7,7 @@ mod compiler;
 mod finite_match;
 mod lexer;
 mod modules;
+mod region_signatures;
 pub mod semantic_lowering;
 pub use modules::{STANDARD_MODULES, SourceModule, linked_ast_dump};
 mod parser;

@@ -943,3 +943,103 @@ substep. Stage B2 source semantic graph/actual synchronous
 return/call/body proof next, approved as distinct step. Frozen
 evidence:
 `/mnt/xubuntu-extra/natk-list-stage5a3b1-region-syntax-evidence/final/`.
+
+### Stage 5A3B2 — bounded actual source-region signature/body/call proof
+
+Implementation keeps the user's latest explicit named binder decision
+`fn f<'a>(x:Counter @ id<'a>)->Counter @ id<'a>`, separate ordinary type
+binders, independent unnamed input variables and exact same named regions
+within each signature. Unique distinct input relation can elide output;
+undeclared/duplicate binders, ambiguous elision and return-only fresh
+relation fail causally before the physical gate. Complete linked region
+signature table precedes checking actual synchronous source bodies.
+Rust tagged logical identity distinguishes scalar, resolved nominal and
+declaration-local type parameter; Native uses resolved symbol row,
+disjoint tagged abstract type binder and source-local region ordinal,
+not allocation ID or storage handle. Direct calls map actual symbolic
+input regions into the resolved callee relation, preserve different
+allocations within one region, require exact logical types and repeated
+named-region equality, and reject lexical call-target shadowing. Immutable
+local aliases, grouping, checked u64/bool literals, lexical nested
+blocks, explicit returns, function tail and if/else are checked; every
+continuation must return. Both implementations reject unsupported
+body/source shapes and ordinary owner operations rather than assume
+ownership/access proof; generic forwarding declarations can be checked
+abstractly, generic calls require later concrete instantiation. Native
+body checks use existing caller-owned compiler scratch and explicit
+depth64 guard; no guest arena/physical ID lane is added. No general
+depth or unsupported diagnostic-order parity claim.
+
+Rust actual linked source retains declaring module error prefix. Editor
+reports explicit RegionSignatureOnly coverage, not whole-document
+ordinary proof or artifact proof; new LSP actual protocol test verifies
+status NotRun for artifact and causal invalid region-body diagnostic.
+Physical compilation always rejects region source before emission:
+Native119 only for this bounded valid source proof, exact distinct
+120/121/123–129 causal statuses for binder, elision, return-only,
+logical/shape, return, call, missing-return and body errors. No new
+public host ABI or @token grammar; no private test MemberId reuse,
+automatic manager mint, hidden Token, actual region read/write,
+ordinary runtime ID or linear memory imposed. Source syntax/semantic
+proof is not runtime region support. Existing manager origin relation,
+fresh manager+ID co-return, aggregate/local explicit ID types, actual
+memory representation/liveness and mutable permission remain distinct
+later approved design/implementation work.
+
+TDD evidence: actual Rust and Native ambiguous-elision baseline
+RED PID3834914 exit101 each (wrapper0), after checker 7/7 green
+PID3843785. Actual wrong-region return RED both PID3845607; corrected
+body proof9/9 green PID3853045 after native internal Header width reduced
+to12 lanes. Expanded actual linked/source control-flow tests12/12,
+duplicate nominal and abstract binders RED PID3855704 then14/14 green
+PID3856389. Same-spelled abstract-vs-nominal Rust collision RED
+PID3864017 then15/15 plus actual Native source probe expanded64
+PID3864432 exit0. Independent read-only reviewer found imported
+diagnostic origin omission and 20 explicit legacy test registry
+dependencies; both actual RED PID3867548 exits101/101. Exact origin
+prefix/20 four-line registry imports fixed; final focused16/16 and
+actual ordinary native branch1 PID3868447 exit0. No old user worktree
+or new build directory created. Focused counts precede repeated final
+verification, not independent additive test names.
+
+Frozen current source30 units/1,443,837B SHA256
+1af0207ebb742b187bb72dbd2ea70ab870c6cc56a454d984358f8a1bf1cb06e3.
+Three fresh actual Native self-host generations validated and byte
+identical PID3859726 exit0: each760,246B SHA256
+8d43f34548e07d0b8ad2332f8824470f8903913757755438ff4eed73a820b0b9,
+44.86/45.03/44.81 seconds. No general compiler performance claim.
+Actual stage3 checked64 source fixtures in Debug/Release with exact
+status/span and zero publication; ordinary control42/42, host backing
+requires all owner/scratch obligations settled. Raw probe added to
+existing CI stage3 loop, no extra compiler build. Previous13 actual
+private Native source suites, actual admission and five Flavor suites
+green on the exact new stock artifact (PID3870706). Current actual
+stock-owned-match artifact2171B SHA256
+63eb4d4615285d15874b8bd0e5d776dcfcb2247de36b472c4b358560307e6fe7
+with real external raw settlement test passed.
+
+Final actual evidence: full Rust library153/0 fail/1 existing external
+raw ignore; sixteen relevant core/frontend integrations84/0 fail/1
+stock-owned-match ignore subsequently explicitly run and passed.
+The original final-gates PID3870706 was intentionally stopped only at
+completed suite boundary to avoid redundant per-test Stage0 recompilation:
+manual registry branch suite15/15 green (84.97s), child3887590 exited
+before waiting cargo parent3886914 terminated PID3890330. Proportionate
+validation authorized: all20 exact manual registry imports checked, one
+full branch suite15 plus one actual representative compiler test per
+each other19 registry, all passed PID3890437 exit0. This is not a
+claim every test in those other19 suites or the entire core integration
+suite was executed. Tooling analysis25+formatter21 and LSP protocol9
+all green; stock external raw ignored owner-match explicit1 passed.
+327 final observed Rust/core/tooling tests passed (153+84+15+19+1+46+9),
+one unrelated existing external lib ignore remains. Existing CI
+peripheral workflow covers ordinary CLI, tooling, native stock/Flavor
+and current Playground, not all core integrations. Fresh source
+bundle cmp/readback, all127 actual raw artifact SHA256, wasm1/multi-value
+validators and no physical memory/global WAT checked PID3897464 exit0.
+Evidence `/mnt/xubuntu-extra/natk-list-stage5a3b2-region-proof-evidence/final/`.
+
+B2 source relation/body gate complete; public physical region representation,
+existing-manager allocation dependency, fresh owner+ID co-return and
+Token access not complete. Do not move to speculative public grammar
+or typed runtime admission before those explicit decisions.

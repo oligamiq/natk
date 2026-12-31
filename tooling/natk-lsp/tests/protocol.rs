@@ -385,3 +385,33 @@ fn actual_receiver_definition_is_local_but_prepare_rename_rejects() {
     c.send(json!({"jsonrpc":"2.0","id":4,"method":"textDocument/rename","params":{"textDocument":{"uri":uri},"position":{"line":0,"character":usage},"newName":"other"}}));
     assert!(c.wait(|v| v["id"] == 4).get("error").is_some());
 }
+
+#[test]
+fn region_signature_source_status_does_not_claim_physical_artifact_proof() {
+    let mut c = Client::start();
+    c.send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{},"processId":null}}));
+    let _ = c.wait(|v| v["id"] == 1);
+    c.send(json!({"jsonrpc":"2.0","method":"initialized","params":{}}));
+    let uri = "file:///tmp/region-source-proof.nk";
+    let valid="struct Counter{value:u64}fn f<'a,'b>(x:Counter @ id<'a>,y:Counter @ id<'b>)->Counter @ id<'a>{return x;}";
+    c.send(json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"languageId":"natk","version":1,"text":valid}}}));
+    let diagnostics = c.wait(|v| v["method"] == "textDocument/publishDiagnostics");
+    assert!(diagnostics["params"]["diagnostics"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    c.send(json!({"jsonrpc":"2.0","id":2,"method":"natk/analysisStatus","params":{"textDocument":{"uri":uri}}}));
+    let status = c.wait(|v| v["id"] == 2);
+    assert_eq!(status["result"]["coverage"], "RegionSignatureOnly");
+    assert_eq!(status["result"]["artifactProof"], "NotRun");
+    c.send(json!({"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":uri,"version":2},"contentChanges":[{"text":valid.replace("return x;","return y;")} ]}}));
+    let diagnostics = c.wait(|v| v["method"] == "textDocument/publishDiagnostics");
+    assert_eq!(diagnostics["params"]["version"], 2);
+    assert!(diagnostics["params"]["diagnostics"][0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("return region relation mismatch"));
+    c.send(json!({"jsonrpc":"2.0","id":9,"method":"shutdown"}));
+    let _ = c.wait(|v| v["id"] == 9);
+    c.send(json!({"jsonrpc":"2.0","method":"exit"}));
+}

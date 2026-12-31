@@ -194,7 +194,7 @@ pub(crate) fn with_linked_root<'src, R>(
     registry: &[SourceModule<'src>],
     run: impl FnOnce(&Module<'_>) -> Result<R, Vec<Diagnostic>>,
 ) -> Result<R, Vec<Diagnostic>> {
-    with_linked_root_mode(root, registry, None, run)
+    with_linked_root_mode(root, registry, None, None, run)
 }
 
 #[cfg(all(test, unix))]
@@ -209,7 +209,7 @@ pub(crate) fn with_linked_typed<R>(
     } else {
         crate::ast::TypedStorageTestMode::Copy
     };
-    with_linked_root_mode(parse(source)?, registry, Some(mode), run)
+    with_linked_root_mode(parse(source)?, registry, Some(mode), None, run)
 }
 
 #[cfg(all(test, unix))]
@@ -222,36 +222,25 @@ pub(crate) fn with_linked_member<R>(
         parse(source)?,
         registry,
         Some(crate::ast::TypedStorageTestMode::Member),
+        None,
         run,
     )
 }
 
-fn reject_unlowered_region_signature(module:&Module<'_>)->Result<(),Vec<Diagnostic>>{
-    fn function(f:&Function<'_>)->Option<Span>{
-        f.region_parameters.first().map(|p|p.span).or_else(|| f.parameters.iter()
-            .map(|p|&p.value.ty).chain(f.result.iter())
-            .find_map(|t|matches!(t.value,Type::RegionId{..}).then_some(t.span)))
-    }
-    for item in &module.items {
-        let region=match &item.value {
-            Item::Function(f)=>function(f),
-            Item::Impl(i)=>i.methods.iter().find_map(|m|function(&m.value)),
-            _=>None,
-        };
-        if let Some(span)=region {
-            return Err(error(span,"region signature parsed; public representation and owner provenance are not established"));
-        }
-    }
-    Ok(())
+pub(crate) fn with_linked_root_editor<'src>(
+    root: Module<'src>, registry: &[SourceModule<'src>],
+    run: impl FnOnce(&Module<'_>) -> Result<crate::EditorCheckCoverage, Vec<Diagnostic>>,
+) -> Result<crate::EditorCheckCoverage, Vec<Diagnostic>> {
+    with_linked_root_mode(root, registry, None, Some(crate::EditorCheckCoverage::RegionSignatureOnly), run)
 }
 
 fn with_linked_root_mode<'src, R>(
     mut root: Module<'src>,
     registry: &[SourceModule<'src>],
     placement_mode: Option<crate::ast::TypedStorageTestMode>,
+    region_only: Option<R>,
     run: impl FnOnce(&Module<'_>) -> Result<R, Vec<Diagnostic>>,
 ) -> Result<R, Vec<Diagnostic>> {
-    reject_unlowered_region_signature(&root)?;
     // Only actual linked unit identity confers source field access.  Never
     // trust caller-supplied or previously linked metadata as entry authority.
     for item in &mut root.items {
@@ -284,6 +273,9 @@ fn with_linked_root_mode<'src, R>(
         .iter()
         .any(|i| matches!(i.value, Item::Use(_) | Item::Impl(_)))
     {
+        if let Some(coverage)=region_only {
+            if crate::region_signatures::check(&root,registry)?.is_some() {return Ok(coverage);}
+        } else {crate::region_signatures::reject_unlowered(&root,registry)?;}
         return crate::specialization::with_functions(&root, run);
     }
     let mut paths = HashSet::new();
@@ -302,14 +294,6 @@ fn with_linked_root_mode<'src, R>(
     while cursor < queue.len() {
         let index = queue[cursor];
         cursor += 1;
-        if index!=0 {
-            reject_unlowered_region_signature(units[index].as_ref().unwrap()).map_err(|mut diagnostics| {
-                for d in &mut diagnostics {
-                    d.message = format!("module {}: {}",registry[index-1].path,d.message);
-                }
-                diagnostics
-            })?;
-        }
         let uses: Vec<_> = units[index]
             .as_ref()
             .unwrap()
@@ -794,6 +778,9 @@ fn with_linked_root_mode<'src, R>(
             return Err(resolver.errors.into_inner());
         }
     }
+    if let Some(coverage)=region_only {
+        if crate::region_signatures::check(&linked,registry)?.is_some() {return Ok(coverage);}
+    } else {crate::region_signatures::reject_unlowered(&linked,registry)?;}
     crate::specialization::with_associated_functions_mode(
         &linked,
         &associated_registry,

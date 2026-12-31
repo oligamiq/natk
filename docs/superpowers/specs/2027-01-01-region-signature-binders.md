@@ -71,3 +71,45 @@ request to reuse the private typed test MemberId ABI.
 Fresh manager generation and manager+ID co-return need a further explicit
 dependency/representation contract; no public return-only fresh brand
 or silently invented allocator/token/owner syntax is authorized here.
+
+## B2 source proof implementation boundary
+
+B2 verifies the region signatures of actual linked declarations, then verifies
+their restricted synchronous body expressions. A direct function with an
+ordinary type binder can prove an abstract forwarding body, but a call to a
+generic region function requires a later concrete logical instantiation pass.
+A type parameter and a same-spelled nominal declaration are different logical
+identities; nominal types are resolved through the real module bindings.
+This is not a nominal layout validation or a general type system for every
+statement in a mixed ordinary/region program.
+
+Supported body proof consists of names, grouped values, checked u64 and bool
+literals, immutable inferred local bindings, explicit return (or function
+tail), lexical blocks, if/else, and direct calls to actual checked monomorphic
+region declarations. A repeated named callee region must resolve to the same
+input region in that invocation. Distinct named or elided input variables
+remain independent even when their logical types are identical. The returned
+logical type and relation must match, and every continuation must return.
+Locally shadowed functions are not resolved as global declarations.
+
+Both compilers reject unsupported shapes rather than treat them as proven:
+associated or async region functions, generic call instantiation, compound
+signature logical types, ordinary owner values in region functions,
+mutable bindings, unapproved field access, loops, host calls, and aggregate
+or local explicit ID syntax are outside the bounded checker. All branches
+are type/relation checked, even if constant folding could remove one;
+the bounded checker does not use a literal branch to excuse an invalid
+return or to infer a missing continuation result. Ordinary non-region
+source retains the existing compiler paths.
+
+Rust editor coverage is explicitly `RegionSignatureOnly` for such a source;
+it is not full ordinary source verification. Both physical compiler paths
+continue to refuse valid region source before emission, until an actual
+public representation and manager/provenance contract exists. Native
+status119 is the physical-pending result only after this source proof.
+Native status120 means duplicated explicit binder, 121 undeclared binder,
+123 ambiguous output elision, 124 return-only region, 125 unsupported
+signature/logical identity, 126 returned logical type or region mismatch,
+127 invalid call relation/type, 128 missing return, 129 unsupported body
+or proof scratch exhaustion. No status in this set authorizes actual
+allocation, owner transfer, Token access or Wasm publication.
