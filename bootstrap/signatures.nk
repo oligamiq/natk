@@ -590,6 +590,11 @@ fn host_id(s:&Input,n:SyntaxNode)->u64{
     if word(&s,p.start,p.end,"typed_read_word"){io=82;}
     if word(&s,p.start,p.end,"typed_take_word"){io=83;}
     if word_parts(&s,p.start,p.end,"typed_release_","outstate"){io=84;}
+    if word_parts(&s,p.start,p.end,"typed_test_","owner_new"){io=85;}
+    if word_parts(&s,p.start,p.end,"typed_test_","owner_settle"){io=86;}
+    if word(&s,p.start,p.end,"typed_init_owner"){io=87;}
+    if word(&s,p.start,p.end,"typed_take_owner"){io=88;}
+    if word_parts(&s,p.start,p.end,"typed_rollback_","owner"){io=89;}
     let mut rp:Token=next(&s,p.end);
     if io==71{
         if symbol(&s,rp)!=44{return 0;}
@@ -672,7 +677,7 @@ fn callable(s:&Input,types:&Block,t:&mut Block,sym:u64,scope:u64,n:SyntaxNode,ar
             if !identity(next(&s,p)){return bad(1,np.start,np.end);}
             let colon:Token=next(&s,np.end);if symbol(&s,colon)!=58{return bad(1,np.start,np.end);}
             ts=token_span(colon).end;
-            if (primitive==79||primitive==80||primitive==82||primitive==83)&&ordinal==1{
+            if (primitive==79||primitive==80||primitive==82||primitive==83||primitive>=87)&&ordinal==1{
                 match type_parse(&s,ts,n.end){
                     Parsed::Ok(marker)=>{
                         let concrete:u64=selector_owner_in_env(&s,&types,scope,marker,args.environment);
@@ -1101,30 +1106,39 @@ pub fn typed_import_count(t:&Block)->u64{
         }i=i+1;
     }return n;
 }
-fn typed_layout_valid(types:&Block,ty:u64)->bool{
-    if type_kind(&types,ty)!=3||is_tuple(&types,ty)||type_noncopy(&types,ty)||instance_owner_arity(&types,ty)!=0||type_declaration_symbol(&types,ty)==missing(){return false;}
+fn typed_host_allowed(target:u64,module:u64,role:u64)->bool{
+    if target!=4&&target!=5{return false;}
+    if role>=75&&role<=84{return module==1;}
+    return target==5&&module==2&&role>=85&&role<=89;
+}
+fn typed_layout_valid(types:&Block,ty:u64,owner:u64)->bool{
+    if type_kind(&types,ty)!=3||is_tuple(&types,ty)||instance_owner_arity(&types,ty)!=0||type_declaration_symbol(&types,ty)==missing(){return false;}
     let n:u64=member_count(&types,ty);
     if n==0||n>16||type_lanes(&types,ty)!=n{return false;}
-    let mut i:u64=0;while i<n{
-        let field:u64=member_at(&types,ty,i);if member_type(&types,field)!=1{return false;}i=i+1;
-    }return true;
+    let mut i:u64=0;let mut owned:bool=false;while i<n{
+        let field:u64=member_at(&types,ty,i);let t:u64=member_type(&types,field);
+        if t!=1{if owner==0||t!=owner{return false;}owned=true;}i=i+1;
+    }return owned==type_noncopy(&types,ty);
 }
-fn typed_owner_word_pair(types:&Block,ty:u64,owner:u64)->bool{
+fn typed_owner_word_pair(types:&Block,ty:u64,owner:u64,value:u64)->bool{
     if !is_tuple(&types,ty)||!type_noncopy(&types,ty)||member_count(&types,ty)!=2||type_lanes(&types,ty)!=2{return false;}
     let first:u64=member_at(&types,ty,0);let second:u64=member_at(&types,ty,1);
-    return member_type(&types,first)==owner&&member_type(&types,second)==1;
+    return member_type(&types,first)==owner&&member_type(&types,second)==value;
 }
 fn check_typed_hosts(s:&Input,types:&Block,t:&mut Block)->SignatureResult{
     let mut open:u64=missing();let mut close:u64=missing();let mut i:u64=0;
     let mut roles:u64=0;let mut count:u64=0;let mut layouts:u64=0;
+    let mut owner_new:u64=missing();let mut owner_settle:u64=missing();
     while i<record_count(&t){
         if record_field(&t,i,0)==1{
             let prim:u64=record_field(&t,i,10);let a:u64=record_field(&t,i,3);let b:u64=record_field(&t,i,4);
             if (record_field(&t,i,6)&2)!=0{return bad(6,a,b);}
             if prim!=0{
-                if prim<75||prim>84{return bad(5,a,b);}
+                if prim<75||prim>89{return bad(5,a,b);}
                 if prim==75{if open!=missing(){return bad(5,a,b);}open=i;}
                 if prim==78{if close!=missing(){return bad(5,a,b);}close=i;}
+                if prim==85{if owner_new!=missing(){return bad(5,a,b);}owner_new=i;}
+                if prim==86{if owner_settle!=missing(){return bad(5,a,b);}owner_settle=i;}
                 let physical:u64=typed_physical_role(prim);let bit:u64=1<<(physical-75);let mut idx:u64=count;
                 if (roles&bit)==0{roles=roles|bit;count=count+1;}
                 else{
@@ -1143,14 +1157,26 @@ fn check_typed_hosts(s:&Input,types:&Block,t:&mut Block)->SignatureResult{
     if record_field(&t,close,7)!=1||!param(&t,close,0,memory,0)||type_kind(&types,closing)!=4||member_count(&types,closing)!=2||!type_noncopy(&types,closing){return bad(6,0,0);}
     let closed:u64=member_at(&types,closing,0);let busy:u64=member_at(&types,closing,1);
     if !member_word(&s,&types,closed,"Closed")||member_has_payload(&types,closed)||!member_word(&s,&types,busy,"Busy")||!member_has_payload(&types,busy)||member_type(&types,busy)!=memory{return bad(6,0,0);}
+    // Owner authority is exactly the checked private owner_new/settle
+    // declaration identity and its real nominal payload, not a spelling.
+    let mut owner:u64=0;
+    if owner_new!=missing()||owner_settle!=missing(){
+        if owner_new==missing()||owner_settle==missing(){return bad(5,0,0);}
+        let result:u64=record_field(&t,owner_new,5);
+        if record_field(&t,owner_new,7)!=1||!param(&t,owner_new,0,1,0)||type_kind(&types,result)!=4||!type_noncopy(&types,result)||member_count(&types,result)!=2||type_lanes(&types,result)!=2{return bad(6,0,0);}
+        let good:u64=member_at(&types,result,0);let err:u64=member_at(&types,result,1);
+        owner=member_type(&types,good);
+        if !member_word(&s,&types,good,"Ok")||!member_has_payload(&types,good)||!member_word(&s,&types,err,"Err")||!member_has_payload(&types,err)||member_type(&types,err)!=1||type_kind(&types,owner)!=2||!type_noncopy(&types,owner)||type_lanes(&types,owner)!=1||owner==memory||record_field(&t,owner_settle,7)!=1||!param(&t,owner_settle,0,owner,0)||record_field(&t,owner_settle,5)!=1{return bad(6,0,0);}
+    }
     // First actual reserve declaration demand order defines the ordinal,
     // independent of physical shape and release call discovery order.
+    let mut owner_layout:bool=false;
     i=0;while i<record_count(&t){
         if record_field(&t,i,0)==1&&record_field(&t,i,10)==76{
             let a:u64=record_field(&t,i,3);let b:u64=record_field(&t,i,4);
             let env:u64=instance_environment(&t,i);let ty:u64=layout_argument(&types,env,0);
             let rt:u64=record_field(&t,i,5);let first:u64=member_at(&types,rt,0);
-            if !typed_layout_valid(&types,ty)||record_field(&t,i,7)!=1||!param(&t,i,0,memory,0)||!is_tuple(&types,rt)||member_count(&types,rt)!=2||member_type(&types,first)!=memory{return bad(6,a,b);}
+            if !typed_layout_valid(&types,ty,owner)||record_field(&t,i,7)!=1||!param(&t,i,0,memory,0)||!is_tuple(&types,rt)||member_count(&types,rt)!=2||member_type(&types,first)!=memory{return bad(6,a,b);}
             let second:u64=member_at(&types,rt,1);let res:u64=member_type(&types,second);
             if type_kind(&types,res)!=4||!type_noncopy(&types,res)||member_count(&types,res)!=2||layout_argument(&types,res,0)!=ty{return bad(6,a,b);}
             let good:u64=member_at(&types,res,0);let err:u64=member_at(&types,res,1);let slot:u64=member_type(&types,good);
@@ -1158,12 +1184,17 @@ fn check_typed_hosts(s:&Input,types:&Block,t:&mut Block)->SignatureResult{
             let mut j:u64=0;while j<i{
                 if record_field(&t,j,0)==1&&record_field(&t,j,10)==76&&record_field(&t,j,8)==ty{return bad(6,a,b);}j=j+1;
             }
+            if type_noncopy(&types,ty){owner_layout=true;}
             if !change(&mut t,i,8,ty)||!change(&mut t,i,9,layouts){return bad(7,a,b);}layouts=layouts+1;
         }i=i+1;
     }
+    // Merely supplying the owner-test module to a Copy-only program
+    // must not add raw owner imports. This bounded owner mode requires
+    // an actual owner-bearing reserved layout.
+    if owner!=0&&!owner_layout{return bad(6,0,0);}
     i=0;while i<record_count(&t){
         let prim:u64=record_field(&t,i,10);
-        if record_field(&t,i,0)==1&&(prim==77||(prim>=79&&prim<=84)){
+        if record_field(&t,i,0)==1&&(prim==77||(prim>=79&&prim<=84)||prim>=87){
             let a:u64=record_field(&t,i,3);let b:u64=record_field(&t,i,4);
             let ty:u64=layout_argument(&types,instance_environment(&t,i),0);let mut reserve:u64=missing();let mut j:u64=0;
             while j<record_count(&t){
@@ -1175,11 +1206,12 @@ fn check_typed_hosts(s:&Input,types:&Block,t:&mut Block)->SignatureResult{
             let result:u64=record_field(&t,i,5);
             if prim==77{
                 if record_field(&t,i,7)!=2||!param(&t,i,0,memory,0)||!param(&t,i,1,slot,0)||result!=memory{return bad(6,a,b);}
-            }else if prim==79||prim==80{
+            }else if prim==79||prim==80||prim==87||prim==89{
                 if !param(&t,i,0,slot,0)||!param(&t,i,1,ty,3){return bad(6,a,b);}
-                if prim==79{
-                    if record_field(&t,i,7)!=3||!param(&t,i,2,1,0)||result!=slot{return bad(6,a,b);}
-                }else if record_field(&t,i,7)!=2||!typed_owner_word_pair(&types,result,slot){return bad(6,a,b);}
+                let mut value:u64=1;if prim>=87{if owner==0{return bad(6,a,b);}value=owner;}
+                if prim==79||prim==87{
+                    if record_field(&t,i,7)!=3||!param(&t,i,2,value,0)||result!=slot{return bad(6,a,b);}
+                }else if record_field(&t,i,7)!=2||!typed_owner_word_pair(&types,result,slot,value){return bad(6,a,b);}
             }else{
                 // Exact trusted header resolves an actual Outstate<T>
                 // distinct from InitSlot<T>. Even a read with no
@@ -1196,7 +1228,8 @@ fn check_typed_hosts(s:&Input,types:&Block,t:&mut Block)->SignatureResult{
                 }else if prim==84{
                     if record_field(&t,i,7)!=2||!param(&t,i,0,memory,0)||!param(&t,i,1,out,0)||result!=memory{return bad(6,a,b);}
                 }else{
-                    if record_field(&t,i,7)!=2||!param(&t,i,0,out,0)||!param(&t,i,1,ty,3)||!typed_owner_word_pair(&types,result,out){return bad(6,a,b);}
+                    let mut value:u64=1;if prim==88{if owner==0{return bad(6,a,b);}value=owner;}
+                    if record_field(&t,i,7)!=2||!param(&t,i,0,out,0)||!param(&t,i,1,ty,3)||!typed_owner_word_pair(&types,result,out,value){return bad(6,a,b);}
                 }
             }
             let ordinal:u64=record_field(&t,reserve,9);if !change(&mut t,i,8,ty)||!change(&mut t,i,9,ordinal){return bad(7,a,b);}
@@ -1304,7 +1337,11 @@ pub fn classify_task_layout(types:&mut Block,t:&Block)->SignatureResult{
                     let good:u64=member_at(&types,res,0);let slot:u64=member_type(&types,good);
                     if !mark_task_root(&mut types,slot){return bad(6,0,0);}
                 }
-                if prim>=81&&prim<=84{
+                if prim==85{
+                    let result:u64=record_field(&t,id,5);let good:u64=member_at(&types,result,0);
+                    let owner:u64=member_type(&types,good);if !mark_task_root(&mut types,owner){return bad(6,0,0);}
+                }
+                if (prim>=81&&prim<=84)||prim==88{
                     let mut out:u64=record_field(&t,id,5);
                     if prim!=81{
                         let mut ordinal:u64=0;if prim==84{ordinal=1;}
@@ -1387,7 +1424,10 @@ fn discover_instances(s:&Input,symbols:&Block,types:&mut Block,t:&mut Block,scan
                                 let mut typed_host:bool=false;
                                 if sym!=missing()&&symbol_field(&symbols,sym,6)==63{
                                     let module:u64=symbol_field(&symbols,sym,1);
-                                    typed_host=request_target(&s,&symbols)==4&&symbol_field(&symbols,module,7)==1;
+                                    match declared_callable(&s,&symbols,sym){
+                                        Parsed::Ok(h)=>{typed_host=typed_host_allowed(request_target(&s,&symbols),symbol_field(&symbols,module,7),host_id(&s,h));},
+                                        Parsed::Err(e)=>{return bad(1,e.start,e.end);},
+                                    }
                                 }
                                 if sym!=missing()&&(symbol_field(&symbols,sym,7)&8)!=0&&(symbol_field(&symbols,sym,6)==60||typed_host){
                                     let st:u64=symbol_field(&symbols,sym,4);let en:u64=symbol_field(&symbols,sym,5);
@@ -1676,8 +1716,8 @@ pub fn collect_initial(s:&Input,symbols:&Block,types:&mut Block,t:&mut Block)->S
                     Parsed::Ok(n)=>{
                         if n.kind==63{
                             let role:u64=host_id(&s,n);
-                            if role>=75&&(request_target(&s,&symbols)!=4||symbol_field(&symbols,owner,7)!=1){return bad(4,n.start,n.name_end);}
-                            if request_target(&s,&symbols)==4&&symbol_field(&symbols,owner,7)!=1{return bad(4,n.start,n.name_end);}
+                            let target:u64=request_target(&s,&symbols);
+                            if (role>=75||target==4||target==5)&&!typed_host_allowed(target,symbol_field(&symbols,owner,7),role){return bad(4,n.start,n.name_end);}
                         }
                         let mut impl_params:SyntaxNode=empty();
                         if associated{match method_impl_parameters(&s,&symbols,i){Parsed::Ok(p)=>{impl_params=p;},Parsed::Err(e)=>{return bad(2,e.start,e.end);},}}

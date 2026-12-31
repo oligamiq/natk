@@ -21,7 +21,8 @@ Debug targets are rejected by the compiler (status108), never substituted.
 This is not Natk source syntax and is not an inferred capability.
 Private admission-test transport --private-typed-test copy|owner selects
 @typed-copy/@typed-owner (or -dbg). These are requests, never runtime authority;
-Copy mode supports bounded reserve/release; owner mode remains admission-only.
+Both private modes support bounded typed-storage phases; owner mode requires
+an actual authorized TestOp-bearing layout.
 CRLF/source bytes are preserved.
 
 A nonzero compiler status encodes code in low 10 bits, source start in the

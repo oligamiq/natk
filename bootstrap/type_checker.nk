@@ -604,12 +604,15 @@ pub fn reference_row(s:&Input,locals:&Block,n:ExprNode,expect:u64,mode:u64)->u64
 // owner, using normal declaration scope and member privacy.
 pub fn typed_selector(s:&Input,layout:&Block,sigs:&Block,owner:u64,f:u64,n:ExprNode)->CheckResult{
     let prim:u64=signature_field(&sigs,f,10);
-    if (prim!=79&&prim!=80&&prim!=82&&prim!=83)||n.kind!=29{return bad(5,n.start,n.end);}
+    if (prim!=79&&prim!=80&&prim!=82&&prim!=83&&prim!=87&&prim!=88&&prim!=89)||n.kind!=29{return bad(5,n.start,n.end);}
     let p:u64=parameter_at(&sigs,f,1);let ty:u64=signature_field(&sigs,f,8);
     if signature_field(&sigs,p,6)!=3||signature_field(&sigs,p,5)!=ty{return bad(5,n.start,n.end);}
     let field:ResolvedProductField=resolve_product_field(&s,&layout,ty,n.right_start,n.right_end,scope(&sigs,owner));
     if field.code!=0{return bad(field.code,n.right_start,n.right_end);}
-    if field.value!=1{return bad(5,n.right_start,n.right_end);}
+    let mut expected:u64=1;
+    if prim==87{let p:u64=parameter_at(&sigs,f,2);expected=signature_field(&sigs,p,5);}
+    if prim==88||prim==89{let rt:u64=signature_field(&sigs,f,5);let value:u64=member_at(&layout,rt,1);expected=member_type(&layout,value);}
+    if field.value!=expected{return bad(5,n.right_start,n.right_end);}
     let ordinal:u64=member_ordinal(&layout,field.member);
     if ordinal>=16{return bad(5,n.right_start,n.right_end);}
     return good(ordinal);

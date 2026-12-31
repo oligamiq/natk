@@ -91,7 +91,7 @@ def main() -> None:
         result=actual(args.command,bundle(marker,fake.encode(),[BASE]))
         assert result.returncode!=0 and not result.stdout and int(result.stderr.strip())&1023==154
         print(f"untrusted typed read {marker}: status=154 published=0")
-    for marker,modules,expected in (("",[BASE],114),("@typed-owner",[BASE,OWNER],108)):
+    for marker,modules,expected in (("",[BASE],114),("@typed-owner",[BASE,OWNER],156)):
         result=actual(args.command,bundle(marker,simple.encode(),modules))
         assert result.returncode!=0 and not result.stdout and int(result.stderr.strip())&1023==expected
         print(f"unauthorized mode {marker!r}: status={expected} published=0")

@@ -66,6 +66,7 @@ use bootstrap::signatures::typed_import_count;
 use bootstrap::signatures::typed_physical_role;
 use bootstrap::layout::member_offset;
 use bootstrap::layout::member_at;
+use bootstrap::layout::member_type;
 use bootstrap::layout::member_count;
 use bootstrap::layout::type_declaration_symbol;
 use bootstrap::signatures::find_callable;
@@ -1121,15 +1122,13 @@ pub fn prepare_bundle_initial(s:&Input,symbols:&mut Block,layout:&mut Block,sigs
     if length(&symbols)!=0||length(&layout)!=0||length(&sigs)!=0{return initial_bad(100);}
     let r:Resolution=build(&s,&mut symbols);
     if r.code!=0{return initial_bad(pack_status(110+r.code,r.start,r.end));}
-    // Owner-bearing typed storage remains admission-only until its own
-    // exact checked lowering. Copy reserve/release has a private route.
+    // Both typed modes are private requests, never host authorization.
     let target:u64=request_target(&s,&symbols);
-    if target==5{return initial_bad(108);}
     let l:LayoutResult=collect_resolved_layouts(&s,&symbols,&mut layout);
     if l.code!=0{return initial_bad(pack_status(130+l.code,l.start,l.end));}
     let sig:SignatureResult=collect_initial(&s,&symbols,&mut layout,&mut sigs);
     if sig.code!=0{return initial_bad(pack_status(150+sig.code,sig.start,sig.end));}
-    if target==4{
+    if target==4||target==5{
         let mut reserved:bool=false;let mut i:u64=0;
         while i<record_count(&sigs){if record_field(&sigs,i,0)==1&&record_field(&sigs,i,10)==76{reserved=true;}i=i+1;}
         if !reserved{return initial_bad(108);}
@@ -1140,7 +1139,7 @@ pub fn finish_prepare_bundle(s:&Input,symbols:&Block,layout:&mut Block,sigs:&mut
     let sig:SignatureResult=seal(&s,&symbols,&mut layout,&mut sigs,main);
     if sig.code!=0{return preparation(pack_status(150+sig.code,sig.start,sig.end),0);}
     let target:u64=request_target(&s,&symbols);
-    if target==4{
+    if target==4||target==5{
         if !typed_group(&sigs){return preparation(108,0);}
     }else if target>3||(target!=0&&!io_group(&sigs))||(!request_optimize(&s,&symbols)&&!debug_output_supported(&s,&symbols,&sigs,target)){return preparation(108,0);}
     let tasks:SignatureResult=classify_task_layout(&mut layout,&sigs);
@@ -1161,7 +1160,7 @@ pub fn finish_prepare_bundle(s:&Input,symbols:&Block,layout:&mut Block,sigs:&mut
     let evidence:StatementEvidence=statement_evidence(&s,&symbols,&sigs);
     let combined:CheckResult=combined_warning_catalog(warnings,evidence);
     if combined.code!=0{return preparation(pack_status(107,combined.start,combined.end),0);}
-    if target==4&&(combined.value!=0||evidence.proof_words!=0||evidence.trace_words!=0){return preparation(107,0);}
+    if (target==4||target==5)&&(combined.value!=0||evidence.proof_words!=0||evidence.trace_words!=0){return preparation(107,0);}
     return Prepared{code:0,body_span:max_span,proof_words:evidence.proof_words+evidence.trace_words,diagnostic_words:combined.value};
 }
 fn clear_scratch(b:&mut Block)->bool{
@@ -1419,7 +1418,7 @@ fn typed_import_row(sigs:&Block,index:u64)->u64{
 }
 fn typed_import_type(out:&mut Block,prim:u64)->bool{
     let mut inputs:u64=1;let mut results:u64=1;
-    if prim==76{inputs=2;results=3;}else if prim==77{inputs=2;}else if prim==78{results=2;}else if prim==79{inputs=4;}else if prim==80||prim==83{inputs=3;results=2;}else if prim==82{inputs=3;}else if prim!=75&&prim!=81{return false;}
+    if prim==76{inputs=2;results=3;}else if prim==77{inputs=2;}else if prim==78{results=2;}else if prim==79||prim==87{inputs=4;}else if prim==80||prim==83||prim==88||prim==89{inputs=3;results=2;}else if prim==82{inputs=3;}else if prim==85{results=2;}else if prim!=75&&prim!=81&&prim!=86{return false;}
     if !byte(&mut out,96)||!uleb(&mut out,inputs){return false;}
     let mut i:u64=0;while i<inputs{if !byte(&mut out,126){return false;}i=i+1;}
     if !uleb(&mut out,results){return false;}
@@ -1427,6 +1426,10 @@ fn typed_import_type(out:&mut Block,prim:u64)->bool{
     return true;
 }
 fn typed_import_name(out:&mut Block,prim:u64)->bool{
+    if prim==85||prim==86{
+        if !emit_name_parts(&mut out,"natk.typed_stora","ge.test_owner.v1"){return false;}
+        if prim==85{return emit_name(&mut out,"owner_new");}return emit_name(&mut out,"owner_settle");
+    }
     if !emit_name_parts(&mut out,"natk.typed_","storage.v1"){return false;}
     if prim==75{return emit_name(&mut out,"domain_open");}
     if prim==76{return emit_name(&mut out,"reserve");}
@@ -1437,11 +1440,14 @@ fn typed_import_name(out:&mut Block,prim:u64)->bool{
     if prim==81{return emit_name(&mut out,"commit");}
     if prim==82{return emit_name(&mut out,"read_word");}
     if prim==83{return emit_name(&mut out,"take_word");}
+    if prim==87{return emit_name(&mut out,"init_owner");}
+    if prim==88{return emit_name(&mut out,"take_owner");}
+    if prim==89{return emit_name(&mut out,"rollback_owner");}
     return false;
 }
 fn typed_header(s:&Input,layout:&Block,sigs:&Block,out:&mut Block)->bool{
     let imports:u64=typed_import_count(&sigs);let defined:u64=callable_count(&sigs)-host_count(&sigs);let main:u64=main_index(&s,&sigs);
-    if imports<4||imports>9||defined==0||main<imports||main>=imports+defined||!magic(&mut out){return false;}
+    if imports<4||imports>14||defined==0||main<imports||main>=imports+defined||!magic(&mut out){return false;}
     let ts:u64=begin_section(&mut out,1);if ts==missing()||!uleb(&mut out,imports+defined){return false;}
     let mut i:u64=0;while i<imports{
         let row:u64=typed_import_row(&sigs,i);if row==missing()||!typed_import_type(&mut out,typed_physical_role(record_field(&sigs,row,10))){return false;}i=i+1;
@@ -1465,8 +1471,9 @@ fn typed_header(s:&Input,layout:&Block,sigs:&Block,out:&mut Block)->bool{
     return ex!=missing()&&uleb(&mut out,1)&&emit_name(&mut out,"_start")&&byte(&mut out,0)&&uleb(&mut out,main)&&end_section(&mut out,ex);
 }
 // Descriptor is untrusted output for independently supplied host authorization.
-// Bounded C2 layouts are named, non-generic products of u64 fields. Their
-// actual declaration scope and spelling, width, alignment and field offsets
+// Bounded layouts are named non-generic products of u64 and, only
+// under the exact owner-test mode, the checked TestOp identity.
+// Actual declaration scope/spelling, width/alignment and field offsets
 // distinguish same-shaped nominal declarations and prove the operand order.
 fn typed_span_name(s:&Input,out:&mut Block,a:u64,b:u64)->bool{
     if b<a||b>input_length(&s)||!uleb(&mut out,b-a){return false;}
@@ -1475,8 +1482,12 @@ fn typed_span_name(s:&Input,out:&mut Block,a:u64,b:u64)->bool{
 fn typed_descriptor(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,out:&mut Block)->bool{
     let section:u64=begin_section(&mut out,0);
     if section==missing()||!emit_name_parts(&mut out,"natk.typed.","layout.v1"){return false;}
-    let mut count:u64=0;let mut i:u64=0;while i<record_count(&sigs){
-        if record_field(&sigs,i,0)==1&&record_field(&sigs,i,10)==76{count=count+1;}i=i+1;
+    let mut count:u64=0;let mut i:u64=0;let mut owner:u64=0;while i<record_count(&sigs){
+        if record_field(&sigs,i,0)==1{
+            let prim:u64=record_field(&sigs,i,10);
+            if prim==76{count=count+1;}
+            if prim==85{let result:u64=record_field(&sigs,i,5);let good:u64=member_at(&layout,result,0);owner=member_type(&layout,good);}
+        }i=i+1;
     }
     if count==0||!uleb(&mut out,count){return false;}
     i=0;let mut ordinal:u64=0;
@@ -1490,13 +1501,15 @@ fn typed_descriptor(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,out:&mut B
             if !typed_span_name(&s,&mut out,symbol_field(&symbols,symbol,2),symbol_field(&symbols,symbol,3))||!uleb(&mut out,n)||!uleb(&mut out,1)||!uleb(&mut out,n){return false;}
             let mut j:u64=0;while j<n{
                 let field:u64=member_at(&layout,ty,j);
-                if !uleb(&mut out,member_offset(&layout,field))||!uleb(&mut out,1)||!uleb(&mut out,0){return false;}j=j+1;
+                let ty:u64=member_type(&layout,field);let mut role:u64=0;
+                if ty!=1{if owner==0||ty!=owner{return false;}role=1;}
+                if !uleb(&mut out,member_offset(&layout,field))||!uleb(&mut out,1)||!uleb(&mut out,role){return false;}j=j+1;
             }ordinal=ordinal+1;
         }i=i+1;
     }
     return ordinal==count&&end_section(&mut out,section);
 }
-fn emit_typed_copy(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,optimize:bool)->u64{
+fn emit_typed_private(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,optimize:bool)->u64{
     // Independently verify all source bodies before any typed artifact
     // bytes are emitted. The real Body traversal uses cleared scratch.
     let mut proof_owner:u64=0;
@@ -1524,9 +1537,9 @@ fn compile_prepared_inner(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,loca
     if length(&symbols)==0||length(&sigs)==0||length(&locals)!=0||length(&states)!=0||length(&decls)!=0||length(&code)!=0||length(&out)!=0{return compiled(100,false);}
     let target:u64=request_target(&s,&symbols);
     let optimize:bool=request_optimize(&s,&symbols);
-    if target==4{
+    if target==4||target==5{
         if !typed_group(&sigs){return compiled(108,false);}
-        return compiled(emit_typed_copy(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,optimize),false);
+        return compiled(emit_typed_private(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,optimize),false);
     }
     if target>3||(!optimize&&!debug_output_supported(&s,&symbols,&sigs,target)){return compiled(108,false);}
     if io_group(&sigs){

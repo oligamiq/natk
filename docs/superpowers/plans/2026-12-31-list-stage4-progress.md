@@ -1069,3 +1069,101 @@ A fixture-only trailing-space cleanup was independently retested,
 PID2530965 exit0: all 24 actual regenerated Native Wasm files
 byte-identical to final receipts, all source negative gates, and
 separate exact raw Native/Rust parity 1/1.
+
+### Stage4A3c4: Native owner-bearing field operations (private test slice)
+
+Exact @typed-owner/@typed-owner-dbg remains a request, **not authority**.
+The existing actual resolver requires both exact complete embedded
+module bytes and paths. New validated logical roles85/86 are only
+module2 owner_new/owner_settle, 87/88/89 exact module2 init/take/rollback
+owner field; base roles75–84 only module1 in either private mode.
+Unknown ordinary or untrusted hosts reject even if unused.
+The owner root is derived from actual nominal OwnerResult::Ok payload
+of the checked acquisition role and exact settlement argument, not from
+the user-spelled name TestOp. Validate resource, nonCopy, one lane and
+error u64 shape; mark that concrete resource as MustSettle and propagate.
+Only bounded non-generic named products with 1–16 exact u64 or that actual
+one-lane owner type are admitted; structural nonCopy must agree with
+owner-bearing fields. Mode5 additionally requires an actual owner-bearing
+reserved layout: merely supplying the owner module with Copy-only root
+must fail, not add owner imports. This is a deliberately narrower private
+slice, not general owner storage, representation polymorphism or arbitrary
+resource registration.
+
+Existing erased selector mode3 uses actual product field identity/privacy,
+and exact expected value type from the sealed host signature (TestOp
+parameter/result lane for roles87–89; u64 for roles79/80/82/83).
+No read_owner primitive; Copy read/take of owner field rejects. Source
+mask proof retains the same acquired slot/layout and Init/Live/Residual
+rules for owner init/take/rollback; the owner argument or returned owner
+is an ordinary Plain fact in this *slot-specific* verifier, while actual
+Body's existing nonCopy/MustSettle path must consume it exactly once.
+A source wrapper or arbitrary AST proof cannot bypass physical phase
+state. No additional ownership syntax. Owner inputs/outputs use actual
+ParkedOp host tokens, no numeric stand-in. Exact raw separate
+natk.typed_storage.test_owner.v1 only owner_new/owner_settle; base raw
+init_owner/take_owner/rollback_owner as versioned existing typed storage
+ABI. Exact release import dedup remains. Descriptor field role1 derives
+from exact checked owner type and physical offset, but the test host grants
+its independent layout/role/capacity policy, never trusts descriptor as
+permission. Ordinary loader continues rejecting these artifacts.
+
+TDD actual prior C3B stock PID2536675: both owner profiles RED108, no
+publication. Candidate v1/v2 source builds rejected known long str16
+fragment / nested same-reference operand at actual decoded span; replaced
+with bounded exact fragments and named temporaries. Candidate-v3 actual
+Native compilation PID2544210, both profile 1997-byte artifacts. Source
+corpus PID2544419 6 positive artifacts, 17 x2 actual negative cases reject
+with exact statuses (301 moved, 212 MustSettle missing, 205 kind/selector,
+217 mask/phase, 218 live escape, 156 fake concrete role, 154 forged host),
+ordinary/copy/missing owner/WASI admission114. Candidate actual independent
+raw host/Rust parity PID2547310 exit0: success 1122, 2 alloc/release, 2
+commits, 4 field takes, 2 owner writes/takes and 2 workers started/resumed/
+settled; second refusal/retry 1122 with 1 reserve refusal, 1 commit,
+2 rollback takes and 2 field takes, 2 actual settled workers. Capacity1
+early refusal 20011, one real worker settled, zero slots/writes. Initial
+budget1 reserve refusal 1122, both workers settled, zero slots/writes.
+Both Debug/Release, all no live capabilities/reserved words. Independently
+checked descriptor and actual physical layout/field operands, import
+signatures and separate owner module, wrong layout/absent owner authority
+reject. Rust compiled separately and executed, not substituted for Native.
+Source/receipts under
+`/mnt/xubuntu-extra/natk-list-stage4a3c4-native-owner-evidence/`.
+
+Observed candidate-v3 accepted Copy-only source with supplied owner module
+and extra raw imports; final guard now explicitly rejects it (targeted
+negative in C3B live and actual Native owner default regression). No stage
+completion or public ABI admission claimed until final fresh proof.
+
+Final frozen source Native stock3gen PID2549737 exit0 142.46s:
+29 modules, 1,358,407-byte bundle SHA256
+`fc7ac0cf9b6890c287f9beb3651de5597daed4cf31ad4ad5e02ee50cbe0cfba8`;
+three fresh 712,483-byte validated byte-identical compiler artifacts
+SHA256 `4741c519addeae70e916c4a8a6d4a4d1f8fdfcc0425b058df9209b1a9728a03f`,
+42.21/42.75/43.53s. Final actual stage3 source owner6, Live24,
+Init20, reserve8 profile artifacts validated, exact all source negative
+gates, admission control including ordinary scalar result42 and
+five actual Flavor suites (including the 341 case exhaustive runtime
+branch/input check) passed. Owner marker on Copy-only source with owner
+module now exact negative156, no publication. Frozen proof under
+`final/` beneath receipt path above.
+
+Final independent host execution and broad regression PID2934261
+exit0 535.40s: 4 focused tests execute 58 actual final stock Native
+profile artifacts (owner6, Live24, Init20, reserve8) and independently
+compiled Rust parity with host-authorized concrete layouts. All owner
+worker/settlement/refusal paths measured as above. Default Rust lib124,
+13 integration suites: 203 total passes, 0 failures, four explicit
+pre-existing external ignores. New actual Natk-written compiler
+owner-role/duplicate/moved/MustSettle and Copy-only-marker negative
+tests also run by default. Extra ordinary bundle and branch-fold
+regression, exact final Native source-read parity, analysis/formatter/
+LSP53 tests PID2952415 exit0 40.19s: another 56 Rust passes. Transport
+Python2 tests and exact embedded-contract generator --check passed.
+Total 263 scoped Rust checks plus 2 Python checks, no failures. Of the
+four external ignores, exact source_read rerun, three remain; not an
+entire workspace claim. All 58 artifacts' hashes and exact stock byte
+comparison revalidated. This completes bounded Stage4A private backend
+and Rust/Native source storage-phase witness only. Full public memory
+selection, general owner representation, selected user target list,
+region/member/Token and placement polymorphism still later gates.

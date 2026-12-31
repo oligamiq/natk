@@ -187,7 +187,7 @@ fn flow_call(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,stat
     let target:u64=direct_target(&s,&symbols,&sigs,&b,owner,n);
     let mut role:u64=0;let mut ordinal:u64=0;
     if target!=missing(){role=sig_field(&sigs,target,10);ordinal=sig_field(&sigs,target,9);}
-    if role!=0&&(role<75||role>84){return bad(20,n.start,n.end);}
+    if role!=0&&(role<75||role>89){return bad(20,n.start,n.end);}
     if role==0&&target==missing(){
         match expression(&s,n.left_start,1,n.left_end){
             Parse::Ok(head)=>{if head.kind!=3&&head.kind!=5&&head.kind!=23{return bad(20,head.start,head.end);}},
@@ -199,13 +199,13 @@ fn flow_call(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,stat
     while i<n.arity{
         match expression(&s,at,1,n.right_end){
             Parse::Ok(arg)=>{
-                if (role==79||role==80||role==82||role==83)&&i==1{
+                if (role==79||role==80||role==82||role==83||role>=87)&&i==1{
                     let selected:CheckResult=typed_selector(&s,&layout,&sigs,owner,target,arg);
                     if selected.code!=0{return selected;}bit=1<<selected.value;
                 }else{
                     let r:CheckResult=flow_expr(&s,&symbols,&layout,&sigs,&mut b,&mut states,&mut f,owner,arg,depth+1);
                     if r.code!=0{return r;}
-                    if ((role==77||role==84)&&i==1)||((role>=79&&role<=83)&&i==0){
+                    if ((role==77||role==84)&&i==1)||(((role>=79&&role<=83)||role>=87)&&i==0){
                         if i==0{first=r.value;}else{second=r.value;}
                     }else if r.value!=0{return bad(18,arg.start,arg.end);}
                 }
@@ -225,7 +225,7 @@ fn flow_call(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,stat
         if n.arity!=2||field(&f,second,0)!=3||field(&f,second,1)!=ordinal||field(&f,second,3)!=0||field(&f,second,4)!=required{return bad(17,n.start,n.end);}
         return okay(0);
     }
-    if role>=79&&role<=83{
+    if (role>=79&&role<=83)||role>=87{
         if field(&f,first,0)!=3||field(&f,first,1)!=ordinal{return bad(17,n.start,n.end);}
         let prior:u64=field(&f,first,3);let acquired:u64=field(&f,first,2);
         let phase:u64=field(&f,first,4);let mut next_phase:u64=phase;
@@ -236,11 +236,11 @@ fn flow_call(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,stat
             next_phase=2;
         }else{
             if bit==0{return bad(17,n.start,n.end);}
-            if role==79{
+            if role==79||role==87{
                 if n.arity!=3||phase!=1||(prior&bit)!=0{return bad(17,n.start,n.end);}mask=prior|bit;
             }else{
                 if n.arity!=2||(prior&bit)==0{return bad(17,n.start,n.end);}
-                if role==80{
+                if role==80||role==89{
                     if phase!=1{return bad(17,n.start,n.end);}mask=prior&~bit;
                 }else if role==82{
                     let ty:u64=sig_field(&sigs,target,8);let count:u64=member_count(&layout,ty);
@@ -253,7 +253,7 @@ fn flow_call(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,stat
             }
         }
         let slot:u64=make_fact(&mut f,3,ordinal,acquired,mask,next_phase);if slot==missing(){return bad(11,n.start,n.end);}
-        if role==79||role==81{return okay(slot);}
+        if role==79||role==81||role==87{return okay(slot);}
         let result:u64=pair(&mut f,slot,0);if result==missing(){return bad(11,n.start,n.end);}
         return okay(result);
     }

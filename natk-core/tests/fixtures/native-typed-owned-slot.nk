@@ -1,0 +1,76 @@
+use alloc::typed::Memory;
+use alloc::typed::ReserveResult;
+use alloc::typed::Closing;
+use alloc::typed::open;
+use alloc::typed::reserve;
+use alloc::typed::init_field;
+use alloc::typed::commit;
+use alloc::typed::take_field;
+use alloc::typed::rollback_field;
+use alloc::typed::release_empty;
+use alloc::typed::release_outstate;
+use alloc::typed::close;
+use alloc::typed::test_owner::TestOp;
+use alloc::typed::test_owner::OwnerResult;
+use alloc::typed::test_owner::owner_new;
+use alloc::typed::test_owner::owner_settle;
+use alloc::typed::test_owner::init_owner_field;
+use alloc::typed::test_owner::take_owner_field;
+use alloc::typed::test_owner::rollback_owner_field;
+struct Cell{task:TestOp,label:u64}
+fn finish(m:Memory)->u64 {match close(m){Closing::Closed=>{return 0;},Closing::Busy(m)=>{return finish(m);},}}
+fn main()->u64 {
+ let m0=open(4);
+ match owner_new(11){
+  OwnerResult::Err(e)=>{return finish(m0)+10000+e;},
+  OwnerResult::Ok(a)=>{
+   match owner_new(22){
+    OwnerResult::Err(e)=>{return finish(m0)+owner_settle(a)+20000+e;},
+    OwnerResult::Ok(b)=>{
+     let(m1,r)=reserve<Cell>(m0);
+     match r{
+      ReserveResult::Err(e)=>{return finish(m1)+owner_settle(a)*100+owner_settle(b);},
+      ReserveResult::Ok(s)=>{
+       let s1=init_owner_field<Cell>(s,.task,a);
+       let s2=init_field<Cell>(s1,.label,1);
+       let(m2,r2)=reserve<Cell>(m1);
+       match r2{
+        ReserveResult::Err(e)=>{
+         let(s3,owner)=rollback_owner_field<Cell>(s2,.task);
+         let(s4,label)=rollback_field<Cell>(s3,.label);
+         let m3=release_empty<Cell>(m2,s4);
+         let(m4,r3)=reserve<Cell>(m3);
+         match r3{
+          ReserveResult::Err(e)=>{return finish(m4)+owner_settle(owner)*100+owner_settle(b);},
+          ReserveResult::Ok(other)=>{
+           let p1=init_owner_field<Cell>(other,.task,b);
+           let p2=init_field<Cell>(p1,.label,2);
+           let out=commit<Cell>(p2);
+           let(o1,y)=take_owner_field<Cell>(out,.task);
+           let(o2,label2)=take_field<Cell>(o1,.label);
+           let m5=release_outstate<Cell>(m4,o2);
+           return finish(m5)+owner_settle(owner)*100+owner_settle(y);
+          },
+         }
+        },
+        ReserveResult::Ok(other)=>{
+         let p1=init_owner_field<Cell>(other,.task,b);
+         let p2=init_field<Cell>(p1,.label,2);
+         let out1=commit<Cell>(s2);
+         let out2=commit<Cell>(p2);
+         let(o1,x)=take_owner_field<Cell>(out1,.task);
+         let(o2,label1)=take_field<Cell>(o1,.label);
+         let(o3,y)=take_owner_field<Cell>(out2,.task);
+         let(o4,label2)=take_field<Cell>(o3,.label);
+         let m3=release_outstate<Cell>(m2,o2);
+         let m4=release_outstate<Cell>(m3,o4);
+         return finish(m4)+owner_settle(x)*100+owner_settle(y);
+        },
+       }
+      },
+     }
+    },
+   }
+  },
+ }
+}

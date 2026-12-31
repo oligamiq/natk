@@ -771,84 +771,7 @@ fn real_two_slots_mixed_commit_rollback_refusal_retry_and_repeat_read() {
     }
 }
 
-const OWNER_SLOT: &str = r#"
-use alloc::typed::Memory;
-use alloc::typed::ReserveResult;
-use alloc::typed::Closing;
-use alloc::typed::open;
-use alloc::typed::reserve;
-use alloc::typed::init_field;
-use alloc::typed::commit;
-use alloc::typed::take_field;
-use alloc::typed::rollback_field;
-use alloc::typed::release_empty;
-use alloc::typed::release_outstate;
-use alloc::typed::close;
-use alloc::typed::test_owner::TestOp;
-use alloc::typed::test_owner::OwnerResult;
-use alloc::typed::test_owner::owner_new;
-use alloc::typed::test_owner::owner_settle;
-use alloc::typed::test_owner::init_owner_field;
-use alloc::typed::test_owner::take_owner_field;
-use alloc::typed::test_owner::rollback_owner_field;
-struct Cell{task:TestOp,label:u64}
-fn finish(m:Memory)->u64 {match close(m){Closing::Closed=>{return 0;},Closing::Busy(m)=>{return finish(m);},}}
-fn main()->u64 {
- let m0=open(4);
- match owner_new(11){
-  OwnerResult::Err(e)=>{return finish(m0)+10000+e;},
-  OwnerResult::Ok(a)=>{
-   match owner_new(22){
-    OwnerResult::Err(e)=>{return finish(m0)+owner_settle(a)+20000+e;},
-    OwnerResult::Ok(b)=>{
-     let(m1,r)=reserve<Cell>(m0);
-     match r{
-      ReserveResult::Err(e)=>{return finish(m1)+owner_settle(a)*100+owner_settle(b);},
-      ReserveResult::Ok(s)=>{
-       let s1=init_owner_field<Cell>(s,.task,a);
-       let s2=init_field<Cell>(s1,.label,1);
-       let(m2,r2)=reserve<Cell>(m1);
-       match r2{
-        ReserveResult::Err(e)=>{
-         let(s3,owner)=rollback_owner_field<Cell>(s2,.task);
-         let(s4,label)=rollback_field<Cell>(s3,.label);
-         let m3=release_empty<Cell>(m2,s4);
-         let(m4,r3)=reserve<Cell>(m3);
-         match r3{
-          ReserveResult::Err(e)=>{return finish(m4)+owner_settle(owner)*100+owner_settle(b);},
-          ReserveResult::Ok(other)=>{
-           let p1=init_owner_field<Cell>(other,.task,b);
-           let p2=init_field<Cell>(p1,.label,2);
-           let out=commit<Cell>(p2);
-           let(o1,y)=take_owner_field<Cell>(out,.task);
-           let(o2,label2)=take_field<Cell>(o1,.label);
-           let m5=release_outstate<Cell>(m4,o2);
-           return finish(m5)+owner_settle(owner)*100+owner_settle(y);
-          },
-         }
-        },
-        ReserveResult::Ok(other)=>{
-         let p1=init_owner_field<Cell>(other,.task,b);
-         let p2=init_field<Cell>(p1,.label,2);
-         let out1=commit<Cell>(s2);
-         let out2=commit<Cell>(p2);
-         let(o1,x)=take_owner_field<Cell>(out1,.task);
-         let(o2,label1)=take_field<Cell>(o1,.label);
-         let(o3,y)=take_owner_field<Cell>(out2,.task);
-         let(o4,label2)=take_field<Cell>(o3,.label);
-         let m3=release_outstate<Cell>(m2,o2);
-         let m4=release_outstate<Cell>(m3,o4);
-         return finish(m4)+owner_settle(x)*100+owner_settle(y);
-        },
-       }
-      },
-     }
-    },
-   }
-  },
- }
-}
-"#;
+const OWNER_SLOT: &str = include_str!("../tests/fixtures/native-typed-owned-slot.nk");
 #[test]
 fn actual_owned_slot_resource_success_refusal_rollback_and_settlement() {
     for profile in [BuildProfile::Debug, BuildProfile::Release] {
@@ -2140,4 +2063,370 @@ fn actual_native_typed_live_rejects_incompatible_phases_and_old_owner_aliases() 
         "",
         154,
     );
+}
+
+// The layout below is a host-granted fixture contract, not a capability
+// inferred from the compiler's descriptor. Native output is executed
+// independently, and compared with separately compiled Rust source.
+#[test]
+fn actual_native_typed_owner_fields_settle_real_workers_and_preserve_refusal() {
+    use super::host_typed_storage::{FieldKind, FieldLayout};
+    use super::host_typed_storage_abi::{HostLayout, Report};
+    use super::typed_storage_source::{TypedStorageTestArtifact, compile_typed_storage_owner_test};
+    use wasmparser::{Parser, Payload};
+    let dir = std::env::var("NATK_NATIVE_TYPED_OWNER_EVIDENCE").ok();
+    let modules = [
+        crate::SourceModule {
+            path: "alloc::typed",
+            source: include_str!("../../library/alloc/typed.nk"),
+        },
+        crate::SourceModule {
+            path: "alloc::typed::test_owner",
+            source: include_str!("../../library/alloc/typed_test_owner.nk"),
+        },
+    ];
+    let grant = |words, workers| TestAuthority {
+        words,
+        capabilities: 128,
+        owner_capacity: workers,
+        layouts: vec![HostLayout {
+            size: 2,
+            alignment: 1,
+            fields: vec![
+                FieldLayout {
+                    offset: 0,
+                    width: 1,
+                    alignment: 1,
+                    kind: FieldKind::Owner(1),
+                },
+                FieldLayout {
+                    offset: 1,
+                    width: 1,
+                    alignment: 1,
+                    kind: FieldKind::CopyWords,
+                },
+            ],
+        }],
+    };
+    let descriptor = [
+        1, 0, 0, 4, b'C', b'e', b'l', b'l', 2, 1, 2, 0, 1, 1, 1, 1, 0,
+    ];
+    // value, alloc/release, refusal, writes, commits, takes, rollbacks,
+    // owner writes/takes, actual workers
+    let measured = |r: &Report| {
+        assert_eq!(r.storage.reserved_words, 0);
+        assert_eq!(r.live_capabilities, 0);
+        assert_eq!(r.drive.workers_started, r.drive.resumes);
+        assert_eq!(r.drive.workers_started, r.drive.settled);
+        [
+            r.value,
+            r.storage.allocations,
+            r.storage.releases,
+            r.storage.reserve_refusals,
+            r.storage.field_writes,
+            r.storage.commits,
+            r.storage.field_takes,
+            r.storage.rollback_takes,
+            r.storage.owner_writes,
+            r.storage.owner_takes,
+            r.drive.workers_started,
+        ]
+    };
+    for (words, workers, expected) in [
+        (4, 2, [1122, 2, 2, 0, 4, 2, 4, 0, 2, 2, 2]),
+        (2, 2, [1122, 2, 2, 1, 4, 1, 2, 2, 2, 2, 2]),
+        (4, 1, [20011, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+        (1, 2, [1122, 0, 0, 1, 0, 0, 0, 0, 0, 0, 2]),
+    ] {
+        let source = OWNER_SLOT.replace("open(4)", &format!("open({words})"));
+        for (profile, marker, build) in [
+            ("release", "@typed-owner", BuildProfile::Release),
+            ("debug", "@typed-owner-dbg", BuildProfile::Debug),
+        ] {
+            let wasm = if let Some(dir) = dir.as_ref() {
+                std::fs::read(
+                    std::path::Path::new(dir)
+                        .join(format!("native-owner-words{words}-{profile}.wasm")),
+                )
+                .unwrap()
+            } else {
+                let (status, output) = native_typed_publication(&source, &modules, marker);
+                assert_eq!(status, crate::Value::U64(0));
+                output.expect("actual Native owner-bearing program")
+            };
+            let mut actual_descriptor = None;
+            for section in Parser::new(0).parse_all(&wasm) {
+                if let Payload::CustomSection(s) = section.unwrap() {
+                    if s.name() == "natk.typed.layout.v1" {
+                        assert!(actual_descriptor.replace(s.data()).is_none());
+                    }
+                }
+            }
+            assert_eq!(actual_descriptor, Some(descriptor.as_slice()));
+            exact_owner_slot_imports(&TypedStorageTestArtifact {
+                wasm: wasm.clone(),
+                layouts: grant(words, Some(workers)).layouts,
+            });
+            assert!(execute_test(&wasm, 250_000, &grant(words, None)).is_err());
+            if words == 4 && workers == 2 {
+                let mut wrong_layout = grant(words, Some(workers));
+                wrong_layout.layouts[0].fields[0].kind = FieldKind::CopyWords;
+                assert!(execute_test(&wasm, 250_000, &wrong_layout).is_err());
+            }
+            exact_native_owner_field_operands(&wasm);
+            let native = execute_test(&wasm, 250_000, &grant(words, Some(workers))).unwrap();
+            assert_eq!(
+                measured(&native),
+                expected,
+                "Native {profile} {words} {workers}"
+            );
+            assert!(crate::load_bootstrap_artifact(wasm).is_err());
+            let rust = compile_typed_storage_owner_test(&source, build).unwrap();
+            let rust = execute_test(&rust.wasm, 250_000, &grant(words, Some(workers))).unwrap();
+            assert_eq!(
+                measured(&rust),
+                expected,
+                "Rust {profile} {words} {workers}"
+            );
+            println!(
+                "Native and Rust {profile} words={words} workers={workers}: {:?}; zero live capabilities/reserved words",
+                expected
+            );
+        }
+    }
+}
+
+// The physical selectors must come from the actual concrete field
+// identity and not the owner value or an untrusted runtime index.
+fn exact_native_owner_field_operands(wasm: &[u8]) {
+    use wasmparser::{Operator, Parser, Payload};
+    let mut imports = Vec::new();
+    let mut counts = std::collections::BTreeMap::<&str, usize>::new();
+    for p in Parser::new(0).parse_all(wasm) {
+        match p.unwrap() {
+            Payload::ImportSection(section) => {
+                for imp in section.into_imports() {
+                    imports.push(imp.unwrap().name);
+                }
+            }
+            Payload::CodeSectionEntry(body) => {
+                let mut history = Vec::new();
+                let mut ops = body.get_operators_reader().unwrap();
+                while !ops.eof() {
+                    let op = ops.read().unwrap();
+                    if let Operator::Call { function_index } = op {
+                        if let Some(name) = imports.get(function_index as usize).copied() {
+                            let selector = match name {
+                                "init_owner" => Some((3, 0)),
+                                "init_word" => Some((3, 1)),
+                                "take_owner" | "rollback_owner" => Some((2, 0)),
+                                "take_word" | "rollback_word" => Some((2, 1)),
+                                _ => None,
+                            };
+                            if let Some((back, field)) = selector {
+                                assert!(matches!(
+                                    history[history.len() - back],
+                                    Operator::I64Const { value: 0 }
+                                ));
+                                assert!(
+                                    matches!(history[history.len()-back+1],Operator::I64Const{value} if value==field)
+                                );
+                                *counts.entry(name).or_default() += 1;
+                            }
+                            if name == "reserve" {
+                                assert!(matches!(
+                                    history.last(),
+                                    Some(Operator::I64Const { value: 0 })
+                                ));
+                                *counts.entry(name).or_default() += 1;
+                            }
+                        }
+                    }
+                    history.push(op);
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        counts.into_iter().collect::<Vec<_>>(),
+        [
+            ("init_owner", 3),
+            ("init_word", 3),
+            ("reserve", 3),
+            ("rollback_owner", 1),
+            ("rollback_word", 1),
+            ("take_owner", 3),
+            ("take_word", 3)
+        ]
+    );
+}
+
+#[test]
+fn actual_native_typed_owner_rejects_wrong_role_moved_and_unsettled_values() {
+    let modules = [
+        crate::SourceModule {
+            path: "alloc::typed",
+            source: include_str!("../../library/alloc/typed.nk"),
+        },
+        crate::SourceModule {
+            path: "alloc::typed::test_owner",
+            source: include_str!("../../library/alloc/typed_test_owner.nk"),
+        },
+    ];
+    let s = OWNER_SLOT;
+    let cases = [
+        (
+            s.replace(
+                "let s1=init_owner_field<Cell>(s,.task,a);",
+                "let s1=init_owner_field<Cell>(s,.task,a);let replay=owner_settle(a);",
+            ),
+            301,
+        ),
+        (
+            s.replace(
+                "let s2=init_field<Cell>(s1,.label,1);",
+                "let s2=init_field<Cell>(s1,.label,1);let premature=release_empty<Cell>(m1,s2);",
+            ),
+            217,
+        ),
+        (
+            s.replace(
+                "let(o1,x)=take_owner_field<Cell>(out1,.task);",
+                "let(o1,x)=read_field<Cell>(out1,.task);",
+            )
+            .replace(
+                "use alloc::typed::commit;",
+                "use alloc::typed::commit;use alloc::typed::read_field;",
+            ),
+            205,
+        ),
+        (
+            s.replace(
+                "init_owner_field<Cell>(s,.task,a)",
+                "init_owner_field<Cell>(s,.label,a)",
+            ),
+            205,
+        ),
+        (
+            s.replace(
+                "let(o1,x)=take_owner_field<Cell>(out1,.task);",
+                "let(o1,x)=take_field<Cell>(out1,.task);",
+            ),
+            205,
+        ),
+        (
+            s.replace(
+                "let(o1,x)=take_owner_field<Cell>(out1,.task);",
+                "let(o1,x)=take_owner_field<Cell>(out1,.label);",
+            ),
+            205,
+        ),
+        (
+            s.replace(
+                "rollback_owner_field<Cell>(s2,.task)",
+                "rollback_owner_field<Cell>(s2,.label)",
+            ),
+            205,
+        ),
+        (
+            s.replace(
+                "owner_settle(x)*100+owner_settle(y)",
+                "owner_settle(x)*100+owner_settle(x)+owner_settle(y)",
+            ),
+            301,
+        ),
+        (
+            s.replace(
+                "owner_settle(x)*100+owner_settle(y)",
+                "11*100+owner_settle(y)",
+            ),
+            212,
+        ),
+        (
+            s.replace(
+                "owner_settle(owner)*100+owner_settle(y)",
+                "11*100+owner_settle(y)",
+            ),
+            212,
+        ),
+        (
+            s.replace(
+                "let s2=init_field<Cell>(s1,.label,1);",
+                "let s2=init_owner_field<Cell>(s1,.task,b);",
+            ),
+            217,
+        ),
+        (
+            s.replace(
+                "let out1=commit<Cell>(s2);",
+                "return 42;let out1=commit<Cell>(s2);",
+            ),
+            218,
+        ),
+        (
+            s.replace(
+                "init_owner_field<Cell>(s,.task,a)",
+                "init_owner_field<Cell>(s,0,a)",
+            ),
+            205,
+        ),
+        (
+            s.replace(
+                "use alloc::typed::test_owner::TestOp;",
+                "use alloc::typed::test_owner::TestOp as RealOp;resource TestOp;",
+            ),
+            156,
+        ),
+        (
+            s.replace("finish(m0)+owner_settle(a)+20000+e", "finish(m0)+20011+e"),
+            212,
+        ),
+        (
+            s.replace("let p2=init_field<Cell>(p1,.label,2);", "let p2=p1;"),
+            217,
+        ),
+        (
+            s.replace(
+                "fn main()",
+                "#[host(typed_test_owner_new)]extern fn forged(x:u64)->u64;fn main()",
+            ),
+            154,
+        ),
+    ];
+    for (source, expected) in cases {
+        assert_ne!(source, s);
+        for marker in ["@typed-owner", "@typed-owner-dbg"] {
+            let (status, output) = native_typed_publication(&source, &modules, marker);
+            let crate::Value::U64(status) = status else {
+                panic!("invalid Native status")
+            };
+            assert_eq!(status & 1023, expected, "{marker} {source}");
+            assert!(output.is_none(), "invalid owner artifact published");
+        }
+    }
+    for (marker, registry) in [
+        ("", &modules[..]),
+        ("@typed-copy", &modules[..]),
+        ("@typed-owner", &modules[..1]),
+        ("@wasi-p1", &modules[..]),
+    ] {
+        let (status, output) = native_typed_publication(s, registry, marker);
+        let crate::Value::U64(status) = status else {
+            panic!("invalid Native status")
+        };
+        assert_eq!(status & 1023, 114);
+        assert!(output.is_none());
+    }
+    let copy_only = include_str!("../tests/fixtures/native-typed-commit.nk");
+    let (status, output) = native_typed_publication(copy_only, &modules, "@typed-owner");
+    let crate::Value::U64(status) = status else {
+        panic!("invalid Native status")
+    };
+    assert_eq!(
+        status & 1023,
+        156,
+        "presence of owner module alone is not enough"
+    );
+    assert!(output.is_none());
 }
