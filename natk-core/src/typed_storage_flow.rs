@@ -42,6 +42,11 @@ enum Fact {
         domain: Option<usize>,
     },
     Tuple(Vec<Fact>),
+    // Exact named Copy product, local nonowning identity only.
+    Product {
+        ty: ScalarType,
+        fields: Vec<Fact>,
+    },
 }
 impl Fact {
     fn active(&self) -> bool {
@@ -54,7 +59,9 @@ impl Fact {
     fn contains_member(&self) -> bool {
         match self {
             Self::Member { .. } => true,
-            Self::Tuple(facts) => facts.iter().any(Self::contains_member),
+            Self::Tuple(facts) | Self::Product { fields: facts, .. } => {
+                facts.iter().any(Self::contains_member)
+            }
             _ => false,
         }
     }
@@ -84,7 +91,7 @@ impl Fact {
                 stale,
                 ..
             } if *d == domain && acquisition.is_none_or(|a| a == *acquired) => *stale = true,
-            Self::Tuple(facts) => {
+            Self::Tuple(facts) | Self::Product { fields: facts, .. } => {
                 for f in facts {
                     f.invalidate_members(domain, acquisition);
                 }
@@ -176,7 +183,7 @@ impl<'a, 'b> Check<'a, 'b> {
                     );
                 }
             }
-            Fact::Tuple(facts) => {
+            Fact::Tuple(facts) | Fact::Product { fields: facts, .. } => {
                 for f in facts {
                     self.check_member_use(f, span)?;
                 }
@@ -792,6 +799,61 @@ impl<'a, 'b> Check<'a, 'b> {
             }
         }
     }
+    // Check facts against real concrete member/product identities rather
+    // than a field spelling or a compatible machine-lane count.
+    fn member_fact_matches(&self, fact: &Fact, ty: ScalarType, depth: u8) -> bool {
+        if depth >= 32 {
+            return false;
+        }
+        match fact {
+            Fact::Member { layout, .. } => self.reservations[*layout].member == Some(ty),
+            Fact::Product { ty: actual, .. } => *actual == ty,
+            Fact::Tuple(facts) => {
+                let ScalarType::Product { id, .. } = ty else {
+                    return false;
+                };
+                let def = &self.enums[id as usize];
+                def.tuple_layout
+                    && !def.noncopy
+                    && facts.len() == def.product_types.len()
+                    && facts
+                        .iter()
+                        .zip(&def.product_types)
+                        .all(|(f, t)| self.member_fact_matches(f, *t, depth + 1))
+            }
+            Fact::Plain => {
+                let members: Vec<_> = self
+                    .enums
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(id, def)| {
+                        (def.generic_origin == Some("alloc::typed::test_member::MemberId")
+                            && def.fields.is_some())
+                        .then(|| ScalarType::Product {
+                            id: id as u32,
+                            fields: product_lane_count(def) as u8,
+                        })
+                    })
+                    .collect();
+                !contains_partial(ty, self.enums, &members, 0)
+            }
+            _ => false,
+        }
+    }
+    fn member_assignment_target(&self, target: &Spanned<Expr<'a>>) -> bool {
+        match &target.value {
+            Expr::Name(name) => self
+                .scopes
+                .iter()
+                .rev()
+                .find_map(|s| s.get(name))
+                .is_some_and(Fact::contains_member),
+            Expr::Member { value, .. } | Expr::Index { value, .. } | Expr::Group(value) => {
+                self.member_assignment_target(value)
+            }
+            _ => false,
+        }
+    }
     fn expr(&mut self, node: &Spanned<Expr<'a>>) -> CResult<Fact> {
         match &node.value {
             Expr::Name(n) => self.lookup(n, node.span),
@@ -799,9 +861,19 @@ impl<'a, 'b> Check<'a, 'b> {
                 Ok(Fact::Plain)
             }
             Expr::Group(e) => self.expr(e),
-            Expr::Tuple(items) => Ok(Fact::Tuple(
-                items.iter().map(|x| self.expr(x)).collect::<CResult<_>>()?,
-            )),
+            Expr::Tuple(items) => {
+                let facts = items
+                    .iter()
+                    .map(|x| self.expr(x))
+                    .collect::<CResult<Vec<_>>>()?;
+                if facts.iter().any(Fact::contains_member) && facts.iter().any(Fact::tracked) {
+                    return fail(
+                        node.span,
+                        "member tuple carrier must contain only local nonowning Copy values",
+                    );
+                }
+                Ok(Fact::Tuple(facts))
+            }
             Expr::Call { callee, arguments } => self.call(callee, arguments, node.span),
             Expr::Binary { op, lhs, rhs } => {
                 let x = self.expr(lhs)?;
@@ -826,6 +898,19 @@ impl<'a, 'b> Check<'a, 'b> {
                     return Ok(Fact::Plain);
                 }
                 let x = self.expr(value)?;
+                if let Fact::Product { ty, fields } = x {
+                    let body = Body::new(self.signatures, self.enums, None, self.module);
+                    let resolved =
+                        body.resolve_product_field(ty, name, "unknown member carrier field")?;
+                    return fields
+                        .get(resolved.ordinal as usize)
+                        .cloned()
+                        .ok_or_else(|| Diagnostic {
+                            phase: Phase::Type,
+                            span: name.span,
+                            message: "invalid member carrier field proof".into(),
+                        });
+                }
                 self.ordinary(x, value.span)?;
                 Ok(Fact::Plain)
             }
@@ -836,7 +921,58 @@ impl<'a, 'b> Check<'a, 'b> {
                 self.ordinary(x, index.span)?;
                 Ok(Fact::Plain)
             }
-            Expr::StructLiteral { fields, .. } | Expr::NamedVariant { fields, .. } => {
+            Expr::StructLiteral { name, fields } => {
+                let values = fields
+                    .iter()
+                    .map(|(_, v)| self.expr(v))
+                    .collect::<CResult<Vec<_>>>()?;
+                if !values.iter().any(Fact::contains_member) {
+                    for ((_, v), x) in fields.iter().zip(values) {
+                        self.ordinary(x, v.span)?;
+                    }
+                    return Ok(Fact::Plain);
+                }
+                if values.iter().any(Fact::tracked) {
+                    return fail(
+                        node.span,
+                        "member carrier must contain only local nonowning Copy values",
+                    );
+                }
+                let body = Body::new(self.signatures, self.enums, None, self.module);
+                let ty = body.product(name)?;
+                let ScalarType::Product { id, .. } = ty else {
+                    return fail(name.span, "member carrier requires concrete named product");
+                };
+                let def = &self.enums[id as usize];
+                if def.noncopy
+                    || def.tuple_layout
+                    || def.generic_origin.is_some()
+                    || def.product_types.len() != fields.len()
+                {
+                    return fail(
+                        node.span,
+                        "member carrier requires exact named Copy product",
+                    );
+                }
+                let mut facts = vec![None; fields.len()];
+                for ((field, v), fact) in fields.iter().zip(values) {
+                    let resolved =
+                        body.resolve_product_field(ty, field, "unknown member carrier field")?;
+                    if !self.member_fact_matches(&fact, resolved.value, 0)
+                        || facts[resolved.ordinal as usize].replace(fact).is_some()
+                    {
+                        return fail(
+                            v.span,
+                            "member carrier field must preserve exact concrete identity and type",
+                        );
+                    }
+                }
+                let Some(fields) = facts.into_iter().collect::<Option<Vec<_>>>() else {
+                    return fail(node.span, "member carrier requires every exact field");
+                };
+                Ok(Fact::Product { ty, fields })
+            }
+            Expr::NamedVariant { fields, .. } => {
                 for (_, v) in fields {
                     let x = self.expr(v)?;
                     self.ordinary(x, v.span)?;
@@ -897,16 +1033,55 @@ impl<'a, 'b> Check<'a, 'b> {
             Ok(true)
         }
     }
+    fn explicit_tuple(value: &Spanned<Expr<'a>>) -> bool {
+        match &value.value {
+            Expr::Tuple(_) => true,
+            Expr::Group(x) => Self::explicit_tuple(x),
+            _ => false,
+        }
+    }
+    fn check_member_tuple_initializer(
+        &self,
+        value: &Spanned<Expr<'a>>,
+        ty: Option<&Spanned<Type<'a>>>,
+        fact: &Fact,
+    ) -> CResult<()> {
+        // Only an actual user tuple expression is subject to this Copy
+        // carrier rule; the trusted mint's owner+ID return is distinct.
+        if Self::explicit_tuple(value) && fact.contains_member() {
+            let Some(ty) = ty else {
+                return fail(
+                    value.span,
+                    "member tuple carrier requires explicit concrete Copy tuple type",
+                );
+            };
+            let ty = scalar(ty, self.enums)?;
+            if !self.member_fact_matches(fact, ty, 0) {
+                return fail(
+                    value.span,
+                    "member tuple carrier requires explicit concrete Copy tuple type",
+                );
+            }
+        }
+        Ok(())
+    }
     fn stmt(&mut self, node: &Spanned<Statement<'a>>) -> CResult<bool> {
         match &node.value {
-            Statement::Let { name, value, .. } => {
+            Statement::Let {
+                name, value, ty, ..
+            } => {
                 let x = self.expr(value)?;
+                self.check_member_tuple_initializer(value, ty.as_ref(), &x)?;
                 self.bind(name, x)?;
             }
             Statement::LetTuple {
-                bindings, value, ..
+                bindings,
+                value,
+                ty,
+                ..
             } => {
                 let fact = self.expr(value)?;
+                self.check_member_tuple_initializer(value, ty.as_ref(), &fact)?;
                 let fields = match fact {
                     Fact::Tuple(fields) if fields.len() == bindings.len() => fields,
                     Fact::Plain => vec![Fact::Plain; bindings.len()],
@@ -917,6 +1092,12 @@ impl<'a, 'b> Check<'a, 'b> {
                 }
             }
             Statement::Assign { target, value } => {
+                if self.member_assignment_target(target) {
+                    return fail(
+                        target.span,
+                        "mutable member carrier assignment is outside this bounded lifetime proof",
+                    );
+                }
                 if let Expr::Member { value: owner, name } = &target.value {
                     if let Some(before) = self.placed_member(owner, name)? {
                         let rhs = self.expr(value)?;

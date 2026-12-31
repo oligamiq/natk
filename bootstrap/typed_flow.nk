@@ -4,7 +4,8 @@
 // Fact IDs 0 Plain, 1 Moved; >=2 refer to immutable records in an explicit
 // caller-owned Block. Kind2 Reserved, kind3 typed slot, kind4 tuple (only
 // active if a child is active), kind5 Domain, kind6 Closing, kind7 Member
-// identity (Copy, nonowning, valid only alongside exact Live slot). Header: kind,
+// identity (Copy, nonowning, valid only alongside exact Live slot),
+// kind8 exact named Copy product (field1 concrete type, field2 count). Header: kind,
 // layout/count, acquisition, initialized mask, phase, domain origin;
 // tuple children follow the header. Domain origin is a checked open-site
 // span + 1 in this invocation, or 0 unknown. Slot phases:
@@ -42,16 +43,22 @@ use bootstrap::semantic::CheckResult;
 use bootstrap::resolve::record_field as symbol_field;
 use bootstrap::resolve::lookup;
 use bootstrap::signatures::record_field as sig_field;
+use bootstrap::signatures::record_count as record_count_sigs;
 use bootstrap::signatures::parameter_at;
 use bootstrap::signatures::find_callable;
 use bootstrap::signatures::find_callsite;
 use bootstrap::signatures::placed_or_callable;
 use bootstrap::signatures::placement_row;
 use bootstrap::signatures::typed_reserve_row;
+use bootstrap::signatures::instance_parsed_type;
+use bootstrap::syntax::type_parse;
 use bootstrap::layout::type_noncopy;
 use bootstrap::layout::resolve_product_field;
 use bootstrap::layout::ResolvedProductField;
 use bootstrap::layout::type_kind;
+use bootstrap::layout::type_for_symbol;
+use bootstrap::layout::is_tuple;
+use bootstrap::layout::member_ordinal;
 use bootstrap::layout::type_declaration_symbol;
 use bootstrap::layout::member_count;
 use bootstrap::layout::member_at;
@@ -101,6 +108,19 @@ fn tuple_set(f:&mut Block,id:u64,i:u64,v:u64)->bool{
     if field(&f,id,0)!=4||i>=field(&f,id,1)||v==1||v==missing(){return false;}
     return change(&mut f,id-2+6+i,v);
 }
+fn product_fact(f:&mut Block,ty:u64,count:u64)->u64{
+    if count==0||count>16||ty==0{return missing();}
+    let id:u64=make_fact(&mut f,8,ty,count,0,0,0);
+    if id==missing(){return id;}
+    let mut i:u64=0;while i<count{if !put(&mut f,0){return missing();}i=i+1;}return id;
+}
+fn product_set(f:&mut Block,id:u64,i:u64,v:u64)->bool{
+    if field(&f,id,0)!=8||i>=field(&f,id,2)||v==1||v==missing(){return false;}
+    return change(&mut f,id-2+6+i,v);
+}
+fn aggregate_count(f:&Block,id:u64)->u64{
+    if field(&f,id,0)==8{return field(&f,id,2);}return field(&f,id,1);
+}
 fn pair(f:&mut Block,a:u64,b:u64)->u64{
     let id:u64=tuple_fact(&mut f,2);
     if id==missing()||!tuple_set(&mut f,id,0,a)||!tuple_set(&mut f,id,1,b){return missing();}
@@ -111,9 +131,11 @@ fn fact_equal(f:&Block,a:u64,b:u64,depth:u64)->bool{
     if depth>=32||a<2||b<2{return false;}
     let k:u64=field(&f,a,0);if k!=field(&f,b,0){return false;}
     let n:u64=field(&f,a,1);if n!=field(&f,b,1){return false;}
-    if k==4{
+    if k==4||k==8{
+        let count:u64=aggregate_count(&f,a);
+        if count!=aggregate_count(&f,b){return false;}
         let mut i:u64=0;
-        while i<n{
+        while i<count{
             let left:u64=field(&f,a,6+i);let right:u64=field(&f,b,6+i);
             if !fact_equal(&f,left,right,depth+1){return false;}i=i+1;
         }return true;
@@ -129,8 +151,8 @@ fn active_fact(f:&Block,id:u64,depth:u64)->bool{
     let k:u64=field(&f,id,0);
     if k==2||k==3{return true;}
     if k==5||k==6||k==7{return false;}
-    if k==4{
-        let n:u64=field(&f,id,1);if n==0||n>16{return true;}
+    if k==4||k==8{
+        let n:u64=aggregate_count(&f,id);if n==0||n>16{return true;}
         let mut i:u64=0;while i<n{
             let child:u64=field(&f,id,6+i);
             if active_fact(&f,child,depth+1){return true;}i=i+1;
@@ -142,7 +164,7 @@ fn contains_member(f:&Block,id:u64,depth:u64)->bool{
     if id<2{return false;}
     if id==missing()||depth>=32{return true;}
     let k:u64=field(&f,id,0);if k==7{return true;}
-    if k==4{let n:u64=field(&f,id,1);let mut i:u64=0;while i<n{
+    if k==4||k==8{let n:u64=aggregate_count(&f,id);let mut i:u64=0;while i<n{
         let child:u64=field(&f,id,6+i);if contains_member(&f,child,depth+1){return true;}i=i+1;
     }}return false;
 }
@@ -150,7 +172,7 @@ fn tracked_fact(f:&Block,id:u64,depth:u64)->bool{
     if id<2{return false;}
     if id==missing()||depth>=32{return true;}
     let k:u64=field(&f,id,0);if k==7{return false;}
-    if k==4{let n:u64=field(&f,id,1);let mut i:u64=0;while i<n{
+    if k==4||k==8{let n:u64=aggregate_count(&f,id);let mut i:u64=0;while i<n{
         let child:u64=field(&f,id,6+i);if tracked_fact(&f,child,depth+1){return true;}i=i+1;
     }return false;}return true;
 }
@@ -195,7 +217,7 @@ fn member_use(b:&Block,f:&Block,id:u64,depth:u64)->bool{
     if k==7{let mut i:u64=0;while i<row_count(&b){
         let candidate:u64=read(&b,i*4+3);if live_member_slot(&f,candidate,id,0){return true;}i=i+1;
     }return false;}
-    if k==4{let n:u64=field(&f,id,1);let mut i:u64=0;while i<n{
+    if k==4||k==8{let n:u64=aggregate_count(&f,id);let mut i:u64=0;while i<n{
         let child:u64=field(&f,id,6+i);if !member_use(&b,&f,child,depth+1){return false;}i=i+1;
     }}return true;
 }
@@ -413,6 +435,44 @@ fn flow_call(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,stat
     }
     return okay(0);
 }
+// A fact is attached to an exact concrete type, not its physical lanes.
+fn member_fact_matches(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,f:&Block,id:u64,ty:u64,depth:u64)->bool{
+    if depth>=32||id==1||id==missing(){return false;}
+    if id==0{return !partial_type(&s,&symbols,&layout,ty,0);}
+    let k:u64=field(&f,id,0);
+    if k==7{
+        let ord:u64=field(&f,id,1);let mut i:u64=0;
+        while i<record_count_sigs(&sigs){
+            if sig_field(&sigs,i,0)==1&&sig_field(&sigs,i,10)==91&&sig_field(&sigs,i,9)==ord{
+                let result:u64=sig_field(&sigs,i,5);let member:u64=member_at(&layout,result,2);
+                return member_type(&layout,member)==ty;
+            }i=i+1;
+        }return false;
+    }
+    if k==8{return field(&f,id,1)==ty;}
+    if k==4{
+        let count:u64=aggregate_count(&f,id);
+        if !is_tuple(&layout,ty)||type_noncopy(&layout,ty)||count!=member_count(&layout,ty){return false;}
+        let mut i:u64=0;while i<count{
+            let member:u64=member_at(&layout,ty,i);let child_ty:u64=member_type(&layout,member);let child:u64=field(&f,id,6+i);
+            if !member_fact_matches(&s,&symbols,&layout,&sigs,&f,child,child_ty,depth+1){return false;}i=i+1;
+        }return true;
+    }return false;
+}
+fn member_assignment_target(s:&Input,b:&Block,f:&Block,n:ExprNode,depth:u64)->bool{
+    if depth>=32{return true;}
+    if n.kind==3{
+        let row:u64=find_binding(&s,&b,n.start,n.end);
+        if row==missing(){return false;}
+        let id:u64=read(&b,row*4+3);return contains_member(&f,id,0);
+    }
+    if n.kind==6||n.kind==10||n.kind==11{
+        match expression(&s,n.left_start,1,n.left_end){
+            Parse::Ok(base)=>{return member_assignment_target(&s,&b,&f,base,depth+1);},
+            Parse::Err(e)=>{return true;},
+        }
+    }return false;
+}
 fn flow_expr(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,states:&mut Block,f:&mut Block,owner:u64,n:ExprNode,depth:u64)->CheckResult{
     if depth>=64{return bad(20,n.start,n.end);}
     if n.kind==1||n.kind==2||n.kind==4||n.kind==5{return okay(0);}
@@ -434,7 +494,10 @@ fn flow_expr(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,stat
                 },Parse::Err(e)=>{return bad(20,e.start,e.end);},
             }i=i+1;
         }
-        if active{return okay(id);}return okay(0);
+        if active{
+            if contains_member(&f,id,0)&&tracked_fact(&f,id,0){return bad(18,n.start,n.end);}
+            return okay(id);
+        }return okay(0);
     }
     if n.kind==11{
         let placed:CheckResult=placed_member(&s,&layout,&sigs,&b,&f,owner,n);
@@ -446,7 +509,16 @@ fn flow_expr(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,stat
     }
     if n.kind==7||n.kind==8||n.kind==10||n.kind==11{
         let a:CheckResult=flow_span(&s,&symbols,&layout,&sigs,&mut b,&mut states,&mut f,owner,n.left_start,n.left_end,depth+1);
-        if a.code!=0{return a;}if !plain_fact(&f,a.value){return bad(18,n.left_start,n.left_end);}
+        if a.code!=0{return a;}
+        if n.kind==11&&field(&f,a.value,0)==8{
+            let ty:u64=field(&f,a.value,1);let scope:u64=sig_field(&sigs,owner,2);
+            let resolved:ResolvedProductField=resolve_product_field(&s,&layout,ty,n.right_start,n.right_end,scope);
+            if resolved.code!=0{return bad(18,n.right_start,n.right_end);}
+            let ord:u64=member_ordinal(&layout,resolved.member);
+            if ord>=aggregate_count(&f,a.value){return bad(18,n.right_start,n.right_end);}
+            return okay(field(&f,a.value,6+ord));
+        }
+        if !plain_fact(&f,a.value){return bad(18,n.left_start,n.left_end);}
         if n.kind==8||n.kind==10{
             let mut saved:u64=missing();
             if n.kind==8&&short(n.op){saved=snapshot(&b,&mut states);if saved==missing(){return bad(11,n.start,n.end);}}
@@ -459,17 +531,37 @@ fn flow_expr(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,stat
         }return okay(0);
     }
     if n.kind==13||n.kind==26{
+        let mut product:u64=0;let mut id:u64=0;let scope:u64=sig_field(&sigs,owner,2);
+        if n.kind==13{
+            let sym:u64=lookup(&s,&symbols,scope,n.left_start,n.left_end);
+            product=type_for_symbol(&layout,sym);
+        }
         let mut at:u64=n.right_start;let mut i:u64=0;
         while i<n.arity{
             let name:Token=next(&s,at);let colon:Token=next(&s,token_span(name).end);
             match expression(&s,token_span(colon).end,1,n.right_end){
                 Parse::Ok(arg)=>{
                     let r:CheckResult=flow_expr(&s,&symbols,&layout,&sigs,&mut b,&mut states,&mut f,owner,arg,depth+1);
-                    if r.code!=0{return r;}if !plain_fact(&f,r.value){return bad(18,arg.start,arg.end);}
+                    if r.code!=0{return r;}
+                    if contains_member(&f,r.value,0){
+                        if n.kind!=13||type_kind(&layout,product)!=3||is_tuple(&layout,product)||type_noncopy(&layout,product)||tracked_fact(&f,r.value,0)||member_count(&layout,product)!=n.arity{return bad(18,arg.start,arg.end);}
+                        if id==0{id=product_fact(&mut f,product,n.arity);if id==missing(){return bad(11,arg.start,arg.end);}}
+                        let p:Span=token_span(name);let resolved:ResolvedProductField=resolve_product_field(&s,&layout,product,p.start,p.end,scope);
+                        if resolved.code!=0{return bad(18,p.start,p.end);}
+                        if !member_fact_matches(&s,&symbols,&layout,&sigs,&f,r.value,resolved.value,0){return bad(18,arg.start,arg.end);}
+                        let ord:u64=member_ordinal(&layout,resolved.member);if !product_set(&mut f,id,ord,r.value){return bad(11,arg.start,arg.end);}
+                    }else if !plain_fact(&f,r.value){return bad(18,arg.start,arg.end);}
                     let sep:Token=next(&s,arg.end);at=token_span(sep).end;
                 },Parse::Err(e)=>{return bad(20,e.start,e.end);},
             }i=i+1;
-        }return okay(0);
+        }
+        if id!=0{
+            i=0;while i<n.arity{
+                let row:u64=member_at(&layout,product,i);let ty:u64=member_type(&layout,row);let child:u64=field(&f,id,6+i);
+                if !member_fact_matches(&s,&symbols,&layout,&sigs,&f,child,ty,0){return bad(18,n.start,n.end);}i=i+1;
+            }
+        }
+        return okay(id);
     }
     // Field selectors are only consumed as the erased trusted parameter.
     // Unsupported expression/control forms fail closed, never approximate.
@@ -608,11 +700,37 @@ fn flow_match(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,sta
     }
     if !restore(&mut b,&states,kept)||!trim(&mut states,initial){return bad(11,n.start,n.end);}return okay(0);
 }
+fn explicit_tuple(s:&Input,a:u64,z:u64,depth:u64)->bool{
+    // Match the actual bounded expression walk. An unresolved shape
+    // must not be treated as proof of an ordinary previously-typed alias.
+    if depth>=64{return true;}
+    match expression(&s,a,1,z){
+        Parse::Ok(n)=>{
+            if n.kind==25{return true;}
+            if n.kind==6{return explicit_tuple(&s,n.left_start,n.left_end,depth+1);}
+            return false;
+        },
+        Parse::Err(e)=>{return true;},
+    }
+}
+fn check_member_tuple_initializer(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,f:&Block,owner:u64,n:SyntaxNode,fact:u64)->CheckResult{
+    if !contains_member(&f,fact,0)||!explicit_tuple(&s,n.body_start,n.body_end,0){return okay(0);}
+    let tok:Token=next(&s,n.name_end);if symbol(&s,tok)!=58{return bad(18,n.body_start,n.body_end);}
+    match type_parse(&s,token_span(tok).end,n.body_start){
+        Parsed::Ok(t)=>{
+            let ty:u64=instance_parsed_type(&s,&layout,&sigs,owner,t);
+            if ty==0||!member_fact_matches(&s,&symbols,&layout,&sigs,&f,fact,ty,0){return bad(18,n.body_start,n.body_end);}
+            return okay(0);
+        },Parsed::Err(e)=>{return bad(18,n.body_start,n.body_end);},
+    }
+}
 fn flow_stmt(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,states:&mut Block,f:&mut Block,owner:u64,n:SyntaxNode,depth:u64)->CheckResult{
     if depth>=64{return bad(20,n.start,n.end);}
     if n.kind==31||n.kind==46{
         let fact:CheckResult=flow_span(&s,&symbols,&layout,&sigs,&mut b,&mut states,&mut f,owner,n.body_start,n.body_end,0);
         if fact.code!=0{return fact;}
+        let carrier:CheckResult=check_member_tuple_initializer(&s,&symbols,&layout,&sigs,&f,owner,n,fact.value);
+        if carrier.code!=0{return carrier;}
         if n.kind==31{return bind(&s,&mut b,n.name_start,n.name_end,depth,fact.value);}
         if fact.value!=0&&(field(&f,fact.value,0)!=4||field(&f,fact.value,1)!=n.count){return bad(18,n.start,n.end);}
         let mut at:u64=n.name_start;let mut i:u64=0;
@@ -626,6 +744,7 @@ fn flow_stmt(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,stat
     if n.kind==32{
         match expression(&s,n.name_start,1,n.name_end){
             Parse::Ok(lhs)=>{
+                if member_assignment_target(&s,&b,&f,lhs,0){return bad(18,lhs.start,lhs.end);}
                 let placed:CheckResult=placed_member(&s,&layout,&sigs,&b,&f,owner,lhs);
                 if placed.code!=0{return placed;}
                 if placed.value!=0{

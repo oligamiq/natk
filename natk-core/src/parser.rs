@@ -169,6 +169,27 @@ where
             value: Expr::FieldSelector { field },
             span: e.span(),
         });
+        // Parentheses are one syntactic prefix. Parse the first expression
+        // once, then decide group vs tuple from the comma delimiter. The
+        // previous alternative reparsed every nested group as a failed
+        // tuple and then a group, causing exponential work with depth.
+        let parenthesized = expr.clone()
+            .then(sym(",").ignore_then(expr.clone().separated_by(sym(",")).allow_trailing().collect::<Vec<_>>()).or_not())
+            .or_not()
+            .delimited_by(sym("("), sym(")"))
+            .map_with(|inner, e| {
+                let value = match inner {
+                    None => Expr::Tuple(Vec::new()),
+                    Some((first, None)) => Expr::Group(Box::new(first)),
+                    Some((first, Some(rest))) => {
+                        let mut items = vec![first];
+                        items.extend(rest);
+                        Expr::Tuple(items)
+                    }
+                };
+                Spanned { value, span: e.span() }
+            })
+            .boxed();
         let atom = state_match.or(finite_match).or(nominal_match).or(named_variant).or(literal).or(generic_path).or(path).or(field_selector).or(select! {
             Token::Ident(s) => Expr::Name(s),
             Token::Number(v) => Expr::Number(v),
@@ -177,11 +198,7 @@ where
             Token::Keyword("false") => Expr::Bool(false),
         }.map_with(|value, e| Spanned { value, span: e.span() })
 )
-            .or(expr.clone().then_ignore(sym(",")).then(expr.clone().separated_by(sym(",")).allow_trailing().collect::<Vec<_>>()).delimited_by(sym("("),sym(")"))
-                .map_with(|(first,rest),e|{let mut items=vec![first];items.extend(rest);Spanned{value:Expr::Tuple(items),span:e.span()}}))
-            .or(sym("(").then_ignore(sym(")")).map_with(|_,e|Spanned{value:Expr::Tuple(Vec::new()),span:e.span()}))
-            .or(expr.clone().delimited_by(sym("("), sym(")"))
-                .map_with(|node: Spanned<Expr<'src>>, e| Spanned { value: Expr::Group(Box::new(node)), span: e.span() }))
+            .or(parenthesized)
             .boxed();
 
         enum Postfix<'src> {

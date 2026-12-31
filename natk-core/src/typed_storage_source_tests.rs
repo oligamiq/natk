@@ -3827,3 +3827,129 @@ fn actual_native_member_identity_local_lifetime_is_not_owner_authority() {
         }
     }
 }
+
+const MEMBER_AGGREGATE: &str = include_str!("../tests/fixtures/native-member-copy-aggregate.nk");
+
+fn member_aggregate_negatives() -> Vec<(&'static str, String, &'static str)> {
+    let s = MEMBER_AGGREGATE;
+    vec![
+      ("stale-product",s.replace("let(empty,p)=take_field<Counter>(residual,.sentinel);","let(m4,late)=validate_member<Counter>(m4,again.inner.member);let(empty,p)=take_field<Counter>(residual,.sentinel);"),"stale"),
+      ("stale-tuple",s.replace("let(empty,p)=take_field<Counter>(residual,.sentinel);","let(late,tag)=tuple;let(empty,p)=take_field<Counter>(residual,.sentinel);"),"stale"),
+      ("stale-scalar-projection",s.replace("+local_stamp;","+unpacked.stamp;"),"stale"),
+      ("cross-domain",s.replace("validate_member<Counter>(m3,again.inner.member)","validate_member<Counter>(open(2),again.inner.member)"),"domain origin"),
+      ("ordinary-product",s.replace("fn main()->u64{","fn leak(v:Envelope)->u64{return 0;}fn main()->u64{").replace("let twin=wrapped;","let twin=wrapped;let escaped=leak(twin);"),"member identity cannot cross an ordinary function boundary"),
+      ("ordinary-tuple",s.replace("fn main()->u64{","fn leak(v:(Envelope,u64))->u64{return 0;}fn main()->u64{").replace("let (unpacked,stamp)=tuple;","let escaped=leak(tuple);let (unpacked,stamp)=tuple;"),"member identity cannot cross an ordinary function boundary"),
+      ("mutable-carrier",s.replace("let wrapped=Envelope","let mut wrapped=Envelope").replace("let twin=wrapped;","wrapped.stamp=9;let twin=wrapped;"),"mutable member carrier assignment"),
+      ("owner-carrier",s.replace("struct Envelope{stamp:u64,inner:Inner}","struct Envelope{stamp:u64,inner:Inner,owner:Memory}").replace("Inner{member:id},stamp:7}","Inner{member:id},stamp:7,owner:m2}"),"local nonowning Copy values"),
+      ("wrong-nominal",s.replace("struct Inner{member:MemberId<Counter>}","struct Other{value:u64,sentinel:u64}struct Inner{member:MemberId<Other>}"),"exact concrete identity and type"),
+      ("untyped-tuple",s.replace("let tuple:(Envelope,u64)=(wrapped,n);","let tuple=(wrapped,n);"),"explicit concrete Copy tuple type"),
+      ("owner-tuple",s.replace("let tuple:(Envelope,u64)=(wrapped,n);","let illegal:(Envelope,Memory)=(wrapped,m2);let tuple:(Envelope,u64)=(wrapped,n);"),"local nonowning Copy values"),
+      ("opaque-owner-tuple",s.replace("let tuple:(Envelope,u64)=(wrapped,n);","let illegal:(Envelope,Memory)=(wrapped,pass(m2));let tuple:(Envelope,u64)=(wrapped,n);"),"explicit concrete Copy tuple type"),
+      ("deep-opaque-owner-tuple",s.replace("let tuple:(Envelope,u64)=(wrapped,n);",&format!("let stranger=open(1);let opaque=pass(stranger);let illegal:(Envelope,Memory)={}(wrapped,opaque){};let (carrier,returned)=illegal;let closed=finish(returned);let tuple:(Envelope,u64)=(wrapped,n);","(".repeat(36),")".repeat(36))),"explicit concrete Copy tuple type"),
+    ]
+}
+
+#[test]
+fn actual_rust_member_copy_products_and_tuples_preserve_local_identity() {
+    use super::typed_storage_source::compile_typed_storage_member_test;
+    for profile in [BuildProfile::Debug, BuildProfile::Release] {
+        let artifact = compile_typed_storage_member_test(MEMBER_AGGREGATE, profile)
+            .expect("actual local Copy product and tuple in same live member region");
+        let r = super::host_typed_storage_abi::execute_member_test(
+            &artifact.wasm,
+            250_000,
+            &member_source_authority(2),
+        )
+        .unwrap();
+        assert_eq!(r.value, 427340);
+        assert_eq!(
+            (
+                r.storage.allocations,
+                r.storage.releases,
+                r.storage.reserved_words,
+                r.live_capabilities,
+                r.member_handles,
+                r.member_validations
+            ),
+            (1, 1, 0, 0, 1, 2)
+        );
+        for (name, src, expected) in member_aggregate_negatives() {
+            let err = compile_typed_storage_member_test(&src, profile)
+                .err()
+                .expect("invalid member carrier admitted");
+            assert!(
+                err.iter().any(|e| e.message.contains(expected)),
+                "{name}: {err:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn actual_native_member_copy_products_and_tuples_preserve_local_identity() {
+    use super::typed_storage_source::compile_typed_storage_member_test;
+    let modules = [
+        crate::SourceModule {
+            path: "alloc::typed",
+            source: include_str!("../../library/alloc/typed.nk"),
+        },
+        crate::SourceModule {
+            path: "alloc::typed::test_member",
+            source: crate::modules::TYPED_TEST_MEMBER_SOURCE,
+        },
+    ];
+    let evidence = std::env::var("NATK_NATIVE_MEMBER_AGGREGATE_EVIDENCE").ok();
+    for (profile, marker, build) in [
+        ("release", "@typed-member", BuildProfile::Release),
+        ("debug", "@typed-member-dbg", BuildProfile::Debug),
+    ] {
+        let native = if let Some(dir) = evidence.as_ref() {
+            std::fs::read(std::path::Path::new(dir).join(format!("aggregate-{profile}.wasm")))
+                .unwrap()
+        } else {
+            let (status, out) = native_typed_publication(MEMBER_AGGREGATE, &modules, marker);
+            assert_eq!(status, crate::Value::U64(0));
+            out.unwrap()
+        };
+        let rust = compile_typed_storage_member_test(MEMBER_AGGREGATE, build).unwrap();
+        for (engine, wasm) in [
+            ("Native", native.as_slice()),
+            ("Rust", rust.wasm.as_slice()),
+        ] {
+            assert!(crate::load_bootstrap_artifact(wasm.to_vec()).is_err());
+            assert!(execute_test(wasm, 250_000, &member_source_authority(2)).is_err());
+            let r = super::host_typed_storage_abi::execute_member_test(
+                wasm,
+                250_000,
+                &member_source_authority(2),
+            )
+            .unwrap();
+            assert_eq!(r.value, 427340);
+            assert_eq!(
+                (
+                    r.storage.allocations,
+                    r.storage.releases,
+                    r.storage.field_writes,
+                    r.storage.live_copy_writes,
+                    r.storage.copy_reads,
+                    r.storage.field_takes,
+                    r.storage.reserved_words,
+                    r.live_capabilities,
+                    r.member_handles,
+                    r.member_validations
+                ),
+                (1, 1, 3, 1, 0, 2, 0, 0, 1, 2)
+            );
+            println!(
+                "{engine} {profile}: 427340 actual local copied nested product and tuple, 1 identity/2 validations, no owner or physical field reads, fully drained"
+            );
+        }
+        if evidence.is_none() {
+            for (name, src, _) in member_aggregate_negatives() {
+                let (status, out) = native_typed_publication(&src, &modules, marker);
+                assert_ne!(status, crate::Value::U64(0), "{name} {profile}");
+                assert!(out.is_none(), "{name} {profile}");
+            }
+        }
+    }
+}

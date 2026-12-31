@@ -349,3 +349,167 @@ Rust checks and 2 Python checks across final independent raw,
 default regressions and auxiliary paths; one prior ignored
 source-read explicitly ran successfully, three prior external
 ignores remain. Not the whole workspace, not Stage5A completion.
+
+## Stage5A2c1 — local Copy named-product and tuple identity carriers
+
+Bounded continuation of aggregate-escape acceptance; not yet the
+local enum/Option/match, arbitrary mutation, async, generic signature,
+generative lifetime or full Stage5A gate. Existing source grammar.
+Fixture `natk-core/tests/fixtures/native-member-copy-aggregate.nk`
+contains exact private MemberId<Counter> within two Copy products,
+reordered fields, copy aliases, an explicitly concrete Copy tuple
+copied/destructured twice, a nested member projection and ordinary
+scalar extracted while the allocation is still Live. Both actual
+implementations maintain separate owner liveness and nonowning ID.
+
+Rust compiler proof retains exact concrete product identity and
+per-field subordinate facts using the existing Body product/field
+ordinal/privacy resolution, evaluating initializer expressions once
+in source order. Native kind8 immutable compiler-scratch fact
+retains the exact concrete product type and declaration field
+ordinal children; same actual provenance/phase checks as the
+existing bare MemberId. Neither proof field/ordinal is a runtime
+authority. Local named carriers must be actual non-generic Copy
+products without owner-bearing or unknown tracked fields; generic
+context-dependent named construction remains outside this slice.
+Any actual product/tuple child containing an ID must conform to
+the exact concrete type, including nested tuple type and each
+MemberId generic argument, not merely physical lanes. The existing
+ordinary Body independently validates all types, ownership and
+private fields. No new role, raw import, host adapter, capability,
+allocation or public API.
+
+User-created local tuple expressions carrying ID require an
+explicit concrete Copy tuple type at an ordinary binding, or
+an exact field type context within a checked carrier. They cannot
+carry another owning fact or hide unknown helper-returned owner
+behind ordinary scalar/aggregate proof. The trusted mint result
+tuple (Memory,Outstate<T>,MemberId<T>) is separate, with real
+unique bearer transfer and type-checked destructuring. A local
+tuple alias retains its proof; ordinary function signatures
+containing identity carrier, nesting and returning/passing such a
+carrier, invalidating the identity by take/release, and mutating an
+ID carrier reject (including a scalar member assignment to a
+mutable wrapper, deliberately conservative). Whole carrier lookup
+requires all contained IDs still Live, even for projecting an
+unrelated scalar; extract scalar before ending owner lifetime.
+After that the scalar is ordinary and usable after drain. This is
+a conservative bounded proof, not a claim that all future safe
+partial projections must have this restriction. Named enum,
+Option, nominal-match and branch-sensitive aggregate liveness
+are still a separate Stage5A2c2 follow-on.
+
+Baseline actual Native previous exact stock RED PID3301127 exit1,
+status218 at actual member initializer and zero publication.
+Rust RED PID3301515 exit101 exact member escape diagnostic.
+Initial Rust implementation correctly rejected using carrier
+scalar after drain PID3303626; positive corrected to extract
+before drain and that stale use retained as a negative.
+Existing ordinary tuple type context errors PID3311585/3313914
+corrected with explicit existing tuple annotation and scalar
+type, not new syntax or loosened Body. Rust first positive +
+nine causal negative fixture gates GREEN PID3330501; added explicit
+Copy tuple proof and deeper unknown-owner case, actual Rust
+hardened GREEN PID3380323 exit0 40.20s both profiles with 12
+causal negatives. Native first candidate PID3337014/3351291
+actual compiler and source emitted1465B, then Native hardening
+candidate2 PID3432109 exit0 48.02s both profiles and 12 exact
+negative status217/218, zero publication. Rejected spans actually
+include stale wrapper `again`, stale tuple `tuple`, stale scalar
+carrier `unpacked`, explicit cross-domain validation, ordinary
+product/tuple parameter `v`, mutable `wrapped.stamp`, nonCopy
+product initializer, wrong nominal `id`, missing tuple context
+`(wrapped,n)`, owner tuple `(wrapped,m2)`, and hidden helper
+owner `(wrapped,pass(m2))`. Native test script
+`tools/test_native_member_copy_aggregate.py` checks both profiles
+and exact statuses. Actual independent host parity PID3469097
+two tests both native and Rust profiles real427340, one alloc/
+release, 3 field writes including Live1, physical reads0, takes2,
+zero reserved words and live owning capabilities, 1 identity
+issued and 2 validations, ordinary/default loader denies.
+Evidence directory
+/mnt/xubuntu-extra/natk-list-stage5a2c-copy-aggregate-evidence/.
+
+Final pre-promotion review exposed a real boundary gap in the
+Native candidate2 tuple-context classifier: it returned false on
+32 groups although the actual flow expression bound is64. The
+independent valid source fixture with 36 grouping parentheses and
+an opaque helper-returned separate Memory owner, later actually
+recovered and settled, was admitted PID3471554 (1543B output).
+This was a missing source proof, not an ordinary type error.
+Stopped only the exact owned outdated Stock2 process/ancestry
+PID3472061 and preserved the partial old stock in
+pre-depth-hardening-stock. Native classifier now follows the real
+64 expression limit and treats unclassified depth/parse shape
+conservatively as requiring proof, never as a previously proved
+alias. Added the 13th source negative in both engines. Actual
+candidate3 PID3473081 passed both profile gates and the formerly
+accepted deep owner carrier now rejects218 at the exact grouped
+tuple span, with zero publication. Earlier 12 negatives remain
+exact. Current final frozen source is the candidate3 bundle,
+not the admitted candidate2 bytes.
+
+Final hardened stock PID3476569 exit0 146.34s. Exact source
+29 units, 1,407,144B bundle SHA256
+4c8ccb3dd07e90f3be3262234e9a7f0aad79aa10bf38fdb98957eedd16efd508.
+Three freshly validated byte-equal compiler artifacts739,250B
+SHA256 1e19ff0ebb7e8abff9c43d10cb5f45a058c36ee88e1159ddf0fa60cdfbb85c4d;
+matched-source generation42.96/42.82/44.86s. Eleven source scripts
+and five Native Flavor scripts actual green. Final aggregate
+Wasm1465B per profile with 13 exact negative no-publication cases;
+previous member/refusal/domain/placements/write/owner/live/
+init/reserve/admission positive and negative gates unchanged.
+Actual manifest PID3487241 independently validated all93
+memoryless outputs with SHA256 check, non-memoryless stock
+components separate. No new user grammar or host authority.
+
+The final deep Rust source negative exposed a separate pre-existing
+parser performance issue: exact owned final test child3488704
+CPU-bound before completion, stopped after ancestry recheck
+PID3492043; Native final raw positive had already returned427340.
+Independent installed prior CLI pure function grouping test
+PID3492881: depth8/12/16=0.03/0.02/0.35s, depths20 and36 each
+timed out with exit124 at5s. Rust parser had distinct tuple/group
+alternatives each recursively parsing the same first expression,
+thus exponential grouped-expression work. Approved narrow
+parser factoring (no grammar addition): one parenthesized prefix
+and first expression, then optional comma-tail or unit, builds
+the same Group/Tuple AST and exact delimiter span. Before fix
+actual shallow AST/invalid syntax baseline PID3495142 green:
+group, unit, singleton, trailing/multiple tuple and nested mix;
+deep36 same actual integration test binary PID3495600 timed out
+exit124 at8s. After fix PID3496998 exit0 two tests in0.01s:
+all same forms/invalid syntax, every original depth36 group span,
+actual Rust ordinary execution42. Test
+natk-core/tests/parenthesized_exprs.rs. Actual independent final
+Native stock compiler also compiled/validated/executed the
+same depth36 ordinary source42 (PID3500999). Native sources and
+frozen bundle remain byte-for-byte unchanged by Rust-only parser
+factoring; final full default Rust path re-compiles and executes
+the actual Native compiler from source with this parser.
+
+Final post-parser focused raw aggregate2/2 passed0.35s,
+including actual Rust causal rejection of depth36 owner tuple
+and actual Native/Rust both profiles427340; previous raw member1/1
+passed0.06s. Final default lib147 passes and ten relevant
+integration suites (Native layout/parser/resolve/syntax/tuple/
+typed-admission, Rust generic syntax/tuple, core build profiles
+and storage) total199 passes/0 failed/1 unchanged external raw
+ignore, PID3500999 exit0 479.50s. Two independent parser TDD
+tests also pass; thus 204 scoped actual Rust checks (199 default
+plus3 focused final raw and2 parser tests), no failed tests.
+All94 independently validated artifact outputs in final
+manifest after adding deep-group-positive.wasm PID3502361.
+No further source changes after these gates.
+
+Disk guard: exactly eight old reproducible Natk integration
+test/fingerprint directories, separately approved and checked
+not active, removed PID3468469, reclaimed1,261,035,520 bytes
+free5,611,704,320->6,872,739,840; no source or evidence removed.
+After final broad free5,624,795,136 bytes (near floor5GiB),
+root declined additional cleanup or a local tooling rebuild;
+new exact GitHub CI will cover tooling post-parser, not yet
+claimed. Earlier Stage5A2b tooling passes do not substitute for
+current parser tooling verification. Stage5A2c1 only: the
+local Copy aggregate proof and parenthesized parser fix,
+no aggregate enum/Option Stage5A2c2 implementation yet.
