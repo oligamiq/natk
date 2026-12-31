@@ -8,6 +8,8 @@ use super::host_typed_storage::{FieldKind, FieldLayout};
 use super::host_typed_storage_abi::{HostLayout, TestAuthority};
 use super::*;
 use crate::ast::TypedStorageHost as Role;
+#[path = "typed_storage_flow.rs"]
+mod flow;
 
 pub(super) struct TypedStorageTestArtifact {
     pub(super) wasm: Vec<u8>,
@@ -93,7 +95,26 @@ fn host_signature<'src>(h: &crate::HostDecl<'src>, enums: &[EnumDef<'src>]) -> C
             "typed storage requires exact resolved synchronous standard-library host declaration",
         );
     }
-    let sig = typed_signature_shape(&h.parameters, h.result.as_ref(), enums, 0)?;
+    let mut parameters = h.parameters.clone();
+    if let Some(index) = h.typed_storage.and_then(Role::selector) {
+        let (arg, _) = nominal_argument(h, enums)?;
+        let Some(p) = parameters.get_mut(index) else {
+            return fail(h.name.span, "missing trusted selector parameter");
+        };
+        let Type::Applied { name, arguments } = &p.value.ty.value else {
+            return fail(p.span, "missing compile-time FieldSelector<T>");
+        };
+        if name.value != "FieldSelector"
+            || arguments.len() != 1
+            || arguments[0].value != Type::Named(arg)
+        {
+            return fail(p.span, "selector must refer to exact concrete host type");
+        }
+        // The logical selector remains non-value metadata on Signature.
+        // Only its emitted ordinal occupies this lane, never an ordinary u64 argument.
+        p.value.ty.value = Type::Named("u64");
+    }
+    let sig = typed_signature_shape(&parameters, h.result.as_ref(), enums, 0)?;
     if sig.refs.iter().any(Option::is_some) {
         return fail(
             h.name.span,
@@ -227,6 +248,7 @@ pub(super) fn lower<'src>(
     let mut sigs = HashMap::new();
     let mut types = TypeSection::new();
     let mut imports = wasm_encoder::ImportSection::new();
+    let mut flow_roles = HashMap::new();
     let mut physical: HashMap<Role, (u32, Vec<ValType>, Vec<ValType>)> = HashMap::new();
     for h in hosts {
         let role = h.typed_storage.expect("validated host role");
@@ -265,6 +287,40 @@ pub(super) fn lower<'src>(
                     );
                 }
                 "release_empty"
+            }
+            Role::InitField | Role::RollbackField => {
+                let (_, ty) = nominal_argument(h, &enums)?;
+                let Some(r) = reservations.iter().find(|r| r.ty == ty) else {
+                    return fail(
+                        h.name.span,
+                        "field operation requires corresponding exact reserved type",
+                    );
+                };
+                sig.typed_field = Some(TypedFieldOperand {
+                    owner: ty,
+                    layout: r.layout,
+                    parameter: role.selector().unwrap(),
+                });
+                if role == Role::InitField {
+                    if sig.parameters != [r.slot, ScalarType::U64, ScalarType::U64]
+                        || sig.result != r.slot
+                    {
+                        return fail(h.name.span, "invalid exact typed init signature");
+                    }
+                    "init_word"
+                } else {
+                    let ScalarType::Product { id, .. } = sig.result else {
+                        return fail(h.name.span, "rollback must return residual slot and value");
+                    };
+                    let product = &enums[id as usize];
+                    if sig.parameters != [r.slot, ScalarType::U64]
+                        || !product.tuple_layout
+                        || product.product_types != [r.slot, ScalarType::U64]
+                    {
+                        return fail(h.name.span, "invalid exact typed rollback signature");
+                    }
+                    "rollback_word"
+                }
             }
             Role::Close => {
                 if sig.parameters != [memory] || !h.concrete_arguments.is_empty() {
@@ -311,6 +367,16 @@ pub(super) fn lower<'src>(
             index
         };
         sig.index = index;
+        let concrete_layout = if h.concrete_arguments.is_empty() {
+            None
+        } else {
+            let (_, ty) = nominal_argument(h, &enums)?;
+            reservations
+                .iter()
+                .find(|r| r.ty == ty)
+                .map(|r| r.layout as usize)
+        };
+        flow_roles.insert(h.name.value, (role, concrete_layout));
         if sigs.insert(h.name.value, sig).is_some() {
             return fail(h.name.span, "duplicate typed storage source callable");
         }
@@ -349,6 +415,7 @@ pub(super) fn lower<'src>(
             }
         }
     }
+    flow::verify(module, &sigs, &enums, &reservations, &flow_roles)?;
     let main = sigs.get("main").ok_or_else(|| Diagnostic {
         phase: Phase::Type,
         span,

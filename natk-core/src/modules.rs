@@ -524,6 +524,12 @@ pub(crate) fn with_linked_root<'src, R>(
                                     "typed_release_empty" => {
                                         Some(crate::ast::TypedStorageHost::ReleaseEmpty)
                                     }
+                                    "typed_init_word" => {
+                                        Some(crate::ast::TypedStorageHost::InitField)
+                                    }
+                                    "typed_rollback_word" => {
+                                        Some(crate::ast::TypedStorageHost::RollbackField)
+                                    }
                                     "typed_domain_close" => {
                                         Some(crate::ast::TypedStorageHost::Close)
                                     }
@@ -537,8 +543,25 @@ pub(crate) fn with_linked_root<'src, R>(
                     };
                     h.concrete_arguments.clear();
                     h.name.value = resolver.lookup(h.name.value, Kind::Function).unwrap();
-                    for p in &mut h.parameters {
-                        resolver.ty(&mut p.value.ty);
+                    for (index, p) in h.parameters.iter_mut().enumerate() {
+                        if h.typed_storage
+                            .and_then(crate::ast::TypedStorageHost::selector)
+                            == Some(index)
+                        {
+                            match &mut p.value.ty.value {
+                                Type::Applied { name, arguments }
+                                    if name.value == "FieldSelector" && arguments.len() == 1 =>
+                                {
+                                    resolver.ty(&mut arguments[0])
+                                }
+                                _ => resolver.unresolved(
+                                    p.value.ty.span,
+                                    "exact private compile-time field selector",
+                                ),
+                            }
+                        } else {
+                            resolver.ty(&mut p.value.ty);
+                        }
                     }
                     if let Some(result) = &mut h.result {
                         resolver.ty(result);

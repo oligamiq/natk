@@ -276,3 +276,93 @@ full-commit and rollback/release obligations; ordinary escaped or
 unsupported partial state must reject. Compile-time selector is not
 a runtime resource or constructible phantom value. Then real
 nonCopy owner fields and Native parity. Stage4A not complete.
+
+## Stage4A3b1 — actual typed Copy field init/rollback and checked local masks
+
+Exact parent 369bf7969bc25caaab89b3c2276ef859d788e2ca.
+Adds exact embedded private host declarations
+`init_field<T>(InitSlot<T>,FieldSelector<T>,u64)->InitSlot<T>` and
+`rollback_field<T>(InitSlot<T>,FieldSelector<T>)->(InitSlot<T>,u64)`.
+`FieldSelector<T>` in these exact trusted declaration parameter positions
+is a compiler-only parameter kind, not a declared resource, value or
+general nominal type. Linker and specialization lower the actual T
+argument only for the trusted role/parameter; ordinary source use or
+arbitrary generic host cannot create this marker. Actual Body accepts
+only the existing .field AST there, resolves concrete owner identity,
+caller field privacy, declared type and field ordinal with the same
+Stage2E resolver. It emits the actual hidden physical layout and
+field ordinal plus actual initialized value; source numeric index,
+untyped offset or ordinary value is rejected. Ordinary type checker
+and owner consumption still independently traverse the real source.
+Copy field width remains one u64; no nonCopy field/source owner API
+or new syntax emitted by this slice.
+
+Adds private `typed_storage_flow.rs` bounded static path proof over the
+actual linked/specialized source. Acquired slot facts arise only from
+the exact reserve result's Ok payload and initially have mask0, exact
+concrete layout and acquisition origin. A successful init sets
+one checked bit; duplicate init fails. Rollback requires that exact
+bit, returns residual slot and real value and clears it. Release
+requires matching actual acquired slot proof and empty mask.
+Move facts are consumed once and transferred through named local and
+structural tuple bindings, exact reserve-result match, and branch
+scope/control-flow joins; no proof from a spelling or assertion.
+Mask state cannot be hidden in arbitrary aggregate values, calls,
+return, ordinary partial-slot function signatures or unmatched
+branch. Reject unsupported state-control-flow (e.g. reassignment,
+loops, arbitrary receiver/nominal-expression/try forms) in this
+bounded private backend rather than assume equivalence. Return,
+scope exit and branch join reject live/unequal state; short circuit
+must agree between skipped and executed RHS, and unverified trailing
+dead remainder rejects even if guest cannot reach it. Actual raw
+backend independently checks domain/phase/layout/ordinal/initialized
+state; static branded domain/ID lifetime is a later stage.
+Runtime typed capability exhaustion/trap is fatal, not claimed as
+successful settlement. NonCopy owner and effect/cleanup on failure
+require their own subsequent verification. No ordinary Core/WASI
+admission added. Native source unchanged, actual parity later.
+
+Actual source RED PID2396910 exit101 unknown imported init_field.
+Initial fixture report spelling corrected (rollback_takes) before
+causal source RED. First actual GREEN PID2398555 exit0 5/5; real
+init then rollback then release, both profiles output42. Independent
+read-only reviewer confirmed supported reachable source/physical
+mask proof and exact selector/ownership, identified missing independent
+short-circuit convergence, unverified dead remainder, match payload
+scope parity. Actual adversarial RED PID2400050 (ordinary Body
+rejects live owner in short circuit, independent mask proof reason
+missing; tuple needed explicit resolved type), hardened separate
+mask proof and scopes, actual PID2400861 8/9 (all mask/escape/dead
+negatives green; ordinary tuple literal still needed explicit
+tuple annotation), corrected fixture without language changes.
+Actual extended GREEN PID2401813 exit0 11/11: two physical fields
+initialized left17/right25 and rolled back in reverse order;
+actual emitted calls inspected layout/field/value [0,0,17],
+[0,1,25], rollback [0,1],[0,0]. Actual Debug/Release result42,
+alloc/release1/1, writes/rollback2/2, reserved words0, live caps0.
+Tuple moved owner retains actual initialized bit. 10 causal negative
+cases for double init, uninitialized rollback, nonempty release,
+raw/unknown/standalone selector, partial call/tuple escape,
+inconsistent branch, short circuit; actual private source field
+access, dead remainder and forged selector kind additional negatives.
+Both actual 587B Wasm artifacts independent wasm-tools validator,
+SHA256 df7358e41e30119c2c474d71740d65c87ddcb4e12e3ae29dee8a904d940accd2.
+Byte equality of these profiles for this fixture only.
+Evidence `/mnt/xubuntu-extra/natk-list-stage4a3b-init-mask-evidence/`.
+
+Final exact gate PID2402703 exit0 63.39s
+`A3B1_ACTUAL_INIT_ROLLBACK_GREEN`: 200 scoped Core/unit/integration,
+actual prior Native stock source-read1, analysis25/formatter20/
+LSP protocol8 =53 tooling, total254 passes; five explicitly ignored
+ordinary run checks (external raw fixture and CLI WASI previously
+verified, not re-counted). Rebuilt Native source bundle byte-identical
+27 units, 1,280,539B SHA256
+5bfa00e1b4576cc816dbcd3babd33138ea31211793c4fdab749fb5207c956359;
+no new Native source support/fixedpoint claimed. Independent validator
+and hashes of both actual source artifacts checked again.
+Logs: source-red.log, first-green.log, adversarial-red.log,
+adversarial-green.log, extended-green.log, regression.log,
+stock-source-read.log, tooling.log, artifacts.log, compiler.nkb,
+init-rollback-{Debug,Release}.wasm. Only A3b1 init/rollback bounded
+Copy gate complete. A3b2 full commit/Outstate read/take/empty release,
+then actual nonCopy field source operations and Native parity remain.

@@ -1,0 +1,543 @@
+//! Fail-closed bounded proof of initialized slot state in the actual linked,
+//! specialized source. The ordinary Body checker separately validates all
+//! value types, evaluation, owner consumption, exhaustive matches and code.
+//! No dynamic mask lane or untyped guest proof is manufactured here.
+use super::*;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Fact {
+    Plain,
+    Moved,
+    Slot {
+        layout: usize,
+        acquired: usize,
+        mask: u16,
+    },
+    Reserved {
+        layout: usize,
+        acquired: usize,
+    },
+    Tuple(Vec<Fact>),
+}
+impl Fact {
+    fn active(&self) -> bool {
+        match self {
+            Self::Slot { .. } | Self::Reserved { .. } => true,
+            Self::Tuple(facts) => facts.iter().any(Self::active),
+            _ => false,
+        }
+    }
+    fn plain(&self) -> bool {
+        !self.active() && *self != Self::Moved
+    }
+}
+type Scope<'a> = HashMap<&'a str, Fact>;
+struct Check<'a, 'b> {
+    scopes: Vec<Scope<'a>>,
+    signatures: &'b HashMap<&'a str, Signature>,
+    enums: &'b [EnumDef<'a>],
+    reservations: &'b [Reservation],
+    roles: &'b HashMap<&'a str, (Role, Option<usize>)>,
+    module: Option<usize>,
+}
+impl<'a, 'b> Check<'a, 'b> {
+    fn ordinary(&self, fact: Fact, span: Span) -> CResult<()> {
+        if fact.plain() {
+            Ok(())
+        } else {
+            fail(
+                span,
+                "typed slot state cannot escape through an ordinary value or call",
+            )
+        }
+    }
+    fn lookup(&mut self, name: &str, span: Span) -> CResult<Fact> {
+        for scope in self.scopes.iter_mut().rev() {
+            if let Some(fact) = scope.get_mut(name) {
+                if *fact == Fact::Moved {
+                    return fail(span, "typed slot state was already moved");
+                }
+                if fact.active() {
+                    return Ok(std::mem::replace(fact, Fact::Moved));
+                }
+                return Ok(fact.clone());
+            }
+        }
+        // An actual ordinary name is checked independently by Body.
+        Ok(Fact::Plain)
+    }
+    fn bind(&mut self, name: &Spanned<&'a str>, fact: Fact) -> CResult<()> {
+        if name.value == "_" {
+            return self.ordinary(fact, name.span);
+        }
+        if self
+            .scopes
+            .last_mut()
+            .unwrap()
+            .insert(name.value, fact)
+            .is_some()
+        {
+            return fail(name.span, "duplicate typed proof binding");
+        }
+        Ok(())
+    }
+    fn check_exit(&self, span: Span) -> CResult<()> {
+        if self
+            .scopes
+            .iter()
+            .flat_map(|s| s.values())
+            .any(Fact::active)
+        {
+            return fail(
+                span,
+                "live typed slot must be explicitly released before return",
+            );
+        }
+        Ok(())
+    }
+    fn scope_exit(&mut self, span: Span) -> CResult<()> {
+        if self.scopes.pop().unwrap().values().any(Fact::active) {
+            return fail(span, "live typed slot cannot leave lexical scope");
+        }
+        Ok(())
+    }
+    fn field(&self, layout: usize, expr: &Spanned<Expr<'a>>) -> CResult<u16> {
+        let Expr::FieldSelector { field } = &expr.value else {
+            return fail(
+                expr.span,
+                "typed operation requires compile-time .field selector",
+            );
+        };
+        let body = Body::new(self.signatures, self.enums, None, self.module);
+        let resolved = body.resolve_product_field(
+            self.reservations[layout].ty,
+            field,
+            "unknown typed storage field",
+        )?;
+        require_type(field.span, resolved.value, ScalarType::U64)?;
+        1u16.checked_shl(resolved.ordinal)
+            .ok_or_else(|| Diagnostic {
+                phase: Phase::Type,
+                span: expr.span,
+                message: "typed field mask bound".into(),
+            })
+    }
+    fn call(
+        &mut self,
+        callee: &Spanned<Expr<'a>>,
+        args: &[Spanned<Expr<'a>>],
+        span: Span,
+    ) -> CResult<Fact> {
+        let role = match callee.value {
+            Expr::Name(name) => self.roles.get(name).copied(),
+            _ => None,
+        };
+        let Some((role, layout)) = role else {
+            // Restricted to ordinary named/path calls, as checked by Body.
+            if !matches!(callee.value, Expr::Name(_) | Expr::Path { .. }) {
+                return fail(
+                    callee.span,
+                    "typed storage source slice does not support indirect or receiver calls",
+                );
+            }
+            for a in args {
+                let x = self.expr(a)?;
+                self.ordinary(x, a.span)?;
+            }
+            return Ok(Fact::Plain);
+        };
+        match role {
+            Role::Open | Role::Close => {
+                for a in args {
+                    let x = self.expr(a)?;
+                    self.ordinary(x, a.span)?;
+                }
+                Ok(Fact::Plain)
+            }
+            Role::Reserve => {
+                let [domain] = args else {
+                    return fail(span, "reserve requires exact domain");
+                };
+                let value = self.expr(domain)?;
+                self.ordinary(value, domain.span)?;
+                Ok(Fact::Tuple(vec![
+                    Fact::Plain,
+                    Fact::Reserved {
+                        layout: layout.expect("verified reserve"),
+                        acquired: span.start,
+                    },
+                ]))
+            }
+            Role::ReleaseEmpty => {
+                let [domain, slot] = args else {
+                    return fail(span, "release requires domain and slot");
+                };
+                let value = self.expr(domain)?;
+                self.ordinary(value, domain.span)?;
+                match self.expr(slot)? {
+                    Fact::Slot {
+                        layout: actual,
+                        mask: 0,
+                        ..
+                    } if Some(actual) == layout => Ok(Fact::Plain),
+                    Fact::Slot { mask, .. } if mask != 0 => {
+                        fail(slot.span, "release requires empty initialized-field mask")
+                    }
+                    _ => fail(
+                        slot.span,
+                        "release requires actual matching acquired slot proof",
+                    ),
+                }
+            }
+            Role::InitField | Role::RollbackField => {
+                let (slot, selector, value) = match (role, args) {
+                    (Role::InitField, [slot, selector, value]) => (slot, selector, Some(value)),
+                    (Role::RollbackField, [slot, selector]) => (slot, selector, None),
+                    _ => return fail(span, "typed field operation arity"),
+                };
+                let Fact::Slot {
+                    layout: actual,
+                    acquired,
+                    mask,
+                } = self.expr(slot)?
+                else {
+                    return fail(
+                        slot.span,
+                        "typed field operation requires actual acquired slot proof",
+                    );
+                };
+                if Some(actual) != layout {
+                    return fail(
+                        slot.span,
+                        "typed field operation wrong concrete slot identity",
+                    );
+                }
+                let bit = self.field(actual, selector)?;
+                if let Some(value) = value {
+                    if mask & bit != 0 {
+                        return fail(selector.span, "typed slot field already initialized");
+                    }
+                    let x = self.expr(value)?;
+                    self.ordinary(x, value.span)?;
+                    Ok(Fact::Slot {
+                        layout: actual,
+                        acquired,
+                        mask: mask | bit,
+                    })
+                } else {
+                    if mask & bit == 0 {
+                        return fail(
+                            selector.span,
+                            "typed slot rollback requires initialized field",
+                        );
+                    }
+                    Ok(Fact::Tuple(vec![
+                        Fact::Slot {
+                            layout: actual,
+                            acquired,
+                            mask: mask & !bit,
+                        },
+                        Fact::Plain,
+                    ]))
+                }
+            }
+        }
+    }
+    fn expr(&mut self, node: &Spanned<Expr<'a>>) -> CResult<Fact> {
+        match &node.value {
+            Expr::Name(n) => self.lookup(n, node.span),
+            Expr::Number(_) | Expr::Bool(_) | Expr::StringLiteral(_) | Expr::Path { .. } => {
+                Ok(Fact::Plain)
+            }
+            Expr::Group(e) => self.expr(e),
+            Expr::Tuple(items) => Ok(Fact::Tuple(
+                items.iter().map(|x| self.expr(x)).collect::<CResult<_>>()?,
+            )),
+            Expr::Call { callee, arguments } => self.call(callee, arguments, node.span),
+            Expr::Binary { op, lhs, rhs } => {
+                let x = self.expr(lhs)?;
+                self.ordinary(x, lhs.span)?;
+                let skipped = matches!(op, crate::BinaryOp::And | crate::BinaryOp::Or)
+                    .then(|| self.scopes.clone());
+                let x = self.expr(rhs)?;
+                self.ordinary(x, rhs.span)?;
+                if skipped.is_some_and(|before| before != self.scopes) {
+                    return fail(rhs.span, "short-circuit RHS changes typed slot state");
+                }
+                Ok(Fact::Plain)
+            }
+            Expr::Unary { operand, .. } => {
+                let x = self.expr(operand)?;
+                self.ordinary(x, operand.span)?;
+                Ok(Fact::Plain)
+            }
+            Expr::Member { value, .. } => {
+                let x = self.expr(value)?;
+                self.ordinary(x, value.span)?;
+                Ok(Fact::Plain)
+            }
+            Expr::Index { value, index } => {
+                let x = self.expr(value)?;
+                self.ordinary(x, value.span)?;
+                let x = self.expr(index)?;
+                self.ordinary(x, index.span)?;
+                Ok(Fact::Plain)
+            }
+            Expr::StructLiteral { fields, .. } | Expr::NamedVariant { fields, .. } => {
+                for (_, v) in fields {
+                    let x = self.expr(v)?;
+                    self.ordinary(x, v.span)?;
+                }
+                Ok(Fact::Plain)
+            }
+            _ => fail(
+                node.span,
+                "typed storage bounded state proof does not support this expression",
+            ),
+        }
+    }
+    fn block(&mut self, block: &Spanned<Block<'a>>) -> CResult<bool> {
+        self.scopes.push(HashMap::new());
+        let terminal = self.block_contents(block)?;
+        self.scope_exit(block.span)?;
+        Ok(terminal)
+    }
+    fn block_contents(&mut self, block: &Spanned<Block<'a>>) -> CResult<bool> {
+        for (index, stmt) in block.value.statements.iter().enumerate() {
+            if self.stmt(stmt)? {
+                if index + 1 != block.value.statements.len() || block.value.tail.is_some() {
+                    return fail(
+                        stmt.span,
+                        "unreachable remainder is outside bounded typed slot proof",
+                    );
+                }
+                return Ok(true);
+            }
+        }
+        if let Some(tail) = &block.value.tail {
+            let x = self.expr(tail)?;
+            self.ordinary(x, tail.span)?;
+        }
+        Ok(false)
+    }
+    fn join(
+        &mut self,
+        states: Vec<Vec<Scope<'a>>>,
+        base: Vec<Scope<'a>>,
+        span: Span,
+    ) -> CResult<bool> {
+        if let Some(first) = states.first() {
+            if states.iter().any(|s| s != first) {
+                return fail(span, "inconsistent typed slot state at control-flow join");
+            }
+            self.scopes = first.clone();
+            Ok(false)
+        } else {
+            self.scopes = base;
+            for scope in &mut self.scopes {
+                for f in scope.values_mut() {
+                    if f.active() {
+                        *f = Fact::Moved;
+                    }
+                }
+            }
+            Ok(true)
+        }
+    }
+    fn stmt(&mut self, node: &Spanned<Statement<'a>>) -> CResult<bool> {
+        match &node.value {
+            Statement::Let { name, value, .. } => {
+                let x = self.expr(value)?;
+                self.bind(name, x)?;
+            }
+            Statement::LetTuple {
+                bindings, value, ..
+            } => {
+                let fact = self.expr(value)?;
+                let fields = match fact {
+                    Fact::Tuple(fields) if fields.len() == bindings.len() => fields,
+                    Fact::Plain => vec![Fact::Plain; bindings.len()],
+                    _ => return fail(value.span, "typed tuple proof shape mismatch"),
+                };
+                for (n, f) in bindings.iter().zip(fields) {
+                    self.bind(n, f)?;
+                }
+            }
+            Statement::Expr(e) => {
+                let x = self.expr(e)?;
+                self.ordinary(x, e.span)?;
+            }
+            Statement::Return(e) => {
+                if let Some(e) = e {
+                    let x = self.expr(e)?;
+                    self.ordinary(x, e.span)?;
+                }
+                self.check_exit(node.span)?;
+                return Ok(true);
+            }
+            Statement::Block(b) => return self.block(b),
+            Statement::If {
+                condition,
+                then_block,
+                otherwise,
+            } => {
+                let x = self.expr(condition)?;
+                self.ordinary(x, condition.span)?;
+                let base = self.scopes.clone();
+                let mut states = Vec::new();
+                if !self.block(then_block)? {
+                    states.push(self.scopes.clone());
+                }
+                self.scopes = base.clone();
+                if let Some(other) = otherwise {
+                    if !self.stmt(other)? {
+                        states.push(self.scopes.clone());
+                    }
+                } else {
+                    states.push(base.clone());
+                }
+                return self.join(states, base, node.span);
+            }
+            Statement::Match { value, arms } => {
+                let fact = self.expr(value)?;
+                let base = self.scopes.clone();
+                let mut states = Vec::new();
+                for arm in arms {
+                    self.scopes = base.clone();
+                    self.scopes.push(HashMap::new());
+                    let payload = match fact {
+                        Fact::Reserved { layout, acquired } => match arm.value.variant.value {
+                            "Ok" => Fact::Slot {
+                                layout,
+                                acquired,
+                                mask: 0,
+                            },
+                            "Err" => Fact::Plain,
+                            _ => {
+                                return fail(
+                                    arm.span,
+                                    "reserve result must use actual Ok/Err variant",
+                                );
+                            }
+                        },
+                        Fact::Plain => Fact::Plain,
+                        _ => {
+                            return fail(
+                                value.span,
+                                "typed slot state requires exact reserve result match",
+                            );
+                        }
+                    };
+                    if let Some(binding) = &arm.value.binding {
+                        self.bind(binding, payload)?;
+                    } else {
+                        self.ordinary(payload, arm.span)?;
+                    }
+                    if let Some(fields) = &arm.value.named_bindings {
+                        for (_, n) in fields {
+                            self.bind(n, Fact::Plain)?;
+                        }
+                    }
+                    let terminal = self.block(&arm.value.body)?;
+                    self.scope_exit(arm.span)?;
+                    if !terminal {
+                        states.push(self.scopes.clone());
+                    }
+                }
+                return self.join(states, base, node.span);
+            }
+            _ => {
+                return fail(
+                    node.span,
+                    "typed storage bounded state proof does not support this statement",
+                );
+            }
+        }
+        Ok(false)
+    }
+}
+// Opaque partial state cannot enter a user function or hide inside a
+// nominal aggregate/tuple signature. Ordinary Body validates the actual shape.
+fn contains_partial(
+    ty: ScalarType,
+    enums: &[EnumDef<'_>],
+    partial: &[ScalarType],
+    depth: u8,
+) -> bool {
+    if partial.contains(&ty) {
+        return true;
+    }
+    if depth == 32 {
+        return true;
+    }
+    match ty {
+        ScalarType::Product { id, .. } => enums[id as usize]
+            .product_types
+            .iter()
+            .any(|&t| contains_partial(t, enums, partial, depth + 1)),
+        ScalarType::Enum(id) | ScalarType::EnumWide { id, .. } => enums[id as usize]
+            .variants
+            .iter()
+            .any(|(_, t)| contains_partial(*t, enums, partial, depth + 1)),
+        _ => false,
+    }
+}
+pub(super) fn verify<'a>(
+    module: &crate::Module<'a>,
+    signatures: &HashMap<&'a str, Signature>,
+    enums: &[EnumDef<'a>],
+    reservations: &[Reservation],
+    roles: &HashMap<&'a str, (Role, Option<usize>)>,
+) -> CResult<()> {
+    // Even a user signature with a non-reserved InitSlot<T> instance
+    // must fail closed. Actual module links determine resource identity.
+    let mut partial: Vec<_> = reservations.iter().map(|r| r.slot).collect();
+    for item in &module.items {
+        if let Item::Resource(r) = &item.value {
+            if r.generic_origin.is_some_and(|origin| {
+                matches!(origin, "alloc::typed::InitSlot" | "alloc::typed::Outstate")
+            }) {
+                if let Ok(ty) = scalar(
+                    &Spanned {
+                        value: Type::Named(r.name.value),
+                        span: r.name.span,
+                    },
+                    enums,
+                ) {
+                    partial.push(ty);
+                }
+            }
+        }
+    }
+    for item in &module.items {
+        if let Item::Function(f) = &item.value {
+            let sig = &signatures[f.name.value];
+            if sig
+                .parameters
+                .iter()
+                .copied()
+                .chain(std::iter::once(sig.result))
+                .any(|ty| contains_partial(ty, enums, &partial, 0))
+            {
+                return fail(
+                    f.name.span,
+                    "typed partial slot cannot cross an ordinary function boundary",
+                );
+            }
+            let mut check = Check {
+                scopes: vec![HashMap::new()],
+                signatures,
+                enums,
+                reservations,
+                roles,
+                module: f.source_module,
+            };
+            for p in &f.parameters {
+                check.bind(&p.value.name, Fact::Plain)?;
+            }
+            check.block_contents(&f.body)?;
+            check.check_exit(f.body.span)?;
+        }
+    }
+    Ok(())
+}

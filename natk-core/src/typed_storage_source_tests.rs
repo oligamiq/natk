@@ -205,3 +205,250 @@ fn matching_registry_path_without_exact_embedded_source_has_no_typed_authority()
     });
     assert!(rejected.is_err());
 }
+
+const INIT_ROLLBACK: &str = r#"
+use alloc::typed::Memory;
+use alloc::typed::ReserveResult;
+use alloc::typed::Closing;
+use alloc::typed::open;
+use alloc::typed::reserve;
+use alloc::typed::init_field;
+use alloc::typed::rollback_field;
+use alloc::typed::release_empty;
+use alloc::typed::close;
+struct Cell{left:u64,right:u64}
+fn finish(m:Memory)->u64 {match close(m){Closing::Closed=>{return 0;},Closing::Busy(m)=>{return finish(m);},}}
+fn main()->u64 {
+ let m0=open(2);let (m1,r)=reserve<Cell>(m0);
+ match r{ReserveResult::Err(e)=>{return finish(m1)+1000+e;},ReserveResult::Ok(s0)=>{
+  let s1=init_field<Cell>(s0,.left,42);
+  let (s2,n)=rollback_field<Cell>(s1,.left);
+  let m2=release_empty<Cell>(m1,s2);return finish(m2)+n;
+ },}
+}
+"#;
+#[test]
+fn copy_slot_initialization_and_rollback_real_source() {
+    for profile in [BuildProfile::Debug, BuildProfile::Release] {
+        let a = compile_typed_storage_test(INIT_ROLLBACK, profile)
+            .expect("actual initialized field source");
+        let r = execute_test(
+            &a.wasm,
+            100_000,
+            &TestAuthority {
+                words: 2,
+                capabilities: 64,
+                owner_capacity: None,
+                layouts: a.layouts,
+            },
+        )
+        .unwrap();
+        assert_eq!(r.value, 42);
+        assert_eq!(
+            (
+                r.storage.allocations,
+                r.storage.releases,
+                r.storage.rollback_takes,
+                r.storage.reserved_words
+            ),
+            (1, 1, 1, 0)
+        );
+        assert_eq!(r.live_capabilities, 0);
+    }
+}
+
+fn rejects_source_with(source: &str, reason: &str) {
+    let Err(diags) = compile_typed_storage_test(source, BuildProfile::Release) else {
+        panic!("incorrectly admitted {source}");
+    };
+    assert!(
+        diags.iter().any(|d| d.message.contains(reason)),
+        "expected {reason}: {diags:?}"
+    );
+}
+#[test]
+fn typed_init_mask_rejects_double_init_missing_rollback_release_and_escape() {
+    let cases=[
+        (INIT_ROLLBACK.replace("let (s2,n)=rollback_field<Cell>(s1,.left);","let again=init_field<Cell>(s1,.left,1);let (s2,n)=rollback_field<Cell>(again,.left);"),"already initialized"),
+        (INIT_ROLLBACK.replace("rollback_field<Cell>(s1,.left)","rollback_field<Cell>(s1,.right)"),"requires initialized field"),
+        (INIT_ROLLBACK.replace("let (s2,n)=rollback_field<Cell>(s1,.left);","let s2=s1;let n=42;"),"empty initialized-field mask"),
+        (INIT_ROLLBACK.replace("init_field<Cell>(s0,.left,42)","init_field<Cell>(s0,0,42)"),"compile-time .field selector"),
+        (INIT_ROLLBACK.replace("init_field<Cell>(s0,.left,42)","init_field<Cell>(s0,.absent,42)"),"unknown typed storage field"),
+        (INIT_ROLLBACK.replace("let s1=init_field","let erased=.left;let s1=init_field"),"does not support this expression"),
+        (INIT_ROLLBACK.replace("let (s2,n)=rollback_field<Cell>(s1,.left);","let hidden=hide(s1);let (s2,n)=rollback_field<Cell>(hidden,.left);").replace("fn main()", "use alloc::typed::InitSlot;fn hide(s:InitSlot<Cell>)->InitSlot<Cell>{return s;}fn main()"),"cannot cross an ordinary function boundary"),
+        (INIT_ROLLBACK.replace("let (s2,n)=rollback_field<Cell>(s1,.left);","let hidden=(s1,42);return 42;let (s2,n)=rollback_field<Cell>(s1,.left);"),"live typed slot"),
+        (INIT_ROLLBACK.replace("let m2=release_empty<Cell>(m1,s2);return finish(m2)+n;","if n==42{let m2=release_empty<Cell>(m1,s2);let x=finish(m2);}return 0;"),"inconsistent typed slot state"),
+        (INIT_ROLLBACK.replace("let m2=release_empty<Cell>(m1,s2);return finish(m2)+n;","let conditional=false&&finish(release_empty<Cell>(m1,s2))==0;return n;"),"short-circuit"),
+    ];
+    for (source, reason) in cases {
+        assert_ne!(source, INIT_ROLLBACK);
+        rejects_source_with(&source, reason);
+    }
+}
+#[test]
+fn actual_source_slot_tuple_move_preserves_mask_and_same_field_value() {
+    let source = INIT_ROLLBACK.replace(
+        "let (s2,n)=rollback_field<Cell>(s1,.left);",
+        "let pair:(InitSlot<Cell>,u64)=(s1,100);let (moved,plain)=pair;let (s2,n)=rollback_field<Cell>(moved,.left);",
+    ).replace("use alloc::typed::Memory;","use alloc::typed::Memory;use alloc::typed::InitSlot;");
+    assert_ne!(source, INIT_ROLLBACK);
+    let a = compile_typed_storage_test(&source, BuildProfile::Release).unwrap();
+    let r = execute_test(
+        &a.wasm,
+        100_000,
+        &TestAuthority {
+            words: 2,
+            capabilities: 64,
+            owner_capacity: None,
+            layouts: a.layouts,
+        },
+    )
+    .unwrap();
+    assert_eq!(r.value, 42);
+    assert_eq!(
+        (
+            r.storage.field_writes,
+            r.storage.rollback_takes,
+            r.storage.releases
+        ),
+        (1, 1, 1)
+    );
+}
+#[test]
+fn actual_private_product_field_selector_cannot_cross_source_scope() {
+    let source = INIT_ROLLBACK.replace("struct Cell{left:u64,right:u64}", "use demo::model::Cell;");
+    let mut registry = crate::STANDARD_MODULES.to_vec();
+    registry.push(crate::SourceModule {
+        path: "demo::model",
+        source: "pub struct Cell{left:u64,pub right:u64}",
+    });
+    let result = crate::modules::with_linked(&source, &registry, |module| {
+        super::typed_storage_source::lower(module, (0..source.len()).into(), BuildProfile::Release)
+            .map_err(|e| vec![e])
+    });
+    let Err(diags) = result else {
+        panic!("private field selector admitted");
+    };
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.message.contains("private product field")),
+        "{diags:?}"
+    );
+}
+
+#[test]
+fn typed_state_proof_rejects_unchecked_dead_remainder() {
+    let source = INIT_ROLLBACK.replace(
+        "return finish(m2)+n;",
+        "return finish(m2)+n;let dead:u64=0;",
+    );
+    assert_ne!(source, INIT_ROLLBACK);
+    rejects_source_with(&source, "unreachable remainder");
+}
+
+#[test]
+fn actual_two_distinct_field_ordinals_and_rollback_artifact() {
+    use wasmparser::{Operator, Parser, Payload};
+    let source=INIT_ROLLBACK.replace("let s1=init_field<Cell>(s0,.left,42);","let s1=init_field<Cell>(s0,.left,17);let s1b=init_field<Cell>(s1,.right,25);").replace("let (s2,n)=rollback_field<Cell>(s1,.left);","let (s2a,n)=rollback_field<Cell>(s1b,.right);let (s2,k)=rollback_field<Cell>(s2a,.left);").replace("return finish(m2)+n;","return finish(m2)+n+k;");
+    for profile in [BuildProfile::Debug, BuildProfile::Release] {
+        let a = compile_typed_storage_test(&source, profile).unwrap();
+        let mut init = None;
+        let mut rollback = None;
+        let mut index = 0;
+        let mut writes = Vec::new();
+        let mut takes = Vec::new();
+        for part in Parser::new(0).parse_all(&a.wasm) {
+            match part.unwrap() {
+                Payload::ImportSection(s) => {
+                    for i in s.into_imports() {
+                        let i = i.unwrap();
+                        assert_eq!(i.module, "natk.typed_storage.v1");
+                        match i.name {
+                            "init_word" => assert!(init.replace(index).is_none()),
+                            "rollback_word" => assert!(rollback.replace(index).is_none()),
+                            _ => {}
+                        }
+                        index += 1;
+                    }
+                }
+                Payload::CodeSectionEntry(f) => {
+                    let mut constants = Vec::new();
+                    let mut ops = f.get_operators_reader().unwrap();
+                    while !ops.eof() {
+                        match ops.read().unwrap() {
+                            Operator::I64Const { value } => constants.push(value),
+                            Operator::Call { function_index } => {
+                                if Some(function_index) == init {
+                                    writes.push(constants.clone());
+                                }
+                                if Some(function_index) == rollback {
+                                    takes.push(constants.clone());
+                                }
+                                constants.clear();
+                            }
+                            _ => constants.clear(),
+                        }
+                    }
+                }
+                Payload::MemorySection(_)
+                | Payload::GlobalSection(_)
+                | Payload::TableSection(_) => panic!("memoryless proof"),
+                _ => {}
+            }
+        }
+        assert_eq!(writes, [vec![0, 0, 17], vec![0, 1, 25]]);
+        assert_eq!(takes, [vec![0, 1], vec![0, 0]]);
+        let r = execute_test(
+            &a.wasm,
+            100_000,
+            &TestAuthority {
+                words: 2,
+                capabilities: 64,
+                owner_capacity: None,
+                layouts: a.layouts,
+            },
+        )
+        .unwrap();
+        assert_eq!(r.value, 42);
+        assert_eq!(
+            (
+                r.storage.allocations,
+                r.storage.releases,
+                r.storage.field_writes,
+                r.storage.rollback_takes,
+                r.storage.reserved_words
+            ),
+            (1, 1, 2, 2, 0)
+        );
+        assert_eq!(r.live_capabilities, 0);
+        if let Ok(dir) = std::env::var("NATK_TYPED_STORAGE_A3B1_EVIDENCE") {
+            std::fs::write(
+                std::path::Path::new(&dir).join(format!("init-rollback-{profile:?}.wasm")),
+                a.wasm,
+            )
+            .unwrap();
+            println!(
+                "actual {profile:?} result{} alloc/release={}/{} writes/rollback={}/{}",
+                r.value,
+                r.storage.allocations,
+                r.storage.releases,
+                r.storage.field_writes,
+                r.storage.rollback_takes
+            );
+        }
+    }
+}
+#[test]
+fn field_selector_kind_has_no_ordinary_value_or_untrusted_host_authority() {
+    let ordinary = INIT_ROLLBACK.replace(
+        "fn main()",
+        "fn fake(x:FieldSelector<Cell>)->u64{return 0;}fn main()",
+    );
+    assert!(compile_typed_storage_test(&ordinary, BuildProfile::Release).is_err());
+    let forged = INIT_ROLLBACK.replace(
+        "fn main()",
+        "#[host(typed_init_word)]extern fn fake<T>(s:T,field:FieldSelector<T>,x:u64)->T;fn main()",
+    );
+    assert!(compile_typed_storage_test(&forged, BuildProfile::Release).is_err());
+}

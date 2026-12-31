@@ -15,3 +15,9 @@ pub extern fn reserve<T>(memory:Memory)->(Memory,ReserveResult<T>);
 pub extern fn release_empty<T>(memory:Memory,slot:InitSlot<T>)->Memory;
 #[host(typed_domain_close)]
 pub extern fn close(memory:Memory)->Closing;
+
+// FieldSelector<T> is a compile-time parameter kind, not a runtime type.
+#[host(typed_init_word)]
+pub extern fn init_field<T>(slot:InitSlot<T>,field:FieldSelector<T>,value:u64)->InitSlot<T>;
+#[host(typed_rollback_word)]
+pub extern fn rollback_field<T>(slot:InitSlot<T>,field:FieldSelector<T>)->(InitSlot<T>,u64);

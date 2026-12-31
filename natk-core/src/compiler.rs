@@ -726,6 +726,12 @@ struct ReceiverSignature {
     public: bool,
 }
 #[derive(Debug, Clone)]
+struct TypedFieldOperand {
+    owner: ScalarType,
+    layout: u64,
+    parameter: usize,
+}
+#[derive(Debug, Clone)]
 struct Signature {
     index: u32,
     is_async: bool,
@@ -737,12 +743,17 @@ struct Signature {
     // Compiler-supplied actual finalized layout ordinal for the
     // exact typed reserve host operation. No ordinary source value.
     typed_layout: Option<u64>,
+    typed_field: Option<TypedFieldOperand>,
 }
 impl Signature {
     fn abi_parameters(&self) -> Vec<ValType> {
         self.parameters
             .iter()
-            .flat_map(|ty| ty.layout().iter().copied())
+            .enumerate()
+            .flat_map(|(index, ty)| {
+                self.typed_field.as_ref().filter(|field| field.parameter == index)
+                    .map(|_| ValType::I64).into_iter().chain(ty.layout().iter().copied())
+            })
             .chain(self.typed_layout.map(|_| ValType::I64))
             .collect()
     }
@@ -2469,12 +2480,23 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 let outer_owned_args = self.active_owned_args;
                 let outer_task_args = self.active_task_args;
                 let mut returned = Vec::new();
-                for ((arg, arg_ty), mode) in receiver
+                for (index, ((arg, arg_ty), mode)) in receiver
                     .into_iter()
                     .chain(arguments.iter())
                     .zip(&sig.parameters)
                     .zip(&sig.refs)
+                    .enumerate()
                 {
+                    if let Some(field) = sig.typed_field.as_ref().filter(|f| f.parameter == index) {
+                        let Expr::FieldSelector { field: selector } = &arg.value else {
+                            return fail(arg.span, "typed field operation requires a compile-time .field selector");
+                        };
+                        let selected = self.resolve_product_field(field.owner, selector, "unknown typed storage field")?;
+                        require_type(selector.span, selected.value, ScalarType::U64)?;
+                        self.push(I::I64Const(field.layout as i64));
+                        self.push(I::I64Const(selected.ordinal as i64));
+                        continue;
+                    }
                     if let Some(mutable) = mode {
                         let Expr::Unary { op, operand } = &arg.value else {
                             return fail(arg.span, "owner roundtrip requires explicit & or &mut");
@@ -4555,6 +4577,7 @@ fn typed_signature_shape(
         flavor: None,
         receiver: None,
         typed_layout: None,
+        typed_field: None,
     })
 }
 fn ordinary_signature<'src>(
@@ -5253,6 +5276,7 @@ fn lower<'src>(
             flavor: None,
             receiver: None,
             typed_layout: None,
+            typed_field: None,
         };
         types.ty().function(sig.abi_parameters(), sig.abi_results());
         let abi = if typed_scope_primitive(primitive) {

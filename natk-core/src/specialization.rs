@@ -413,8 +413,27 @@ impl<'a> Context<'a> {
                 }
             }
             Item::Host(h) => {
-                for p in &mut h.parameters {
-                    self.lower_type(&mut p.value.ty, env)?;
+                for (index, p) in h.parameters.iter_mut().enumerate() {
+                    if h.typed_storage
+                        .and_then(crate::ast::TypedStorageHost::selector)
+                        == Some(index)
+                    {
+                        match &mut p.value.ty.value {
+                            Type::Applied { name, arguments }
+                                if name.value == "FieldSelector" && arguments.len() == 1 =>
+                            {
+                                self.lower_type(&mut arguments[0], env)?
+                            }
+                            _ => {
+                                return Err(error(
+                                    p.value.ty.span,
+                                    "invalid trusted compile-time field selector",
+                                ));
+                            }
+                        }
+                    } else {
+                        self.lower_type(&mut p.value.ty, env)?;
+                    }
                 }
                 if let Some(ty) = &mut h.result {
                     self.lower_type(ty, env)?;

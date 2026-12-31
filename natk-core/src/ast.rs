@@ -55,6 +55,16 @@ pub(crate) enum TypedStorageHost {
     Reserve,
     ReleaseEmpty,
     Close,
+    InitField,
+    RollbackField,
+}
+impl TypedStorageHost {
+    pub(crate) fn selector(self) -> Option<usize> {
+        match self {
+            Self::InitField | Self::RollbackField => Some(1),
+            _ => None,
+        }
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostDecl<'src> {

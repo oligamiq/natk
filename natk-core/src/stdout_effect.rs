@@ -842,6 +842,7 @@ fn compile_policy(function: &Function<'_>, profile: BuildProfile) -> CResult<Tra
             flavor: None,
             receiver: None,
             typed_layout: None,
+            typed_field: None,
         },
     );
     let mut body = Body::new(&sigs, &[], Some(ScalarType::U64), function.source_module);
