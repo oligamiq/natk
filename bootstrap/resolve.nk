@@ -42,6 +42,8 @@ use bootstrap::module_parser::generic_parameters;
 use bootstrap::module_parser::named_payload_fields;
 use bootstrap::syntax::type_parse;
 use bootstrap::syntax::empty;
+use bootstrap::typed_contract::typed_contract_path;
+use bootstrap::typed_contract::typed_contract_matches;
 
 #[copy]
 pub struct Resolution{pub code:u64,pub start:u64,pub end:u64,pub value:u64}
@@ -82,6 +84,8 @@ fn target_path(s:&Input,a:u64,b:u64)->u64{
     if word(&s,a,b,"@wasi-p1")||word(&s,a,b,"@wasi-p1-debug"){return 1;}
     if word(&s,a,b,"@wasi-p2")||word(&s,a,b,"@wasi-p2-debug"){return 2;}
     if word(&s,a,b,"@wasi-p3")||word(&s,a,b,"@wasi-p3-debug"){return 3;}
+    if word(&s,a,b,"@typed-copy")||word(&s,a,b,"@typed-copy-dbg"){return 4;}
+    if word(&s,a,b,"@typed-owner")||word(&s,a,b,"@typed-owner-dbg"){return 5;}
     return missing();
 }
 pub fn request_target(s:&Input,t:&Block)->u64{
@@ -93,7 +97,7 @@ pub fn request_target(s:&Input,t:&Block)->u64{
 pub fn request_optimize(s:&Input,t:&Block)->bool{
     let a:u64=record_field(&t,0,2);let b:u64=record_field(&t,0,3);
     if a!=0||b==missing(){return false;}
-    return !word(&s,a,b,"@core-debug")&&!word(&s,a,b,"@wasi-p1-debug")&&!word(&s,a,b,"@wasi-p2-debug")&&!word(&s,a,b,"@wasi-p3-debug");
+    return !word(&s,a,b,"@core-debug")&&!word(&s,a,b,"@wasi-p1-debug")&&!word(&s,a,b,"@wasi-p2-debug")&&!word(&s,a,b,"@wasi-p3-debug")&&!word(&s,a,b,"@typed-copy-dbg")&&!word(&s,a,b,"@typed-owner-dbg");
 }
 fn reserved(s:&Input,a:u64,b:u64)->bool{return word(&s,a,b,"u64")||word(&s,a,b,"bool")||word(&s,a,b,"str16");}
 pub fn find_module(s:&Input,t:&Block,a:u64,b:u64)->u64{
@@ -165,7 +169,7 @@ fn module_for_path(s:&Input,t:&Block,a:u64,b:u64)->u64{
     }
     return missing();
 }
-fn scan_source(s:&Input,t:&mut Block,id:u64,st:u64,en:u64)->Resolution{
+fn scan_source(s:&Input,t:&mut Block,id:u64,st:u64,en:u64,trusted_typed:bool)->Resolution{
     let mut p:u64=st;
     while p<=en{
         let tok:Token=next(&s,p);
@@ -175,7 +179,7 @@ fn scan_source(s:&Input,t:&mut Block,id:u64,st:u64,en:u64)->Resolution{
         match item(&s,p,en){
             Parsed::Err(e)=>{return err(2,e.start,e.end);},
             Parsed::Ok(n)=>{
-                if n.end<=p||n.end>en||((n.aux&8)!=0&&n.kind!=60&&n.kind!=65&&n.kind!=64&&n.kind!=62&&n.kind!=68){return err(2,p,n.end);}
+                if n.end<=p||n.end>en||((n.aux&8)!=0&&n.kind!=60&&n.kind!=65&&n.kind!=64&&n.kind!=62&&n.kind!=68&&!(n.kind==63&&trusted_typed)){return err(2,p,n.end);}
                 if n.kind==66&&id!=0{return err(2,n.start,n.end);}
                 if n.kind==68{
                     if !add(&mut t,4,id,n.name_start,n.name_end,n.start,n.end,68,n.aux,missing()){return err(8,n.start,n.end);}
@@ -326,13 +330,15 @@ pub fn build(s:&Input,t:&mut Block)->Resolution{
     if table_length(&t)!=0{return err(8,0,0);}
     if !valid_utf8(&s)||len==0{return err(1,0,len);}
     let mut p:u64=0;
+    let mut mode:u64=0;let mut base:bool=false;let mut owner:bool=false;
     while p<len{
         let path_start:u64=p;
         while p<len&&byte(&s,p)!=10{p=p+1;}
         if p>=len{return err(1,path_start,len);}
         let path_end:u64=p;
         if path_start==0{
-            if target_path(&s,path_start,path_end)==missing(){return err(4,path_start,path_end);}
+            mode=target_path(&s,path_start,path_end);
+            if mode==missing(){return err(4,path_start,path_end);}
         }else{
             if !canonical_path(&s,path_start,path_end){return err(4,path_start,path_end);}
             if find_module(&s,&t,path_start,path_end)!=missing(){return err(3,path_start,path_end);}
@@ -351,12 +357,20 @@ pub fn build(s:&Input,t:&mut Block)->Resolution{
         if len-start<3||n>len-start-3{return err(1,start,len);}
         let end:u64=start+n;
         if byte(&s,end)!=10||byte(&s,end+1)!=64||byte(&s,end+2)!=10{return err(1,end,end+3);}
+        // Exact checked-in source and path, and explicit private request.
+        // No ordinary module or generic host gets a name-based privilege.
+        let mut contract:u64=0;if path_start!=0{contract=typed_contract_path(&s,path_start,path_end);}
+        if contract!=0{
+            if mode<4||(contract==2&&mode!=5)||!typed_contract_matches(&s,contract,start,end){return err(4,path_start,path_end);}
+            if contract==1{base=true;}else{owner=true;}
+        }
         let id:u64=record_count(&t);
         if !add(&mut t,1,id,path_start,path_end,start,end,0,0,id){return err(8,start,end);}
-        let scanned:Resolution=scan_source(&s,&mut t,id,start,end);
+        let scanned:Resolution=scan_source(&s,&mut t,id,start,end,contract!=0);
         if scanned.code!=0{return scanned;}
         p=end+3;
     }
+    if mode>=4&&(!base||(mode==5&&!owner)){return err(4,0,0);}
     let mut i:u64=0;
     while i<record_count(&t){
         if record_field(&t,i,0)==3{

@@ -74,6 +74,10 @@ fn artifact(query: &str) -> Artifact {
         path: "bootstrap::resolve",
         source,
     });
+    registry.push(SourceModule {
+        path: "bootstrap::typed_contract",
+        source: include_str!("../../bootstrap/typed_contract.nk"),
+    });
     compile_with_modules(&DRIVER.replace("QUERY", query), &registry).unwrap()
 }
 fn bundle(units: &[(&str, &str)]) -> Vec<u8> {
@@ -163,7 +167,11 @@ fn actual_transitive_bootstrap_registry_resolves_without_path_special_cases() {
         entries.push((m.path, m.source));
     }
     for m in STANDARD_MODULES {
-        entries.push((m.path, m.source));
+        // Ordinary transitive bundle has no private typed test request.
+        // Exact typed modules are intentionally rejected by that mode.
+        if !matches!(m.path,"alloc::typed"|"alloc::typed::test_owner"){
+            entries.push((m.path, m.source));
+        }
     }
     entries.extend_from_slice(&[
         (
@@ -185,6 +193,10 @@ fn actual_transitive_bootstrap_registry_resolves_without_path_special_cases() {
         (
             "bootstrap::resolve",
             include_str!("../../bootstrap/resolve.nk"),
+        ),
+        (
+            "bootstrap::typed_contract",
+            include_str!("../../bootstrap/typed_contract.nk"),
         ),
     ]);
     assert_eq!(run(&a, bundle(&entries)), 0);

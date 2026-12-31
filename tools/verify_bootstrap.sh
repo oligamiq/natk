@@ -9,6 +9,7 @@ if [[ $# != 1 ]]; then
     echo "usage: $0 NEW_OUTPUT_DIRECTORY" >&2
     exit 2
 fi
+python3 tools/generate_native_typed_contract.py --check
 mkdir -- "$1"
 d=$(realpath "$1")
 python3 tools/bundle_bootstrap.py "$d/compiler.nkb"

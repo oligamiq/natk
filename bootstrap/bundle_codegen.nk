@@ -1113,6 +1113,10 @@ pub fn prepare_bundle_initial(s:&Input,symbols:&mut Block,layout:&mut Block,sigs
     if length(&symbols)!=0||length(&layout)!=0||length(&sigs)!=0{return initial_bad(100);}
     let r:Resolution=build(&s,&mut symbols);
     if r.code!=0{return initial_bad(pack_status(110+r.code,r.start,r.end));}
+    // Private typed-request framing and exact contract admission only.
+    // Until the actual typed checker and emission exist, publish nothing.
+    let target:u64=request_target(&s,&symbols);
+    if target==4||target==5{return initial_bad(108);}
     let l:LayoutResult=collect_resolved_layouts(&s,&symbols,&mut layout);
     if l.code!=0{return initial_bad(pack_status(130+l.code,l.start,l.end));}
     let sig:SignatureResult=collect_initial(&s,&symbols,&mut layout,&mut sigs);

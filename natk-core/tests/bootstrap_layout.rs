@@ -32,6 +32,10 @@ const MODULES: &[SourceModule<'static>] = &[
         source: include_str!("../../bootstrap/resolve.nk"),
     },
     SourceModule {
+        path: "bootstrap::typed_contract",
+        source: include_str!("../../bootstrap/typed_contract.nk"),
+    },
+    SourceModule {
         path: "bootstrap::layout",
         source: include_str!("../../bootstrap/layout.nk"),
     },

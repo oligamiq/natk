@@ -19,7 +19,9 @@ profile through root-only transport metadata: @core-debug, @core-release,
 @wasi-p1, @wasi-p2, @wasi-p3 and their -debug variants. Unsupported native
 Debug targets are rejected by the compiler (status108), never substituted.
 This is not Natk source syntax and is not an inferred capability.
-CRLF/source bytes are preserved, not normalized.
+Private admission-test transport --private-typed-test copy|owner selects
+@typed-copy/@typed-owner (or -dbg). These are requests, never runtime authority;
+actual typed emission is not yet supported. CRLF/source bytes are preserved.
 
 A nonzero compiler status encodes code in low 10 bits, source start in the
 next 27 bits, source end in the top 27 bits. Offsets are absolute bundle byte
@@ -117,18 +119,19 @@ def main() -> None:
     parser.add_argument("--source", type=Path, help="pack an explicit user root source instead of bootstrap compiler sources")
     parser.add_argument("--module", action="append", nargs=2, metavar=("PATH", "FILE"), default=[])
     parser.add_argument("--target", choices=("core-memoryless", "wasi-p1", "wasi-p2", "wasi-p3"), default="core-memoryless")
+    parser.add_argument("--private-typed-test", choices=("copy","owner"), help="private explicit typed admission-test request (not authority)")
     profile = parser.add_mutually_exclusive_group()
     profile.add_argument("--profile", choices=("release", "debug"))
     profile.add_argument("--debug", dest="profile", action="store_const", const="debug")
     profile.add_argument("--release", "-r", dest="profile", action="store_const", const="release")
     args = parser.parse_args()
     if args.decode_status is not None:
-        if args.output or args.source or args.module or args.profile or args.target != "core-memoryless":
+        if args.output or args.source or args.module or args.profile or args.private_typed_test or args.target != "core-memoryless":
             parser.error("bundle creation options and --decode-status are mutually exclusive")
         decode_status(args.decode_status, args.bundle)
     elif args.output is not None and args.bundle is None:
         if args.source is None:
-            if args.module or args.profile is not None or args.target != "core-memoryless":
+            if args.module or args.profile is not None or args.private_typed_test or args.target != "core-memoryless":
                 parser.error("target/profile and modules need --source")
             write_bundle(args.output)
         else:
@@ -136,7 +139,10 @@ def main() -> None:
             names = [name for name, _ in modules]
             if len(set(names)) != len(names) or any(not n or n.startswith("@") or "\n" in n or "\r" in n for n in names):
                 parser.error("module paths must be unique canonical source names")
-            write_bundle(args.output, [(root_marker(args.target, args.profile), args.source), *sorted(modules)])
+            if args.private_typed_test and args.target!="core-memoryless":
+                parser.error("private typed test request cannot be combined with an ordinary target")
+            marker=(f"@typed-{args.private_typed_test}"+("-dbg" if args.profile=="debug" else "")) if args.private_typed_test else root_marker(args.target,args.profile)
+            write_bundle(args.output, [(marker, args.source), *sorted(modules)])
     else:
         parser.error("supply an output path or --decode-status STATUS [--bundle FILE]")
 
