@@ -968,3 +968,104 @@ claim. C3A bounded init/rollback gate verified. Next C3B actual
 commit/full mask, Live-only nonconsuming read with exact retained
 owner token, take/residual mask, drain+release physical import dedup.
 Owner target5 remains unsupported.
+
+## Stage4A3c3b — Native full Copy commit/read/take and residual drain
+
+Private exact checked base host roles81–84 add commit, read, take
+and logical release_outstate. Actual concrete Outstate<T> is a
+distinct opaque resource from InitSlot<T>; the trusted specialized
+header resolves exact T, the resource/template identity, and the
+actual logical return tuple. Both slot phases are real MustSettle
+roots and existing aggregate propagation applies. No ordinary host
+privilege and no owner-mode5 emission.
+
+Logical role84 shares **precisely** physical role77 release_empty.
+Assign physical import indices by the canonical role, not by the
+number of concrete specializations or the logical phase; either
+logical release may be the first actual demand. Logical source
+phase validation remains separate. Raw read_word has signature
+(slot,layout,field)->word only; one actual source owner expression
+is evaluated and consumed by Body once. A fresh compiler local
+stores that exact original token, then two physical local.get
+operands retain it as the first result lane under the one raw
+nonconsuming read Call. The returned word is the second result lane;
+no fabricated/reissued/duplicated logical owner. Raw backend does
+not consume or rotate the token on read. Take/rollback consume and
+return the actual new token. Actual source read/field ordinal,
+privacy and value kind are checked with the same trusted erased
+selector mechanism.
+
+Extend actual lexical mask proof to phase Init=1, Live=2,
+Residual=3. Commit requires actual same acquired InitSlot,
+complete concrete mask from finalized product width. Read requires
+Live and **full initialized mask**, actual bit and exact layout,
+returns unchanged acquisition/mask/phase. Take only Live or
+Residual, selected bit present, clears that bit and enters
+Residual. Even an untaken field cannot be read after first take;
+release_outstate requires Residual and zero mask; release_empty
+requires Init and zero mask. Existing phase/mask proof checks
+every branch/return and ordinary boundary, so actual noncopy
+owner alias or wildcard discard cannot bypass phase checks.
+No new grammar or ordinary statement semantics. Existing bounded
+private Copy-u64 layouts, receiver-only-demand restriction,
+unsupported loops/assignments/receiver operations and independently
+granted raw test authority remain unchanged.
+
+TDD exact prior C3A Stage3 PID2491292 (COPY_COMMIT RED154,
+no artifact). Native candidate PID2493386 actual compiler build
+exit0 41.24s, actual basic source872B both profiles. Expanded
+candidate PID2495349 exit0 1.49s: 12 positive scenarios × two
+profiles emitted validated artifacts; 19 phase/state negative
+source cases × two profiles no publication. Read-only review
+found no concrete phase/owner/import-index issue; exact raw
+physical-role equivalence confirmed against backend.
+Candidate raw execution PID2497013 exit0 27.80s: 24 actual Native
+outputs, independently checked descriptor/physical field operands/
+canonical raw import signatures and actual local.set/local.get/
+local.get/selector Call prefix for every read, host execution and
+separate Rust compile+raw parity. Single59, nested commit/read59,
+tuple move59, take-only42, both reads84, initial refusal1000;
+mixed success101 allocation/release2/2, writes/commit/read/take/
+rollback3/1/2/2/1; mixed retry59 same except reads0 and refusal1.
+Distinct concrete T success126 allocation/releases2/2,
+write/commit/read/take4/2/2/4; second refusal1059 allocation/
+release1/1, write/commit/read/take2/1/1/2. Reverse logical release
+demand order59 in success and refusal, actual same raw release
+import. Every actual execution no live capabilities, no reserved
+words, no workers; ordinary loader rejects. No Rust test-program
+fallback. Source cases and receipts under
+`/mnt/xubuntu-extra/natk-list-stage4a3c3b-native-live-evidence/`.
+
+Final frozen source stock3gen PID2498260 exit0 132.28s:
+29 modules, 1,354,114-byte bundle SHA256
+`12eed559eebafcde7d8dfda7035537f7432d5d817dccf135df9866fa7ad2af83`.
+Three fresh 710,332-byte Native compiler outputs, byte-identical,
+Wasm1+multivalue validated, SHA256
+`9e58a08cd93d07e9e93ba1791693c476f9cee076324934afecbf1cc32716b276`;
+40.72/40.69/40.72s respectively. Final stage3 actual source rebuilt
+24 Live/Residual outputs and validated all 19 negative cases in both
+profiles, forged host, ordinary/private mode admission and owner mode
+denied. C3A20 init/rollback, C2 reserve8, C1 admission + ordinary
+scalar42 and five actual Flavor suites (including guarded 341 case
+runtime parity) pass. Evidence: `final/` beneath the receipt path above.
+
+Final separate host execution and broad regression PID2504098 exit0
+441.10s. Exact final stock's 24 Live/Residual, 20 Init and 8 Reserve
+Native profile artifacts were exercised with independent authorized
+raw layouts and separate Rust parity, 3/3 focused tests. Default
+Rust lib and 13 integration suites passed 201 checks, including
+actual freshly compiled Natk-written compiler negative source
+tests. Extra ordinary bundle/branch regressions, exact stock
+source_read external parity, and analysis/formatter/LSP 53 tests
+PID2526748 exit0 30.95s (56 additional passes). Total 260 scoped
+test passes, zero failures, four explicit existing external ignores
+in default broad run; exact source_read rerun separately, three
+external gates not rerun. This is not a full workspace run. Generator
+`--check`, artifact hashes and fresh stock byte comparison passed.
+Private owner-test mode remains fail-closed pending separate actual
+C4 Native resource validation and emission. No general public typed
+frontend/backend admission.
+A fixture-only trailing-space cleanup was independently retested,
+PID2530965 exit0: all 24 actual regenerated Native Wasm files
+byte-identical to final receipts, all source negative gates, and
+separate exact raw Native/Rust parity 1/1.

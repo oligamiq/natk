@@ -1734,3 +1734,410 @@ fn actual_native_typed_init_rejects_field_state_escapes_and_untrusted_selectors(
         137,
     );
 }
+
+// Exact Native source and runtime check. Raw read preserves the one actual
+// physical token without returning a second owner; the source result
+// reconstructed by Native is the same token and actual observed word.
+#[test]
+fn actual_native_typed_live_read_take_and_release_match_rust() {
+    use super::host_typed_storage::{FieldKind, FieldLayout};
+    use super::host_typed_storage_abi::{HostLayout, Report};
+    use wasmparser::{Operator, Parser, Payload, TypeRef, ValType};
+    const SIMPLE: &str = include_str!("../tests/fixtures/native-typed-commit.nk");
+    const MIXED: &str = include_str!("../tests/fixtures/native-typed-commit-mixed.nk");
+    const DISTINCT: &str = include_str!("../tests/fixtures/native-typed-commit-distinct.nk");
+    const ORDER: &str = include_str!("../tests/fixtures/native-typed-commit-release-order.nk");
+    let dir = std::env::var("NATK_NATIVE_TYPED_LIVE_EVIDENCE").ok();
+    // value, alloc, release, writes, commit, read, take, rollback, refusal
+    let cases = [
+        ("one", SIMPLE.to_string(), 2, (59, 1, 1, 2, 1, 1, 2, 0, 0)),
+        (
+            "nested-read",
+            include_str!("../tests/fixtures/native-typed-commit-nested-read.nk").to_string(),
+            2,
+            (59, 1, 1, 2, 1, 1, 2, 0, 0),
+        ),
+        (
+            "tuple-move",
+            include_str!("../tests/fixtures/native-typed-commit-tuple-move.nk").to_string(),
+            2,
+            (59, 1, 1, 2, 1, 1, 2, 0, 0),
+        ),
+        (
+            "take-only",
+            include_str!("../tests/fixtures/native-typed-commit-take-only.nk").to_string(),
+            2,
+            (42, 1, 1, 2, 1, 0, 2, 0, 0),
+        ),
+        (
+            "read-both",
+            include_str!("../tests/fixtures/native-typed-commit-read-both.nk").to_string(),
+            2,
+            (84, 1, 1, 2, 1, 2, 2, 0, 0),
+        ),
+        (
+            "initial-refusal",
+            SIMPLE.replace("open(2)", "open(1)"),
+            1,
+            (1000, 0, 0, 0, 0, 0, 0, 0, 1),
+        ),
+        (
+            "mixed-success",
+            MIXED.to_string(),
+            4,
+            (101, 2, 2, 3, 1, 2, 2, 1, 0),
+        ),
+        (
+            "mixed-retry",
+            MIXED.replace("open(4)", "open(2)"),
+            2,
+            (59, 2, 2, 3, 1, 0, 2, 1, 1),
+        ),
+        (
+            "distinct-success",
+            DISTINCT.to_string(),
+            4,
+            (126, 2, 2, 4, 2, 2, 4, 0, 0),
+        ),
+        (
+            "distinct-refusal",
+            DISTINCT.replace("open(4)", "open(2)"),
+            2,
+            (1059, 1, 1, 2, 1, 1, 2, 0, 1),
+        ),
+        (
+            "outstate-first",
+            ORDER.to_string(),
+            4,
+            (59, 2, 2, 2, 1, 1, 2, 0, 0),
+        ),
+        (
+            "outstate-first-refusal",
+            ORDER.replace("open(4)", "open(2)"),
+            2,
+            (59, 1, 1, 2, 1, 1, 2, 0, 1),
+        ),
+    ];
+    let authority = |words, distinct| {
+        let layout = HostLayout {
+            size: 2,
+            alignment: 1,
+            fields: vec![
+                FieldLayout {
+                    offset: 0,
+                    width: 1,
+                    alignment: 1,
+                    kind: FieldKind::CopyWords,
+                },
+                FieldLayout {
+                    offset: 1,
+                    width: 1,
+                    alignment: 1,
+                    kind: FieldKind::CopyWords,
+                },
+            ],
+        };
+        let layouts = if distinct {
+            vec![layout.clone(), layout]
+        } else {
+            vec![layout]
+        };
+        TestAuthority {
+            words,
+            capabilities: 128,
+            owner_capacity: None,
+            layouts,
+        }
+    };
+    let single_descriptor = [
+        1, 0, 0, 4, b'C', b'e', b'l', b'l', 2, 1, 2, 0, 1, 0, 1, 1, 0,
+    ];
+    let distinct_descriptor = [
+        2, 0, 0, 4, b'C', b'e', b'l', b'l', 2, 1, 2, 0, 1, 0, 1, 1, 0, 1, 0, 5, b'O', b't', b'h',
+        b'e', b'r', 2, 1, 2, 0, 1, 0, 1, 1, 0,
+    ];
+    let measured = |r: &Report| {
+        assert_eq!(r.storage.reserved_words, 0);
+        assert_eq!(r.live_capabilities, 0);
+        assert_eq!(r.drive.workers_started, 0);
+        (
+            r.value,
+            r.storage.allocations,
+            r.storage.releases,
+            r.storage.field_writes,
+            r.storage.commits,
+            r.storage.copy_reads,
+            r.storage.field_takes,
+            r.storage.rollback_takes,
+            r.storage.reserve_refusals,
+        )
+    };
+    for (name, source, budget, expected) in cases {
+        for (profile, marker, build) in [
+            ("debug", "@typed-copy-dbg", BuildProfile::Debug),
+            ("release", "@typed-copy", BuildProfile::Release),
+        ] {
+            let distinct = name.starts_with("distinct-");
+            let mixed = name.starts_with("mixed-");
+            let order = name.starts_with("outstate-first");
+            let wasm = if let Some(dir) = dir.as_ref() {
+                std::fs::read(
+                    std::path::Path::new(dir).join(format!("native-live-{name}-{profile}.wasm")),
+                )
+                .unwrap()
+            } else {
+                let module = crate::SourceModule {
+                    path: "alloc::typed",
+                    source: include_str!("../../library/alloc/typed.nk"),
+                };
+                let (status, output) = native_typed_publication(&source, &[module], marker);
+                assert_eq!(status, crate::Value::U64(0), "{name} {profile}");
+                output.expect("actual Native Live storage publication")
+            };
+            let mut types = Vec::new();
+            let mut descriptor = None;
+            let mut imports = Vec::new();
+            let mut reads = Vec::new();
+            let mut takes = Vec::new();
+            let mut reserves = Vec::new();
+            let mut commits = 0;
+            for item in Parser::new(0).parse_all(&wasm) {
+                match item.unwrap() {
+                    Payload::TypeSection(section) => {
+                        for ty in section.into_iter_err_on_gc_types() {
+                            types.push(ty.unwrap());
+                        }
+                    }
+                    Payload::ImportSection(section) => {
+                        for imp in section.into_imports() {
+                            let imp = imp.unwrap();
+                            assert_eq!(imp.module, "natk.typed_storage.v1");
+                            let TypeRef::Func(ty) = imp.ty else {
+                                panic!("nonfunction typed import")
+                            };
+                            let (params, results) = match imp.name {
+                                "domain_open" | "commit" => (1, 1),
+                                "reserve" => (2, 3),
+                                "release_empty" => (2, 1),
+                                "domain_close" => (1, 2),
+                                "init_word" => (4, 1),
+                                "rollback_word" | "take_word" => (3, 2),
+                                "read_word" => (3, 1),
+                                other => panic!("unexpected physical role {other}"),
+                            };
+                            assert_eq!(types[ty as usize].params(), vec![ValType::I64; params]);
+                            assert_eq!(types[ty as usize].results(), vec![ValType::I64; results]);
+                            assert!(
+                                !imports.contains(&imp.name),
+                                "duplicate physical typed import"
+                            );
+                            imports.push(imp.name);
+                        }
+                    }
+                    Payload::CustomSection(s) if s.name() == "natk.typed.layout.v1" => {
+                        assert!(descriptor.replace(s.data()).is_none());
+                    }
+                    Payload::CodeSectionEntry(body) => {
+                        let mut ops = body.get_operators_reader().unwrap();
+                        let mut history = Vec::new();
+                        while !ops.eof() {
+                            let op = ops.read().unwrap();
+                            if let Operator::Call { function_index } = op {
+                                match imports.get(function_index as usize).copied() {
+                                    Some("read_word") => {
+                                        let [
+                                            Operator::LocalSet { local_index: set },
+                                            Operator::LocalGet {
+                                                local_index: retained,
+                                            },
+                                            Operator::LocalGet {
+                                                local_index: passed,
+                                            },
+                                            Operator::I64Const { value: layout },
+                                            Operator::I64Const { value: field },
+                                        ] = &history[history.len() - 5..]
+                                        else {
+                                            panic!(
+                                                "Native read lost exact original physical token: {name} {profile}"
+                                            );
+                                        };
+                                        assert_eq!(set, retained);
+                                        assert_eq!(set, passed);
+                                        reads.push([*layout, *field]);
+                                    }
+                                    Some("take_word") => {
+                                        let [
+                                            Operator::I64Const { value: layout },
+                                            Operator::I64Const { value: field },
+                                        ] = &history[history.len() - 2..]
+                                        else {
+                                            panic!("missing take selector")
+                                        };
+                                        takes.push([*layout, *field]);
+                                    }
+                                    Some("reserve") => {
+                                        let Some(Operator::I64Const { value: layout }) =
+                                            history.last()
+                                        else {
+                                            panic!("missing reserve layout")
+                                        };
+                                        reserves.push(*layout);
+                                    }
+                                    Some("commit") => commits += 1,
+                                    _ => {}
+                                }
+                            }
+                            history.push(op);
+                        }
+                    }
+                    Payload::MemorySection(_)
+                    | Payload::TableSection(_)
+                    | Payload::GlobalSection(_)
+                    | Payload::StartSection { .. }
+                    | Payload::DataSection(_) => panic!("not memoryless"),
+                    _ => {}
+                }
+            }
+            let expected_descriptor = if distinct {
+                distinct_descriptor.as_slice()
+            } else {
+                single_descriptor.as_slice()
+            };
+            assert_eq!(
+                descriptor,
+                Some(expected_descriptor),
+                "{name} independently authorized layout"
+            );
+            assert_eq!(imports.iter().filter(|&&x| x == "release_empty").count(), 1);
+            assert_eq!(
+                imports.iter().filter(|&&x| x == "read_word").count(),
+                usize::from(name != "take-only")
+            );
+            reads.sort();
+            takes.sort();
+            reserves.sort();
+            let mut expected_reads = vec![[0, 0]];
+            let mut expected_takes = vec![[0, 0], [0, 1]];
+            let mut expected_reserves = vec![0];
+            let mut expected_commits = 1;
+            if name == "take-only" {
+                expected_reads.clear();
+            }
+            if name == "read-both" {
+                expected_reads.push([0, 1]);
+            }
+            if mixed || order {
+                expected_reads = vec![[0, 0], [0, 0]];
+                expected_takes = vec![[0, 0], [0, 0], [0, 1], [0, 1]];
+                expected_reserves = if mixed { vec![0, 0, 0] } else { vec![0, 0] };
+                expected_commits = 2;
+            }
+            if distinct {
+                expected_reads = vec![[0, 0], [0, 0], [1, 1]];
+                expected_takes = vec![[0, 0], [0, 0], [0, 1], [0, 1], [1, 0], [1, 1]];
+                expected_reserves = vec![0, 1];
+                expected_commits = 2;
+            }
+            assert_eq!(reads, expected_reads, "{name} physical read ordinals");
+            assert_eq!(takes, expected_takes, "{name} physical take ordinals");
+            assert_eq!(
+                reserves, expected_reserves,
+                "{name} physical reserve ordinals"
+            );
+            assert_eq!(commits, expected_commits, "{name} physical commit count");
+            if mixed || order {
+                exact_read_preserves_original_physical_owner(&wasm);
+            }
+            let actual = execute_test(&wasm, 250_000, &authority(budget, distinct)).unwrap();
+            assert_eq!(measured(&actual), expected, "{name} {profile}");
+            assert!(crate::load_bootstrap_artifact(wasm).is_err());
+            // Independently compile and run Rust source for parity,
+            // never substitute it for the Native physical artifact.
+            let rust = compile_typed_storage_test(&source, build).unwrap();
+            let actual_rust =
+                execute_test(&rust.wasm, 250_000, &authority(budget, distinct)).unwrap();
+            assert_eq!(
+                measured(&actual_rust),
+                expected,
+                "Rust parity {name} {profile}"
+            );
+            println!(
+                "{name} {profile}: Native and Rust value={} allocations/releases={}/{} writes/commit/read/take/rollback={}/{}/{}/{}/{} refusals={} live=0",
+                expected.0,
+                expected.1,
+                expected.2,
+                expected.3,
+                expected.4,
+                expected.5,
+                expected.6,
+                expected.7,
+                expected.8
+            );
+        }
+    }
+}
+
+#[test]
+fn actual_native_typed_live_rejects_incompatible_phases_and_old_owner_aliases() {
+    const S: &str = include_str!("../tests/fixtures/native-typed-commit.nk");
+    const D: &str = include_str!("../tests/fixtures/native-typed-commit-distinct.nk");
+    let residual = S
+        .replace(
+            "let (out1,v)=read_field<Cell>(out,.left);",
+            "let (out1,x)=take_field<Cell>(out,.left);",
+        )
+        .replace(
+            "let (out2,x)=take_field<Cell>(out1,.left);",
+            "let (out2,v)=read_field<Cell>(out1,.right);",
+        );
+    let cases=[
+        (S.replace("let s2=init_field<Cell>(s1,.right,25);","let s2=s1;"),217),
+        (S.replace("take_field<Cell>(out2,.right)","take_field<Cell>(out2,.left)"),217),
+        (S.replace("take_field<Cell>(out1,.left)","take_field<Cell>(out,.left)"),218),
+        (S.replace("let (out3,y)=take_field<Cell>(out2,.right);","let out3=out2;let y:u64=0;"),217),
+        (S.replace("let out=commit<Cell>(s2);","let out=s2;"),217),
+        (S.replace("let (out1,v)=read_field<Cell>(out,.left);","let again=commit<Cell>(out);let (out1,v)=read_field<Cell>(again,.left);"),217),
+        (S.replace("read_field<Cell>(out,.left)","read_field<Cell>(out,0)"),205),
+        (S.replace("let (out2,x)=take_field<Cell>(out1,.left);","let (out2,x)=rollback_field<Cell>(out1,.left);").replace("use alloc::typed::commit;","use alloc::typed::commit;use alloc::typed::rollback_field;"),217),
+        (S.replace("let (out3,y)=take_field<Cell>(out2,.right);","let escaped=hide(out2);let (out3,y)=take_field<Cell>(escaped,.right);").replace("fn main()","use alloc::typed::Outstate;fn hide(s:Outstate<Cell>)->Outstate<Cell>{return s;}fn main()"),218),
+        (residual.clone(),217),
+        (residual.replace("read_field<Cell>(out1,.right)","read_field<Cell>(out1,.left)"),217),
+        (S.replace("let m2=release_outstate<Cell>(m1,out3);","let (again,z)=read_field<Cell>(out3,.right);let m2=release_outstate<Cell>(m1,again);"),217),
+        (S.replace("let out=commit<Cell>(s2);","let out=s2;").replace("let (out1,v)=read_field<Cell>(out,.left);","let out1=out;let v=0;"),217),
+        (S.replace("let (out2,x)=take_field<Cell>(out1,.left);","let out2=out1;let x=0;").replace("let (out3,y)=take_field<Cell>(out2,.right);","let out3=out2;let y=0;"),217),
+        (S.replace("release_outstate<Cell>(m1,out3)","release_empty<Cell>(m1,out3)").replace("use alloc::typed::release_outstate;","use alloc::typed::release_empty;"),217),
+        (D.replace("read_field<Other>(live_b,.right)","read_field<Cell>(live_b,.right)"),217),
+        (S.replace("let (out1,v)=read_field<Cell>(out,.left);","let (_,v)=read_field<Cell>(out,.left);let out1=out;"),218),
+        (S.replace("let (out2,x)=take_field<Cell>(out1,.left);","let (again,w)=read_field<Cell>(out,.right);let (out2,x)=take_field<Cell>(again,.left);"),218),
+        (S.replace("fn main()","use alloc::typed::Outstate;struct Holder{s:Outstate<Cell>}fn hide(x:Holder)->Holder{return x;}fn main()"),218),
+    ];
+    let base = crate::SourceModule {
+        path: "alloc::typed",
+        source: include_str!("../../library/alloc/typed.nk"),
+    };
+    let assert_status =
+        |src: &str, modules: &[crate::SourceModule<'_>], marker: &str, expected: u64| {
+            let (status, publication) = native_typed_publication(src, modules, marker);
+            assert!(publication.is_none(), "{src}");
+            let crate::Value::U64(actual) = status else {
+                panic!("status")
+            };
+            assert_eq!(actual & 1023, expected, "{src}");
+        };
+    for marker in ["@typed-copy", "@typed-copy-dbg"] {
+        for (source, expected) in &cases {
+            assert_status(source, &[base], marker, *expected);
+        }
+        let forged = S.replace(
+            "fn main()",
+            "#[host(typed_read_word)]extern fn forged(s:u64,x:u64)->u64;fn main()",
+        );
+        assert_status(&forged, &[base], marker, 154);
+    }
+    assert_status(
+        "#[host(typed_commit)]extern fn forged(s:u64)->u64;fn main()->u64{return 42;}",
+        &[],
+        "",
+        154,
+    );
+}

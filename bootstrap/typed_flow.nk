@@ -2,9 +2,11 @@
 // not guest storage or a runtime mask lane. The actual Body checker
 // separately validates every ordinary type, branch, owner and operation.
 // Fact IDs 0 Plain, 1 Moved; >=2 refer to immutable records in an explicit
-// caller-owned Block. Kind2 Reserved, kind3 Init slot, kind4 tuple (only
+// caller-owned Block. Kind2 Reserved, kind3 typed slot, kind4 tuple (only
 // active if a child is active). Header: kind, layout/count, acquisition,
-// initialized mask, phase; tuple children follow the header.
+// initialized mask, phase; tuple children follow the header. Slot phases:
+// 1 Init, 2 Live, 3 Residual. Read never accepts Residual, even if the
+// selected field still has an initialized bit.
 // Proof errors: 17 phase/mask/identity, 18 active escape/move, 19 unequal
 // branch/short-circuit states, 20 unsupported source form; 11 capacity.
 use std::io::input::Input;
@@ -185,7 +187,7 @@ fn flow_call(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,stat
     let target:u64=direct_target(&s,&symbols,&sigs,&b,owner,n);
     let mut role:u64=0;let mut ordinal:u64=0;
     if target!=missing(){role=sig_field(&sigs,target,10);ordinal=sig_field(&sigs,target,9);}
-    if role!=0&&(role<75||role>80){return bad(20,n.start,n.end);}
+    if role!=0&&(role<75||role>84){return bad(20,n.start,n.end);}
     if role==0&&target==missing(){
         match expression(&s,n.left_start,1,n.left_end){
             Parse::Ok(head)=>{if head.kind!=3&&head.kind!=5&&head.kind!=23{return bad(20,head.start,head.end);}},
@@ -197,13 +199,13 @@ fn flow_call(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,stat
     while i<n.arity{
         match expression(&s,at,1,n.right_end){
             Parse::Ok(arg)=>{
-                if (role==79||role==80)&&i==1{
+                if (role==79||role==80||role==82||role==83)&&i==1{
                     let selected:CheckResult=typed_selector(&s,&layout,&sigs,owner,target,arg);
                     if selected.code!=0{return selected;}bit=1<<selected.value;
                 }else{
                     let r:CheckResult=flow_expr(&s,&symbols,&layout,&sigs,&mut b,&mut states,&mut f,owner,arg,depth+1);
                     if r.code!=0{return r;}
-                    if (role==77&&i==1)||((role==79||role==80)&&i==0){
+                    if ((role==77||role==84)&&i==1)||((role>=79&&role<=83)&&i==0){
                         if i==0{first=r.value;}else{second=r.value;}
                     }else if r.value!=0{return bad(18,arg.start,arg.end);}
                 }
@@ -218,18 +220,40 @@ fn flow_call(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,stat
         let result:u64=pair(&mut f,0,reserved);if result==missing(){return bad(11,n.start,n.end);}
         return okay(result);
     }
-    if role==77{
-        if n.arity!=2||field(&f,second,0)!=3||field(&f,second,1)!=ordinal||field(&f,second,3)!=0||field(&f,second,4)!=1{return bad(17,n.start,n.end);}
+    if role==77||role==84{
+        let mut required:u64=1;if role==84{required=3;}
+        if n.arity!=2||field(&f,second,0)!=3||field(&f,second,1)!=ordinal||field(&f,second,3)!=0||field(&f,second,4)!=required{return bad(17,n.start,n.end);}
         return okay(0);
     }
-    if role==79||role==80{
-        if field(&f,first,0)!=3||field(&f,first,1)!=ordinal||field(&f,first,4)!=1||bit==0{return bad(17,n.start,n.end);}
+    if role>=79&&role<=83{
+        if field(&f,first,0)!=3||field(&f,first,1)!=ordinal{return bad(17,n.start,n.end);}
         let prior:u64=field(&f,first,3);let acquired:u64=field(&f,first,2);
-        let mut mask:u64=prior|bit;
-        if role==79{if n.arity!=3||(prior&bit)!=0{return bad(17,n.start,n.end);}}
-        else{if n.arity!=2||(prior&bit)==0{return bad(17,n.start,n.end);}mask=prior&~bit;}
-        let slot:u64=make_fact(&mut f,3,ordinal,acquired,mask,1);if slot==missing(){return bad(11,n.start,n.end);}
-        if role==79{return okay(slot);}
+        let phase:u64=field(&f,first,4);let mut next_phase:u64=phase;
+        let mut mask:u64=prior;
+        if role==81{
+            let ty:u64=sig_field(&sigs,target,8);let count:u64=member_count(&layout,ty);
+            if n.arity!=1||phase!=1||count==0||count>16||prior!=((1<<count)-1){return bad(17,n.start,n.end);}
+            next_phase=2;
+        }else{
+            if bit==0{return bad(17,n.start,n.end);}
+            if role==79{
+                if n.arity!=3||phase!=1||(prior&bit)!=0{return bad(17,n.start,n.end);}mask=prior|bit;
+            }else{
+                if n.arity!=2||(prior&bit)==0{return bad(17,n.start,n.end);}
+                if role==80{
+                    if phase!=1{return bad(17,n.start,n.end);}mask=prior&~bit;
+                }else if role==82{
+                    let ty:u64=sig_field(&sigs,target,8);let count:u64=member_count(&layout,ty);
+                    if phase!=2||count==0||count>16||prior!=((1<<count)-1){return bad(17,n.start,n.end);}
+                    // Read retains exactly the existing Live acquisition.
+                }else{
+                    if phase!=2&&phase!=3{return bad(17,n.start,n.end);}
+                    mask=prior&~bit;next_phase=3;
+                }
+            }
+        }
+        let slot:u64=make_fact(&mut f,3,ordinal,acquired,mask,next_phase);if slot==missing(){return bad(11,n.start,n.end);}
+        if role==79||role==81{return okay(slot);}
         let result:u64=pair(&mut f,slot,0);if result==missing(){return bad(11,n.start,n.end);}
         return okay(result);
     }

@@ -1,0 +1,39 @@
+use alloc::typed::Memory;
+use alloc::typed::ReserveResult;
+use alloc::typed::Closing;
+use alloc::typed::open;
+use alloc::typed::reserve;
+use alloc::typed::init_field;
+use alloc::typed::commit;
+use alloc::typed::read_field;
+use alloc::typed::take_field;
+use alloc::typed::release_outstate;
+use alloc::typed::close;
+struct Cell{left:u64,right:u64}
+struct Other{left:u64,right:u64}
+fn finish(m:Memory)->u64{match close(m){Closing::Closed=>{return 0;},Closing::Busy(m)=>{return finish(m);},}}
+fn main()->u64{
+ let m0=open(4);let (m1,r1)=reserve<Cell>(m0);
+ match r1{ReserveResult::Err(e)=>{return finish(m1)+2000+e;},ReserveResult::Ok(a0)=>{
+  let a1=init_field<Cell>(a0,.left,17);let a2=init_field<Cell>(a1,.right,25);
+  let live=commit<Cell>(a2);
+  let (m2,r2)=reserve<Other>(m1);
+  match r2{
+   ReserveResult::Err(e)=>{
+    let (live1,x)=read_field<Cell>(live,.left);
+    let (live2,y)=take_field<Cell>(live1,.left);let (live3,z)=take_field<Cell>(live2,.right);
+    let m3=release_outstate<Cell>(m2,live3);
+    return finish(m3)+1000+x+y+z+e;
+   },
+   ReserveResult::Ok(b0)=>{
+    let b1=init_field<Other>(b0,.left,17);let b2=init_field<Other>(b1,.right,25);
+    let live_b=commit<Other>(b2);
+    let (a3,x)=read_field<Cell>(live,.left);let (b3,y)=read_field<Other>(live_b,.right);
+    let (a4,u)=take_field<Cell>(a3,.left);let (a5,v)=take_field<Cell>(a4,.right);
+    let (b4,w)=take_field<Other>(b3,.left);let (b5,z)=take_field<Other>(b4,.right);
+    let m3=release_outstate<Cell>(m2,a5);let m4=release_outstate<Other>(m3,b5);
+    return finish(m4)+x+y+u+v+w+z;
+   },
+  }
+ },}
+}

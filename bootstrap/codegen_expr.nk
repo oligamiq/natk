@@ -242,6 +242,14 @@ fn emit_callable(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut B
                 }else if mode==0{
                     if !emit_expr_inflight(&s,&symbols,&layout,&sigs,&mut locals,&mut decls,&mut out,owner,base,start,arg,pty,policy,pending_owner){return false;}
                     if type_noncopy(&layout,pty){pending_owner=true;}
+                    if sig_field(&sigs,f,10)==82&&i==0{
+                        // One evaluated owner. The raw read does not
+                        // consume the host capability or return a token.
+                        // Retain the exact original lane underneath
+                        // the same token passed once to that raw Call.
+                        let keep:u64=fresh(&layout,&mut decls,base,start,pty);
+                        if keep==missing()||type_lanes(&layout,pty)!=1||!store(&layout,&mut out,keep,pty)||!load(&layout,&mut out,keep,pty)||!load(&layout,&mut out,keep,pty){return false;}
+                    }
                 }else{
                     let row:u64=reference_row(&s,&locals,arg,pty,mode);
                     if row==missing(){return false;}

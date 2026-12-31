@@ -1,0 +1,27 @@
+
+use alloc::typed::Memory;
+use alloc::typed::ReserveResult;
+use alloc::typed::Closing;
+use alloc::typed::open;
+use alloc::typed::reserve;
+use alloc::typed::init_field;
+use alloc::typed::commit;
+use alloc::typed::read_field;
+use alloc::typed::take_field;
+use alloc::typed::release_outstate;
+use alloc::typed::close;
+struct Cell{left:u64,right:u64}
+fn finish(m:Memory)->u64 {match close(m){Closing::Closed=>{return 0;},Closing::Busy(m)=>{return finish(m);},}}
+fn main()->u64 {
+ let m0=open(2);let (m1,r)=reserve<Cell>(m0);
+ match r{ReserveResult::Err(e)=>{return finish(m1)+1000+e;},ReserveResult::Ok(s0)=>{
+  let s1=init_field<Cell>(s0,.left,17);
+  let s2=init_field<Cell>(s1,.right,25);
+  let out=commit<Cell>(s2);
+  let (out1,v)=read_field<Cell>(out,.left);
+  let (out1b,w)=read_field<Cell>(out1,.right);let (out2,x)=take_field<Cell>(out1b,.left);
+  let (out3,y)=take_field<Cell>(out2,.right);
+  let m2=release_outstate<Cell>(m1,out3);
+  return finish(m2)+v+w+x+y;
+ },}
+}

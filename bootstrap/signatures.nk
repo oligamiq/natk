@@ -586,6 +586,10 @@ fn host_id(s:&Input,n:SyntaxNode)->u64{
     if word_parts(&s,p.start,p.end,"typed_domain_","close"){io=78;}
     if word(&s,p.start,p.end,"typed_init_word"){io=79;}
     if word_parts(&s,p.start,p.end,"typed_rollback_","word"){io=80;}
+    if word(&s,p.start,p.end,"typed_commit"){io=81;}
+    if word(&s,p.start,p.end,"typed_read_word"){io=82;}
+    if word(&s,p.start,p.end,"typed_take_word"){io=83;}
+    if word_parts(&s,p.start,p.end,"typed_release_","outstate"){io=84;}
     let mut rp:Token=next(&s,p.end);
     if io==71{
         if symbol(&s,rp)!=44{return 0;}
@@ -668,7 +672,7 @@ fn callable(s:&Input,types:&Block,t:&mut Block,sym:u64,scope:u64,n:SyntaxNode,ar
             if !identity(next(&s,p)){return bad(1,np.start,np.end);}
             let colon:Token=next(&s,np.end);if symbol(&s,colon)!=58{return bad(1,np.start,np.end);}
             ts=token_span(colon).end;
-            if (primitive==79||primitive==80)&&ordinal==1{
+            if (primitive==79||primitive==80||primitive==82||primitive==83)&&ordinal==1{
                 match type_parse(&s,ts,n.end){
                     Parsed::Ok(marker)=>{
                         let concrete:u64=selector_owner_in_env(&s,&types,scope,marker,args.environment);
@@ -1086,6 +1090,10 @@ pub fn typed_group(t:&Block)->bool{
         if record_field(&t,i,0)==1&&record_field(&t,i,10)>=75{return true;}i=i+1;
     }return false;
 }
+// Separate logical phase roles share precisely one raw release ABI.
+pub fn typed_physical_role(primitive:u64)->u64{
+    if primitive==84{return 77;}return primitive;
+}
 pub fn typed_import_count(t:&Block)->u64{
     let mut n:u64=0;let mut i:u64=0;while i<record_count(&t){
         if record_field(&t,i,0)==1&&record_field(&t,i,10)>=75{
@@ -1101,6 +1109,11 @@ fn typed_layout_valid(types:&Block,ty:u64)->bool{
         let field:u64=member_at(&types,ty,i);if member_type(&types,field)!=1{return false;}i=i+1;
     }return true;
 }
+fn typed_owner_word_pair(types:&Block,ty:u64,owner:u64)->bool{
+    if !is_tuple(&types,ty)||!type_noncopy(&types,ty)||member_count(&types,ty)!=2||type_lanes(&types,ty)!=2{return false;}
+    let first:u64=member_at(&types,ty,0);let second:u64=member_at(&types,ty,1);
+    return member_type(&types,first)==owner&&member_type(&types,second)==1;
+}
 fn check_typed_hosts(s:&Input,types:&Block,t:&mut Block)->SignatureResult{
     let mut open:u64=missing();let mut close:u64=missing();let mut i:u64=0;
     let mut roles:u64=0;let mut count:u64=0;let mut layouts:u64=0;
@@ -1109,14 +1122,14 @@ fn check_typed_hosts(s:&Input,types:&Block,t:&mut Block)->SignatureResult{
             let prim:u64=record_field(&t,i,10);let a:u64=record_field(&t,i,3);let b:u64=record_field(&t,i,4);
             if (record_field(&t,i,6)&2)!=0{return bad(6,a,b);}
             if prim!=0{
-                if prim<75||prim>80{return bad(5,a,b);}
+                if prim<75||prim>84{return bad(5,a,b);}
                 if prim==75{if open!=missing(){return bad(5,a,b);}open=i;}
                 if prim==78{if close!=missing(){return bad(5,a,b);}close=i;}
-                let bit:u64=1<<(prim-75);let mut idx:u64=count;
+                let physical:u64=typed_physical_role(prim);let bit:u64=1<<(physical-75);let mut idx:u64=count;
                 if (roles&bit)==0{roles=roles|bit;count=count+1;}
                 else{
                     let mut j:u64=0;while j<i{
-                        if record_field(&t,j,0)==1&&record_field(&t,j,10)==prim{idx=record_field(&t,j,11);break;}j=j+1;
+                        if record_field(&t,j,0)==1&&typed_physical_role(record_field(&t,j,10))==physical{idx=record_field(&t,j,11);break;}j=j+1;
                     }
                 }
                 if !change(&mut t,i,11,idx){return bad(7,a,b);}
@@ -1150,7 +1163,7 @@ fn check_typed_hosts(s:&Input,types:&Block,t:&mut Block)->SignatureResult{
     }
     i=0;while i<record_count(&t){
         let prim:u64=record_field(&t,i,10);
-        if record_field(&t,i,0)==1&&(prim==77||prim==79||prim==80){
+        if record_field(&t,i,0)==1&&(prim==77||(prim>=79&&prim<=84)){
             let a:u64=record_field(&t,i,3);let b:u64=record_field(&t,i,4);
             let ty:u64=layout_argument(&types,instance_environment(&t,i),0);let mut reserve:u64=missing();let mut j:u64=0;
             while j<record_count(&t){
@@ -1159,16 +1172,31 @@ fn check_typed_hosts(s:&Input,types:&Block,t:&mut Block)->SignatureResult{
             if reserve==missing(){return bad(6,a,b);}
             let rt:u64=record_field(&t,reserve,5);let second:u64=member_at(&types,rt,1);let res:u64=member_type(&types,second);
             let good:u64=member_at(&types,res,0);let slot:u64=member_type(&types,good);
+            let result:u64=record_field(&t,i,5);
             if prim==77{
-                if record_field(&t,i,7)!=2||!param(&t,i,0,memory,0)||!param(&t,i,1,slot,0)||record_field(&t,i,5)!=memory{return bad(6,a,b);}
-            }else{
+                if record_field(&t,i,7)!=2||!param(&t,i,0,memory,0)||!param(&t,i,1,slot,0)||result!=memory{return bad(6,a,b);}
+            }else if prim==79||prim==80{
                 if !param(&t,i,0,slot,0)||!param(&t,i,1,ty,3){return bad(6,a,b);}
-                let result:u64=record_field(&t,i,5);
                 if prim==79{
                     if record_field(&t,i,7)!=3||!param(&t,i,2,1,0)||result!=slot{return bad(6,a,b);}
+                }else if record_field(&t,i,7)!=2||!typed_owner_word_pair(&types,result,slot){return bad(6,a,b);}
+            }else{
+                // Exact trusted header resolves an actual Outstate<T>
+                // distinct from InitSlot<T>. Even a read with no
+                // commit demand has a checked logical signature; the
+                // separate source phase proof rejects any invented owner.
+                let mut out:u64=result;
+                if prim!=81{
+                    let mut ordinal:u64=0;if prim==84{ordinal=1;}
+                    let p:u64=parameter_at(&t,i,ordinal);out=record_field(&t,p,5);
+                }
+                if type_kind(&types,out)!=2||!type_noncopy(&types,out)||layout_argument(&types,out,0)!=ty||out==slot||type_declaration_symbol(&types,out)==missing()||type_declaration_symbol(&types,out)==type_declaration_symbol(&types,slot){return bad(6,a,b);}
+                if prim==81{
+                    if record_field(&t,i,7)!=1||!param(&t,i,0,slot,0){return bad(6,a,b);}
+                }else if prim==84{
+                    if record_field(&t,i,7)!=2||!param(&t,i,0,memory,0)||!param(&t,i,1,out,0)||result!=memory{return bad(6,a,b);}
                 }else{
-                    let first:u64=member_at(&types,result,0);let second:u64=member_at(&types,result,1);
-                    if record_field(&t,i,7)!=2||!is_tuple(&types,result)||member_count(&types,result)!=2||member_type(&types,first)!=slot||member_type(&types,second)!=1||type_lanes(&types,result)!=2{return bad(6,a,b);}
+                    if record_field(&t,i,7)!=2||!param(&t,i,0,out,0)||!param(&t,i,1,ty,3)||!typed_owner_word_pair(&types,result,out){return bad(6,a,b);}
                 }
             }
             let ordinal:u64=record_field(&t,reserve,9);if !change(&mut t,i,8,ty)||!change(&mut t,i,9,ordinal){return bad(7,a,b);}
@@ -1275,6 +1303,14 @@ pub fn classify_task_layout(types:&mut Block,t:&Block)->SignatureResult{
                     let second:u64=member_at(&types,rt,1);let res:u64=member_type(&types,second);
                     let good:u64=member_at(&types,res,0);let slot:u64=member_type(&types,good);
                     if !mark_task_root(&mut types,slot){return bad(6,0,0);}
+                }
+                if prim>=81&&prim<=84{
+                    let mut out:u64=record_field(&t,id,5);
+                    if prim!=81{
+                        let mut ordinal:u64=0;if prim==84{ordinal=1;}
+                        let p:u64=parameter_at(&t,id,ordinal);out=record_field(&t,p,5);
+                    }
+                    if !mark_task_root(&mut types,out){return bad(6,0,0);}
                 }
             }id=id+1;
         }
