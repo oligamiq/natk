@@ -107,7 +107,7 @@ fn main()->u64{
 pub fn positives()->Vec<(&'static str,u64)>{vec![(LINKED,1122),(MULTI,1122),(EXPR,1122),(JOIN,1122),(EXPR_TERMINAL,1122)]}
 pub fn negatives()->Vec<String>{
  vec![
- LINKED.replace("#[noncopy]enum Ends", "enum Ends"),
+ LINKED.replace("#[noncopy]enum Ends", "#[copy]enum Ends"),
  LINKED.replace("Ends::NonEmpty{tail,head}=>", "Ends::NonEmpty{tail,head:_}=>").replace("return (self,head);","return (self,fallback);"),
  MULTI.replace("first:pair","first:_").replace("let (a,flag)=pair;","let flag=true;").replace("consume(a)*100+","").replace("consume(a)+",""),
  EXPR.replace("first:a","first:_").replace("consume(a)*100+",""),

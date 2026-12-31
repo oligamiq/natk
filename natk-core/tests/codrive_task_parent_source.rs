@@ -216,7 +216,7 @@ fn task_parent_source_shared_roles_but_exclusive_authority_and_exact_outcome() {
             "Observed(JoinTicketU64)",
             "Observed(JoinTicketU64),TimedOut(JoinTicketU64)",
         ),
-        original.replace("#[noncopy]", ""),
+        original.replace("#[noncopy]", "#[copy]"),
     ] {
         let registry = STANDARD_MODULES
             .iter()

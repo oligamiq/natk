@@ -275,10 +275,16 @@ verified in both routes, with explicit generic Result<(),U> and actual
 independent TestPool/TestOp ownership, both terminal paths, distinct result
 markers and five ownership negatives. The stock signatures carry four Self
 lanes plus two Result lanes, no memory/global. No physical allocation.
-Unratified named default ownership policy remains OPEN. Do not count
-Stage3 as complete.
-Do not silently change the accepted target or infer new named defaults;
-separate decision required before dependent implementation.
+Stage3G has a provisional implementation candidate for the structural
+default (Copy iff all finalized supported children are Copy; otherwise
+nonCopy, with existing checked explicit attributes). Exact unannotated
+generic owner/Result fixtures pass on Rust and Native; no implicit
+memory allocation or Token grammar. See the Stage3 progress record
+for fixedpoint and regression evidence. This candidate follows the
+user's instruction to return to implementation, not an explicit
+selection of the default-rule proposal. Final rule ratification and
+dependent Stage4 integration remain separate; do not claim formal
+Stage3 closure on this provisional basis.
 
 - [x] `partial_move_restore_both_early_edges` (Stage3F test-only): move memory
   field, return owner with unchanged other field on both Result paths, use

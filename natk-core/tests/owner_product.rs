@@ -137,7 +137,7 @@ fn ordinary_owner_product_rejects_lost_duplicate_and_unsupported_transfers() {
     assert!(compile(&make(&missing)).is_err());
     let duplicate = PRODUCT.replace("stamp:5,first:", "stamp:5,stamp:6,first:");
     assert!(compile(&make(&duplicate)).is_err());
-    let wrapped = format!("{PRODUCT}enum Later{{Held(Bundle),Empty}}");
+    let wrapped = format!("{PRODUCT}#[copy]enum Later{{Held(Bundle),Empty}}");
     assert!(
         compile(&make(&wrapped)).is_err(),
         "Copy enum cannot contain an owned product"
@@ -495,7 +495,7 @@ fn ordinary_owner_sum_product_invalid_match_try_and_raw_root_loss_rejected() {
             "{bad}"
         );
     }
-    let copy = SUM_COMMON.replace("#[noncopy]enum Decision", "enum Decision");
+    let copy = SUM_COMMON.replace("#[noncopy]enum Decision", "#[copy]enum Decision");
     assert!(compile(&make(&format!("{copy}fn main()->u64{{return 0;}}"))).is_err());
     let loss = r#"#[try(Ok,Err)]#[noncopy]enum Flow{Ok(TwoOwners),Err(TwoOwners)}fn bad(a:TwoOwners,x:Flow)->Flow{consume(a.left);let b:TwoOwners=x?;consume(a.right);return Flow::Ok(b);}"#;
     let errors = compile(&make(&format!(

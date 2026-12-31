@@ -2547,7 +2547,7 @@ fn selfhost_nested_noncopy_layout_rejects_copy_drop_missing_arm_cycle_and_projec
     let stage1 = compiler();
     let source = R28_NESTED.replace("INPUT", "wrap(Inner::Held(42))");
     for bad in [
-        source.replace("#[noncopy]enum Outer","enum Outer"),
+        source.replace("#[noncopy]enum Outer","#[copy]enum Outer"),
         source.replace("#[noncopy]enum Inner","enum Inner"),
         source.replace("return extract(x);","let copied:Outer=x;return extract(x);"),
         source.replace("return extract(x);","return 0;"),
@@ -2714,7 +2714,7 @@ fn selfhost_noncopy_try_rejects_owner_loss_exact_nominal_mismatch_and_invalid_co
         source.replace("#[try(Ok,Err)]", "#[try(Ok,Ok)]"),
         source.replace(
             "#[noncopy]#[try(Ok,Err)]enum Attempt",
-            "#[try(Ok,Err)]enum Attempt",
+            "#[copy]#[try(Ok,Err)]enum Attempt",
         ),
         source.replace(
             "enum Attempt{Err(Wrapped),Ok(Inner)}",
@@ -7338,7 +7338,7 @@ fn selfhost_codrive_protected_parent_rejects_wrong_role_scope_or_owner_loss() {
         R42_PARENT.replace("ParentStopped(TestPair)", "ParentStopped(u64)"),
         R42_PARENT.replace("p:TestPair", "p:&mut TestPair"),
         R42_PARENT.replace("extern async fn", "extern fn"),
-        R42_PARENT.replace("#[noncopy]", ""),
+        R42_PARENT.replace("#[noncopy]", "#[copy]"),
     ] {
         assert_ne!(p, R42_PARENT);
         r35_reject(&c, &source, &r42_modules(&p), None);
@@ -10497,7 +10497,7 @@ fn selfhost_codrive_native_task_parent_shared_exact_roles_exclusive_authority_an
         R47D_PARENT.replace("j:JoinTicketU64", "j:&mut JoinTicketU64"),
         R47D_PARENT.replace("extern async fn", "extern fn"),
         R47D_PARENT.replace("task_wait_join_parent_async", "task_wait_join_async"),
-        R47D_PARENT.replace("#[noncopy]", ""),
+        R47D_PARENT.replace("#[noncopy]", "#[copy]"),
     ] {
         assert_ne!(parent, R47D_PARENT);
         r35_reject(&c, &source, &r47d_modules(&parent), None);
@@ -10761,7 +10761,7 @@ fn native_owned_product_loss_partial_borrow_and_inflight_fail_closed() {
         "#[noncopy]struct Tiny{op:TestOp}fn inspect(b:&Tiny)->u64{return 0;}",
         "#[try(Ok,Err)]#[noncopy]enum Attempt{Ok(TestOp),Err(u64)}fn fail()->Attempt{return Attempt::Err(7);}fn bad(p:&mut TestPool)->Attempt{let b:Bundle=Bundle{first:acquire(&mut p,11),second:fail()?,stamp:5};consume(b.second);return Attempt::Ok(b.first);}",
         "#[try(Ok,Err)]#[noncopy]enum Attempt{Ok(TestOp),Err(u64)}fn fail()->Attempt{return Attempt::Err(7);}fn combine(a:TestOp,b:TestOp)->TestOp{consume(b);return a;}fn bad(b:Bundle)->Attempt{consume(b.second);let x:TestOp=combine(b.first,fail()?);return Attempt::Ok(x);}",
-        "enum Unsupported{Held(Bundle),Empty}",
+        "#[copy]enum Unsupported{Held(Bundle),Empty}",
         "fn bad(b:Bundle,flag:bool)->u64{if flag{let local:Bundle=b;consume(local.first);}else{consume(b.first);consume(b.second);}return 0;}",
     ] {
         r35_reject(
@@ -11031,7 +11031,7 @@ fn native_owned_sum_wrong_tag_partial_dead_try_and_copy_losses_fail_closed() {
             None,
         );
     }
-    let copy = R48D2_SUM.replace("#[noncopy]enum Decision", "enum Decision");
+    let copy = R48D2_SUM.replace("#[noncopy]enum Decision", "#[copy]enum Decision");
     r35_reject(
         &c,
         &r48d1_source(&format!("{copy}fn main()->u64{{return 0;}}")),
@@ -12516,7 +12516,7 @@ fn native_typed_scope_parent_source_exact_roles_owner_and_exclusive_authority() 
             "Observed(TaskScope),TimedOut(TaskScope)",
         ),
         R49D2_PARENT.replace("scope:TaskScope", "scope:&mut TaskScope"),
-        R49D2_PARENT.replace("#[noncopy]", ""),
+        R49D2_PARENT.replace("#[noncopy]", "#[copy]"),
         R49D2_PARENT.replace("extern async fn", "extern fn"),
     ] {
         assert_ne!(changed, R49D2_PARENT);

@@ -483,7 +483,7 @@ fn protected_typed_scope_source_exact_authority_role_owner_and_boundary_negative
             "Observed(TaskScope),TimedOut(TaskScope)",
         ),
         original.replace("scope:TaskScope", "scope:&mut TaskScope"),
-        original.replace("#[noncopy]", ""),
+        original.replace("#[noncopy]", "#[copy]"),
     ] {
         assert_ne!(bad, original);
         let registry = STANDARD_MODULES

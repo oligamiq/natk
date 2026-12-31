@@ -4925,7 +4925,7 @@ fn nested_noncopy_nominal_values_preserve_actual_inner_tag_and_payload() {
         assert_eq!(execute(&raw, 100_000).unwrap(), Value::U64(want));
     }
     for bad in [
-        R26_PURE.replace("#[noncopy]enum Outer", "enum Outer"),
+        R26_PURE.replace("#[noncopy]enum Outer", "#[copy]enum Outer"),
         R26_PURE.replace("#[noncopy]enum Inner", "enum Inner"),
         R26_PURE.replace("return extract(x);", "let y:Outer=x;return extract(x);"),
         R26_PURE.replace("return extract(x);", "return 0;"),
@@ -5472,7 +5472,7 @@ fn noncopy_try_exact_wide_error_and_owned_success_payload_are_transferred() {
         source.replace("#[try(Ok,Err)]", "#[try(Ok,Ok)]"),
         source.replace(
             "#[noncopy]#[try(Ok,Err)]enum Attempt",
-            "#[try(Ok,Err)]enum Attempt",
+            "#[copy]#[try(Ok,Err)]enum Attempt",
         ),
         source.replace(
             "enum Attempt{Err(Wrapped),Ok(Inner)}",

@@ -530,7 +530,7 @@ fn derive_task_roots(enums: &mut [EnumDef<'_>], roots: &[ScalarType], span: Span
             if !enums[id].noncopy {
                 return fail(
                     span,
-                    "MustSettle payload requires an explicit nonCopy aggregate",
+                    "MustSettle payload requires a nonCopy aggregate",
                 );
             }
             enums[id].obligation = ObligationClass::MayTaskSettle;
@@ -4207,19 +4207,20 @@ fn collect_nominal_layouts<'src>(module: &crate::Module<'src>) -> CResult<Vec<En
             }
             match &item.value {
                 Item::Struct(st) => {
-                    if st.attributes.len() != 1
-                        || !matches!(st.attributes[0].value.name.value, "copy" | "noncopy")
-                        || !st.attributes[0].value.arguments.is_empty()
-                    {
-                        return fail(
-                            st.name.span,
-                            "initial product subset requires explicit #[copy] or #[noncopy]",
-                        );
-                    }
+                    let declared_noncopy = match st.attributes.as_slice() {
+                        [] => None,
+                        [attr] if attr.value.arguments.is_empty() => {
+                            match attr.value.name.value {
+                                "copy" => Some(false),
+                                "noncopy" => Some(true),
+                                _ => return fail(attr.span, "unknown product ownership attribute"),
+                            }
+                        }
+                        _ => return fail(st.name.span, "product accepts at most one #[copy] or #[noncopy]"),
+                    };
                     if st.fields.is_empty() || st.fields.len() > 16 {
                         return fail(item.span, "product needs 1..16 logical fields");
                     }
-                    let declared_noncopy = st.attributes[0].value.name.value == "noncopy";
                     // Structural tuples are compiler-created exact shapes,
                     // not user-declared nominal Copy products. Infer their
                     // ownership from the finalized concrete children.
@@ -4242,7 +4243,7 @@ fn collect_nominal_layouts<'src>(module: &crate::Module<'src>) -> CResult<Vec<En
                         let field_owned = nominal.is_some_and(|id| enums[id as usize].noncopy);
                         if (!matches!(ty, ScalarType::U64 | ScalarType::Bool | ScalarType::Unit)
                             && nominal.is_none())
-                            || (field_owned && !declared_noncopy && !st.tuple_layout)
+                            || (field_owned && declared_noncopy == Some(false) && !st.tuple_layout)
                         {
                             return fail(
                                 field.span,
@@ -4253,7 +4254,7 @@ fn collect_nominal_layouts<'src>(module: &crate::Module<'src>) -> CResult<Vec<En
                         fields.push(field.value.name.value);
                         product_types.push(ty);
                     }
-                    let noncopy = if st.tuple_layout { owned } else { declared_noncopy };
+                    let noncopy = if st.tuple_layout { owned } else { declared_noncopy.unwrap_or(owned) };
                     if noncopy && !owned {
                         return fail(
                             item.span,
@@ -4390,13 +4391,13 @@ fn collect_nominal_layouts<'src>(module: &crate::Module<'src>) -> CResult<Vec<En
                         return fail(item.span, "empty enums unsupported");
                     }
                     let mut try_tags = None;
-                    let mut noncopy = false;
+                    let mut declared_noncopy = None;
                     for attr in &e.attributes {
-                        if attr.value.name.value == "noncopy"
+                        if matches!(attr.value.name.value, "copy" | "noncopy")
                             && attr.value.arguments.is_empty()
-                            && !noncopy
+                            && declared_noncopy.is_none()
                         {
-                            noncopy = true;
+                            declared_noncopy = Some(attr.value.name.value == "noncopy");
                             continue;
                         }
                         if attr.value.name.value != "try"
@@ -4424,18 +4425,16 @@ fn collect_nominal_layouts<'src>(module: &crate::Module<'src>) -> CResult<Vec<En
                     // The already-validated one-lane resource/u64 product is
                     // an ordinary owned payload. Its active variant carries every
                     // original field; inactive payload padding is not an owner.
-                    if variants.iter().any(|(_, p)| {
+                    let owned = variants.iter().any(|(_, p)| {
                         matches!(p, ScalarType::Resource(_))
                             || matches!(p,ScalarType::Product{id,..} if enums[*id as usize].noncopy)
                             || p.enum_id().is_some_and(|id| enums[id as usize].noncopy)
-                    }) && !noncopy
-                    {
-                        return fail(
-                            item.span,
-                            "resource or nonCopy payload requires explicit nonCopy enum",
-                        );
+                    });
+                    if owned && declared_noncopy == Some(false) {
+                        return fail(item.span, "explicit Copy enum cannot contain resource or nonCopy payload");
                     }
-                    if noncopy
+                    let noncopy = declared_noncopy.unwrap_or(owned);
+                    if declared_noncopy == Some(true)
                         && variants.iter().any(|(_, p)| {
                             matches!(p,ScalarType::Product{id,..} if !enums[*id as usize].noncopy)
                                 || p.enum_id().is_some_and(|id| !enums[id as usize].noncopy)
@@ -5704,9 +5703,11 @@ pub fn compile_with_modules_profile_and_lowering(
     })?;
     Ok((artifact, report))
 }
-// Named nonCopy declarations retain the existing cheap admission check.
-// Compiler-created structural tuples and named variant payloads cannot
-// be classified from spelling alone: use the finalized child layout.
+// Explicit nonCopy products retain the existing cheap admission check.
+// Inferred nominal products, structural tuples and named variant payloads
+// cannot be classified from spelling alone: use finalized child layouts.
+// Validate explicit Copy declarations before a specialized effect backend
+// can skip ordinary nominal layout checking.
 // Keep those layouts for the ordinary lowerer to avoid collecting twice.
 fn owned_product_declaration<'src>(
     module: &crate::Module<'src>,
@@ -5726,9 +5727,12 @@ fn owned_product_declaration<'src>(
         return Ok((explicit, None));
     }
     let candidate = |item: &Spanned<Item<'src>>| match &item.value {
-        Item::Struct(st) => st.tuple_layout,
-        Item::Enum(e) => e.attributes.iter().any(|a| a.value.name.value == "noncopy")
-            && e.variants.iter().any(|v| !v.value.named_fields.is_empty()),
+        // Check actual finite shapes before specialized effect lowering;
+        // otherwise an unused explicit Copy declaration could bypass
+        // the ordinary layout checker and hide a resource owner.
+        Item::Struct(_) => true,
+        Item::Enum(e) => e.attributes.iter().any(|a| a.value.name.value == "copy")
+            || e.variants.iter().any(|v| !v.value.named_fields.is_empty()),
         _ => false,
     };
     if !module.items.iter().any(candidate) {
@@ -5736,8 +5740,8 @@ fn owned_product_declaration<'src>(
     }
     let layouts = collect_nominal_layouts(module)?;
     let inferred = module.items.iter().find_map(|item| match &item.value {
-        Item::Struct(st) if st.tuple_layout && layouts.iter().any(|def| {
-            def.name == st.name.value && def.tuple_layout && def.noncopy
+        Item::Struct(st) if layouts.iter().any(|def| {
+            def.name == st.name.value && def.fields.is_some() && def.noncopy
         }) => Some(item.span),
         Item::Enum(e) if layouts.iter().any(|def| def.name == e.name.value
             && def.variants.iter().zip(&def.variant_named).any(|((_, ty), named)| {

@@ -121,12 +121,14 @@ impl<'a> Eval<'a> {
         // just #[try] remains accepted by this bounded effect path (the
         // symbolic owner is still consumed exactly once).
         let mut try_attr = None;
-        let mut explicit_noncopy = false;
+        let mut declared_noncopy = None;
         for attr in &e.attributes {
             match attr.value.name.value {
                 "try" if try_attr.is_none() => try_attr = Some(attr),
-                "noncopy" if !explicit_noncopy && attr.value.arguments.is_empty() => {
-                    explicit_noncopy = true;
+                "copy" | "noncopy"
+                    if declared_noncopy.is_none() && attr.value.arguments.is_empty() =>
+                {
+                    declared_noncopy = Some(attr.value.name.value == "noncopy");
                 }
                 _ => return fail(span, "unsupported or duplicate effect Try attribute"),
             }
@@ -169,7 +171,11 @@ impl<'a> Eval<'a> {
         if err_ty != Some("u64") {
             return fail(span, "host Try residual must be explicit u64");
         }
-        if explicit_noncopy && !ok_type.is_some_and(|ty| self.resources.contains(ty)) {
+        let owned = ok_type.is_some_and(|ty| self.resources.contains(ty));
+        if declared_noncopy == Some(false) && owned {
+            return fail(span, "explicit Copy effect Try cannot own an opaque resource");
+        }
+        if declared_noncopy == Some(true) && !owned {
             return fail(
                 span,
                 "explicit nonCopy effect Try must own an opaque resource",

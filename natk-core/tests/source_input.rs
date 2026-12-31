@@ -49,7 +49,7 @@ fn input_authority_and_owner_cannot_be_forged_or_abandoned() {
             "close(input);close(input);return result;",
         ),
         src.replace("length(&input)", "length(input)"),
-        src.replace("#[noncopy] enum Open", "enum Open"),
+        src.replace("#[noncopy] enum Open", "#[copy] enum Open"),
         src.replace("input:&Input,at:u64", "input:Input,at:u64"),
         src.replace("input_open", "unrecognized"),
     ] {

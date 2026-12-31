@@ -2,7 +2,7 @@
 // never move and nominal/member IDs remain stable as scopes are collected.
 // Type IDs 1..4 are built-ins; 0 means absent; IDs >=16 index twelve-word rows.
 // Row: kind, scope, name_start, name_end, owner, type_or_lanes,
-// ordinal_or_count, flags (noncopy=1/public=2/task=4/owned-product payload=8/instance=16/tuple=32/members-ready=64/layout-ready=128), try_success/member-offset, try_residual,
+// ordinal_or_count, flags (noncopy=1/public=2/task=4/owned-product payload=8/instance=16/tuple=32/members-ready=64/layout-ready=128/anonymous-payload=256/inferred-owner=512), try_success/member-offset, try_residual,
 // declaration_start, declaration_end. Member IDs are in a separate API domain.
 // Public layout is the actual stage0 scalar Wasm ABI, not a guest pointer model.
 use std::io::input::Input;
@@ -385,7 +385,7 @@ fn parse_named_type(s:&Input,b:&Block,scope:u64,n:SyntaxNode)->u64{
 }
 fn product_attribute(s:&Input,n:SyntaxNode)->u64{
     let hash:Token=next(&s,n.start);
-    if symbol(&s,hash)!=35{return 0;}
+    if symbol(&s,hash)!=35{return 3;}
     let open:Token=next(&s,token_span(hash).end);
     if symbol(&s,open)!=91{return 0;}
     let t:Token=next(&s,token_span(open).end);
@@ -404,7 +404,7 @@ fn product_attribute(s:&Input,n:SyntaxNode)->u64{
 }
 fn enum_attributes(s:&Input,b:&mut Block,id:u64,n:SyntaxNode)->LayoutResult{
     let mut pos:u64=n.start;
-    let mut noncopy:bool=false;
+    let mut ownership:u64=0;
     let mut success:u64=missing();
     let mut residual:u64=missing();
     while pos<n.name_start{
@@ -415,14 +415,14 @@ fn enum_attributes(s:&Input,b:&mut Block,id:u64,n:SyntaxNode)->LayoutResult{
         let attr:Token=next(&s,token_span(open).end);
         let p:Span=token_span(attr);
         let mut after:Token=next(&s,p.end);
-        if word(&s,p.start,p.end,"noncopy"){
+        if word(&s,p.start,p.end,"noncopy")||word(&s,p.start,p.end,"copy"){
             if symbol(&s,after)==40{
                 let empty:Token=next(&s,token_span(after).end);
                 if symbol(&s,empty)!=41{return bad(8,start,token_span(empty).end);}
                 after=next(&s,token_span(empty).end);
             }
-            if noncopy||symbol(&s,after)!=93{return bad(8,start,token_span(after).end);}
-            noncopy=true;pos=token_span(after).end;
+            if ownership!=0||symbol(&s,after)!=93{return bad(8,start,token_span(after).end);}
+            ownership=1;if word(&s,p.start,p.end,"noncopy"){ownership=2;}pos=token_span(after).end;
         }else if word(&s,p.start,p.end,"try"){
             if success!=missing()||n.count!=2||symbol(&s,after)!=40{return bad(8,start,token_span(after).end);}
             let arg:Token=next(&s,token_span(after).end);
@@ -447,7 +447,7 @@ fn enum_attributes(s:&Input,b:&mut Block,id:u64,n:SyntaxNode)->LayoutResult{
     // Payload ownership is checked after every declared enum's own flags
     // and member types are available, including acyclic forward aliases.
     let mut flags:u64=(n.aux&1)*2|(cell(&b,id,7)&16);
-    if noncopy{flags=flags|1;}
+    if ownership==2{flags=flags|1;}else if ownership==0{flags=flags|512;}
     if !change(&mut b,id,7,flags)||!change(&mut b,id,8,success)||!change(&mut b,id,9,residual){return bad(11,n.start,n.end);}
     return ok(id);
 }
@@ -489,7 +489,7 @@ fn aggregate(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode,decl:u64)->LayoutResul
         kind=3;
         let attr:u64=product_attribute(&s,n);
         if n.count>16||attr==0{return bad(5,n.start,n.end);}
-        if attr==2{flags=flags|1;}
+        if attr==2{flags=flags|1;}else if attr==3{flags=flags|512;}
     }else if n.kind!=64{return bad(1,n.start,n.end);}
     let id:u64=rows(&b)+16;
     if !append(&mut b,kind,scope,n.name_start,n.name_end,decl,lanes,n.count,flags,n.start,n.end){return bad(11,n.start,n.end);}
@@ -625,7 +625,7 @@ fn instantiate_type_depth(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode,owner:u64
             let mut flags:u64=(st.aux&1)*2+16;
             if st.kind==62{kind=2;lanes=1;flags=flags|1;if st.count!=0{return bad(7,ds,de);}}
             else if st.count==0{return bad(7,ds,de);}
-            else if st.kind==65{let attr:u64=product_attribute(&s,st);if attr==0||st.count>16{return bad(7,ds,de);}kind=3;if attr==2{flags=flags|1;}}
+            else if st.kind==65{let attr:u64=product_attribute(&s,st);if attr==0||st.count>16{return bad(7,ds,de);}kind=3;if attr==2{flags=flags|1;}else if attr==3{flags=flags|512;}}
             else if st.kind!=64{return bad(7,ds,de);}
             let id:u64=rows(&b)+16;
             if !append(&mut b,kind,sc,st.name_start,st.name_end,template,lanes,st.count,flags,ds,de){return bad(11,ds,de);}
@@ -833,6 +833,7 @@ pub fn prepare_callable_types(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode,env:u
 fn enum_width(b:&Block,id:u64)->LayoutResult{
     let start:u64=cell(&b,id,10);let end:u64=cell(&b,id,11);
     let outer:bool=type_noncopy(&b,id);
+    let inferred:bool=(cell(&b,id,7)&512)!=0;
     let count:u64=member_count(&b,id);
     if count==0{return bad(5,start,end);}
     let mut width:u64=2;let mut ready:bool=true;
@@ -848,9 +849,11 @@ fn enum_width(b:&Block,id:u64)->LayoutResult{
         else{
             // Structural tuple ownership is inferred when its children
             // are ready, so an unfinished child cannot decide enum class.
-            if kind==2&&!outer{return bad(9,start,end);}
-            if kind==3&&outer!=type_noncopy(&b,ty){return bad(9,start,end);}
-            if kind==4&&outer!=type_noncopy(&b,ty){return bad(9,start,end);}
+            if !inferred{
+                if kind==2&&!outer{return bad(9,start,end);}
+                if kind==3&&outer!=type_noncopy(&b,ty){return bad(9,start,end);}
+                if kind==4&&outer!=type_noncopy(&b,ty){return bad(9,start,end);}
+            }
             let size:u64=type_lanes(&b,ty);
             if size>15{return bad(7,ms,me);}
             if size+1>width{width=size+1;}
@@ -859,6 +862,14 @@ fn enum_width(b:&Block,id:u64)->LayoutResult{
     }
     if !ready{return ok(missing());}
     return ok(width);
+}
+fn enum_contains_noncopy(b:&Block,id:u64)->bool{
+    let count:u64=member_count(&b,id);let mut ordinal:u64=0;
+    while ordinal<count{
+        let member:u64=member_at(&b,id,ordinal);let ty:u64=member_type(&b,member);if type_noncopy(&b,ty){return true;}
+        ordinal=ordinal+1;
+    }
+    return false;
 }
 fn enum_contains_owned_product(b:&Block,id:u64)->bool{
     let count:u64=member_count(&b,id);let mut ordinal:u64=0;
@@ -872,7 +883,7 @@ fn enum_contains_owned_product(b:&Block,id:u64)->bool{
 }
 fn product_width(b:&Block,id:u64)->LayoutResult{
     let outer:bool=type_noncopy(&b,id);let count:u64=member_count(&b,id);
-    let inferred:bool=is_tuple(&b,id)||(cell(&b,id,7)&256)!=0;
+    let inferred:bool=is_tuple(&b,id)||(cell(&b,id,7)&(256|512))!=0;
     let mut width:u64=0;let mut i:u64=0;let mut owned:bool=false;
     while i<count{
         let m:u64=member_at(&b,id,i);let ty:u64=member_type(&b,m);let kind:u64=type_kind(&b,ty);
@@ -927,12 +938,15 @@ fn complete_layouts(s:&Input,b:&mut Block)->LayoutResult{
                 if r.value==missing(){pending=true;if first==0{first=id;}}
                 else{
                     let mut flags:u64=cell(&b,id,7)|128;
-                    if kind==4&&enum_contains_owned_product(&b,id){flags=flags|8;}
+                    if kind==4{
+                        if enum_contains_owned_product(&b,id){flags=flags|8;}
+                        if (flags&512)!=0&&enum_contains_noncopy(&b,id){flags=flags|1;}
+                    }
                     if kind==3{
                         if !finish_product_offsets(&mut b,id){return bad(11,cell(&b,id,10),cell(&b,id,11));}
                         // Tuple and anonymous named payload classes use actual child
                         // ownership. Enclosing enum checks its explicit contract.
-                        if (is_tuple(&b,id)||(flags&256)!=0)&&cell(&b,id,8)!=0{flags=flags|1;}
+                        if (is_tuple(&b,id)||(flags&(256|512))!=0)&&cell(&b,id,8)!=0{flags=flags|1;}
                     }
                     if !change(&mut b,id,5,r.value)||!change(&mut b,id,7,flags){return bad(11,cell(&b,id,10),cell(&b,id,11));}
                     progress=true;

@@ -565,3 +565,121 @@ allocation or receiver sugar. No speculative syntax, no dummy
 value, no hidden allocation. Explicit nonCopy enum containing a
 Copy aggregate payload remains restricted separately, unless
 the accepted exact target requires that support.
+
+## Stage3G — structural default ownership (provisional implementation candidate)
+
+Scope: exact base 7e7cef4d79136890850a090345e5cb78886ee21b.
+The user requested returning to implementation. The recommended
+structural default is implemented as a reversible candidate, NOT
+represented as an explicit user's selection of the outstanding
+rule. Separate integration/Stage4 approval remains with the project
+owner. No new memory/Token syntax and no allocation.
+
+Unannotated concrete named struct/enum is Copy exactly when all
+finalized supported fields/variant payloads are Copy; ownership
+propagates through actual nested generic instances and anonymous
+named payload products. A variant without payload contributes no
+owner by itself. Opaque resources are always nonCopy, and validated
+MustSettle derivation retains the actual obligation class and
+field mask; no new lease/frozen class is inferred Copy. Unsupported
+types (including not-yet-supported frozen memory representations)
+still fail closed. Explicit Copy rejects any nonCopy child;
+explicit nonCopy retains previous checked product and enum limits.
+Mixed Copy aggregate and owned payloads are admitted in inferred
+sum classes (actual pure and resource arms); existing explicit
+nonCopy mixed aggregate restriction remains unchanged. Contradictory
+or duplicate ownership attributes reject. The compiler uses
+finalized concrete layouts and their existing identity/owner flags,
+not a source name test or annotation-only assumption.
+
+Rust collect_nominal_layouts uses optional explicit classification
+and exact finalized DAG children; owned_product_declaration
+prechecks the candidate layout before specialized effect dispatch,
+reuses prepared ordinary layouts, and rejects unused invalid
+explicit Copy declarations rather than bypassing validation.
+The bounded stdout effect Try validator accepts explicit Copy
+only for the existing supported non-owning payload shape and
+rejects opaque resource ownership; existing explicit nonCopy
+contract and runtime host transfer remain. Native layout.nk
+uses an independent inferred-owner layout flag512 and publishes
+the actual class only when child layouts are finalized; same
+existing typed owner/mask/settlement and target gates consume it.
+No source transformation substitutes a dummy value.
+
+Actual RED PID2232830 installed Rust and exact prior stock Native
+reject identical new generic fixture (explicit annotation required,
+Native status10307921554569 zero bytes). Rust main class positives
+and six ownership negatives passed initial focused PID2234186,
+which additionally identified the annotation-only effect admission
+hole; finalized structural candidate corrected in PID2236009
+exit0 3/3. Native initial self-compilation RED diagnosed nested
+same-owner borrow in new scan and corrected by separate sequential
+local member/type lookup, not bypassing the checker; subsequent
+PID2237784 exit0 3/3. Further exact unannotated Stage3F Result<(),U>
+branch fixture and explicit attribute checks PID2238549 exit0 8/8.
+Actual explicit Copy Try WASI RED PID2240349 unsupported effect
+attribute, minimal existing validator fix; PID2240536 exit0 10/10
+actual Rust/Native P1/P2/P3 artifact equality and explicit Copy
+acquisition rejections. Direct inferred struct effect gate, raw
+owner entry rejection, imported generic Cell<T> identity and private
+same-name declarations PID2241870 exit0 2/2. Additional unused
+invalid explicit Copy enum/struct specialized effect bypass RED
+PID2245558, corrected candidate layout admission, final PID2245882
+exit0 14/14. Independent read-only reviews confirmed finalized
+identities, flags, negative causality and effect parity; previous
+legacy rejection fixtures adjusted only to express explicit Copy
+contradiction rather than the superseded unannotated default.
+
+Exact freshly frozen 27 Native source units 1,280,539 B SHA256
+5bfa00e1b4576cc816dbcd3babd33138ea31211793c4fdab749fb5207c956359
+(PID2239269; final source readback PID2246707 byte-identical after
+Rust-only changes). Fresh stock PID2242471 exit0 118.62s, three
+individually validated identical 664,221 B compiler modules SHA256
+d4d1820d2b0d36f9e2ec25d19b33e8548226d2d87110bd2d998860fff1b38df0.
+Same exact current input seed37.396s/new37.420/37.193s, no sustained
+regression indicated in this sample. Actual compiler output five
+fixtures Copy42, owning1122, mixed1126, early Err101122, Ok1122;
+each owning exact real workers/resumes/settlements2/2/2 and no
+guest memory/global. All five actual production Native Flavor
+regressions incl341 exhaustive branch/input combinations pass.
+Actual stock six ownership negatives PID2245558 all exit1 and
+zero bytes published. Receipts under
+`/mnt/xubuntu-extra/natk-list-stage3g-inferred-copy-evidence/`
+stock.log, stock-negatives.log, final-admission-focus.log.
+Scoped broad regression on unchanged production source:
+PID2247694 exit101 after 94 green tests in 19 groups excluding
+the failed group; one old negative removed #[noncopy] from Ends<T>
+and now correctly compiled. Restored negative intent with explicit
+contradictory #[copy], not a checker change. Analogous outdated
+expectations changed in bootstrap_layout (plain struct now valid,
+resource enum explicit Copy), named_owner_cases (Ends),
+owner_product (Later/Decision owner sums), bootstrap_bundle
+(Outer, Unsupported, Decision, owned Attempt and three resource
+parent-role outcomes), codrive_source (Outer and Attempt),
+source_input (resource Open), codrive_task_parent_source and
+codrive_typed_accountable_parent_source (resource parent outcomes).
+Removing explicit nonCopy from scalar Inner remains a valid
+negative when its enclosing explicit nonCopy sum rejects Copy
+aggregate; retained unchanged. Every old loss, duplicate, wrong
+nominal, incomplete state, host role and wrong variant negative
+remains, and actual inferred positives cover the revised rule.
+
+PID2254518 resumed 38 unfinished broad suites plus extra native
+owner/I/O checks: 199 green in successful groups, exit101 only for
+one additional legacy removed-attribute Try Attempt expectation.
+Updated corresponding Rust and Native tests to explicit Copy
+contradiction. PID2261586 final remaining gate exit0 248.51s:
+39 Core tests including actual nested nonCopy/Try/parent/scope
+owner negatives, Rust authority suites, source-read stock parity
+and actual installed WASI P1/P2/P3 CLI runs; tooling analysis24,
+formatter19, LSP protocol8=51. Total scoped successful-group runs
+94+199+39=332 Core, plus51 tooling=383. Excludes both old failed
+groups and does not claim entire workspace; previous unchanged
+production passed groups retained rather than redundantly rerun.
+All changed former negatives verified on their final source;
+no new production edits during broad. Logs broad.log,
+broad-resume.log, broad-finish.log; final CORE_STAGE3G_GREEN and
+TOOLING_STAGE3G_GREEN. Actual stock 5 positive and 6 negative
+fixtures verified separately as above. No untracked owner files
+included in scoped commit. Stage3G engineering candidate passes;
+final rule confirmation and Stage4 transition remain with owner.

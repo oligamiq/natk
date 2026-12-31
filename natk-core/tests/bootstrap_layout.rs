@@ -159,7 +159,6 @@ fn nominal_layout_matches_stage0_types() {
 #[test]
 fn invalid_layouts_rejected() {
     for src in [
-        "struct P {x:u64}",
         "#[copy] struct P {x:str16}",
         "#[copy] struct P {x:u64,x:u64}",
         "#[copy] struct P {}",
@@ -168,7 +167,7 @@ fn invalid_layouts_rejected() {
         "enum E {A,A}",
         "enum E {}",
         "enum E { A(bool) }",
-        "resource R; enum E {A(R)}",
+        "resource R; #[copy] enum E {A(R)}",
         "#[copy] struct P{x:u64} #[noncopy] enum E {A(P)}",
         "#[try(A,A)] enum E {A,B}",
         "#[try(A,C)] enum E {A,B}",
