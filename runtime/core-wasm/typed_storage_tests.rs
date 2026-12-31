@@ -422,3 +422,94 @@ fn invalid_role_width_selector_and_phase_preserve_real_owner() {
         (1, 1, 1)
     );
 }
+
+#[test]
+fn live_copy_write_rotates_only_token_and_preserves_physical_slot_and_real_owner() {
+    let mut driver = Driver::new();
+    let owner = park(&mut driver, 11);
+    let mut s = TypedStorage::new(3).unwrap();
+    let l = layout(&mut s);
+    let other = layout(&mut s);
+    let c = s.selector(l, 0).unwrap();
+    let o = s.selector(l, 1).unwrap();
+    let wrong = s.selector(other, 0).unwrap();
+    let m = s.open_domain(3).unwrap();
+    let initial = s.reserve(m, l).unwrap().unwrap();
+    let key = s.slot_key(initial).unwrap();
+    let pointer = s.slot(initial).unwrap().words.as_ptr();
+    let owners = s.slot(initial).unwrap().owners.as_ptr();
+    let cap = s.slot(initial).unwrap().words.capacity();
+    let value = CopyWords::from_slice(&[41, 73]).unwrap();
+    let update = CopyWords::from_slice(&[42, 73]).unwrap();
+    assert_eq!(
+        s.write_copy(initial, c, update),
+        Err(StorageError::WrongState)
+    );
+    let x = s.init_field(initial, c, FieldValue::Words(value)).unwrap();
+    let x = s.init_field(x, o, FieldValue::Owner(owner)).unwrap();
+    let live = s.commit(x).unwrap();
+    let before = s.report();
+    assert_eq!(
+        s.write_copy(live, wrong, update),
+        Err(StorageError::WrongLayout)
+    );
+    assert_eq!(
+        s.write_copy(live, o, update),
+        Err(StorageError::WrongFieldKind)
+    );
+    assert_eq!(
+        s.write_copy(live, c, CopyWords::from_slice(&[42]).unwrap()),
+        Err(StorageError::WrongWidth)
+    );
+    assert_eq!(s.report(), before);
+    let next = s.write_copy(live, c, update).unwrap();
+    assert_ne!(next, live);
+    assert_eq!(s.slot_key(next).unwrap(), key);
+    let slot = s.slot(next).unwrap();
+    assert_eq!(slot.words.as_ptr(), pointer);
+    assert_eq!(slot.owners.as_ptr(), owners);
+    assert_eq!(slot.words.capacity(), cap);
+    assert_eq!(slot.phase, Phase::Live);
+    assert_eq!(slot.initialized, 3);
+    assert_eq!(slot.layout, l);
+    assert_eq!(slot.domain, m);
+    assert!(slot.owners[1].is_some());
+    assert_eq!(
+        s.write_copy(live, c, update),
+        Err(StorageError::InvalidSlot)
+    );
+    assert_eq!(s.read_copy(next, c).unwrap().as_slice(), &[42, 73]);
+    let (residual, owner) = s.take_field(next, o).unwrap();
+    settle(&mut driver, take_owner(owner), 11);
+    assert_eq!(
+        s.write_copy(residual, c, update),
+        Err(StorageError::WrongState)
+    );
+    let (empty, v) = s.take_field(residual, c).unwrap();
+    take_words(v, &[42, 73]);
+    s.release_empty(m, empty).unwrap();
+    assert!(s.close_domain(m).unwrap());
+    assert!(s.ensure_drained().is_ok());
+    let r = s.report();
+    assert_eq!(
+        (
+            r.allocations,
+            r.releases,
+            r.commits,
+            r.field_writes,
+            r.live_copy_writes,
+            r.owner_writes,
+            r.owner_takes,
+            r.rollback_takes
+        ),
+        (1, 1, 1, 3, 1, 1, 1, 0)
+    );
+    assert_eq!(
+        (
+            driver.report().workers_started,
+            driver.report().resumes,
+            driver.report().settled
+        ),
+        (1, 1, 1)
+    );
+}

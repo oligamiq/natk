@@ -187,7 +187,7 @@ fn flow_call(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,stat
     let target:u64=direct_target(&s,&symbols,&sigs,&b,owner,n);
     let mut role:u64=0;let mut ordinal:u64=0;
     if target!=missing(){role=sig_field(&sigs,target,10);ordinal=sig_field(&sigs,target,9);}
-    if role!=0&&(role<75||role>89){return bad(20,n.start,n.end);}
+    if role!=0&&(role<75||role>90){return bad(20,n.start,n.end);}
     if role==0&&target==missing(){
         match expression(&s,n.left_start,1,n.left_end){
             Parse::Ok(head)=>{if head.kind!=3&&head.kind!=5&&head.kind!=23{return bad(20,head.start,head.end);}},
@@ -238,6 +238,10 @@ fn flow_call(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,stat
             if bit==0{return bad(17,n.start,n.end);}
             if role==79||role==87{
                 if n.arity!=3||phase!=1||(prior&bit)!=0{return bad(17,n.start,n.end);}mask=prior|bit;
+            }else if role==90{
+                let ty:u64=sig_field(&sigs,target,8);let count:u64=member_count(&layout,ty);
+                if n.arity!=3||phase!=2||count==0||count>16||prior!=((1<<count)-1)||(prior&bit)==0{return bad(17,n.start,n.end);}
+                // Same physical acquisition, initialized full mask, Live.
             }else{
                 if n.arity!=2||(prior&bit)==0{return bad(17,n.start,n.end);}
                 if role==80||role==89{
@@ -253,7 +257,7 @@ fn flow_call(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,stat
             }
         }
         let slot:u64=make_fact(&mut f,3,ordinal,acquired,mask,next_phase);if slot==missing(){return bad(11,n.start,n.end);}
-        if role==79||role==81||role==87{return okay(slot);}
+        if role==79||role==81||role==87||role==90{return okay(slot);}
         let result:u64=pair(&mut f,slot,0);if result==missing(){return bad(11,n.start,n.end);}
         return okay(result);
     }

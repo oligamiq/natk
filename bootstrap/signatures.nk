@@ -595,6 +595,7 @@ fn host_id(s:&Input,n:SyntaxNode)->u64{
     if word(&s,p.start,p.end,"typed_init_owner"){io=87;}
     if word(&s,p.start,p.end,"typed_take_owner"){io=88;}
     if word_parts(&s,p.start,p.end,"typed_rollback_","owner"){io=89;}
+    if word_parts(&s,p.start,p.end,"typed_write_","word"){io=90;}
     let mut rp:Token=next(&s,p.end);
     if io==71{
         if symbol(&s,rp)!=44{return 0;}
@@ -1108,7 +1109,7 @@ pub fn typed_import_count(t:&Block)->u64{
 }
 fn typed_host_allowed(target:u64,module:u64,role:u64)->bool{
     if target!=4&&target!=5{return false;}
-    if role>=75&&role<=84{return module==1;}
+    if (role>=75&&role<=84)||role==90{return module==1;}
     return target==5&&module==2&&role>=85&&role<=89;
 }
 fn typed_layout_valid(types:&Block,ty:u64,owner:u64)->bool{
@@ -1134,7 +1135,7 @@ fn check_typed_hosts(s:&Input,types:&Block,t:&mut Block)->SignatureResult{
             let prim:u64=record_field(&t,i,10);let a:u64=record_field(&t,i,3);let b:u64=record_field(&t,i,4);
             if (record_field(&t,i,6)&2)!=0{return bad(6,a,b);}
             if prim!=0{
-                if prim<75||prim>89{return bad(5,a,b);}
+                if prim<75||prim>90{return bad(5,a,b);}
                 if prim==75{if open!=missing(){return bad(5,a,b);}open=i;}
                 if prim==78{if close!=missing(){return bad(5,a,b);}close=i;}
                 if prim==85{if owner_new!=missing(){return bad(5,a,b);}owner_new=i;}
@@ -1227,6 +1228,8 @@ fn check_typed_hosts(s:&Input,types:&Block,t:&mut Block)->SignatureResult{
                     if record_field(&t,i,7)!=1||!param(&t,i,0,slot,0){return bad(6,a,b);}
                 }else if prim==84{
                     if record_field(&t,i,7)!=2||!param(&t,i,0,memory,0)||!param(&t,i,1,out,0)||result!=memory{return bad(6,a,b);}
+                }else if prim==90{
+                    if record_field(&t,i,7)!=3||!param(&t,i,0,out,0)||!param(&t,i,1,ty,3)||!param(&t,i,2,1,0)||result!=out{return bad(6,a,b);}
                 }else{
                     let mut value:u64=1;if prim==88{if owner==0{return bad(6,a,b);}value=owner;}
                     if record_field(&t,i,7)!=2||!param(&t,i,0,out,0)||!param(&t,i,1,ty,3)||!typed_owner_word_pair(&types,result,out,value){return bad(6,a,b);}
@@ -1341,7 +1344,7 @@ pub fn classify_task_layout(types:&mut Block,t:&Block)->SignatureResult{
                     let result:u64=record_field(&t,id,5);let good:u64=member_at(&types,result,0);
                     let owner:u64=member_type(&types,good);if !mark_task_root(&mut types,owner){return bad(6,0,0);}
                 }
-                if (prim>=81&&prim<=84)||prim==88{
+                if (prim>=81&&prim<=84)||prim==88||prim==90{
                     let mut out:u64=record_field(&t,id,5);
                     if prim!=81{
                         let mut ordinal:u64=0;if prim==84{ordinal=1;}

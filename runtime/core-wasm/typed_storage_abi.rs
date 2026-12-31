@@ -330,6 +330,24 @@ impl State {
         let w = self.storage.read_copy(slot.id, field).map_err(host_error)?;
         Ok(w.as_slice()[0] as i64)
     }
+    fn write_word(
+        &mut self,
+        token: i64,
+        layout: i64,
+        ordinal: i64,
+        value: i64,
+    ) -> Result<i64, Error> {
+        let (si, mut slot) = self.slot(token, false)?;
+        let field = self.field(slot, layout, ordinal, FieldKind::CopyWords)?;
+        let word = CopyWords::from_slice(&[value as u64]).map_err(host_error)?;
+        self.capabilities.prepare(1)?;
+        slot.id = self
+            .storage
+            .write_copy(slot.id, field, word)
+            .map_err(host_error)?;
+        self.capabilities.revoke(si);
+        Ok(self.capabilities.publish(Capability::Outstate(slot)))
+    }
     fn extract(
         &mut self,
         token: i64,
@@ -493,7 +511,7 @@ pub(super) fn verify(bytes: &[u8], authority: &TestAuthority) -> Result<(), Erro
                     let signature = match (imp.module, imp.name) {
                         (ABI, "domain_open" | "commit") => (1, 1),
                         (ABI, "reserve") => (2, 3),
-                        (ABI, "init_word") => (4, 1),
+                        (ABI, "init_word" | "write_word") => (4, 1),
                         (ABI, "init_owner") if authority.owner_capacity.is_some() => (4, 1),
                         (ABI, "read_word") => (3, 1),
                         (ABI, "take_word" | "rollback_word") => (3, 2),
@@ -564,7 +582,11 @@ pub(super) fn verify(bytes: &[u8], authority: &TestAuthority) -> Result<(), Erro
     Ok(())
 }
 
-pub(super) fn execute_test(bytes: &[u8], fuel: u64, authority: &TestAuthority) -> Result<Report, Error> {
+pub(super) fn execute_test(
+    bytes: &[u8],
+    fuel: u64,
+    authority: &TestAuthority,
+) -> Result<Report, Error> {
     if fuel == 0 || fuel > MAX_TEST_FUEL {
         return Err(Error::new("typed ABI test fuel budget invalid"));
     }
@@ -598,6 +620,13 @@ pub(super) fn execute_test(bytes: &[u8], fuel: u64, authority: &TestAuthority) -
         ABI,
         "read_word",
         |mut c: Caller<'_, State>, s: i64, t: i64, f: i64| c.data_mut().read_word(s, t, f),
+    )?;
+    l.func_wrap(
+        ABI,
+        "write_word",
+        |mut c: Caller<'_, State>, s: i64, t: i64, f: i64, v: i64| {
+            c.data_mut().write_word(s, t, f, v)
+        },
     )?;
     l.func_wrap(
         ABI,

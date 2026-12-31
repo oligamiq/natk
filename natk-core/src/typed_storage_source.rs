@@ -454,6 +454,7 @@ pub(super) fn lower_with_owner<'src>(
             Role::InitField
             | Role::RollbackField
             | Role::ReadField
+            | Role::WriteField
             | Role::TakeField
             | Role::InitOwnerField
             | Role::TakeOwnerField
@@ -490,6 +491,18 @@ pub(super) fn lower_with_owner<'src>(
                     } else {
                         "init_word"
                     }
+                } else if role == Role::WriteField {
+                    let slot = r.outstate.ok_or_else(|| Diagnostic {
+                        phase: Phase::Type,
+                        span: h.name.span,
+                        message: "live write requires exact Outstate<T>".into(),
+                    })?;
+                    if sig.parameters != [slot, ScalarType::U64, ScalarType::U64]
+                        || sig.result != slot
+                    {
+                        return fail(h.name.span, "invalid exact live Copy-field write signature");
+                    }
+                    "write_word"
                 } else {
                     let slot = if matches!(role, Role::RollbackField | Role::RollbackOwnerField) {
                         r.slot

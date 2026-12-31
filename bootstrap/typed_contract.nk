@@ -18,7 +18,7 @@ fn base_path(s:&Input,a:u64,b:u64)->bool{
 }
 
 fn base_source(s:&Input,a:u64,b:u64)->bool{
-    if b<a||b-a!=1434{return false;}
+    if b<a||b-a!=1696{return false;}
     if !exact_chunk(&s,a+0,7306916072670637871,8){return false;}
     if !exact_chunk(&s,a+8,8462090116061675828,8){return false;}
     if !exact_chunk(&s,a+16,8462108807812965486,8){return false;}
@@ -198,7 +198,39 @@ fn base_source(s:&Input,a:u64,b:u64)->bool{
     if !exact_chunk(&s,a+1408,8319403394803724140,8){return false;}
     if !exact_chunk(&s,a+1416,2971905422488002932,8){return false;}
     if !exact_chunk(&s,a+1424,8751179541575974445,8){return false;}
-    if !exact_chunk(&s,a+1432,2619,2){return false;}
+    if !exact_chunk(&s,a+1432,7587474859237182011,8){return false;}
+    if !exact_chunk(&s,a+1440,3276773827058623862,8){return false;}
+    if !exact_chunk(&s,a+1448,7309940760863140198,8){return false;}
+    if !exact_chunk(&s,a+1456,7954884599046302832,8){return false;}
+    if !exact_chunk(&s,a+1464,7887337240561655924,8){return false;}
+    if !exact_chunk(&s,a+1472,8007511636764029797,8){return false;}
+    if !exact_chunk(&s,a+1480,8243116152216118380,8){return false;}
+    if !exact_chunk(&s,a+1488,6998715202806969376,8){return false;}
+    if !exact_chunk(&s,a+1496,8247626271654175854,8){return false;}
+    if !exact_chunk(&s,a+1504,7526676264267707246,8){return false;}
+    if !exact_chunk(&s,a+1512,7791338875811733605,8){return false;}
+    if !exact_chunk(&s,a+1520,5701676293786527599,8){return false;}
+    if !exact_chunk(&s,a+1528,3415263854344762485,8){return false;}
+    if !exact_chunk(&s,a+1536,2334385650090865779,8){return false;}
+    if !exact_chunk(&s,a+1544,8388362677733385057,8){return false;}
+    if !exact_chunk(&s,a+1552,7526756837609074537,8){return false;}
+    if !exact_chunk(&s,a+1560,7526470944280305952,8){return false;}
+    if !exact_chunk(&s,a+1568,733645171181188128,8){return false;}
+    if !exact_chunk(&s,a+1576,8370067946607237923,8){return false;}
+    if !exact_chunk(&s,a+1584,7598266772917416057,8){return false;}
+    if !exact_chunk(&s,a+1592,2982634676295787892,8){return false;}
+    if !exact_chunk(&s,a+1600,8675375864448289373,8){return false;}
+    if !exact_chunk(&s,a+1608,2336917546129843572,8){return false;}
+    if !exact_chunk(&s,a+1616,7594862710956323447,8){return false;}
+    if !exact_chunk(&s,a+1624,8297950844941528165,8){return false;}
+    if !exact_chunk(&s,a+1632,8319403394803724140,8){return false;}
+    if !exact_chunk(&s,a+1640,3188078204601786740,8){return false;}
+    if !exact_chunk(&s,a+1648,7585814825341905254,8){return false;}
+    if !exact_chunk(&s,a+1656,7162249964849228901,8){return false;}
+    if !exact_chunk(&s,a+1664,8515249526963072884,8){return false;}
+    if !exact_chunk(&s,a+1672,3762323432385375329,8){return false;}
+    if !exact_chunk(&s,a+1680,8391178577910836521,8){return false;}
+    if !exact_chunk(&s,a+1688,737251495516664929,8){return false;}
     return true;
 }
 

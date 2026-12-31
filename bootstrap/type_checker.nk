@@ -604,7 +604,7 @@ pub fn reference_row(s:&Input,locals:&Block,n:ExprNode,expect:u64,mode:u64)->u64
 // owner, using normal declaration scope and member privacy.
 pub fn typed_selector(s:&Input,layout:&Block,sigs:&Block,owner:u64,f:u64,n:ExprNode)->CheckResult{
     let prim:u64=signature_field(&sigs,f,10);
-    if (prim!=79&&prim!=80&&prim!=82&&prim!=83&&prim!=87&&prim!=88&&prim!=89)||n.kind!=29{return bad(5,n.start,n.end);}
+    if (prim!=79&&prim!=80&&prim!=82&&prim!=83&&prim!=87&&prim!=88&&prim!=89&&prim!=90)||n.kind!=29{return bad(5,n.start,n.end);}
     let p:u64=parameter_at(&sigs,f,1);let ty:u64=signature_field(&sigs,f,8);
     if signature_field(&sigs,p,6)!=3||signature_field(&sigs,p,5)!=ty{return bad(5,n.start,n.end);}
     let field:ResolvedProductField=resolve_product_field(&s,&layout,ty,n.right_start,n.right_end,scope(&sigs,owner));

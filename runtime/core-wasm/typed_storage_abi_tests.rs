@@ -462,3 +462,153 @@ fn actual_external_raw_typed_storage_artifact() {
         r.drive.settled
     );
 }
+
+const LIVE_WRITE_IMPORTS: &str = r#"
+(import "natk.typed_storage.v1" "domain_open" (func $open (param i64) (result i64)))
+(import "natk.typed_storage.v1" "reserve" (func $reserve (param i64 i64) (result i64 i64 i64)))
+(import "natk.typed_storage.v1" "init_word" (func $init (param i64 i64 i64 i64) (result i64)))
+(import "natk.typed_storage.v1" "commit" (func $commit (param i64) (result i64)))
+(import "natk.typed_storage.v1" "read_word" (func $read (param i64 i64 i64) (result i64)))
+(import "natk.typed_storage.v1" "write_word" (func $write (param i64 i64 i64 i64) (result i64)))
+(import "natk.typed_storage.v1" "take_word" (func $take (param i64 i64 i64) (result i64 i64)))
+(import "natk.typed_storage.v1" "release_empty" (func $release (param i64 i64) (result i64)))
+(import "natk.typed_storage.v1" "domain_close" (func $close (param i64) (result i64 i64)))
+"#;
+fn live_write_wasm(body: &str) -> Vec<u8> {
+    wat::parse_str(format!(
+        r#"(module {LIVE_WRITE_IMPORTS}
+    (func (export "_start") (result i64)
+       (local $d i64)(local $s i64)(local $old i64)(local $tag i64)(local $v i64)
+       (local $read i64)(local $actual i64)(local $sentinel i64)
+       {body}))"#
+    ))
+    .unwrap()
+}
+fn live_write_grant() -> TestAuthority {
+    let fields = vec![
+        FieldLayout {
+            offset: 0,
+            width: 1,
+            alignment: 1,
+            kind: FieldKind::CopyWords,
+        },
+        FieldLayout {
+            offset: 1,
+            width: 1,
+            alignment: 1,
+            kind: FieldKind::CopyWords,
+        },
+    ];
+    let first = HostLayout {
+        size: 2,
+        alignment: 1,
+        fields,
+    };
+    TestAuthority {
+        words: 2,
+        capabilities: 32,
+        owner_capacity: None,
+        layouts: vec![first.clone(), first],
+    }
+}
+const WRITE_LIVE: &str = r#"
+ i64.const 2 call $open local.set $d
+ local.get $d i64.const 0 call $reserve local.set $s local.set $tag local.set $d
+ local.get $s i64.const 0 i64.const 0 i64.const 41 call $init local.set $s
+ local.get $s i64.const 0 i64.const 1 i64.const 73 call $init local.set $s
+ local.get $s call $commit local.set $s
+ local.get $s local.set $old
+ local.get $s i64.const 0 i64.const 0 i64.const 42 call $write local.set $s
+ local.get $s i64.const 0 i64.const 0 call $read local.set $read
+ local.get $s i64.const 0 i64.const 0 call $take local.set $actual local.set $s
+ local.get $s i64.const 0 i64.const 1 call $take local.set $sentinel local.set $s
+ local.get $d local.get $s call $release local.set $d
+ local.get $d call $close local.set $v local.set $tag
+ local.get $read i64.const 10000 i64.mul local.get $actual i64.const 100 i64.mul i64.add local.get $sentinel i64.add
+"#;
+#[test]
+fn actual_raw_live_copy_write_keeps_allocation_and_rejects_stale_phase() {
+    let authority = live_write_grant();
+    let a = live_write_wasm(WRITE_LIVE);
+    let r = execute_test(&a, 100_000, &authority).unwrap();
+    assert_eq!(r.value, 424273);
+    assert_eq!(
+        (
+            r.storage.allocations,
+            r.storage.releases,
+            r.storage.commits,
+            r.storage.field_writes,
+            r.storage.copy_reads,
+            r.storage.field_takes,
+            r.storage.rollback_takes
+        ),
+        (1, 1, 1, 3, 1, 2, 0)
+    );
+    assert_eq!(r.live_capabilities, 0);
+    assert_eq!(r.storage.reserved_words, 0);
+    assert_eq!(r.drive.workers_started, 0);
+    assert!(crate::load_bootstrap_artifact(a).is_err());
+    for bad in [
+        WRITE_LIVE.replace("local.get $s i64.const 0 i64.const 0 call $read","local.get $old i64.const 0 i64.const 0 call $read"),
+        WRITE_LIVE.replace("local.get $s i64.const 0 i64.const 0 i64.const 42 call $write","local.get $s i64.const 1 i64.const 0 i64.const 42 call $write"),
+        WRITE_LIVE.replace("local.get $s i64.const 0 i64.const 0 i64.const 42 call $write","local.get $s i64.const 0 i64.const 2 i64.const 42 call $write"),
+        WRITE_LIVE.replace("local.get $s call $commit local.set $s",""),
+        WRITE_LIVE.replace("local.get $s i64.const 0 i64.const 1 call $take","local.get $s i64.const 0 i64.const 1 i64.const 99 call $write local.set $s\n local.get $s i64.const 0 i64.const 1 call $take"),
+        WRITE_LIVE.replace("local.get $s i64.const 0 i64.const 0 i64.const 42 call $write","i64.const 5 i64.const 0 i64.const 0 i64.const 42 call $write"),
+    ] {
+        assert_ne!(bad,WRITE_LIVE);
+        assert!(execute_test(&live_write_wasm(&bad),100_000,&authority).is_err());
+    }
+}
+
+// Failed authority preflight leaves the original live bearer and actual
+// field values untouched. No new token or hidden owner transition.
+#[test]
+fn live_write_capability_exhaustion_is_atomic_and_owner_field_is_forbidden() {
+    let mut grant = live_write_grant();
+    grant.capabilities = 6;
+    let mut state = State::new(&grant).unwrap();
+    let domain = state.domain_open(2).unwrap();
+    let (domain, tag, slot) = state.reserve(domain, 0).unwrap();
+    assert_eq!(tag, 0);
+    let slot = state.init_word(slot, 0, 0, 41).unwrap();
+    let slot = state.init_word(slot, 0, 1, 73).unwrap();
+    let live = state.commit(slot).unwrap();
+    let before = state.storage.report();
+    assert!(state.write_word(live, 0, 0, 42).is_err());
+    assert_eq!(state.storage.report(), before);
+    assert_eq!(state.read_word(live, 0, 0).unwrap(), 41);
+    assert_eq!(state.read_word(live, 0, 1).unwrap(), 73);
+    assert!(state.slot(live, false).is_ok());
+    assert!(state.write_word(domain, 0, 0, 42).is_err());
+    assert_eq!(state.capabilities.live(), 2);
+
+    // A real owner field remains an actual ParkedOp, not a Copy word.
+    let mut state = State::new(&auth(2)).unwrap();
+    let domain = state.domain_open(2).unwrap();
+    let (domain, tag, slot) = state.reserve(domain, 0).unwrap();
+    assert_eq!(tag, 0);
+    let (tag, owner) = state.owner_new(11).unwrap();
+    assert_eq!(tag, 0);
+    let slot = state.init_word(slot, 0, 0, 41).unwrap();
+    let slot = state.init_owner(slot, 0, 1, owner).unwrap();
+    let live = state.commit(slot).unwrap();
+    let before = state.storage.report();
+    assert!(state.write_word(live, 0, 1, 42).is_err());
+    assert_eq!(state.storage.report(), before);
+    let new = state.write_word(live, 0, 0, 42).unwrap();
+    assert_ne!(live, new);
+    assert!(state.slot(live, false).is_err());
+    let (new, value) = state
+        .extract(new, 0, 0, FieldKind::CopyWords, false)
+        .unwrap();
+    assert_eq!(value, 42);
+    let (empty, owner) = state
+        .extract(new, 0, 1, FieldKind::Owner(1), false)
+        .unwrap();
+    assert_eq!(state.owner_settle(owner).unwrap(), 11);
+    let domain = state.release_empty(domain, empty).unwrap();
+    assert_eq!(state.domain_close(domain).unwrap(), (0, 0));
+    assert_eq!(state.capabilities.live(), 0);
+    assert!(state.storage.ensure_drained().is_ok());
+}

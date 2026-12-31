@@ -103,6 +103,7 @@ pub(super) struct StorageReport {
     pub commits: u64,
     pub field_writes: u64,
     pub copy_reads: u64,
+    pub live_copy_writes: u64,
     pub field_takes: u64,
     pub rollback_takes: u64,
     pub owner_writes: u64,
@@ -456,6 +457,42 @@ impl<R: TypedOwner> TypedStorage<R> {
         self.report.copy_reads = self.report.copy_reads.saturating_add(1);
         Ok(w)
     }
+    // Copy-only live in-place update. Validate every semantic and
+    // physical condition, and acquire the next nonreused owner token,
+    // before modifying the one field in the stable allocation.
+    // No take/restore, owner move, mask change or allocation.
+    pub(super) fn write_copy(
+        &mut self,
+        old: SlotId,
+        key: FieldKey,
+        value: CopyWords,
+    ) -> Result<SlotId, StorageError> {
+        let slot = self.slot(old)?;
+        let field = self.field(slot, key)?;
+        if slot.phase != Phase::Live {
+            return Err(StorageError::WrongState);
+        }
+        if slot.initialized != self.layouts[&slot.layout].full
+            || slot.initialized & (1 << key.ordinal) == 0
+        {
+            return Err(StorageError::Uninitialized);
+        }
+        if field.kind != FieldKind::CopyWords {
+            return Err(StorageError::WrongFieldKind);
+        }
+        if value.len != field.width {
+            return Err(StorageError::WrongWidth);
+        }
+        let entry = self.slot_key(old)?;
+        let next = SlotId(self.id()?);
+        let slot = self.slots.get_mut(&entry).expect("validated slot");
+        slot.words[field.offset..field.offset + field.width].copy_from_slice(value.as_slice());
+        slot.token = next;
+        self.report.field_writes = self.report.field_writes.saturating_add(1);
+        self.report.live_copy_writes = self.report.live_copy_writes.saturating_add(1);
+        Ok(next)
+    }
+
     fn extract_field(
         &mut self,
         old: SlotId,

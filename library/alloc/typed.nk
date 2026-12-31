@@ -30,3 +30,8 @@ pub extern fn read_field<T>(slot:Outstate<T>,field:FieldSelector<T>)->(Outstate<
 pub extern fn take_field<T>(slot:Outstate<T>,field:FieldSelector<T>)->(Outstate<T>,u64);
 #[host(typed_release_outstate)]
 pub extern fn release_outstate<T>(memory:Memory,slot:Outstate<T>)->Memory;
+
+// Live Copy-field replacement consumes the old owner token and returns
+// the same logical Outstate/storage acquisition with a fresh token.
+#[host(typed_write_word)]
+pub extern fn write_field<T>(slot:Outstate<T>,field:FieldSelector<T>,value:u64)->Outstate<T>;

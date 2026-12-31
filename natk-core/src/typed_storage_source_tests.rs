@@ -2430,3 +2430,341 @@ fn actual_native_typed_owner_rejects_wrong_role_moved_and_unsettled_values() {
     );
     assert!(output.is_none());
 }
+
+#[test]
+fn actual_native_typed_live_write_preserves_sole_placement_and_mask() {
+    use super::host_typed_storage::{FieldKind, FieldLayout};
+    use super::host_typed_storage_abi::HostLayout;
+    let source = include_str!("../tests/fixtures/native-typed-live-write.nk");
+    let modules = [crate::SourceModule {
+        path: "alloc::typed",
+        source: include_str!("../../library/alloc/typed.nk"),
+    }];
+    let dir = std::env::var("NATK_NATIVE_TYPED_WRITE_EVIDENCE").ok();
+    let authority = |words| TestAuthority {
+        words,
+        capabilities: 64,
+        owner_capacity: None,
+        layouts: vec![HostLayout {
+            size: 2,
+            alignment: 1,
+            fields: vec![
+                FieldLayout {
+                    offset: 0,
+                    width: 1,
+                    alignment: 1,
+                    kind: FieldKind::CopyWords,
+                },
+                FieldLayout {
+                    offset: 1,
+                    width: 1,
+                    alignment: 1,
+                    kind: FieldKind::CopyWords,
+                },
+            ],
+        }],
+    };
+    for (budget, expected) in [(2, 424273), (1, 1000)] {
+        let source = source.replace("open(2)", &format!("open({budget})"));
+        for (profile, marker, build) in [
+            ("release", "@typed-copy", BuildProfile::Release),
+            ("debug", "@typed-copy-dbg", BuildProfile::Debug),
+        ] {
+            let wasm = if let Some(dir) = &dir {
+                std::fs::read(
+                    std::path::Path::new(dir).join(format!("native-write-{budget}-{profile}.wasm")),
+                )
+                .unwrap()
+            } else {
+                let (status, output) = native_typed_publication(&source, &modules, marker);
+                assert_eq!(status, crate::Value::U64(0));
+                output.expect("actual Native live write")
+            };
+            exact_native_live_write_artifact(&wasm);
+            let rust = compile_typed_storage_test(&source, build).unwrap();
+            for (implementation, artifact) in [("Native", &wasm), ("Rust", &rust.wasm)] {
+                let r = execute_test(artifact, 250_000, &authority(budget)).unwrap();
+                assert_eq!(r.value, expected);
+                assert_eq!(r.live_capabilities, 0);
+                assert_eq!(r.storage.reserved_words, 0);
+                assert_eq!(r.drive.workers_started, 0);
+                assert!(crate::load_bootstrap_artifact(artifact.clone()).is_err());
+                let counts = (
+                    r.storage.allocations,
+                    r.storage.releases,
+                    r.storage.commits,
+                    r.storage.field_writes,
+                    r.storage.live_copy_writes,
+                    r.storage.copy_reads,
+                    r.storage.field_takes,
+                    r.storage.rollback_takes,
+                    r.storage.reserve_refusals,
+                );
+                assert_eq!(
+                    counts,
+                    if budget == 2 {
+                        (1, 1, 1, 3, 1, 2, 2, 0, 0)
+                    } else {
+                        (0, 0, 0, 0, 0, 0, 0, 0, 1)
+                    }
+                );
+                println!(
+                    "{implementation} {profile} budget{budget}: value={} counters={counts:?}",
+                    r.value
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn actual_rust_typed_live_write_and_phase_refusals() {
+    use super::host_typed_storage::{FieldKind, FieldLayout};
+    use super::host_typed_storage_abi::HostLayout;
+    let s = include_str!("../tests/fixtures/native-typed-live-write.nk");
+    let authority = TestAuthority {
+        words: 2,
+        capabilities: 64,
+        owner_capacity: None,
+        layouts: vec![HostLayout {
+            size: 2,
+            alignment: 1,
+            fields: vec![
+                FieldLayout {
+                    offset: 0,
+                    width: 1,
+                    alignment: 1,
+                    kind: FieldKind::CopyWords,
+                },
+                FieldLayout {
+                    offset: 1,
+                    width: 1,
+                    alignment: 1,
+                    kind: FieldKind::CopyWords,
+                },
+            ],
+        }],
+    };
+    for p in [BuildProfile::Debug, BuildProfile::Release] {
+        let a = compile_typed_storage_test(s, p).unwrap();
+        let r = execute_test(&a.wasm, 250_000, &authority).unwrap();
+        assert_eq!(r.value, 424273);
+        assert_eq!(
+            (
+                r.storage.allocations,
+                r.storage.releases,
+                r.storage.live_copy_writes,
+                r.storage.field_takes,
+                r.storage.rollback_takes
+            ),
+            (1, 1, 1, 2, 0)
+        );
+        assert_eq!(r.live_capabilities, 0);
+        for invalid in [
+            s.replace("let live2=write_field<Counter>(live1,.value,v+1);","let live2=write_field<Counter>(live,.value,v+1);"),
+            s.replace("let live=commit<Counter>(s2);","let live=write_field<Counter>(s2,.value,42);"),
+            s.replace("let (empty,y)=take_field<Counter>(residual,.sentinel);","let after=write_field<Counter>(residual,.sentinel,42);let (empty,y)=take_field<Counter>(after,.sentinel);"),
+            s.replace("write_field<Counter>(live1,.value,v+1)","write_field<Counter>(live1,0,v+1)"),
+            s.replace("write_field<Counter>(live1,.value,v+1)","write_field<Counter>(live1,.unknown,v+1)"),
+            s.replace("struct Counter{value:u64,sentinel:u64}","struct Counter{value:u64,sentinel:u64}struct Other{value:u64,sentinel:u64}").replace("write_field<Counter>(live1,.value,v+1)","write_field<Other>(live1,.value,v+1)"),
+        ]{
+            assert_ne!(invalid,s);
+            assert!(compile_typed_storage_test(&invalid,p).is_err(),"invalid live write admitted");
+        }
+    }
+}
+
+// Independently pin physical selectors and exact call counts on the actual
+// emitted Native Wasm, not a source- or optimizer-generated receipt.
+fn exact_native_live_write_artifact(wasm: &[u8]) {
+    use wasmparser::{Operator, Parser, Payload, TypeRef, ValType};
+    let mut types = Vec::new();
+    let mut imports = Vec::new();
+    let mut descriptor = None;
+    let mut counts = std::collections::BTreeMap::<&str, usize>::new();
+    for p in Parser::new(0).parse_all(wasm) {
+        match p.unwrap() {
+            Payload::TypeSection(s) => {
+                for ty in s.into_iter_err_on_gc_types() {
+                    types.push(ty.unwrap());
+                }
+            }
+            Payload::ImportSection(s) => {
+                for imp in s.into_imports() {
+                    let imp = imp.unwrap();
+                    assert_eq!(imp.module, "natk.typed_storage.v1");
+                    assert!(!imports.contains(&imp.name));
+                    let (p, r) = match imp.name {
+                        "domain_open" | "commit" => (1, 1),
+                        "domain_close" => (1, 2),
+                        "reserve" => (2, 3),
+                        "init_word" | "write_word" => (4, 1),
+                        "read_word" => (3, 1),
+                        "take_word" => (3, 2),
+                        "release_empty" => (2, 1),
+                        _ => panic!("unexpected raw import {}", imp.name),
+                    };
+                    let TypeRef::Func(ty) = imp.ty else {
+                        panic!("function imports only")
+                    };
+                    assert_eq!(types[ty as usize].params(), vec![ValType::I64; p]);
+                    assert_eq!(types[ty as usize].results(), vec![ValType::I64; r]);
+                    imports.push(imp.name);
+                }
+            }
+            Payload::CodeSectionEntry(body) => {
+                let mut history = Vec::new();
+                let mut ops = body.get_operators_reader().unwrap();
+                while !ops.eof() {
+                    let op = ops.read().unwrap();
+                    if let Operator::Call { function_index } = op {
+                        if let Some(name) = imports.get(function_index as usize).copied() {
+                            *counts.entry(name).or_default() += 1;
+                            if name == "write_word" {
+                                let [
+                                    Operator::LocalGet { .. },
+                                    Operator::I64Const { value: 0 },
+                                    Operator::I64Const { value: 0 },
+                                    Operator::LocalGet { .. },
+                                    Operator::I64Const { value: 1 },
+                                    Operator::LocalSet { local_index: rhs },
+                                    Operator::LocalSet { local_index: lhs },
+                                    Operator::LocalGet {
+                                        local_index: lhs_check,
+                                    },
+                                    Operator::I64Const { value: -1 },
+                                    Operator::LocalGet {
+                                        local_index: rhs_check,
+                                    },
+                                    Operator::I64Sub,
+                                    Operator::I64GtU,
+                                    Operator::If { .. },
+                                    Operator::Unreachable,
+                                    Operator::End,
+                                    Operator::LocalGet {
+                                        local_index: lhs_add,
+                                    },
+                                    Operator::LocalGet {
+                                        local_index: rhs_add,
+                                    },
+                                    Operator::I64Add,
+                                ] = &history[history.len() - 18..]
+                                else {
+                                    panic!(
+                                        "typed physical live write must update exact .value once from actual external read"
+                                    )
+                                };
+                                assert_eq!(rhs, rhs_check);
+                                assert_eq!(rhs, rhs_add);
+                                assert_eq!(lhs, lhs_check);
+                                assert_eq!(lhs, lhs_add);
+                            }
+                        }
+                    }
+                    history.push(op);
+                }
+            }
+            Payload::CustomSection(s) if s.name() == "natk.typed.layout.v1" => {
+                assert!(descriptor.replace(s.data()).is_none());
+            }
+            Payload::MemorySection(_)
+            | Payload::TableSection(_)
+            | Payload::GlobalSection(_)
+            | Payload::DataSection(_) => panic!("not memoryless"),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        descriptor,
+        Some(
+            [
+                1, 0, 0, 7, b'C', b'o', b'u', b'n', b't', b'e', b'r', 2, 1, 2, 0, 1, 0, 1, 1, 0
+            ]
+            .as_slice()
+        )
+    );
+    assert_eq!(
+        counts.into_iter().collect::<Vec<_>>(),
+        [
+            ("commit", 1),
+            ("domain_close", 1),
+            ("domain_open", 1),
+            ("init_word", 2),
+            ("read_word", 2),
+            ("release_empty", 1),
+            ("reserve", 1),
+            ("take_word", 2),
+            ("write_word", 1)
+        ]
+    );
+}
+
+#[test]
+fn actual_native_typed_write_rejects_phase_selector_role_and_old_owner() {
+    let s = include_str!("../tests/fixtures/native-typed-live-write.nk");
+    let modules = [
+        crate::SourceModule {
+            path: "alloc::typed",
+            source: include_str!("../../library/alloc/typed.nk"),
+        },
+        crate::SourceModule {
+            path: "alloc::typed::test_owner",
+            source: include_str!("../../library/alloc/typed_test_owner.nk"),
+        },
+    ];
+    let invalid=[
+        (s.replace("write_field<Counter>(live1,.value,v+1)","write_field<Counter>(live,.value,v+1)"),218),
+        (s.replace("let live=commit<Counter>(s2);","let live=write_field<Counter>(s2,.value,42);"),217),
+        (s.replace("let (empty,y)=take_field<Counter>(residual,.sentinel);","let after=write_field<Counter>(residual,.sentinel,42);let (empty,y)=take_field<Counter>(after,.sentinel);"),217),
+        (s.replace("write_field<Counter>(live1,.value,v+1)","write_field<Counter>(live1,0,v+1)"),205),
+        (s.replace("write_field<Counter>(live1,.value,v+1)","write_field<Counter>(live1,.unknown,v+1)"),204),
+        (s.replace("struct Counter{value:u64,sentinel:u64}","struct Counter{value:u64,sentinel:u64}struct Other{value:u64,sentinel:u64}").replace("write_field<Counter>(live1,.value,v+1)","write_field<Other>(live1,.value,v+1)"),156),
+        (s.replace("fn main()","#[host(typed_write_word)]extern fn forged(v:u64)->u64;fn main()"),154),
+    ];
+    for (source, expected) in invalid {
+        assert_ne!(source, s);
+        for (marker, profile) in [
+            ("@typed-copy", BuildProfile::Release),
+            ("@typed-copy-dbg", BuildProfile::Debug),
+        ] {
+            let (status, output) = native_typed_publication(&source, &modules[..1], marker);
+            let crate::Value::U64(status) = status else {
+                panic!("invalid Native status")
+            };
+            assert_eq!(status & 1023, expected, "{marker}");
+            assert!(output.is_none());
+            assert!(compile_typed_storage_test(&source, profile).is_err());
+        }
+    }
+    let owner = OWNER_SLOT
+        .replace(
+            "use alloc::typed::commit;",
+            "use alloc::typed::commit;use alloc::typed::write_field;",
+        )
+        .replace(
+            "let out1=commit<Cell>(s2);",
+            "let initial=commit<Cell>(s2);let out1=write_field<Cell>(initial,.task,42);",
+        );
+    for (marker, profile) in [
+        ("@typed-owner", BuildProfile::Release),
+        ("@typed-owner-dbg", BuildProfile::Debug),
+    ] {
+        let (status, output) = native_typed_publication(&owner, &modules, marker);
+        let crate::Value::U64(status) = status else {
+            panic!("invalid Native status")
+        };
+        assert_eq!(status & 1023, 205);
+        assert!(output.is_none());
+        assert!(
+            super::typed_storage_source::compile_typed_storage_owner_test(&owner, profile).is_err()
+        );
+    }
+    for marker in ["", "@wasi-p1"] {
+        let (status, output) = native_typed_publication(s, &modules[..1], marker);
+        let crate::Value::U64(status) = status else {
+            panic!("invalid Native status")
+        };
+        assert_eq!(status & 1023, 114);
+        assert!(output.is_none());
+    }
+}

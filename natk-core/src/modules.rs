@@ -539,6 +539,9 @@ pub(crate) fn with_linked_root<'src, R>(
                                     "typed_read_word" => {
                                         Some(crate::ast::TypedStorageHost::ReadField)
                                     }
+                                    "typed_write_word" => {
+                                        Some(crate::ast::TypedStorageHost::WriteField)
+                                    }
                                     "typed_take_word" => {
                                         Some(crate::ast::TypedStorageHost::TakeField)
                                     }

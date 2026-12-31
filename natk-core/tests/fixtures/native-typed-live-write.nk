@@ -1,0 +1,33 @@
+use alloc::typed::Memory;
+use alloc::typed::ReserveResult;
+use alloc::typed::Closing;
+use alloc::typed::open;
+use alloc::typed::reserve;
+use alloc::typed::init_field;
+use alloc::typed::commit;
+use alloc::typed::read_field;
+use alloc::typed::write_field;
+use alloc::typed::take_field;
+use alloc::typed::release_outstate;
+use alloc::typed::close;
+struct Counter{value:u64,sentinel:u64}
+fn finish(m:Memory)->u64{match close(m){Closing::Closed=>{return 0;},Closing::Busy(m)=>{return finish(m);},}}
+fn main()->u64{
+    let m0=open(2);
+    let (m1,r)=reserve<Counter>(m0);
+    match r{
+        ReserveResult::Err(e)=>{return finish(m1)+1000+e;},
+        ReserveResult::Ok(s)=>{
+            let s1=init_field<Counter>(s,.value,41);
+            let s2=init_field<Counter>(s1,.sentinel,73);
+            let live=commit<Counter>(s2);
+            let (live1,v)=read_field<Counter>(live,.value);
+            let live2=write_field<Counter>(live1,.value,v+1);
+            let (live3,v2)=read_field<Counter>(live2,.value);
+            let (residual,x)=take_field<Counter>(live3,.value);
+            let (empty,y)=take_field<Counter>(residual,.sentinel);
+            let m2=release_outstate<Counter>(m1,empty);
+            return finish(m2)+v2*10000+x*100+y;
+        },
+    }
+}

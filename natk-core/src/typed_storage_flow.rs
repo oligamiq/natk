@@ -235,14 +235,16 @@ impl<'a, 'b> Check<'a, 'b> {
             Role::InitField
             | Role::RollbackField
             | Role::ReadField
+            | Role::WriteField
             | Role::TakeField
             | Role::InitOwnerField
             | Role::TakeOwnerField
             | Role::RollbackOwnerField => {
                 let (slot, selector, value) = match (role, args) {
-                    (Role::InitField | Role::InitOwnerField, [slot, selector, value]) => {
-                        (slot, selector, Some(value))
-                    }
+                    (
+                        Role::InitField | Role::InitOwnerField | Role::WriteField,
+                        [slot, selector, value],
+                    ) => (slot, selector, Some(value)),
                     (
                         Role::RollbackField
                         | Role::ReadField
@@ -276,7 +278,7 @@ impl<'a, 'b> Check<'a, 'b> {
                     | Role::RollbackField
                     | Role::InitOwnerField
                     | Role::RollbackOwnerField => phase == SlotPhase::Init,
-                    Role::ReadField => phase == SlotPhase::Live,
+                    Role::ReadField | Role::WriteField => phase == SlotPhase::Live,
                     Role::TakeField | Role::TakeOwnerField => {
                         matches!(phase, SlotPhase::Live | SlotPhase::Residual)
                     }
@@ -302,7 +304,19 @@ impl<'a, 'b> Check<'a, 'b> {
                     .value;
                 let bit = self.field(actual, selector, expected)?;
                 if let Some(value) = value {
-                    if mask & bit != 0 {
+                    if role == Role::WriteField {
+                        let full = self
+                            .reservations
+                            .iter()
+                            .find(|r| r.layout == actual as u64)
+                            .map(|r| r.full);
+                        if full != Some(mask) || mask & bit == 0 {
+                            return fail(
+                                selector.span,
+                                "typed live write requires fully initialized field",
+                            );
+                        }
+                    } else if mask & bit != 0 {
                         return fail(selector.span, "typed slot field already initialized");
                     }
                     let x = self.expr(value)?;

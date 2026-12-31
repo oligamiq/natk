@@ -1418,7 +1418,7 @@ fn typed_import_row(sigs:&Block,index:u64)->u64{
 }
 fn typed_import_type(out:&mut Block,prim:u64)->bool{
     let mut inputs:u64=1;let mut results:u64=1;
-    if prim==76{inputs=2;results=3;}else if prim==77{inputs=2;}else if prim==78{results=2;}else if prim==79||prim==87{inputs=4;}else if prim==80||prim==83||prim==88||prim==89{inputs=3;results=2;}else if prim==82{inputs=3;}else if prim==85{results=2;}else if prim!=75&&prim!=81&&prim!=86{return false;}
+    if prim==76{inputs=2;results=3;}else if prim==77{inputs=2;}else if prim==78{results=2;}else if prim==79||prim==87||prim==90{inputs=4;}else if prim==80||prim==83||prim==88||prim==89{inputs=3;results=2;}else if prim==82{inputs=3;}else if prim==85{results=2;}else if prim!=75&&prim!=81&&prim!=86{return false;}
     if !byte(&mut out,96)||!uleb(&mut out,inputs){return false;}
     let mut i:u64=0;while i<inputs{if !byte(&mut out,126){return false;}i=i+1;}
     if !uleb(&mut out,results){return false;}
@@ -1443,11 +1443,12 @@ fn typed_import_name(out:&mut Block,prim:u64)->bool{
     if prim==87{return emit_name(&mut out,"init_owner");}
     if prim==88{return emit_name(&mut out,"take_owner");}
     if prim==89{return emit_name(&mut out,"rollback_owner");}
+    if prim==90{return emit_name(&mut out,"write_word");}
     return false;
 }
 fn typed_header(s:&Input,layout:&Block,sigs:&Block,out:&mut Block)->bool{
     let imports:u64=typed_import_count(&sigs);let defined:u64=callable_count(&sigs)-host_count(&sigs);let main:u64=main_index(&s,&sigs);
-    if imports<4||imports>14||defined==0||main<imports||main>=imports+defined||!magic(&mut out){return false;}
+    if imports<4||imports>15||defined==0||main<imports||main>=imports+defined||!magic(&mut out){return false;}
     let ts:u64=begin_section(&mut out,1);if ts==missing()||!uleb(&mut out,imports+defined){return false;}
     let mut i:u64=0;while i<imports{
         let row:u64=typed_import_row(&sigs,i);if row==missing()||!typed_import_type(&mut out,typed_physical_role(record_field(&sigs,row,10))){return false;}i=i+1;

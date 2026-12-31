@@ -59,6 +59,7 @@ pub(crate) enum TypedStorageHost {
     RollbackField,
     Commit,
     ReadField,
+    WriteField,
     TakeField,
     ReleaseOutstate,
     OwnerNew,
@@ -83,6 +84,7 @@ impl TypedStorageHost {
             Self::InitField
             | Self::RollbackField
             | Self::ReadField
+            | Self::WriteField
             | Self::TakeField
             | Self::InitOwnerField
             | Self::TakeOwnerField
