@@ -15,3 +15,5 @@ region-owner-disposition	check	119	book/examples/region-owner-disposition.nk	all
 region-owner-discard	check	122	book/examples/region-owner-discard.nk	alloc::typed	library/alloc/typed.nk
 region-owner-transfer	check	119	book/examples/region-owner-transfer.nk	alloc::typed	library/alloc/typed.nk
 region-owner-transfer-moved	check	122	book/examples/region-owner-transfer-moved.nk	alloc::typed	library/alloc/typed.nk
+region-owner-dispose	check	119	book/examples/region-owner-dispose.nk	alloc::typed	library/alloc/typed.nk
+region-owner-dispose-moved	check	122	book/examples/region-owner-dispose-moved.nk	alloc::typed	library/alloc/typed.nk

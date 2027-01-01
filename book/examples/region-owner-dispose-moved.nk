@@ -1,0 +1,17 @@
+use alloc::typed::Memory;
+use alloc::typed::open;
+use alloc::typed::close;
+use alloc::typed::Closing;
+struct Arena<'a>{raw:Memory}
+fn make(budget:u64)->exists<'a> Arena<'a>{return Arena{raw:open(budget)};}
+fn finish(m:Memory)->u64 {
+    match close(m){Closing::Closed=>{return 0;},Closing::Busy(m)=>{return finish(m);},}
+}
+pub fn dispose<'a>(a:Arena<'a>)->u64{
+    match close(a.raw){Closing::Closed=>{return 42;},Closing::Busy(m)=>{return finish(m);},}
+}
+fn main()->u64{
+    let a=make(4);
+    let b=a;
+    return dispose(a);
+}
