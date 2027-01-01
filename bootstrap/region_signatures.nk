@@ -584,8 +584,16 @@ fn check(s:&Input,t:&Block,b:&mut Block,owner:u64)->Resolution{
 fn package_decl_tag()->u64{return missing()-5;}
 fn discovery_tag()->u64{return missing()-6;}
 fn ordinary_caller_tag()->u64{return missing()-7;}
+fn conditional_decl_tag()->u64{return missing()-8;}
+fn conditional_use_tag()->u64{return missing()-9;}
+fn conditional_nominal(b:&Block,id:u64)->u64{
+    let mut p:u64=0;while p<length(&b){if at(&b,p+4)==conditional_decl_tag()&&at(&b,p)==id{return at(&b,p+1);}p=p+5;}return 0;
+}
+fn conditional_used(b:&Block,id:u64)->bool{
+    let mut p:u64=0;while p<length(&b){if at(&b,p+4)==conditional_use_tag()&&at(&b,p)==id{return true;}p=p+5;}return false;
+}
 fn package_decl(b:&Block,id:u64)->bool{
-    let mut p:u64=0;while p<length(&b){if at(&b,p+4)==package_decl_tag()&&at(&b,p)==id{return true;}p=p+5;}return false;
+    let mut p:u64=0;while p<length(&b){if (at(&b,p+4)==package_decl_tag()||at(&b,p+4)==conditional_decl_tag())&&at(&b,p)==id{return true;}p=p+5;}return false;
 }
 fn discovery_shadow(s:&Input,b:&Block,base:u64,a:u64,z:u64)->bool{
     let mut p:u64=base;while p<length(&b){
@@ -1025,6 +1033,71 @@ fn ordinary_close_match(s:&Input,t:&Block,b:&mut Block,h:Header,base:u64,minted:
         },Parse::Err(e)=>{return false;},
     }
 }
+// Candidate has a universal nominal input and exact scalar result, with
+// a terminal match body. Its formal slot is a requirement, never a fresh
+// domain witness. Other ordinary region functions retain their alias proof.
+fn conditional_shape(s:&Input,t:&Block,b:&Block,h:Header,target:u64)->u64{
+    if h.code!=0||h.g_count!=0||h.count!=1||at(&b,h.result_node)!=1||at(&b,h.result_node+1)!=1||at(&b,h.result_node+2)!=0{return 0;}
+    let mut g:SyntaxNode=empty();
+    match function_generic_parameters(&s,record_field(&t,target,3),record_field(&t,target,5)){Parsed::Ok(v)=>{g=v;},Parsed::Err(e)=>{return 0;},}
+    if g.aux!=1||g.count!=0{return 0;}
+    let mut f:u64=h.params;while f<h.params_end&&at(&b,f+4)!=formal_tag(){f=f+5;}
+    if f>=h.params_end{return 0;}
+    let root:u64=at(&b,f+2);let nominal:u64=at(&b,root+1);
+    if at(&b,root)!=1||nominal<=3||at(&b,root+2)==0{return 0;}
+    let ty:u64=token_span(next(&s,at(&b,f+1))).end;
+    match signature_type_parse(&s,ty,h.body){Parsed::Ok(v)=>{if v.kind!=27{return 0;}},Parsed::Err(e)=>{return 0;},}
+    let p:u64=token_span(next(&s,h.body)).end;
+    match statement(&s,p,h.end,true){Parsed::Ok(n)=>{if n.kind!=42{return 0;}},Parsed::Err(e)=>{return 0;},}
+    return nominal;
+}
+fn conditional_witness(s:&Input,t:&Block,b:&mut Block,target:u64,c:CloseContract)->bool{
+    let saved:u64=length(&b);let h:Header=header(&s,&t,&mut b,target);
+    let nominal:u64=conditional_shape(&s,&t,&b,h,target);
+    let mut valid:bool=false;
+    if nominal!=0{
+        let mut f:u64=h.params;while f<h.params_end&&at(&b,f+4)!=formal_tag(){f=f+5;}
+        let base:u64=length(&b);
+        let a:u64=at(&b,f);let z:u64=at(&b,f+1);
+        if row(&mut b,a,z,nominal,1,owner_slot_tag()){
+            let p:u64=token_span(next(&s,h.body)).end;
+            match statement(&s,p,h.end,true){
+                Parsed::Ok(n)=>{
+                    let last:Token=next(&s,n.end);
+                    if n.kind==42&&symbol(&s,last)==125&&token_span(last).end==h.end{
+                        valid=ordinary_close_match(&s,&t,&mut b,h,base,1,c,n);
+                    }
+                },Parsed::Err(e)=>{},
+            }
+        }
+    }
+    if !trim(&mut b,saved){return false;}return valid;
+}
+fn conditional_call(s:&Input,t:&Block,b:&mut Block,h:Header,base:u64,minted:u64,c:CloseContract,n:SyntaxNode)->u64{
+    if minted!=1{return 0;}
+    match expression(&s,n.body_start,1,n.body_end){
+        Parse::Ok(call)=>{
+            if call.kind!=9||call.arity!=1||call.end!=n.body_end{return 0;}
+            let mut target:u64=missing();
+            match expression(&s,call.left_start,1,call.left_end){
+                Parse::Ok(v)=>{
+                    if v.kind!=3||owner_param(&s,&b,h,v.start,v.end)||owner_slot(&s,&b,base,v.start,v.end)!=missing(){return 0;}
+                    target=lookup(&s,&t,h.scope,v.start,v.end);
+                },Parse::Err(e)=>{return 0;},
+            }
+            let nominal:u64=conditional_nominal(&b,target);
+            if nominal==0||!conditional_witness(&s,&t,&mut b,target,c){return 0;}
+            match expression(&s,call.right_start,1,call.right_end){
+                Parse::Ok(v)=>{
+                    if v.kind!=3{return 0;}let slot:u64=owner_slot(&s,&b,base,v.start,v.end);
+                    if slot==missing()||at(&b,slot+2)!=nominal||at(&b,slot+3)!=minted||!change(&mut b,slot+3,0){return 0;}
+                },Parse::Err(e)=>{return 0;},
+            }
+            let mut q:u64=base;while q<length(&b){if at(&b,q+4)==owner_slot_tag()&&at(&b,q+3)!=0{return 0;}q=q+5;}
+            return target+1;
+        },Parse::Err(e)=>{return 0;},
+    }
+}
 fn ordinary_disposition(s:&Input,t:&Block,b:&mut Block,owner:u64)->bool{
     let saved:u64=length(&b);let h:Header=header_mode(&s,&t,&mut b,owner,true);
     if h.code!=0||h.g_count!=0||!owner_parameters(&s,&b,h)||at(&b,h.result_node)!=1||at(&b,h.result_node+1)!=1||at(&b,h.result_node+2)!=0{return false;}
@@ -1047,9 +1120,15 @@ fn ordinary_disposition(s:&Input,t:&Block,b:&mut Block,owner:u64)->bool{
                     }
                 }else{
                     let close:Token=next(&s,n.end);
-                    if n.kind!=42||symbol(&s,close)!=125||token_span(close).end!=end{return false;}
-                    let valid:bool=ordinary_close_match(&s,&t,&mut b,h,base,minted,c,n);
-                    if !trim(&mut b,saved){return false;}return valid;
+                    if symbol(&s,close)!=125||token_span(close).end!=end{return false;}
+                    if n.kind==42{
+                        let valid:bool=ordinary_close_match(&s,&t,&mut b,h,base,minted,c,n);
+                        if !trim(&mut b,saved){return false;}return valid;
+                    }
+                    if !((n.kind==34&&n.aux==1)||n.kind==45){return false;}
+                    let target:u64=conditional_call(&s,&t,&mut b,h,base,minted,c,n);
+                    if !trim(&mut b,saved)||target==0{return false;}
+                    return row(&mut b,target-1,0,0,0,conditional_use_tag());
                 }
                 p=n.end;
             },Parsed::Err(e)=>{return false;},
@@ -1114,6 +1193,7 @@ fn body_expr(s:&Input,t:&Block,b:&mut Block,scope:u64,n:ExprNode,depth:u64)->Fac
             if c.kind!=3||binding(&s,&b,c.start,c.end)!=missing(){return fault(127,c.start,c.end);}
             let target:u64=lookup(&s,&t,scope,c.start,c.end);
             if target>=record_count(&t)||record_field(&t,target,0)!=2||record_field(&t,target,6)!=60||(record_field(&t,target,7)&64)==0{return fault(127,c.start,c.end);}
+            if conditional_nominal(&b,target)!=0{return fault(127,c.start,c.end);}
             let base:u64=length(&b);let h:Header=header(&s,&t,&mut b,target);
             if h.code!=0||h.g_count!=0||n.arity!=h.count{return fault(127,c.start,c.end);}
             let mut actual:u64=n.right_start;let mut formal:u64=h.params;
@@ -1287,6 +1367,11 @@ pub fn check_region_signatures(s:&Input,t:&Block,b:&mut Block)->Resolution{
             if r.value==1{
                 if !row(&mut b,i,0,0,0,package_decl_tag()){return bad(129,record_field(&t,i,2),record_field(&t,i,3));}
                 package=true;
+            }else if record_field(&t,i,6)==60{
+                let base:u64=length(&b);let h:Header=header(&s,&t,&mut b,i);
+                let nominal:u64=conditional_shape(&s,&t,&b,h,i);
+                if !trim(&mut b,base){return bad(129,record_field(&t,i,2),record_field(&t,i,3));}
+                if nominal!=0{if !row(&mut b,i,nominal,0,0,conditional_decl_tag()){return bad(129,record_field(&t,i,2),record_field(&t,i,3));}package=true;}
             }
             if first==0{first=i;}
         }i=i+1;
@@ -1308,12 +1393,21 @@ pub fn check_region_signatures(s:&Input,t:&Block,b:&mut Block)->Resolution{
     // Unused imported declarations without a root relation/caller fail.
     if typed_base!=missing()&&request_target(&s,&t)<4&&!root_region{return bad(114,record_field(&t,typed_base,2),record_field(&t,typed_base,3));}
     i=0;while i<record_count(&t){
-        if record_field(&t,i,0)==2&&record_field(&t,i,6)==60&&(record_field(&t,i,7)&64)!=0{
+        if record_field(&t,i,0)==2&&record_field(&t,i,6)==60&&(record_field(&t,i,7)&64)!=0&&conditional_nominal(&b,i)==0{
             let r:Resolution=check_body(&s,&t,&mut b,i);if r.code!=0{return r;}
         }
+        i=i+1;
+    }
+    i=0;while i<record_count(&t){
         let mut q:u64=saved;let mut ordinary:bool=false;
         while q<length(&b){if at(&b,q+4)==ordinary_caller_tag()&&at(&b,q)==i{ordinary=true;}q=q+5;}
         if ordinary&&!ordinary_disposition(&s,&t,&mut b,i){return bad(122,record_field(&t,i,2),record_field(&t,i,3));}
+        i=i+1;
+    }
+    i=0;while i<record_count(&t){
+        if record_field(&t,i,0)==2&&record_field(&t,i,6)==60&&(record_field(&t,i,7)&64)!=0{
+            if conditional_nominal(&b,i)!=0&&!conditional_used(&b,i){return bad(122,record_field(&t,i,2),record_field(&t,i,3));}
+        }
         i=i+1;
     }
     if !trim(&mut b,saved){return bad(129,record_field(&t,first,2),record_field(&t,first,3));}

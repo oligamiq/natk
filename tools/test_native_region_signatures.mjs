@@ -282,6 +282,26 @@ ordinaryCases.push(
  ['linear transfer tail',ordinaryPrefix+transfer.replace('let b=a;return b;','let b=a;b')+transferMain,119,'Arena',typedModules],
  ['linear transfer duplicate return',ordinaryPrefix+transfer.replace('return b;','return a;')+transferMain,122,'main',typedModules],
 );
+const dispose="pub fn dispose<'a>(a:Arena<'a>)->u64{match close(a.raw){Closing::Closed=>{return 42;},Closing::Busy(m)=>{return finish(m);},}}";
+const disposeMain="fn main()->u64{let a=make(4);return dispose(a);}";
+const disposeModule=ordinaryPrefix+dispose;
+ordinaryCases.push(
+ ['conditional disposal',disposeModule+disposeMain,119,'Arena',typedModules],
+ ['conditional imported tail','use maker::make;use maker::dispose;fn main()->u64{let a=make(4);dispose(a)}',119,'Arena',[...typedModules,['maker',disposeModule]]],
+ ['conditional same module private field','use maker::make;use maker::dispose;'+disposeMain,119,'Arena',[...typedModules,['maker',disposeModule.replace('pub raw','raw')]]],
+ ['conditional foreign private field','use maker::make;use other::dispose;'+disposeMain,122,'main',[...typedModules,['maker',ordinaryMaker.replace('pub raw','raw')],['other','use maker::Arena;'+ordinaryClose+dispose]]],
+ ['conditional wrong nominal','use maker::make;use other::dispose;fn main()->u64{let a=make(4);return dispose(a);}',122,'main',[...typedModules,['maker',disposeModule],['other',disposeModule]]],
+ ['conditional after transfer',disposeModule+transfer+"fn main()->u64{let a=make(4);let b=pass(a);return dispose(b);}",119,'Arena',typedModules],
+ ['conditional uninstantiated',disposeModule+mainForConditional(),122,'dispose',typedModules],
+ ['conditional ordinary alias',disposeModule+disposeMain+"fn alias<'a>(a:Arena<'a>)->u64{return dispose(a);}",127,'dispose',typedModules],
+);
+function mainForConditional(){return 'fn main()->u64{return 42;}';}
+for(const body of ["let a=make(4);let b=a;return dispose(a);","let a=make(4);let b=make(4);return dispose(a);","let a=make(4);return 42;","return dispose(42);","let a=make(4);let n=dispose(a);return n;"]){
+ ordinaryCases.push(['conditional reject '+body,disposeModule+"fn main()->u64{"+body+"}",122,'main',typedModules]);
+}
+for(const bad of [dispose.replace("a.raw","a.missing"),dispose.replace("return finish(m);","return 0;"),dispose.replace("close(a.raw)","fake(a.raw)")]){
+ ordinaryCases.push(['conditional invalid body '+bad,ordinaryPrefix+"fn fake(m:Memory)->Closing{return Closing::Busy(m);}"+bad+disposeMain,122,'main',typedModules]);
+}
 const main='fn main()->u64{return 42;}';
 function run(marker,src,modules=[],addMain=true){
  const bundle=Buffer.concat([frame(marker,addMain?src+main:src),...modules.map(([n,s])=>frame(n,s))]);

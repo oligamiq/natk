@@ -836,3 +836,44 @@ fn ordinary_owner_linear_transfer_preserves_brand() {
     let duplicate=pass.replace("return b;","return a;");
     check_ordinary_owner(&format!("{prefix}{duplicate}{main}"),&[typed],Some(("ordinary existential owner disposition",122)));
 }
+
+#[test]
+fn ordinary_owner_conditional_disposal(){
+    let typed=natk_core::SourceModule{path:"alloc::typed",source:include_str!("../../library/alloc/typed.nk")};
+    let dispose="pub fn dispose<'a>(a:Arena<'a>)->u64{match close(a.raw){Closing::Closed=>{return 42;},Closing::Busy(m)=>{return finish(m);},}}";
+    let main="fn main()->u64{let a=make(4);return dispose(a);}";
+    let prefix=format!("{ORDINARY_OWNER_CLOSE}{}",ORDINARY_OWNER_MAKER.replace("use alloc::typed::Memory;",""));
+    check_ordinary_owner(&format!("{prefix}{dispose}{main}"),&[typed],None);
+    let module=format!("{prefix}{dispose}");
+    let entries=[typed,natk_core::SourceModule{path:"maker",source:&module}];
+    check_ordinary_owner("use maker::make;use maker::dispose;fn main()->u64{let a=make(4);dispose(a)}",&entries,None);
+    let other=[typed,natk_core::SourceModule{path:"maker",source:&module},natk_core::SourceModule{path:"other",source:&module}];
+    check_ordinary_owner("use maker::make;use other::dispose;fn main()->u64{let a=make(4);return dispose(a);}",&other,Some(("ordinary existential owner disposition",122)));
+    let pass="fn pass<'a>(a:Arena<'a>)->Arena<'a>{let b=a;return b;}";
+    check_ordinary_owner(&format!("{prefix}{dispose}{pass}fn main()->u64{{let a=make(4);let b=pass(a);return dispose(b);}}"),&[typed],None);
+    for body in [
+        "let a=make(4);let b=a;return dispose(a);",
+        "let a=make(4);let b=make(4);return dispose(a);",
+        "let a=make(4);return 42;",
+        "return dispose(42);",
+        "let a=make(4);let n=dispose(a);return n;",
+    ]{
+        check_ordinary_owner(&format!("{prefix}{dispose}fn main()->u64{{{body}}}"),&[typed],Some(("ordinary existential owner disposition",122)));
+    }
+    for bad in [dispose.replace("a.raw","a.missing"),dispose.replace("return finish(m);","return 0;"),dispose.replace("close(a.raw)","fake(a.raw)") ]{
+        let extra="fn fake(m:Memory)->Closing{return Closing::Busy(m);}";
+        check_ordinary_owner(&format!("{prefix}{extra}{bad}{main}"),&[typed],Some(("ordinary existential owner disposition",122)));
+    }
+    check_ordinary_owner(&format!("{prefix}{dispose}fn main()->u64{{return 42;}}"),&[typed],Some(("conditional owner disposition",122)));
+    check_ordinary_owner(&format!("{prefix}{dispose}{main}fn alias<'a>(a:Arena<'a>)->u64{{return dispose(a);}}"),&[typed],Some(("call requires a checked region signature",127)));
+    // The owning module can hide the raw field; a different module cannot
+    // manufacture the same authority by spelling the linked nominal.
+    let hidden=module.replace("pub raw","raw");
+    let hidden_entries=[typed,natk_core::SourceModule{path:"maker",source:&hidden}];
+    check_ordinary_owner("use maker::make;use maker::dispose;fn main()->u64{let a=make(4);return dispose(a);}",&hidden_entries,None);
+    let foreign=format!("use maker::Arena;{ORDINARY_OWNER_CLOSE}{dispose}");
+    let hidden_maker=ORDINARY_OWNER_MAKER.replace("pub raw","raw");
+    let hidden_entries=[typed,natk_core::SourceModule{path:"maker",source:&hidden_maker},natk_core::SourceModule{path:"other",source:&foreign}];
+    check_ordinary_owner("use maker::make;use other::dispose;fn main()->u64{let a=make(4);return dispose(a);}",&hidden_entries,Some(("ordinary existential owner disposition",122)));
+
+}
