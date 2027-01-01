@@ -155,6 +155,30 @@ fn function_type(s:&Input,at:u64,limit:u64,host:bool)->Parsed{
     if host{return type_parse(&s,at,limit);}
     return signature_type_parse(&s,at,limit);
 }
+// Contextual explicit existential prefix in result position only. The
+// wrapper keeps exact binder/result hashes separate from ordinary types.
+// A standalone nominal exists<'a> still parses as its original type.
+pub fn function_result_type(s:&Input,at:u64,limit:u64,host:bool)->Parsed{
+    if host{return type_parse(&s,at,limit);}
+    let tok:Token=next(&s,at);let p:Span=token_span(tok);
+    if identity(tok)&&p.end-p.start==6&&byte(&s,p.start)==101&&byte(&s,p.start+1)==120&&byte(&s,p.start+2)==105&&byte(&s,p.start+3)==115&&byte(&s,p.start+4)==116&&byte(&s,p.start+5)==115{
+        let angle:Token=next(&s,p.end);let q:Span=token_span(angle);
+        let quote:Token=next(&s,q.end);
+        if symbol(&s,angle)==60&&symbol(&s,quote)==39{
+            match function_generic_parameters(&s,p.end,limit){
+                Parsed::Ok(g)=>{
+                    if g.count==0&&g.aux>0{
+                        match signature_type_parse(&s,g.end,limit){
+                            Parsed::Ok(v)=>{return Parsed::Ok(make(28,p.start,v.end,p.start,p.end,v.start,v.end,g.aux,0,g.hash,v.hash));},
+                            Parsed::Err(e)=>{},
+                        }
+                    }
+                },Parsed::Err(e)=>{},
+            }
+        }
+    }
+    return signature_type_parse(&s,at,limit);
+}
 // Exact source receiver syntax, no type annotation and no implicit loan.
 // It is recognized only at the first associated parameter by callers.
 // Ordinary explicit name: type parameters retain the old grammar/hash.
@@ -219,8 +243,8 @@ fn function_item(s:&Input,start:u64,at:u64,limit:u64,flags:u64,attrs:u64,host:bo
     let ap:Span=token_span(arrow);
     let mut result:u64=0;
     if symbol(&s,arrow)==15917{
-        match function_type(&s,ap.end,limit,host){
-            Parsed::Ok(ty)=>{if region_type(ty){item_flags=item_flags|64;}result=ty.hash;pos=ty.end;},
+        match function_result_type(&s,ap.end,limit,host){
+            Parsed::Ok(ty)=>{if region_type(ty)||ty.kind==28{item_flags=item_flags|64;}result=ty.hash;pos=ty.end;},
             Parsed::Err(e)=>{return Parsed::Err(e);},
         }
     }

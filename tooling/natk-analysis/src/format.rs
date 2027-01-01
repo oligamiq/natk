@@ -259,6 +259,11 @@ fn layout(
             Gap::Space
         };
     }
+    // Existential result binders are not generic callees; their closing
+    // angle separates the binder from its result type, including tuples.
+    if angles.existential_closes.contains(&prev.start) {
+        return Gap::Space;
+    }
     // Generic roles are determined by the actual AST, not by guessing from
     // the angle spellings. In particular, do not turn a comparison into a
     // callee merely by removing the space before its <.

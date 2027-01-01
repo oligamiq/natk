@@ -15,6 +15,7 @@ fn fail<T>(span: Span, message: &str) -> Checked<T> {
 
 pub(crate) fn has_region(f: &Function<'_>) -> bool {
     !f.region_parameters.is_empty()
+        || f.result_existential.is_some()
         || f.parameters
             .iter()
             .map(|p| &p.value.ty)
@@ -147,6 +148,8 @@ struct SignatureBuilder<'a,'src> {
     ordinary_generics: &'a HashMap<&'src str,usize>,
     declared: HashMap<&'src str,usize>,
     input_regions: HashSet<usize>,
+    hidden_regions: HashSet<usize>,
+    used_hidden: HashSet<usize>,
     next: usize,
 }
 impl<'src> SignatureBuilder<'_, 'src> {
@@ -162,7 +165,9 @@ impl<'src> SignatureBuilder<'_, 'src> {
             let i=self.next; self.next+=1; i
         };
         if result {
-            if !self.input_regions.contains(&variable) {
+            if self.hidden_regions.contains(&variable) {
+                self.used_hidden.insert(variable);
+            } else if !self.input_regions.contains(&variable) {
                 return fail(span, "return-only region requires a separate generative owner relation");
             }
         } else {
@@ -225,13 +230,36 @@ fn region_signature<'src>(
     }
     let next=declared.len();
     let mut b=SignatureBuilder {
-        function:f,types,nominal_regions,ordinary_generics,declared,input_regions:HashSet::new(),next,
+        function:f,types,nominal_regions,ordinary_generics,declared,input_regions:HashSet::new(),
+        hidden_regions:HashSet::new(),used_hidden:HashSet::new(),next,
     };
     let parameters=f.parameters.iter().map(|p| b.fact(&p.value.ty,false,0)).collect::<Checked<_>>()?;
     let Some(result)=&f.result else {
         return fail(f.name.span,"unsupported region function without a result");
     };
+    // Hidden binders are not present while checking inputs. Do not add them
+    // to input_regions: elision and ordinary provenance are unchanged.
+    if let Some(existential) = &f.result_existential {
+        for region in &existential.value.regions {
+            if b.declared.contains_key(region.value) {
+                return fail(region.span,"duplicate or captured existential region binder");
+            }
+            let variable=b.next;b.next+=1;
+            b.declared.insert(region.value,variable);
+            b.hidden_regions.insert(variable);
+        }
+    }
     let result=b.fact(result,true,0)?;
+    if let Some(existential) = &f.result_existential {
+        for region in &existential.value.regions {
+            if !b.used_hidden.contains(&b.declared[region.value]) {
+                return fail(region.span,"unused existential result region binder");
+            }
+        }
+        // E1 has no verified owner-generation/packing operation; do not
+        // publish this signature as a callable fact or report editor proof.
+        return fail(existential.span,"existential result owner construction or packing not established");
+    }
     Ok(Signature{parameters,result})
 }
 

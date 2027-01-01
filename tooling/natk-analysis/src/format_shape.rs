@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(crate) struct Angles {
     pub(crate) opens: BTreeSet<usize>,
     pub(crate) closes: BTreeMap<usize, usize>,
+    pub(crate) existential_closes: BTreeSet<usize>,
 }
 type Result<T> = std::result::Result<T, FormatError>;
 
@@ -167,7 +168,18 @@ impl Visit for Function<'_> {
             .collect();
         binders.sort_by_key(|p| p.span.start);
         ctx.angle_list(self.name.span, &binders)?;
-        visit_fields!(self.attributes, self.name, self.type_parameters, self.region_parameters, self.parameters, self.result, self.body; ctx)
+        visit_fields!(self.attributes, self.name, self.type_parameters, self.region_parameters, self.parameters, self.result_existential, self.result, self.body; ctx)
+    }
+}
+impl Visit for ExistentialRegionBinder<'_> {
+    fn visit(&mut self, ctx: &mut Context<'_, '_>) -> Result<()> {
+        ctx.angle_list(self.marker.span,&self.regions)?;
+        let last=self.regions.last().ok_or(FormatError::UnsafeOutput)?;
+        let mut index=ctx.tokens.partition_point(|t|t.span.end<=last.span.end);
+        if ctx.tokens.get(index).is_some_and(|t|t.value==Token::Symbol(",")) {index+=1;}
+        let close=ctx.tokens.get(index).ok_or(FormatError::UnsafeOutput)?;
+        ctx.angles.existential_closes.insert(close.span.start);
+        visit_fields!(self.marker,self.regions;ctx)
     }
 }
 impl Visit for Type<'_> {

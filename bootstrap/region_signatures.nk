@@ -1,5 +1,6 @@
 // Source-only signature-local ID regions, no physical authority.
 // Status: 119 pending representation, 120 duplicate binder, 121 undeclared,
+// 122 existential result owner construction or packing not established,
 // 123 ambiguous elision, 124 return-only region, 125 unsupported shape/type,
 // 126 return mismatch, 127 call mismatch, 128 incomplete return, 129 other
 // unsupported body or scratch exhaustion. None grants physical authority.
@@ -32,6 +33,7 @@ use bootstrap::syntax::signature_type_parse;
 use bootstrap::syntax::type_parse;
 use bootstrap::syntax::empty;
 use bootstrap::module_parser::function_generic_parameters;
+use bootstrap::module_parser::function_result_type;
 use bootstrap::resolve::record_count;
 use bootstrap::resolve::record_field;
 use bootstrap::resolve::lookup;
@@ -78,11 +80,14 @@ fn logical_key(s:&Input,t:&Block,scope:u64,g:SyntaxNode,n:SyntaxNode)->u64{
     if (k==62||k==64||k==65)&&(record_field(&t,r,7)&72)==0{return r+4;}return 0;
 }
 fn logical(s:&Input,t:&Block,scope:u64,g:SyntaxNode,n:SyntaxNode)->bool{return logical_key(&s,&t,scope,g,n)!=0;}
-fn fact_region(s:&Input,t:&Block,scope:u64,g:SyntaxNode,n:SyntaxNode)->Resolution{
+fn scoped_region(s:&Input,g:SyntaxNode,hidden:SyntaxNode,a:u64,z:u64)->u64{
+    let r:u64=binder(&s,g,a,z,true);if r!=0{return r;}return binder(&s,hidden,a,z,true);
+}
+fn fact_region_scoped(s:&Input,t:&Block,scope:u64,g:SyntaxNode,hidden:SyntaxNode,n:SyntaxNode)->Resolution{
     if n.kind==27{
         if !logical(&s,&t,scope,g,n){return bad(125,n.start,n.end);}
         let q:Span=token_span(next(&s,n.body_start));let b:Span=token_span(next(&s,q.end));
-        let region:u64=binder(&s,g,b.start,b.end,true);
+        let region:u64=scoped_region(&s,g,hidden,b.start,b.end);
         if region==0{return bad(121,n.body_start,n.body_end);}return ok(region);
     }
     if n.kind!=25{if logical(&s,&t,scope,g,n){return ok(0);}return bad(125,n.start,n.end);}
@@ -93,8 +98,11 @@ fn fact_region(s:&Input,t:&Block,scope:u64,g:SyntaxNode,n:SyntaxNode)->Resolutio
     if n.aux==0{return ok(n.start+1);}
     let quote:Span=token_span(next(&s,n.name_start));
     let name:Span=token_span(next(&s,quote.end));
-    let r:u64=binder(&s,g,name.start,name.end,true);
+    let r:u64=scoped_region(&s,g,hidden,name.start,name.end);
     if r==0{return bad(121,n.name_start,n.name_end);}return ok(r);
+}
+fn fact_region(s:&Input,t:&Block,scope:u64,g:SyntaxNode,n:SyntaxNode)->Resolution{
+    return fact_region_scoped(&s,&t,scope,g,empty(),n);
 }
 // Exact ordered source proof rows in the existing scoped scratch Block.
 // Tree: [kind, logical key, region (leaf only), absolute subtree end, TREE].
@@ -153,7 +161,7 @@ fn unique_input(b:&Block,a:u64,z:u64)->u64{
         }i=i+5;
     }return first;
 }
-fn type_fact(s:&Input,t:&Block,b:&mut Block,scope:u64,g:SyntaxNode,n:SyntaxNode,input_start:u64,input_end:u64,result:bool,depth:u64)->Fact{
+fn type_fact(s:&Input,t:&Block,b:&mut Block,scope:u64,g:SyntaxNode,hidden:SyntaxNode,n:SyntaxNode,input_start:u64,input_end:u64,result:bool,depth:u64)->Fact{
     if depth>64{return fault(125,n.start,n.end);}
     if n.kind==23||n.kind==24{
         let mut key:u64=0;let mut kind:u64=3;
@@ -163,7 +171,7 @@ fn type_fact(s:&Input,t:&Block,b:&mut Block,scope:u64,g:SyntaxNode,n:SyntaxNode,
         while i<n.count{
             match signature_type_parse(&s,p,n.end){
                 Parsed::Ok(child)=>{
-                    let v:Fact=type_fact(&s,&t,&mut b,scope,g,child,input_start,input_end,result,depth+1);
+                    let v:Fact=type_fact(&s,&t,&mut b,scope,g,hidden,child,input_start,input_end,result,depth+1);
                     if v.code!=0{return v;}p=token_span(next(&s,child.end)).end;
                 },Parsed::Err(e)=>{return fault(125,e.start,e.end);},
             }i=i+1;
@@ -171,7 +179,7 @@ fn type_fact(s:&Input,t:&Block,b:&mut Block,scope:u64,g:SyntaxNode,n:SyntaxNode,
         let subtree_end:u64=length(&b);if !change(&mut b,root+3,subtree_end){return fault(129,n.start,n.end);}
         return known(root);
     }
-    let r:Resolution=fact_region(&s,&t,scope,g,n);if r.code!=0{return fault(r.code,r.start,r.end);}
+    let r:Resolution=fact_region_scoped(&s,&t,scope,g,hidden,n);if r.code!=0{return fault(r.code,r.start,r.end);}
     let mut logical:u64=0;
     if n.kind==25{
         match type_parse(&s,n.body_start,n.body_end){Parsed::Ok(ty)=>{logical=logical_key(&s,&t,scope,g,ty);},Parsed::Err(e)=>{return fault(125,e.start,e.end);},}
@@ -181,7 +189,7 @@ fn type_fact(s:&Input,t:&Block,b:&mut Block,scope:u64,g:SyntaxNode,n:SyntaxNode,
     if result&&region!=0{
         if n.kind==25&&n.aux==0{
             region=unique_input(&b,input_start,input_end);if region==0{return fault(123,n.start,n.end);}
-        }else if !input_has(&b,input_start,input_end,region){return fault(124,n.start,n.end);}
+        }else if !(region>hidden.body_start&&region<=hidden.body_end)&&!input_has(&b,input_start,input_end,region){return fault(124,n.start,n.end);}
     }
     return leaf(&mut b,logical,region,n.start,n.end);
 }
@@ -210,16 +218,44 @@ fn header(s:&Input,t:&Block,b:&mut Block,owner:u64)->Header{
         let tok:Token=next(&s,p);let q:Span=token_span(tok);if symbol(&s,tok)==41{p=q.end;break;}
         let tyat:u64=token_span(next(&s,q.end)).end;
         match signature_type_parse(&s,tyat,en){Parsed::Ok(n)=>{
-            let v:Fact=type_fact(&s,&t,&mut b,scope,g,n,0,0,false,0);if v.code!=0{return header_bad(v.code,v.start,v.end);}
+            let v:Fact=type_fact(&s,&t,&mut b,scope,g,empty(),n,0,0,false,0);if v.code!=0{return header_bad(v.code,v.start,v.end);}
             if !row(&mut b,q.start,q.end,v.node,0,formal_tag()){return header_bad(129,q.start,q.end);}
             count=count+1;let sep:Token=next(&s,n.end);p=token_span(sep).end;if symbol(&s,sep)==41{break;}
         },Parsed::Err(e)=>{return header_bad(125,e.start,e.end);},}
     }
     let params_end:u64=length(&b);
     let arrow:Token=next(&s,p);let ar:Span=token_span(arrow);if symbol(&s,arrow)!=15917{return header_bad(125,a,z);}
-    match signature_type_parse(&s,ar.end,en){
+    match function_result_type(&s,ar.end,en,false){
         Parsed::Ok(n)=>{
-            let v:Fact=type_fact(&s,&t,&mut b,scope,g,n,params,params_end,true,0);if v.code!=0{return header_bad(v.code,v.start,v.end);}
+            if n.kind==28{
+                let mut hidden:SyntaxNode=empty();
+                match function_generic_parameters(&s,n.name_end,n.end){
+                    Parsed::Ok(v)=>{hidden=v;},Parsed::Err(e)=>{return header_bad(125,e.start,e.end);},
+                }
+                let mut q:u64=hidden.body_start;
+                while q<hidden.body_end{
+                    let mark:Span=token_span(next(&s,q));let name:Span=token_span(next(&s,mark.end));
+                    if binder(&s,g,name.start,name.end,true)!=0||binder(&s,hidden,name.start,name.end,true)!=mark.start+1{return header_bad(120,mark.start,name.end);}
+                    q=token_span(next(&s,name.end)).end;
+                }
+                let base:u64=length(&b);
+                match signature_type_parse(&s,n.body_start,n.body_end){
+                    Parsed::Ok(v)=>{
+                        let fact:Fact=type_fact(&s,&t,&mut b,scope,g,hidden,v,params,params_end,true,0);
+                        if fact.code!=0{return header_bad(fact.code,fact.start,fact.end);}
+                    },Parsed::Err(e)=>{return header_bad(125,e.start,e.end);},
+                }
+                let end:u64=length(&b);q=hidden.body_start;
+                while q<hidden.body_end{
+                    let mark:Span=token_span(next(&s,q));let name:Span=token_span(next(&s,mark.end));
+                    if !input_has(&b,base,end,mark.start+1){return header_bad(125,mark.start,name.end);}
+                    q=token_span(next(&s,name.end)).end;
+                }
+                // No verified owner witness exists in this source slice.
+                // Never admit the signature as a callable fact.
+                return header_bad(122,n.start,hidden.end);
+            }
+            let v:Fact=type_fact(&s,&t,&mut b,scope,g,empty(),n,params,params_end,true,0);if v.code!=0{return header_bad(v.code,v.start,v.end);}
             return Header{code:0,start:a,end:en,scope:scope,g_count:g.count,params:params,params_end:params_end,count:count,result_node:v.node,body:n.end};
         },Parsed::Err(e)=>{return header_bad(125,e.start,e.end);},
     }

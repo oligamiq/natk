@@ -173,6 +173,7 @@ fn roll(a: u64, b: u64) -> u64 {
 }
 fn region_signature(f: &natk_core::Function<'_>) -> bool {
     !f.region_parameters.is_empty()
+        || f.result_existential.is_some()
         || f.parameters
             .iter()
             .map(|p| &p.value.ty)
@@ -245,10 +246,15 @@ fn function_hash(
         };
         roll(h, roll(module_span(a.value.name.span), value))
     });
-    let header = roll(
-        roll(roll(prefix, module_span(f.name.span)), params),
-        f.result.as_ref().map(ty).unwrap_or(0),
-    );
+    let result_hash = f.result.as_ref().map(|result|{
+        let result_hash=ty(result);
+        let Some(binder)=&f.result_existential else{return result_hash;};
+        let open=tokens.iter().find(|t|t.span.start>=binder.value.marker.span.end&&t.span.end<=binder.span.end&&matches!(t.value,Token::Symbol("<"))).unwrap().span;
+        let digest=binder.value.regions.iter().fold(0,|h,r|roll(h,module_span(r.span)));
+        let binders=make(26,(open.start..binder.span.end).into(),0,binder.value.regions.len() as u64,digest,0);
+        make(28,(binder.span.start..result.span.end).into(),binder.value.regions.len() as u64,0,binders,result_hash)
+    }).unwrap_or(0);
+    let header = roll(roll(roll(prefix,module_span(f.name.span)),params),result_hash);
     make(
         60,
         span,
@@ -620,6 +626,8 @@ fn actual_native_explicit_region_signature_syntax() {
         "enum Option<T>{None,Some(T)}struct Store<'a>{size:u64}struct List<'a>{node:Option<(u64 @ id<'a>,Option<Store<'a>>)>}",
         "struct Bare{head:Option<u64 @ id<'a>>}",
         "fn nested(x:Option<u64 @ id<'a>>)->Option<u64 @ id<'a>>{return x;}",
+        "struct Arena<'r>{size:u64}fn make()->exists<'x,'y> (Arena<'x>,Arena<'y>){return 0;}",
+        "struct exists<'a>{size:u64}fn keep<'a>(x:exists<'a>)->exists<'a>{return x;}",
     ] {
         assert_eq!(
             run(&art, source),
@@ -634,6 +642,11 @@ fn actual_native_explicit_region_signature_syntax() {
         "fn f(x:Counter @ token)->Counter @ id{return x;}",
         "fn f(x:Counter @ id @ id)->Counter @ id{return x;}",
         "fn f(x:u64)->u64{return x @ token;}",
+        "extern fn make()->exists<'a> Arena<'a>;",
+        "fn bad(x:exists<'a> Arena<'a>)->u64{return 0;}",
+        "struct Bad<'a>{value:exists<'a> Arena<'a>}",
+        "fn bad()->exists<T> Arena<'a>{return 0;}",
+        "fn bad()->exists<> Arena<'a>{return 0;}",
     ] {
         assert_eq!(
             run(&art, source),

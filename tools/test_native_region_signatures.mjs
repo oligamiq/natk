@@ -125,6 +125,30 @@ cases.push(
 );
 const deepSignature='Option<'.repeat(65)+"u64 @ id<'a>"+'>'.repeat(65);
 cases.push(['compound signature depth',nested+"fn keep<'a>(x:"+deepSignature+")->u64 @ id<'a>{return x;}",125,"u64 @ id<'a>"]);
+const existentialTypes="struct Arena<'a>{size:u64}struct Ordinary{size:u64}";
+cases.push(
+ ['existential return requires witness',existentialTypes+"fn new_arena()->exists<'r> Arena<'r>{return 0;}",122,"exists<'r>"],
+ ['existential packing unproved',existentialTypes+"fn pack<'a>(x:Arena<'a>)->exists<'r> Arena<'r>{return x;}",122,"exists<'r>"],
+ ['existential capture',existentialTypes+"fn bad<'a>(x:Arena<'a>)->exists<'a> Arena<'a>{return x;}",120,"'a"],
+ ['existential duplicate',existentialTypes+"fn bad()->exists<'a,'a> Arena<'a>{return 0;}",120,"'a"],
+ ['existential unused',existentialTypes+"fn bad()->exists<'a> u64{return 0;}",125,"'a"],
+ ['existential unknown result',existentialTypes+"fn bad()->exists<'a> Arena<'b>{return 0;}",121,"'b"],
+ ['existential input leakage',existentialTypes+"fn bad(x:Arena<'a>)->exists<'a> Arena<'a>{return x;}",121,"'a"],
+ ['existential wrong nominal',existentialTypes+"fn bad()->exists<'a> Ordinary<'a>{return 0;}",125,"Ordinary<'a>"],
+ ['universal output-only still rejected',existentialTypes+"fn bad<'r>()->exists<'a> (Arena<'a>,Arena<'r>){return 0;}",124,"Arena<'r>"],
+ ['existential no input elision',existentialTypes+"fn bad()->exists<'a> (Arena<'a>,u64 @ id){return 0;}",123,"u64 @ id"],
+ ['separate binder kinds',existentialTypes+"fn generic<a>()->exists<'a> Arena<'a>{return 0;}",122,"exists<'a>"],
+ ['contextual exists nominal',"struct exists<'a>{size:u64}fn keep<'a>(x:exists<'a>)->exists<'a>{return x;}",119,'exists'],
+);
+const existentialNested="enum Option<T>{None,Some(T)}struct Arena<'a>{size:u64}struct Node{value:u64}";
+const existentialModules=[['left',"pub struct Arena<'r>{size:u64}"],['right',"pub struct Arena{size:u64}"]];
+const existentialImports='use left::Arena as A;use right::Arena as B;';
+cases.push(
+ ['existential two hidden nested',existentialNested+"fn new_pair()->exists<'x,'y> (Option<Arena<'x>>,Arena<'y>,Option<Node @ id<'x>>){return 0;}",122,"exists<'x,'y>"],
+ ['existential unused second',existentialNested+"fn bad()->exists<'x,'y> (Arena<'x>,Node @ id<'x>){return 0;}",125,"'y"],
+ ['existential imported exact region kind',existentialImports+"fn make()->exists<'r> A<'r>{return 0;}",122,"exists<'r>",existentialModules],
+ ['existential imported wrong region kind',existentialImports+"fn make()->exists<'r> B<'r>{return 0;}",125,"B<'r>",existentialModules],
+);
 const main='fn main()->u64{return 42;}';
 function run(marker,src,modules=[]){
  const bundle=Buffer.concat([frame(marker,src+main),...modules.map(([n,s])=>frame(n,s))]);

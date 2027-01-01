@@ -474,3 +474,56 @@ fn compound_calls_scope_substitutions_and_linked_nominal_identity() {
         check_relation(&format!("{imports}fn bad<'a>(x:{ty})->A<N @ id<'a>>{{return keep(x);}}"),&modules,Some(("region call logical type mismatch",127)));
     }
 }
+
+#[test]
+fn existential_result_is_separate_and_never_implies_owner_witness() {
+    let types="struct Arena<'a>{size:u64}struct Ordinary{size:u64}";
+    let source=format!("{types}fn new_arena()->exists<'r> Arena<'r>{{return 0;}}");
+    let module=parse(&source).expect("explicit existential result parses");
+    let Item::Function(f)=&module.items[2].value else {panic!("function")};
+    assert!(f.region_parameters.is_empty());
+    let binder=f.result_existential.as_ref().expect("separate explicit output binder");
+    assert_eq!(&source[binder.span.start..binder.span.end],"exists<'r>");
+    assert_eq!(binder.value.marker.value,"exists");
+    assert_eq!(binder.value.regions[0].value,"r");
+    assert_eq!(&source[binder.value.regions[0].span.start..binder.value.regions[0].span.end],"'r");
+    assert!(matches!(&f.result.as_ref().unwrap().value,natk_core::Type::RegionApplied{name,region} if name.value=="Arena"&&region.value=="r"));
+    // It remains a source-level result relation only, with no owner evidence.
+    check_relation(&source,&[],Some(("existential result owner construction or packing",122)));
+    for (src,message,code) in [
+        ("fn pack<'a>(x:Arena<'a>)->exists<'r> Arena<'r>{return x;}","existential result owner construction or packing",122),
+        ("fn fake_constructor()->exists<'a> Arena<'a>{return Arena{size:0};}","existential result owner construction or packing",122),
+        ("fn bad<'a>(x:Arena<'a>)->exists<'a> Arena<'a>{return x;}","duplicate or captured existential region binder",120),
+        ("fn bad()->exists<'a,'a> Arena<'a>{return 0;}","duplicate or captured existential region binder",120),
+        ("fn bad()->exists<'a> u64{return 0;}","unused existential result region binder",125),
+        ("fn bad()->exists<'a> Arena<'b>{return 0;}","undeclared explicit region binder",121),
+        ("fn bad(x:Arena<'a>)->exists<'a> Arena<'a>{return x;}","undeclared explicit region binder",121),
+        ("fn bad()->exists<'a> Ordinary<'a>{return 0;}","nominal region application",125),
+        ("fn bad<'r>()->exists<'a> (Arena<'a>,Arena<'r>){return 0;}","return-only region",124),
+        ("fn bad()->exists<'a> (Arena<'a>,u64 @ id){return 0;}","ambiguous output region",123),
+        ("fn generic<a>()->exists<'a> Arena<'a>{return 0;}","existential result owner construction or packing",122),
+    ] {check_relation(&format!("{types}{src}"),&[],Some((message,code)));}
+    check_relation("struct exists<'a>{size:u64}fn keep<'a>(x:exists<'a>)->exists<'a>{return x;}",&[],None);
+    for source in [
+        "extern fn make()->exists<'a> Arena<'a>;",
+        "fn bad(x:exists<'a> Arena<'a>)->u64{return 0;}",
+        "struct Bad<'a>{value:exists<'a> Arena<'a>}",
+        "fn bad()->exists<T> Arena<'a>{return 0;}",
+        "fn bad()->exists<> Arena<'a>{return 0;}",
+    ] {assert!(parse(source).is_err(),"{source}");}
+}
+
+#[test]
+fn existential_nested_results_check_all_hidden_binders_and_imported_kinds() {
+    let types="enum Option<T>{None,Some(T)}struct Arena<'a>{size:u64}struct Node{value:u64}";
+    let good="fn new_pair()->exists<'x,'y> (Option<Arena<'x>>,Arena<'y>,Option<Node @ id<'x>>){return 0;}";
+    check_relation(&format!("{types}{good}"),&[],Some(("existential result owner construction or packing",122)));
+    check_relation(&format!("{types}fn bad()->exists<'x,'y> (Arena<'x>,Node @ id<'x>){{return 0;}}"),&[],Some(("unused existential result region binder",125)));
+    let modules=[
+        natk_core::SourceModule{path:"left",source:"pub struct Arena<'r>{size:u64}"},
+        natk_core::SourceModule{path:"right",source:"pub struct Arena{size:u64}"},
+    ];
+    let imports="use left::Arena as A;use right::Arena as B;";
+    check_relation(&format!("{imports}fn make()->exists<'r> A<'r>{{return 0;}}"),&modules,Some(("existential result owner construction or packing",122)));
+    check_relation(&format!("{imports}fn make()->exists<'r> B<'r>{{return 0;}}"),&modules,Some(("nominal region application",125)));
+}

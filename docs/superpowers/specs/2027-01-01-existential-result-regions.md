@@ -1,0 +1,13 @@
+# E1 — explicit existential result region binder
+
+User selected the generative-return direction: `struct Arena<'a> { ... }`, `fn new_arena() -> exists<'a> Arena<'a> { ... }` (2027-01-01 23:45 JST). This is a new result-only binder; the public nominal region argument remains explicit. Internal existential aggregate direction was also chosen earlier, but its header spelling has not been approved. Do not implement that spelling, `where`, implicit first use, or `@own`.
+
+## Meaning and boundaries
+
+`exists<'r> T` hides a region witness in the result, distinct from input-side universally instantiated `fn f<'r>(...)`. A fresh, verified manager construction generates a brand; moving or packing an existing verified manager preserves its brand. The existential binder itself does not create a manager, identity, allocation, or token. Opening a package and exporting IDs require separately proven owner and allocation liveness.
+
+E1 admits the contextual prefix only on a non-host function result, and retains marker and explicit region binders separately from the result's type tree and universal input list. Preserve the ordinary identifier `exists` and its existing nominal/type use when no following existential result type is present. Explicit names are mandatory; comma-separated named region binders are checked individually. Reject duplicate/captured visible region names, unbound names, input references to a result-only name, unused existential binders, invalid nominal/type applications or arity, and ordinary return-only regions. Type and region names remain distinct kinds. Existing unique-input output elision continues to select only input regions, never hidden witnesses. Nested type shapes are recursively validated under the existing 64-edge bound.
+
+Even a well-formed existential header must fail closed in E1: status122 means a region result binder is structurally checked but owner construction/packing proof is not established. Do not insert it into callable proofs, traverse its body as though it were proved, return editor RegionSignatureOnly coverage, or publish Wasm. This is distinct from valid ordinary A1–A3 source-only status119 and from their return-only status124. Status122 is not a successful proof. No manager name is privileged. Projections, allocation, owner witness/co-return, access tokens, runtime liveness, hidden aggregate syntax and physical lowering remain later slices.
+
+Rust AST/parser, source checker, formatter/LSP diagnostics and Native parser metadata/checker agree on this bounded scope. Original ordinary grammar, structural fingerprints and stock compiler semantics must remain unchanged.

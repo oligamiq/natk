@@ -31,7 +31,7 @@ next 27 bits, source end in the top 27 bits. Offsets are absolute bundle byte
 positions. Codes <100 are not compiler bundle status codes; 100-104 indicate
 module/output construction failures, 108 unsupported target request for
 this source/profile, 110+n resolver, 119-129 bounded public region
-signature/source proof (119 valid but representation pending), 130+n layout,
+signature/source proof (119 valid but representation pending; 122 existential owner witness unproved), 130+n layout,
 150+n signature, 200+n body error. Driver allocation/publication errors are
 unpacked values >=800. Without a bundle path only raw fields are decoded.
 """

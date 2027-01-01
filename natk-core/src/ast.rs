@@ -142,7 +142,8 @@ pub struct StructDecl<'src> {
     pub attributes: Vec<Spanned<Attribute<'src>>>,
     pub name: Spanned<&'src str>,
     pub type_parameters: Vec<Spanned<&'src str>>,
-    /// Generative region binders, separate from ordinary type parameters.
+    /// Caller-visible nominal region parameters, separate from ordinary type
+    /// parameters. Declaring one does not generate a manager identity.
     pub region_parameters: Vec<Spanned<&'src str>>,
     /// Internal concrete-instance provenance. Source parsing always sets None.
     pub generic_origin: Option<&'src str>,
@@ -219,6 +220,14 @@ pub struct Attribute<'src> {
     pub arguments: Vec<Spanned<&'src str>>,
 }
 
+/// Explicit existential region names scoped to a function's result only.
+/// This is source syntax, not an allocation or owner witness.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExistentialRegionBinder<'src> {
+    pub marker: Spanned<&'src str>,
+    pub regions: Vec<Spanned<&'src str>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Function<'src> {
     /// Internal declaring source unit; linker sets this before specialization.
@@ -235,6 +244,7 @@ pub struct Function<'src> {
     /// type parameters and physical representation.
     pub region_parameters: Vec<Spanned<&'src str>>,
     pub parameters: Vec<Spanned<Parameter<'src>>>,
+    pub result_existential: Option<Spanned<ExistentialRegionBinder<'src>>>,
     pub result: Option<Spanned<Type<'src>>>,
     pub body: Spanned<Block<'src>>,
 }

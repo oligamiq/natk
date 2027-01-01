@@ -96,6 +96,23 @@ where
                 None => logical,
             })
     }).boxed();
+    // Contextual result-only prefix: retain ordinary uses of the name
+    // "exists", including a nominal type exists<'a> without a following type.
+    let exists_marker = ident.clone().try_map(|name,_| {
+        if name.value == "exists" { Ok(name) } else {
+            Err(Rich::custom(name.span,"expected exists result binder"))
+        }
+    });
+    let existential_prefix = exists_marker
+        .then(region_name.clone().separated_by(sym(",")).at_least(1)
+            .allow_trailing().collect::<Vec<_>>().delimited_by(sym("<"),sym(">")))
+        .map_with(|(marker,regions),e| Spanned {
+            value:ExistentialRegionBinder {marker,regions}, span:e.span(),
+        });
+    let function_result = existential_prefix.then(signature_ty.clone())
+        .map(|(binder,ty)|(Some(binder),ty))
+        .or(signature_ty.clone().map(|ty|(None,ty)))
+        .boxed();
     let function_parameters = region_name
         .map(|p| (true,p))
         .or(ident.clone().map(|p| (false,p)))
@@ -558,13 +575,14 @@ where
                 .collect()
                 .delimited_by(sym("("), sym(")")),
         )
-        .then(sym("->").ignore_then(signature_ty.clone()).or_not())
+        .then(sym("->").ignore_then(function_result).or_not())
         .then(block)
         .map(
             |(
                 ((((((attributes, public), is_async), name), (type_parameters,region_parameters)), parameters), result),
                 body,
             )| {
+                let (result_existential,result) = result.map_or((None,None),|(binder,ty)|(binder,Some(ty)));
                 Function {
                     source_module: Some(0),
                     associated_member: None,
@@ -575,6 +593,7 @@ where
                     type_parameters,
                     region_parameters,
                     parameters,
+                    result_existential,
                     result,
                     body,
                 }

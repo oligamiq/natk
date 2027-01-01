@@ -363,3 +363,12 @@ fn nested_region_field_format_keeps_adjacent_angle_closers() {
     assert!(natk_core::parse(&out).is_ok());
     assert_eq!(format(&out, 4, false).as_deref(), Some(out.as_str()));
 }
+
+#[test]
+fn existential_result_format_preserves_distinct_binders_and_tuple_gap() {
+    let source="struct Arena<'a>{size:u64}fn make()->exists<'x,'y>(Arena<'x>,Arena<'y>){return 0;}";
+    let out=format(source,4,false).expect("existential result source syntax parses");
+    assert!(out.contains("fn make() -> exists<'x, 'y> (Arena<'x>, Arena<'y>)"),"{out}");
+    assert!(natk_core::parse(&out).is_ok());
+    assert_eq!(format(&out,4,false).as_deref(),Some(out.as_str()));
+}
