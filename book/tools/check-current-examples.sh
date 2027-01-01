@@ -66,4 +66,9 @@ sed "s/new_arena() -> exists<'r>/new_arena<'r>() ->/" book/examples/region-exist
 reject region-return-only 'return-only region' check "$tmp/region-return-only.nk"
 sed "s/new_arena() ->/new_arena(x: Arena<'r>) ->/" book/examples/region-existential.nk >"$tmp/region-existential-input.nk"
 reject region-existential-input 'undeclared explicit region binder' check "$tmp/region-existential-input.nk"
+reject region-owner-witness 'region signature source checked; public representation and owner provenance are not established' check book/examples/region-owner-witness.nk
+reject region-owner-witness-build 'public representation and owner provenance are not established' build book/examples/region-owner-witness.nk -o "$tmp/region-owner-witness.wasm"
+test ! -e "$tmp/region-owner-witness.wasm"
+sed 's/raw: open(budget)/raw: 0/' book/examples/region-owner-witness.nk >"$tmp/region-owner-witness-missing.nk"
+reject region-owner-witness-missing 'existential result owner construction or packing not established' check "$tmp/region-owner-witness-missing.nk"
 printf 'Current tutorial verification: %s cases passed; 0 failed\n' "$passed"

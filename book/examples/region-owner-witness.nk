@@ -1,0 +1,11 @@
+// E2 source-only proof; no runnable typed allocator or Wasm yet.
+use alloc::typed::Memory;
+use alloc::typed::open;
+
+struct Arena<'a> { raw: Memory }
+
+fn new_arena(budget: u64) -> exists<'a> Arena<'a> {
+    return Arena { raw: open(budget) };
+}
+
+fn main() -> u64 { return 42; }
