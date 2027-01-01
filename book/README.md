@@ -28,4 +28,4 @@ HTML はこのソースコピーの `target/tutorial-book/` に生成されま�
 
 補助スクリプトの既定は固定 compiler baseline `10caf9b8e696acbdbd987cbdd03da8334e86e01b` であり、コミット済み `book/` は実行元 checkout の HEAD から独立して重ねます。`SNAPSHOT.txt` に解決した両 SHA を記録します。`--compiler-ref main NEW_DIRECTORY` 等は別の処理系版を選ぶ明示的 override です。その版に本書の基準検証結果を流用せず、ビルドと試験をその版で実施してください。
 
-公開版のコード実行ボタンは、CI が同一リビジョンから検証・生成した Playground のコンパイラ資産を `natk-runner/` に含めて提供します。`mdbook build book` 単体は文書のプレビューで、実行エンジンを含みません。ブラウザで実行できる例とCLIの期待値は `examples/runnable.tsv` で管理し、実際のコード・モジュールと返り値を検証します。詳しくは [実行機能の設計と検証](tools/run-in-book-design.md) を参照してください。
+公開版のコード実行・診断・編集・リセットのボタンは、CI が同一リビジョンから検証・生成した Playground のコンパイラ資産を `natk-runner/` に含めて提供します。`mdbook build book` 単体は文書のプレビューで、実行エンジンを含みません。ブラウザで実行できる例とCLIの期待値は `examples/runnable.tsv` で管理し、実際のコード・モジュールと返り値を検証します。`examples/diagnostics.tsv` は完全な診断例と実測の Native 診断コード／実行時エラーを管理します。コードの編集はブラウザ内で行い、元の教材ファイルを変更しません。詳しくは [実行機能の設計と検証](tools/run-in-book-design.md) を参照してください。

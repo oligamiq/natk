@@ -128,6 +128,24 @@ class VerifyBook(unittest.TestCase):
         files = self.runner_fixture(); files["regions.html"] = files["regions.html"].replace(REV.encode(), OTHER.encode())
         self.fixture(files=files); self.run_gate("rendered runnable source identity mismatch")
 
+    def test_runner_check_mode(self):
+        files = self.runner_fixture(); name = f"natk-runner/{REV}/examples.json"
+        meta = json.loads(files[name]); meta["examples"]["return"].update(mode="check", expected="301")
+        files[name] = json.dumps(meta).encode(); files["regions.html"] = files["regions.html"].replace(b'">fn main', b'" data-natk-mode="check">fn main')
+        self.fixture(files=files); self.run_gate()
+
+    def test_runner_mode_mismatch(self):
+        files = self.runner_fixture(); name = f"natk-runner/{REV}/examples.json"
+        meta = json.loads(files[name]); meta["examples"]["return"].update(mode="check", expected="301")
+        files[name] = json.dumps(meta).encode()
+        self.fixture(files=files); self.run_gate("rendered runnable source identity mismatch")
+
+    def test_runner_runtime_diagnostic_mode(self):
+        files = self.runner_fixture(); name = f"natk-runner/{REV}/examples.json"
+        meta = json.loads(files[name]); meta["examples"]["return"].update(mode="runtime-diagnostic", expected="unreachable")
+        files[name] = json.dumps(meta).encode(); files["regions.html"] = files["regions.html"].replace(b'">fn main', b'" data-natk-mode="runtime-diagnostic">fn main')
+        self.fixture(files=files); self.run_gate()
+
     def test_checksum(self):
         self.fixture()
         self.sum.write_text(f"{'0'*64}  {self.zip.name}\n")

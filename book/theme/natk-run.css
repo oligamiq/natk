@@ -8,3 +8,6 @@
 .natk-run-result { font-weight: 600; }
 .natk-run-status, .natk-run-unavailable { color: var(--fg); opacity: .8; font-size: .85em; }
 .natk-run-unavailable { margin: -.35rem 0 1.15rem; }
+.natk-original-hidden, .natk-edit-source[hidden] { display: none !important; }
+.natk-edit-source { display: block; width: 100%; max-width: 100%; min-height: 8rem; box-sizing: border-box; padding: .6rem; margin: 0 0 .6rem; resize: vertical; background: var(--bg); color: var(--fg); border: 1px solid currentColor; font: .95em/1.45 var(--mono-font); tab-size: 4; }
+.natk-edit-source:focus-visible { outline: 2px solid var(--links); outline-offset: 2px; }

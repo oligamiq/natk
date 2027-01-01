@@ -84,7 +84,8 @@ def verify_runner(data, revision):
     for name, row in examples.items():
         require(re.fullmatch(r"[A-Za-z0-9_-]+", name) and isinstance(row, dict)
                 and SHA.fullmatch(row.get("source_sha256", ""))
-                and isinstance(row.get("expected"), str) and row["expected"].isdecimal()
+                and isinstance(row.get("expected"), str) and row.get("mode", "run") in ("run", "check", "runtime-diagnostic")
+                and (row["expected"] == "unreachable" if row.get("mode") == "runtime-diagnostic" else row["expected"].isdecimal())
                 and isinstance(row.get("modules"), list), "invalid runnable example metadata")
         seen_modules = set()
         for module in row["modules"]:
@@ -93,7 +94,7 @@ def verify_runner(data, revision):
                     and module["path"] not in seen_modules and isinstance(module.get("source"), str)
                     and hashlib.sha256(module["source"].encode()).hexdigest() == module.get("sha256"), "runnable linked-module digest mismatch")
             seen_modules.add(module["path"])
-    pattern = re.compile(rb'<pre><code class="language-nk" data-natk-run="([A-Za-z0-9_-]+)" data-natk-revision="([0-9a-f]{40})" data-natk-sha256="([0-9a-f]{64})">(.*?)</code></pre>', re.S)
+    pattern = re.compile(rb'<pre><code class="language-nk" data-natk-run="([A-Za-z0-9_-]+)" data-natk-revision="([0-9a-f]{40})" data-natk-sha256="([0-9a-f]{64})"(?: data-natk-mode="(run|check|runtime-diagnostic)")?>(.*?)</code></pre>', re.S)
     seen = set()
     for path, body in data.items():
         if not path.endswith(".html"):
@@ -101,10 +102,11 @@ def verify_runner(data, revision):
         matches = list(pattern.finditer(body))
         require(len(matches) == body.count(b'data-natk-run='), "invalid marked runnable block")
         for match in matches:
-            name, rev, source_digest, shown = match.groups()
+            name, rev, source_digest, mode, shown = match.groups()
             name = name.decode(); source_digest = source_digest.decode()
             require(name in examples and rev.decode() == revision
                     and examples[name]["source_sha256"] == source_digest
+                    and examples[name].get("mode", "run") == (mode.decode() if mode else "run")
                     and hashlib.sha256(html.unescape(shown.decode()).encode()).hexdigest() == source_digest,
                     "rendered runnable source identity mismatch")
             seen.add(name)

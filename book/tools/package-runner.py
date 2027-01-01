@@ -26,27 +26,37 @@ def require(condition, reason):
 def examples():
     rows = {}
     sources = {}
-    for line in (ROOT / 'book/examples/runnable.tsv').read_text(encoding='utf-8').splitlines():
-        if not line or line.startswith('#'):
-            continue
-        fields = line.split('\t')
-        require(len(fields) in (3, 5), 'invalid runnable example row')
-        name, expected, source = fields[:3]
-        require(re.fullmatch(r'[A-Za-z0-9_-]+', name) and name not in rows and expected.isdecimal(), 'invalid runnable id/result')
+    entries = []
+    for filename, diagnostic in [("runnable.tsv", False), ("diagnostics.tsv", True)]:
+        for line in (ROOT / "book/examples" / filename).read_text(encoding="utf-8").splitlines():
+            if not line or line.startswith("#"):
+                continue
+            fields = line.split("\t")
+            require(len(fields) in ((4, 6) if diagnostic else (3, 5)), "invalid interactive example row")
+            if diagnostic:
+                name, mode, expected, source, *module = fields
+                require(mode in ("check", "runtime-diagnostic"), "invalid diagnostic mode")
+            else:
+                name, expected, source, *module = fields
+                mode = "run"
+            entries.append((name, mode, expected, source, module))
+    for name, mode, expected, source, module in entries:
+        require(re.fullmatch(r"[A-Za-z0-9_-]+", name) and name not in rows and
+                (expected.isdecimal() if mode != "runtime-diagnostic" else expected == "unreachable"), "invalid interactive id/result")
         p = ROOT / source
-        require(p.resolve().is_relative_to(ROOT) and p.is_file() and not p.is_symlink(), 'unsafe runnable source')
-        body = p.read_text(encoding='utf-8')
-        require(body.endswith('\n') and body not in sources, 'ambiguous or unterminated runnable source')
+        require(p.resolve().is_relative_to(ROOT) and p.is_file() and not p.is_symlink(), "unsafe interactive source")
+        body = p.read_text(encoding="utf-8")
+        require(body.endswith("\n") and body not in sources, "ambiguous or unterminated interactive source")
         modules = []
-        if len(fields) == 5:
-            path, module_source = fields[3:]
-            require(re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*', path), 'invalid module path')
+        if module:
+            path, module_source = module
+            require(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*", path), "invalid module path")
             mp = ROOT / module_source
-            require(mp.resolve().is_relative_to(ROOT) and mp.is_file() and not mp.is_symlink(), 'unsafe linked module source')
-            text = mp.read_text(encoding='utf-8')
-            modules.append({'path': path, 'source': text, 'sha256': sha(text.encode())})
-        require(len(body.encode()) + sum(len(x['source'].encode()) for x in modules) < 60_000, 'runnable source budget exceeded')
-        rows[name] = {'source_sha256': sha(body.encode()), 'expected': expected, 'modules': modules}
+            require(mp.resolve().is_relative_to(ROOT) and mp.is_file() and not mp.is_symlink(), "unsafe linked module source")
+            text = mp.read_text(encoding="utf-8")
+            modules.append({"path": path, "source": text, "sha256": sha(text.encode())})
+        require(len(body.encode()) + sum(len(x["source"].encode()) for x in modules) < 60_000, "interactive source budget exceeded")
+        rows[name] = {"mode": mode, "source_sha256": sha(body.encode()), "expected": expected, "modules": modules}
         sources[body] = name
     return rows, sources
 
@@ -54,8 +64,6 @@ def examples():
 def unavailable_sources():
     # Reasons are explicit, not inferred from whether a source has fn main.
     groups = {
-        "意図したエラー例（CLIで診断を確認）": ["book/examples/negative-type.nk", "book/examples/negative-overflow.nk", "book/examples/negative-owner.nk", "book/examples/negative-require.nk"],
-        "領域のソース検証のみ（Wasm生成未対応）": [f"book/examples/{name}.nk" for name in ("region-elided", "region-named", "region-ambiguous", "region-aggregate", "region-compound", "region-existential", "region-owner-witness", "region-owner-repack")],
         "ホスト機能・WASI・ファイル入出力が必要": [f"examples/codes/{name}.nk" for name in ("hello-world", "hello-file", "storage", "input-checksum", "publish-bytes", "async-pending", "async-pending-non-tail", "async-inline-proof")] + ["book/examples/select-demo.nk"],
         "ブラウザ実行は整数の返り値のみ": ["examples/codes/string.nk"],
         "モジュール定義のみ（単独では実行不可）": ["book/examples/module-math.nk"],
@@ -102,7 +110,7 @@ def package(book, dist, revision):
                 reason = unsupported.get(body, "説明用の断片、またはブラウザ実行未検証（CLIを参照）")
                 return match.group(0).replace('class="language-nk"', f'class="language-nk" data-natk-unavailable="{html.escape(reason, quote=True)}"', 1)
             seen.add(name)
-            return match.group(0).replace('class="language-nk"', f'class="language-nk" data-natk-run="{name}" data-natk-revision="{revision}" data-natk-sha256="{rows[name]["source_sha256"]}"', 1)
+            return match.group(0).replace('class="language-nk"', f'class="language-nk" data-natk-run="{name}" data-natk-revision="{revision}" data-natk-sha256="{rows[name]["source_sha256"]}" data-natk-mode="{rows[name]["mode"]}"', 1)
         result = BLOCK.sub(annotate, content)
         if result != content:
             replacements.append((page, result))
@@ -118,7 +126,7 @@ def package(book, dist, revision):
     (runner / 'examples.json').write_text(json.dumps(packaged, ensure_ascii=False, indent=2, sort_keys=True)+'\n', encoding='utf-8')
     for page, content in replacements:
         page.write_text(content, encoding='utf-8')
-    print(f'Packaged {len(rows)} exact runnable examples and {len(asset_bytes)} engine files from compiler {revision}')
+    print(f'Packaged {len(rows)} exact interactive examples and {len(asset_bytes)} engine files from compiler {revision}')
 
 
 def main():

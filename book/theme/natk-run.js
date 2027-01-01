@@ -1,5 +1,5 @@
-/* Execute only build-marked, exact supported examples using the existing pure
- * Playground compiler and guest workers. No engine network before a click. */
+/* Interactive verified examples, using the existing pure Playground workers.
+ * Original source/module identity is checked; user edits run only on demand. */
 (function () {
     "use strict";
     const script = document.currentScript;
@@ -7,7 +7,7 @@
     const base = new URL("../natk-runner/", script.src);
     const deadline = 5000;
     const controls = [];
-    let active = null, loaded = null;
+    let active = null, cachedMetadata = null, loaded = null;
     const sha = async bytes => Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)), n => n.toString(16).padStart(2, "0")).join("");
     const bytes = text => new TextEncoder().encode(text);
     const stopReason = reason => new Error(reason || "cancelled");
@@ -42,19 +42,35 @@
             }
         })();
     }
-
-    async function engine(revision, job) {
+    async function metadataFor(revision, job) {
         if (!/^[0-9a-f]{40}$/.test(revision)) throw Error("invalid runner revision");
-        if (loaded?.metadata.revision === revision) return loaded;
+        if (cachedMetadata?.metadata.revision === revision) return cachedMetadata;
         const root = new URL(revision + "/", base);
         const metadata = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(await budgetedFetch(root, "examples.json", 65536, job)));
         if (metadata.revision !== revision || !Number.isSafeInteger(metadata.compiler.size) || metadata.compiler.size < 8 || metadata.compiler.size > 2000000 || !/^[0-9a-f]{64}$/.test(metadata.compiler.sha256)) throw Error("invalid compiler metadata");
+        if (job.signal.aborted) throw stopReason(job.signal.reason);
+        cachedMetadata = { metadata, root }; return cachedMetadata;
+    }
+    async function engine(revision, job) {
+        if (loaded?.metadata.revision === revision) return loaded;
+        const { metadata, root } = await metadataFor(revision, job);
         const compiler = await budgetedFetch(root, "compiler.wasm", metadata.compiler.size, job);
         if (compiler.length !== metadata.compiler.size || await sha(compiler) !== metadata.compiler.sha256) throw Error("compiler identity mismatch");
         if (job.signal.aborted) throw stopReason(job.signal.reason);
         loaded = { metadata, compiler, root }; return loaded;
     }
-
+    async function originalFor(c, metadata) {
+        const info = metadata.examples[c.code.dataset.natkRun];
+        const original = c.code.textContent;
+        if (!info || (info.mode || "run") !== c.mode || info.source_sha256 !== c.code.dataset.natkSha256 || await sha(bytes(original)) !== info.source_sha256) throw Error("source identity mismatch");
+        const modules = [];
+        for (const m of info.modules) {
+            if (await sha(bytes(m.source)) !== m.sha256) throw Error("linked module identity mismatch");
+            modules.push({ path: m.path, source: m.source });
+        }
+        c.original = original;
+        return { original, modules };
+    }
     function isolated(root, name, data, transfer, job) {
         return new Promise((resolve, reject) => {
             if (job.signal.aborted) { reject(stopReason(job.signal.reason)); return; }
@@ -76,53 +92,101 @@
             try { worker.postMessage(data, transfer); } catch (e) { finish(e); }
         });
     }
-    function locate(loc) { return loc ? loc.path + ":" + (loc.header ? "header" : loc.line + ":" + loc.byteColumn) : ""; }
+    function locate(loc) { return loc ? loc.path + ":" + (loc.header ? "header" : loc.line + ":" + loc.byteColumn) + " (byte " + loc.byteOffset + ")" : ""; }
     function state(c, key, text) { c.panel.dataset.state = key; c.status.textContent = text; }
-    function busy(c) { for (const item of controls) { item.run.disabled = Boolean(c); item.stop.disabled = item !== c; } }
+    function clear(c) { c.result.textContent = ""; c.diagnostics.textContent = ""; }
+    function syncButtons() {
+        for (const c of controls) {
+            c.run.disabled = Boolean(active);
+            c.stop.disabled = active?.control !== c;
+            c.edit.disabled = c.editing || Boolean(active);
+            c.reset.disabled = !c.editing && active?.control !== c && (!c.panel.dataset.state || c.panel.dataset.state === "ready");
+        }
+    }
+    function begin(c) {
+        if (active) return null;
+        const token = { control: c, job: new AbortController() };
+        active = token; syncButtons(); clear(c); return token;
+    }
+    function current(token) {
+        if (active !== token) throw Error("stale");
+        if (token.job.signal.aborted) throw stopReason(token.job.signal.reason);
+    }
+    function finish(token) { if (active === token) { active = null; syncButtons(); } }
+    function cancelLocal(c) {
+        if (active?.control === c) {
+            const old = active; active = null; old.job.abort("cancelled"); syncButtons();
+        }
+    }
+    function reportFailure(c, token, error, phase) {
+        if (active !== token) return;
+        const msg = String(error?.message ?? error);
+        if (msg === "cancelled") state(c, "cancelled", "停止しました");
+        else if (msg === "timeout") { state(c, "timeout", "時間制限で停止しました"); c.result.textContent = "timeout"; }
+        else if (phase === "running" && c.mode === "runtime-diagnostic") { state(c, "diagnostic", "実行時診断"); c.result.textContent = msg; }
+        else { state(c, "error", "実行・検証できませんでした"); c.result.textContent = msg; }
+    }
     async function start(c) {
-        if (active) return;
-        const job = new AbortController(); active = job; busy(c);
-        c.result.textContent = ""; c.diagnostics.textContent = "";
+        const token = begin(c); if (!token) return;
+        const { job } = token;
+        let phase = "loading";
         try {
-            state(c, "loading", "実行環境を準備中…");
+            state(c, phase, "実行環境を準備中…");
             const { metadata, compiler, root } = await engine(c.code.dataset.natkRevision, job);
-            const info = metadata.examples[c.code.dataset.natkRun];
-            const source = c.code.textContent;
-            if (!info || info.source_sha256 !== c.code.dataset.natkSha256 || await sha(bytes(source)) !== info.source_sha256) throw Error("source identity mismatch");
-            const modules = [];
-            for (const m of info.modules) {
-                if (await sha(bytes(m.source)) !== m.sha256) throw Error("linked module identity mismatch");
-                modules.push({ path: m.path, source: m.source });
-            }
-            if (active !== job) return;
-            if (job.signal.aborted) throw stopReason(job.signal.reason);
-            state(c, "compiling", "コンパイル中…");
+            const { original, modules } = await originalFor(c, metadata);
+            const source = c.editing ? c.area.value : original;
+            if (bytes(source).byteLength > 65536) throw Error("source budget exceeded");
+            current(token);
+            phase = "compiling"; state(c, phase, "コンパイル中…");
             const copy = compiler.slice();
             const output = await isolated(root, "compile-worker.mjs", { compiler: copy, source, modules }, [copy.buffer], job);
-            if (active !== job) return;
-            if (job.signal.aborted) throw stopReason(job.signal.reason);
+            current(token);
             if (output.status !== 0n) {
                 const e = output.error;
-                c.result.textContent = "コンパイラ診断 code=" + e.code + " " + locate(e.location);
-                state(c, "error", "コンパイル失敗"); return;
+                c.result.textContent = "Native 診断 code=" + e.code + " / status=" + output.status + "\n" + locate(e.location) + " → " + locate(e.endLocation);
+                const hint = { 119: "ソース関係の検証済み。実行できる物理表現は未対応。", 122: "存在束縛の所有・包装の証明が未確立。", 123: "出力領域の関係が曖昧。", 106: "最適化の要求が満たされていません。" }[e.code];
+                if (hint) c.diagnostics.textContent = hint;
+                state(c, c.mode === "run" ? "error" : "diagnostic", c.mode === "run" ? "コンパイル失敗" : "コンパイラ診断"); return;
             }
             if (output.diagnostics.length) c.diagnostics.textContent = output.diagnostics.map(d => d.name + ": " + (d.status === 106 ? "retained" : "unknown / unproven") + " " + locate(d.location)).join("\n");
-            state(c, "running", "実行中…");
+            if (c.mode === "check") {
+                c.result.textContent = "コンパイル成功（確認のみ・実行なし）";
+                state(c, "checked", "コンパイル成功"); return;
+            }
+            phase = "running"; state(c, phase, "実行中…");
             const wasm = output.wasm;
             const value = await isolated(root, "run-worker.mjs", { wasm }, [wasm.buffer], job);
-            if (active !== job) return;
-            if (job.signal.aborted) throw stopReason(job.signal.reason);
+            current(token);
             c.result.textContent = String(value);
             state(c, "done", "main の返り値");
-        } catch (e) {
-            if (active !== job) return;
-            const msg = String(e?.message ?? e);
-            if (msg === "cancelled") state(c, "cancelled", "停止しました");
-            else if (msg === "timeout") { state(c, "timeout", "時間制限で停止しました"); c.result.textContent = "timeout"; }
-            else { state(c, "error", "実行できませんでした"); c.result.textContent = msg; }
-        } finally {
-            if (active === job) { active = null; busy(null); }
+        } catch (e) { reportFailure(c, token, e, phase); }
+        finally { finish(token); }
+    }
+    async function edit(c) {
+        const token = begin(c); if (!token) return;
+        try {
+            state(c, "loading", "元のコードを確認中…");
+            const { metadata } = await metadataFor(c.code.dataset.natkRevision, token.job);
+            const { original } = await originalFor(c, metadata);
+            current(token);
+            c.editing = true; c.area.value = original; c.area.hidden = false;
+            c.pre.hidden = true; c.pre.classList.add("natk-original-hidden");
+            c.area.rows = Math.max(5, Math.min(22, original.split("\n").length + 1));
+            state(c, "edited", "編集モード（未実行）"); c.area.focus();
+        } catch (e) { reportFailure(c, token, e, "loading"); }
+        finally { finish(token); }
+    }
+    function reset(c) {
+        cancelLocal(c); clear(c);
+        c.editing = false; c.area.hidden = true; c.area.value = c.original || "";
+        // Usually the original highlighted block is untouched; restore it from
+        // the verified original if another DOM action changed its text.
+        if (c.original !== null && c.code.textContent !== c.original) {
+            c.code.textContent = c.original;
+            if (window.hljs) window.hljs.highlightBlock(c.code);
         }
+        c.pre.hidden = false; c.pre.classList.remove("natk-original-hidden");
+        state(c, "ready", c.mode === "run" ? "ブラウザ内で実行" : "ブラウザ内で診断を確認"); syncButtons();
     }
     const node = (tag, cls, text = "") => { const e = document.createElement(tag); e.className = cls; e.textContent = text; return e; };
     function attach() {
@@ -132,19 +196,28 @@
                 pre.after(node("div", "natk-run-unavailable", "ブラウザ実行対象外：" + (code.dataset.natkUnavailable || "実行用にパッケージされた完全な例ではありません")));
                 continue;
             }
+            const mode = code.dataset.natkMode || "run";
+            if (!["run", "check", "runtime-diagnostic"].includes(mode)) continue;
             const panel = node("div", "natk-run-panel"); panel.dataset.natkRunnerFor = code.dataset.natkRun;
+            const area = node("textarea", "natk-edit-source"); area.hidden = true; area.spellcheck = false; area.maxLength = 65536;
+            area.setAttribute("aria-label", "Natk のコードを編集"); area.setAttribute("autocapitalize", "off"); area.setAttribute("autocomplete", "off");
             const buttons = node("div", "natk-run-controls");
-            const run = node("button", "natk-run-button", "▶ 実行"); run.type = "button";
+            const run = node("button", mode === "run" ? "natk-run-button" : "natk-diagnostic-button", mode === "run" ? "▶ 実行" : "診断を確認"); run.type = "button";
             const stop = node("button", "natk-run-stop", "停止"); stop.type = "button"; stop.disabled = true;
-            const status = node("span", "natk-run-status", "ブラウザ内で実行"); status.setAttribute("role", "status");
+            const editButton = node("button", "natk-edit-button", "編集"); editButton.type = "button";
+            const resetButton = node("button", "natk-reset-button", "リセット"); resetButton.type = "button"; resetButton.disabled = true;
+            const status = node("span", "natk-run-status", mode === "run" ? "ブラウザ内で実行" : "ブラウザ内で診断を確認"); status.setAttribute("role", "status");
             const result = node("div", "natk-run-result"); result.setAttribute("aria-live", "polite");
             const diagnostics = node("div", "natk-run-diagnostics");
-            buttons.append(run, stop, status); panel.append(buttons, result, diagnostics); pre.after(panel);
-            const c = { panel, code, run, stop, status, result, diagnostics }; controls.push(c);
+            buttons.append(run, stop, editButton, resetButton, status); panel.append(area, buttons, result, diagnostics); pre.after(panel);
+            const c = { panel, pre, code, mode, area, run, stop, edit: editButton, reset: resetButton, status, result, diagnostics, editing: false, original: null }; controls.push(c);
             run.addEventListener("click", () => start(c));
-            stop.addEventListener("click", () => active?.abort("cancelled"));
+            stop.addEventListener("click", () => { if (active?.control === c) active.job.abort("cancelled"); });
+            editButton.addEventListener("click", () => edit(c));
+            resetButton.addEventListener("click", () => reset(c));
+            area.addEventListener("input", () => { cancelLocal(c); clear(c); state(c, "edited", "編集済み（未実行）"); });
         }
     }
     if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", attach, { once: true }); else attach();
-    window.addEventListener("pagehide", () => active?.abort("cancelled"));
+    window.addEventListener("pagehide", () => active?.job.abort("cancelled"));
 })();
