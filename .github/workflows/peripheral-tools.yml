@@ -196,6 +196,7 @@ jobs:
           PYTHONDONTWRITEBYTECODE=1 python3 tools/test_native_panic_syntax.py "$RUNNER_TEMP/browser-evidence/stage2-command.wasm"
           PYTHONDONTWRITEBYTECODE=1 python3 tools/test_native_panic_source.py "$RUNNER_TEMP/browser-evidence/stage2-command.wasm"
           PYTHONDONTWRITEBYTECODE=1 python3 tools/test_native_legacy_debug.py "$RUNNER_TEMP/browser-evidence/stage2-command.wasm" --runner "$RUNNER_TEMP/natk-core-target/release/examples/run"
+          node tools/test_native_local_lookup.mjs "$RUNNER_TEMP/browser-evidence/stage3.wasm"
           mkdir "$RUNNER_TEMP/private-member-constructor"
           PYTHONDONTWRITEBYTECODE=1 python3 tools/test_native_member_owner_product_constructor.py \
             "$RUNNER_TEMP/browser-evidence/stage2-command.wasm" "$RUNNER_TEMP/private-member-constructor"

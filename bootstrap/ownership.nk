@@ -208,10 +208,16 @@ pub fn find_local(s:&Input,b:&Block,start:u64,end:u64)->u64{
     let mut best:u64=missing();
     let mut depth:u64=0;
     while row<count{
-        if local_state(&b,row)!=0{
-            let a:u64=local_name_start(&b,row);
-            let z:u64=local_name_end(&b,row);
-            let d:u64=local_depth(&b,row);
+        // count=floor(initialized words/11), and b is read-only throughout
+        // this loop. row<count proves the entire row, including all four
+        // offsets, without overflow or touching a partial trailing record.
+        // Keep the same checked get/error sentinel via read; only the
+        // redundant per-field length query is removed.
+        let base:u64=row*11;
+        if read(&b,base)!=0{
+            let a:u64=read(&b,base+1);
+            let z:u64=read(&b,base+2);
+            let d:u64=read(&b,base+6);
             if same(&s,a,z,start,end)&&(best==missing()||d>depth){best=row;depth=d;}
         }
         row=row+1;
