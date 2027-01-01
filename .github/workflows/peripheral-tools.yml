@@ -194,6 +194,9 @@ jobs:
           mkdir "$RUNNER_TEMP/private-member-constructor"
           PYTHONDONTWRITEBYTECODE=1 python3 tools/test_native_member_owner_product_constructor.py \
             "$RUNNER_TEMP/browser-evidence/stage2-command.wasm" "$RUNNER_TEMP/private-member-constructor"
+          mkdir "$RUNNER_TEMP/private-generic-owner-product"
+          PYTHONDONTWRITEBYTECODE=1 python3 tools/test_native_member_generic_owner_product.py \
+            "$RUNNER_TEMP/browser-evidence/stage2-command.wasm" "$RUNNER_TEMP/private-generic-owner-product"
           mkdir -p target/playground-ci-dist
           python3 playground/package.py --compiler "$RUNNER_TEMP/browser-evidence/stage1.wasm" \
             --verified-evidence "$RUNNER_TEMP/browser-evidence" --dist "$RUNNER_TEMP/browser-dist" \
