@@ -8,6 +8,12 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[path = "typed_storage_area.rs"]
+mod typed_storage_area;
+use typed_storage_area::Area;
+#[cfg(test)]
+use typed_storage_area::{AreaEntry, AreaRefused, AreaTag};
+
 const MAX_FIELDS: usize = 16;
 const MAX_WORDS: usize = 16;
 // Bounds host bookkeeping independently of the caller word budget.
@@ -72,6 +78,7 @@ pub(super) enum StorageError {
     InvalidLayout,
     InvalidDomain,
     InvalidSlot,
+    InvalidArea,
     InvalidMember,
     WrongInstance,
     InvalidField,
@@ -141,6 +148,15 @@ pub(super) struct StorageReport {
     pub owner_takes: u64,
     pub reserved_words: usize,
     pub live_slots: usize,
+    // Area counters remain independent from the original single-slot ABI.
+    pub area_allocations: u64,
+    pub area_releases: u64,
+    pub area_reserve_refusals: u64,
+    pub area_appends: u64,
+    pub area_replacements: u64,
+    pub area_owner_writes: u64,
+    pub area_owner_takes: u64,
+    pub live_areas: usize,
 }
 struct Layout {
     size: usize,
@@ -180,6 +196,7 @@ pub(super) struct TypedStorage<R> {
     // stored in the entry and rotated in place, without table allocation.
     // A lookup is linear in live slots; no constant-time claim.
     slots: HashMap<u64, Slot<R>>,
+    areas: HashMap<u64, Area<R>>,
     report: StorageReport,
 }
 
@@ -196,6 +213,7 @@ impl<R: TypedOwner> TypedStorage<R> {
             layouts: HashMap::new(),
             domains: HashMap::new(),
             slots: HashMap::new(),
+            areas: HashMap::new(),
             report: StorageReport::default(),
         })
     }
@@ -305,7 +323,8 @@ impl<R: TypedOwner> TypedStorage<R> {
             .domains
             .get(&domain)
             .ok_or(StorageError::InvalidDomain)?;
-        if d.reserved != 0 || self.slots.values().any(|slot| slot.domain == domain) {
+        if d.reserved != 0 || self.slots.values().any(|slot| slot.domain == domain)
+            || self.areas.values().any(|area| area.domain == domain) {
             return Ok(false);
         }
         self.domains.remove(&domain);
@@ -314,7 +333,7 @@ impl<R: TypedOwner> TypedStorage<R> {
     // Explicit exit proof. Dropping the host object on an error path is
     // cleanup, not successful guest owner settlement or proof of closure.
     pub(super) fn ensure_drained(&self) -> Result<(), StorageError> {
-        if !self.domains.is_empty() || !self.slots.is_empty() || self.report.reserved_words != 0 {
+        if !self.domains.is_empty() || !self.slots.is_empty() || !self.areas.is_empty() || self.report.reserved_words != 0 {
             return Err(StorageError::LiveFields);
         }
         Ok(())

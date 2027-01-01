@@ -841,3 +841,276 @@ fn fresh_domain_close_is_closed_independently_of_other_live_slots() {
     assert!(s.close_domain(other).unwrap());
     assert!(s.ensure_drained().is_ok());
 }
+
+fn area_occupied(d: &mut Driver, v: u64) -> AreaEntry<ParkedOp> {
+    AreaEntry::Occupied(vec![words(v, v + 1), FieldValue::Owner(park(d, v))])
+}
+fn settle_area_entry(d: &mut Driver, entry: AreaEntry<ParkedOp>, v: u64) {
+    let AreaEntry::Occupied(fields) = entry else {
+        panic!("expected an actual occupied entry");
+    };
+    let mut fields = fields.into_iter();
+    take_words(fields.next().unwrap(), &[v, v + 1]);
+    settle(d, take_owner(fields.next().unwrap()), v);
+    assert!(fields.next().is_none());
+}
+
+#[test]
+fn typed_area_prefix_and_atomic_replace_keep_actual_owners() {
+    // The real host fixture needs four simultaneously live workers
+    // (three occupied entries and the refused incoming fourth). The
+    // default Driver deliberately admits only two.
+    let mut d = Driver::with_capacity(4).unwrap();
+    let mut s = TypedStorage::new(15).unwrap();
+    let l = layout(&mut s);
+    let m = s.open_domain(15).unwrap();
+    let a0 = s.reserve_area(m, l, 3).unwrap().unwrap();
+    let stable = s.area_key(a0).unwrap();
+    let words_ptr = s.area(a0).unwrap().words.as_ptr();
+    let owners_ptr = s.area(a0).unwrap().owners.as_ptr();
+    assert_eq!(s.area(a0).unwrap().words.capacity(), 15);
+    assert_eq!(s.report().reserved_words, 15);
+    assert_eq!(s.area_prefix(a0), Ok(0));
+    assert_eq!(s.area_capacity(a0), Ok(3));
+    assert_eq!(s.area_tag(a0, 0), Err(StorageError::Uninitialized));
+    assert!(!s.close_domain(m).unwrap());
+    let a1 = s.append_area(a0, area_occupied(&mut d, 11)).unwrap();
+    assert_eq!(s.area_prefix(a0), Err(StorageError::InvalidArea));
+    let a2 = s.append_area(a1, area_occupied(&mut d, 22)).unwrap();
+    let mut a = s.append_area(a2, area_occupied(&mut d, 33)).unwrap();
+    assert_eq!(s.area_prefix(a), Ok(3));
+    assert_eq!(s.area_tag(a, 1), Ok(AreaTag::Occupied));
+    let refused = s.append_area(a, area_occupied(&mut d, 44)).unwrap_err();
+    assert_eq!(refused.error, StorageError::Capacity);
+    assert_eq!(s.area_prefix(a), Ok(3));
+    assert_eq!(s.area_tag(a, 1), Ok(AreaTag::Occupied));
+    assert_eq!(s.release_area(m, a), Err(StorageError::LiveFields));
+    let (next, b) = s.replace_area(a, 1, AreaEntry::Vacant(0)).unwrap();
+    a = next;
+    settle_area_entry(&mut d, b, 22);
+    assert_eq!(s.area_tag(a, 1), Ok(AreaTag::Vacant(0)));
+    let (next, old) = s.replace_area(a, 1, refused.value).unwrap();
+    a = next;
+    assert!(matches!(old, AreaEntry::Vacant(0)));
+    assert_eq!(s.area_prefix(a), Ok(3));
+    assert_eq!(s.area_key(a).unwrap(), stable);
+    assert_eq!(s.area(a).unwrap().words.as_ptr(), words_ptr);
+    assert_eq!(s.area(a).unwrap().owners.as_ptr(), owners_ptr);
+    for (index, v) in [(0, 11), (1, 44), (2, 33)] {
+        let (next, entry) = s.replace_area(a, index, AreaEntry::Vacant(0)).unwrap();
+        a = next;
+        settle_area_entry(&mut d, entry, v);
+        assert_eq!(s.area_key(a).unwrap(), stable);
+        assert_eq!(s.area(a).unwrap().words.as_ptr(), words_ptr);
+        assert_eq!(s.area(a).unwrap().owners.as_ptr(), owners_ptr);
+    }
+    s.release_area(m, a).unwrap();
+    assert!(s.close_domain(m).unwrap());
+    s.ensure_drained().unwrap();
+    let r = s.report();
+    assert_eq!(
+        (
+            r.area_allocations,
+            r.area_releases,
+            r.area_appends,
+            r.area_replacements,
+            r.area_owner_writes,
+            r.area_owner_takes,
+            r.reserved_words,
+            r.live_areas
+        ),
+        (1, 1, 3, 5, 4, 4, 0, 0)
+    );
+    assert_eq!(
+        (
+            d.report().workers_started,
+            d.report().resumes,
+            d.report().settled
+        ),
+        (4, 4, 4)
+    );
+}
+
+#[test]
+fn typed_area_budget_zero_foreign_and_overflow() {
+    let mut s: TypedStorage<ParkedOp> = TypedStorage::new(8).unwrap();
+    let l = layout(&mut s);
+    let m = s.open_domain(8).unwrap();
+    assert!(s.reserve_area(m, l, usize::MAX).unwrap().is_none());
+    assert_eq!(s.report().reserved_words, 0);
+    let zero = s.reserve_area(m, l, 0).unwrap().unwrap();
+    assert_eq!(s.area_prefix(zero), Ok(0));
+    assert_eq!(s.area_capacity(zero), Ok(0));
+    assert!(!s.close_domain(m).unwrap());
+    assert_eq!(s.ensure_drained(), Err(StorageError::LiveFields));
+    assert!(matches!(
+        s.append_area(zero, AreaEntry::Vacant(9)),
+        Err(AreaRefused {
+            error: StorageError::Capacity,
+            value: AreaEntry::Vacant(9)
+        })
+    ));
+    let mut foreign: TypedStorage<ParkedOp> = TypedStorage::new(8).unwrap();
+    let fl = layout(&mut foreign);
+    let fm = foreign.open_domain(8).unwrap();
+    let fzero = foreign.reserve_area(fm, fl, 0).unwrap().unwrap();
+    assert_eq!(fzero.token, zero.token);
+    assert_ne!(fzero.instance, zero.instance);
+    assert_eq!(foreign.area_prefix(zero), Err(StorageError::WrongInstance));
+    assert_eq!(
+        foreign.release_area(fm, zero),
+        Err(StorageError::WrongInstance)
+    );
+    foreign.release_area(fm, fzero).unwrap();
+    assert!(foreign.close_domain(fm).unwrap());
+    foreign.ensure_drained().unwrap();
+    let other = s.open_domain(0).unwrap();
+    assert_eq!(s.release_area(other, zero), Err(StorageError::WrongDomain));
+    s.release_area(m, zero).unwrap();
+    assert!(s.close_domain(other).unwrap());
+    let slot = s.reserve(m, l).unwrap().unwrap();
+    let a = s.reserve_area(m, l, 1).unwrap().unwrap();
+    assert_eq!(s.report().reserved_words, 8);
+    assert!(s.reserve_area(m, l, 1).unwrap().is_none());
+    assert!(s.reserve(m, l).unwrap().is_none());
+    s.release_empty(m, slot).unwrap();
+    assert_eq!(s.report().reserved_words, 5);
+    s.release_area(m, a).unwrap();
+    assert!(s.close_domain(m).unwrap());
+    s.ensure_drained().unwrap();
+    assert_eq!(
+        (
+            s.report().area_allocations,
+            s.report().area_releases,
+            s.report().area_reserve_refusals,
+            s.report().live_areas
+        ),
+        (2, 2, 2, 0)
+    );
+}
+
+#[test]
+fn typed_area_invalid_value_and_token_failure_are_atomic() {
+    let mut d = Driver::new();
+    let mut s = TypedStorage::new(8).unwrap();
+    let l = layout(&mut s);
+    let m = s.open_domain(8).unwrap();
+    let old = s.reserve_area(m, l, 1).unwrap().unwrap();
+    let a = s.append_area(old, area_occupied(&mut d, 11)).unwrap();
+    let initial_words = s.area(a).unwrap().words.clone();
+    let wrong = AreaEntry::Occupied(vec![
+        FieldValue::Words(CopyWords::from_slice(&[22]).unwrap()),
+        FieldValue::Owner(park(&mut d, 22)),
+    ]);
+    let rejected = s.replace_area(a, 0, wrong).unwrap_err();
+    assert_eq!(rejected.error, StorageError::WrongWidth);
+    let AreaEntry::Occupied(fields) = rejected.value else {
+        panic!("occupied expected");
+    };
+    let mut fields = fields.into_iter();
+    take_words(fields.next().unwrap(), &[22]);
+    settle(&mut d, take_owner(fields.next().unwrap()), 22);
+    let rejected = s.replace_area(a, 1, area_occupied(&mut d, 33)).unwrap_err();
+    assert_eq!(rejected.error, StorageError::InvalidField);
+    settle_area_entry(&mut d, rejected.value, 33);
+    let rejected = s
+        .replace_area(old, 0, area_occupied(&mut d, 44))
+        .unwrap_err();
+    assert_eq!(rejected.error, StorageError::InvalidArea);
+    settle_area_entry(&mut d, rejected.value, 44);
+    let next_id = s.next_id;
+    let report = s.report();
+    s.next_id = u64::MAX;
+    let rejected = s.replace_area(a, 0, area_occupied(&mut d, 55)).unwrap_err();
+    assert_eq!(rejected.error, StorageError::HandleExhausted);
+    settle_area_entry(&mut d, rejected.value, 55);
+    assert_eq!(s.next_id, u64::MAX);
+    assert_eq!(s.report(), report);
+    s.next_id = next_id;
+    assert_eq!(s.area(a).unwrap().words, initial_words);
+    assert_eq!(s.area_prefix(a), Ok(1));
+    assert_eq!(s.area_tag(a, 0), Ok(AreaTag::Occupied));
+    let (a, entry) = s.replace_area(a, 0, AreaEntry::Vacant(0)).unwrap();
+    settle_area_entry(&mut d, entry, 11);
+    s.release_area(m, a).unwrap();
+    let wrong_role = s
+        .register_layout(
+            1,
+            1,
+            &[FieldLayout {
+                offset: 0,
+                width: 1,
+                alignment: 1,
+                kind: FieldKind::Owner(2),
+            }],
+        )
+        .unwrap();
+    let a = s.reserve_area(m, wrong_role, 1).unwrap().unwrap();
+    let rejected = s
+        .append_area(
+            a,
+            AreaEntry::Occupied(vec![FieldValue::Owner(park(&mut d, 66))]),
+        )
+        .unwrap_err();
+    assert_eq!(rejected.error, StorageError::WrongOwnerRole);
+    let AreaEntry::Occupied(mut fields) = rejected.value else {
+        panic!("occupied expected");
+    };
+    settle(&mut d, take_owner(fields.pop().unwrap()), 66);
+    assert_eq!(s.area_prefix(a), Ok(0));
+    s.release_area(m, a).unwrap();
+    assert!(s.close_domain(m).unwrap());
+    s.ensure_drained().unwrap();
+    assert_eq!(
+        (
+            d.report().workers_started,
+            d.report().resumes,
+            d.report().settled
+        ),
+        (6, 6, 6)
+    );
+}
+
+#[test]
+fn typed_area_metadata_is_bounded_and_invalid_identity_never_reserves() {
+    let mut s: TypedStorage<ParkedOp> = TypedStorage::new(0).unwrap();
+    let l = layout(&mut s);
+    let m = s.open_domain(0).unwrap();
+    assert_eq!(
+        s.reserve_area(DomainId(u64::MAX), l, 0),
+        Err(StorageError::InvalidDomain)
+    );
+    assert_eq!(
+        s.reserve_area(m, LayoutId(u64::MAX), 0),
+        Err(StorageError::InvalidLayout)
+    );
+    assert_eq!(s.report().area_allocations, 0);
+    let mut areas = Vec::new();
+    for _ in 0..256 {
+        areas.push(s.reserve_area(m, l, 0).unwrap().unwrap());
+    }
+    assert!(s.reserve_area(m, l, 0).unwrap().is_none());
+    assert_eq!(
+        (
+            s.report().reserved_words,
+            s.report().live_areas,
+            s.report().area_reserve_refusals
+        ),
+        (0, 256, 1)
+    );
+    assert!(!s.close_domain(m).unwrap());
+    for a in areas {
+        assert_eq!(s.area_prefix(a), Ok(0));
+        s.release_area(m, a).unwrap();
+    }
+    assert!(s.close_domain(m).unwrap());
+    s.ensure_drained().unwrap();
+    assert_eq!(
+        (
+            s.report().area_allocations,
+            s.report().area_releases,
+            s.report().live_areas
+        ),
+        (256, 256, 0)
+    );
+}
