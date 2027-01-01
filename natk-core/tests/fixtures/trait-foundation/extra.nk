@@ -1,0 +1,4 @@
+trait Value { fn value(x: Self) -> u64; }
+#[copy] struct Counter { count: u64 }
+impl Value for Counter { fn value(x: Self)->u64 { return x.count; } fn unexpected(x: Self)->u64 { return x.count; } }
+fn main() -> u64 { return 42; }

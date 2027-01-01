@@ -1,0 +1,3 @@
+trait Value { fn value(x: Self) -> u64; }
+#[copy] struct Counter { count: u64 }
+fn main() -> u64 { let c=Counter{count:42}; return Counter::value(c); }
