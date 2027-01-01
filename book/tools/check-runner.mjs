@@ -100,6 +100,13 @@ try {
     await navigate('values.html');assert.equal(await ev('document.querySelectorAll(".natk-run-button").length'),3);assert.equal(await ev('document.querySelectorAll(".natk-diagnostic-button").length'),0);assert.equal(await ev('document.querySelectorAll(".natk-run-unavailable").length'),0);
     await verifyDiagnostic('negative-type','301');await change('negative-type','fn main()->u64{return 73;}');await act('negative-type','.natk-run-button');await waitState('negative-type','done');assert.equal(await result('negative-type'),'73');await act('negative-type','.natk-reset-button');await waitState('negative-type','ready');assert.equal(await result('negative-type'),'');await verifyDiagnostic('negative-type','301');
     await verifyDiagnostic('negative-overflow','overflow');await change('negative-overflow','fn main()->u64{return 73;}');await act('negative-overflow','.natk-run-button');await waitState('negative-overflow','done');assert.equal(await result('negative-overflow'),'73');await act('negative-overflow','.natk-reset-button');await verifyDiagnostic('negative-overflow','overflow');
+    await navigate('data-types.html');
+    assert.equal(await ev('document.querySelectorAll(".natk-run-button").length'),5);
+    assert(await ev('(()=>{const p=document.querySelector("[data-natk-runner-for=trait-concrete]");const t=[...p.querySelectorAll(".natk-edit-layer .hljs-keyword")].map(x=>x.textContent);return ["trait","impl","for"].every(x=>t.includes(x));})()'),'trait syntax highlighting missing');
+    await act('trait-concrete','.natk-run-button');await waitState('trait-concrete','done');assert.equal(await result('trait-concrete'),'42');
+    await verifyDiagnostic('trait-missing','117');await verifyDiagnostic('trait-ambiguous','152');
+    const traitOriginal=await ev('document.querySelector("[data-natk-runner-for=trait-concrete] textarea").value');
+    await change('trait-missing',traitOriginal);await act('trait-missing','.natk-run-button');await waitState('trait-missing','done');assert.equal(await result('trait-missing'),'42');await act('trait-missing','.natk-reset-button');await verifyDiagnostic('trait-missing','117');
     await navigate('modules.html');
     await change('module','use tutorial::math::square; fn main()->u64{return square(18446744073709551615);}');await act('module','.natk-run-button');await waitState('module','diagnostic');
     assert.match(await result('module'),/overflow.*site 1.*callback/);assert.match(await result('module'),/tutorial::math:2:12 \(byte 42\) → tutorial::math:2:17 \(byte 47\)/);assert.match(await result('module'),/n \* n/);

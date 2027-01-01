@@ -17,3 +17,5 @@ region-owner-transfer	check	119	book/examples/region-owner-transfer.nk	alloc::ty
 region-owner-transfer-moved	check	122	book/examples/region-owner-transfer-moved.nk	alloc::typed	library/alloc/typed.nk
 region-owner-dispose	check	119	book/examples/region-owner-dispose.nk	alloc::typed	library/alloc/typed.nk
 region-owner-dispose-moved	check	122	book/examples/region-owner-dispose-moved.nk	alloc::typed	library/alloc/typed.nk
+trait-missing	check	117	book/examples/trait-missing.nk
+trait-ambiguous	check	152	book/examples/trait-ambiguous.nk

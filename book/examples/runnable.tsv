@@ -15,3 +15,4 @@ owner_explicit	84	book/examples/owner-explicit.nk
 exercise_sum	36	book/examples/solution-sum.nk
 module	36	book/examples/module-main.nk	tutorial::math	book/examples/module-math.nk
 ready	42	examples/codes/async-ready.nk
+trait-concrete	42	book/examples/trait-concrete.nk

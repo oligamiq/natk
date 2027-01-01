@@ -1,0 +1,16 @@
+trait Value {
+    fn value(x: Self) -> u64;
+}
+
+struct Counter { count: u64 }
+
+impl Value for Counter {
+    fn value(x: Self) -> u64 {
+        return x.count;
+    }
+}
+
+fn main() -> u64 {
+    let c = Counter { count: 42 };
+    return Counter::value(c);
+}

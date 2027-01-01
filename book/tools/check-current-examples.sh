@@ -91,4 +91,6 @@ test ! -e "$tmp/region-owner-dispose.wasm"
 reject region-owner-dispose-moved 'ordinary existential owner disposition not established' check book/examples/region-owner-dispose-moved.nk
 reject region-owner-dispose-moved-build 'ordinary existential owner disposition not established' build book/examples/region-owner-dispose-moved.nk -o "$tmp/region-owner-dispose-moved.wasm"
 test ! -e "$tmp/region-owner-dispose-moved.wasm"
+reject trait-missing 'missing trait method' check book/examples/trait-missing.nk
+reject trait-ambiguous 'ambiguous associated member' check book/examples/trait-ambiguous.nk
 printf 'Current tutorial verification: %s cases passed; 0 failed\n' "$passed"

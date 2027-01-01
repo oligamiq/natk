@@ -14,7 +14,7 @@
             aliases: ["natk"],
             keywords: {
                 $pattern: /[A-Za-z_\u0080-\uFFFF][A-Za-z0-9_\u0080-\uFFFF]*/,
-                keyword: "extern resource use as pub enum struct impl match async await fn let mut while if else return break continue frozen",
+                keyword: "extern resource use as pub enum struct trait impl for match async await fn let mut while if else return break continue frozen",
                 literal: "true false",
                 type: "u64 bool str16 Self"
             },
