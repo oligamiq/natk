@@ -1,0 +1,34 @@
+trait ReadValue {
+    type Item;
+    fn value(x: Self) -> Self::Item;
+}
+
+struct Counter { count: u64 }
+struct Switch { enabled: bool }
+
+impl ReadValue for Counter {
+    type Item = u64;
+    fn value(x: Self) -> u64 {
+        return x.count;
+    }
+}
+
+impl ReadValue for Switch {
+    type Item = bool;
+    fn value(x: Self) -> bool {
+        return x.enabled;
+    }
+}
+
+fn read<T: ReadValue>(x: T) -> T::Item {
+    return T::value(x);
+}
+
+fn main() -> u64 {
+    let c = Counter { count: 42 };
+    let s = Switch { enabled: true };
+    if read<Switch>(s) {
+        return read<Counter>(c);
+    }
+    return 0;
+}

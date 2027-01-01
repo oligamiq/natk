@@ -99,4 +99,23 @@ natk run book/examples/trait-where.nk
 
 現在は通常の同期関数の型引数ごとに一つの明示境界を指定できる。異なる型引数の境界は `where T: Value, U: Other` のようにコンマで列挙する（末尾のコンマは付けない）。同じ型引数への重複指定や未宣言の型引数は拒否される。任意の複合境界、ジェネリック型定義や関連関数への境界、トレイトオブジェクトなどはここで扱わない。
 
+## 5.6 関連型
+
+前節の `Value` は必ず `u64` を返した。実装する型によって結果の型も変えたい場合は、トレイトで関連型を宣言する。
+
+```nk
+{{#include ../examples/trait-associated.nk}}
+```
+
+```sh
+natk run book/examples/trait-associated.nk
+# 42
+```
+
+`type Item;` は各実装が決める型の名前である。`Self::Item` はその実装の `Item` を指す。`Counter` では `u64`、`Switch` では `bool` と定義しているため、それぞれの `value` の戻り値も異なる。
+
+`read<T: ReadValue>` の戻り値 `T::Item` は、具体型 `T` に対する `ReadValue` の実装から決まる。同じ `read` 関数でも、`read<Switch>(s)` は `bool`、`read<Counter>(c)` は `u64` を返す。これはコンパイル時の特殊化であり、実行時に型を調べて変換しているのではない。`Counter` の `type Item = u64;` を `type Item = bool;` に変更すると、`value` の宣言と実装が一致しなくなり拒否される。
+
+現在の Native の対応は通常の同期ジェネリック関数のシグネチャと有限の関連型契約に限る。詳しい対応範囲は[付録C](status.md#トレイト追補)を参照する。
+
 **演習 5：** `span.end` を13に更新したときの結果、`checked(false)` の場合の結果を予想して試そう。

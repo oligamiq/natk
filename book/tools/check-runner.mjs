@@ -101,7 +101,7 @@ try {
     await verifyDiagnostic('negative-type','301');await change('negative-type','fn main()->u64{return 73;}');await act('negative-type','.natk-run-button');await waitState('negative-type','done');assert.equal(await result('negative-type'),'73');await act('negative-type','.natk-reset-button');await waitState('negative-type','ready');assert.equal(await result('negative-type'),'');await verifyDiagnostic('negative-type','301');
     await verifyDiagnostic('negative-overflow','overflow');await change('negative-overflow','fn main()->u64{return 73;}');await act('negative-overflow','.natk-run-button');await waitState('negative-overflow','done');assert.equal(await result('negative-overflow'),'73');await act('negative-overflow','.natk-reset-button');await verifyDiagnostic('negative-overflow','overflow');
     await navigate('data-types.html');
-    assert.equal(await ev('document.querySelectorAll(".natk-run-button").length'),8);
+    assert.equal(await ev('document.querySelectorAll(".natk-run-button").length'),9);
     assert(await ev('(()=>{const p=document.querySelector("[data-natk-runner-for=trait-concrete]");const t=[...p.querySelectorAll(".natk-edit-layer .hljs-keyword")].map(x=>x.textContent);return ["trait","impl","for"].every(x=>t.includes(x));})()'),'trait syntax highlighting missing');
     await act('trait-concrete','.natk-run-button');await waitState('trait-concrete','done');assert.equal(await result('trait-concrete'),'42');
     await verifyDiagnostic('trait-missing','117');await verifyDiagnostic('trait-ambiguous','152');
@@ -113,6 +113,16 @@ try {
     await change('trait-where','fn where(x:u64)->u64{return x;}fn main()->u64{return where(42);}');
     assert(await ev('(()=>{const p=document.querySelector("[data-natk-runner-for=trait-where]");return ![...p.querySelectorAll(".natk-edit-layer .hljs-keyword")].some(x=>x.textContent==="where");})()'),'ordinary identifier where incorrectly highlighted');
     await act('trait-where','.natk-run-button');await waitState('trait-where','done');assert.equal(await result('trait-where'),'42');await act('trait-where','.natk-reset-button');await act('trait-where','.natk-run-button');await waitState('trait-where','done');assert.equal(await result('trait-where'),'42');
+    const assocOriginal=await ev('document.querySelector("[data-natk-runner-for=trait-associated] textarea").value');
+    assert(await ev('(()=>{const p=document.querySelector("[data-natk-runner-for=trait-associated]");return [...p.querySelectorAll(".natk-edit-layer .hljs-keyword")].filter(x=>x.textContent==="type").length===3;})()'),'associated type declaration/definition highlighting missing');
+    await act('trait-associated','.natk-run-button');await waitState('trait-associated','done');assert.equal(await result('trait-associated'),'42');
+    const wrongAssoc=assocOriginal.replace('type Item = u64;','type Item = bool;');assert.notEqual(wrongAssoc,assocOriginal);
+    await change('trait-associated',wrongAssoc);await act('trait-associated','.natk-run-button');await waitState('trait-associated','diagnostic');assert.match(await result('trait-associated'),/code=117/);
+    await change('trait-associated','fn type(x:u64)->u64{return x;}fn main()->u64{return type(42);}');
+    assert(await ev('(()=>{const p=document.querySelector("[data-natk-runner-for=trait-associated]");return ![...p.querySelectorAll(".natk-edit-layer .hljs-keyword")].some(x=>x.textContent==="type");})()'),'ordinary identifier type incorrectly highlighted');
+    await act('trait-associated','.natk-run-button');await waitState('trait-associated','done');assert.equal(await result('trait-associated'),'42');
+    await act('trait-associated','.natk-reset-button');assert.equal(await ev('document.querySelector("[data-natk-runner-for=trait-associated] textarea").value'),assocOriginal);
+    await act('trait-associated','.natk-run-button');await waitState('trait-associated','done');assert.equal(await result('trait-associated'),'42');
     await navigate('modules.html');
     await change('module','use tutorial::math::square; fn main()->u64{return square(18446744073709551615);}');await act('module','.natk-run-button');await waitState('module','diagnostic');
     assert.match(await result('module'),/overflow.*site 1.*callback/);assert.match(await result('module'),/tutorial::math:2:12 \(byte 42\) → tutorial::math:2:17 \(byte 47\)/);assert.match(await result('module'),/n \* n/);

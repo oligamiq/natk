@@ -27,6 +27,9 @@ fn calc<'a>(x: Counter @ id<'a>, first: bool) -> u64 {
 }
 struct exists<'a> { size: u64 }
 fn same<'a>(x: exists<'a>) -> exists<'a> { return x; }
+trait Fixture { type Item; }
+impl Fixture for Counter { type Item = u64; }
+fn type(x: u64) -> u64 { return x; }
 """
 
 PROBE = r"""
@@ -133,8 +136,9 @@ def main():
         assert started["plain"]["tokens"] == [], "plain text unexpectedly highlighted"
         fixture = started["fixture"]
         assert fixture["text"] == SOURCE, "highlighting changed literal source"
-        assert fixture["tokens"].count(["hljs-keyword", "fn"]) == 2, "identifier or comment colored as keyword"
+        assert fixture["tokens"].count(["hljs-keyword", "fn"]) == 3, "identifier or comment colored as keyword"
         assert not token(fixture, "keyword", "exists"), "ordinary identifier or nominal type incorrectly reserved"
+        assert fixture["tokens"].count(["hljs-keyword", "type"]) == 2, "contextual associated type not highlighted or ordinary identifier incorrectly reserved"
         expected = (
             ("comment", "// fn not a keyword"),
             ("comment", "/* @id<'a> */"),

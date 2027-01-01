@@ -31,6 +31,13 @@
                     begin: /(?<![A-Za-z0-9_\u0080-\uFFFF])where(?=\s+[A-Za-z_\u0080-\uFFFF][A-Za-z0-9_\u0080-\uFFFF]*\s*:\s*[A-Za-z_\u0080-\uFFFF])/,
                     relevance: 0
                 },
+                // `type` is contextual in associated member declarations and
+                // definitions, not an identifier reserved for ordinary code.
+                {
+                    className: "keyword",
+                    begin: /(?<![A-Za-z0-9_\u0080-\uFFFF])type(?=\s+[A-Za-z_\u0080-\uFFFF][A-Za-z0-9_\u0080-\uFFFF]*\s*(?:;|=))/,
+                    relevance: 0
+                },
                 // `exists` is contextual: only an explicit result binder, not
                 // a reserved keyword or an ordinary nominal type name.
                 {
