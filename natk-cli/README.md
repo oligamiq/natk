@@ -60,6 +60,50 @@ release output is the source path with a `.wasm` extension; debug uses
 `-o/--output`. Existing files are not overwritten. Build mode never starts a
 runtime or authorizes guest I/O. Use `natk build --help` for supported options.
 
+## Build the compiler itself
+
+The compiler's build composition is independent of an application's
+`natk build --profile release|debug` and `--target`. Supply an explicit
+trusted Natk Git checkout, exact source commit, and an existing verified
+full compiler command packaged for WASI Preview 2:
+
+```sh
+natk compiler build \
+  --source-tree /path/to/natk \
+  --source-revision <40-digit-commit> \
+  --compiler-command /path/to/verified-full-command.wasm \
+  --compiler-command-sha256 <64-digit-sha256> \
+  --compiler-profile browser --feature wasi-p3 \
+  -o natk-compiler-p3.wasm --manifest natk-compiler-p3.json
+```
+
+`full` is the default compiler composition, with Core and all three WASI
+output targets. `browser` contains Core only; enable individual WASI lowering
+targets with repeatable `--feature wasi-p1`, `--feature wasi-p2`, or
+`--feature wasi-p3`. Disable features with repeatable `--no-feature`.
+Core is mandatory. Unknown or contradictory features fail, and a requested
+output target omitted from the built compiler produces unsupported-target
+status 108 without publishing application Wasm.
+
+The command builds the raw memoryless native compiler Wasm, not a Rust CLI
+executable, and is distinct from the compiled program's own release/debug
+profile. The trusted source checkout must contain the committed compiler-build
+helpers; their exact tracked bytes are checked before a private temporary
+copy is executed. Git, Python 3, Wasmtime, and wasm-tools are required. The
+compiler command is hash-checked and the pinned source is read directly from
+Git blobs, without creating another checkout or trusting uncommitted source.
+The checked-out build helper files must match their committed bytes
+(including line endings). No compiler or source tree is downloaded or inferred.
+
+Outputs are explicit new paths in the same existing directory and are not
+overwritten. Structural Wasm validation and exact compiler backing ABI checks
+precede publication. The manifest records measured artifact and input hashes;
+runtime acceptance and self-host fixed-point testing are separate verification
+steps. The present compiler build composition uses a bounded, reviewed stage-0
+source overlay; general conditional-compilation syntax in Natk source is not
+introduced. See [compiler build composition](../docs/superpowers/specs/2027-01-02-compiler-build-composition.md)
+for the exact measured full and restricted artifacts and verification procedure.
+
 ## Check and verify
 
 ```sh

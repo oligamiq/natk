@@ -1,3 +1,4 @@
+mod compiler_build;
 mod format;
 mod project;
 
@@ -28,6 +29,7 @@ Usage: natk <command> [options]
 Commands:
   run       Compile and execute a standalone Natk source file
   build     Compile a standalone Natk source file to Wasm
+  compiler  Build the compiler itself from a pinned source revision
   check     Check source and compiler diagnostics without output
   verify    Validate the final artifact and show optimization proofs
   expand    Inspect the linked AST or final Wasm text
@@ -1004,7 +1006,10 @@ fn main() {
         Some("init") => Some(Mode::Init),
         _ => None,
     };
-    let result = if let Some(mode) = mode {
+    let compiler_command = command.as_deref().and_then(|s| s.to_str()) == Some("compiler");
+    let result = if compiler_command {
+        compiler_build::run(args)
+    } else if let Some(mode) = mode {
         let mut args = args.peekable();
         if args
             .peek()
@@ -1045,6 +1050,19 @@ fn main() {
                 None => {
                     println!("{TOP_HELP}");
                     Ok(0)
+                }
+                Some(arg) if arg == "compiler" => {
+                    match args.next().as_deref().and_then(|s| s.to_str()) {
+                        None => {
+                            println!("{}", compiler_build::HELP);
+                            Ok(0)
+                        }
+                        Some("build") if args.next().is_none() => {
+                            println!("{}", compiler_build::HELP);
+                            Ok(0)
+                        }
+                        _ => Err(usage("unknown compiler help topic")),
+                    }
                 }
                 Some(arg) if arg == "run" && args.next().is_none() => {
                     println!("{RUN_HELP}");
@@ -1096,7 +1114,10 @@ fn main() {
         Err((code, message, show_usage)) => {
             eprintln!("{message}");
             if show_usage {
-                if let Some(mode) = mode {
+                if compiler_command {
+                    eprintln!("Usage: natk compiler build [options]");
+                    eprintln!("For more information, try 'natk compiler build --help'.");
+                } else if let Some(mode) = mode {
                     let argument = match mode {
                         Mode::New => "<directory>",
                         Mode::Init => "[directory]",

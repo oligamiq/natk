@@ -16,7 +16,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from bundle_compiler_features import compose_revision
+from bundle_compiler_features import ROOT, compose_revision
 from compiler_features import Composition, FeatureError, PROFILES, resolve
 from package_native_compiler_p2 import check_core
 
@@ -42,7 +42,7 @@ def _new_path(path: Path) -> Path:
 
 def build(*, command: Path, expected_sha256: str, revision: str,
           selected: Composition, output: Path, manifest: Path,
-          timeout: int = 300) -> dict:
+          timeout: int = 300, source_tree: Path = ROOT) -> dict:
     if len(expected_sha256)!=64 or any(c not in "0123456789abcdef" for c in expected_sha256):
         raise FeatureError("compiler command SHA256 must be 64 lowercase hex digits")
     if not 1 <= timeout <= 3600:
@@ -53,7 +53,7 @@ def build(*, command: Path, expected_sha256: str, revision: str,
     trusted = command.read_bytes()
     if _sha(trusted)!=expected_sha256:
         raise FeatureError("compiler command SHA256 mismatch")
-    source, source_manifest = compose_revision(revision,selected)
+    source, source_manifest = compose_revision(revision,selected,root=source_tree)
     with tempfile.TemporaryDirectory(prefix=".natk-compiler-variant.",dir=output.parent) as temporary:
         work = Path(temporary)
         local_command = work/"compiler-command.wasm"
@@ -111,6 +111,7 @@ def main() -> None:
     parser.add_argument("--compiler-command",type=Path,required=True)
     parser.add_argument("--compiler-command-sha256",required=True)
     parser.add_argument("--source-revision",required=True,help="exact Git commit; no checkout")
+    parser.add_argument("--source-tree",type=Path,default=ROOT,help="explicit checkout root (default: helper repository)")
     parser.add_argument("--compiler-profile",choices=tuple(PROFILES),default="full")
     parser.add_argument("--feature",action="append",default=[])
     parser.add_argument("--no-feature",action="append",default=[])
@@ -122,7 +123,7 @@ def main() -> None:
         selected = resolve(args.compiler_profile,enable=args.feature,disable=args.no_feature)
         result = build(command=args.compiler_command,expected_sha256=args.compiler_command_sha256,
                        revision=args.source_revision,selected=selected,output=args.output,
-                       manifest=args.manifest,timeout=args.timeout)
+                       manifest=args.manifest,timeout=args.timeout,source_tree=args.source_tree)
     except (FeatureError,OSError,subprocess.TimeoutExpired,UnicodeError) as exc:
         parser.error(str(exc))
     print(f"built compiler {result['artifact_bytes']} bytes, sha256={result['artifact_sha256']}")

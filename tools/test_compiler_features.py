@@ -141,7 +141,9 @@ fn f()->u64 { /* #[cfg(feature = "wasi-p1")] */ return 2; }
                         symbol = (target[-2:]+"_file_verify").encode()
                         self.assertEqual(symbol in source,target in enabled)
     def test_pinned_commit_source_matches_reviewed_manifest(self):
-        revision = "89ea1c0653f73d318ad58754727a9b6fd9ea19de"
+        # A shallow CI checkout still has its own exact commit. The reviewed
+        # module SHA checks independently reject any changed overlay source.
+        revision = subprocess.check_output(["git","rev-parse","HEAD"],cwd=ROOT,text=True).strip()
         selected = resolve("browser")
         pinned_bundle, pinned_manifest = compose_revision(revision, selected)
         self.assertEqual(compose_revision(revision,selected),(pinned_bundle,pinned_manifest))
@@ -150,6 +152,9 @@ fn f()->u64 { /* #[cfg(feature = "wasi-p1")] */ return 2; }
             source = subprocess.check_output(["git","show",revision+":"+path],cwd=ROOT)
             self.assertEqual(hashlib.sha256(source).hexdigest(),expected)
         self.assertEqual(pinned_manifest["source_revision"], revision)
+        self.assertEqual(compose_revision(revision,selected,root=ROOT),(pinned_bundle,pinned_manifest))
+        with self.assertRaisesRegex(FeatureError, "exact Git checkout root"):
+            compose_revision(revision,selected,root=ROOT / "tools")
         with self.assertRaises(FeatureError):
             compose_revision("--help", resolve())
 

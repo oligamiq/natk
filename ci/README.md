@@ -43,6 +43,39 @@ five-minute timeout. The large bundle previously exceeded the interpreter's
 strict raw Core validation and byte comparison. The small independent sample
 and diagnostic checks still use the Core example runner.
 
+## Verified compiler feature compositions
+
+The independent `compiler-variants` job reuses the site job's exact
+same-run native full compiler fixed point. It verifies all three raw stages,
+the pinned compiler source bundle, and that the existing P2 command embeds
+the byte-identical full compiler, then builds actual restricted compiler
+Wasm artifacts from the same commit. No additional Rust build or extra
+worktree inside the job is needed. The internal seed is retained for one day.
+
+The verified Actions artifact
+`compiler-variants-<full-commit-sha>-<run-attempt>-verified` contains:
+
+- `full.wasm`: the existing verified full compiler;
+- `browser.wasm`: Core-only compiler;
+- `p1.wasm`, `p2.wasm`, `p3.wasm`: Core plus exactly the named WASI target;
+- deterministic per-compiler source/build manifests, `compiler-proof.json`,
+  and `SHA256SUMS`.
+
+Every artifact is checked against the native memoryless compiler ABI; actual
+runtime tests compare Core outputs and execute the enabled WASI outputs,
+reject omitted valid WASI targets without publication, and exercise safety
+negative cases. The browser compiler also reproduces itself byte-for-byte.
+If the reviewed source overlay is stale, the separate job fails rather than
+silently claiming omitted features or substituting an old compiler. These
+artifacts are available from that run's Actions artifacts. They are **not**
+a sixth per-commit prerelease ZIP and do not replace the existing full
+Playground compiler or alter the immutable publication/Pages gates.
+
+The CLI's explicit `natk compiler build` command can build the same
+composition from a trusted pinned checkout and verified compiler command,
+without affecting application `natk build --profile release|debug`.
+See [Natk CLI](../natk-cli/README.md#build-the-compiler-itself).
+
 ## Optional production Playground deployment
 
 Publishing a GitHub ZIP **does not** update live Cloudflare Pages. The deploy

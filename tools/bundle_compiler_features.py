@@ -26,20 +26,24 @@ def compose(modules: list[tuple[str, Path]], selected: Composition) -> tuple[byt
     return compose_bytes([(name,path.read_bytes()) for name,path in modules], selected)
 
 
-def _git(*args: str) -> bytes:
+def _git(root: Path, *args: str) -> bytes:
     try:
-        return subprocess.run(["git",*args],cwd=ROOT,check=True,capture_output=True).stdout
+        return subprocess.run(["git",*args],cwd=root,check=True,capture_output=True).stdout
     except subprocess.CalledProcessError as exc:
         raise FeatureError("cannot read pinned compiler source revision") from exc
 
 
-def compose_revision(revision: str, selected: Composition) -> tuple[bytes, dict]:
+def compose_revision(revision: str, selected: Composition, *, root: Path = ROOT) -> tuple[bytes, dict]:
     """Read exact tracked blobs without a new checkout or mutable worktree."""
     if len(revision)!=40 or any(c not in "0123456789abcdef" for c in revision):
         raise FeatureError("source revision must be the exact lowercase 40-digit git commit id")
-    if _git("cat-file","-t",revision).strip()!=b"commit":
+    root = root.resolve(strict=True)
+    actual = Path(_git(root,"rev-parse","--show-toplevel").decode().strip()).resolve(strict=True)
+    if actual != root:
+        raise FeatureError("source tree must be the exact Git checkout root")
+    if _git(root,"cat-file","-t",revision).strip()!=b"commit":
         raise FeatureError("source revision does not identify a commit")
-    paths = _git("ls-tree","-r","--name-only","-z",revision,"--","bootstrap").split(b"\0")
+    paths = _git(root,"ls-tree","-r","--name-only","-z",revision,"--","bootstrap").split(b"\0")
     names = [(f"bootstrap::{Path(path.decode()).stem}",path.decode())
              for path in paths if path.startswith(b"bootstrap/") and path.count(b"/")==1
              and path.endswith(b".nk")]
@@ -48,7 +52,7 @@ def compose_revision(revision: str, selected: Composition) -> tuple[bytes, dict]
               ("alloc::words","library/alloc/words.nk"),
               ("std::io::input","library/std/io/input.nk")]
     names.insert(0,("", "examples/codes/bootstrap-compile-bundle.nk"))
-    return compose_bytes([(name,_git("show",revision+":"+path)) for name,path in names],
+    return compose_bytes([(name,_git(root,"show",revision+":"+path)) for name,path in names],
                          selected, revision=revision)
 
 
