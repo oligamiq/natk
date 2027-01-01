@@ -68,7 +68,13 @@ where
     });
     // First public syntax slice is direct function signature types, not
     // a general allocation/ID expression grammar or an arbitrary cast.
-    let signature_ty = ty.clone().then(
+    let region_applied = ident.clone()
+        .then(region_name.clone().delimited_by(sym("<"), sym(">")))
+        .map_with(|(name,region),e| Spanned {
+            value: Type::RegionApplied {name,region},
+            span: e.span(),
+        });
+    let signature_ty = region_applied.or(ty.clone()).then(
         sym("@").ignore_then(region_marker)
             .then(region_name.clone().delimited_by(sym("<"), sym(">")).or_not())
             .or_not(),
@@ -697,7 +703,7 @@ where
         .or_not()
         .then(ident)
         .then_ignore(sym(":"))
-        .then(ty.clone())
+        .then(signature_ty.clone())
         .map_with(|((public, name), ty), e| Spanned {
             value: Field {
                 public: public.is_some(),
@@ -712,7 +718,7 @@ where
         .then(kw("pub").or_not())
         .then_ignore(kw("struct"))
         .then(ident)
-        .then(type_parameters.clone())
+        .then(function_parameters.clone())
         .then(
             field
                 .separated_by(sym(","))
@@ -721,13 +727,14 @@ where
                 .delimited_by(sym("{"), sym("}")),
         )
         .map_with(
-            |((((attributes, public), name), type_parameters), fields), e| Spanned {
+            |((((attributes, public), name), (type_parameters,region_parameters)), fields), e| Spanned {
                 value: Item::Struct(StructDecl {
                     source_module: Some(0),
                     public: public.is_some(),
                     attributes,
                     name,
                     type_parameters,
+                    region_parameters,
                     generic_origin: None,
                     tuple_layout: false,
                     fields,

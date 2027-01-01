@@ -142,6 +142,8 @@ pub struct StructDecl<'src> {
     pub attributes: Vec<Spanned<Attribute<'src>>>,
     pub name: Spanned<&'src str>,
     pub type_parameters: Vec<Spanned<&'src str>>,
+    /// Generative region binders, separate from ordinary type parameters.
+    pub region_parameters: Vec<Spanned<&'src str>>,
     /// Internal concrete-instance provenance. Source parsing always sets None.
     pub generic_origin: Option<&'src str>,
     /// Internal structural tuple layout; cannot be named by source syntax.
@@ -257,6 +259,11 @@ pub enum Type<'src> {
     Applied {
         name: Spanned<&'src str>,
         arguments: Vec<Spanned<Self>>,
+    },
+    /// Single explicit region argument to a nominal type (source proof only).
+    RegionApplied {
+        name: Spanned<&'src str>,
+        region: Spanned<&'src str>,
     },
     Tuple(Vec<Spanned<Self>>),
     Frozen(Box<Spanned<Self>>),

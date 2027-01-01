@@ -51,6 +51,28 @@ cases.push(
  ['linked same nominal',imports+"fn forward<'a>(x:C @ id<'a>)->C @ id<'a>{return keep(x);}",119,'forward',modules],
  ['linked distinct nominal',imports+"fn forward<'a>(x:D @ id<'a>)->C @ id<'a>{return keep(x);}",127,'x',modules],
 );
+// A, first bounded nominal slice: logical brand only; no physical authority.
+const manager="struct Store<'a>{size:u64}struct Node{value:u64}struct List<'a>{nodes:Store<'a>,head:Node @ id<'a>,tail:Node @ id<'a>}";
+cases.push(
+ ['manager nominal forward',manager+"fn keep<'a>(x:List<'a>)->List<'a>{return x;}",119,'Store'],
+ ['unused region manager',manager,119,'Store'],
+ ['manager wrong field region',"struct Store<'a>{size:u64}struct List<'a>{nodes:Store<'b>}",121,"'b"],
+ ['manager duplicate region',"struct Store<'a,'a>{size:u64}",120,"'a"],
+ ['manager mixed parameters deferred',"struct Store<T,'a>{size:u64}",125,'Store'],
+ ['manager duplicate field',"struct Store<'a>{size:u64,size:u64}",125,'size'],
+ ['aggregate missing region',"struct Node{value:u64}struct List<'a>{head:Node @ id}",125,'Node @ id'],
+ ['aggregate unbound region',"struct Store<'a>{size:u64}struct List{nodes:Store<'a>}",121,"'a"],
+ ['manager call mismatch',manager+"fn keep<'a>(x:Store<'a>,y:Node @ id<'a>)->Node @ id<'a>{return y;}fn bad<'a,'b>(x:Store<'a>,y:Node @ id<'b>)->Node @ id<'b>{return keep(x,y);}",127,'y'],
+ ['manager return mismatch',manager+"fn bad<'a,'b>(x:List<'a>,y:List<'b>)->List<'a>{return y;}",126,'y'],
+ ['manager return-only',"struct Store<'a>{size:u64}fn bad<'a,'b>(x:Store<'a>)->Store<'b>{return x;}",124,"Store<'b>"],
+ ['ordinary nominal wrong region kind',"struct Store{size:u64}fn bad<'a>(x:Store<'a>)->Store<'a>{return x;}",125,"Store<'a>"],
+);
+const managerModules=[['left',"pub struct Store<'a>{size:u64}"],['right',"pub struct Store<'a>{size:u64}"]];
+const managerImports="use left::Store as A;use right::Store as B;fn keep<'a>(x:A<'a>)->A<'a>{return x;}";
+cases.push(
+ ['linked nominal region',managerImports+"fn forward<'a>(x:A<'a>)->A<'a>{return keep(x);}",119,'keep',managerModules],
+ ['distinct nominal region',managerImports+"fn forward<'a>(x:B<'a>)->A<'a>{return keep(x);}",127,'x',managerModules],
+);
 const main='fn main()->u64{return 42;}';
 function run(marker,src,modules=[]){
  const bundle=Buffer.concat([frame(marker,src+main),...modules.map(([n,s])=>frame(n,s))]);

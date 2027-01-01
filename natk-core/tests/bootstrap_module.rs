@@ -152,7 +152,8 @@ fn metadata_oracle(source: &str) -> u64 {
                 (st.name.span.start, st.name.span.end),
                 (delim(st.name.span.end, "{").start, s.end),
                 st.fields.len(),
-                usize::from(st.public) + 8 * usize::from(!st.type_parameters.is_empty()),
+                usize::from(st.public) + 8 * usize::from(!st.type_parameters.is_empty())
+                    + 64 * usize::from(!st.region_parameters.is_empty() || st.fields.iter().any(|f| matches!(f.value.ty.value, natk_core::Type::RegionApplied { .. } | natk_core::Type::RegionId { .. }))),
             ),
             Item::Statement(_) => (66, (0, 0), (s.start, s.end), 0, 0),
         };
@@ -176,7 +177,7 @@ fn region_signature(f: &natk_core::Function<'_>) -> bool {
             .iter()
             .map(|p| &p.value.ty)
             .chain(f.result.iter())
-            .any(|t| matches!(t.value, natk_core::Type::RegionId { .. }))
+            .any(|t| matches!(t.value, natk_core::Type::RegionId { .. } | natk_core::Type::RegionApplied { .. }))
 }
 
 fn function_hash(
@@ -454,12 +455,22 @@ fn structural_oracle(source: &str) -> u64 {
                         ),
                     )
                 });
+                let mut prefix = attr_hash(&v.attributes);
+                if !v.type_parameters.is_empty() || !v.region_parameters.is_empty() {
+                    let first = tokens.iter().find(|t| t.span.start >= v.name.span.end && t.span.end <= p.end && matches!(t.value,Token::Symbol("<"))).unwrap().span;
+                    let last = tokens.iter().find(|t| t.span.start >= first.end && t.span.end <= p.end && matches!(t.value,Token::Symbol(">"))).unwrap().span;
+                    let mut binders: Vec<_> = v.type_parameters.iter().chain(v.region_parameters.iter()).collect();
+                    binders.sort_by_key(|b| b.span.start);
+                    let digest = binders.into_iter().fold(0, |h,b| roll(h,module_span(b.span)));
+                    prefix = roll(prefix,make(26,(first.start..last.end).into(),v.type_parameters.len() as u64,v.region_parameters.len() as u64,digest,0));
+                }
                 make(
                     65,
                     p,
                     v.fields.len() as u64,
-                    u64::from(v.public),
-                    roll(attr_hash(&v.attributes), module_span(v.name.span)),
+                    u64::from(v.public) + 8 * u64::from(!v.type_parameters.is_empty())
+                    + 64 * u64::from(!v.region_parameters.is_empty() || v.fields.iter().any(|f| matches!(f.value.ty.value,natk_core::Type::RegionId {..} | natk_core::Type::RegionApplied {..}))),
+                    roll(prefix, module_span(v.name.span)),
                     children,
                 )
             }
@@ -546,6 +557,7 @@ fn module_parser_accepts_actual_bootstrap_files_and_rejects_malformed() {
         "fn foo(x:u64)->u64 {x+1}",
         "fn same<'a>(x:Counter @ id<'a>)->Counter @ id<'a>{return x;}",
         "fn same<T,'a>(x:T @ id<'a>)->T @ id<'a>{return x;}fn elide(x:Counter @ id)->Counter @ id{return x;}",
+        "struct Store<'a>{size:u64}struct Node{value:u64}struct List<'a>{nodes:Store<'a>,head:Node @ id<'a>}fn keep<'a>(x:List<'a>)->List<'a>{return x;}",
         "impl A { pub fn echo<T>(x:T)->T{return x;} fn next<T,U>(x:T,y:U)->T{return x;} }",
         "impl A{}",
         "impl A{pub fn read(self)->u64{return self.x;}pub fn mutate(mut self,v:u64)->Self{self.x=v;return self;}}",
@@ -604,6 +616,7 @@ fn actual_native_explicit_region_signature_syntax() {
         "fn choose<'a>(a:Counter @ id<'a>,b:Counter @ id<'a>,left:bool)->Counter @ id<'a>{if left{return a;}return b;}",
         "fn same(x:Counter @ id)->Counter @ id{return x;}",
         "fn same<T,'a>(x:T @ id<'a>)->T @ id<'a>{return x;}",
+        "struct Store<'a>{size:u64}struct Node{value:u64}struct List<'a>{nodes:Store<'a>,head:Node @ id<'a>}fn keep<'a>(x:List<'a>)->List<'a>{return x;}",
     ] {
         assert_eq!(
             run(&art, source),

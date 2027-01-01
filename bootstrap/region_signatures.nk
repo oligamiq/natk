@@ -17,6 +17,7 @@ use bootstrap::lexer::Span;
 use bootstrap::lexer_input::next;
 use bootstrap::parser::token_span;
 use bootstrap::parser::symbol;
+use bootstrap::parser::keyword;
 use bootstrap::parser::ExprNode;
 use bootstrap::parser::Parse;
 use bootstrap::parser::expression;
@@ -57,17 +58,32 @@ fn binder(s:&Input,g:SyntaxNode,a:u64,b:u64,region:bool)->u64{
 // Built-in logical identities 1..3, nominal symbol row+4, abstract
 // generic declaration span tagged in the high bit (no generic call yet).
 fn logical_key(s:&Input,t:&Block,scope:u64,g:SyntaxNode,n:SyntaxNode)->u64{
-    if n.kind!=20{return 0;}
     let a:u64=n.name_start;let b:u64=n.name_end;
+    if n.kind==27{
+        let row:u64=lookup(&s,&t,scope,a,b);
+        if row>=record_count(&t)||record_field(&t,row,0)!=2||record_field(&t,row,6)!=65{return 0;}
+        match function_generic_parameters(&s,record_field(&t,row,3),record_field(&t,row,5)){
+            Parsed::Ok(v)=>{if v.count==0&&v.aux==1{return row+4;}},
+            Parsed::Err(e)=>{},
+        }
+        return 0;
+    }
+    if n.kind!=20{return 0;}
     if word(&s,a,b,"u64"){return 1;}if word(&s,a,b,"bool"){return 2;}if word(&s,a,b,"str16"){return 3;}
     let generic:u64=binder(&s,g,a,b,false);if generic!=0{return generic|(1<<63);}
     let r:u64=lookup(&s,&t,scope,a,b);
     if r>=record_count(&t)||record_field(&t,r,0)!=2{return 0;}
     let k:u64=record_field(&t,r,6);
-    if (k==62||k==64||k==65)&&(record_field(&t,r,7)&8)==0{return r+4;}return 0;
+    if (k==62||k==64||k==65)&&(record_field(&t,r,7)&72)==0{return r+4;}return 0;
 }
 fn logical(s:&Input,t:&Block,scope:u64,g:SyntaxNode,n:SyntaxNode)->bool{return logical_key(&s,&t,scope,g,n)!=0;}
 fn fact_region(s:&Input,t:&Block,scope:u64,g:SyntaxNode,n:SyntaxNode)->Resolution{
+    if n.kind==27{
+        if !logical(&s,&t,scope,g,n){return bad(125,n.start,n.end);}
+        let q:Span=token_span(next(&s,n.body_start));let b:Span=token_span(next(&s,q.end));
+        let region:u64=binder(&s,g,b.start,b.end,true);
+        if region==0{return bad(121,n.body_start,n.body_end);}return ok(region);
+    }
     if n.kind!=25{if logical(&s,&t,scope,g,n){return ok(0);}return bad(125,n.start,n.end);}
     match type_parse(&s,n.body_start,n.body_end){
         Parsed::Ok(ty)=>{if !logical(&s,&t,scope,g,ty){return bad(125,ty.start,ty.end);}},
@@ -113,8 +129,8 @@ fn check(s:&Input,t:&Block,row:u64)->Resolution{
     match signature_type_parse(&s,ar.end,en){
         Parsed::Ok(n)=>{
             let r:Resolution=fact_region(&s,&t,scope,g,n);if r.code!=0{return r;}
-            if n.kind==25{
-                if n.aux==0{if first==0||ambiguous{return bad(123,n.start,n.end);}}
+            if n.kind==25||n.kind==27{
+                if n.kind==25&&n.aux==0{if first==0||ambiguous{return bad(123,n.start,n.end);}}
                 else{
                     let mut found:bool=false;p=start;
                     while p<en{
@@ -306,19 +322,68 @@ fn check_body(s:&Input,t:&Block,b:&mut Block,owner:u64)->Resolution{
     if !trim(&mut b,base){return bad(129,a.start,h.end);}
     if result.value!=1{return bad(128,a.start,h.end);}return ok(0);
 }
+// Validate only directly declared region struct fields; no allocation or
+// manager capability is established by a region argument.
+fn check_struct(s:&Input,t:&Block,row:u64)->Resolution{
+    let scope:u64=record_field(&t,row,1);let a:u64=record_field(&t,row,2);let z:u64=record_field(&t,row,3);let en:u64=record_field(&t,row,5);
+    let mut g:SyntaxNode=empty();
+    match function_generic_parameters(&s,z,en){Parsed::Ok(v)=>{g=v;},Parsed::Err(e)=>{return bad(125,e.start,e.end);},}
+    let mut p:u64=g.body_start;
+    while p<g.body_end{
+        let tok:Token=next(&s,p);let q:Span=token_span(tok);
+        if symbol(&s,tok)==39{
+            let n:Span=token_span(next(&s,q.end));
+            if binder(&s,g,n.start,n.end,true)!=q.start+1{return bad(120,q.start,n.end);}
+            p=token_span(next(&s,n.end)).end;
+        }else{return bad(125,a,z);}
+    }
+    let first:Token=next(&s,record_field(&t,row,4));
+    if g.aux>1||g.count!=0||symbol(&s,first)==35{return bad(125,a,z);}
+    let open:Span=token_span(next(&s,g.end));p=open.end;
+    while p<en{
+        let mut tok:Token=next(&s,p);let mut name:Span=token_span(tok);
+        if symbol(&s,tok)==125{return ok(0);}
+        if keyword(&s,tok,"pub"){tok=next(&s,name.end);name=token_span(tok);}
+        // Detect duplicate fields without relying on unchecked layout code.
+        let mut prev:u64=open.end;
+        while prev<p{
+            let first:Token=next(&s,prev);let mut prior:Span=token_span(first);
+            if keyword(&s,first,"pub"){prior=token_span(next(&s,prior.end));}
+            if same(&s,name.start,name.end,prior.start,prior.end){return bad(125,name.start,name.end);}
+            let colon:Span=token_span(next(&s,prior.end));
+            match signature_type_parse(&s,colon.end,en){
+                Parsed::Ok(v)=>{prev=token_span(next(&s,v.end)).end;},
+                Parsed::Err(e)=>{return bad(125,e.start,e.end);},
+            }
+        }
+        let colon:Span=token_span(next(&s,name.end));
+        match signature_type_parse(&s,colon.end,en){
+            Parsed::Ok(v)=>{
+                if v.kind==25&&v.aux==0{return bad(125,v.start,v.end);}
+                let f:Resolution=fact_region(&s,&t,scope,g,v);if f.code!=0{return f;}
+                let sep:Token=next(&s,v.end);p=token_span(sep).end;
+                if symbol(&s,sep)==125{return ok(0);}
+            },
+            Parsed::Err(e)=>{return bad(125,e.start,e.end);},
+        }
+    }
+    return bad(125,a,z);
+}
 pub fn check_region_signatures(s:&Input,t:&Block,b:&mut Block)->Resolution{
     let mut i:u64=0;let mut first:u64=0;
     while i<record_count(&t){
         let kind:u64=record_field(&t,i,0);
         if (kind==2||kind==5)&&(record_field(&t,i,7)&64)!=0{
             if kind==5{return bad(125,record_field(&t,i,2),record_field(&t,i,3));}
-            let r:Resolution=check(&s,&t,i);if r.code!=0{return r;}
+            let mut r:Resolution=ok(0);
+            if record_field(&t,i,6)==65{r=check_struct(&s,&t,i);}else{r=check(&s,&t,i);}
+            if r.code!=0{return r;}
             if first==0{first=i;}
         }i=i+1;
     }
     if first!=0{
         i=first;while i<record_count(&t){
-            if record_field(&t,i,0)==2&&(record_field(&t,i,7)&64)!=0{
+            if record_field(&t,i,0)==2&&record_field(&t,i,6)==60&&(record_field(&t,i,7)&64)!=0{
                 let r:Resolution=check_body(&s,&t,&mut b,i);if r.code!=0{return r;}
             }i=i+1;
         }

@@ -342,3 +342,15 @@ fn explicit_region_signature_format_preserves_binder_and_id_marker() {
     assert!(natk_core::parse(&out).is_ok());
     assert_eq!(format(&out, 4, false).as_deref(), Some(out.as_str()));
 }
+
+#[test]
+fn nominal_region_format_preserves_manager_binder_and_field_argument() {
+    let source = "struct Store<'a>{size:u64}struct Node{value:u64}struct List<'a>{nodes:Store<'a>,head:Node @ id<'a>}fn keep<'a>(x:List<'a>)->List<'a>{return x;}";
+    let out = format(source, 4, false).expect("nominal region source parses");
+    assert!(out.contains("struct Store<'a>"), "{out}");
+    assert!(out.contains("nodes: Store<'a>"), "{out}");
+    assert!(out.contains("head: Node @ id<'a>"), "{out}");
+    assert!(out.contains("fn keep<'a>(x: List<'a>) -> List<'a>"), "{out}");
+    assert!(natk_core::parse(&out).is_ok());
+    assert_eq!(format(&out, 4, false).as_deref(), Some(out.as_str()));
+}

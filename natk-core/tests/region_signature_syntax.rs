@@ -336,3 +336,51 @@ fn imported_region_diagnostic_preserves_declaring_module_path() {
         "{errors:?}"
     );
 }
+
+#[test]
+fn manager_nominal_region_signature_and_fields_are_static_proof() {
+    let types = "struct Store<'a>{size:u64}struct Node{value:u64}struct List<'a>{nodes:Store<'a>,head:Node @ id<'a>,tail:Node @ id<'a>}";
+    let good = format!("{types}fn keep<'a>(x:List<'a>)->List<'a>{{return x;}}");
+    check_relation(&good, &[], None);
+    check_relation(types, &[], None);
+    let linked = format!("{types}fn keep<'a>(x:Store<'a>,y:Node @ id<'a>)->Node @ id<'a>{{return y;}}fn forward<'a>(x:Store<'a>,y:Node @ id<'a>)->Node @ id<'a>{{return keep(x,y);}}");
+    check_relation(&linked, &[], None);
+    for (src, message, code) in [
+        (format!("{types}fn bad<'a,'b>(x:List<'a>,y:List<'b>)->List<'a>{{return y;}}"),"return region relation",126),
+        (format!("{types}fn bad<'a,'b>(x:Store<'a>,y:Node @ id<'b>)->Node @ id<'b>{{return keep(x,y);}}fn keep<'a>(x:Store<'a>,y:Node @ id<'a>)->Node @ id<'a>{{return y;}}"),"region call requires the same input region",127),
+        ("struct Store<'a>{size:u64}struct List<'a>{nodes:Store<'b>}".to_owned(),"undeclared explicit region binder",121),
+        ("struct Store<'a,'a>{size:u64}".to_owned(),"duplicate explicit region binder",120),
+        ("struct Store<T,'a>{size:u64}".to_owned(),"unsupported nominal region declaration shape",125),
+        ("struct Store<'a>{size:u64,size:u64}".to_owned(),"duplicate field in nominal region declaration",125),
+        ("struct Node{value:u64}struct List<'a>{head:Node @ id}".to_owned(),"aggregate field needs an explicit region binder",125),
+        ("struct Store<'a>{size:u64}struct List{nodes:Store<'a>}".to_owned(),"undeclared explicit region binder",121),
+        ("struct Store{size:u64}fn bad<'a>(x:Store<'a>)->Store<'a>{return x;}".to_owned(),"nominal region application",125),
+        ("struct Store<'a>{size:u64}fn bad<'a,'b>(x:Store<'a>)->Store<'b>{return x;}".to_owned(),"return-only region",124),
+    ] {check_relation(&src, &[], Some((message,code)));}
+}
+
+#[test]
+fn nominal_region_arguments_are_separate_from_type_arguments_in_ast() {
+    use natk_core::Type;
+    let src = "struct Store<'a>{size:u64}struct List<'a>{nodes:Store<'a>}fn keep<'a>(x:List<'a>)->List<'a>{return x;}";
+    let m = parse(src).unwrap();
+    let Item::Struct(s) = &m.items[1].value else { panic!("expected struct") };
+    assert!(s.type_parameters.is_empty());
+    assert_eq!(s.region_parameters[0].value,"a");
+    let Type::RegionApplied { name, region } = &s.fields[0].value.ty.value else { panic!("expected separately kinded nominal region argument") };
+    assert_eq!(name.value,"Store");
+    assert_eq!(&src[region.span.start..region.span.end],"'a");
+    assert!(parse("extern fn forbidden(x:Store<'a>)->u64;").is_err());
+    assert!(parse("fn forbidden(){let x:Store<'a>=0;}").is_err());
+}
+
+#[test]
+fn imported_nominal_region_type_identity_is_not_manager_name_or_layout() {
+    let modules = [
+        natk_core::SourceModule {path:"left",source:"pub struct Store<'a>{size:u64}"},
+        natk_core::SourceModule {path:"right",source:"pub struct Store<'a>{size:u64}"},
+    ];
+    let imports="use left::Store as A;use right::Store as B;";
+    check_relation(&format!("{imports}fn keep<'a>(x:A<'a>)->A<'a>{{return x;}}fn forward<'a>(x:A<'a>)->A<'a>{{return keep(x);}}"), &modules, None);
+    check_relation(&format!("{imports}fn keep<'a>(x:A<'a>)->A<'a>{{return x;}}fn forward<'a>(x:B<'a>)->A<'a>{{return keep(x);}}"), &modules, Some(("region call logical type mismatch",127)));
+}

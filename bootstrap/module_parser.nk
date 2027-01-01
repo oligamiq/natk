@@ -203,7 +203,7 @@ fn function_item(s:&Input,start:u64,at:u64,limit:u64,flags:u64,attrs:u64,host:bo
             let cp:Span=token_span(colon);
             if symbol(&s,colon)!=58||cp.end>limit{return Parsed::Err(cp);}
             match function_type(&s,cp.end,limit,host){
-                Parsed::Ok(ty)=>{if ty.kind==25{item_flags=item_flags|64;}count=count+1;params=roll(params,roll(span_hash(p),ty.hash));pos=ty.end;},
+                Parsed::Ok(ty)=>{if ty.kind==25||ty.kind==27{item_flags=item_flags|64;}count=count+1;params=roll(params,roll(span_hash(p),ty.hash));pos=ty.end;},
                 Parsed::Err(e)=>{return Parsed::Err(e);},
             }
         }
@@ -219,7 +219,7 @@ fn function_item(s:&Input,start:u64,at:u64,limit:u64,flags:u64,attrs:u64,host:bo
     let mut result:u64=0;
     if symbol(&s,arrow)==15917{
         match function_type(&s,ap.end,limit,host){
-            Parsed::Ok(ty)=>{if ty.kind==25{item_flags=item_flags|64;}result=ty.hash;pos=ty.end;},
+            Parsed::Ok(ty)=>{if ty.kind==25||ty.kind==27{item_flags=item_flags|64;}result=ty.hash;pos=ty.end;},
             Parsed::Err(e)=>{return Parsed::Err(e);},
         }
     }
@@ -265,10 +265,10 @@ fn aggregate(s:&Input,start:u64,at:u64,limit:u64,flags:u64,attrs:u64,structure:b
     let name:Span=token_span(n);
     if !identity(n)||name.end>limit{return Parsed::Err(name);}
     let mut after_name:u64=name.end;let mut prefix:u64=attrs;let mut item_flags:u64=flags;
-    match generic_parameters(&s,name.end,limit){
+    match function_binders(&s,name.end,limit,!structure){
         Parsed::Ok(g)=>{
             after_name=g.end;
-            if g.count>0{prefix=roll(prefix,g.hash);item_flags=item_flags|8;}
+            if g.count+g.aux>0{prefix=roll(prefix,g.hash);}if g.count>0{item_flags=item_flags|8;}if g.aux>0{item_flags=item_flags|64;}
         },
         Parsed::Err(e)=>{return Parsed::Err(e);},
     }
@@ -300,8 +300,8 @@ fn aggregate(s:&Input,start:u64,at:u64,limit:u64,flags:u64,attrs:u64,structure:b
         let mut child:u64=roll(span_hash(p),visibility);
         if structure{
             if symbol(&s,marker)!=58||mp.end>limit{return Parsed::Err(mp);}
-            match type_parse(&s,mp.end,limit){
-                Parsed::Ok(ty)=>{child=roll(child,ty.hash);pos=ty.end;},
+            match signature_type_parse(&s,mp.end,limit){
+                Parsed::Ok(ty)=>{if ty.kind==25||ty.kind==27{item_flags=item_flags|64;}child=roll(child,ty.hash);pos=ty.end;},
                 Parsed::Err(e)=>{return Parsed::Err(e);},
             }
         }else if symbol(&s,marker)==40{

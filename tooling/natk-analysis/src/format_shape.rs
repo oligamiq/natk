@@ -151,8 +151,10 @@ impl Visit for EnumDecl<'_> {
 }
 impl Visit for StructDecl<'_> {
     fn visit(&mut self, ctx: &mut Context<'_, '_>) -> Result<()> {
-        ctx.angle_list(self.name.span, &self.type_parameters)?;
-        visit_fields!(self.attributes, self.name, self.type_parameters, self.fields; ctx)
+        let mut binders: Vec<_> = self.type_parameters.iter().chain(self.region_parameters.iter()).cloned().collect();
+        binders.sort_by_key(|p| p.span.start);
+        ctx.angle_list(self.name.span, &binders)?;
+        visit_fields!(self.attributes, self.name, self.type_parameters, self.region_parameters, self.fields; ctx)
     }
 }
 impl Visit for Function<'_> {
@@ -172,6 +174,10 @@ impl Visit for Type<'_> {
     fn visit(&mut self, ctx: &mut Context<'_, '_>) -> Result<()> {
         match self {
             Type::Named(_) => Ok(()),
+            Type::RegionApplied { name, region } => {
+                ctx.angle_list(name.span, std::slice::from_ref(region))?;
+                visit_fields!(name, region; ctx)
+            }
             Type::Applied { name, arguments } => {
                 ctx.angle_list(name.span, arguments)?;
                 visit_fields!(name, arguments; ctx)

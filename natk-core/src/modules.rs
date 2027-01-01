@@ -853,6 +853,9 @@ impl<'a, 'src: 'a> Resolver<'a, 'src> {
         };
         match &t.value {
             Type::Named(n) => check_head(n, 0, t.span),
+            Type::RegionApplied { name, .. } => self.errors.borrow_mut().push(Diagnostic {
+                phase: Phase::Type, span: name.span, message: "associated nominal region application is not supported".into()
+            }),
             Type::Applied { name, arguments } => {
                 check_head(name.value, arguments.len(), name.span);
                 for a in arguments {
@@ -914,6 +917,11 @@ impl<'a, 'src: 'a> Resolver<'a, 'src> {
                 for argument in arguments {
                     self.ty(argument);
                 }
+            }
+            Type::RegionApplied { name, .. } => {
+                if let Some(resolved) = self.lookup(name.value, Kind::Type) {
+                    name.value = resolved;
+                } else { self.unresolved(name.span, name.value); }
             }
             Type::Tuple(items) => {
                 for item in items {

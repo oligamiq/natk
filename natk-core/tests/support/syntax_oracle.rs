@@ -47,6 +47,7 @@ pub fn ty(t: &Spanned<Type<'_>>) -> u64 {
         ),
         Type::Frozen(x) => (21, 1, 0, ty(x)),
         Type::Reference { mutable, inner } => (22, 1, u64::from(*mutable), ty(inner)),
+        Type::RegionApplied { region, .. } => (27, 1, 1, span_hash(region.span)),
         Type::RegionId { .. } => unreachable!("handled above"),
     };
     make(kind, t.span, count, aux, l, 0)

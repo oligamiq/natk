@@ -19,7 +19,14 @@ pub(crate) fn has_region(f: &Function<'_>) -> bool {
             .iter()
             .map(|p| &p.value.ty)
             .chain(f.result.iter())
-            .any(|t| matches!(t.value, Type::RegionId { .. }))
+            .any(|t| region_type(&t.value))
+}
+
+fn region_type(ty: &Type<'_>) -> bool {
+    matches!(ty, Type::RegionId { .. } | Type::RegionApplied { .. })
+}
+fn region_struct(s: &StructDecl<'_>) -> bool {
+    !s.region_parameters.is_empty() || s.fields.iter().any(|f| region_type(&f.value.ty.value))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,7 +75,7 @@ fn logical_type<'src>(
     }
 }
 
-fn region_signature<'src>(f: &Function<'src>, types: &HashSet<&str>) -> Checked<Signature<'src>> {
+fn region_signature<'src>(f: &Function<'src>, types: &HashSet<&str>, nominal_regions: &HashSet<&str>) -> Checked<Signature<'src>> {
     let mut type_parameters = HashSet::new();
     for p in &f.type_parameters {
         if matches!(p.value, "u64" | "bool" | "str16") || !type_parameters.insert(p.value) {
@@ -104,6 +111,16 @@ fn region_signature<'src>(f: &Function<'src>, types: &HashSet<&str>) -> Checked<
                     logical: logical_type(logical, types, f)?,
                     region: Some(variable),
                 }
+            }
+            Type::RegionApplied { name, region } => {
+                if !nominal_regions.contains(name.value) {
+                    return fail(ty.span, "invalid nominal region application");
+                }
+                let variable = *declared.get(region.value).ok_or_else(||
+                    fail::<()>(region.span, "undeclared explicit region binder").unwrap_err()
+                )?;
+                input_regions.insert(variable);
+                Fact { logical: Logical::Nominal(name.value), region: Some(variable) }
             }
             _ => Fact {
                 logical: logical_type(ty, types, f)?,
@@ -143,6 +160,18 @@ fn region_signature<'src>(f: &Function<'src>, types: &HashSet<&str>) -> Checked<
                 region: Some(variable),
             }
         }
+        Type::RegionApplied { name, region } => {
+            if !nominal_regions.contains(name.value) {
+                return fail(result.span, "invalid nominal region application");
+            }
+            let variable = *declared.get(region.value).ok_or_else(||
+                fail::<()>(region.span, "undeclared explicit region binder").unwrap_err()
+            )?;
+            if !input_regions.contains(&variable) {
+                return fail(result.span, "return-only region requires a separate generative owner relation");
+            }
+            Fact { logical: Logical::Nominal(name.value), region: Some(variable) }
+        }
         _ => Fact {
             logical: logical_type(result, types, f)?,
             region: None,
@@ -170,10 +199,55 @@ fn declaring_module(
     }
     errors
 }
+fn check_struct(s: &StructDecl<'_>, types: &HashSet<&str>, nominal_regions: &HashSet<&str>) -> Checked<()> {
+    let mut declared = HashSet::new();
+    for region in &s.region_parameters {
+        if !declared.insert(region.value) {
+            return fail(region.span, "duplicate explicit region binder");
+        }
+    }
+    if declared.len() > 1 || !s.type_parameters.is_empty() || !s.attributes.is_empty() {
+        return fail(s.name.span, "unsupported nominal region declaration shape");
+    }
+    let mut fields = HashSet::new();
+    for field in &s.fields {
+        if !fields.insert(field.value.name.value) {
+            return fail(field.value.name.span, "duplicate field in nominal region declaration");
+        }
+        let ty = &field.value.ty;
+        let region = match &ty.value {
+            Type::RegionApplied { name, region } => {
+                if !nominal_regions.contains(name.value) {
+                    return fail(ty.span, "invalid nominal region application");
+                }
+                Some(region)
+            }
+            Type::RegionId { logical, region, .. } => {
+                if !matches!(logical.value, Type::Named(n) if types.contains(n) || matches!(n,"u64"|"bool"|"str16")) {
+                    return fail(logical.span, "unsupported logical field type in nominal region declaration");
+                }
+                let Some(region) = region else {
+                    return fail(ty.span, "aggregate field needs an explicit region binder");
+                };
+                Some(region)
+            }
+            Type::Named(n) if types.contains(n) || matches!(*n,"u64"|"bool"|"str16") => None,
+            _ => return fail(ty.span, "unsupported field type in nominal region declaration"),
+        };
+        if let Some(region) = region {
+            if !declared.contains(region.value) {
+                return fail(region.span, "undeclared explicit region binder");
+            }
+        }
+    }
+    Ok(())
+}
+
 type Site = (Span, Option<usize>);
 pub(crate) fn check(module: &Module<'_>, registry: &[SourceModule<'_>]) -> Checked<Option<Site>> {
     if !module.items.iter().any(|i| match &i.value {
         Item::Function(f) => has_region(f),
+        Item::Struct(s) => region_struct(s),
         Item::Impl(i) => i.methods.iter().any(|m| has_region(&m.value)),
         _ => false,
     }) {
@@ -183,12 +257,16 @@ pub(crate) fn check(module: &Module<'_>, registry: &[SourceModule<'_>]) -> Check
         .items
         .iter()
         .filter_map(|i| match &i.value {
-            Item::Struct(t) if t.type_parameters.is_empty() => Some(t.name.value),
+            Item::Struct(t) if t.type_parameters.is_empty() && t.region_parameters.is_empty() => Some(t.name.value),
             Item::Enum(t) if t.type_parameters.is_empty() => Some(t.name.value),
             Item::Resource(t) if t.type_parameters.is_empty() => Some(t.name.value),
             _ => None,
         })
         .collect::<HashSet<_>>();
+    let nominal_regions = module.items.iter().filter_map(|item| match &item.value {
+        Item::Struct(s) if s.region_parameters.len() == 1 && s.type_parameters.is_empty() => Some(s.name.value),
+        _ => None
+    }).collect::<HashSet<_>>();
     let mut signatures = HashMap::new();
     let mut first = None;
     let mut names = HashSet::new();
@@ -219,7 +297,7 @@ pub(crate) fn check(module: &Module<'_>, registry: &[SourceModule<'_>]) -> Check
                     {
                         return fail(f.name.span, "unsupported region function shape");
                     }
-                    let signature = region_signature(f, &types)?;
+                    let signature = region_signature(f, &types, &nominal_regions)?;
                     if signature
                         .parameters
                         .iter()
@@ -236,6 +314,11 @@ pub(crate) fn check(module: &Module<'_>, registry: &[SourceModule<'_>]) -> Check
                 .map_err(|e| declaring_module(e, f.source_module, registry))?;
                 signatures.insert(f.name.value, (signature, !f.type_parameters.is_empty()));
                 first.get_or_insert((f.name.span, f.source_module));
+            }
+            Item::Struct(s) if region_struct(s) => {
+                check_struct(s, &types, &nominal_regions)
+                    .map_err(|e| declaring_module(e, s.source_module, registry))?;
+                first.get_or_insert((s.name.span,s.source_module));
             }
             Item::Impl(i) if i.methods.iter().any(|m| has_region(&m.value)) => {
                 let method = i.methods.iter().find(|m| has_region(&m.value)).unwrap();

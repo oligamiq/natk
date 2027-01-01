@@ -319,6 +319,7 @@ impl<'a> Context<'a> {
                     );
                 }
             }
+            Type::RegionApplied { .. } => return Err(error(ty.span, "unlowered nominal region application")),
             Type::Frozen(inner) | Type::Reference { inner, .. } | Type::RegionId { logical: inner, .. } => self.lower_type(inner, env)?,
         }
         Ok(())
@@ -692,7 +693,7 @@ fn ty_has_tuple(t: &Type<'_>) -> bool {
         Type::Tuple(_) => true,
         Type::Applied { arguments, .. } => arguments.iter().any(|a| ty_has_tuple(&a.value)),
         Type::Reference { inner, .. } | Type::Frozen(inner) | Type::RegionId { logical: inner, .. } => ty_has_tuple(&inner.value),
-        Type::Named(_) => false,
+        Type::Named(_) | Type::RegionApplied { .. } => false,
     }
 }
 fn stmt_has_tuple(s: &Statement<'_>) -> bool {
@@ -985,6 +986,7 @@ pub(crate) fn with_associated_functions_mode<R>(
                         value: name,
                     },
                     type_parameters: vec![],
+                    region_parameters: vec![],
                     generic_origin: None,
                     tuple_layout: true,
                     fields,

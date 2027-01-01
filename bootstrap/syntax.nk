@@ -40,8 +40,22 @@ pub fn type_parse(s:&Input,at:u64,limit:u64)->Parsed{
 // Direct function signature identity type. The logical type's actual
 // source range remains separate from the optional explicit region name
 // (including its apostrophe). Other type positions retain old grammar.
+// Exact single-kind nominal region application only in source proof contexts.
+fn signature_logical_type(s:&Input,at:u64,limit:u64)->Parsed{
+    let n:Token=next(&s,at);let a:Span=token_span(n);
+    let angle:Token=next(&s,a.end);let o:Span=token_span(angle);
+    let mark:Token=next(&s,o.end);let q:Span=token_span(mark);
+    if identity(n)&&symbol(&s,angle)==60&&symbol(&s,mark)==39&&q.end<=limit{
+        let name:Token=next(&s,q.end);let r:Span=token_span(name);
+        let close:Token=next(&s,r.end);let c:Span=token_span(close);
+        if !identity(name)||symbol(&s,close)!=62||c.end>limit{return Parsed::Err(c);}
+        let brand:Span=Span{start:q.start,end:r.end};
+        return Parsed::Ok(make(27,a.start,c.end,a.start,a.end,brand.start,brand.end,1,1,span_hash(brand),0));
+    }
+    return type_parse(&s,at,limit);
+}
 pub fn signature_type_parse(s:&Input,at:u64,limit:u64)->Parsed{
-    match type_parse(&s,at,limit){
+    match signature_logical_type(&s,at,limit){
         Parsed::Ok(logical)=>{
             let marker:Token=next(&s,logical.end);let mp:Span=token_span(marker);
             if symbol(&s,marker)!=64{return Parsed::Ok(logical);}

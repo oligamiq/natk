@@ -631,6 +631,7 @@ impl<'a> Index<'a> {
     fn ty(&mut self, t: &Spanned<Type<'a>>) {
         match &t.value {
             Type::Named(n) => self.type_ref(n, t.span),
+            Type::RegionApplied { name, .. } => self.type_ref(name.value, name.span),
             Type::Applied { name, arguments } => {
                 self.type_ref(name.value, name.span);
                 for a in arguments {
