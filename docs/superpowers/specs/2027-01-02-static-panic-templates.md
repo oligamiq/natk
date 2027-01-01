@@ -250,3 +250,43 @@ builds byte-identical to the actually executed preceding strict Stage0 seed
 (SHA256 1dc4475d55c601629b15084cb9d0f12d349ef709a5dbee2d0f313aa1b56d75af);
 all 15 affected Rust parser/lexer/module tests pass. Immutable revision
 composition is checked separately after the scoped candidate commit.
+
+### Native N2 bounded internal source-only coverage
+
+The exact internal `@panic-check` root is not a build profile or a public
+runtime/CLI feature. It requests concrete synchronous ordinary source
+checking only; status 911 is nonzero and guarantees no output artifact,
+optimization proof or diagnostic publication. An ordinary build still
+refuses the same panic with status 910. Status 912 rejects missing or
+incomplete coverage and unsupported contexts (generic, associated, async,
+region/private/host authority and function optimization attributes); 913
+rejects operands without the still-pending named Error contract. Existing
+lexical/body errors retain their packed source spans.
+
+The complete String token and shared raw template walker identify lexical
+references. The actual local ownership table supplies binding row identity,
+type and current state. Only initialized mode-0 u64, bool and nominal Copy
+fieldless enum are admitted. Repeated references to the same local row are
+deduplicated in first-reference order; captured field metadata is temporary
+scratch, truncated before continuing. Live noncopy ownership, transfers and
+borrowed parameters refuse the terminal path. The native body checker
+checks all concrete functions, including unused linked functions, not a
+separate semantic approximation. A panic terminal emits only an invalid
+source marker in scratch, never an instruction, Return, trap or payload.
+Independent function registry/source span and lexical site checks require
+all functions and markers to be visited in order. No source-check path
+calls physical finish/serialization, all scratch is closed, and prepared
+artifact entry points independently reject the marker. Unknown or incomplete
+coverage is never reported as 911. The internal status is not a language
+ABI and is not an invitation to execute panic in Book or Playground.
+
+
+Actual current strict Rust Stage0 and Native 1/2/3 verification yields
+identical 844600-byte Native compilers, SHA256
+870c853ee03179f0df4e5a479caeaddb992a47f612d21eae741b67ddafe12fd0
+on source bundle SHA256
+b43309d06c81910338f28bd491ee9a8c6abd785da0f888b832880f8a69d22d32.
+The 34 N2 source cases (10 positive and 24 rejecting cases) pass on full,
+browser-only and P3-only compilers. The restricted compiler target/safety
+fixtures still pass, and ordinary artifacts remain byte-identical to N1
+for the existing scalar/warning and private owner transfer controls.

@@ -228,6 +228,52 @@ fn panic_hex(b:u64)->u64{
     if b>=97&&b<=102{return b-97+10;}
     return 16;
 }
+// One raw template event. A complete literal is validated by
+// panic_template; the checked-body capture walk reuses exactly this scanner.
+// kind 0: ordinary text/escape; 1: lexical reference; 2: malformed span.
+#[copy]
+pub struct PanicStep{pub kind:u64,pub next:u64,pub start:u64,pub end:u64}
+fn panic_skip(next:u64)->PanicStep{return PanicStep{kind:0,next:next,start:0,end:0};}
+fn panic_bad(a:u64,z:u64)->PanicStep{return PanicStep{kind:2,next:z,start:a,end:z};}
+pub fn panic_step(s:&Input,pos:u64,end:u64)->PanicStep{
+    if pos>=end||end>length(&s){return panic_bad(pos,end);}
+    let b:u64=byte(&s,pos);
+    if b==92{
+        let start:u64=pos;let mut at:u64=pos+1;
+        let c:Decoded=decode(&s,at,end);
+        if c.width==0{return panic_bad(start,at);}
+        at=at+c.width;
+        let scalar:u64=c.scalar;
+        if scalar==110||scalar==114||scalar==116||scalar==48||scalar==92||scalar==34{return panic_skip(at);}
+        if scalar!=117{return panic_bad(start,at);}
+        if at==end||byte(&s,at)!=123{return panic_bad(start,at);}
+        let first:u64=at+1;let mut close:u64=first;
+        while close<end&&byte(&s,close)!=125{close=close+1;}
+        if close==end{return panic_bad(start,end);}
+        if close==first||close-first>6{return panic_bad(start,close+1);}
+        at=first;let mut number:u64=0;
+        while at<close{
+            let d:u64=panic_hex(byte(&s,at));
+            if d>=16{return panic_bad(start,close+1);}
+            number=number*16+d;at=at+1;
+        }
+        if number>1114111||(number>=55296&&number<=57343){return panic_bad(start,close+1);}
+        return panic_skip(close+1);
+    }
+    if pos+1<end&&(b==123||b==125)&&byte(&s,pos+1)==b{return panic_skip(pos+2);}
+    if b==123{
+        let mut close:u64=pos+1;
+        while close<end&&byte(&s,close)!=125{close=close+1;}
+        if close==end{return panic_bad(pos,end);}
+        if close==pos+1{return panic_bad(pos,close+1);}
+        if !panic_identifier(&s,pos+1,close){return panic_bad(pos+1,close);}
+        return PanicStep{kind:1,next:close+1,start:pos+1,end:close};
+    }
+    if b==125{return panic_bad(pos,pos+1);}
+    let plain:Decoded=decode(&s,pos,end);
+    if plain.width==0{return panic_bad(pos,pos+1);}
+    return panic_skip(pos+plain.width);
+}
 pub fn panic_template(s:&Input,a:u64,z:u64)->Token{
     let len:u64=length(&s);
     if a>z||z>len||z-a<2{return Token::Error(span(a,z));}
@@ -242,42 +288,10 @@ pub fn panic_template(s:&Input,a:u64,z:u64)->Token{
     }
     let end:u64=z-1;let mut pos:u64=a+1;
     while pos<end{
-        let b:u64=byte(&s,pos);
-        if b==92{
-            let start:u64=pos;pos=pos+1;
-            let c:Decoded=decode(&s,pos,end);
-            if c.width==0{return Token::Error(span(start,pos));}
-            pos=pos+c.width;
-            let scalar:u64=c.scalar;
-            if scalar==110||scalar==114||scalar==116||scalar==48||scalar==92||scalar==34{continue;}
-            if scalar!=117{return Token::Error(span(start,pos));}
-            if pos==end||byte(&s,pos)!=123{return Token::Error(span(start,pos));}
-            let first:u64=pos+1;let mut close:u64=first;
-            while close<end&&byte(&s,close)!=125{close=close+1;}
-            if close==end{return Token::Error(span(start,end));}
-            if close==first||close-first>6{return Token::Error(span(start,close+1));}
-            let mut at:u64=first;let mut number:u64=0;
-            while at<close{
-                let d:u64=panic_hex(byte(&s,at));
-                if d>=16{return Token::Error(span(start,close+1));}
-                number=number*16+d;at=at+1;
-            }
-            if number>1114111||(number>=55296&&number<=57343){return Token::Error(span(start,close+1));}
-            pos=close+1;continue;
-        }
-        if pos+1<end&&(b==123||b==125)&&byte(&s,pos+1)==b{pos=pos+2;continue;}
-        if b==123{
-            let mut close:u64=pos+1;
-            while close<end&&byte(&s,close)!=125{close=close+1;}
-            if close==end{return Token::Error(span(pos,end));}
-            if close==pos+1{return Token::Error(span(pos,close+1));}
-            if !panic_identifier(&s,pos+1,close){return Token::Error(span(pos+1,close));}
-            pos=close+1;continue;
-        }
-        if b==125{return Token::Error(span(pos,pos+1));}
-        let plain:Decoded=decode(&s,pos,end);
-        if plain.width==0{return Token::Error(span(pos,pos+1));}
-        pos=pos+plain.width;
+        let step:PanicStep=panic_step(&s,pos,end);
+        if step.kind==2{return Token::Error(span(step.start,step.end));}
+        if step.next<=pos||step.next>end{return Token::Error(span(pos,end));}
+        pos=step.next;
     }
     return Token::String(span(a,z));
 }

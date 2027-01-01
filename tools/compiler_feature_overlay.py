@@ -16,7 +16,7 @@ from compiler_features import Composition, FeatureError, _tokens, _match, PAIRS
 # Any change to these sources requires re-auditing the overlay against the
 # actual source and rerunning all restricted artifact acceptance tests.
 REVIEWED_SOURCE_SHA256 = {
-    "bootstrap::bundle_codegen": "d8d2b1ebf462216dd325aa0f18bc990bb786b92be1ca9831543901cf38b14795",
+    "bootstrap::bundle_codegen": "53beda7996b38c2c8ff5ca285e1a4dbf0e4b1bcf14bc8246be946dae6e30be76",
     "bootstrap::wasi_adapter_p1": "5a8cff187a39e65505e7bd9f547d81332988e0c099e77d675bee219534b00c61",
     "bootstrap::wasi_adapter_component": "c3ed89dbe5a1065535613a951222b029de80dead2e87c157ee87de71ce4bb2d3",
     "bootstrap::wasi_adapter_support": "1de222b8fbb405f2bb6840a64628fe61a17e2da0fa3b072ff598d0c50f2d58f6",

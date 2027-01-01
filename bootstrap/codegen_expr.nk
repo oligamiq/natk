@@ -182,11 +182,11 @@ fn emit_zero(out:&mut Block,n:u64)->bool{
     let mut i:u64=0;while i<n{if !i64_const(&mut out,0){return false;}i=i+1;}return true;
 }
 #[copy]
-pub struct EmissionPolicy{pub ordinary:u64,pub optimize:u64,pub flavor:u64,pub physical_return:u64,pub probe:u64}
+pub struct EmissionPolicy{pub ordinary:u64,pub optimize:u64,pub flavor:u64,pub physical_return:u64,pub probe:u64,pub source_check:u64}
 pub fn emission_policy(ordinary:bool,optimize:bool)->EmissionPolicy{
     let mut o:u64=0;let mut p:u64=0;
     if ordinary{o=1;}if optimize{p=1;}
-    return EmissionPolicy{ordinary:o,optimize:p,flavor:0,physical_return:o,probe:0};
+    return EmissionPolicy{ordinary:o,optimize:p,flavor:0,physical_return:o,probe:0,source_check:0};
 }
 pub fn function_emission_policy(ordinary:bool,optimize:bool)->EmissionPolicy{
     let mut policy:EmissionPolicy=emission_policy(ordinary,optimize);policy.physical_return=1;return policy;

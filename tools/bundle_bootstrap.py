@@ -34,7 +34,11 @@ this source/profile, 110+n resolver, 119-129 bounded public region
 signature/source proof (119 valid but representation pending; 122 existential owner witness unproved), 130+n layout,
 150+n signature, 200+n body error. Internal status910 with a source span
 means static panic lowering is unavailable (no artifact, not source-check
-success). Driver allocation/publication errors are otherwise unpacked values >=800. Without a bundle path only raw fields are decoded.
+success). The internal exact @panic-check route returns nonzero 911 only for
+complete bounded source-only coverage with no Wasm/proof/diagnostic output;
+912 means unsupported or incomplete source-only coverage, and 913 means
+named Error checking is not implemented. These are not language/host ABI.
+Driver allocation/publication errors are otherwise unpacked values >=800. Without a bundle path only raw fields are decoded.
 """
 from __future__ import annotations
 

@@ -250,3 +250,46 @@ existing capture/terminal/ownership and no-artifact regressions.
 - [ ] N2 distinct source-only semantic coverage (actual typed lexical
   captures, enum/Copy and terminal/ownership proof; no artifact). Until
   then Native N1 is **syntax plus refusal**, not source-check parity.
+
+### Native N2 bounded semantic source-only implementation
+
+- [x] Actual N1 RED: internal `@panic-check` rejected 114 with no artifact.
+- [x] Share exact raw panic walker, resolve actual checked lexical local
+  identities and Copy scalar/fieldless enum types; temporary capture rows
+  deduplicate by binding identity and retain first reference byte spans.
+- [x] Actual body checker semantic terminal, rejects live owners/transfers
+  and borrowed modes, no Return/trap/payload; complete concrete function
+  registry and lexical site tally with independently verified invalid-code
+  scratch markers. No optimization source/proof claim, artifact/proof/diag
+  publication route, or public CLI/Book support. Unsupported contexts fail
+  closed, named Error contract remains pending.
+- [x] Actual 34 source fixtures: 10 internal 911/ordinary910 positives and
+  24 rejected errors including malformed, shadowing, owner/borrow, linked
+  invalid and unrelated function errors, unvisited top-level sites and
+  required optimization policy. Actual compiled local capture probe returned
+  42, verifying inner-local shadowing, first reference order/byte spans,
+  deduplication and untouched preexisting scratch prefix; no artifact was
+  published by the probe. Existing ordinary compilation remains separate.
+- [x] Add N1/N2 actual tests to the existing CI fixed-point site step; no
+  extra compiler build. Exact overlay source re-audited: all 23 gated
+  import identities and three target functions unchanged, both unique
+  target guards remain structurally identifiable.
+- [x] Current T3b-II Rust CLI strict Stage0 SHA256
+  dd026cfa2ddb82a6f6443350c786278f25c14e5e5fa094a89afedfa56fa5185f,
+  actual Native generations 1/2/3 identical 844600 bytes SHA256
+  870c853ee03179f0df4e5a479caeaddb992a47f612d21eae741b67ddafe12fd0,
+  source bundle SHA256 b43309d06c81910338f28bd491ee9a8c6abd785da0f888b832880f8a69d22d32.
+  Full N1/N2, T1/T2, Flavor, async, Region 418, Web stack/callback and
+  private typed admission/transfer (10 ordinary byte-identical files) pass.
+  Actual CI smoke samples 66/42, warning retained, invalid no output and
+  ordinary byte parity pass. Actual restricted browser 754378B and P3-only
+  797150B pass target/safety/ordinary parity plus N1/N2 same fixtures.
+- [ ] Immutable revision compose pin proof after exact scoped commit.
+
+The independent helper fixture is reproducible using the existing verified
+compiler command, without a second Cargo target or changes to CI's compiler
+build: `python3 tools/test_native_panic_source.py path/to/stage2-command.wasm
+--capture-probe`. The optional direct helper guest runs with production
+JS backing, asserts return 42 and absence of output. The CI step uses the
+34 lightweight ordinary source coverage cases without recompiling the
+full bootstrap module closure for the optional probe.

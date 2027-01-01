@@ -86,7 +86,7 @@ fn word_parts(s:&Input,a:u64,b:u64,x:str16,y:str16)->bool{
 // identity. The caller explicitly chooses the target; all source spans
 // remain absolute offsets in the same immutable request.
 fn target_path(s:&Input,a:u64,b:u64)->u64{
-    if a==b||word(&s,a,b,"@core-release")||word(&s,a,b,"@core-debug")||word(&s,a,b,"@web-stack")||word(&s,a,b,"@web-stack-dbg")||word(&s,a,b,"@web-callback")||word_parts(&s,a,b,"@web-callback","-dbg"){return 0;}
+    if a==b||word(&s,a,b,"@panic-check")||word(&s,a,b,"@core-release")||word(&s,a,b,"@core-debug")||word(&s,a,b,"@web-stack")||word(&s,a,b,"@web-stack-dbg")||word(&s,a,b,"@web-callback")||word_parts(&s,a,b,"@web-callback","-dbg"){return 0;}
     if word(&s,a,b,"@wasi-p1")||word(&s,a,b,"@wasi-p1-debug"){return 1;}
     if word(&s,a,b,"@wasi-p2")||word(&s,a,b,"@wasi-p2-debug"){return 2;}
     if word(&s,a,b,"@wasi-p3")||word(&s,a,b,"@wasi-p3-debug"){return 3;}
@@ -101,6 +101,12 @@ pub fn request_target(s:&Input,t:&Block)->u64{
     if a!=0||b==missing(){return missing();}
     return target_path(&s,a,b);
 }
+// Internal source-only request; ordinary artifact interfaces must still
+// refuse static panic. No language syntax, runtime target or host authority.
+pub fn request_panic_check(s:&Input,t:&Block)->bool{
+    let a:u64=record_field(&t,0,2);let b:u64=record_field(&t,0,3);
+    return record_field(&t,0,0)==1&&a==0&&b!=missing()&&word(&s,a,b,"@panic-check");
+}
 // Web reporting is transport metadata, independent of target and optimization.
 pub fn request_web_mode(s:&Input,t:&Block)->u64{
     let a:u64=record_field(&t,0,2);let b:u64=record_field(&t,0,3);
@@ -112,7 +118,7 @@ pub fn request_web_mode(s:&Input,t:&Block)->u64{
 pub fn request_optimize(s:&Input,t:&Block)->bool{
     let a:u64=record_field(&t,0,2);let b:u64=record_field(&t,0,3);
     if a!=0||b==missing(){return false;}
-    return !word(&s,a,b,"@core-debug")&&!word(&s,a,b,"@web-stack-dbg")&&!word_parts(&s,a,b,"@web-callback","-dbg")&&!word(&s,a,b,"@wasi-p1-debug")&&!word(&s,a,b,"@wasi-p2-debug")&&!word(&s,a,b,"@wasi-p3-debug")&&!word(&s,a,b,"@typed-copy-dbg")&&!word(&s,a,b,"@typed-owner-dbg")&&!word_parts(&s,a,b,"@typed-member","-dbg");
+    return !word(&s,a,b,"@panic-check")&&!word(&s,a,b,"@core-debug")&&!word(&s,a,b,"@web-stack-dbg")&&!word_parts(&s,a,b,"@web-callback","-dbg")&&!word(&s,a,b,"@wasi-p1-debug")&&!word(&s,a,b,"@wasi-p2-debug")&&!word(&s,a,b,"@wasi-p3-debug")&&!word(&s,a,b,"@typed-copy-dbg")&&!word(&s,a,b,"@typed-owner-dbg")&&!word_parts(&s,a,b,"@typed-member","-dbg");
 }
 fn reserved(s:&Input,a:u64,b:u64)->bool{return word(&s,a,b,"u64")||word(&s,a,b,"bool")||word(&s,a,b,"str16");}
 pub fn find_module(s:&Input,t:&Block,a:u64,b:u64)->u64{

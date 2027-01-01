@@ -1,0 +1,31 @@
+use std::io::input::Input;use std::io::input::Open;use std::io::input::acquire;use std::io::input::release;use std::io::input::length;
+use alloc::words::Provider;use alloc::words::Block;use alloc::words::ProviderResult;use alloc::words::BlockResult;use alloc::words::Closing;
+use alloc::words::open;use alloc::words::allocate;use alloc::words::close;use alloc::words::finish;
+use alloc::words::length as words_length;use alloc::words::get;use alloc::words::push;use alloc::words::Word;use alloc::words::Status;
+use bootstrap::ownership::bind_local;use bootstrap::ownership::OwnerResult;
+use bootstrap::codegen_body::panic_capture_fields;use bootstrap::semantic::CheckResult;
+fn read(b:&Block,i:u64)->u64{match get(&b,i){Word::Ok(v)=>{return v;},Word::Err(e)=>{return 99;},}}
+fn inspect(s:&Input,layout:&Block,locals:&mut Block,fields:&mut Block)->u64{
+    let outer:OwnerResult=bind_local(&s,&mut locals,0,1,1,0,0,1,0,0);
+    let inner:OwnerResult=bind_local(&s,&mut locals,2,3,2,0,0,2,1,0);
+    let y:OwnerResult=bind_local(&s,&mut locals,4,5,1,0,0,2,2,0);
+    if outer.code!=0||inner.code!=0||y.code!=0||outer.value==inner.value{return 1;}
+    match push(&mut fields,77){Status::Ok=>{},Status::Err(e)=>{return 2;},}
+    let end:u64=length(&s);let proof:CheckResult=panic_capture_fields(&s,&layout,&locals,&mut fields,6,end);
+    if proof.code!=0||proof.value!=2||words_length(&fields)!=9{return 3;}
+    if read(&fields,0)!=77||read(&fields,1)!=inner.value||read(&fields,2)!=2||read(&fields,3)!=8||read(&fields,4)!=9{return 4;}
+    if read(&fields,5)!=y.value||read(&fields,6)!=1||read(&fields,7)!=12||read(&fields,8)!=13{return 5;}
+    return 42;
+}
+fn fields(s:&Input,p:&Provider,layout:&Block,locals:&mut Block)->u64{
+    match allocate(&p,64){BlockResult::Ok(b)=>{let mut f:Block=b;let r:u64=inspect(&s,&layout,&mut locals,&mut f);close(f);return r;},BlockResult::Err(e)=>{return 6;},}
+}
+fn locals(s:&Input,p:&Provider,layout:&Block)->u64{
+    match allocate(&p,64){BlockResult::Ok(b)=>{let mut l:Block=b;let r:u64=fields(&s,&p,&layout,&mut l);close(l);return r;},BlockResult::Err(e)=>{return 7;},}
+}
+fn tables(s:&Input,p:&Provider)->u64{
+    match allocate(&p,64){BlockResult::Ok(l)=>{let r:u64=locals(&s,&p,&l);close(l);return r;},BlockResult::Err(e)=>{return 8;},}
+}
+fn settle(p:Provider)->u64{match finish(p){Closing::Closed=>{return 0;},Closing::Busy(p)=>{return settle(p);},}}
+fn go(s:&Input)->u64{match open(){ProviderResult::Ok(p)=>{let r:u64=tables(&s,&p);return r+settle(p);},ProviderResult::Err(e)=>{return 9;},}}
+fn main()->u64{match acquire(){Open::Ok(s)=>{let r:u64=go(&s);release(s);return r;},Open::Err(e)=>{return 10;},}}

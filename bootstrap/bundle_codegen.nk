@@ -33,6 +33,7 @@ use bootstrap::module_parser::item;
 use bootstrap::resolve::Resolution;
 use bootstrap::resolve::build;
 use bootstrap::resolve::request_target;
+use bootstrap::resolve::request_panic_check;
 use bootstrap::resolve::request_optimize;
 use bootstrap::resolve::request_web_mode;
 use bootstrap::resolve::lookup;
@@ -98,6 +99,7 @@ use bootstrap::emitter::i64_const;
 use bootstrap::emitter::local_get;
 use bootstrap::emitter::local_set;
 use bootstrap::codegen_body::emit_function_result;
+use bootstrap::codegen_body::check_panic_source_function;
 use bootstrap::codegen_body::probe_receiver_function;
 use bootstrap::codegen_body::capture_check_trace;
 use bootstrap::codegen_body::emit_terminal_pending;
@@ -1128,25 +1130,54 @@ fn debug_output_supported(s:&Input,symbols:&Block,sigs:&Block,target:u64)->bool{
 // source units (including linked/unused generic bodies); a real keyword is
 // never inferred from comments, literal bytes or identifier prefixes.
 // 910 means static panic lowering is unavailable, never source-check success.
-fn panic_artifact_gate(s:&Input,symbols:&Block)->u64{
-    let len:u64=input_length(&s);let mut i:u64=0;
+fn panic_sites(s:&Input,symbols:&Block,first_only:bool)->CheckResult{
+    let len:u64=input_length(&s);let mut i:u64=0;let mut count:u64=0;
     while i<symbol_count(&symbols){
         if symbol_field(&symbols,i,0)==1{
             let start:u64=symbol_field(&symbols,i,4);let end:u64=symbol_field(&symbols,i,5);
-            if start>end||end>len{return 100;}
+            if start>end||end>len{return CheckResult{code:100,start:0,end:0,value:0};}
             let mut pos:u64=start;
             while pos<end{
                 let token:Token=next(&s,pos);let q:Span=token_span(token);
                 if q.start>=end{break;}
-                if q.end<=pos||q.end>end{return pack_status(112,q.start,q.end);}
+                if q.end<=pos||q.end>end{return CheckResult{code:112,start:q.start,end:q.end,value:0};}
                 if keyword(&s,token,"panic"){
                     match statement(&s,q.start,end,false){
-                        Parsed::Ok(n)=>{if n.kind!=49{return pack_status(112,q.start,q.end);}return pack_status(910,n.start,n.end);},
-                        Parsed::Err(e)=>{return pack_status(112,e.start,e.end);},
+                        Parsed::Ok(n)=>{
+                            if n.kind!=49{return CheckResult{code:112,start:q.start,end:q.end,value:0};}
+                            if first_only{return CheckResult{code:910,start:n.start,end:n.end,value:1};}
+                            count=count+1;
+                        },
+                        Parsed::Err(e)=>{return CheckResult{code:112,start:e.start,end:e.end,value:0};},
                     }
                 }
                 pos=q.end;
             }
+        }
+        i=i+1;
+    }
+    return CheckResult{code:0,start:0,end:0,value:count};
+}
+fn panic_artifact_gate(s:&Input,symbols:&Block)->u64{
+    let r:CheckResult=panic_sites(&s,&symbols,true);
+    if r.code!=0{return pack_status(r.code,r.start,r.end);}
+    return 0;
+}
+// This first Native semantic coverage is ordinary concrete synchronous
+// source only. Do not let generic elision, associated/host/region/typed
+// authority or optimization proofs be mistaken for checked panic bodies.
+fn panic_check_context(s:&Input,symbols:&Block)->u64{
+    let mut i:u64=0;
+    while i<symbol_count(&symbols){
+        let k:u64=symbol_field(&symbols,i,0);let kind:u64=symbol_field(&symbols,i,6);let flags:u64=symbol_field(&symbols,i,7);
+        if (k==1&&flags!=0)||k==4||k==5||(k==2&&((kind!=60&&kind!=64&&kind!=65)||(flags&~1)!=0)){
+            return pack_status(912,symbol_field(&symbols,i,4),symbol_field(&symbols,i,5));
+        }
+        if k==2&&kind==60{
+            let start:u64=symbol_field(&symbols,i,4);let end:u64=symbol_field(&symbols,i,5);
+            // Function optimization attributes are not silently certified by
+            // source-only coverage. Nominal Copy/layout attributes stay.
+            let first:Token=next(&s,start);if symbol(&s,first)==35{return pack_status(912,start,end);}
         }
         i=i+1;
     }
@@ -1161,7 +1192,12 @@ pub fn prepare_bundle_initial(s:&Input,symbols:&mut Block,layout:&mut Block,sigs
     if length(&symbols)!=0||length(&layout)!=0||length(&sigs)!=0{return initial_bad(100);}
     let r:Resolution=build(&s,&mut symbols);
     if r.code!=0{return initial_bad(pack_status(110+r.code,r.start,r.end));}
-    let panic_gate:u64=panic_artifact_gate(&s,&symbols);if panic_gate!=0{return initial_bad(panic_gate);}
+    let panic_gate:u64=panic_artifact_gate(&s,&symbols);
+    if request_panic_check(&s,&symbols){
+        if panic_gate==0{return initial_bad(912);}
+        if (panic_gate&1023)!=910{return initial_bad(panic_gate);}
+        let context:u64=panic_check_context(&s,&symbols);if context!=0{return initial_bad(context);}
+    }else if panic_gate!=0{return initial_bad(panic_gate);}
     let region:Resolution=check_region_signatures(&s,&symbols,&mut layout);
     if region.code!=0{return initial_bad(pack_status(region.code,region.start,region.end));}
     // All typed modes are private requests, never host authorization.
@@ -1192,6 +1228,20 @@ pub fn prepare_bundle_initial(s:&Input,symbols:&mut Block,layout:&mut Block,sigs
 pub fn finish_prepare_bundle(s:&Input,symbols:&Block,layout:&mut Block,sigs:&mut Block,main:u64)->Prepared{
     let sig:SignatureResult=seal(&s,&symbols,&mut layout,&mut sigs,main);
     if sig.code!=0{return preparation(pack_status(150+sig.code,sig.start,sig.end),0);}
+    if request_panic_check(&s,&symbols){
+        if host_count(&sigs)!=0||requires_receiver_probe(&s,&symbols){return preparation(912,0);}
+        let n:u64=input_length(&s);let mut span:u64=0;let mut i:u64=0;
+        while i<record_count(&sigs){
+            if record_field(&sigs,i,0)==1&&record_field(&sigs,i,10)==0{
+                let a:u64=record_field(&sigs,i,8);let b:u64=record_field(&sigs,i,9);
+                if a>=b||b>n{return preparation(100,0);}
+                if b-a>span{span=b-a;}
+            }
+            i=i+1;
+        }
+        if span==0{return preparation(912,0);}
+        return Prepared{code:0,body_span:span,proof_words:0,diagnostic_words:0};
+    }
     let target:u64=request_target(&s,&symbols);
     if target==4||target==5||target==6{
         if !typed_group(&sigs)||(target==6&&!typed_member_group(&sigs)){return preparation(108,0);}
@@ -1228,6 +1278,46 @@ pub fn finish_prepare_bundle(s:&Input,symbols:&Block,layout:&mut Block,sigs:&mut
 fn clear_scratch(b:&mut Block)->bool{
     match truncate(&mut b,0){Status::Ok=>{return true;},Status::Err(e)=>{return false;},}
 }
+// No output owner or artifact serialization is authorized on this route.
+// 911 is source-only coverage, not successful compilation. Verify actual
+// per-body source markers and the complete lexical site tally independently.
+pub fn check_prepared_panic(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block)->u64{
+    if !request_panic_check(&s,&symbols)||host_count(&sigs)!=0{return 912;}
+    let context:u64=panic_check_context(&s,&symbols);if context!=0{return context;}
+    let expected:CheckResult=panic_sites(&s,&symbols,false);
+    if expected.code!=0{return pack_status(expected.code,expected.start,expected.end);}
+    if expected.value==0{return 912;}
+    let mut expected_functions:u64=0;let mut j:u64=0;
+    while j<symbol_count(&symbols){
+        if symbol_field(&symbols,j,0)==2&&symbol_field(&symbols,j,6)==60{expected_functions=expected_functions+1;}j=j+1;
+    }
+    let mut visited:u64=0;let mut functions:u64=0;let mut last:u64=missing();let mut i:u64=0;
+    while i<record_count(&sigs){
+        if record_field(&sigs,i,0)==1&&record_field(&sigs,i,10)==0{
+            let owner:u64=record_field(&sigs,i,1);
+            if owner>=symbol_count(&symbols)||(last!=missing()&&owner<=last)||symbol_field(&symbols,owner,0)!=2||symbol_field(&symbols,owner,6)!=60{return 912;}
+            let a:u64=symbol_field(&symbols,owner,4);let z:u64=symbol_field(&symbols,owner,5);
+            match item(&s,a,z){
+                Parsed::Ok(n)=>{if n.kind!=60||n.start!=a||n.end!=z||n.body_start!=record_field(&sigs,i,8)||n.body_end!=record_field(&sigs,i,9){return pack_status(912,a,z);}},
+                Parsed::Err(e)=>{return pack_status(112,e.start,e.end);},
+            }
+            last=owner;functions=functions+1;
+            let r:CheckResult=check_panic_source_function(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,i);
+            let l:bool=clear_scratch(&mut locals);let st:bool=clear_scratch(&mut states);
+            let d:bool=clear_scratch(&mut decls);let c:bool=clear_scratch(&mut code);
+            if !l||!st||!d||!c{return 100;}
+            if r.code!=0{
+                if r.code>=910{return pack_status(r.code,r.start,r.end);}
+                return pack_status(200+r.code,r.start,r.end);
+            }
+            visited=visited+r.value;
+        }
+        i=i+1;
+    }
+    if visited!=expected.value||functions!=expected_functions{return 912;}
+    return 911;
+}
+
 fn clear_receiver_probe(locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,proofs:&mut Block)->bool{
     let l:bool=clear_scratch(&mut locals);let s:bool=clear_scratch(&mut states);
     let d:bool=clear_scratch(&mut decls);let c:bool=clear_scratch(&mut code);
@@ -1320,6 +1410,7 @@ struct Compilation{code:u64,closed_effect:u64}
 fn compiled(code:u64,closed_effect:bool)->Compilation{let mut kind:u64=0;if closed_effect{kind=1;}return Compilation{code:code,closed_effect:kind};}
 fn compiled_codrive(code:u64)->Compilation{return Compilation{code:code,closed_effect:2};}
 pub fn compile_prepared(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block)->u64{
+    if request_panic_check(&s,&symbols){return 912;}
     let panic_gate:u64=panic_artifact_gate(&s,&symbols);if panic_gate!=0{return panic_gate;}
     let warnings:CheckResult=warning_catalog(&s,&symbols,&sigs);
     if warnings.code!=0||warnings.value!=0{return pack_status(107,warnings.start,warnings.end);}
@@ -1475,6 +1566,7 @@ fn collect_combined_expectations(s:&Input,symbols:&Block,sigs:&Block,out:&Block,
 // cardinality of all supported whole-function expectation groups. Hard
 // checks complete first, before any warning can be published.
 pub fn compile_prepared_with_diagnostics(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,diagnostics:&mut Block)->u64{
+    if request_panic_check(&s,&symbols){return 912;}
     let panic_gate:u64=panic_artifact_gate(&s,&symbols);if panic_gate!=0{return panic_gate;}
     if length(&diagnostics)!=0{return 100;}
     let warnings:CheckResult=warning_catalog(&s,&symbols,&sigs);
@@ -1748,6 +1840,7 @@ fn compile_prepared_inner(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,loca
 // initially empty caller-authorized proof Block. No Pending or backing
 // code generation is admitted on this exact root-statement proof path.
 pub fn compile_prepared_with_proofs(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,proofs:&mut Block)->u64{
+    if request_panic_check(&s,&symbols){return 912;}
     let panic_gate:u64=panic_artifact_gate(&s,&symbols);if panic_gate!=0{return panic_gate;}
     let warnings:CheckResult=warning_catalog(&s,&symbols,&sigs);
     let evidence:StatementEvidence=statement_evidence(&s,&symbols,&sigs);
@@ -1759,6 +1852,7 @@ pub fn compile_prepared_with_proofs(s:&Input,symbols:&Block,layout:&Block,sigs:&
 // Both independently reserved owners are required for a pure ordinary
 // statement proof with any advisory scope. No Pending or backing emission.
 pub fn compile_prepared_with_proofs_and_diagnostics(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,proofs:&mut Block,diagnostics:&mut Block)->u64{
+    if request_panic_check(&s,&symbols){return 912;}
     let panic_gate:u64=panic_artifact_gate(&s,&symbols);if panic_gate!=0{return panic_gate;}
     if length(&diagnostics)!=0{return 100;}
     let warnings:CheckResult=warning_catalog(&s,&symbols,&sigs);
