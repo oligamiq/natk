@@ -1,5 +1,7 @@
 # Natk
 
+[日本語](README.ja.md)
+
 Natk is an experimental programming language and WebAssembly compiler focused on
 explicit computation, ownership, memory and external resources. Its design
 uses typed state transitions and checks whether required optimizations are
@@ -24,9 +26,9 @@ be executed, edited and reset in the browser; diagnostic examples use the real
 compiler. The browser runtime is a bounded pure Core Wasm environment, not a
 general WASI host.
 
-The book's two public mirrors are automatically updated from verified main
-builds. Playground release artifacts are also built by CI, but deployment of the
-separate live Playground is opt-in; it is not necessarily the latest compiler.
+The book's two public mirrors and the separate Playground are automatically
+updated from verified main builds. Playground deployment is independently
+configured and enabled in CI.
 
 ## Install
 
@@ -141,6 +143,9 @@ for details.
   supports full/browser compiler profiles and explicit WASI feature selection.
   See the [composition design and verified invocation](docs/superpowers/specs/2027-01-02-compiler-build-composition.md).
   This is not a general language-level compile-time feature system.
+  The current source provides `natk compiler build`; see the
+  [CLI reference](natk-cli/README.md) for the required trusted checkout and
+  verified compiler command, as well as feature and profile options.
 
 ## Editor support
 
