@@ -208,6 +208,8 @@ jobs:
           bash "$RUNNER_TEMP/source-snapshot/source/book/tools/check-current-examples.sh" "$RUNNER_TEMP/natk-cli-target/release/natk"
           mdbook build "$RUNNER_TEMP/source-snapshot/source/book" -d "$RUNNER_TEMP/tutorial-html"
           python3 "$RUNNER_TEMP/source-snapshot/source/book/tools/check-highlighting.py" "$RUNNER_TEMP/tutorial-html"
+          python3 "$RUNNER_TEMP/source-snapshot/source/book/tools/fix-404-base.py" "$RUNNER_TEMP/tutorial-html"
+          python3 "$RUNNER_TEMP/source-snapshot/source/book/tools/check-subpath.py" "$RUNNER_TEMP/tutorial-html"
           cp "$RUNNER_TEMP/source-snapshot/SNAPSHOT.txt" "$RUNNER_TEMP/tutorial-html/CI-SNAPSHOT.txt"
           mkdir -p target/tutorial-ci-dist
           python3 ci/archive.py --source "$RUNNER_TEMP/tutorial-html" --archive "target/tutorial-ci-dist/natk-tutorial-$GITHUB_SHA.zip" \
@@ -354,4 +356,93 @@ jobs:
             sleep 5
           done
           echo "Published tutorial did not match expected revision/content" >&2
+          exit 1
+
+  prepare-book-github:
+    # The exact same site artifact is deployed independently of native release
+    # reproducibility, so a book-only retry never needs to overwrite a release.
+    if: github.repository == 'oligamiq/natk' && github.ref == 'refs/heads/main'
+    needs: site
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      build_sha256: ${{ steps.verify.outputs.build_sha256 }}
+      index_sha256: ${{ steps.verify.outputs.index_sha256 }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: tutorial-${{ github.sha }}-${{ github.run_attempt }}
+          path: deploy-github-book-assets
+      - name: Verify and extract identical static tutorial archive
+        id: verify
+        run: |
+          set -euo pipefail
+          python3 ci/test-book-deploy.py
+          python3 ci/verify-book-deploy.py \
+            "deploy-github-book-assets/natk-tutorial-$GITHUB_SHA.zip" \
+            "deploy-github-book-assets/natk-tutorial-$GITHUB_SHA.zip.sha256" \
+            "$GITHUB_SHA" "$RUNNER_TEMP/natk-book-static"
+          printf 'build_sha256=%s\nindex_sha256=%s\n' \
+            "$(sha256sum "$RUNNER_TEMP/natk-book-static/BUILD.json" | cut -d' ' -f1)" \
+            "$(sha256sum "$RUNNER_TEMP/natk-book-static/index.html" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          name: github-pages-book-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/natk-book-static
+          include-hidden-files: true
+
+  deploy-book-github:
+    if: github.repository == 'oligamiq/natk' && github.ref == 'refs/heads/main'
+    needs: prepare-book-github
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Confirm current main before GitHub Pages deployment
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" == oligamiq/natk ]]
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')" == "$GITHUB_SHA" ]]
+      - uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+        id: deployment
+        with:
+          artifact_name: github-pages-book-${{ github.sha }}-${{ github.run_attempt }}
+      - name: Verify expected GitHub Pages project URL and live bytes
+        env:
+          PAGES_URL: ${{ steps.deployment.outputs.page_url }}
+          BUILD_SHA: ${{ needs.prepare-book-github.outputs.build_sha256 }}
+          INDEX_SHA: ${{ needs.prepare-book-github.outputs.index_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$PAGES_URL" == https://oligamiq.github.io/natk/ ]]
+          [[ "$BUILD_SHA" =~ ^[0-9a-f]{64}$ && "$INDEX_SHA" =~ ^[0-9a-f]{64}$ ]]
+          tmp=$(mktemp -d)
+          trap 'rm -rf -- "$tmp"' EXIT
+          for attempt in {1..12}; do
+            if curl --fail --silent --show-error --max-time 15 \
+              "${PAGES_URL}BUILD.json" -o "$tmp/build.json" \
+              && jq -e --arg rev "$GITHUB_SHA" '.source_revision==$rev and .kind=="tutorial-book" and .target=="html"' "$tmp/build.json" >/dev/null \
+              && [[ "$(sha256sum "$tmp/build.json" | cut -d' ' -f1)" == "$BUILD_SHA" ]] \
+              && curl --fail --silent --show-error --max-time 15 "$PAGES_URL" -o "$tmp/index.html" \
+              && [[ "$(sha256sum "$tmp/index.html" | cut -d' ' -f1)" == "$INDEX_SHA" ]]; then
+              echo "Verified live GitHub Pages Tutorial Book revision $GITHUB_SHA"
+              exit 0
+            fi
+            echo "Waiting for expected tutorial revision (attempt $attempt/12)" >&2
+            sleep 5
+          done
+          echo "Published GitHub Pages tutorial did not match expected revision/content" >&2
           exit 1

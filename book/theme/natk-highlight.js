@@ -24,6 +24,13 @@
                 hljs.QUOTE_STRING_MODE,
                 { className: "meta", begin: /#\[/, end: /\]/, relevance: 0 },
                 { className: "meta", begin: /@[ \t]*[A-Za-z_\u0080-\uFFFF][A-Za-z0-9_\u0080-\uFFFF]*/, relevance: 0 },
+                // `exists` is contextual: only an explicit result binder, not
+                // a reserved keyword or an ordinary nominal type name.
+                {
+                    className: "keyword",
+                    begin: /(?<=->\s*)exists(?=\s*<\s*'[A-Za-z_\u0080-\uFFFF][A-Za-z0-9_\u0080-\uFFFF]*(?:\s*,\s*'[A-Za-z_\u0080-\uFFFF][A-Za-z0-9_\u0080-\uFFFF]*)*\s*>\s*[A-Za-z_(\u0080-\uFFFF])/,
+                    relevance: 0
+                },
                 { className: "symbol", begin: /'[A-Za-z_\u0080-\uFFFF][A-Za-z0-9_\u0080-\uFFFF]*/, relevance: 0 },
                 {
                     className: "number",

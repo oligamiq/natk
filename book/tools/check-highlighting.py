@@ -21,9 +21,12 @@ fn calc<'a>(x: Counter @ id<'a>, first: bool) -> u64 {
     let n: u64 = 0xff + 0b10 + 0o7 + 1_000 + 2.5e+3;
     let 日本fn: u64 = 2;
     let flag = true;
+    let exists: u64 = 0;
     let s: str16 = "a \\"quote\\" <tag> fx";
     return n;
 }
+struct exists<'a> { size: u64 }
+fn same<'a>(x: exists<'a>) -> exists<'a> { return x; }
 """
 
 PROBE = r"""
@@ -123,11 +126,15 @@ def main():
         region = next(block for block in results["regions.html"]["blocks"] if "fn choose<'a>" in block["text"])
         assert token(region, "keyword", "fn") and token(region, "meta", "@ id")
         assert token(region, "symbol", "'a")
+        existential = next(block for block in results["regions.html"]["blocks"] if "fn new_arena() -> exists" in block["text"])
+        assert token(existential, "keyword", "exists"), "explicit result binder not highlighted"
+        assert token(existential, "symbol", "'r") and token(existential, "keyword", "fn")
         assert started["shell"]["tokens"], "existing shell highlighting lost"
         assert started["plain"]["tokens"] == [], "plain text unexpectedly highlighted"
         fixture = started["fixture"]
         assert fixture["text"] == SOURCE, "highlighting changed literal source"
-        assert fixture["tokens"].count(["hljs-keyword", "fn"]) == 1, "identifier or comment colored as keyword"
+        assert fixture["tokens"].count(["hljs-keyword", "fn"]) == 2, "identifier or comment colored as keyword"
+        assert not token(fixture, "keyword", "exists"), "ordinary identifier or nominal type incorrectly reserved"
         expected = (
             ("comment", "// fn not a keyword"),
             ("comment", "/* @id<'a> */"),

@@ -112,6 +112,37 @@ python3 ci/verify-book-deploy.py natk-tutorial-<sha>.zip \
   natk-tutorial-<sha>.zip.sha256 <sha> /new/book-static
 ```
 
+## GitHub Pages Tutorial Book mirror
+
+The same verified static tutorial archive is also published to
+<https://oligamiq.github.io/natk/>. The public `oligamiq/natk` repository has
+Pages configured with GitHub Actions as its source (`build_type=workflow`),
+and its `github-pages` deployment environment allows only the main branch.
+Do not set a custom domain or copy Cloudflare credentials into this workflow.
+
+`prepare-book-github` depends on the successful `site` job rather than native
+release publication. It reruns the same checksum, manifest and snapshot gate
+used by Cloudflare, extracts only the vetted book files and uses the official
+pinned upload-pages-artifact action. No archive content is changed after
+verification. The narrowly scoped `deploy-book-github` job receives GitHub's
+built-in Pages and OIDC permissions only, confirms current main, and deploys
+that artifact with the official pinned deploy-pages action. It verifies the
+exact project URL, BUILD.json source revision and homepage/manifest hashes
+against the extracted artifact. Cloudflare Pages and Playground remain
+independent. The generated 404 is normalized before archiving to a standalone
+page that does not request resources from a repository-owner site's root.
+
+The HTML is tested using actual Chrome and local HTTP mounts at both `/` and
+`/natk/`, including relative links, search index/results, Natk syntax colors,
+and a deeply missing URL's custom 404 return link. Both hosts receive the same
+artifact, not differently patched mirrors. Reproduce locally:
+
+```sh
+mdbook build book
+python3 book/tools/fix-404-base.py target/tutorial-book
+python3 book/tools/check-subpath.py target/tutorial-book
+```
+
 ## Local non-publishing checks
 
 ```sh

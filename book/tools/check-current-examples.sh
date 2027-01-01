@@ -59,4 +59,11 @@ reject region-ambiguous 'ambiguous output region' check book/examples/region-amb
 # Swapping only the declared output regions must be rejected, not gated as valid.
 sed "s/-> (Option<Node @ id<'x>>, Node @ id<'y>)/-> (Option<Node @ id<'y>>, Node @ id<'x>)/" book/examples/region-compound.nk >"$tmp/region-compound-swapped.nk"
 reject region-compound-swapped 'return region relation' check "$tmp/region-compound-swapped.nk"
+reject region-existential 'existential result owner construction or packing not established' check book/examples/region-existential.nk
+reject region-existential-build 'existential result owner construction or packing not established' build book/examples/region-existential.nk -o "$tmp/region-existential.wasm"
+test ! -e "$tmp/region-existential.wasm"
+sed "s/new_arena() -> exists<'r>/new_arena<'r>() ->/" book/examples/region-existential.nk >"$tmp/region-return-only.nk"
+reject region-return-only 'return-only region' check "$tmp/region-return-only.nk"
+sed "s/new_arena() ->/new_arena(x: Arena<'r>) ->/" book/examples/region-existential.nk >"$tmp/region-existential-input.nk"
+reject region-existential-input 'undeclared explicit region binder' check "$tmp/region-existential-input.nk"
 printf 'Current tutorial verification: %s cases passed; 0 failed\n' "$passed"
