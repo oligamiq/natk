@@ -4,7 +4,7 @@
 use super::*;
 
 const MAX_AREAS: usize = 256;
-const HEADER_WORDS: usize = 2;
+const HEADER_WORDS: usize = 3;
 const VACANT: u64 = 0;
 const OCCUPIED: u64 = 1;
 
@@ -14,6 +14,17 @@ const OCCUPIED: u64 = 1;
 pub(super) struct AreaId {
     pub(super) instance: u64,
     pub(super) token: u64,
+}
+
+/// Opaque identity of one actual occupied entry, not an access bearer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct AreaMemberId {
+    instance: u64,
+    allocation: u64,
+    domain: DomainId,
+    layout: LayoutId,
+    index: usize,
+    generation: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,7 +54,7 @@ pub(super) struct Area<R> {
     stride: usize,
     field_count: usize,
     /// Exactly one word allocation. Each logical entry starts with its
-    /// physical tag and vacant-next words, followed by registered payload.
+    /// physical tag, vacant-next and generation words, then registered payload.
     /// Zero-filled words past the prefix are not logical entries.
     pub(super) words: Vec<u64>,
     /// An actual non-Copy host object in each occupied owner field.
@@ -72,6 +83,14 @@ impl<R> Area<R> {
             OCCUPIED => Ok(AreaTag::Occupied),
             _ => Err(StorageError::WrongState),
         }
+    }
+    fn generation(&self, index: usize) -> Result<u64, StorageError> {
+        let tag = self.tag(index)?;
+        let generation = self.words[self.word_start(index) + 2];
+        if tag == AreaTag::Occupied && generation == 0 {
+            return Err(StorageError::WrongState);
+        }
+        Ok(generation)
     }
     fn owner_row_empty(&self, index: usize) -> bool {
         let start = self.owner_start(index);
@@ -146,10 +165,17 @@ fn checked_old_entry<R: TypedOwner>(
 
 /// Infallible mutation after complete entry/layout validation and actual
 /// old-owner extraction. Every owner slot at this index is known empty.
-fn write_entry<R>(area: &mut Area<R>, layout: &Layout, index: usize, entry: AreaEntry<R>) -> u64 {
+fn write_entry<R>(
+    area: &mut Area<R>,
+    layout: &Layout,
+    index: usize,
+    generation: u64,
+    entry: AreaEntry<R>,
+) -> u64 {
     let base = area.word_start(index);
     let owners = area.owner_start(index);
     area.words[base..base + area.stride].fill(0);
+    area.words[base + 2] = generation;
     let mut writes = 0;
     match entry {
         AreaEntry::Vacant(next) => {
@@ -279,6 +305,51 @@ impl<R: TypedOwner> TypedStorage<R> {
         self.area(id)?.tag(index)
     }
 
+    pub(super) fn mint_area_member(
+        &self,
+        id: AreaId,
+        index: usize,
+    ) -> Result<AreaMemberId, StorageError> {
+        let allocation = self.area_key(id)?;
+        let area = &self.areas[&allocation];
+        if area.tag(index)? != AreaTag::Occupied {
+            return Err(StorageError::InvalidMember);
+        }
+        Ok(AreaMemberId {
+            instance: self.instance,
+            allocation,
+            domain: area.domain,
+            layout: area.layout,
+            index,
+            generation: area.generation(index)?,
+        })
+    }
+
+    pub(super) fn validate_area_member(
+        &self,
+        id: AreaId,
+        member: AreaMemberId,
+    ) -> Result<(), StorageError> {
+        let allocation = self.area_key(id)?;
+        let area = &self.areas[&allocation];
+        if member.instance != self.instance {
+            return Err(StorageError::WrongInstance);
+        }
+        if member.domain != area.domain {
+            return Err(StorageError::WrongDomain);
+        }
+        if member.layout != area.layout {
+            return Err(StorageError::WrongLayout);
+        }
+        if member.allocation != allocation
+            || area.tag(member.index)? != AreaTag::Occupied
+            || area.generation(member.index)? != member.generation
+        {
+            return Err(StorageError::InvalidMember);
+        }
+        Ok(())
+    }
+
     pub(super) fn append_area(
         &mut self,
         old: AreaId,
@@ -315,7 +386,8 @@ impl<R: TypedOwner> TypedStorage<R> {
         // The checked key/layout belong to unchanged same-engine tables;
         // no allocation or recoverable error remains from here.
         let area = self.areas.get_mut(&key).expect("validated area");
-        let writes = write_entry(area, &self.layouts[&layout], index, value);
+        let generation = u64::from(matches!(&value, AreaEntry::Occupied(_)));
+        let writes = write_entry(area, &self.layouts[&layout], index, generation, value);
         area.prefix += 1;
         area.token = token;
         self.report.area_appends = self.report.area_appends.saturating_add(1);
@@ -338,15 +410,23 @@ impl<R: TypedOwner> TypedStorage<R> {
                 .ok_or(StorageError::InvalidLayout)?;
             let (tag, copies) = checked_old_entry(area, layout, index)?;
             validate_entry(layout, &value)?;
+            let generation = area.generation(index)?;
+            let generation = if matches!(&value, AreaEntry::Occupied(_)) {
+                generation
+                    .checked_add(1)
+                    .ok_or(StorageError::HandleExhausted)?
+            } else {
+                generation
+            };
             let mut removed = Vec::new();
             if tag == AreaTag::Occupied {
                 removed
                     .try_reserve_exact(layout.fields.len())
                     .map_err(|_| StorageError::Capacity)?;
             }
-            Ok((key, area.layout, tag, copies, removed))
+            Ok((key, area.layout, tag, copies, generation, removed))
         })();
-        let (key, layout_id, tag, copies, mut removed) = match checked {
+        let (key, layout_id, tag, copies, generation, mut removed) = match checked {
             Ok(v) => v,
             Err(error) => return Err(AreaRefused { error, value }),
         };
@@ -386,7 +466,7 @@ impl<R: TypedOwner> TypedStorage<R> {
                 AreaEntry::Occupied(removed)
             }
         };
-        let writes = write_entry(area, layout, index, value);
+        let writes = write_entry(area, layout, index, generation, value);
         area.token = token;
         self.report.area_replacements = self.report.area_replacements.saturating_add(1);
         self.report.area_owner_takes = self.report.area_owner_takes.saturating_add(takes);
