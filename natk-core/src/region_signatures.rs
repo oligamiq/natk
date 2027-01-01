@@ -256,11 +256,88 @@ fn region_signature<'src>(
                 return fail(region.span,"unused existential result region binder");
             }
         }
-        // E1 has no verified owner-generation/packing operation; do not
-        // publish this signature as a callable fact or report editor proof.
-        return fail(existential.span,"existential result owner construction or packing not established");
     }
     Ok(Signature{parameters,result})
+}
+
+// A bounded, single-invocation witness. The trusted linker role is the
+// authority; no source spelling or region binder itself denotes allocation.
+fn owner_witness(f: &Function<'_>, module: &Module<'_>) -> bool {
+    let Some(hidden) = &f.result_existential else { return false };
+    if hidden.value.regions.len()!=1 || !f.type_parameters.is_empty() || !f.region_parameters.is_empty() {
+        return false;
+    }
+    let Some(Spanned {value: Type::RegionApplied {name,region},..}) = &f.result else { return false };
+    if region.value != hidden.value.regions[0].value { return false; }
+    let Some(owner) = module.items.iter().find_map(|i| match &i.value {
+        Item::Struct(s) if s.name.value==name.value => Some(s),
+        _=>None,
+    }) else { return false };
+    if !owner.attributes.is_empty() { return false; }
+    let mut params = HashMap::new();
+    for p in &f.parameters {
+        let Type::Named(ty @ ("u64"|"bool"|"str16"))=p.value.ty.value else { return false };
+        if params.insert(p.value.name.value,ty).is_some() { return false; }
+    }
+    let scalar = |value: &Spanned<Expr<'_>>, ty: &str| -> bool {
+        match &value.value {
+            Expr::Name(n)=>params.get(n)==Some(&ty),
+            Expr::Number(raw)=>ty=="u64"&&crate::compiler::literal_u64(raw,value.span).is_ok(),
+            Expr::Bool(_)=>ty=="bool",
+            _=>false,
+        }
+    };
+    let opened = |e: &Spanned<Expr<'_>>| -> Option<&str> {
+        let Expr::Call{callee,arguments}=&e.value else {return None};
+        let Expr::Name(n)=callee.value else{return None};
+        if params.contains_key(n)||arguments.len()!=1||!scalar(&arguments[0],"u64"){return None;}
+        module.items.iter().find_map(|i|match &i.value {
+            Item::Host(h) if h.name.value==n && h.typed_storage==Some(crate::ast::TypedStorageHost::Open)=>
+                match &h.result {Some(Spanned{value:Type::Named(ty),..})=>Some(*ty),_=>None},
+            _=>None,
+        })
+    };
+    let statements=&f.body.value.statements;
+    let (local, result) = match (statements.as_slice(),&f.body.value.tail) {
+        ([ret],None)=>match &ret.value {Statement::Return(Some(e))=>(None,e),_=>return false},
+        ([],Some(e))=>(None,e.as_ref()),
+        ([binding,ret],None)=>{
+            let Statement::Let{mutable:false,name,ty:None,value}=&binding.value else{return false};
+            if params.contains_key(name.value){return false;}
+            let Some(resource)=opened(value) else{return false};
+            let Statement::Return(Some(e))=&ret.value else{return false};
+            (Some((name.value,resource)),e)
+        }
+        ([binding],Some(e))=>{
+            let Statement::Let{mutable:false,name,ty:None,value}=&binding.value else{return false};
+            if params.contains_key(name.value){return false;}
+            let Some(resource)=opened(value) else{return false};
+            (Some((name.value,resource)),e.as_ref())
+        }
+        _=>return false,
+    };
+    let Expr::StructLiteral{name:nominal,fields}=&result.value else{return false};
+    if nominal.value!=owner.name.value||fields.len()!=owner.fields.len(){return false;}
+    let mut seen=HashSet::new();
+    let mut roots=0;
+    for (field,value) in fields {
+        if !seen.insert(field.value){return false;}
+        let Some(decl)=owner.fields.iter().find(|d|d.value.name.value==field.value) else{return false};
+        if owner.source_module!=f.source_module&&!decl.value.public{return false;}
+        let Type::Named(ty)=decl.value.ty.value else{return false};
+        if matches!(ty,"u64"|"bool"|"str16"){
+            if !scalar(value,ty){return false;}
+        } else {
+            let resource=match local {
+                Some((n,r)) if matches!(value.value,Expr::Name(v) if v==n)=>Some(r),
+                Some(_)=>None,
+                None=>opened(value),
+            };
+            if resource!=Some(ty){return false;}
+            roots+=1;
+        }
+    }
+    roots==1
 }
 
 // Signature collection completes before body checking so calls use resolved
@@ -362,6 +439,16 @@ pub(crate) fn check(module: &Module<'_>, registry: &[SourceModule<'_>]) -> Check
     }) {
         return Ok(None);
     }
+    // Match Native's source-only typed-base admission: the root must
+    // explicitly enter region checking before the canonical private library
+    // can participate. Imported-only producers are not ordinary callable
+    // authority. General caller discovery is a separate proof stage.
+    if module.items.iter().any(|i| matches!(&i.value,
+        Item::Host(h) if h.typed_storage == Some(crate::ast::TypedStorageHost::Open)))
+        && !module.items.iter().any(|i| matches!(&i.value,
+            Item::Function(f) if f.source_module.is_none_or(|m|m==0) && has_region(f))) {
+        return fail((0..0).into(),"typed owner source requires a region-bearing root function");
+    }
     let types = module
         .items
         .iter()
@@ -417,7 +504,15 @@ pub(crate) fn check(module: &Module<'_>, registry: &[SourceModule<'_>]) -> Check
                     region_signature(f, &types, &nominal_regions, &ordinary_generics)
                 })()
                 .map_err(|e| declaring_module(e, f.source_module, registry))?;
-                signatures.insert(f.name.value, (signature, !f.type_parameters.is_empty()));
+                if let Some(hidden)=&f.result_existential {
+                    if !owner_witness(f,module) {
+                        return fail(hidden.span,"existential result owner construction or packing not established")
+                            .map_err(|e|declaring_module(e,f.source_module,registry));
+                    }
+                    // Opening the package is a separate future operation.
+                } else {
+                    signatures.insert(f.name.value, (signature, !f.type_parameters.is_empty()));
+                }
                 first.get_or_insert((f.name.span, f.source_module));
             }
             Item::Struct(s) if region_struct(s) => {

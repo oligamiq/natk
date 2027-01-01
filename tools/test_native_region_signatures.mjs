@@ -149,6 +149,41 @@ cases.push(
  ['existential imported exact region kind',existentialImports+"fn make()->exists<'r> A<'r>{return 0;}",122,"exists<'r>",existentialModules],
  ['existential imported wrong region kind',existentialImports+"fn make()->exists<'r> B<'r>{return 0;}",125,"B<'r>",existentialModules],
 );
+const typedSource=await fs.readFile(new URL('../library/alloc/typed.nk',import.meta.url),'utf8');
+const typedModules=[['alloc::typed',typedSource]];
+const ownerImports='use alloc::typed::Memory;use alloc::typed::open;';
+cases.push(['existential canonical Open source witness',ownerImports+"struct Arena<'a>{raw:Memory}fn new_arena(budget:u64)->exists<'a> Arena<'a>{return Arena{raw:open(budget)};}",119,'Arena',typedModules]);
+const aliasImports='use alloc::typed::Memory as Domain;use alloc::typed::open as start;use alloc::typed::close;use alloc::typed::reserve;';
+const ownerType="struct Boxed<'a>{owner:Domain,size:u64}";
+for (const body of ["return Boxed{size:budget,owner:start( budget, )};","let d=start(budget);return Boxed{owner:d,size:1};","Boxed{owner:start(budget),size:budget}","let d=start(budget);Boxed{owner:d,size:budget}"]) {
+ cases.push(['existential alias/init '+body,aliasImports+ownerType+"fn make(budget:u64)->exists<'a> Boxed<'a>{"+body+"}",119,'Boxed',typedModules]);
+}
+for (const body of [
+ "return Boxed{owner:0,size:budget};","return Boxed{owner:start(true),size:budget};","return Boxed{owner:start(budget),size:true};",
+ "return Boxed{owner:start(budget),owner:start(budget)};","return Boxed{owner:start(budget)};","return Boxed{other:start(budget),size:budget};",
+ "let d=start(budget);return Boxed{owner:start(budget),size:budget};","let d=start(budget);let copy=d;return Boxed{owner:copy,size:budget};",
+ "let d=start(budget);close(d);return Boxed{owner:d,size:budget};","return Boxed{owner:close(start(budget)),size:budget};",
+ "return Boxed{owner:reserve(start(budget)),size:budget};","if true{return Boxed{owner:start(budget),size:budget};}return Boxed{owner:start(budget),size:budget};"
+]) {
+ cases.push(['existential rejected '+body,aliasImports+ownerType+"fn make(budget:u64)->exists<'a> Boxed<'a>{"+body+"}",122,"exists<'a>",typedModules]);
+}
+cases.push(
+ ['existential duplicated root',aliasImports+"struct Pair<'a>{left:Domain,right:Domain}fn make()->exists<'a> Pair<'a>{let d=start(1);return Pair{left:d,right:d};}",122,"exists<'a>",typedModules],
+ ['existential independent second root',aliasImports+"struct Pair<'a>{left:Domain,right:Domain}fn make()->exists<'a> Pair<'a>{return Pair{left:start(1),right:start(2)};}",122,"exists<'a>",typedModules],
+ ['existential lexical shadow',aliasImports+ownerType+"fn make(start:u64)->exists<'a> Boxed<'a>{return Boxed{owner:start(1),size:1};}",122,"exists<'a>",typedModules],
+ ['existential fake role','use fake::Memory;use fake::open;struct Arena<\'a>{raw:Memory}fn make()->exists<\'a> Arena<\'a>{return Arena{raw:open(1)};}',122,"exists<'a>",[['fake','pub resource Memory;#[host(typed_domain_open)] pub extern fn open(budget:u64)->Memory;']]],
+ ['existential wrong linked resource',"use alloc::typed::open;use other::Memory;struct Arena<'a>{raw:Memory}fn make()->exists<'a> Arena<'a>{return Arena{raw:open(1)};}",122,"exists<'a>",[...typedModules,['other','pub resource Memory;']]],
+ ['existential spoof canonical path',ownerImports+"struct Arena<'a>{raw:Memory}fn make()->exists<'a> Arena<'a>{return Arena{raw:open(1)};}",114,'alloc::typed',[['alloc::typed','pub resource Memory;#[host(typed_domain_open)] pub extern fn open(budget:u64)->Memory;']]],
+ ['existential wrong returned nominal',aliasImports+ownerType+"struct Other<'a>{owner:Domain,size:u64}fn make()->exists<'a> Boxed<'a>{return Other{owner:start(1),size:1};}",122,"exists<'a>",typedModules],
+ ['existential package not ordinary callable',aliasImports+ownerType+"fn make()->exists<'a> Boxed<'a>{return Boxed{owner:start(1),size:1};}fn caller<'a>(x:Boxed<'a>)->Boxed<'a>{return make();}",127,"make",typedModules],
+ ['ordinary canonical typed remains private','use alloc::typed::open;',114,'alloc::typed',typedModules],
+);
+const producer=ownerImports+"pub struct Arena<'a>{raw:Memory}pub fn make()->exists<'a> Arena<'a>{return Arena{raw:open(1)};}";
+const producerModules=[...typedModules,['maker',producer]];
+cases.push(
+ ['imported-only owner admission denied','use maker::make;',114,'alloc::typed',producerModules],
+ ['imported owner with explicit root region context',"use maker::Arena;use maker::make;fn keep<'a>(x:Arena<'a>)->Arena<'a>{return x;}",119,'keep',producerModules],
+);
 const main='fn main()->u64{return 42;}';
 function run(marker,src,modules=[]){
  const bundle=Buffer.concat([frame(marker,src+main),...modules.map(([n,s])=>frame(n,s))]);

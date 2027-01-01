@@ -610,7 +610,7 @@ fn host_flavor_tail(s:&Input,at:u64,limit:u64)->bool{
     }
     return true;
 }
-fn host_id(s:&Input,n:SyntaxNode)->u64{
+pub fn host_id(s:&Input,n:SyntaxNode)->u64{
     let hash:Token=next(&s,n.start);if symbol(&s,hash)!=35{return 0;}
     let lb:Token=next(&s,token_span(hash).end);if symbol(&s,lb)!=91{return 0;}
     let attr:Token=next(&s,token_span(lb).end);let ap:Span=token_span(attr);

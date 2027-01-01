@@ -1132,6 +1132,14 @@ pub fn prepare_bundle_initial(s:&Input,symbols:&mut Block,layout:&mut Block,sigs
     if region.code!=0{return initial_bad(pack_status(region.code,region.start,region.end));}
     // All typed modes are private requests, never host authorization.
     let target:u64=request_target(&s,&symbols);
+    // Independent guard: an ordinary target may never physically lower the
+    // typed contract, even if region checking were to miss a declaration.
+    if target<4{
+        let mut i:u64=0;
+        while i<record_count(&symbols){
+            if record_field(&symbols,i,0)==1&&record_field(&symbols,i,7)!=0{return initial_bad(114);}i=i+1;
+        }
+    }
     let l:LayoutResult=collect_resolved_layouts(&s,&symbols,&mut layout);
     if l.code!=0{return initial_bad(pack_status(130+l.code,l.start,l.end));}
     let sig:SignatureResult=collect_initial(&s,&symbols,&mut layout,&mut sigs);

@@ -527,3 +527,86 @@ fn existential_nested_results_check_all_hidden_binders_and_imported_kinds() {
     check_relation(&format!("{imports}fn make()->exists<'r> A<'r>{{return 0;}}"),&modules,Some(("existential result owner construction or packing",122)));
     check_relation(&format!("{imports}fn make()->exists<'r> B<'r>{{return 0;}}"),&modules,Some(("nominal region application",125)));
 }
+
+#[test]
+fn existential_canonical_open_is_a_source_only_owner_witness() {
+    let modules=[natk_core::SourceModule{path:"alloc::typed",source:include_str!("../../library/alloc/typed.nk")}];
+    let imports="use alloc::typed::Memory;use alloc::typed::open;";
+    let source=format!("{imports}struct Arena<'a>{{raw:Memory}}fn new_arena(budget:u64)->exists<'a> Arena<'a>{{return Arena{{raw:open(budget)}};}}");
+    check_relation(&source,&modules,None);
+}
+
+#[test]
+fn existential_owner_witness_is_exact_and_linear() {
+    let modules=[natk_core::SourceModule{path:"alloc::typed",source:include_str!("../../library/alloc/typed.nk")}];
+    let imports="use alloc::typed::Memory as Domain;use alloc::typed::open as start;use alloc::typed::close;use alloc::typed::reserve;";
+    let ty="struct Boxed<'a>{owner:Domain,size:u64}";
+    for body in [
+        "return Boxed{size:budget,owner:start( budget, )};",
+        "let d=start(budget);return Boxed{owner:d,size:1};",
+        "Boxed{owner:start(budget),size:budget}",
+        "let d=start(budget);Boxed{owner:d,size:budget}",
+    ] {
+        check_relation(&format!("{imports}{ty}fn make(budget:u64)->exists<'a> Boxed<'a>{{{body}}}"),&modules,None);
+    }
+    for body in [
+        "return Boxed{owner:0,size:budget};",
+        "return Boxed{owner:start(true),size:budget};",
+        "return Boxed{owner:start(budget),size:true};",
+        "return Boxed{owner:start(budget),owner:start(budget)};",
+        "return Boxed{owner:start(budget)};",
+        "return Boxed{other:start(budget),size:budget};",
+        "let d=start(budget);return Boxed{owner:start(budget),size:budget};",
+        "let d=start(budget);let copy=d;return Boxed{owner:copy,size:budget};",
+        "let d=start(budget);close(d);return Boxed{owner:d,size:budget};",
+        "return Boxed{owner:close(start(budget)),size:budget};",
+        "return Boxed{owner:reserve(start(budget)),size:budget};",
+        "if true{return Boxed{owner:start(budget),size:budget};}return Boxed{owner:start(budget),size:budget};",
+    ] {
+        check_relation(&format!("{imports}{ty}fn make(budget:u64)->exists<'a> Boxed<'a>{{{body}}}"),&modules,Some(("existential result owner construction or packing",122)));
+    }
+    check_relation(&format!("{imports}struct Pair<'a>{{left:Domain,right:Domain}}fn make()->exists<'a> Pair<'a>{{let d=start(1);return Pair{{left:d,right:d}};}}"),&modules,Some(("existential result owner construction or packing",122)));
+    check_relation(&format!("{imports}struct Pair<'a>{{left:Domain,right:Domain}}fn make()->exists<'a> Pair<'a>{{return Pair{{left:start(1),right:start(2)}};}}"),&modules,Some(("existential result owner construction or packing",122)));
+    check_relation(&format!("{imports}{ty}fn make(start:u64)->exists<'a> Boxed<'a>{{return Boxed{{owner:start(1),size:1}};}}"),&modules,Some(("existential result owner construction or packing",122)));
+    let fake=natk_core::SourceModule{path:"fake",source:"pub resource Memory;#[host(typed_domain_open)] pub extern fn open(budget:u64)->Memory;"};
+    check_relation("use fake::Memory;use fake::open;struct Arena<'a>{raw:Memory}fn make()->exists<'a> Arena<'a>{return Arena{raw:open(1)};}",&[fake],Some(("existential result owner construction or packing",122)));
+    let spoof=natk_core::SourceModule{path:"alloc::typed",source:fake.source};
+    check_relation("use alloc::typed::Memory;use alloc::typed::open;struct Arena<'a>{raw:Memory}fn make()->exists<'a> Arena<'a>{return Arena{raw:open(1)};}",&[spoof],Some(("existential result owner construction or packing",114)));
+    check_relation(&format!("{imports}{ty}struct Other<'a>{{owner:Domain,size:u64}}fn make()->exists<'a> Boxed<'a>{{return Other{{owner:start(1),size:1}};}}"),&modules,Some(("existential result owner construction or packing",122)));
+    check_relation(&format!("{imports}{ty}fn make()->exists<'a> Boxed<'a>{{return Boxed{{owner:start(1),size:1}};}}fn caller<'a>(x:Boxed<'a>)->Boxed<'a>{{return make();}}"),&modules,Some(("call requires a checked region signature",127)));
+    let wrong=natk_core::SourceModule{path:"other",source:"pub resource Memory;"};
+    check_relation("use alloc::typed::open;use other::Memory;struct Arena<'a>{raw:Memory}fn make()->exists<'a> Arena<'a>{return Arena{raw:open(1)};}",&[modules[0],wrong],Some(("existential result owner construction or packing",122)));
+}
+
+#[test]
+fn canonical_typed_contract_remains_private_without_region_source() {
+    let entries=[natk_core::SourceModule{path:"alloc::typed",source:include_str!("../../library/alloc/typed.nk")}];
+    let src="use alloc::typed::open;fn main()->u64{return 42;}";
+    assert!(natk_core::compile_with_modules(src,&entries).is_err());
+    for marker in ["@core-debug","@core-release"] {
+        let (status,out)=native::run_with_modules_profile(src,&entries,marker);
+        assert!(matches!(status,natk_core::Value::U64(n) if n&1023==114));
+        assert!(out.is_none());
+    }
+}
+
+#[test]
+fn imported_only_existential_owner_requires_root_region_context() {
+    let producer="use alloc::typed::Memory;use alloc::typed::open;pub struct Arena<'a>{raw:Memory}pub fn make()->exists<'a> Arena<'a>{return Arena{raw:open(1)};}";
+    let entries=[
+        natk_core::SourceModule{path:"alloc::typed",source:include_str!("../../library/alloc/typed.nk")},
+        natk_core::SourceModule{path:"maker",source:producer},
+    ];
+    let source="use maker::make;fn main()->u64{return 42;}";
+    assert!(natk_core::compile_with_modules(source,&entries).is_err());
+    for marker in ["@core-release","@core-debug"] {
+        let (status,out)=native::run_with_modules_profile(source,&entries,marker);
+        assert!(matches!(status,natk_core::Value::U64(n) if n&1023==114));
+        assert!(out.is_none());
+    }
+    let diagnostic=natk_core::check_editor(source,&entries).expect_err("imported-only owner requires explicit root region proof context");
+    assert!(diagnostic.iter().any(|d|d.message.contains("typed owner source requires a region-bearing root function")),"{diagnostic:?}");
+    // Root region signature context is explicit; the imported producer is
+    // still checked and the entire result must not physically publish.
+    check_relation("use maker::Arena;use maker::make;fn keep<'a>(x:Arena<'a>)->Arena<'a>{return x;}",&entries,None);
+}

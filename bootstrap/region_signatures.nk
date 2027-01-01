@@ -34,6 +34,8 @@ use bootstrap::syntax::type_parse;
 use bootstrap::syntax::empty;
 use bootstrap::module_parser::function_generic_parameters;
 use bootstrap::module_parser::function_result_type;
+use bootstrap::module_parser::item;
+use bootstrap::signatures::host_id;
 use bootstrap::resolve::record_count;
 use bootstrap::resolve::record_field;
 use bootstrap::resolve::lookup;
@@ -238,11 +240,12 @@ fn header(s:&Input,t:&Block,b:&mut Block,owner:u64)->Header{
                     if binder(&s,g,name.start,name.end,true)!=0||binder(&s,hidden,name.start,name.end,true)!=mark.start+1{return header_bad(120,mark.start,name.end);}
                     q=token_span(next(&s,name.end)).end;
                 }
-                let base:u64=length(&b);
+                let base:u64=length(&b);let mut root:u64=0;let mut nominal:bool=false;
                 match signature_type_parse(&s,n.body_start,n.body_end){
                     Parsed::Ok(v)=>{
                         let fact:Fact=type_fact(&s,&t,&mut b,scope,g,hidden,v,params,params_end,true,0);
                         if fact.code!=0{return header_bad(fact.code,fact.start,fact.end);}
+                        root=fact.node;nominal=v.kind==27;
                     },Parsed::Err(e)=>{return header_bad(125,e.start,e.end);},
                 }
                 let end:u64=length(&b);q=hidden.body_start;
@@ -251,18 +254,152 @@ fn header(s:&Input,t:&Block,b:&mut Block,owner:u64)->Header{
                     if !input_has(&b,base,end,mark.start+1){return header_bad(125,mark.start,name.end);}
                     q=token_span(next(&s,name.end)).end;
                 }
-                // No verified owner witness exists in this source slice.
-                // Never admit the signature as a callable fact.
-                return header_bad(122,n.start,hidden.end);
+                // A pending header is never callable. Only the direct single
+                // nominal package can proceed to the bounded body witness.
+                if hidden.aux!=1||!nominal||g.count!=0||g.aux!=0{return header_bad(122,n.start,hidden.end);}
+                return Header{code:122,start:n.start,end:hidden.end,scope:scope,g_count:0,params:params,params_end:params_end,count:count,result_node:root,body:n.end};
             }
             let v:Fact=type_fact(&s,&t,&mut b,scope,g,empty(),n,params,params_end,true,0);if v.code!=0{return header_bad(v.code,v.start,v.end);}
             return Header{code:0,start:a,end:en,scope:scope,g_count:g.count,params:params,params_end:params_end,count:count,result_node:v.node,body:n.end};
         },Parsed::Err(e)=>{return header_bad(125,e.start,e.end);},
     }
 }
+// Only the trusted exact linked Open role may mint a source witness. The
+// returned resource identity is obtained from the host's actual result.
+fn owner_scalar(s:&Input,b:&Block,h:Header,n:ExprNode)->u64{
+    if n.kind==1{let r:CheckResult=number_value(&s,n.start,n.end);if r.code==0{return 1;}return 0;}
+    if n.kind==4{return 2;}
+    if n.kind!=3{return 0;}
+    let mut p:u64=h.params;
+    while p<h.params_end{
+        if at(&b,p+4)==formal_tag()&&same(&s,n.start,n.end,at(&b,p),at(&b,p+1)){
+            let root:u64=at(&b,p+2);if at(&b,root)==1&&at(&b,root+2)==0&&at(&b,root+1)<=3{return at(&b,root+1);}return 0;
+        }p=p+5;
+    }return 0;
+}
+fn owner_param(s:&Input,b:&Block,h:Header,a:u64,z:u64)->bool{
+    let mut p:u64=h.params;while p<h.params_end{if at(&b,p+4)==formal_tag()&&same(&s,a,z,at(&b,p),at(&b,p+1)){return true;}p=p+5;}return false;
+}
+fn owner_open(s:&Input,t:&Block,b:&Block,h:Header,n:ExprNode)->u64{
+    if n.kind!=9||n.arity!=1{return 0;}
+    match expression(&s,n.left_start,1,n.left_end){
+        Parse::Ok(c)=>{
+            if c.kind!=3||owner_param(&s,&b,h,c.start,c.end){return 0;}
+            let row:u64=lookup(&s,&t,h.scope,c.start,c.end);
+            if row>=record_count(&t)||record_field(&t,row,0)!=2||record_field(&t,row,6)!=63{return 0;}
+            let m:u64=record_field(&t,row,1);
+            if record_field(&t,m,0)!=1||record_field(&t,m,7)!=1{return 0;}
+            match item(&s,record_field(&t,row,4),record_field(&t,row,5)){
+                Parsed::Ok(host)=>{
+                    if host_id(&s,host)!=75||host.count!=1{return 0;}
+                    match expression(&s,n.right_start,1,n.right_end){
+                        Parse::Ok(arg)=>{if owner_scalar(&s,&b,h,arg)!=1{return 0;}},
+                        Parse::Err(e)=>{return 0;},
+                    }
+                    let arrow:Span=token_span(next(&s,host.body_end));
+                    match type_parse(&s,arrow.end,host.end){
+                        Parsed::Ok(v)=>{
+                            if v.kind!=20{return 0;}
+                            let r:u64=lookup(&s,&t,m,v.name_start,v.name_end);
+                            if r>=record_count(&t)||record_field(&t,r,0)!=2||record_field(&t,r,6)!=62||record_field(&t,r,1)!=m{return 0;}
+                            return r+4;
+                        },Parsed::Err(e)=>{return 0;},
+                    }
+                },Parsed::Err(e)=>{return 0;},
+            }
+        },Parse::Err(e)=>{return 0;},
+    }
+}
+fn witness_initializer(s:&Input,t:&Block,b:&Block,h:Header,n:ExprNode,local_a:u64,local_z:u64,local_type:u64)->bool{
+    if n.kind!=13||at(&b,h.result_node)!=1{return false;}
+    let nominal:u64=at(&b,h.result_node+1)-4;
+    if nominal>=record_count(&t)||record_field(&t,nominal,6)!=65||lookup(&s,&t,h.scope,n.left_start,n.left_end)!=nominal{return false;}
+    let declared:Token=next(&s,record_field(&t,nominal,4));if symbol(&s,declared)==35{return false;}
+    let scope:u64=record_field(&t,nominal,1);let end:u64=record_field(&t,nominal,5);
+    let mut p:u64=0;
+    match function_generic_parameters(&s,record_field(&t,nominal,3),end){
+        Parsed::Ok(g)=>{p=token_span(next(&s,g.end)).end;},Parsed::Err(e)=>{return false;},
+    }
+    let mut roots:u64=0;let mut fields:u64=0;
+    while p<end{
+        let token:Token=next(&s,p);let mut name:Span=token_span(token);
+        if symbol(&s,token)==125{break;}
+        let public:bool=keyword(&s,token,"pub");
+        if public{name=token_span(next(&s,name.end));}
+        if scope!=h.scope&&!public{return false;}
+        let colon:Span=token_span(next(&s,name.end));
+        match type_parse(&s,colon.end,end){
+            Parsed::Ok(ty)=>{
+                if ty.kind!=20{return false;}
+                let key:u64=logical_key(&s,&t,scope,empty(),ty);
+                if key==0{return false;}
+                let mut q:u64=n.right_start;let mut matches:u64=0;
+                while q<n.right_end{
+                    let field:Span=token_span(next(&s,q));let sep:Span=token_span(next(&s,field.end));
+                    match expression(&s,sep.end,1,n.right_end){
+                        Parse::Ok(value)=>{
+                            if same(&s,name.start,name.end,field.start,field.end){
+                                matches=matches+1;
+                                if key<=3{if owner_scalar(&s,&b,h,value)!=key{return false;}}
+                                else{
+                                    let mut r:u64=0;
+                                    if local_type!=0{
+                                        if value.kind==3&&same(&s,value.start,value.end,local_a,local_z){r=local_type;}
+                                    }else{r=owner_open(&s,&t,&b,h,value);}
+                                    if r!=key{return false;}roots=roots+1;
+                                }
+                            }
+                            q=token_span(next(&s,value.end)).end;
+                        },Parse::Err(e)=>{return false;},
+                    }
+                }
+                if matches!=1{return false;}fields=fields+1;
+                let delimiter:Token=next(&s,ty.end);p=token_span(delimiter).end;
+                if symbol(&s,delimiter)==125{break;}
+            },Parsed::Err(e)=>{return false;},
+        }
+    }
+    return fields==n.arity&&roots==1;
+}
+fn owner_witness(s:&Input,t:&Block,b:&Block,h:Header,owner:u64)->bool{
+    if h.body==0{return false;}
+    let mut p:u64=h.params;
+    while p<h.params_end{
+        if at(&b,p+4)==formal_tag(){
+            let root:u64=at(&b,p+2);if at(&b,root)!=1||at(&b,root+2)!=0||at(&b,root+1)>3{return false;}
+            let mut q:u64=h.params;while q<p{if at(&b,q+4)==formal_tag()&&same(&s,at(&b,q),at(&b,q+1),at(&b,p),at(&b,p+1)){return false;}q=q+5;}
+        }p=p+5;
+    }
+    let end:u64=record_field(&t,owner,5);p=token_span(next(&s,h.body)).end;
+    let mut local_a:u64=0;let mut local_z:u64=0;let mut local_type:u64=0;
+    match statement(&s,p,end,true){
+        Parsed::Ok(n)=>{
+            if n.kind==31{
+                let sep:Token=next(&s,n.name_end);if n.aux!=0||symbol(&s,sep)!=61||owner_param(&s,&b,h,n.name_start,n.name_end){return false;}
+                match expression(&s,n.body_start,1,n.body_end){
+                    Parse::Ok(v)=>{if v.end!=n.body_end{return false;}local_type=owner_open(&s,&t,&b,h,v);if local_type==0{return false;}},
+                    Parse::Err(e)=>{return false;},
+                }
+                local_a=n.name_start;local_z=n.name_end;p=n.end;
+            }
+        },Parsed::Err(e)=>{return false;},
+    }
+    match statement(&s,p,end,true){
+        Parsed::Ok(n)=>{
+            let close:Token=next(&s,n.end);if !((n.kind==34&&n.aux==1)||n.kind==45)||symbol(&s,close)!=125||token_span(close).end!=end{return false;}
+            match expression(&s,n.body_start,1,n.body_end){
+                Parse::Ok(v)=>{return v.end==n.body_end&&witness_initializer(&s,&t,&b,h,v,local_a,local_z,local_type);},
+                Parse::Err(e)=>{return false;},
+            }
+        },Parsed::Err(e)=>{return false;},
+    }
+}
+
 fn check(s:&Input,t:&Block,b:&mut Block,owner:u64)->Resolution{
     let base:u64=length(&b);let h:Header=header(&s,&t,&mut b,owner);
-    if h.code!=0{return bad(h.code,h.start,h.end);}
+    if h.code!=0{
+        if h.code!=122||!owner_witness(&s,&t,&b,h,owner){return bad(h.code,h.start,h.end);}
+    }
     if !trim(&mut b,base){return bad(129,h.start,h.end);}return ok(0);
 }
 fn mapping(b:&Block,base:u64,formal:u64)->u64{
@@ -393,7 +530,11 @@ fn body_block(s:&Input,t:&Block,b:&mut Block,h:Header,a:u64,z:u64,depth:u64,tail
     if !trim(&mut b,base){return bad(129,a,z);}return ok(result);
 }
 fn check_body(s:&Input,t:&Block,b:&mut Block,owner:u64)->Resolution{
-    let base:u64=length(&b);let h:Header=header(&s,&t,&mut b,owner);if h.code!=0{return bad(h.code,h.start,h.end);}
+    let base:u64=length(&b);let h:Header=header(&s,&t,&mut b,owner);
+    if h.code!=0{
+        if h.code!=122||!owner_witness(&s,&t,&b,h,owner){return bad(h.code,h.start,h.end);}
+        if !trim(&mut b,base){return bad(129,h.start,h.end);}return ok(0);
+    }
     let mut p:u64=h.params;
     while p<h.params_end{
         if at(&b,p+4)==formal_tag(){
