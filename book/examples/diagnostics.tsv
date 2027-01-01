@@ -19,3 +19,4 @@ region-owner-dispose	check	119	book/examples/region-owner-dispose.nk	alloc::type
 region-owner-dispose-moved	check	122	book/examples/region-owner-dispose-moved.nk	alloc::typed	library/alloc/typed.nk
 trait-missing	check	117	book/examples/trait-missing.nk
 trait-ambiguous	check	152	book/examples/trait-ambiguous.nk
+trait-bound-missing	check	152	book/examples/trait-bound-missing.nk
