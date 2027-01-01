@@ -333,6 +333,57 @@ fn flow_span(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,stat
         Parse::Err(e)=>{return bad(20,e.start,e.end);},
     }
 }
+// An exact ordinary concrete signature alone is not an owner transfer.
+// This separate bounded witness admits only one input, distinct immutable
+// name moves, and an exact terminal return of that input. Never mint a
+// manager origin from a source declaration or an arbitrary helper.
+fn prior_transfer_name(s:&Input,start:u64,p:u64,end:u64,a:u64,z:u64)->bool{
+    let mut q:u64=start;let mut count:u64=0;
+    while q<p{
+        count=count+1;if count>64{return true;}
+        match statement(&s,q,end,true){
+            Parsed::Ok(n)=>{
+                if n.kind!=31||n.end<=q||n.end>p{return true;}
+                if same(&s,a,z,n.name_start,n.name_end){return true;}q=n.end;
+            },Parsed::Err(e)=>{return true;},
+        }
+    }return q!=p;
+}
+fn owner_product_transfer(s:&Input,symbols:&Block,sigs:&Block,target:u64,ty:u64)->bool{
+    if target==missing()||sig_field(&sigs,target,0)!=1||sig_field(&sigs,target,10)!=0||sig_field(&sigs,target,6)>1||sig_field(&sigs,target,7)!=1||sig_field(&sigs,target,5)!=ty{return false;}
+    let sym:u64=sig_field(&sigs,target,1);
+    if symbol_field(&symbols,sym,6)!=60{return false;}
+    let decl_start:u64=symbol_field(&symbols,sym,4);let first:Token=next(&s,decl_start);
+    if symbol(&s,first)==35{return false;}
+    let param:u64=parameter_at(&sigs,target,0);
+    if param==missing()||sig_field(&sigs,param,5)!=ty||sig_field(&sigs,param,6)!=0||sig_field(&sigs,param,10)!=0{return false;}
+    let a:u64=sig_field(&sigs,param,3);let z:u64=sig_field(&sigs,param,4);
+    if word(&s,a,z,"_"){return false;}
+    let open:Token=next(&s,sig_field(&sigs,target,8));let end:u64=sig_field(&sigs,target,9);
+    if symbol(&s,open)!=123{return false;}
+    let start:u64=token_span(open).end;let mut p:u64=start;let mut count:u64=0;
+    let mut live_a:u64=a;let mut live_z:u64=z;
+    while p<end{
+        count=count+1;if count>64{return false;}
+        match statement(&s,p,end,true){
+            Parsed::Ok(n)=>{
+                match expression(&s,n.body_start,1,n.body_end){
+                    Parse::Ok(v)=>{if v.kind!=3||v.end!=n.body_end||!same(&s,v.start,v.end,live_a,live_z){return false;}},
+                    Parse::Err(e)=>{return false;},
+                }
+                if n.kind==31{
+                    let sep:Token=next(&s,n.name_end);
+                    if n.aux!=0||symbol(&s,sep)!=61||word(&s,n.name_start,n.name_end,"_")||same(&s,a,z,n.name_start,n.name_end)||prior_transfer_name(&s,start,p,end,n.name_start,n.name_end){return false;}
+                    live_a=n.name_start;live_z=n.name_end;
+                }else{
+                    let close:Token=next(&s,n.end);
+                    return ((n.kind==34&&n.aux==1)||n.kind==45)&&symbol(&s,close)==125&&token_span(close).end==end;
+                }
+                if n.end<=p{return false;}p=n.end;
+            },Parsed::Err(e)=>{return false;},
+        }
+    }return false;
+}
 fn flow_call(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,states:&mut Block,f:&mut Block,owner:u64,n:ExprNode,depth:u64)->CheckResult{
     let target:u64=direct_target(&s,&symbols,&sigs,&b,owner,n);
     let mut role:u64=0;let mut ordinal:u64=0;
@@ -345,7 +396,7 @@ fn flow_call(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,stat
         }
     }
     let mut at:u64=n.right_start;let mut i:u64=0;
-    let mut first:u64=0;let mut second:u64=0;let mut bit:u64=0;let mut selected_parameter:u64=missing();let mut domain:u64=0;
+    let mut first:u64=0;let mut second:u64=0;let mut bit:u64=0;let mut selected_parameter:u64=missing();let mut domain:u64=0;let mut transfer:u64=0;
     while i<n.arity{
         match expression(&s,at,1,n.right_end){
             Parse::Ok(arg)=>{
@@ -372,6 +423,7 @@ fn flow_call(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,stat
                     }else if ((role==77||role==84||role==91||role==92)&&i==1)||(((role>=79&&role<=83)||(role>=87&&role<=90))&&i==0){
                         if i==0{first=r.value;}else{second=r.value;}
                     }else if role==0&&target!=missing(){
+                        if n.arity==1&&i==0&&field(&f,r.value,0)==10{transfer=r.value;}
                         if !plain_fact(&f,r.value){
                             if selected_parameter!=missing(){return bad(18,arg.start,arg.end);}
                             first=r.value;selected_parameter=i;
@@ -381,6 +433,11 @@ fn flow_call(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,stat
                 let sep:Token=next(&s,arg.end);at=token_span(sep).end;
             },Parse::Err(e)=>{return bad(20,e.start,e.end);},
         }i=i+1;
+    }
+    if role==0&&transfer!=0&&placement_row(&sigs,owner)==missing()&&owner_product_transfer(&s,&symbols,&sigs,target,field(&f,transfer,1)){
+        // Evaluation already moved the actual owner binding; preserve
+        // the exact existing product fact and original Domain origin.
+        return okay(transfer);
     }
     if role==0&&first!=0{
         if placement_row(&sigs,owner)!=missing()||n.arity!=sig_field(&sigs,target,7)||selected_parameter>=n.arity||field(&f,first,0)!=3||field(&f,first,4)!=2{return bad(18,n.start,n.end);}

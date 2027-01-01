@@ -16,7 +16,7 @@ def negatives():
         ("moved-product", s.replace("let alias=id;", "let moved_again=packed;let alias=id;"), 218),
         ("scalar-projection", s.replace("let alias=id;", "let marker=packed.marker;let alias=id;"), 218),
         ("stale", s.replace("let(empty,p)=take_field<Counter>(residual,.sentinel);", "let(m4,again)=validate_member<Counter>(m4,alias);let(empty,p)=take_field<Counter>(residual,.sentinel);"), 218),
-        ("unknown-helper", s.replace("fn main()->u64{", "fn pass_arena(a:Arena)->Arena{return a;}fn main()->u64{").replace("let m0=moved.raw;", "let recovered=pass_arena(moved);let m0=recovered.raw;"), 217),
+        ("unknown-helper", s.replace("fn main()->u64{", "fn pass_arena(a:Arena)->Arena{let closed=finish(a.raw);return Arena{raw:open(2),marker:7};}fn main()->u64{").replace("let m0=moved.raw;", "let recovered=pass_arena(moved);let m0=recovered.raw;"), 217),
     ]
 
 def main():

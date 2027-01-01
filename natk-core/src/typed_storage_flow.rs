@@ -6,6 +6,7 @@ use super::region_dependencies::{
     AllocationOrigin, DependencyRoots, RegionDependency, RegionOrigin,
 };
 use super::*;
+use std::collections::HashSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SlotPhase {
@@ -406,6 +407,35 @@ impl<'a, 'b> Check<'a, 'b> {
         Ok((check.reads, check.writes))
     }
 
+    // A concrete ordinary signature does not by itself preserve an owner.
+    // Accept only the actual linked declaration whose bounded body moves
+    // one input along distinct immutable bindings and returns that value.
+    fn owner_product_transfer(&self,name:&str,ty:ScalarType)->bool{
+        let Some(sig)=self.signatures.get(name) else{return false;};
+        let Some(f)=self.functions.get(name) else{return false;};
+        // The specialization pass clears generic binders and assigns
+        // internal $generic: names. Exclude those, never use their
+        // spelling as a proof of identity or authority.
+        if name.starts_with("$generic:")||sig.parameters.as_slice()!=[ty]||sig.result!=ty||sig.refs.iter().any(Option::is_some)||sig.is_async||sig.receiver.is_some()||sig.flavor.is_some()
+            ||f.is_async||f.associated_member.is_some()||!f.attributes.is_empty()||!f.type_parameters.is_empty()||!f.type_bounds.is_empty()||!f.region_parameters.is_empty()||f.result_existential.is_some(){return false;}
+        let [parameter]=f.parameters.as_slice() else{return false;};
+        let mut current=parameter.value.name.value;
+        if current=="_"{return false;}
+        let mut used=HashSet::from([current]);
+        let statements=&f.body.value.statements;
+        if statements.len()+usize::from(f.body.value.tail.is_some())>64{return false;}
+        for (i,s) in statements.iter().enumerate(){
+            match &s.value{
+                Statement::Let{mutable:false,name,ty:None,value} if matches!(value.value,Expr::Name(n) if n==current)=>{
+                    if name.value=="_"||!used.insert(name.value){return false;}current=name.value;
+                }
+                Statement::Return(Some(e)) if i+1==statements.len()&&f.body.value.tail.is_none()&&matches!(e.value,Expr::Name(n) if n==current)=>return true,
+                _=>return false,
+            }
+        }
+        f.body.value.tail.as_ref().is_some_and(|e|matches!(e.value,Expr::Name(n) if n==current))
+    }
+
     fn call(
         &mut self,
         callee: &Spanned<Expr<'a>>,
@@ -440,6 +470,14 @@ impl<'a, 'b> Check<'a, 'b> {
                 .iter()
                 .map(|a| self.expr(a))
                 .collect::<CResult<Vec<_>>>()?;
+            if let ([fact @ Fact::OwnerProduct{ty,..}],Expr::Name(name))=(facts.as_slice(),&callee.value){
+                if self.placed.is_none()&&self.owner_product_transfer(name,*ty){
+                    // The argument evaluation already consumed the actual
+                    // owner binding. Preserve the original manager root and
+                    // concrete field identity; do not mint a new origin.
+                    return Ok(fact.clone());
+                }
+            }
             if facts.iter().any(Fact::active) {
                 let mut active = facts.iter().enumerate().filter(|(_, fact)| fact.active());
                 let Some((

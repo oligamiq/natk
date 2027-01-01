@@ -4574,7 +4574,7 @@ fn actual_rust_member_owner_product_preserves_manager_provenance(){
             ("moved-product",source.replace("let alias=id;","let moved_again=packed;let alias=id;"),"already moved"),
             ("scalar-projection",source.replace("let alias=id;","let marker=packed.marker;let alias=id;"),"owner product"),
             ("stale",source.replace("let(empty,p)=take_field<Counter>(residual,.sentinel);","let(m4,again)=validate_member<Counter>(m4,alias);let(empty,p)=take_field<Counter>(residual,.sentinel);"),"stale"),
-            ("unknown-helper",source.replace("fn main()->u64{","fn pass_arena(a:Arena)->Arena{return a;}fn main()->u64{").replace("let m0=moved.raw;","let recovered=pass_arena(moved);let m0=recovered.raw;"),"known domain origin"),
+            ("unknown-helper",source.replace("fn main()->u64{","fn pass_arena(a:Arena)->Arena{let closed=finish(a.raw);return Arena{raw:open(2),marker:7};}fn main()->u64{").replace("let m0=moved.raw;","let recovered=pass_arena(moved);let m0=recovered.raw;"),"known domain origin"),
         ]{
             let errors=compile_typed_storage_member_test(&invalid,profile).err().expect("invalid owner product admitted");
             assert!(errors.iter().any(|e|e.message.contains(expected)),"{name}: {errors:?}");
@@ -4600,6 +4600,72 @@ fn actual_native_member_owner_product_preserves_manager_provenance(){
                 assert_eq!(status,crate::Value::U64(0));out.unwrap()
             };
             if name=="owner-product"{assert_member_source_wasm(&bytes);}else{assert_member_refusal_wasm(&bytes);}
+        }
+    }
+}
+
+
+const MEMBER_OWNER_PRODUCT_TRANSFER_SOURCE:&str=include_str!("../tests/fixtures/native-member-owner-product-transfer.nk");
+#[test]
+fn actual_rust_member_owner_product_transfer_preserves_manager_provenance(){
+    use super::typed_storage_source::compile_typed_storage_member_test;
+    let source=MEMBER_OWNER_PRODUCT_TRANSFER_SOURCE;
+    let declaration="fn pass_arena(a:Arena)->Arena{let b=a;return b;}";
+    for profile in [BuildProfile::Debug,BuildProfile::Release]{
+        for src in [source.to_owned(),source.replace(declaration,"fn pass_arena(a:Arena)->Arena{let b=a;b}"),source.replace(declaration,"fn pass_arena(a:Arena)->Arena{return a;}")]{
+            let artifact=compile_typed_storage_member_test(&src,profile)
+                .expect("exact ordinary owner product transfer must preserve actual manager root");
+            assert_member_source_wasm(&artifact.wasm);
+        }
+        let refused=compile_typed_storage_member_test(&source.replace("open(2)","open(1)"),profile).unwrap();
+        assert_member_refusal_wasm(&refused.wasm);
+        for (label,invalid,expected) in [
+            ("effectful",source.replace(declaration,"fn pass_arena(a:Arena)->Arena{let closed=finish(a.raw);return Arena{raw:open(2),marker:7};}"),"known domain origin"),
+            ("branch",source.replace(declaration,"fn pass_arena(a:Arena)->Arena{if true{return a;}return a;}"),"known domain origin"),
+            ("moved",source.replace("let moved=pass_arena(arena);","let moved=pass_arena(arena);let duplicate=pass_arena(arena);"),"already moved"),
+            ("wrong-nominal",source.replace(declaration,"struct OtherArena{raw:Memory,marker:u64}fn pass_arena(a:OtherArena)->OtherArena{let b=a;return b;}"),"known domain origin"),
+            ("generic-helper",source.replace(declaration,"fn pass_arena<T>(a:T)->T{return a;}").replace("pass_arena(arena)","pass_arena<Arena>(arena)").replace("pass_arena(packed)","pass_arena<Arena>(packed)"),"known domain origin"),
+            ("extra-input",source.replace(declaration,"fn pass_arena(a:Arena,ignored:u64)->Arena{let b=a;return b;}").replace("pass_arena(arena)","pass_arena(arena,1)").replace("pass_arena(packed)","pass_arena(packed,1)"),"known domain origin"),
+            ("stale",source.replace("let(empty,p)=take_field<Counter>(residual,.sentinel);","let(m4,again)=validate_member<Counter>(m4,alias);let(empty,p)=take_field<Counter>(residual,.sentinel);"),"stale"),
+        ]{
+            let errors=compile_typed_storage_member_test(&invalid,profile).err().expect("unproved owner product transfer admitted");
+            assert!(errors.iter().any(|e|e.message.contains(expected)),"{label}: {errors:?}");
+        }
+    }
+    assert!(crate::compile(source).is_err());
+    assert!(compile_typed_storage_test(source,BuildProfile::Release).is_err());
+}
+
+#[test]
+fn actual_native_member_owner_product_transfer_preserves_manager_provenance(){
+    let source=MEMBER_OWNER_PRODUCT_TRANSFER_SOURCE;
+    let declaration="fn pass_arena(a:Arena)->Arena{let b=a;return b;}";
+    let model=format!("use alloc::typed::Memory;pub struct Arena{{pub raw:Memory,pub marker:u64}}pub {declaration}");
+    let imported=source.replace("struct Arena{raw:Memory,marker:u64}","use model::Arena;use model::pass_arena as move_manager;")
+        .replace(declaration,"").replace("pass_arena(","move_manager(");
+    let modules=[
+        crate::SourceModule{path:"alloc::typed",source:include_str!("../../library/alloc/typed.nk")},
+        crate::SourceModule{path:"alloc::typed::test_member",source:crate::modules::TYPED_TEST_MEMBER_SOURCE},
+    ];
+    let evidence=std::env::var("NATK_NATIVE_MEMBER_OWNER_TRANSFER_EVIDENCE").ok();
+    for (profile,marker) in [("release","@typed-member"),("debug","@typed-member-dbg")]{
+        for (name,src) in [
+            ("owner-transfer",source.to_owned()),
+            ("refusal",source.replace("open(2)","open(1)")),
+            ("tail",source.replace(declaration,"fn pass_arena(a:Arena)->Arena{let b=a;b}")),
+            ("direct",source.replace(declaration,"fn pass_arena(a:Arena)->Arena{return a;}")),
+            ("imported",imported.clone()),
+        ]{
+            let bytes=if let Some(dir)=evidence.as_ref(){
+                std::fs::read(std::path::Path::new(dir).join(format!("{name}-{profile}.wasm"))).unwrap()
+            }else{
+                let mut linked=modules.to_vec();
+                if name=="imported"{linked.push(crate::SourceModule{path:"model",source:&model});}
+                let (status,out)=native_typed_publication(&src,&linked,marker);
+                assert_eq!(status,crate::Value::U64(0),"{name} {profile}");out.unwrap()
+            };
+            if name=="refusal"{assert_member_refusal_wasm(&bytes);}else{assert_member_source_wasm(&bytes);}
+            println!("Native {name} {profile}: actual private member execution, all owners drained");
         }
     }
 }
