@@ -11,3 +11,5 @@ region-compound	check	119	book/examples/region-compound.nk
 region-existential	check	122	book/examples/region-existential.nk
 region-owner-witness	check	119	book/examples/region-owner-witness.nk	alloc::typed	library/alloc/typed.nk
 region-owner-repack	check	119	book/examples/region-owner-repack.nk	alloc::typed	library/alloc/typed.nk
+region-owner-disposition	check	119	book/examples/region-owner-disposition.nk	alloc::typed	library/alloc/typed.nk
+region-owner-discard	check	122	book/examples/region-owner-discard.nk	alloc::typed	library/alloc/typed.nk

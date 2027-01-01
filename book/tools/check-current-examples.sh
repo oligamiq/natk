@@ -73,4 +73,10 @@ reject region-owner-repack-build 'public representation and owner provenance are
 test ! -e "$tmp/region-owner-repack.wasm"
 sed 's/return moved;/return arena;/' book/examples/region-owner-repack.nk >"$tmp/region-owner-repack-moved.nk"
 reject region-owner-repack-moved 'existential result owner construction or packing not established' check "$tmp/region-owner-repack-moved.nk"
+reject region-owner-disposition 'region signature source checked; public representation and owner provenance are not established' check book/examples/region-owner-disposition.nk
+reject region-owner-disposition-build 'public representation and owner provenance are not established' build book/examples/region-owner-disposition.nk -o "$tmp/region-owner-disposition.wasm"
+test ! -e "$tmp/region-owner-disposition.wasm"
+reject region-owner-discard 'ordinary existential owner disposition not established' check book/examples/region-owner-discard.nk
+reject region-owner-discard-build 'ordinary existential owner disposition not established' build book/examples/region-owner-discard.nk -o "$tmp/region-owner-discard.wasm"
+test ! -e "$tmp/region-owner-discard.wasm"
 printf 'Current tutorial verification: %s cases passed; 0 failed\n' "$passed"
