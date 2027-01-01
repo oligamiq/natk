@@ -13,3 +13,19 @@
 - [x] Dedicated compiler callback rewrite and final independent validation. Test direct calls, shifted function indexes, exact byte offsets, cold guard sequence and returned callback fallback. Retain existing hard optimization proof semantics; reject unsupported conflict rather than reclassifying it.
 - [ ] Native request config + proven trace allocation, final compaction remap, bounded publication of verified source map. Independent final Wasm/row/source verifier. Existing default compiler and runtime artifacts unchanged; don't claim native parity before true selfhost and fixture tests.
 - [ ] Integrate explicit Web configuration into Playground workers and real Chrome tests; preserve existing pure/book paths until separately coordinated. External map default, embed optional. Measure actual sizes and unchanged stack Wasm. User-defined panic syntax separate.
+
+### Native stack follow-on
+
+- [x] RED: actual pinned E3c compiler rejects Web root marker (status 114).
+- [x] Bounded root metadata, force ordinary check trace and collect verified
+  live physical offsets after final compaction without Wasm changes.
+- [x] Explicit, versioned Web-only sideband with separate warning rows and
+  negative malformed/unmarked authorization tests.
+- [x] Actual Native stage1: release/debug ordinary bytes identical, live
+  overflow/bounds/source identity, warning coexistence, safe/dead functions,
+  failed/unapproved requests not published.
+- [x] Complete exact Native three-stage fixed point and reviewed compiler
+  feature overlay artifact compatibility (actual browser and WASI P3).
+- [ ] Native callback compiler-owned final-artifact reencoder with independently
+  verified final physical map and failure-atomic ownership; only then Web
+  default callback and worker/Book/Playground integration.

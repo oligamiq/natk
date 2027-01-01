@@ -34,6 +34,7 @@ use bootstrap::resolve::Resolution;
 use bootstrap::resolve::build;
 use bootstrap::resolve::request_target;
 use bootstrap::resolve::request_optimize;
+use bootstrap::resolve::request_web_stack;
 use bootstrap::resolve::lookup;
 use bootstrap::resolve::record_field as symbol_field;
 use bootstrap::resolve::record_count as symbol_count;
@@ -155,6 +156,7 @@ use bootstrap::artifact_verify::function_operations;
 use bootstrap::artifact_verify::function_range_operations;
 use bootstrap::artifact_verify::function_check_operations;
 use bootstrap::artifact_verify::function_check_body_operations;
+use bootstrap::artifact_verify::function_operator_start;
 use bootstrap::artifact_verify::pending_test_wasm;
 use bootstrap::artifact_verify::pending_slice_wasm;
 use bootstrap::artifact_verify::pending_sequence_wasm;
@@ -921,7 +923,8 @@ fn statement_evidence(s:&Input,symbols:&Block,sigs:&Block)->StatementEvidence{
         i=i+1;
     }
     let mut trace:u64=0;
-    if check_end!=0{
+    let web:bool=request_web_stack(&s,&symbols);
+    if check_end!=0||web{
         if host_count(&sigs)!=0||finite_statement_effect(&s,&symbols,&sigs){return invalid_statement_evidence(2,check_start,check_end);}
         trace=check_trace_words(&s,&sigs);
         if trace==missing()||trace==0||words>missing()-trace{return invalid_statement_evidence(11,check_start,check_end);}
@@ -1182,7 +1185,15 @@ pub fn finish_prepare_bundle(s:&Input,symbols:&Block,layout:&mut Block,sigs:&mut
     let combined:CheckResult=combined_warning_catalog(warnings,evidence);
     if combined.code!=0{return preparation(pack_status(107,combined.start,combined.end),0);}
     if (target==4||target==5||target==6)&&(combined.value!=0||evidence.proof_words!=0||evidence.trace_words!=0){return preparation(107,0);}
-    return Prepared{code:0,body_span:max_span,proof_words:evidence.proof_words+evidence.trace_words,diagnostic_words:combined.value};
+    let mut diagnostic_words:u64=combined.value;
+    if request_web_stack(&s,&symbols){
+        // A versioned header is mandatory even for zero surviving sites.
+        // Each possible trace row reserves at most two four-word records.
+        let maximum:u64=evidence.trace_words/6*8;
+        if maximum>missing()-4||diagnostic_words>missing()-maximum-4{return preparation(107,0);}
+        diagnostic_words=diagnostic_words+maximum+4;
+    }
+    return Prepared{code:0,body_span:max_span,proof_words:evidence.proof_words+evidence.trace_words,diagnostic_words:diagnostic_words};
 }
 fn clear_scratch(b:&mut Block)->bool{
     match truncate(&mut b,0){Status::Ok=>{return true;},Status::Err(e)=>{return false;},}
@@ -1719,11 +1730,45 @@ pub fn compile_prepared_with_proofs_and_diagnostics(s:&Input,symbols:&Block,layo
     let warnings:CheckResult=warning_catalog(&s,&symbols,&sigs);
     let evidence:StatementEvidence=statement_evidence(&s,&symbols,&sigs);
     let combined:CheckResult=combined_warning_catalog(warnings,evidence);
-    if combined.code!=0||combined.value==0{return pack_status(107,combined.start,combined.end);}
+    let web:bool=request_web_stack(&s,&symbols);
+    if combined.code!=0||(combined.value==0&&!web){return pack_status(107,combined.start,combined.end);}
     if evidence.proof_words==0&&evidence.trace_words==0{return pack_status(107,evidence.start,evidence.end);}
     let emitted:u64=emit_proven_bundle(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,&mut proofs,evidence.proof_words,evidence.trace_words,true);
     if emitted!=0{return emitted;}
-    return collect_combined_expectations(&s,&symbols,&sigs,&out,&proofs,&states,&mut diagnostics,combined,evidence.trace_words!=0);
+    let collected:u64=collect_combined_expectations(&s,&symbols,&sigs,&out,&proofs,&states,&mut diagnostics,combined,evidence.trace_words!=0);
+    if collected!=0{return collected;}
+    if web{return collect_web_stack_sites(&out,&proofs,&mut diagnostics);}
+    return 0;
+}
+// Only live compacted check traces, already checked against the exact
+// source operation and every final Unreachable. The version header and
+// fixed-width tagged rows follow unchanged advisory warning records.
+fn collect_web_stack_sites(out:&Block,proofs:&Block,diagnostics:&mut Block)->u64{
+    let mut count:u64=0;let mut row:u64=0;
+    while row<length(&proofs){
+        if (seq_word(&proofs,row)&9223372036854775808)!=0&&seq_word(&proofs,row+4)<3{count=count+1;}
+        row=row+6;
+    }
+    if !seq_push(&mut diagnostics,0)||!seq_push(&mut diagnostics,1)||!seq_push(&mut diagnostics,0)||!seq_push(&mut diagnostics,count){return 107;}
+    let mut id:u64=0;let mut prev_index:u64=missing();let mut start:u64=0;
+    row=0;
+    while row<length(&proofs){
+        let tag:u64=seq_word(&proofs,row);let kind:u64=seq_word(&proofs,row+4);
+        if (tag&9223372036854775808)!=0&&(kind==1||kind==2){
+            let index:u64=tag&9223372036854775807;
+            if index!=prev_index{start=function_operator_start(&out,index);prev_index=index;}
+            let relative:u64=seq_word(&proofs,row+1);
+            if start==missing()||relative>=length(&out)||start>=length(&out)-relative{return 107;}
+            let offset:u64=start+relative;
+            if seq_word(&out,offset)!=0{return 107;}
+            id=id+1;
+            if !seq_push(&mut diagnostics,0)||!seq_push(&mut diagnostics,2)||!seq_push(&mut diagnostics,index)||!seq_push(&mut diagnostics,offset){return 107;}
+            if !seq_push(&mut diagnostics,id)||!seq_push(&mut diagnostics,kind)||!seq_push(&mut diagnostics,seq_word(&proofs,row+2))||!seq_push(&mut diagnostics,seq_word(&proofs,row+3)){return 107;}
+        }
+        row=row+6;
+    }
+    if id!=count{return 107;}
+    return 0;
 }
 // Original trace rows validated before compaction; filter dead rows and
 // rewrite the physical function ordinal of every retained row. Body

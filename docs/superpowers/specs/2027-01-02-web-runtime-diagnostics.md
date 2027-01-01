@@ -162,3 +162,65 @@ first actual Wasm fault stack only, and canonical optional embedded section.
 Native bootstrap emission/transport and default application/browser workflow
 integration are still follow-on work; the existing ordinary Core runner,
 native compiler and Playground worker remain unchanged.
+
+## Native stack transport (verified incremental slice)
+
+The Native compiler accepts explicit root-only transport markers
+`@web-stack` (Release) and `@web-stack-dbg` (Debug). Both still request the
+ordinary Core target; the optimization profile is independent of reporting.
+Other roots retain the existing warning-only protocol. The compiler refuses
+Web stack transport when ordinary check-trace validation is not applicable
+(host backing or finite Pending/effect emission). This is not a new Natk
+language construct or an application-visible host capability.
+
+Web stack reserves the existing checked-marker trace and a bounded diagnostic
+owner before compilation. The same source-operation reparse and independent
+final-artifact verification are mandatory before and after compaction. Kind 3
+structural traps are not included. Surviving kind 1/2 rows use the verified
+physical function index and actual absolute opcode byte offset; source offsets
+remain absolute bundle positions until the receiving host maps them to a
+single UTF-8 source frame. The compiler publishes no additional program bytes.
+
+Existing advisory rows remain four words `[property,status,start,end]` in
+their original sorted order. After them, an explicitly authorized Web request
+requires the version header `[0,1,0,count]`, even when count is zero. Each
+runtime site consists of two four-word records:
+`[0,2,function_index,absolute_wasm_offset]`,
+`[positive_id,reason,bundle_start,bundle_end]`. The JS host must reject unknown
+versions, nonmatching authorization/root, out-of-order or malformed records,
+excessive bounds, count mismatch and missing success header. Its ordinary
+return shape and warning records are unchanged. The receiving explicit Web
+runner then verifies physical offsets/guard and binds the external map to exact
+source and artifact hashes; merely receiving the transport rows is not proof
+of a usable diagnostic map. Rust and P2 compiler hosts remain warning-only
+and refuse these new Web records, not falsely accept them.
+
+Actual E3c→Native stage1 verification: compiler raw 802034 bytes (SHA256
+680bda5ba88204d25bfb634f285ed2779c25912f7b4221eebb5c68468c93e910),
+source bundle hash ead9fd8b7f744bbb416733dcb49be29cadd0efe7e7654dfa07d53bac9a1589ea.
+Release/Debug ordinary vs stack artifacts are byte-identical in all tested
+cases: overflow 82/106 bytes, bounds 121/145, linked overflow 82/110, safe
+39/61. The Node/V8 runtime localized actual overflow and bounds sites and
+returned 42 on safe code. Actual advisory warning and site coexist with
+unchanged module-relative source ranges. Dead functions have no Release
+site but retain the valid physical Debug site. No artifact on invalid input
+or unapproved reporting sideband. No Native callback, Web UI/worker or
+general user panic implementation is asserted by this slice.
+
+Exact frozen Native stage1/2/3 bytes match. The reviewed compiler-variant
+overlay retains unchanged guarded target functions, gated imports and
+component branch shapes; only the changed bundle-codegen source SHA is
+re-pinned. Full composition is identical to the actual frozen compiler
+request. Actual browser compiler 711812 bytes (SHA256
+ce2a205f8533c12313c5e2eb12f86d3531e6bb315e4b2aab1756a47c26c4c089)
+and P3-only 754584 bytes (SHA256
+120092b6718b17d23ec1b33c910e431dcb9534561f0217f42f8b77cd561c291b)
+both pass the same stack runtime reporting suite. Actual feature artifact
+acceptance also verifies Core pure/I/O parity, enabled WASI execution,
+omitted-target rejection without publication, and type/cross-region/hard
+optimization negative fixtures. The independent Wasm validator passes all
+three compiler artifacts. The ordinary Core I/O output remains accepted;
+its explicit Web reporting request is rejected without publication.
+Satisfied hard overflow-check proofs retain identical ordinary and Web stack
+artifacts; actual unsatisfied hard check requests reject status106 with no artifact
+in either profile or mode. This is also verified for both restricted compilers.

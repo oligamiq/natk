@@ -541,6 +541,10 @@ fn function_operator_section(out:&Block,index:u64)->Section{
     }
     return no_section();
 }
+// Exact absolute first operator byte in the validated ordinary artifact.
+pub fn function_operator_start(out:&Block,index:u64)->u64{
+    return function_operator_section(&out,index).start;
+}
 pub fn function_operations(out:&Block,index:u64)->u64{
     let body:Section=function_operator_section(&out,index);
     if body.start==missing(){return missing();}
