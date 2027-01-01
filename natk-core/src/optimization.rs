@@ -404,6 +404,7 @@ pub(super) struct Trace<'a> {
     pub(super) ids: Vec<usize>,
     pub(super) checked: Vec<usize>,
     pub(super) bounds: Vec<usize>,
+    pub(super) trap_origins: Vec<super::runtime_diagnostics::TrapOrigin>,
     pub(super) requests: Vec<Request<'a>>,
 }
 pub(super) fn requests<'a>(

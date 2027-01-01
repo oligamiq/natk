@@ -68,6 +68,12 @@ pub(crate) mod flavor;
 mod optimization;
 #[path = "pure_compact.rs"]
 mod pure_compact;
+#[path = "runtime_diagnostics.rs"]
+mod runtime_diagnostics;
+pub use runtime_diagnostics::{
+    RuntimeReportingMode, RuntimeTrapReason, RuntimeTrapSite, WebRuntimeArtifact,
+    compile_web_runtime_diagnostics, compile_with_runtime_trap_sites,
+};
 pub use optimization::{OptimizationEvidence, OptimizationStatus};
 #[path = "stdout_effect.rs"]
 mod stdout_effect;
@@ -999,6 +1005,7 @@ struct Body<'src, 'sig> {
     next_origin: usize,
     checked: Vec<usize>,
     bounds: Vec<usize>,
+    trap_origins: Vec<runtime_diagnostics::TrapOrigin>,
     assertions: Vec<optimization::Request<'src>>,
     scratch: Option<(u32, u32)>,
     depth: u32,
@@ -1044,6 +1051,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
             next_origin: 0,
             checked: Vec::new(),
             bounds: Vec::new(),
+            trap_origins: Vec::new(),
             assertions: Vec::new(),
             scratch: None,
             depth: 0,
@@ -2420,6 +2428,12 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 self.push(I::I64GeU);
                 self.push(I::If(BlockType::Empty));
                 self.bounds.push(self.next_origin);
+                self.trap_origins.push(runtime_diagnostics::TrapOrigin {
+                    id: self.next_origin,
+                    reason: RuntimeTrapReason::Bounds,
+                    source_module: self.source_module,
+                    span: node.span,
+                });
                 self.push(I::Unreachable);
                 self.push(I::End);
                 self.push(I::LocalGet(i));
@@ -2704,7 +2718,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
                         // Only -0 fits an unsigned type under checked arithmetic.
                         self.push(I::I64Eqz);
                         self.push(I::I32Eqz);
-                        self.trap_if();
+                        self.trap_if(node.span);
                         self.push(I::I64Const(0));
                     }
                     _ => return fail(node.span, "unsupported unary operator/type"),
@@ -3234,9 +3248,15 @@ impl<'src, 'sig> Body<'src, 'sig> {
         Ok(())
     }
 
-    fn trap_if(&mut self) {
+    fn trap_if(&mut self, span: Span) {
         self.push(I::If(BlockType::Empty));
         self.checked.push(self.next_origin);
+        self.trap_origins.push(runtime_diagnostics::TrapOrigin {
+            id: self.next_origin,
+            reason: RuntimeTrapReason::Overflow,
+            source_module: self.source_module,
+            span,
+        });
         self.push(I::Unreachable);
         self.push(I::End);
     }
@@ -3289,7 +3309,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
         }
         require_type(span, operands, ScalarType::U64)?;
         match op {
-            Add | Sub | Mul => self.checked_arithmetic(op),
+            Add | Sub | Mul => self.checked_arithmetic(op, span),
             Div => self.push(I::I64DivU),
             Rem => self.push(I::I64RemU),
             Shl => self.push(I::I64Shl),
@@ -3307,7 +3327,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
         }
         Ok(())
     }
-    fn checked_arithmetic(&mut self, op: BinaryOp) {
+    fn checked_arithmetic(&mut self, op: BinaryOp, span: Span) {
         // Both operands were evaluated once, in source order. Scratch locals
         // are scalar Wasm locals, reused after nested expressions complete.
         let (a, b) = self.scratch();
@@ -3320,13 +3340,13 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 self.push(I::LocalGet(b));
                 self.push(I::I64Sub);
                 self.push(I::I64GtU);
-                self.trap_if();
+                self.trap_if(span);
             }
             BinaryOp::Sub => {
                 self.push(I::LocalGet(a));
                 self.push(I::LocalGet(b));
                 self.push(I::I64LtU);
-                self.trap_if();
+                self.trap_if(span);
             }
             BinaryOp::Mul => {
                 self.push(I::LocalGet(b));
@@ -3338,7 +3358,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 self.push(I::LocalGet(b));
                 self.push(I::I64DivU);
                 self.push(I::I64GtU);
-                self.trap_if();
+                self.trap_if(span);
                 self.push(I::End);
             }
             _ => unreachable!(),
@@ -4058,6 +4078,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 ids: self.origins,
                 checked: self.checked,
                 bounds: self.bounds,
+                trap_origins: self.trap_origins,
                 requests: self.assertions,
             },
         )
@@ -4873,6 +4894,7 @@ fn lower<'src>(
     mut report: Option<&mut crate::semantic_lowering::Report>,
     profile: BuildProfile,
     prepared_layouts: Option<Vec<EnumDef<'src>>>,
+    mut runtime_sites: Option<&mut Option<Vec<runtime_diagnostics::RawTrapSite>>>,
 ) -> CResult<Artifact> {
     let mut enums = match prepared_layouts {
         Some(layouts) => layouts,
@@ -5824,9 +5846,14 @@ fn lower<'src>(
     // against final emitted bytes. Annotations never become code roots.
     let (wasm, optimization) = if host == HostKind::Pure && profile.optimize() {
         let checked = optimization::verify_before_pure_compaction(&wasm, &traces)?;
-        pure_compact::compact_verified(wasm, traces, checked, module_span)?
+        pure_compact::compact_verified(wasm, traces, checked, module_span, runtime_sites)?
     } else {
         let optimization = optimization::verify(&wasm, &traces, host, imported)?;
+        if host == HostKind::Pure {
+            if let Some(sites) = runtime_sites.as_deref_mut() {
+                *sites = Some(runtime_diagnostics::collect_final_traps(&wasm, &traces)?);
+            }
+        }
         (wasm, optimization)
     };
     Ok(Artifact {
@@ -5857,7 +5884,7 @@ pub fn compile_with_modules_and_profile(
     profile: BuildProfile,
 ) -> Result<Artifact, Vec<Diagnostic>> {
     crate::modules::with_linked(source, registry, |module| {
-        compile_module(module, source.len(), None, profile)
+        compile_module(module, source.len(), None, profile, None)
     })
 }
 /// Compile using the production path and capture checked semantic operations.
@@ -5875,7 +5902,7 @@ pub fn compile_with_modules_profile_and_lowering(
 ) -> Result<(Artifact, crate::semantic_lowering::Report), Vec<Diagnostic>> {
     let mut report = crate::semantic_lowering::Report::default();
     let artifact = crate::modules::with_linked(source, registry, |module| {
-        compile_module(module, source.len(), Some(&mut report), profile)
+        compile_module(module, source.len(), Some(&mut report), profile, None)
     })?;
     Ok((artifact, report))
 }
@@ -5932,6 +5959,7 @@ fn compile_module<'src>(
     source_len: usize,
     mut report: Option<&mut crate::semantic_lowering::Report>,
     profile: BuildProfile,
+    mut runtime_sites: Option<&mut Option<Vec<runtime_diagnostics::RawTrapSite>>>,
 ) -> Result<Artifact, Vec<Diagnostic>> {
     if let Some(h) = module.items.iter().find_map(|i| match &i.value {
         Item::Host(h) if h.typed_storage.is_some() => Some(h),
@@ -6022,7 +6050,7 @@ fn compile_module<'src>(
             .any(|item| matches!(&item.value, Item::Function(f) if f.is_async))
         {
             let artifact =
-                lower(module, (0..source_len).into(), report, profile, prepared_layouts.take()).map_err(|e| vec![e])?;
+                lower(module, (0..source_len).into(), report, profile, prepared_layouts.take(), runtime_sites.as_deref_mut()).map_err(|e| vec![e])?;
             verify_artifact(&artifact).map_err(|message| {
                 vec![Diagnostic {
                     phase: Phase::Verify,
@@ -6098,6 +6126,7 @@ fn compile_module<'src>(
             report,
             profile,
             prepared_layouts.take(),
+            runtime_sites.as_deref_mut(),
         ),
     }
     .map_err(|e| vec![e])?;

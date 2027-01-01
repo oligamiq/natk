@@ -187,6 +187,7 @@ pub(super) fn compact_verified(
     traces: Vec<(&str, optimization::Trace<'_>)>,
     checked: Vec<OptimizationEvidence>,
     module_span: Span,
+    runtime_sites: Option<&mut Option<Vec<runtime_diagnostics::RawTrapSite>>>,
 ) -> Result<(Vec<u8>, Vec<OptimizationEvidence>), Diagnostic> {
     let internal = |message: String| Diagnostic {
         phase: Phase::Verify,
@@ -259,6 +260,9 @@ pub(super) fn compact_verified(
     }
     if final_reports.next().is_some() {
         return Err(internal("pure compaction extra final proof".into()));
+    }
+    if let Some(sites) = runtime_sites {
+        *sites = Some(runtime_diagnostics::collect_final_traps(&bytes, &live_traces)?);
     }
     Ok((bytes, reports))
 }
