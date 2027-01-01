@@ -150,6 +150,20 @@ where
             }
             (types,regions,bounds)
         }).boxed();
+    // Contextual where: keep ordinary identifier uses of "where" valid.
+    // The deferred clause uses exactly the existing inline bound AST;
+    // actual parameter/contract spans retain its source location.
+    let where_bounds=ident.clone().try_map(|name,_|{
+        if name.value=="where"{Ok(name)}else{
+            Err(Rich::custom(name.span,"expected where constraint clause"))
+        }
+    }).ignore_then(
+        ident.clone().then_ignore(sym(":")).then(ident.clone())
+            .map_with(|(parameter,contract),e|Spanned {
+                value:TypeParamBound{parameter,contract},span:e.span(),
+            })
+            .separated_by(sym(",")).at_least(1).collect::<Vec<_>>()
+    ).or_not().map(|bounds|bounds.unwrap_or_default()).boxed();
     let type_parameters = ident
         .separated_by(sym(","))
         .at_least(1)
@@ -616,12 +630,14 @@ where
                 .delimited_by(sym("("), sym(")")),
         )
         .then(sym("->").ignore_then(function_result).or_not())
+        .then(where_bounds)
         .then(block)
         .map(
             |(
-                ((((((attributes, public), is_async), name), (type_parameters,region_parameters,type_bounds)), parameters), result),
+                (((((((attributes, public), is_async), name), (type_parameters,region_parameters,mut type_bounds)), parameters), result), deferred_bounds),
                 body,
             )| {
+                type_bounds.extend(deferred_bounds);
                 let (result_existential,result) = result.map_or((None,None),|(binder,ty)|(binder,Some(ty)));
                 Function {
                     source_module: Some(0),

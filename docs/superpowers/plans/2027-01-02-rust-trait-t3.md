@@ -1,0 +1,64 @@
+# Rust T3 where and associated projection Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans or superpowers:subagent-driven-development. Steps use checkbox syntax.
+
+**Goal:** Complete the approved Rust-like static constraint syntax in finite separate slices without new runtime dispatch.
+
+**Architecture:** Normalize where to the same resolved TypeParamBound proof as T2. Store associated type declarations alongside method requirements and concrete implementation definitions keyed by exact (trait, owner, member). Resolve a type position projection before concrete layout and codegen using the bound or its declaring trait identity. Neither creates a new runtime type.
+
+**Tech Stack:** Rust parser/AST/linker/trait_contracts/specialization, existing tooling and real artifact tests.
+
+**Spec:** docs/superpowers/specs/2027-01-02-static-trait-foundation.md
+
+## Constraints and review focus
+
+- Separate Cargo source/target fence after Rust panic P1; no alternate Cargo target. Native static T2 and E4b remain separate. Preserve existing ownership/region proofs.
+- T3a where uses one proof per binder. No where on nominal/host/associated declaration, no multiple bounds, generic impls, trait specialization priority, projection equality predicates, dyn, defaults, GATs or inferred memory policies. T3b associated types are concrete explicit finite definitions, no unresolved layout or alias guess.
+- Explicit affected consumer audit (including region signatures, typed storage, formatter/index/syntax oracle and panic AST walkers): unsupported projection must fail closed, never be treated as plain Type::Named or erased.
+- Test exact imported alias identity, wrong nominal same layout, marker missing, nested/multiple generic arguments, unused malformed declarations, duplicate member, projection leakage and owner transfer. No false Native parity: only after separate self-host implementation.
+- No source/test integration until P1 target handoff. The examples below are inert acceptance fixtures, not currently supported.
+
+### Task 1 (T3a): where normalization
+
+Files: natk-core/src/lexer.rs, parser.rs, modules.rs, tooling/natk-analysis/src/format_shape.rs, natk-core/tests/trait_foundation.rs and fixtures.
+
+- [x] RED: use bounded.nk but replace fn read<T: Value>(x: T)->u64 with fn read<T>(x: T)->u64 where T: Value; compile actual Debug/Release and execute 42. Also test where in bound-directed, imported-alias, missing marker and two distinct parameters. Negative unknown binder, duplicate inline and where proof (even identical), private/unknown trait, uninstantiated unknown proof, unsupported where of inherent/region/host, two bounds on one binder and malformed trailing comma.
+- [x] Parser: recognize contextual/keyword where in ordinary function header after optional return and before body; parse one or more comma-separated name: Trait pairs as the existing TypeParamBound with spans. Merge with inline vector. Preserve Function.type_parameters and TypeParamBound; no extra AST constraint type. Existing Resolver::function_bounds already checks exact binder/contract/duplicates; extend only unsupported source boundary checks as needed. Formatter currently visits inline bounds by generic angle span; classify bounds outside binder list by actual source spans, not invent a textual reconstruction. Index must not pretend type navigation to trait when not resolved.
+- [x] GREEN actual T2/T3a source and artifact tests, both profiles, verify_memoryless, old generic/owner/region, formatter and CLI. Commit scoped only after reviewer; then T3b.
+
+### T3a actual implementation and verification
+- Contextual `where` (not globally reserved), after optional function result, one or more comma-separated `name: Trait` pairs, no trailing comma. Existing TypeParamBound vector and original source spans; no AST/lexer reservation or new constraint/evidence model. Existing linker rejects unknown/duplicate/undeclared, associated, async/region, private/unknown and other unsupported bounds. Formatter preserves raw inline/deferred distinction by actual spans; editor index does not invent trait navigation.
+- Actual Rust RED parser `found 'where' expected '<', '@', or '{'`; final trait15/15, Debug/Release raw Wasm for equivalent inline and where source byte-identical, actual static owner/marker/nested/imported/multiple/void cases pass.
+- Final selected Rust gates 169 tests passed, zero failed: trait15, analysis/formatter/panic54, frontend/generic/owner/P1 core57, six Rust-only region controls, actual private member7, CLI16, LSP14. No Native source mutation or Native parity claim.
+- Frozen prior Native E4b/T1 both Core profiles where fixture status112 and no publication. T3b and Native T3 remain independent source slices.
+- Syntax oracle and panic AST walkers require no variant update here (no AST shape change); no unsupported projection introduced.
+
+### Task 2 (T3b-I): associated declaration and concrete implementation matching
+
+Files: ast.rs, lexer.rs/parser.rs, trait_contracts.rs, modules.rs and all exhaustive consumers, actual trait tests and tooling.
+
+- [ ] RED actual:
+```natk
+trait Select { type Item; fn select(x: Self) -> Self::Item; }
+#[copy] struct Counter { count: u64 }
+impl Select for Counter {
+    type Item = u64;
+    fn select(x: Self) -> u64 { return x.count; }
+}
+fn main() -> u64 { let c = Counter{count:42}; return Counter::select(c); }
+```
+Test declared Item missing, extra, repeated (incl unused marker trait), unknown alias, generic/region/unresolved projection rejected, self-cycle/alias cycle rejected (definition right side concrete no projection in T3b-I), nominal same lane wrong signature rejected, alias resolution across modules, nonCopy associated actual result returned once.
+- [ ] Add TraitDecl.associated_types vector with spans (member identifier), ImplDecl.associated_types vector with member name+explicit Type and span; no default values. Parser trait and impl accept interleaved type member and methods, retain whole original spans for formatter; reject type item in inherent impl. Add distinct Type::Projection { owner: Spanned<&str>, member: Spanned<&str> } only in type syntax; in first slice only Self::Item in trait method signature. No type parser leakage into expression qualified names. Add explicit unsupported diagnostic to every other consumer until T3b-II.
+- [ ] trait_contracts::validate_decl verifies unique names, symbolic Self::member refers to exact declared associated name; no layout identity yet. validate_impl verifies exact required names and concrete RHS shapes in impl module (resolved identity, not spelling). Compare method expected signature by replacing Self::member with exact resolved associated type shape, then existing signature method equality. For impl method source signature first slice concrete type syntax; no new auto projection in impl body. Reuse the existing canonical declaration map in modules.rs, not text substitution. Missing/extra check before callable registration.
+- [ ] GREEN actual T3b-I run and error cases, old T1/2/3a and typed/formatter gates. Any future projection acceptance remains explicit in T3b-II.
+
+### Task 3 (T3b-II): bounded projection resolution
+
+- [ ] RED actual append to Select example:
+```natk
+fn read<T: Select>(x: T) -> T::Item { return T::select(x); }
+fn main() -> u64 { let c = Counter{count:42}; return read<Counter>(c); }
+```
+Two exact same-spelling trait names in independent modules map to different Item types; choose correct alias/owner. Project unknown member, unbounded T, wrong trait proof, invalid region/ID placement and missing binding => error. Nested relay<U:Select> returns U::Item; same nominal owner implementing two traits with different Item types and two separate binder instances => no evidence leak; nonCopy Item remains nonCopy and independently verified.
+- [ ] Marshal associated type definitions from validation into separate immutable exact canonical evidence records keyed by trait/owner/member (not Type::Named magic or physical shape). Resolve RHS using actual implementation context, canonicalize spans and names. Attach selected contract to source template bound resolution; verify associated name on declaration even if unused. Specialization::lower_type checks Type::Projection using active_bounds plus concrete receiver env, looks up exact selected pair definition and recursively lowers concrete RHS once before layout. Projections unbounded or unsupported positions reject explicitly. Maintain instance key and owner identity. No runtime ABI change or implicit memory substitution. Extend compile specialization trigger for projection even if ordinary generic syntax is otherwise absent; ensure no unsupported Type::Projection reaches backend.
+- [ ] Actual Rust artifact Debug/Release 42 and nonCopy case; full regressions and formatter/index real syntax tests. Verify no new imports/memory/table/indirect calls. Native parity later under source fence. Distinct scoped commit after root review.

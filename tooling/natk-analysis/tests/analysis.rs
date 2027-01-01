@@ -646,3 +646,17 @@ fn generic_extern_parameter_shadows_global_and_resolves_both_signature_sites() {
         );
     }
 }
+
+#[test]
+fn where_clause_keeps_editor_source_check_and_no_invented_trait_navigation(){
+    let source=include_str!("../../../natk-core/tests/fixtures/trait-foundation/where-bounded.nk");
+    let snapshot=Snapshot::new(source);
+    assert!(snapshot.diagnostics.is_empty(),"{:?}",snapshot.diagnostics);
+    let bound=source.find("where T: Value").unwrap()+"where T: ".len();
+    // The current index has no resolved trait-declaration navigation; a
+    // normalized bound is not a nominal type reference to invent one.
+    assert!(snapshot.symbol_at(bound).is_none());
+    let unresolved=source.replace("where T: Value","where T: Missing");
+    let snapshot=Snapshot::new(&unresolved);
+    assert!(snapshot.diagnostics.iter().any(|d|d.message.contains("unknown trait bound")),"{:?}",snapshot.diagnostics);
+}

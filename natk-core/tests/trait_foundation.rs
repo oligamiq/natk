@@ -257,3 +257,80 @@ fn distinct_bound_parameters_do_not_leak_across_template_instances() {
         assert_eq!(execute(&artifact, 100_000).unwrap(), Value::U64(42));
     }
 }
+
+const WHERE_BOUNDED:&str=include_str!("fixtures/trait-foundation/where-bounded.nk");
+#[test]
+fn where_bounds_normalize_and_execute_exact_static_contracts(){
+    let directed=include_str!("fixtures/trait-foundation/bound-directed.nk")
+        .replace("read<T: Value>(x:T)->u64","read<T>(x:T)->u64 where T:Value");
+    let marker=include_str!("fixtures/trait-foundation/bound-marker.nk")
+        .replace("consume<E:Error>(e:E)->u64","consume<E>(e:E)->u64 where E:Error");
+    let nested=include_str!("fixtures/trait-foundation/bound-nested.nk")
+        .replace("read<T:Value>(x:T)->u64","read<T>(x:T)->u64 where T:Value")
+        .replace("relay<U:Value>(x:U)->u64","relay<U>(x:U)->u64 where U:Value");
+    let owner=include_str!("fixtures/trait-foundation/bound-owner.nk")
+        .replace("forward<T:Relay>(x:T)->T","forward<T>(x:T)->T where T:Relay");
+    let multiple="trait First{fn value(x:Self)->u64;}trait Second{fn value(x:Self)->u64;}#[copy]struct Number{v:u64}impl First for Number{fn value(x:Self)->u64{return x.v;}}impl Second for Number{fn value(x:Self)->u64{return x.v+2;}}fn both<A,B>(x:A,y:B)->u64 where A:First,B:Second{return A::value(x)+B::value(y);}fn main()->u64{let x=Number{v:20};return both<Number,Number>(x,x);}";
+    let mixed=multiple.replace("both<A,B>(x:A,y:B)->u64 where A:First,B:Second","both<A:First,B>(x:A,y:B)->u64 where B:Second");
+    let no_result="trait Marker{}#[copy]struct Counter{count:u64}impl Marker for Counter{}fn consume<T>(x:T) where T:Marker{return;}fn main()->u64{let c=Counter{count:42};consume<Counter>(c);return c.count;}";
+    for source in [WHERE_BOUNDED,&directed,&marker,&nested,&owner,multiple,&mixed,no_result]{
+        for profile in [BuildProfile::Debug,BuildProfile::Release]{
+            let artifact=compile_with_modules_and_profile(source,&[],profile).unwrap_or_else(|e|panic!("{source}: {e:?}"));
+            verify_memoryless(artifact.wasm()).unwrap();
+            assert_eq!(execute(&artifact,100_000).unwrap(),Value::U64(42));
+        }
+    }
+    let parsed=natk_core::parse(WHERE_BOUNDED).unwrap();
+    let f=parsed.items.iter().find_map(|i|match &i.value{natk_core::Item::Function(f) if f.name.value=="read"=>Some(f),_=>None}).unwrap();
+    assert_eq!(f.type_parameters.len(),1);
+    assert_eq!(f.type_bounds.len(),1);
+    assert_eq!(f.type_bounds[0].value.parameter.value,"T");
+    assert_eq!(f.type_bounds[0].value.contract.value,"Value");
+    assert_ne!(f.type_bounds[0].value.parameter.span,f.type_parameters[0].span);
+    for profile in [BuildProfile::Debug,BuildProfile::Release]{
+        let inline=compile_with_modules_and_profile(include_str!("fixtures/trait-foundation/bounded.nk"),&[],profile).unwrap();
+        let deferred=compile_with_modules_and_profile(WHERE_BOUNDED,&[],profile).unwrap();
+        assert_eq!(inline.wasm(),deferred.wasm(),"where spelling must not change actual core output");
+    }
+}
+
+#[test]
+fn where_bounds_reject_unproved_duplicate_and_unsupported_contracts(){
+    for (source,phrase) in [
+        ("trait A{}fn f<T>(x:T)->u64 where Missing:A{return 42;}fn main()->u64{return 42;}","duplicate or undeclared trait-bound parameter"),
+        ("trait A{}fn f<T:A>(x:T)->u64 where T:A{return 42;}fn main()->u64{return 42;}","duplicate or undeclared trait-bound parameter"),
+        ("trait A{}fn f<T>(x:T)->u64 where T:A,T:A{return 42;}fn main()->u64{return 42;}","duplicate or undeclared trait-bound parameter"),
+        ("fn f<T>(x:T)->u64 where T:Missing{return 42;}fn main()->u64{return 42;}","unknown trait bound"),
+        ("trait A{}#[copy]struct X{v:u64}impl X{fn f<T>(x:T)->u64 where T:A{return 42;}}fn main()->u64{return 42;}","associated method trait bounds not established"),
+        ("trait A{}fn f<'a,T>(x:T)->u64 where T:A{return 42;}fn main()->u64{return 42;}","trait bounds for async or region signature not established"),
+    ]{
+        let errors=compile(source).unwrap_err();assert!(errors.iter().any(|e|e.message.contains(phrase)),"{source}: {errors:?}");
+    }
+    for source in [
+        "trait A{}trait B{}fn f<T>(x:T)->u64 where T:A+B{return 42;}fn main()->u64{return 42;}",
+        "trait A{}fn f<T>(x:T)->u64 where T:A,{return 42;}fn main()->u64{return 42;}",
+        "trait A{}struct Box<T> where T:A{value:T}fn main()->u64{return 42;}",
+        "trait A{}extern fn f<T>(x:T)->u64 where T:A;fn main()->u64{return 42;}",
+    ]{assert!(compile(source).is_err(),"{source}");}
+    let missing=include_str!("fixtures/trait-foundation/bound-marker-missing.nk").replace("consume<E:Error>(e:E)->u64","consume<E>(e:E)->u64 where E:Error");
+    assert!(compile(&missing).unwrap_err().iter().any(|e|e.message.contains("concrete type does not implement required trait")));
+}
+
+#[test]
+fn where_bounds_resolve_imported_alias_and_preserve_contextual_identifier(){
+    let modules=[
+        SourceModule{path:"one",source:"pub trait Value{fn value(x:Self)->u64;}"},
+        SourceModule{path:"two",source:"pub trait Value{fn value(x:Self)->u64;}"},
+    ];
+    let source="use one::Value as A;use two::Value as B;#[copy]struct Counter{count:u64}impl A for Counter{fn value(x:Self)->u64{return x.count;}}fn read<T>(x:T)->u64 where T:A{return T::value(x);}fn main()->u64{let c=Counter{count:42};return read<Counter>(c);}";
+    for profile in [BuildProfile::Debug,BuildProfile::Release]{
+        let artifact=compile_with_modules_and_profile(source,&modules,profile).unwrap();verify_memoryless(artifact.wasm()).unwrap();assert_eq!(execute(&artifact,100_000).unwrap(),Value::U64(42));
+        let wrong=source.replace("where T:A","where T:B");
+        assert!(compile_with_modules_and_profile(&wrong,&modules,profile).unwrap_err().iter().any(|e|e.message.contains("concrete type does not implement required trait")));
+    }
+    let ordinary=compile("fn where(x:u64)->u64{return x;}fn main()->u64{return where(42);}").unwrap();
+    assert_eq!(execute(&ordinary,100_000).unwrap(),Value::U64(42));
+    let private=[SourceModule{path:"model",source:"trait Hidden{}"}];
+    let source="use model::Hidden;fn f<T>(x:T)->u64 where T:Hidden{return 42;}fn main()->u64{return 42;}";
+    assert!(compile_with_modules_and_profile(source,&private,BuildProfile::Release).unwrap_err().iter().any(|e|e.message.contains("private")));
+}

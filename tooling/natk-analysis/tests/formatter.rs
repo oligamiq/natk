@@ -382,3 +382,16 @@ fn inline_trait_bound_formatting_preserves_checked_execution() {
     let artifact=natk_core::compile(&output).unwrap();
     assert_eq!(natk_core::execute(&artifact,100_000).unwrap(),natk_core::Value::U64(42));
 }
+
+#[test]
+fn where_trait_bound_formatting_preserves_inline_and_deferred_proof(){
+    let source=include_str!("../../../natk-core/tests/fixtures/trait-foundation/where-bounded.nk");
+    let output=format(source,4,false).expect("where trait source format");
+    assert!(output.contains("read<T>(x: T) -> u64 where T: Value"),"{output}");
+    assert_eq!(format(&output,4,false).as_deref(),Some(output.as_str()));
+    let artifact=natk_core::compile(&output).unwrap();assert_eq!(natk_core::execute(&artifact,100_000).unwrap(),natk_core::Value::U64(42));
+    let mixed="trait A{}trait B{}fn f<T:A,U>(x:T,y:U)->u64 where U:B{return 42;}fn main()->u64{return 42;}";
+    let out=format(mixed,4,false).expect("mixed inline/where bounds");
+    assert!(out.contains("f<T: A, U>"),"{out}");assert!(out.contains("where U: B"),"{out}");
+    assert_eq!(format(&out,4,false).as_deref(),Some(out.as_str()));
+}

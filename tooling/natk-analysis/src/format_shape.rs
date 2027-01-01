@@ -166,6 +166,9 @@ impl Visit for Function<'_> {
             .chain(self.region_parameters.iter())
             .cloned()
             .collect();
+        // Only an inline bound shares its declaration binder's raw
+        // identifier span. A normalized where clause has a later span and
+        // must not extend the generic angle list through the function body.
         for bound in &self.type_bounds {
             if let Some(binder)=binders.iter_mut().find(|p|p.span==bound.value.parameter.span) {
                 binder.span=bound.span;
