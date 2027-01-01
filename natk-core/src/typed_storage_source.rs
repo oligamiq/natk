@@ -1051,11 +1051,21 @@ pub(super) fn compile_typed_storage_member_test(
     source: &str,
     profile: BuildProfile,
 ) -> Result<TypedStorageTestArtifact, Vec<Diagnostic>> {
+    compile_typed_storage_member_test_with_modules(source, profile, &[])
+}
+
+#[cfg(test)]
+pub(super) fn compile_typed_storage_member_test_with_modules(
+    source: &str,
+    profile: BuildProfile,
+    modules: &[crate::SourceModule<'_>],
+) -> Result<TypedStorageTestArtifact, Vec<Diagnostic>> {
     let mut registry = crate::STANDARD_MODULES.to_vec();
     registry.push(crate::SourceModule {
         path: "alloc::typed::test_member",
         source: crate::modules::TYPED_TEST_MEMBER_SOURCE,
     });
+    registry.extend_from_slice(modules);
     crate::modules::with_linked_member(source, &registry, |module| {
         lower_test_mode(module, (0..source.len()).into(), profile, Mode::Member)
             .map_err(|e| vec![e])

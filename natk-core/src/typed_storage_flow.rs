@@ -436,6 +436,82 @@ impl<'a, 'b> Check<'a, 'b> {
         f.body.value.tail.as_ref().is_some_and(|e|matches!(e.value,Expr::Name(n) if n==current))
     }
 
+    // A fresh constructor is a source witness, not a signature or a
+    // declaration-wide origin. Only scalar literal/parameter operands and
+    // one exact canonical Open (optionally bound once) may produce its field.
+    fn owner_product_constructor(&self, name: &str, args: &[Fact], span: Span) -> Option<Fact> {
+        let sig = self.signatures.get(name)?;
+        let f = self.functions.get(name)?;
+        if name.starts_with("$generic:") || sig.parameters.len() != args.len()
+            || !args.iter().all(|fact| *fact == Fact::Plain)
+            || !sig.parameters.iter().all(|ty| matches!(ty,ScalarType::U64|ScalarType::Bool|ScalarType::Str16))
+            || !matches!(sig.result, ScalarType::Product { .. })
+            || sig.refs.iter().any(Option::is_some) || sig.is_async || sig.receiver.is_some() || sig.flavor.is_some()
+            || f.is_async || f.associated_member.is_some() || !f.attributes.is_empty() || !f.type_parameters.is_empty()
+            || !f.type_bounds.is_empty() || !f.region_parameters.is_empty() || f.result_existential.is_some() {
+            return None;
+        }
+        if f.parameters.len() != args.len() { return None; }
+        let param_type = |name: &str| f.parameters.iter().position(|p| p.value.name.value == name).map(|i| sig.parameters[i]);
+        let scalar = |expr: &Spanned<Expr<'a>>, expected: ScalarType| match expr.value {
+            Expr::Name(n) => param_type(n) == Some(expected),
+            Expr::Number(_) => expected == ScalarType::U64,
+            Expr::Bool(_) => expected == ScalarType::Bool,
+            Expr::StringLiteral(_) => expected == ScalarType::Str16,
+            _ => false,
+        };
+        let opens = |expr: &Spanned<Expr<'a>>| {
+            let Expr::Call{callee,arguments} = &expr.value else {return false;};
+            let Expr::Name(n) = callee.value else {return false;};
+            let [budget] = arguments.as_slice() else {return false;};
+            param_type(n).is_none()
+                && self.roles.get(n).is_some_and(|(role,_)| *role == Role::Open)
+                && scalar(budget,ScalarType::U64)
+        };
+        let statements = f.body.value.statements.as_slice();
+        let (local, remaining) = match statements {
+            [first, rest @ ..] => match &first.value {
+                Statement::Let{mutable:false,name,ty:None,value} if name.value != "_" && param_type(name.value).is_none() && opens(value) => (Some(name.value),rest),
+                _ => (None,statements),
+            },
+            [] => (None, statements),
+        };
+        let result = match (remaining, &f.body.value.tail) {
+            ([statement],None) => match &statement.value { Statement::Return(Some(expr)) => expr, _ => return None },
+            ([],Some(expr)) => expr,
+            _ => return None,
+        };
+        let Expr::StructLiteral{name,fields} = &result.value else {return None;};
+        let body = Body::new(self.signatures,self.enums,None,f.source_module);
+        let ty = body.product(name).ok()?;
+        if ty != sig.result {return None;}
+        let mut values = Vec::with_capacity(fields.len());
+        let mut opened = false;
+        let memory = self.manager_type()?;
+        for (field,expr) in fields {
+            let selected = body.resolve_product_field(ty,field,"unknown constructor field").ok()?;
+            let actual_open = match local {
+                Some(n) => matches!(expr.value,Expr::Name(v) if v==n),
+                None => opens(expr),
+            };
+            if actual_open && selected.value == memory && !opened {
+                opened = true;
+                values.push(Fact::Domain { origin: RegionOrigin(span.start) });
+            } else if scalar(expr,selected.value) {
+                values.push(Fact::Plain);
+            } else {
+                return None;
+            }
+        }
+        if !opened {return None;}
+        // Reuse the exact existing packing proof under the declaration's
+        // module identity, not the caller's private-field visibility.
+        let check = Check { scopes: Vec::new(), signatures:self.signatures, enums:self.enums, reservations:self.reservations,
+            roles:self.roles,module:f.source_module,functions:self.functions,current:f.name.value,placed:None,inflight_region:None,
+            reads:false,writes:false,calls:Vec::new() };
+        check.owner_product(name,fields,values,result.span).ok()
+    }
+
     fn call(
         &mut self,
         callee: &Spanned<Expr<'a>>,
@@ -476,6 +552,13 @@ impl<'a, 'b> Check<'a, 'b> {
                     // owner binding. Preserve the original manager root and
                     // concrete field identity; do not mint a new origin.
                     return Ok(fact.clone());
+                }
+            }
+            if self.placed.is_none() {
+                if let Expr::Name(name) = callee.value {
+                    if let Some(fact) = self.owner_product_constructor(name,&facts,span) {
+                        return Ok(fact);
+                    }
                 }
             }
             if facts.iter().any(Fact::active) {

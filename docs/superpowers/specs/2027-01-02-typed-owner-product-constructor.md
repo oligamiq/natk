@@ -1,0 +1,11 @@
+# E4c: actual private fresh manager constructor
+
+E4a local packing and E4b exact one-owner transfer preserve the actual manager root. A scalar-only ordinary constructor returning a fresh named owner product still loses known Domain provenance across the boundary:
+```natk
+fn make_arena(budget: u64) -> Arena {
+    return Arena { raw: open(budget), marker: 7 };
+}
+```
+Prove an exact linked ordinary source constructor requiring only scalar arguments (u64, bool, str16), accepting only literal or exact declared scalar parameter expressions inside the witness, making exactly one trusted canonical Open and constructing the exact E4a named non-Copy owner product whose unique Memory field receives the returned Domain. An optional single immutable local name holding that exact Open result may be consumed by the actual initializer; no arbitrary nested helper, allocation, branch, or effects are admitted. Other fields are the checked plain scalars already supported by E4a; the ordinary Body independently verifies every actual argument type, owner move, field, and effect. The exact declaration identity and declaring module determine field visibility (including imported alias calls). Explicit return or terminal expression is accepted, with an optional one immutable local Open binding only. Constructor evidence is separate from ordinary owner transfer.
+
+An actual caller may establish a fresh static proof origin for that call occurrence only after the exact constructor witness and actual arguments are validated. This proof remains local to one bounded checked invocation (no loops and no member identity escape across ordinary functions as already required by typed flow); source spans are not global IDs or runtime memory handles. The real runtime Open is executed and host resource/slot checks independently enforce identity. Two calls to the same producer at different actual occurrences must carry distinct manager roots; the independent slot acquisition is still required. Cross-call substitution, moved owner, unknown producer, unsupported branch/recursive call, or wrong canonical role cannot provide a positive member proof. No public @id, Provider, grammar, representation, or authorization change. All public region physical gates remain closed.

@@ -384,6 +384,103 @@ fn owner_product_transfer(s:&Input,symbols:&Block,sigs:&Block,target:u64,ty:u64)
         }
     }return false;
 }
+// A constructor witness is distinct from an input transfer. Only the
+// exact linked canonical Open and literal/parameter scalar operands are
+// admitted; no recursive ordinary call is interpreted here.
+fn constructor_parameter(s:&Input,sigs:&Block,target:u64,a:u64,z:u64)->u64{
+    let mut i:u64=0;while i<sig_field(&sigs,target,7){
+        let p:u64=parameter_at(&sigs,target,i);
+        if p!=missing()&&same(&s,a,z,sig_field(&sigs,p,3),sig_field(&sigs,p,4)){return p;}
+        i=i+1;
+    }return missing();
+}
+fn constructor_scalar(s:&Input,sigs:&Block,target:u64,n:ExprNode,ty:u64)->bool{
+    if n.kind==1{return ty==1;}if n.kind==2{return ty==4;}if n.kind==4{return ty==2;}
+    if n.kind!=3{return false;}
+    let p:u64=constructor_parameter(&s,&sigs,target,n.start,n.end);
+    return p!=missing()&&sig_field(&sigs,p,5)==ty;
+}
+fn constructor_open(s:&Input,symbols:&Block,sigs:&Block,target:u64,n:ExprNode)->bool{
+    if n.kind!=9||n.arity!=1{return false;}
+    let t:Token=next(&s,n.left_start);let p:Span=token_span(t);
+    if !identity(t)||p.end!=n.left_end||constructor_parameter(&s,&sigs,target,p.start,p.end)!=missing(){return false;}
+    let sym:u64=lookup(&s,&symbols,sig_field(&sigs,target,2),p.start,p.end);
+    if sym==missing(){return false;}
+    let open:u64=find_callable(&sigs,sym);
+    if open==missing()||sig_field(&sigs,open,10)!=75{return false;}
+    match expression(&s,n.right_start,1,n.right_end){
+        Parse::Ok(arg)=>{
+            let mut close:Token=next(&s,arg.end);
+            if symbol(&s,close)==44{close=next(&s,token_span(close).end);}
+            return symbol(&s,close)==41&&token_span(close).start==n.right_end&&constructor_scalar(&s,&sigs,target,arg,1);
+        },
+        Parse::Err(e)=>{return false;},
+    }
+}
+fn constructor_result(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,target:u64,ty:u64,n:ExprNode,local_a:u64,local_z:u64)->u64{
+    if n.kind!=13||n.arity==0||n.arity>16||member_count(&layout,ty)!=n.arity{return 0;}
+    let scope:u64=sig_field(&sigs,target,2);
+    let sym:u64=lookup(&s,&symbols,scope,n.left_start,n.left_end);
+    if type_for_symbol(&layout,sym)!=ty{return 0;}
+    let memory:u64=manager_type(&sigs);if memory==0{return 0;}
+    let mut seen:u64=0;let mut found:u64=0;let mut at:u64=n.right_start;let mut i:u64=0;
+    while i<n.arity{
+        let name:Token=next(&s,at);let p:Span=token_span(name);let colon:Token=next(&s,p.end);
+        let selected:ResolvedProductField=resolve_product_field(&s,&layout,ty,p.start,p.end,scope);
+        if selected.code!=0{return 0;}
+        let ord:u64=member_ordinal(&layout,selected.member);
+        if ord>=n.arity||(seen&(1<<ord))!=0{return 0;}seen=seen|(1<<ord);
+        match expression(&s,token_span(colon).end,1,n.right_end){
+            Parse::Ok(arg)=>{
+                let mut actual:bool=false;
+                if local_z!=0{actual=arg.kind==3&&same(&s,arg.start,arg.end,local_a,local_z);}
+                else{actual=constructor_open(&s,&symbols,&sigs,target,arg);}
+                if actual&&selected.value==memory&&found==0{found=ord+1;}
+                else if !plain_owner_scalar(selected.value)||!constructor_scalar(&s,&sigs,target,arg,selected.value){return 0;}
+                let sep:Token=next(&s,arg.end);at=token_span(sep).end;
+            },Parse::Err(e)=>{return 0;},
+        }i=i+1;
+    }
+    if seen!=((1<<n.arity)-1){return 0;}return found;
+}
+fn owner_product_constructor(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,target:u64,arity:u64)->u64{
+    if target==missing()||sig_field(&sigs,target,0)!=1||sig_field(&sigs,target,10)!=0||sig_field(&sigs,target,6)>1||sig_field(&sigs,target,7)!=arity{return 0;}
+    let sym:u64=sig_field(&sigs,target,1);
+    if symbol_field(&symbols,sym,6)!=60{return 0;}
+    let first:Token=next(&s,symbol_field(&symbols,sym,4));if symbol(&s,first)==35{return 0;}
+    let ty:u64=sig_field(&sigs,target,5);
+    if type_kind(&layout,ty)!=3||is_tuple(&layout,ty)||!type_noncopy(&layout,ty){return 0;}
+    let mut i:u64=0;while i<arity{
+        let p:u64=parameter_at(&sigs,target,i);
+        if p==missing()||!plain_owner_scalar(sig_field(&sigs,p,5))||sig_field(&sigs,p,6)!=0||sig_field(&sigs,p,10)!=0{return 0;}i=i+1;
+    }
+    let open:Token=next(&s,sig_field(&sigs,target,8));let end:u64=sig_field(&sigs,target,9);
+    if symbol(&s,open)!=123{return 0;}
+    let mut at:u64=token_span(open).end;let mut local_a:u64=0;let mut local_z:u64=0;
+    match statement(&s,at,end,true){
+        Parsed::Ok(n)=>{
+            if n.kind==31{
+                let sep:Token=next(&s,n.name_end);
+                if n.aux!=0||symbol(&s,sep)!=61||word(&s,n.name_start,n.name_end,"_")||constructor_parameter(&s,&sigs,target,n.name_start,n.name_end)!=missing(){return 0;}
+                match expression(&s,n.body_start,1,n.body_end){
+                    Parse::Ok(v)=>{if v.end!=n.body_end||!constructor_open(&s,&symbols,&sigs,target,v){return 0;}},
+                    Parse::Err(e)=>{return 0;},
+                }
+                local_a=n.name_start;local_z=n.name_end;at=n.end;
+            }
+        },Parsed::Err(e)=>{return 0;},
+    }
+    match statement(&s,at,end,true){
+        Parsed::Ok(n)=>{
+            let close:Token=next(&s,n.end);
+            if !((n.kind==34&&n.aux==1)||n.kind==45)||symbol(&s,close)!=125||token_span(close).end!=end{return 0;}
+            match expression(&s,n.body_start,1,n.body_end){
+                Parse::Ok(v)=>{if v.end!=n.body_end{return 0;}return constructor_result(&s,&symbols,&layout,&sigs,target,ty,v,local_a,local_z);},
+                Parse::Err(e)=>{return 0;},
+            }
+        },Parsed::Err(e)=>{return 0;},
+    }
+}
 fn flow_call(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,states:&mut Block,f:&mut Block,owner:u64,n:ExprNode,depth:u64)->CheckResult{
     let target:u64=direct_target(&s,&symbols,&sigs,&b,owner,n);
     let mut role:u64=0;let mut ordinal:u64=0;
@@ -396,7 +493,7 @@ fn flow_call(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,stat
         }
     }
     let mut at:u64=n.right_start;let mut i:u64=0;
-    let mut first:u64=0;let mut second:u64=0;let mut bit:u64=0;let mut selected_parameter:u64=missing();let mut domain:u64=0;let mut transfer:u64=0;
+    let mut first:u64=0;let mut second:u64=0;let mut bit:u64=0;let mut selected_parameter:u64=missing();let mut domain:u64=0;let mut transfer:u64=0;let mut constructor_plain:bool=true;
     while i<n.arity{
         match expression(&s,at,1,n.right_end){
             Parse::Ok(arg)=>{
@@ -423,6 +520,7 @@ fn flow_call(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,stat
                     }else if ((role==77||role==84||role==91||role==92)&&i==1)||(((role>=79&&role<=83)||(role>=87&&role<=90))&&i==0){
                         if i==0{first=r.value;}else{second=r.value;}
                     }else if role==0&&target!=missing(){
+                        if r.value!=0{constructor_plain=false;}
                         if n.arity==1&&i==0&&field(&f,r.value,0)==10{transfer=r.value;}
                         if !plain_fact(&f,r.value){
                             if selected_parameter!=missing(){return bad(18,arg.start,arg.end);}
@@ -438,6 +536,15 @@ fn flow_call(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,stat
         // Evaluation already moved the actual owner binding; preserve
         // the exact existing product fact and original Domain origin.
         return okay(transfer);
+    }
+    if role==0&&target!=missing()&&constructor_plain&&placement_row(&sigs,owner)==missing(){
+        let member:u64=owner_product_constructor(&s,&symbols,&layout,&sigs,target,n.arity);
+        if member!=0{
+            // The actual caller occurrence creates the local proof root;
+            // the real linked Open remains in generated runtime code.
+            let fact:u64=make_fact(&mut f,10,sig_field(&sigs,target,5),member-1,0,0,n.start+1);
+            if fact==missing(){return bad(11,n.start,n.end);}return okay(fact);
+        }
     }
     if role==0&&first!=0{
         if placement_row(&sigs,owner)!=missing()||n.arity!=sig_field(&sigs,target,7)||selected_parameter>=n.arity||field(&f,first,0)!=3||field(&f,first,4)!=2{return bad(18,n.start,n.end);}

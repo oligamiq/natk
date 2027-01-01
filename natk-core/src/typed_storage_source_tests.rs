@@ -4669,3 +4669,70 @@ fn actual_native_member_owner_product_transfer_preserves_manager_provenance(){
         }
     }
 }
+
+const MEMBER_OWNER_PRODUCT_CONSTRUCTOR_SOURCE:&str=include_str!("../tests/fixtures/native-member-owner-product-constructor.nk");
+#[test]
+fn actual_rust_member_owner_product_constructor_distinct_fresh_managers(){
+    use super::typed_storage_source::compile_typed_storage_member_test;
+    let source=MEMBER_OWNER_PRODUCT_CONSTRUCTOR_SOURCE;
+    let declaration="fn make_arena(budget:u64)->Arena{return Arena{raw:open(budget),marker:7};}";
+    let model=format!("use alloc::typed::Memory;use alloc::typed::open;pub struct Arena{{pub raw:Memory,pub marker:u64}}pub {declaration}");
+    let imported=source.replace("struct Arena{raw:Memory,marker:u64}","use model::Arena;use model::make_arena as create;").replace(declaration,"").replace("make_arena(","create(");
+    for profile in [BuildProfile::Debug,BuildProfile::Release]{
+        for src in [source.to_owned(),source.replace("open(budget)","open( budget )"),source.replace(declaration,"fn make_arena(budget:u64)->Arena{let m=open(budget);return Arena{marker:7,raw:m};}"),source.replace(declaration,"fn make_arena(budget:u64)->Arena{Arena{raw:open(budget),marker:7}}")]{
+            let artifact=compile_typed_storage_member_test(&src,profile).expect("exact fresh source constructor must preserve distinct actual manager roots");
+            assert_member_source_wasm(&artifact.wasm);
+        }
+        let artifact=super::typed_storage_source::compile_typed_storage_member_test_with_modules(
+            &imported,profile,&[crate::SourceModule{path:"model",source:&model}]).expect("exact imported constructor keeps distinct manager origins");
+        assert_member_source_wasm(&artifact.wasm);
+        let refused=compile_typed_storage_member_test(&source.replace("make_arena(2)","make_arena(1)"),profile).unwrap();
+        assert_member_refusal_wasm(&refused.wasm);
+        for (label,invalid,expected) in [
+            ("other-call",source.replace("validate_member<Counter>(returned.raw,alias)","validate_member<Counter>(spare.raw,alias)"),"domain origin"),
+            ("unknown-call",source.replace("raw:open(budget)","raw:pass(open(budget))"),"known domain origin"),
+            ("branch",source.replace(declaration,"fn make_arena(budget:u64)->Arena{if true{return Arena{raw:open(budget),marker:7};}return Arena{raw:open(budget),marker:7};}"),"known domain origin"),
+            ("extra-open",source.replace(declaration,"fn make_arena(budget:u64)->Arena{let unused=open(1);let closed=finish(unused);return Arena{raw:open(budget),marker:7};}"),"known domain origin"),
+            ("wrong-role",source.replace(declaration,"fn spoof(budget:u64)->Memory{return open(budget);}fn make_arena(budget:u64)->Arena{return Arena{raw:spoof(budget),marker:7};}"),"known domain origin"),
+        ]{
+            let errors=compile_typed_storage_member_test(&invalid,profile).err().expect("unproved fresh product constructor admitted");
+            assert!(errors.iter().any(|e|e.message.contains(expected)),"{label}: {errors:?}");
+        }
+    }
+    assert!(crate::compile(source).is_err());
+    assert!(compile_typed_storage_test(source,BuildProfile::Release).is_err());
+}
+
+#[test]
+fn actual_native_member_owner_product_constructor_distinct_fresh_managers(){
+    let source=MEMBER_OWNER_PRODUCT_CONSTRUCTOR_SOURCE;
+    let declaration="fn make_arena(budget:u64)->Arena{return Arena{raw:open(budget),marker:7};}";
+    let model=format!("use alloc::typed::Memory;use alloc::typed::open;pub struct Arena{{pub raw:Memory,pub marker:u64}}pub {declaration}");
+    let imported=source.replace("struct Arena{raw:Memory,marker:u64}","use model::Arena;use model::make_arena as create;").replace(declaration,"").replace("make_arena(","create(");
+    let modules=[
+        crate::SourceModule{path:"alloc::typed",source:include_str!("../../library/alloc/typed.nk")},
+        crate::SourceModule{path:"alloc::typed::test_member",source:crate::modules::TYPED_TEST_MEMBER_SOURCE},
+    ];
+    let evidence=std::env::var("NATK_NATIVE_MEMBER_OWNER_CONSTRUCTOR_EVIDENCE").ok();
+    for (profile,marker) in [("release","@typed-member"),("debug","@typed-member-dbg")]{
+        for (name,src) in [
+            ("constructor",source.to_owned()),
+            ("refusal",source.replace("make_arena(2)","make_arena(1)")),
+            ("local",source.replace(declaration,"fn make_arena(budget:u64)->Arena{let m=open(budget);return Arena{marker:7,raw:m};}")),
+            ("spacing",source.replace("open(budget)","open( budget )")),
+            ("tail",source.replace(declaration,"fn make_arena(budget:u64)->Arena{Arena{raw:open(budget),marker:7}}")),
+            ("imported",imported.clone()),
+        ]{
+            let bytes=if let Some(dir)=evidence.as_ref(){
+                std::fs::read(std::path::Path::new(dir).join(format!("{name}-{profile}.wasm"))).unwrap()
+            }else{
+                let mut linked=modules.to_vec();
+                if name=="imported"{linked.push(crate::SourceModule{path:"model",source:&model});}
+                let (status,out)=native_typed_publication(&src,&linked,marker);
+                assert_eq!(status,crate::Value::U64(0),"{name} {profile}");out.unwrap()
+            };
+            if name=="refusal"{assert_member_refusal_wasm(&bytes);}else{assert_member_source_wasm(&bytes);}
+            println!("Native {name} {profile}: actual private member execution, all owners drained");
+        }
+    }
+}
