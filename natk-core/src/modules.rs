@@ -272,7 +272,7 @@ fn with_linked_root_mode<'src, R>(
     if !root
         .items
         .iter()
-        .any(|i| matches!(i.value, Item::Use(_) | Item::Impl(_) | Item::Trait(_)))
+        .any(|i| matches!(i.value, Item::Use(_) | Item::Impl(_) | Item::Trait(_)) || matches!(&i.value, Item::Function(f) if !f.type_bounds.is_empty()))
     {
         if let Some(coverage)=region_only {
             if crate::region_signatures::check(&root,registry)?.is_some() {return Ok(coverage);}
@@ -464,6 +464,9 @@ fn with_linked_root_mode<'src, R>(
             }
             for method in &block.methods {
                 let f = &method.value;
+                if !f.type_bounds.is_empty() {
+                    return Err(error(f.type_bounds[0].span, "associated method trait bounds not established"));
+                }
                 if f.is_async || !f.attributes.is_empty() {
                     return Err(error(
                         method.span,
@@ -552,6 +555,13 @@ fn with_linked_root_mode<'src, R>(
             }
         }
     }
+    let mut impl_pairs: Vec<_> = impl_keys.into_iter().collect();
+    impl_pairs.sort_unstable();
+    let trait_impls: Vec<_> = impl_pairs.into_iter().map(|(contract,owner)| {
+        crate::specialization::TraitImplEvidence {
+            contract: declarations[contract].canonical(), owner: declarations[owner].canonical(),
+        }
+    }).collect();
     let associated_registry: Vec<_> = associated
         .iter()
         .map(
@@ -789,6 +799,7 @@ fn with_linked_root_mode<'src, R>(
                 Item::Function(f) => {
                     f.source_module = Some(idx);
                     f.name.value = resolver.lookup(f.name.value, Kind::Function).unwrap();
+                    resolver.function_bounds(f)?;
                     source_modules.insert(f.name.value, idx);
                     resolver.function_body(f);
                 }
@@ -825,6 +836,7 @@ fn with_linked_root_mode<'src, R>(
     crate::specialization::with_associated_functions_mode(
         &linked,
         &associated_registry,
+        &trait_impls,
         &source_modules,
         placement_mode,
         run,
@@ -912,6 +924,34 @@ impl<'a, 'src: 'a> Resolver<'a, 'src> {
                 self.associated_header_type(inner)
             }
         }
+    }
+    fn function_bounds(&self, f: &mut Function<'a>) -> Result<(),Vec<Diagnostic>> {
+        if f.type_bounds.is_empty() {return Ok(());}
+        fn has_region(t:&Type<'_>)->bool {
+            match t {
+                Type::RegionApplied {..}|Type::RegionId {..}=>true,
+                Type::Applied{arguments,..}|Type::Tuple(arguments)=>arguments.iter().any(|a|has_region(&a.value)),
+                Type::Frozen(inner)|Type::Reference{inner,..}=>has_region(&inner.value),
+                Type::Named(_)=>false,
+            }
+        }
+        if f.is_async || !f.region_parameters.is_empty() || f.result_existential.is_some()
+           || f.parameters.iter().any(|p|has_region(&p.value.ty.value))
+           || f.result.as_ref().is_some_and(|r|has_region(&r.value)) {
+            return Err(error(f.type_bounds[0].span,"trait bounds for async or region signature not established"));
+        }
+        let mut seen=HashSet::new();
+        for bound in &mut f.type_bounds {
+            if !f.type_parameters.iter().any(|p|p.value==bound.value.parameter.value)
+                || !seen.insert(bound.value.parameter.value) {
+                return Err(error(bound.span,"duplicate or undeclared trait-bound parameter"));
+            }
+            let Some(contract)=self.lookup(bound.value.contract.value,Kind::Trait) else {
+                return Err(error(bound.value.contract.span,"unknown trait bound"));
+            };
+            bound.value.contract.value=contract;
+        }
+        Ok(())
     }
     fn function_body(&self, f: &mut Function<'a>) {
         self.associated_receiver.set(

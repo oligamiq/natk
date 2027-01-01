@@ -254,6 +254,7 @@ pub struct Function<'src> {
     pub attributes: Vec<Spanned<Attribute<'src>>>,
     pub name: Spanned<&'src str>,
     pub type_parameters: Vec<Spanned<&'src str>>,
+    pub type_bounds: Vec<Spanned<TypeParamBound<'src>>>,
     /// Explicit signature-local region binders, separate from logical
     /// type parameters and physical representation.
     pub region_parameters: Vec<Spanned<&'src str>>,
@@ -263,6 +264,11 @@ pub struct Function<'src> {
     pub body: Spanned<Block<'src>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeParamBound<'src> {
+    pub parameter: Spanned<&'src str>,
+    pub contract: Spanned<&'src str>,
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Parameter<'src> {
     pub name: Spanned<&'src str>,

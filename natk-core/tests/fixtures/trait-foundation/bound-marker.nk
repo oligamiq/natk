@@ -1,0 +1,1 @@
+trait Error {} #[copy] struct IndexError{code:u64} impl Error for IndexError{} fn consume<E:Error>(e:E)->u64{return 42;} fn main()->u64{let e=IndexError{code:7};return consume<IndexError>(e);}

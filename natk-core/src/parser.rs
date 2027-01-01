@@ -113,7 +113,7 @@ where
         .map(|(binder,ty)|(Some(binder),ty))
         .or(signature_ty.clone().map(|ty|(None,ty)))
         .boxed();
-    let function_parameters = region_name
+    let function_parameters = region_name.clone()
         .map(|p| (true,p))
         .or(ident.clone().map(|p| (false,p)))
         .separated_by(sym(","))
@@ -128,6 +128,27 @@ where
                 if is_region { regions.push(parameter); } else { types.push(parameter); }
             }
             (types,regions)
+        }).boxed();
+    // Ordinary function binders alone admit explicit trait bounds. Keep
+    // original identifier spans and separate the exact constraint span.
+    let bounded_function_parameters = region_name.clone()
+        .map(|p| (true,p,None))
+        .or(ident.clone().then(sym(":").ignore_then(ident.clone()).or_not())
+            .map_with(|(p,contract),e| {
+                let bound=contract.map(|contract|Spanned {
+                    value: TypeParamBound {parameter:p.clone(),contract}, span:e.span()
+                });
+                (false,p,bound)
+            }))
+        .separated_by(sym(",")).at_least(1).allow_trailing().collect::<Vec<_>>()
+        .delimited_by(sym("<"),sym(">")).or_not()
+        .map(|params| {
+            let mut types=Vec::new();let mut regions=Vec::new();let mut bounds=Vec::new();
+            for (is_region,p,bound) in params.unwrap_or_default() {
+                if is_region {regions.push(p);} else {types.push(p);}
+                if let Some(bound)=bound {bounds.push(bound);}
+            }
+            (types,regions,bounds)
         }).boxed();
     let type_parameters = ident
         .separated_by(sym(","))
@@ -582,7 +603,7 @@ where
         .then(kw("async").or_not())
         .then_ignore(kw("fn"))
         .then(ident)
-        .then(function_parameters.clone())
+        .then(bounded_function_parameters)
         .then(
             method_parameter
                 .separated_by(sym(","))
@@ -594,7 +615,7 @@ where
         .then(block)
         .map(
             |(
-                ((((((attributes, public), is_async), name), (type_parameters,region_parameters)), parameters), result),
+                ((((((attributes, public), is_async), name), (type_parameters,region_parameters,type_bounds)), parameters), result),
                 body,
             )| {
                 let (result_existential,result) = result.map_or((None,None),|(binder,ty)|(binder,Some(ty)));
@@ -606,6 +627,7 @@ where
                     attributes,
                     name,
                     type_parameters,
+                    type_bounds,
                     region_parameters,
                     parameters,
                     result_existential,

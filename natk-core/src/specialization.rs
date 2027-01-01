@@ -42,6 +42,12 @@ pub(crate) struct AssociatedDecl<'a> {
     pub visible_modules: &'a [usize],
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct TraitImplEvidence<'a> {
+    pub owner: &'a str,
+    pub contract: &'a str,
+}
+
 struct Context<'a> {
     module: &'a Module<'a>,
     names: &'a [OnceCell<String>],
@@ -49,6 +55,8 @@ struct Context<'a> {
     tuples: Vec<(Vec<&'a str>, Span)>,
     tuple_names: &'a [OnceCell<String>],
     associated: &'a [AssociatedDecl<'a>],
+    trait_impls: &'a [TraitImplEvidence<'a>],
+    active_bounds: Vec<(&'a str, &'a str)>,
     active_module: usize,
     active_owner: Option<&'a str>,
     has_receiver_calls: bool,
@@ -145,8 +153,21 @@ impl<'a> Context<'a> {
             .copied()
             .map(|m| (m, args))
     }
-    fn selected_member(&self, receiver: &'a str, member: &str, span: Span, concrete: bool)
+    fn selected_member(&self, namespace: &str, receiver: &'a str, member: &str, span: Span, concrete: bool)
         -> ResultT<Option<(AssociatedDecl<'a>, Vec<&'a str>)>> {
+        if let Some((_,contract))=self.active_bounds.iter().find(|(p,_)|*p==namespace) {
+            // A bound is evidence for this exact contract, not permission
+            // to select another inherent or trait member of the same name.
+            let mut matches=self.associated.iter().filter(|m|
+                m.owner==receiver && m.member==member && m.contract==Some(*contract));
+            let Some(selected)=matches.next().copied() else {
+                return Err(error(span,"member is not in required trait"));
+            };
+            if matches.next().is_some() {
+                return Err(error(span,"ambiguous bound trait member"));
+            }
+            return Ok(Some((selected,vec![])));
+        }
         if !concrete {return Ok(self.associated_member(receiver,member));}
         let (owner,args)=self.receiver_parts(receiver);
         let mut eligible = self.associated.iter().filter(|m| {
@@ -209,6 +230,16 @@ impl<'a> Context<'a> {
             .and_then(|name| source_modules.get(name).copied())
             .unwrap_or(0);
         self.active_owner = None;
+        self.active_bounds.clear();
+        if let Some(name)=name {
+            if let Some(f)=self.module.items.iter().find_map(|item|match &item.value {
+                Item::Function(f) if f.name.value==name=>Some(f),_=>None
+            }) {
+                for bound in &f.type_bounds {
+                    self.active_bounds.push((bound.value.parameter.value,bound.value.contract.value));
+                }
+            }
+        }
         if let Some(member) =
             name.and_then(|name| self.associated.iter().find(|m| m.callable == name).copied())
         {
@@ -388,6 +419,18 @@ impl<'a> Context<'a> {
             }
             arguments.push(ty);
         }
+        if let Item::Function(f)=&self.module.items[template].value {
+            for bound in &f.type_bounds {
+                let Some(index)=params.iter().position(|p|p.value==bound.value.parameter.value) else {
+                    return Err(error(bound.span,"invalid trait-bound parameter"));
+                };
+                let concrete=arguments[index];
+                let contract=bound.value.contract.value;
+                if !self.trait_impls.iter().any(|e|e.owner==concrete && e.contract==contract) {
+                    return Err(error(args[index].span,format!("concrete type does not implement required trait {contract}")));
+                }
+            }
+        }
         let key = Key {
             template,
             arguments,
@@ -545,7 +588,7 @@ impl<'a> Context<'a> {
                             Expr::Path { namespace, name } => {
                                 let receiver = self.receiver_name(namespace, env, original.span)?;
                                 let Some((member, owner_args)) =
-                                    self.selected_member(receiver, name.value, name.span, !env.iter().any(|(p,_)|*p==*namespace))?
+                                    self.selected_member(namespace, receiver, name.value, name.span, !env.iter().any(|(p,_)|*p==*namespace))?
                                 else {
                                     return Err(error(
                                         callee.span,
@@ -584,7 +627,7 @@ impl<'a> Context<'a> {
                             env.iter().any(|(parameter, _)| *parameter == *namespace);
                         let owner = self.receiver_name(namespace, env, callee.span)?;
                         if let Some((member, owner_args)) =
-                            self.selected_member(owner, name.value, name.span, !receiver_parameter)?
+                            self.selected_member(namespace, owner, name.value, name.span, !receiver_parameter)?
                         {
                             if lexical_receiver && !member.receiver {
                                 return Err(error(
@@ -784,12 +827,13 @@ pub(crate) fn with_associated_functions<R>(
     source_modules: &HashMap<&str, usize>,
     run: impl FnOnce(&Module<'_>) -> ResultT<R>,
 ) -> ResultT<R> {
-    with_associated_functions_mode(module, associated, source_modules, None, run)
+    with_associated_functions_mode(module, associated, &[], source_modules, None, run)
 }
 
 pub(crate) fn with_associated_functions_mode<R>(
     module: &Module<'_>,
     associated: &[AssociatedDecl<'_>],
+    trait_impls: &[TraitImplEvidence<'_>],
     source_modules: &HashMap<&str, usize>,
     _placement_mode: Option<crate::ast::TypedStorageTestMode>,
     run: impl FnOnce(&Module<'_>) -> ResultT<R>,
@@ -879,6 +923,8 @@ pub(crate) fn with_associated_functions_mode<R>(
         tuples: Vec::new(),
         tuple_names: &tuple_names,
         associated,
+        trait_impls,
+        active_bounds: Vec::new(),
         active_module: 0,
         active_owner: None,
         has_receiver_calls: false,
@@ -927,6 +973,7 @@ pub(crate) fn with_associated_functions_mode<R>(
                 Item::Function(f) => {
                     f.name.value = name;
                     f.type_parameters.clear();
+                    f.type_bounds.clear();
                 }
                 Item::Struct(st) => {
                     st.generic_origin = Some(st.name.value);

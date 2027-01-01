@@ -1,0 +1,1 @@
+#[copy] struct IndexError{code:u64} fn consume<E:Missing>(e:E)->u64{return 42;} fn main()->u64{return 42;}

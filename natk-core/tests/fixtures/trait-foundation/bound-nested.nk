@@ -1,0 +1,1 @@
+trait Value{fn value(x:Self)->u64;}#[copy]struct Counter{count:u64}impl Value for Counter{fn value(x:Self)->u64{return x.count;}}fn read<T:Value>(x:T)->u64{return T::value(x);}fn relay<U:Value>(x:U)->u64{return read<U>(x);}fn main()->u64{let c=Counter{count:42};return relay<Counter>(c);}

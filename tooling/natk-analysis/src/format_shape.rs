@@ -166,9 +166,19 @@ impl Visit for Function<'_> {
             .chain(self.region_parameters.iter())
             .cloned()
             .collect();
+        for bound in &self.type_bounds {
+            if let Some(binder)=binders.iter_mut().find(|p|p.span==bound.value.parameter.span) {
+                binder.span=bound.span;
+            }
+        }
         binders.sort_by_key(|p| p.span.start);
         ctx.angle_list(self.name.span, &binders)?;
-        visit_fields!(self.attributes, self.name, self.type_parameters, self.region_parameters, self.parameters, self.result_existential, self.result, self.body; ctx)
+        visit_fields!(self.attributes, self.name, self.type_parameters, self.type_bounds, self.region_parameters, self.parameters, self.result_existential, self.result, self.body; ctx)
+    }
+}
+impl Visit for TypeParamBound<'_> {
+    fn visit(&mut self, ctx:&mut Context<'_, '_>) -> Result<()> {
+        visit_fields!(self.parameter,self.contract;ctx)
     }
 }
 impl Visit for ExistentialRegionBinder<'_> {

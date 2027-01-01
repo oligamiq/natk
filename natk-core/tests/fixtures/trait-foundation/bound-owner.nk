@@ -1,0 +1,1 @@
+trait Relay{fn relay(x:Self)->Self;}#[noncopy]enum Owner{Value(u64)}impl Relay for Owner{fn relay(x:Self)->Self{return x;}}fn forward<T:Relay>(x:T)->T{return T::relay(x);}fn main()->u64{let x=Owner::Value(42);let y=forward<Owner>(x);match y{Owner::Value(v)=>{return v;},}}

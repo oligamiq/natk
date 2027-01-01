@@ -64,8 +64,74 @@ fn imported_trait_identity_is_resolved_not_spelling() {
 }
 
 #[test]
-fn unsupported_inline_bound_is_not_erased() {
-    assert!(compile(include_str!("fixtures/trait-foundation/bounded.nk")).is_err());
+fn inline_bound_selects_exact_trait_and_owner_without_runtime_dispatch() {
+    for source in [
+        include_str!("fixtures/trait-foundation/bounded.nk"),
+        include_str!("fixtures/trait-foundation/bound-directed.nk"),
+        include_str!("fixtures/trait-foundation/bound-marker.nk"),
+        include_str!("fixtures/trait-foundation/bound-nested.nk"),
+        include_str!("fixtures/trait-foundation/bound-owner.nk"),
+    ] {
+        for profile in [BuildProfile::Debug, BuildProfile::Release] {
+            let artifact = compile_with_modules_and_profile(source, &[], profile)
+                .unwrap_or_else(|errors| panic!("{source}: {errors:?}"));
+            verify_memoryless(artifact.wasm()).unwrap();
+            assert_eq!(execute(&artifact, 100_000).unwrap(), Value::U64(42));
+        }
+    }
+}
+#[test]
+fn inline_bound_fails_closed_even_for_unused_marker_or_member() {
+    for (source, phrase) in [
+        (
+            include_str!("fixtures/trait-foundation/bound-not-structural.nk"),
+            "concrete type does not implement required trait",
+        ),
+        (
+            include_str!("fixtures/trait-foundation/bound-marker-missing.nk"),
+            "concrete type does not implement required trait",
+        ),
+        (
+            include_str!("fixtures/trait-foundation/bound-unknown-unused.nk"),
+            "unknown trait bound",
+        ),
+        (
+            include_str!("fixtures/trait-foundation/bound-missing-member.nk"),
+            "member is not in required trait",
+        ),
+    ] {
+        let err = compile(source).unwrap_err();
+        assert!(
+            err.iter().any(|e| e.message.contains(phrase)),
+            "{phrase}: {err:?}"
+        );
+    }
+}
+#[test]
+fn inline_bound_uses_imported_trait_identity_and_exact_evidence() {
+    let modules = [
+        SourceModule {
+            path: "one",
+            source: "pub trait Value{fn value(x:Self)->u64;}",
+        },
+        SourceModule {
+            path: "two",
+            source: "pub trait Value{fn value(x:Self)->u64;}",
+        },
+    ];
+    let source = "use one::Value as A;use two::Value as B;#[copy]struct Counter{count:u64}impl A for Counter{fn value(x:Self)->u64{return x.count;}}fn read<T:A>(x:T)->u64{return T::value(x);}fn main()->u64{let c=Counter{count:42};return read<Counter>(c);}";
+    let artifact =
+        compile_with_modules_and_profile(source, &modules, BuildProfile::Release).unwrap();
+    assert_eq!(execute(&artifact, 100_000).unwrap(), Value::U64(42));
+    let wrong = source.replace("read<T:A>", "read<T:B>");
+    assert!(
+        compile_with_modules_and_profile(&wrong, &modules, BuildProfile::Release)
+            .unwrap_err()
+            .iter()
+            .any(|e| e
+                .message
+                .contains("concrete type does not implement required trait"))
+    );
 }
 
 #[test]
@@ -165,4 +231,29 @@ fn linked_source_trait_coherence_uses_exact_imported_declarations() {
     let root = "use one::Value as V1;use two::Value as V2;use one::Counter as C1;use two::Counter as C2;fn main()->u64{let x=C1{count:40};let y=C2{count:2};return C1::value(x)+C2::value(y);}";
     let artifact = compile_with_modules_and_profile(root, &same, BuildProfile::Release).unwrap();
     assert_eq!(execute(&artifact, 100_000).unwrap(), Value::U64(42));
+}
+
+#[test]
+fn inline_bound_declared_only_on_supported_function_parameters() {
+    for src in [
+        "trait A{} fn f<T:A,T:A>(x:T)->u64{return 42;}fn main()->u64{return 42;}",
+        "trait A{} fn f<T:u64>(x:T)->u64{return 42;}fn main()->u64{return 42;}",
+        "trait A{} fn f<T:A+A>(x:T)->u64{return 42;}fn main()->u64{return 42;}",
+        "trait A{} struct Box<T:A>{value:T}fn main()->u64{return 42;}",
+        "trait A{} #[copy]struct X{v:u64}impl X{fn f<T:A>(x:T)->u64{return 42;}}fn main()->u64{return 42;}",
+        "trait A{} fn f<'a,T:A>(x:T)->u64{return 42;}fn main()->u64{return 42;}",
+        "trait A{} fn f<T:A>(x:T)->u64 where T:A{return 42;}fn main()->u64{return 42;}",
+    ] {
+        assert!(compile(src).is_err(), "{src}");
+    }
+}
+
+#[test]
+fn distinct_bound_parameters_do_not_leak_across_template_instances() {
+    let source = "trait First{fn value(x:Self)->u64;}trait Second{fn value(x:Self)->u64;}#[copy]struct Number{v:u64}impl First for Number{fn value(x:Self)->u64{return x.v;}}impl Second for Number{fn value(x:Self)->u64{return x.v+2;}}fn first<T:First>(x:T)->u64{return T::value(x);}fn both<A:First,B:Second>(x:A,y:B)->u64{return first<A>(x)+B::value(y);}fn main()->u64{let x=Number{v:20};return both<Number,Number>(x,x);}";
+    for profile in [BuildProfile::Debug, BuildProfile::Release] {
+        let artifact = compile_with_modules_and_profile(source, &[], profile).unwrap();
+        verify_memoryless(artifact.wasm()).unwrap();
+        assert_eq!(execute(&artifact, 100_000).unwrap(), Value::U64(42));
+    }
 }

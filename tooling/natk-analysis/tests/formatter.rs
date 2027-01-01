@@ -372,3 +372,13 @@ fn existential_result_format_preserves_distinct_binders_and_tuple_gap() {
     assert!(natk_core::parse(&out).is_ok());
     assert_eq!(format(&out,4,false).as_deref(),Some(out.as_str()));
 }
+
+#[test]
+fn inline_trait_bound_formatting_preserves_checked_execution() {
+    let source=include_str!("../../../natk-core/tests/fixtures/trait-foundation/bounded.nk");
+    let output=format(source,4,false).expect("trait source format");
+    assert!(output.contains("read<T: Value>"),"{output}");
+    assert_eq!(format(&output,4,false).as_deref(),Some(output.as_str()));
+    let artifact=natk_core::compile(&output).unwrap();
+    assert_eq!(natk_core::execute(&artifact,100_000).unwrap(),natk_core::Value::U64(42));
+}
