@@ -247,12 +247,14 @@ jobs:
         run: bash ci/publish-peripheral.sh release-assets
 
   deploy-playground:
-    # Explicit opt-in for the existing project only; secrets are not required
-    # for builds or GitHub releases. No implicit project creation.
+    # Separate opt-in; share the previously authorized account-scoped Pages
+    # credential but never create projects or alter settings.
     if: github.ref == 'refs/heads/main' && vars.NATK_PLAYGROUND_DEPLOY == 'true'
     needs: [site, publish]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
@@ -261,28 +263,75 @@ jobs:
         with:
           name: playground-${{ github.sha }}-${{ github.run_attempt }}
           path: deploy-assets
-      - name: Confirm configured existing production project and deploy verified asset
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
-          CLOUDFLARE_PAGES_BRANCH: ${{ vars.CLOUDFLARE_PAGES_BRANCH }}
+      - name: Verify and extract exact Playground asset without credentials
         shell: bash
         run: |
           set -euo pipefail
-          : "${CLOUDFLARE_API_TOKEN:?missing Cloudflare deployment secret}"
-          [[ "$CLOUDFLARE_ACCOUNT_ID" =~ ^[0-9a-fA-F]{32}$ ]]
-          : "${CLOUDFLARE_PAGES_BRANCH:?missing verified production branch}"
-          curl --fail --silent --show-error \
+          cd deploy-assets
+          name="natk-playground-$GITHUB_SHA.zip"
+          [[ $(sha256sum "$name") == "$(cat "$name.sha256")" ]]
+          unzip -q "$name" -d "$RUNNER_TEMP/natk-playground-static"
+          cd "$RUNNER_TEMP/natk-playground-static/NatkPlayground"
+          jq -e --arg rev "$GITHUB_SHA" '.revision==$rev' compiler-proof.json >/dev/null
+          test -f index.html
+          test -f compiler.wasm
+      - name: Install pinned Wrangler without deployment credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm install --prefix "$RUNNER_TEMP/natk-playground-wrangler" \
+            --no-audit --no-fund --save-exact wrangler@4.177.0
+      - name: Confirm same-account existing production project and deploy verified asset
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.NATK_BOOK_CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.NATK_BOOK_CLOUDFLARE_ACCOUNT_ID }}
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${CLOUDFLARE_API_TOKEN:?missing authorized Pages deployment secret}"
+          [[ "$CLOUDFLARE_ACCOUNT_ID" == 78b84e44c41e60c8ee9e383588185f25 ]]
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')" == "$GITHUB_SHA" ]]
+          # Never expose the API response: project configuration may be private.
+          branch=$(curl --fail --silent --show-error \
             -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
             "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/pages/projects/natk-playground" \
-            | jq -e --arg branch "$CLOUDFLARE_PAGES_BRANCH" '.success and .result.name=="natk-playground" and .result.production_branch==$branch' >/dev/null
-          cd deploy-assets
-          sha256sum -c "natk-playground-$GITHUB_SHA.zip.sha256"
-          unzip -q "natk-playground-$GITHUB_SHA.zip"
-          test -f NatkPlayground/compiler-proof.json
-          jq -e --arg rev "$GITHUB_SHA" '.revision==$rev' NatkPlayground/compiler-proof.json >/dev/null
-          npx --yes wrangler@4.177.0 pages deploy NatkPlayground --project-name natk-playground \
-            --branch "$CLOUDFLARE_PAGES_BRANCH" --commit-hash "$GITHUB_SHA"
+            | jq -er 'select(.success and .result.name=="natk-playground" and .result.subdomain=="natk-playground.pages.dev") | .result.production_branch | strings')
+          if [[ "$branch" != main ]]; then
+            printf "Unexpected Playground production branch: %q\n" "$branch" >&2
+            exit 1
+          fi
+          echo "Confirmed existing same-account natk-playground.pages.dev production branch main"
+          cd "$RUNNER_TEMP"
+          unset GH_TOKEN
+          "$RUNNER_TEMP/natk-playground-wrangler/node_modules/.bin/wrangler" pages deploy natk-playground-static/NatkPlayground \
+            --project-name natk-playground --branch main --commit-hash "$GITHUB_SHA"
+      - name: Verify live Playground compiler proof, compiler and homepage
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          trap 'rm -rf -- "$tmp"' EXIT
+          expected="$RUNNER_TEMP/natk-playground-static/NatkPlayground"
+          for attempt in {1..12}; do
+            if curl --fail --silent --show-error --max-time 15 \
+              "https://natk-playground.pages.dev/compiler-proof.json" -o "$tmp/compiler-proof.json" \
+              && jq -e --arg rev "$GITHUB_SHA" '.revision==$rev' "$tmp/compiler-proof.json" >/dev/null \
+              && cmp "$tmp/compiler-proof.json" "$expected/compiler-proof.json" \
+              && curl --fail --silent --show-error --max-time 15 \
+                 "https://natk-playground.pages.dev/compiler.wasm" -o "$tmp/compiler.wasm" \
+              && cmp "$tmp/compiler.wasm" "$expected/compiler.wasm" \
+              && curl --fail --silent --show-error --max-time 15 \
+                 "https://natk-playground.pages.dev/" -o "$tmp/index.html" \
+              && cmp "$tmp/index.html" "$expected/index.html"; then
+              echo "Verified live Playground revision $GITHUB_SHA"
+              exit 0
+            fi
+            echo "Waiting for expected Playground revision (attempt $attempt/12)" >&2
+            sleep 5
+          done
+          echo "Published Playground did not match expected revision/content" >&2
+          exit 1
 
   deploy-book:
     # Separate opt-in for the existing tutorial project; build/publish never

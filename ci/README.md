@@ -46,22 +46,24 @@ and diagnostic checks still use the Core example runner.
 ## Optional production Playground deployment
 
 Publishing a GitHub ZIP **does not** update live Cloudflare Pages. The deploy
-job is disabled by default. To enable it, an authorized operator must verify
-the existing `natk-playground` Pages project and configure this repository's
-Actions settings with:
+job is disabled by default. The owner has authorized reuse of the existing
+account-scoped Pages credential for this separate Playground project. Enable the
+job only after obtaining that authorization and configuring:
 
-- Variable `NATK_PLAYGROUND_DEPLOY=true`.
-- Variable `CLOUDFLARE_ACCOUNT_ID`: actual account ID of that project.
-- Variable `CLOUDFLARE_PAGES_BRANCH`: verified production branch of that project.
-- Secret `CLOUDFLARE_API_TOKEN`: restricted token for Pages publication in that
-  authorized account; do not put a token in a file or a GitHub variable.
+- Variable `NATK_PLAYGROUND_DEPLOY=true` (independent of Book deployment).
+- Variable `NATK_BOOK_CLOUDFLARE_ACCOUNT_ID`: the existing verified Book account.
+- Secret `NATK_BOOK_CLOUDFLARE_API_TOKEN`: the already approved account-scoped
+  Pages Write token. Never copy the token into a file or GitHub variable.
 
-The workflow first reads the API for the exact existing project and checks
-the production branch; it does not create a project or change its settings.
-Only a successfully published main artifact with validated checksum and
-matching compiler proof is eligible. The job uses the pinned Wrangler release.
-Do not enable this on arbitrary branches; do not grant access to unrelated
-Cloudflare accounts/projects.
+The job first verifies the published asset checksum and compiler proof revision,
+then installs pinned Wrangler without deployment credentials. The credentialed
+step requires the verified account, current main revision, exact existing
+`natk-playground` name and `natk-playground.pages.dev` subdomain, and production
+branch `main` returned by Cloudflare. Any different branch fails closed and is
+reported for review. It does not create a project or change project settings.
+It also compares live compiler proof, compiler bytes, and homepage bytes to the
+verified artifact after publication. Only successfully published main artifacts
+are eligible. Do not grant unrelated Cloudflare access.
 
 
 ## Optional production Tutorial Book deployment
