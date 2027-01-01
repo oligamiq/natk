@@ -94,7 +94,7 @@ fn type_shape(kind:u64,start:u64,end:u64,ns:u64,ne:u64,bs:u64,be:u64,count:u64,a
 // fingerprints and exact spans. In type context only, a maximal-munch
 // right shift token contributes one closing angle; the next read begins
 // at the remaining byte. The expression lexer contract is unchanged.
-fn type_list_mode(s:&Input,at:u64,limit:u64,kind:u64,start:u64,ns:u64,ne:u64,projection:bool)->Parse{
+fn type_list_mode(s:&Input,at:u64,limit:u64,kind:u64,start:u64,ns:u64,ne:u64,projection:u64)->Parse{
     let mut offset:u64=at;
     let mut count:u64=0;
     let mut digest:u64=0;
@@ -120,17 +120,17 @@ fn type_list_mode(s:&Input,at:u64,limit:u64,kind:u64,start:u64,ns:u64,ne:u64,pro
     }
     return Parse::Err(span(offset,offset));
 }
-fn type_list(s:&Input,at:u64,limit:u64,kind:u64,start:u64,ns:u64,ne:u64)->Parse{return type_list_mode(&s,at,limit,kind,start,ns,ne,false);}
-pub fn type_node(s:&Input,at:u64,limit:u64)->Parse{return type_node_mode(&s,at,limit,false);}
-pub fn type_node_mode(s:&Input,at:u64,limit:u64,projection:bool)->Parse{
+fn type_list(s:&Input,at:u64,limit:u64,kind:u64,start:u64,ns:u64,ne:u64)->Parse{return type_list_mode(&s,at,limit,kind,start,ns,ne,0);}
+pub fn type_node(s:&Input,at:u64,limit:u64)->Parse{return type_node_mode(&s,at,limit,0);}
+pub fn type_node_mode(s:&Input,at:u64,limit:u64,projection:u64)->Parse{
     let t:Token=next(&s,at);
     let p:Span=token_span(t);
     if p.start>=limit||p.end>limit{return Parse::Err(p);}
     if identity(t){
         let open:Token=next(&s,p.end);let o:Span=token_span(open);
-        if projection&&symbol(&s,open)==14906&&o.end<=limit{
+        if projection!=0&&symbol(&s,open)==14906&&o.end<=limit{
             let member:Token=next(&s,o.end);let m:Span=token_span(member);
-            if !same(&s,p,"Self")||!identity(member)||m.end>limit{return Parse::Err(m);}
+            if (projection==1&&!same(&s,p,"Self"))||!identity(member)||m.end>limit{return Parse::Err(m);}
             return Parse::Ok(type_shape(29,p.start,m.end,p.start,p.end,m.start,m.end,0,0,(p.start<<28)|p.end,(m.start<<28)|m.end));
         }
         if symbol(&s,open)==60&&o.end<=limit{return type_list(&s,o.end,limit,23,p.start,p.start,p.end);}

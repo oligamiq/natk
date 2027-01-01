@@ -167,3 +167,61 @@ new layout, runtime evidence, or dynamic dispatch.
   the focused native test, no new build.
 - [ ] Scoped review, immutable source readback and exact commit.
   No Native T3b-II claim.
+
+### Native T3b-II (bounded ordinary signature projection)
+
+**Goal:** Existing Rust `T::Item` in a synchronous ordinary generic
+function's parameter/result type. Resolve through its exact inline/where
+bound and the concrete owner, not through a same-spelled trait or nominal
+type, before ABI layout. Initial Native slice admits named concrete scalar
+or non-generic nominal RHS (including nonCopy, exact `Self`) and unit; a
+signature tuple may contain these projected leaves. Compound/applied RHS,
+projections inside applied nominal types, GATs, reference/frozen
+projection signatures, region/async/host/associated declarations, body/local
+projections and runtime type information are explicitly out of scope.
+
+- [x] Actual frozen f29d1a4 Native compiler: both Core profiles prior concrete
+  associated trait 64/92B; five existing Rust positive T3b-II sources all
+  rejected syntax112/no artifact (scalar, tuple, imported alias + nonCopy
+  nested forwarding, caller same-spelled binder, same owner two bounds).
+- [x] Isolated parser mode2 only in ordinary synchronous generic header;
+  no new expression or ordinary type grammar. Retain source projection
+  owner/member fingerprints, inline/where parser boundaries and original
+  region metadata. Independent Rust AST module oracle.
+- [x] Check symbolic signature projection occurrences even on unused
+  templates: exact normalized contract, exact binder, declared member.
+  Resolve each demanded instance's concrete owner and unique impl; RHS
+  type is looked up in impl scope, with only Self interpreted as its owner,
+  never the active caller's type argument environment.
+- [x] Non-type layout metadata kind10 binds exact callable environment +
+  scope + source occurrence to canonical existing concrete type, binder
+  ordinal, trait and impl; exact duplicate reuses, conflict refuses. The
+  existing tuple/layout materializer and signature checker consume only
+  those exact rows. No extra physical lanes, imports or runtime type.
+- [x] Actual full/restricted Native Debug/Release: 62 cases (18 successful
+  executions, 44 exact source/type/ownership/body refusals with no output);
+  the prior concrete associated harness now has 74 cases. Its former
+  deliberately unsupported unused valid bounded signature is a positive
+  after the actual current Rust CLI also compiled and ran it (42). Unused
+  missing member remains an exact 152 rejection; demanded wrong result and
+  repeated nonCopy transfer reject 301. Two actual environments (bool/u64)
+  sharing the same projection source occurrence and repeated cached
+  invocation stay distinct. Scalar bounded projection emits identical
+  Wasm to its explicit concrete signature control.
+- [x] Actual strict Rust Stage0 782772B SHA256
+  `57673179873f19a72161d7ce630a6144bb7774100822fa7f38a7e10bef2d7014`
+  → three identical validated Native generations 866787B,
+  SHA256 `368cc1e24023d8f400b409530af25e4fb2d74f4c95b3eac49d0fede6dcf0a98a`;
+  exact source `04bc3161afd73ad3a9d72fb19bcb20559ed17695a8822e3f1e2a50d8d9c85a67`.
+  Browser 776565B and P3-only 819337B each actual 62 bounded/74 associated
+  and legacy Debug cases; restricted target admission/parity/security
+  proofs pass. Existing T1/T2/where, N1/N2, region418, Flavor/async,
+  Web stack/callback and legacy Debug regressions green; 46 private
+  artifact Wasm files byte-identical to previous full compiler. Feature
+  composition14 and variant builder6 tests, actionlint, one existing CI
+  harness line only.
+- [x] Actual Rust scoped 38 parser/module/syntax/trait test passes plus
+  supplemental 27 layout/resolve/signatures passes (65 total; strict
+  physical result limit, actual backing and host index checks).
+- [ ] Exact immutable source readback and scoped commit. Native general
+  applied projections remain deferred.

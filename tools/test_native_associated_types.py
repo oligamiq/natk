@@ -22,7 +22,8 @@ def main():
         ("multiple-members",multi,()),("same-owner-distinct-traits",distinct,()),("unit-projection",unit,()),
         ("contextual-type", "fn type(x:u64)->u64{return x;}fn main()->u64{return type(42);}",()),
         ("marker-reference-rhs",marker.replace("type Item=Self;", "type Item=&u64;"),()),
-        ("marker-frozen-rhs",marker.replace("type Item=Self;", "type Item=frozen u64;"),())]
+        ("marker-frozen-rhs",marker.replace("type Item=Self;", "type Item=frozen u64;"),()),
+        ("unused-valid-bounded-projection","trait A{type Item;}fn f<T:A>(x:T)->T::Item{return x;}fn main()->u64{return 42;}",())]
     bad=[(name,sample.replace(a,b),()) for name,a,b in [
         ("missing","type Item = u64;",""),("extra","type Item = u64;","type Item=u64;type Extra=bool;"),
         ("duplicate-definition","type Item = u64;","type Item=u64;type Item=u64;"),
@@ -40,7 +41,7 @@ def main():
         ("default","trait A{type Item=u64;}fn main()->u64{return 42;}",()),
         ("gat","trait A{type Item<T>;}fn main()->u64{return 42;}",()),
         ("reserved-member","trait A{type u64;}fn main()->u64{return 42;}",()),
-        ("bounded-projection","trait A{type Item;}fn f<T:A>(x:T)->T::Item{return x;}fn main()->u64{return 42;}",()),
+        ("unused-unknown-bounded-projection","trait A{type Item;}fn f<T:A>(x:T)->T::Missing{return x;}fn main()->u64{return 42;}",()),
         ("mismatched-member-order",multi.replace("type Second=bool;","type Second=u64;"),()),
         ("duplicate-type-with-same-count",multi.replace("type Second=bool;","type Item=bool;"),()),
         ("missing-method-with-same-count",multi.replace("fn second(x:Self)->bool{return true;}","type Extra=bool;"),()),
@@ -69,7 +70,7 @@ def main():
                 r=invoke(args.command,profile,source,mods)
                 assert r.returncode and not r.stdout and r.stderr,(profile,name,r.returncode,len(r.stdout),r.stderr)
                 code=int(r.stderr.strip())&1023
-                syntax={"nonself-projection","recursive-rhs","inherent-type","ordinary-projection","impl-signature-projection","default","gat","bounded-projection","nested-applied-projection-deferred","generic-owner"}
-                assert code==(112 if name in syntax else 117),(profile,name,code)
+                syntax={"nonself-projection","recursive-rhs","inherent-type","ordinary-projection","impl-signature-projection","default","gat","nested-applied-projection-deferred","generic-owner"}
+                assert code==(152 if name=="unused-unknown-bounded-projection" else 112 if name in syntax else 117),(profile,name,code)
                 print("PASS",profile,name,"rejected",code,"published=0",flush=True)
 if __name__=="__main__":main()

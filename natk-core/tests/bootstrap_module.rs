@@ -663,6 +663,18 @@ fn native_associated_type_members_match_stage0_oracles() {
     assert_eq!(run(&structural, source), structural_oracle(source));
 }
 #[test]
+fn native_bounded_projection_header_matches_stage0_oracles() {
+    let source = r#"
+    trait A { type Item; fn pair(x:Self,y:Self::Item)->(Self::Item,u64); }
+    fn pair<T:A>(x:T,y:T::Item)->(T::Item,u64) { return T::pair(x,y); }
+    fn relay<U>(x:U,y:U::Item)->(U::Item,u64) where U:A { return pair<U>(x,y); }
+    "#;
+    let meta = artifact(META);
+    let structural = artifact(include_str!("../../examples/codes/bootstrap-module-file.nk"));
+    assert_eq!(run(&meta, source), metadata_oracle(source));
+    assert_eq!(run(&structural, source), structural_oracle(source));
+}
+#[test]
 fn module_parser_accepts_actual_bootstrap_files_and_rejects_malformed() {
     let art = artifact(include_str!(
         "../../examples/codes/bootstrap-module-file.nk"

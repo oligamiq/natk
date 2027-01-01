@@ -28,6 +28,8 @@ use bootstrap::syntax::SyntaxNode;
 use bootstrap::syntax::Parsed;
 use bootstrap::syntax::empty;
 use bootstrap::syntax::type_parse;
+use bootstrap::syntax::bounded_type_parse;
+use bootstrap::module_parser::ordinary_projected_type;
 use bootstrap::module_parser::item;
 use bootstrap::module_parser::generic_parameters;
 use bootstrap::module_parser::callable_generic_parameters;
@@ -178,6 +180,36 @@ fn bound_generic(s:&Input,b:&Block,owner:u64,start:u64,end:u64)->u64{
     while i<end_id{if cell(&b,i,0)==8&&cell(&b,i,4)==owner&&named(&s,&b,i,start,end){return cell(&b,i,5);}i=i+1;}
     return 0;
 }
+// Kind10 rows are exact per-instance signature evidence, never types or
+// runtime values. Source occurrence and scope distinguish identical spelling
+// in different declarations. Only the validated signature registry inserts.
+pub fn register_projection(b:&mut Block,env:u64,scope:u64,n:SyntaxNode,ty:u64,binder:u64,contract:u64,impl_id:u64)->bool{
+    if cell(&b,env,0)!=9||cell(&b,env,1)!=scope||cell(&b,env,5)!=0||n.kind!=29||n.start>=n.end||n.start<cell(&b,env,10)||n.end>cell(&b,env,11)||type_kind(&b,ty)==0||binder>=cell(&b,env,6)||contract==missing()||impl_id==missing(){return false;}
+    let mut row:u64=env+1;let end:u64=rows(&b)+16;
+    while row<end{
+        if cell(&b,row,0)==10&&cell(&b,row,4)==env&&cell(&b,row,1)==scope&&cell(&b,row,2)==n.start&&cell(&b,row,3)==n.end{
+            return cell(&b,row,5)==ty&&cell(&b,row,6)==binder&&cell(&b,row,7)==contract+1&&cell(&b,row,8)==impl_id+1&&cell(&b,row,10)==n.body_start&&cell(&b,row,11)==n.body_end;
+        }
+        row=row+1;
+    }
+    return append(&mut b,10,scope,n.start,n.end,env,ty,binder,contract+1,n.body_start,n.body_end)&&change(&mut b,end,8,impl_id+1);
+}
+fn projected_type(b:&Block,env:u64,scope:u64,n:SyntaxNode)->u64{
+    if cell(&b,env,0)!=9||cell(&b,env,1)!=scope||n.kind!=29{return 0;}
+    let mut row:u64=env+1;let end:u64=rows(&b)+16;let mut result:u64=0;
+    while row<end{
+        if cell(&b,row,0)==10&&cell(&b,row,4)==env&&cell(&b,row,1)==scope&&cell(&b,row,2)==n.start&&cell(&b,row,3)==n.end&&cell(&b,row,10)==n.body_start&&cell(&b,row,11)==n.body_end{
+            if result!=0{return 0;}result=cell(&b,row,5);
+        }
+        row=row+1;
+    }
+    if type_kind(&b,result)==0{return 0;}
+    return result;
+}
+fn layout_child_type(s:&Input,b:&Block,owner:u64,kind:u64,at:u64,limit:u64)->Parsed{
+    if kind==24&&cell(&b,owner,0)==9{return bounded_type_parse(&s,at,limit);}
+    return type_parse(&s,at,limit);
+}
 // Lookup is separate from construction. It parses the exact type syntax and
 // compares every resolved concrete argument row. No implicit bare template.
 // Structural tuple identity is distinct from nominal product identity.
@@ -185,6 +217,7 @@ pub fn is_tuple(b:&Block,id:u64)->bool{return type_kind(&b,id)==3&&(cell(&b,id,7
 pub fn applied_type(s:&Input,b:&Block,scope:u64,n:SyntaxNode)->u64{return applied_type_depth(&s,&b,scope,n,0,0);}
 fn applied_type_depth(s:&Input,b:&Block,scope:u64,n:SyntaxNode,owner:u64,depth:u64)->u64{
     if depth>=64{return 0;}
+    if n.kind==29{return projected_type(&b,owner,scope,n);}
     if n.kind==20{if owner!=0{let bound:u64=bound_generic(&s,&b,owner,n.name_start,n.name_end);if bound!=0{return bound;}}return type_lookup(&s,&b,scope,n.name_start,n.name_end);}
     if n.kind!=23&&n.kind!=24{return 0;}
     if n.kind==24&&n.count==0{return 3;}
@@ -196,7 +229,7 @@ fn applied_type_depth(s:&Input,b:&Block,scope:u64,n:SyntaxNode,owner:u64,depth:u
         if (n.kind==23&&type_kind(&b,id)>=2&&(cell(&b,id,7)&16)!=0&&cell(&b,id,4)==template)||(n.kind==24&&is_tuple(&b,id)&&member_count(&b,id)==n.count){
             let mut at:u64=n.body_start;let mut ord:u64=0;let mut matches:bool=true;
             while ord<n.count{
-                match type_parse(&s,at,n.end){
+                match layout_child_type(&s,&b,owner,n.kind,at,n.end){
                     Parsed::Ok(child)=>{let ty:u64=applied_type_depth(&s,&b,scope,child,owner,depth+1);if ty==0||ty!=argument(&b,id,ord){matches=false;}let sep:Token=next(&s,child.end);at=token_span(sep).end;},
                     Parsed::Err(e)=>{return 0;},
                 }ord=ord+1;
@@ -601,7 +634,7 @@ fn aggregate_members(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode,id:u64,kind:u6
 fn instantiate_type(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode)->LayoutResult{return instantiate_type_depth(&s,&mut b,scope,n,0,0);}
 fn instantiate_type_depth(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode,owner:u64,depth:u64)->LayoutResult{
     if depth>=64{return bad(7,n.start,n.end);}
-    if n.kind==20{let ty:u64=applied_type_depth(&s,&b,scope,n,owner,depth);if ty==0{return bad(7,n.start,n.end);}return ok(ty);}
+    if n.kind==20||n.kind==29{let ty:u64=applied_type_depth(&s,&b,scope,n,owner,depth);if ty==0{return bad(7,n.start,n.end);}return ok(ty);}
     if n.kind!=23&&n.kind!=24{return bad(7,n.start,n.end);}
     if n.kind==24&&n.count==0{return ok(3);}
     let mut template:u64=0;
@@ -611,7 +644,7 @@ fn instantiate_type_depth(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode,owner:u64
     // Resolve nested argument keys first; then actual lookup can detect a
     // previously materialized key without duplicating it.
     while i<n.count{
-        match type_parse(&s,at,n.end){
+        match layout_child_type(&s,&b,owner,n.kind,at,n.end){
             Parsed::Ok(child)=>{let r:LayoutResult=instantiate_type_depth(&s,&mut b,scope,child,owner,depth+1);if r.code!=0{return r;}let sep:Token=next(&s,child.end);at=token_span(sep).end;},
             Parsed::Err(e)=>{return bad(1,e.start,e.end);},
         }i=i+1;
@@ -625,7 +658,7 @@ fn instantiate_type_depth(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode,owner:u64
         if !append(&mut b,3,scope,n.start,n.end,0,0,n.count,32|64,n.start,n.end)||!change(&mut b,id,8,0)||!change(&mut b,id,9,0){return bad(11,n.start,n.end);}
         i=0;at=n.body_start;
         while i<n.count{
-            match type_parse(&s,at,n.end){
+            match layout_child_type(&s,&b,owner,n.kind,at,n.end){
                 Parsed::Ok(child)=>{let ty:u64=applied_type_depth(&s,&b,scope,child,owner,depth+1);if ty==0{return bad(7,child.start,child.end);}if !append(&mut b,8,scope,child.start,child.end,id,ty,i,0,child.start,child.end)||!append(&mut b,5,scope,child.start,child.end,id,ty,i,0,child.start,child.end){return bad(11,child.start,child.end);}let sep:Token=next(&s,child.end);at=token_span(sep).end;},
                 Parsed::Err(e)=>{return bad(1,e.start,e.end);},
             }i=i+1;
@@ -648,7 +681,7 @@ fn instantiate_type_depth(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode,owner:u64
             while i<n.count{
                 let token:Token=next(&s,p);let param:Span=token_span(token);
                 if !identity(token)||word(&s,param.start,param.end,"u64")||word(&s,param.start,param.end,"bool")||word(&s,param.start,param.end,"str16")||bound_generic(&s,&b,id,param.start,param.end)!=0{return bad(7,param.start,param.end);}
-                match type_parse(&s,at,n.end){
+                match layout_child_type(&s,&b,owner,n.kind,at,n.end){
                     Parsed::Ok(child)=>{let ty:u64=applied_type_depth(&s,&b,scope,child,owner,depth+1);if ty==0||!append(&mut b,8,sc,param.start,param.end,id,ty,i,0,child.start,child.end){return bad(7,child.start,child.end);}let sep:Token=next(&s,child.end);at=token_span(sep).end;},
                     Parsed::Err(e)=>{return bad(1,e.start,e.end);},
                 }
@@ -820,6 +853,7 @@ pub fn intern_callable_env(s:&Input,b:&mut Block,caller_scope:u64,caller_env:u64
 // width-dependent signature or local body is emitted. Reference children
 // use the same exact nominal identity; loan eligibility is checked later.
 fn discover_type_use(s:&Input,b:&mut Block,scope:u64,t:SyntaxNode,env:u64)->LayoutResult{
+    if t.kind==29{let ty:u64=projected_type(&b,env,scope,t);if ty==0{return bad(7,t.start,t.end);}return ok(ty);}
     if t.kind==22{
         match type_parse(&s,t.body_start,t.body_end){
             Parsed::Ok(child)=>{return discover_type_use(&s,&mut b,scope,child,env);},
@@ -839,10 +873,15 @@ pub fn selector_owner_in_env(s:&Input,b:&Block,scope:u64,t:SyntaxNode,env:u64)->
         Parsed::Err(e)=>{return 0;},
     }
 }
+fn layout_header_type(s:&Input,at:u64,limit:u64,projection:bool,result:bool)->Parsed{
+    if projection{return ordinary_projected_type(&s,at,limit,result);}
+    return type_parse(&s,at,limit);
+}
 fn discover_function_types_env(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode,env:u64)->LayoutResult{
     if n.kind!=60&&n.kind!=63{return ok(0);}
     let mut header_limit:u64=n.body_start;if n.kind==63{header_limit=n.end;}
     let mut params_end:u64=n.name_end;
+    let projection:bool=n.kind==60&&(n.aux&8)!=0&&(n.aux&66)==0&&env!=0&&callable_self_type(&b,env)==0;
     if (n.aux&8)!=0{
         if env==0{return ok(0);}
         match callable_generic_parameters(&s,n.name_end,n.end){Parsed::Ok(g)=>{params_end=g.end;},Parsed::Err(e)=>{return bad(1,e.start,e.end);},}
@@ -855,7 +894,7 @@ fn discover_function_types_env(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode,env:
             match receiver_parameter(&s,at,n.body_start){Parsed::Ok(q)=>{at=token_span(next(&s,q.end)).end;},Parsed::Err(e)=>{return bad(1,e.start,e.end);},}
         }else{
             let param:Token=next(&s,at);let colon:Token=next(&s,token_span(param).end);
-            match type_parse(&s,token_span(colon).end,header_limit){
+            match layout_header_type(&s,token_span(colon).end,header_limit,projection,false){
                 Parsed::Ok(t)=>{
                     // Concrete extern headers reach this function only via
                     // the exact private contract specialization gate.
@@ -870,7 +909,7 @@ fn discover_function_types_env(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode,env:
     }
     let close:Token=next(&s,at);if symbol(&s,close)==41{at=token_span(close).end;}
     let arrow:Token=next(&s,at);
-    if symbol(&s,arrow)==15917{match type_parse(&s,token_span(arrow).end,header_limit){Parsed::Ok(t)=>{let r:LayoutResult=discover_type_use(&s,&mut b,scope,t,env);if r.code!=0{return r;}},Parsed::Err(e)=>{return bad(1,e.start,e.end);},}}
+    if symbol(&s,arrow)==15917{match layout_header_type(&s,token_span(arrow).end,header_limit,projection,true){Parsed::Ok(t)=>{let r:LayoutResult=discover_type_use(&s,&mut b,scope,t,env);if r.code!=0{return r;}},Parsed::Err(e)=>{return bad(1,e.start,e.end);},}}
     if n.kind==63{return ok(0);}
     at=n.body_start;
     while at<n.body_end{

@@ -30,6 +30,7 @@ use bootstrap::syntax::Parsed;
 use bootstrap::syntax::make;
 use bootstrap::syntax::type_parse;
 use bootstrap::syntax::trait_type_parse;
+use bootstrap::syntax::bounded_type_parse;
 use bootstrap::syntax::signature_type_parse;
 use bootstrap::syntax::region_type;
 use bootstrap::syntax::block;
@@ -226,7 +227,7 @@ pub fn callable_where(s:&Input,at:u64,body:u64)->Parsed{
     if depth!=0{return Parsed::Err(o);}
     let arrow:Token=next(&s,pos);
     if symbol(&s,arrow)==15917{
-        match function_result_type(&s,token_span(arrow).end,body,false){Parsed::Ok(ty)=>{pos=ty.end;},Parsed::Err(e)=>{return Parsed::Err(e);},}
+        match ordinary_projected_type(&s,token_span(arrow).end,body,true){Parsed::Ok(ty)=>{pos=ty.end;},Parsed::Err(e)=>{return Parsed::Err(e);},}
     }
     match where_clause(&s,pos,body){
         Parsed::Ok(w)=>{let tail:Token=next(&s,w.end);let z:Span=token_span(tail);if z.start!=body||symbol(&s,tail)!=123{return Parsed::Err(z);}return Parsed::Ok(w);},
@@ -274,6 +275,38 @@ fn trait_result_type(s:&Input,at:u64,limit:u64,host:bool,projection:bool)->Parse
     if projection{return trait_type_parse(&s,at,limit,true);}
     return function_result_type(&s,at,limit,host);
 }
+// Bounded projection mode is an ordinary generic function signature only.
+// Keep region/existential parsing and ordinary node fingerprints intact.
+pub fn ordinary_projected_type(s:&Input,at:u64,limit:u64,result:bool)->Parsed{
+    let mut candidate:SyntaxNode=make(0,0,0,0,0,0,0,0,0,0,0);
+    match bounded_type_parse(&s,at,limit){Parsed::Ok(n)=>{candidate=n;},Parsed::Err(e)=>{},}
+    let mut ordinary:SyntaxNode=candidate;let mut error:Span=Span{start:at,end:at};let mut valid:bool=false;
+    if result{
+        match function_result_type(&s,at,limit,false){Parsed::Ok(n)=>{ordinary=n;valid=true;},Parsed::Err(e)=>{error=e;},}
+    }else{
+        match signature_type_parse(&s,at,limit){Parsed::Ok(n)=>{ordinary=n;valid=true;},Parsed::Err(e)=>{error=e;},}
+    }
+    if candidate.kind!=0&&(!valid||candidate.end>ordinary.end){return Parsed::Ok(candidate);}
+    if valid{return Parsed::Ok(ordinary);}
+    return Parsed::Err(error);
+}
+fn projection_in_header(s:&Input,n:SyntaxNode,depth:u64)->bool{
+    if n.kind==29{return true;}
+    if depth>=64||n.kind!=24&&n.kind!=21&&n.kind!=22{return false;}
+    let mut at:u64=n.body_start;let mut i:u64=0;
+    while i<n.count{
+        match bounded_type_parse(&s,at,n.body_end){
+            Parsed::Ok(v)=>{if projection_in_header(&s,v,depth+1){return true;}at=token_span(next(&s,v.end)).end;},Parsed::Err(e)=>{return false;},
+        }
+        i=i+1;
+    }
+    return false;
+}
+fn header_type(s:&Input,at:u64,limit:u64,host:bool,projection:bool,bounded:bool,result:bool)->Parsed{
+    if bounded{return ordinary_projected_type(&s,at,limit,result);}
+    if result{return trait_result_type(&s,at,limit,host,projection);}
+    return function_type(&s,at,limit,host,projection);
+}
 // Exact source receiver syntax, no type annotation and no implicit loan.
 // It is recognized only at the first associated parameter by callers.
 // Ordinary explicit name: type parameters retain the old grammar/hash.
@@ -289,12 +322,13 @@ fn function_item(s:&Input,start:u64,at:u64,limit:u64,flags:u64,attrs:u64,host:bo
     let n:Token=next(&s,at);
     let name:Span=token_span(n);
     if !identity(n)||name.end>limit{return Parsed::Err(name);}
-    let mut after_name:u64=name.end;let mut prefix:u64=attrs;let mut item_flags:u64=flags;let mut bounded:bool=false;
+    let mut after_name:u64=name.end;let mut prefix:u64=attrs;let mut item_flags:u64=flags;let mut bounded:bool=false;let mut projected:bool=false;let mut allow_projection:bool=false;
     match ordinary_function_binders(&s,name.end,limit,host,associated){
         Parsed::Ok(g)=>{
             after_name=g.end;bounded=g.name_end!=0;
             if g.count+g.aux>0{prefix=roll(prefix,g.hash);}
             if g.count>0{item_flags=item_flags|8;}if g.aux>0{item_flags=item_flags|64;}
+            allow_projection=!host&&!associated&&g.count>0&&g.aux==0&&(flags&2)==0;
         },
         Parsed::Err(e)=>{return Parsed::Err(e);},
     }
@@ -322,8 +356,8 @@ fn function_item(s:&Input,start:u64,at:u64,limit:u64,flags:u64,attrs:u64,host:bo
             let colon:Token=next(&s,p.end);
             let cp:Span=token_span(colon);
             if symbol(&s,colon)!=58||cp.end>limit{return Parsed::Err(cp);}
-            match function_type(&s,cp.end,limit,host,projection){
-                Parsed::Ok(ty)=>{if region_type(ty){item_flags=item_flags|64;}count=count+1;params=roll(params,roll(span_hash(p),ty.hash));pos=ty.end;},
+            match header_type(&s,cp.end,limit,host,projection,allow_projection,false){
+                Parsed::Ok(ty)=>{if region_type(ty){item_flags=item_flags|64;}if allow_projection&&projection_in_header(&s,ty,0){projected=true;}count=count+1;params=roll(params,roll(span_hash(p),ty.hash));pos=ty.end;},
                 Parsed::Err(e)=>{return Parsed::Err(e);},
             }
         }
@@ -338,8 +372,8 @@ fn function_item(s:&Input,start:u64,at:u64,limit:u64,flags:u64,attrs:u64,host:bo
     let ap:Span=token_span(arrow);
     let mut result:u64=0;
     if symbol(&s,arrow)==15917{
-        match trait_result_type(&s,ap.end,limit,host,projection){
-            Parsed::Ok(ty)=>{if region_type(ty)||ty.kind==28{item_flags=item_flags|64;}result=ty.hash;pos=ty.end;},
+        match header_type(&s,ap.end,limit,host,projection,allow_projection,true){
+            Parsed::Ok(ty)=>{if region_type(ty)||ty.kind==28{item_flags=item_flags|64;}if allow_projection&&projection_in_header(&s,ty,0){projected=true;}result=ty.hash;pos=ty.end;},
             Parsed::Err(e)=>{return Parsed::Err(e);},
         }
     }
@@ -351,7 +385,7 @@ fn function_item(s:&Input,start:u64,at:u64,limit:u64,flags:u64,attrs:u64,host:bo
             }
         },Parsed::Err(e)=>{return Parsed::Err(e);},
     }
-    if bounded&&(item_flags&64)!=0{return Parsed::Err(name);}
+    if (bounded||projected)&&(item_flags&64)!=0{return Parsed::Err(name);}
     let header:u64=roll(roll(roll(prefix,span_hash(name)),params),result);
     if host{
         let term:Token=next(&s,pos);

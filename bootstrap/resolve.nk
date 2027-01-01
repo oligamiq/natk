@@ -256,15 +256,20 @@ fn method_trait(t:&Block,method:u64)->u64{
     if tr==0||tr==missing(){return missing();}
     return tr-1;
 }
-pub fn trait_impl_exists(t:&Block,owner:u64,contract:u64)->bool{
-    if record_field(&t,owner,0)!=2||record_field(&t,contract,0)!=2||record_field(&t,contract,6)!=71{return false;}
-    let mut i:u64=0;
+// Exact selected declaration pair: no member spelling or layout alias
+// can select a different implementation. Duplicate rows fail closed.
+pub fn trait_impl(t:&Block,owner:u64,contract:u64)->u64{
+    if record_field(&t,owner,0)!=2||record_field(&t,contract,0)!=2||record_field(&t,contract,6)!=71{return missing();}
+    let mut found:u64=missing();let mut i:u64=0;
     while i<record_count(&t){
-        if record_field(&t,i,0)==4&&record_field(&t,i,6)==72&&record_field(&t,i,8)==owner&&record_field(&t,i,9)==contract+1{return true;}
+        if record_field(&t,i,0)==4&&record_field(&t,i,6)==72&&record_field(&t,i,8)==owner&&record_field(&t,i,9)==contract+1{
+            if found!=missing(){return missing();}found=i;
+        }
         i=i+1;
     }
-    return false;
+    return found;
 }
+pub fn trait_impl_exists(t:&Block,owner:u64,contract:u64)->bool{return trait_impl(&t,owner,contract)!=missing();}
 pub fn find_trait_associated(s:&Input,t:&Block,owner:u64,contract:u64,a:u64,b:u64)->u64{
     if !trait_impl_exists(&t,owner,contract){return missing();}
     let mut i:u64=0;
@@ -382,14 +387,14 @@ fn trait_named(s:&Input,n:SyntaxNode,a:u64,b:u64,kind:u64)->Parsed{
     }
     return Parsed::Err(Span{start:a,end:b});
 }
-fn trait_declares_type(s:&Input,t:&Block,contract:u64,a:u64,b:u64)->bool{
+pub fn trait_declares_type(s:&Input,t:&Block,contract:u64,a:u64,b:u64)->bool{
     if record_field(&t,contract,6)!=71{return false;}
     match item(&s,record_field(&t,contract,4),record_field(&t,contract,5)){
         Parsed::Ok(n)=>{match trait_named(&s,n,a,b,74){Parsed::Ok(v)=>{return true;},Parsed::Err(e)=>{return false;},}},
         Parsed::Err(e)=>{return false;},
     }
 }
-fn trait_definition_type(s:&Input,t:&Block,impl_id:u64,a:u64,b:u64)->Parsed{
+pub fn trait_definition_type(s:&Input,t:&Block,impl_id:u64,a:u64,b:u64)->Parsed{
     if record_field(&t,impl_id,6)!=72{return Parsed::Err(Span{start:a,end:b});}
     match item(&s,record_field(&t,impl_id,4),record_field(&t,impl_id,5)){
         Parsed::Ok(n)=>{
