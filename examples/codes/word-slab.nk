@@ -1,0 +1,319 @@
+// Internal concrete u64 WordSlab prototype over one ordinary owned Block.
+// This is NOT the Stage6A generic Slab or a public key/allocator API.
+// The current ordinary storage effect subset rejects an owned product with
+// a Block field; instead the Block itself is the sole physical slab owner.
+// All helper functions and keys stay local to this example.
+// Run: natk run examples/codes/word-slab.nk --arena-words 8
+// Test: python3 tools/test_word_slab.py --native /path/to/stage3-command.wasm
+// The actual Native Core Debug host-import gate still refuses this backend;
+// Rust Debug/Release and Native Release are exercised by the test.
+// Layout: [capacity, free_head, (generation*2+occupied, value_or_next)*].
+// 0 head/next means none; live slots hold full u64 values, vacant slots the
+// next index+1. Only initialized prefix slots can be accessed. Generation
+// starts at 1; reuse increments it, never wraps. Keys belong to this one
+// internal Block and are not cross-slab/public membership authority.
+// An audit verifies the exact free chain separately (operations are O(1)
+// under the private invariant). The actual host only refuses push at
+// reserved capacity and set outside the initialized prefix. Prevalidate the
+// prefix/indices and still roll back an unexpected mutation refusal; if
+// rollback itself refuses, the caller must close the poisoned Block.
+use alloc::words::Provider;
+use alloc::words::Block;
+use alloc::words::ProviderResult;
+use alloc::words::BlockResult;
+use alloc::words::Closing;
+use alloc::words::Word;
+use alloc::words::Status;
+use alloc::words::open;
+use alloc::words::allocate;
+use alloc::words::length;
+use alloc::words::get;
+use alloc::words::push;
+use alloc::words::set;
+use alloc::words::truncate;
+use alloc::words::close;
+use alloc::words::finish;
+
+#[copy] struct WordKey { index: u64, generation: u64 }
+#[copy] struct SlabState { capacity: u64, head: u64, slots: u64 }
+#[copy] struct Entry { meta: u64, value: u64 }
+#[copy] struct SlabInfo { slots: u64, live: u64, free: u64 }
+enum SlabStateResult { Ok(SlabState), Fault }
+enum EntryResult { Ok(Entry), Fault }
+enum SlabAudit { Valid(SlabInfo), Fault }
+enum SlabInsertion { Stored(WordKey), Full(u64), Exhausted(u64), Fault(u64), Poisoned(u64) }
+enum SlabRead { Found(u64), Missing, Fault }
+enum SlabRemoval { Removed(u64), Missing, Fault, Poisoned }
+enum SlabDrain { Done(u64), Fault }
+enum Mutation { Committed, Refused, Poisoned }
+
+fn push_ok(b: &mut Block, word: u64) -> bool {
+    match push(&mut b, word) { Status::Ok => { return true; }, Status::Err(e) => { return false; }, }
+}
+fn set_ok(b: &mut Block, index: u64, word: u64) -> bool {
+    match set(&mut b, index, word) { Status::Ok => { return true; }, Status::Err(e) => { return false; }, }
+}
+fn truncate_ok(b: &mut Block, n: u64) -> bool {
+    match truncate(&mut b, n) { Status::Ok => { return true; }, Status::Err(e) => { return false; }, }
+}
+
+fn slab_reserve(p: &Provider, capacity: u64) -> BlockResult {
+    // 2 + capacity*2 fits u64 for this exact maximum.
+    if capacity > 9223372036854775806 { return BlockResult::Err(2); }
+    match allocate(&p, 2 + capacity * 2) {
+        BlockResult::Err(e) => { return BlockResult::Err(e); },
+        BlockResult::Ok(b) => {
+            let mut owner = b;
+            if !push_ok(&mut owner, capacity) { close(owner); return BlockResult::Err(3); }
+            if !push_ok(&mut owner, 0) { close(owner); return BlockResult::Err(3); }
+            return BlockResult::Ok(owner);
+        },
+    }
+}
+fn slab_state(b: &Block) -> SlabStateResult {
+    let len = length(&b);
+    if len < 2 { return SlabStateResult::Fault; }
+    if (len - 2) % 2 != 0 { return SlabStateResult::Fault; }
+    let cap = match get(&b, 0) {
+        Word::Ok(v) => v, Word::Err(e) => return SlabStateResult::Fault,
+    };
+    let head = match get(&b, 1) {
+        Word::Ok(v) => v, Word::Err(e) => return SlabStateResult::Fault,
+    };
+    let slots = (len - 2) / 2;
+    if cap > 9223372036854775806 || slots > cap || head > slots {
+        return SlabStateResult::Fault;
+    }
+    return SlabStateResult::Ok(SlabState { capacity: cap, head: head, slots: slots });
+}
+fn entry_address(index: u64) -> u64 { return 2 + index * 2; }
+fn slab_entry(b: &Block, slots: u64, index: u64) -> EntryResult {
+    if index >= slots { return EntryResult::Fault; }
+    let at = entry_address(index);
+    let meta = match get(&b, at) {
+        Word::Ok(v) => v, Word::Err(e) => return EntryResult::Fault,
+    };
+    let value = match get(&b, at + 1) {
+        Word::Ok(v) => v, Word::Err(e) => return EntryResult::Fault,
+    };
+    if meta < 2 { return EntryResult::Fault; }
+    return EntryResult::Ok(Entry { meta: meta, value: value });
+}
+fn valid_head(b: &Block, slots: u64, head: u64) -> bool {
+    if head == 0 { return true; }
+    match slab_entry(&b, slots, head - 1) {
+        EntryResult::Ok(e) => {
+            return e.meta % 2 == 0 && e.value <= slots && e.value != head;
+        },
+        EntryResult::Fault => { return false; },
+    }
+}
+// The caller has read all three old initialized words and checked the
+// indices. Restore every write that succeeded if a later write refuses.
+fn replace_three(b: &mut Block,
+    a: u64, old_a: u64, new_a: u64,
+    c: u64, old_c: u64, new_c: u64,
+    d: u64, new_d: u64) -> Mutation {
+    if !set_ok(&mut b, a, new_a) { return Mutation::Refused; }
+    if !set_ok(&mut b, c, new_c) {
+        if set_ok(&mut b, a, old_a) { return Mutation::Refused; }
+        return Mutation::Poisoned;
+    }
+    if !set_ok(&mut b, d, new_d) {
+        let c_restored = set_ok(&mut b, c, old_c);
+        let a_restored = set_ok(&mut b, a, old_a);
+        if c_restored && a_restored { return Mutation::Refused; }
+        return Mutation::Poisoned;
+    }
+    return Mutation::Committed;
+}
+fn slab_insert(b: &mut Block, value: u64) -> SlabInsertion {
+    let s = match slab_state(&b) {
+        SlabStateResult::Ok(v) => v, SlabStateResult::Fault => return SlabInsertion::Fault(value),
+    };
+    if s.head == 0 {
+        if s.slots == s.capacity { return SlabInsertion::Full(value); }
+        let old_len = entry_address(s.slots);
+        if !push_ok(&mut b, 3) { return SlabInsertion::Fault(value); }
+        if !push_ok(&mut b, value) {
+            if truncate_ok(&mut b, old_len) { return SlabInsertion::Fault(value); }
+            return SlabInsertion::Poisoned(value);
+        }
+        return SlabInsertion::Stored(WordKey { index: s.slots, generation: 1 });
+    }
+    let index = s.head - 1;
+    let e = match slab_entry(&b, s.slots, index) {
+        EntryResult::Ok(v) => v, EntryResult::Fault => return SlabInsertion::Fault(value),
+    };
+    if e.meta % 2 != 0 || e.value > s.slots || e.value == s.head {
+        return SlabInsertion::Fault(value);
+    }
+    if !valid_head(&b, s.slots, e.value) { return SlabInsertion::Fault(value); }
+    let gen = e.meta / 2;
+    if gen == 9223372036854775807 { return SlabInsertion::Exhausted(value); }
+    let fresh = gen + 1;
+    let at = entry_address(index);
+    match replace_three(&mut b,
+        at, e.meta, fresh * 2 + 1,
+        at + 1, e.value, value,
+        1, e.value) {
+        Mutation::Committed => { return SlabInsertion::Stored(WordKey { index: index, generation: fresh }); },
+        Mutation::Refused => { return SlabInsertion::Fault(value); },
+        Mutation::Poisoned => { return SlabInsertion::Poisoned(value); },
+    }
+}
+fn slab_lookup(b: &Block, key: WordKey) -> SlabRead {
+    let s = match slab_state(&b) {
+        SlabStateResult::Ok(v) => v, SlabStateResult::Fault => return SlabRead::Fault,
+    };
+    if key.index >= s.slots || key.generation == 0 { return SlabRead::Missing; }
+    let e = match slab_entry(&b, s.slots, key.index) {
+        EntryResult::Ok(v) => v, EntryResult::Fault => return SlabRead::Fault,
+    };
+    if e.meta % 2 == 0 || e.meta / 2 != key.generation { return SlabRead::Missing; }
+    return SlabRead::Found(e.value);
+}
+fn slab_remove(b: &mut Block, key: WordKey) -> SlabRemoval {
+    let s = match slab_state(&b) {
+        SlabStateResult::Ok(v) => v, SlabStateResult::Fault => return SlabRemoval::Fault,
+    };
+    if key.index >= s.slots || key.generation == 0 { return SlabRemoval::Missing; }
+    let e = match slab_entry(&b, s.slots, key.index) {
+        EntryResult::Ok(v) => v, EntryResult::Fault => return SlabRemoval::Fault,
+    };
+    if e.meta % 2 == 0 || e.meta / 2 != key.generation { return SlabRemoval::Missing; }
+    if !valid_head(&b, s.slots, s.head) { return SlabRemoval::Fault; }
+    let at = entry_address(key.index);
+    match replace_three(&mut b, at, e.meta, e.meta - 1,
+        at + 1, e.value, s.head, 1, key.index + 1) {
+        Mutation::Committed => { return SlabRemoval::Removed(e.value); },
+        Mutation::Refused => { return SlabRemoval::Fault; },
+        Mutation::Poisoned => { return SlabRemoval::Poisoned; },
+    }
+}
+fn slab_audit(b: &Block) -> SlabAudit {
+    let s = match slab_state(&b) {
+        SlabStateResult::Ok(v) => v, SlabStateResult::Fault => return SlabAudit::Fault,
+    };
+    let mut vacant: u64 = 0;
+    let mut i: u64 = 0;
+    while i < s.slots {
+        match slab_entry(&b, s.slots, i) {
+            EntryResult::Ok(e) => {
+                if e.meta % 2 == 0 {
+                    if e.value > s.slots || e.value == i + 1 { return SlabAudit::Fault; }
+                    vacant = vacant + 1;
+                }
+            },
+            EntryResult::Fault => { return SlabAudit::Fault; },
+        }
+        i = i + 1;
+    }
+    let mut cursor = s.head;
+    let mut visited: u64 = 0;
+    while cursor != 0 {
+        if visited >= vacant { return SlabAudit::Fault; }
+        match slab_entry(&b, s.slots, cursor - 1) {
+            EntryResult::Ok(e) => {
+                if e.meta % 2 != 0 { return SlabAudit::Fault; }
+                cursor = e.value;
+            },
+            EntryResult::Fault => { return SlabAudit::Fault; },
+        }
+        visited = visited + 1;
+    }
+    if visited != vacant { return SlabAudit::Fault; }
+    return SlabAudit::Valid(SlabInfo { slots: s.slots, live: s.slots - vacant, free: vacant });
+}
+// u64 values have no owner obligation. Count exactly occupied entries and
+// settle the sole Block. Fault/poisoned paths close explicitly rather than
+// pretending that an unproved chain was drained successfully.
+fn slab_drain(b: Block) -> SlabDrain {
+    match slab_audit(&b) {
+        SlabAudit::Valid(i) => { close(b); return SlabDrain::Done(i.live); },
+        SlabAudit::Fault => { close(b); return SlabDrain::Fault; },
+    }
+}
+
+// A compact real example: fill, refuse, reuse with a fresh generation,
+// reject the stale key, remove one more entry, then drain two live entries.
+fn demonstration(b: &mut Block) -> u64 {
+    match slab_audit(&b) {
+        SlabAudit::Valid(i) => { if i.slots != 0 || i.live != 0 || i.free != 0 { return 101; } },
+        SlabAudit::Fault => { return 102; },
+    }
+    let a = match slab_insert(&mut b, 11) {
+        SlabInsertion::Stored(k) => k,
+        SlabInsertion::Full(v) => return 103, SlabInsertion::Exhausted(v) => return 103,
+        SlabInsertion::Fault(v) => return 103, SlabInsertion::Poisoned(v) => return 103,
+    };
+    let old = match slab_insert(&mut b, 22) {
+        SlabInsertion::Stored(k) => k,
+        SlabInsertion::Full(v) => return 104, SlabInsertion::Exhausted(v) => return 104,
+        SlabInsertion::Fault(v) => return 104, SlabInsertion::Poisoned(v) => return 104,
+    };
+    match slab_insert(&mut b, 33) {
+        SlabInsertion::Stored(k) => { if k.index != 2 || k.generation != 1 { return 105; } },
+        SlabInsertion::Full(v) => { return 105; }, SlabInsertion::Exhausted(v) => { return 105; },
+        SlabInsertion::Fault(v) => { return 105; }, SlabInsertion::Poisoned(v) => { return 105; },
+    }
+    match slab_insert(&mut b, 44) {
+        SlabInsertion::Full(v) => { if v != 44 { return 106; } },
+        SlabInsertion::Stored(k) => { return 106; }, SlabInsertion::Exhausted(v) => { return 106; },
+        SlabInsertion::Fault(v) => { return 106; }, SlabInsertion::Poisoned(v) => { return 106; },
+    }
+    match slab_remove(&mut b, old) {
+        SlabRemoval::Removed(v) => { if v != 22 { return 107; } },
+        SlabRemoval::Missing => { return 107; }, SlabRemoval::Fault => { return 107; },
+        SlabRemoval::Poisoned => { return 107; },
+    }
+    let fresh = match slab_insert(&mut b, 44) {
+        SlabInsertion::Stored(k) => k,
+        SlabInsertion::Full(v) => return 108, SlabInsertion::Exhausted(v) => return 108,
+        SlabInsertion::Fault(v) => return 108, SlabInsertion::Poisoned(v) => return 108,
+    };
+    if fresh.index != old.index || fresh.generation != old.generation + 1 { return 109; }
+    match slab_lookup(&b, old) {
+        SlabRead::Missing => {}, SlabRead::Found(v) => { return 110; }, SlabRead::Fault => { return 110; },
+    }
+    match slab_lookup(&b, fresh) {
+        SlabRead::Found(v) => { if v != 44 { return 111; } },
+        SlabRead::Missing => { return 111; }, SlabRead::Fault => { return 111; },
+    }
+    match slab_remove(&mut b, a) {
+        SlabRemoval::Removed(v) => { if v != 11 { return 112; } },
+        SlabRemoval::Missing => { return 112; }, SlabRemoval::Fault => { return 112; },
+        SlabRemoval::Poisoned => { return 112; },
+    }
+    match slab_audit(&b) {
+        SlabAudit::Valid(i) => {
+            if i.slots == 3 && i.live == 2 && i.free == 1 { return 42; }
+            return 113;
+        },
+        SlabAudit::Fault => { return 113; },
+    }
+}
+// WORD_SLAB_EXAMPLE_ENTRY
+fn work(p: &Provider) -> u64 {
+    match slab_reserve(&p, 3) {
+        BlockResult::Ok(b) => {
+            let mut owner = b;
+            let result = demonstration(&mut owner);
+            if result != 42 { close(owner); return result; }
+            match slab_drain(owner) {
+                SlabDrain::Done(n) => { if n == 2 { return 42; } return 114; },
+                SlabDrain::Fault => { return 114; },
+            }
+        },
+        BlockResult::Err(e) => { return 1000 + e; },
+    }
+}
+fn settle(p: Provider) -> u64 {
+    match finish(p) { Closing::Closed => { return 0; }, Closing::Busy(p) => { return settle(p); }, }
+}
+fn main() -> u64 {
+    match open() {
+        ProviderResult::Ok(p) => { let result = work(&p); return result + settle(p); },
+        ProviderResult::Err(e) => { return 2000 + e; },
+    }
+}
