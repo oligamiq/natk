@@ -1,0 +1,20 @@
+#[noncopy]
+enum Counter { Count(u64) }
+fn increment(counter: Counter) -> Counter {
+    let mut updated = counter;
+    updated.payload = updated.payload + 1;
+    return updated;
+}
+fn read(counter: Counter) -> (Counter, u64) {
+    let value = counter.payload;
+    return (counter, value);
+}
+fn finish(counter: Counter) -> u64 {
+    match counter { Counter::Count(value) => { return value; }, }
+}
+fn main() -> u64 {
+    let counter = Counter::Count(41);
+    let next = increment(counter);
+    let (returned, readback) = read(next);
+    return readback + finish(returned);
+}

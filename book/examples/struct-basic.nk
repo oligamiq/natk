@@ -1,0 +1,6 @@
+struct Span { start: u64, end: u64 }
+fn main() -> u64 {
+    let mut span = Span { start: 2, end: 7 };
+    span.end = 9;
+    return span.end - span.start;
+}

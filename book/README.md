@@ -1,6 +1,14 @@
-# Natk Tutorial Book（日本語・初版）
+# Natk Tutorial Book（日本語・段階的入門）
 
-現行仕様 v0.1.39 / async r1.24 と、実装基準 `10caf9b8e696acbdbd987cbdd03da8334e86e01b` の区別を保った学習用文書です。Rust Book の段階的な学習構成を参考にした独自の教程であり、公式言語仕様の代替ではありません。
+入門章は一般的な記法で学び、後半で省略形と実際の意味、管理領域・所有権を説明します。入門と領域追補の基準は `b386e60`（領域ソース検証のみ、物理生成は拒否）です。
+
+```sh
+natk run book/examples/return-value.nk
+book/tools/check-current-examples.sh natk
+mdbook build book
+```
+
+旧初版の現行仕様 v0.1.39 / async r1.24 と、実装基準 `10caf9b8e696acbdbd987cbdd03da8334e86e01b` の区別を保った学習用文書です。Rust Book の段階的な学習構成を参考にした独自の教程であり、公式言語仕様の代替ではありません。
 
 ```sh
 # 本書の実測と掲載用既存サンプルを固定して再現する。
@@ -12,7 +20,7 @@ mdbook serve book
 
 HTML はこのソースコピーの `target/tutorial-book/` に生成されます。元 checkout の `mdbook build book` はプレビューにも使えますが、参照する既存例はその checkout の版なので、掲載例の再現には上記を用います。ソースは `src/`、実行・エラー教材は `examples/`。本書の読み始めは [序章](src/introduction.md) です。
 
-追跡済みの `natk-core` の例示ランナーを使います。基準コミットには workspace member `natk/` が追跡されていないため、まっさらな clone からは [第1章](src/getting-started.md) の明示的な教材用独立コピーを使用してください。正式CLIをインストールするスクリプトではありません。
+追跡済みの `natk-core` の例示ランナーを使います。基準コミットには workspace member `natk/` が追跡されていないため、まっさらな clone からは [付録C](src/status.md#旧初版の詳細な実行例を再現する) の明示的な教材用独立コピーを使用してください。正式CLIをインストールするスクリプトではありません。
 
 `tools/check-examples.sh` は `run` 実行ファイルを指定して、教材と既存の代表例・期待エラー・標準 WASI の出力を検証します。`wasm-tools` と `wasmtime` が必要です。本書の説明する範囲外の実装を保証するものではありません。
 

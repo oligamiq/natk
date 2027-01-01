@@ -1,0 +1,59 @@
+#!/bin/sh
+# Verify the 2027-01-01 tutorial additions with the installed released CLI.
+set -eu
+if [ "$#" -ne 1 ]; then
+    echo "Usage: $0 NATK_CLI" >&2; exit 2
+fi
+cli=$(command -v "$1")
+cli=$(realpath "$cli")
+cd "$(dirname "$0")/../.."
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/natk-book-current.XXXXXX")
+printf 'Evidence: %s\n' "$tmp"
+passed=0
+pass() { passed=$((passed+1)); printf 'PASS %s\n' "$1"; }
+value() {
+    name=$1; expect=$2; shift 2
+    "$cli" run "$@" >"$tmp/$name.out" 2>"$tmp/$name.err"
+    printf '%s\n' "$expect" >"$tmp/$name.expected"
+    cmp "$tmp/$name.expected" "$tmp/$name.out"
+    pass "$name"
+}
+reject() {
+    name=$1; pattern=$2; shift 2
+    if "$cli" "$@" >"$tmp/$name.out" 2>"$tmp/$name.err"; then
+        echo "Unexpected success: $name" >&2; exit 1
+    fi
+    grep -F "$pattern" "$tmp/$name.err" >/dev/null
+    pass "$name"
+}
+value return 42 book/examples/return-value.nk
+value variables 8 book/examples/variables.nk
+value functions 25 book/examples/functions.nk
+value sieve 2891462833508853932 book/examples/sieve-basic.nk
+value sieve_annotated 2891462833508853932 examples/codes/sieve-of-eratosthenes.nk
+value structure 7 book/examples/struct-basic.nk
+value enumeration 43 book/examples/enum-basic.nk
+value explicit_error 7 book/examples/result-explicit.nk
+value question_error 7 book/examples/result-error.nk
+for variant in result-explicit result-error; do
+    sed 's/double(false)/double(true)/' "book/examples/$variant.nk" >"$tmp/$variant-success.nk"
+    value "$variant-success" 20 "$tmp/$variant-success.nk"
+done
+value method-dot 42 book/examples/method-dot.nk
+value method-explicit 42 book/examples/method-explicit.nk
+value ownership 84 examples/codes/ownership.nk
+value owner_explicit 84 book/examples/owner-explicit.nk
+sed 's/let mut count: u64/let mut count/' book/examples/variables.nk >"$tmp/inferred.nk"
+value inferred 8 "$tmp/inferred.nk"
+"$cli" expand examples/codes/ownership.nk --stage lowered >"$tmp/lowered.out"
+for token in 'loan_mut counter' 'loan_shared counter' 'restore_owner counter'; do
+    grep -F "$token" "$tmp/lowered.out" >/dev/null
+done
+pass borrow_lowered
+for form in elided named; do
+    reject "region-$form" 'region signature source checked; public representation and owner provenance are not established' check "book/examples/region-$form.nk"
+    reject "region-$form-build" 'public representation and owner provenance are not established' build "book/examples/region-$form.nk" -o "$tmp/region-$form.wasm"
+    test ! -e "$tmp/region-$form.wasm"
+done
+reject region-ambiguous 'ambiguous output region' check book/examples/region-ambiguous.nk
+printf 'Current tutorial verification: %s cases passed; 0 failed\n' "$passed"

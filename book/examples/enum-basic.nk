@@ -1,0 +1,13 @@
+enum Status { Good(u64), Bad(u64) }
+
+fn checked(good: bool) -> Status {
+    if good { return Status::Good(42); }
+    return Status::Bad(7);
+}
+
+fn main() -> u64 {
+    match checked(true) {
+        Status::Good(value) => { return value + 1; },
+        Status::Bad(error) => { return error; },
+    }
+}

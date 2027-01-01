@@ -1,5 +1,14 @@
 # 14. 最適化の要求と検証
 
+第4章では通常の関数だけで素数の篩を書いた。同じ計算に Natk 固有の要求を追加した既存例は次の通り。
+
+```nk
+{{#include ../../examples/codes/sieve-of-eratosthenes.nk}}
+```
+
+`#[require(no_alloc, no_suspend)]` は割当てと中断が不要であることを検証させる指定であり、計算そのものを変更する命令ではない。
+
+
 高速だろうと推測するのではなく、プログラムのどの処理が本当に最終出力から消えたかを確認できることが Natk の採用済み仕様の一つである（SPEC-OPT-037-001〜004）。
 
 ## 14.1 hard requirement と advisory expectation

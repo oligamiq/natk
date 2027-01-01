@@ -35,6 +35,9 @@ value variables 8 book/examples/variables.nk
 value functions 25 book/examples/functions.nk
 value exercise_sum 36 book/examples/solution-sum.nk
 value sieve 2891462833508853932 examples/codes/sieve-of-eratosthenes.nk
+value sieve_basic 2891462833508853932 book/examples/sieve-basic.nk
+value enum_basic 43 book/examples/enum-basic.nk
+value result_explicit 7 book/examples/result-explicit.nk
 value product 7 examples/codes/product.nk
 value result 43 examples/codes/result.nk
 value result_error 7 book/examples/result-error.nk

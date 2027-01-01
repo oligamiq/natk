@@ -1,0 +1,17 @@
+struct Counter { value: u64 }
+
+impl Counter {
+    fn add(mut self, n: u64) -> Self {
+        self.value = self.value + n;
+        return self;
+    }
+    fn get(self) -> u64 {
+        return self.value;
+    }
+}
+
+fn main() -> u64 {
+    let counter = Counter { value: 40 };
+    let next = counter.add(2);
+    return next.get();
+}

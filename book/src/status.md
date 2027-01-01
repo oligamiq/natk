@@ -2,7 +2,7 @@
 
 ## 基準と読み替え
 
-言語仕様 v0.1.39（`SPEC-ENTRY-039-001/002`、`.nk`、v0.1.37 `SPEC-OPT-037-001..004` を継承）、非同期 r1.24（B2、SW-CON-001..025 と採用済みの追加契約）。これらの文書には古い言語名・拡張子・実装状態についての歴史記録も含まれるため、現行 overlay を優先する。本書は `10caf9b8e696acbdbd987cbdd03da8334e86e01b` の実装を基準とする。
+言語仕様 v0.1.39（`SPEC-ENTRY-039-001/002`、`.nk`、v0.1.37 `SPEC-OPT-037-001..004` を継承）、非同期 r1.24（B2、SW-CON-001..025 と採用済みの追加契約）。これらの文書には古い言語名・拡張子・実装状態についての歴史記録も含まれるため、現行 overlay を優先する。初版ホスト実行例は `10caf9b8e696acbdbd987cbdd03da8334e86e01b` を基準とする。2027年1月1日追補は `b386e60d5a84fc34c19da65a9dd587a76eb404b5` CLI で検査する。
 
 | 項目 | この基準の実装・検証範囲 |
 | --- | --- |
@@ -19,6 +19,21 @@
 | 標準入出力・ファイル | Core、WASI P1/P2/P3 の現在の有限例でバイト一致。汎用ネットワーク・多操作production ABI未完。 |
 | self-hosting | 実装された Core bootstrap subset の固定点、独立実例・誤例を確認した開発記録。万能コンパイラの完成ではない。 |
 
+## 2027年1月1日の追補
+
+| 項目 | b386e60 の確認範囲 |
+| --- | --- |
+| 前半の通常記法 | 型指定、省略、制御構文、素数の篩、属性なしの構造体・列挙型 |
+| エラー伝播 | 明示 match と ? の同じ結果 |
+| メソッド | dot 呼出しと明示的な `Type::method(receiver, ...)` |
+| 借用 | 型付き操作で loan/restore が残る |
+| ID 領域 | 名前付き束縛、独立した入力省略、入力由来の出力関係の限定ソース検証。物理生成拒否 |
+| 管理型の領域引数（案A） | 採用設計、実行できる構文ではない |
+
+```sh
+book/tools/check-current-examples.sh natk
+```
+
 ## 参考資料
 
 本書の教育構成は Rust 公式 book を参照したもの。個々の Natk 記法とコードの意味は Rust を直接置き換えて得たものではない。説明文は独自に記述した。
@@ -34,7 +49,7 @@ Natk の技術的根拠は対象コミットの `natk-core/README.md`、`library
 
 ## 教材を再検証する
 
-ルートで [第1章](getting-started.md) の build を済ませ、次のコマンドを実行する。
+下記の旧初版再現手順で build を済ませ、次のコマンドを実行する。
 
 ```sh
 book/tools/check-examples.sh "$RUN"
@@ -44,3 +59,47 @@ mdbook build book
 `check-examples.sh` は source-level の正常結果・意図した失敗、標準 WASI 出力、明示ファイルの作成と既存物保持、固定二操作の実 wake と最適化の証拠を確認する。教材内の全演習の変更を網羅するわけではない。`cargo test` の typed scope 統合試験は [第13章](tasks.md) を参照。
 
 再現用スクリプトの既定は固定 compiler baseline、書籍は実行元のコミット済み `book/` を独立して重ねる。別の compiler ref への明示 override は `SNAPSHOT.txt` の SHA と、その版で行った検証結果を併記して扱う。Git に追跡された workspace の不足を補う教材用 member は、独立コピーのみに存在する。検証のための補助であり、正式 Natk CLI、パッケージマネージャ、配布パッケージではない。Book の作成にあたりコンパイラのトラッキング対象コードは変更していない。
+
+## 旧初版の詳細な実行例を再現する
+
+後半には初版の低レベルホスト実行を再現する例もある。そこで使う `$RUN` と `$PARSE` は以下の旧例示ランナーを指し、現在の CLI とは別の入口・オプションを持つ。第1〜5章だけを試すならこの補足は不要。
+
+### 追跡済みチェックアウトに関する注意
+
+この基準コミットのルート `Cargo.toml` は `natk/` と `natk-core/` を workspace member としているが、Git で追跡されているのは後者だけである。未追跡の CLI scaffold がない clean checkout では、そのまま Cargo コマンドを実行すると `failed to load manifest for workspace member .../natk` になる。この状態を正式な CLI 配布とみなしてはいけない。
+
+本書の実測を再現するには、既存 checkout の現在の HEAD に依存せず、補助スクリプトで **新しく作成する教材専用ディレクトリ**を用意する。既定では処理系を `10caf9b8e696acbdbd987cbdd03da8334e86e01b` に固定し、実行元 checkout のコミット済み `book/` だけを別に重ねる。元の checkout・作業途中のファイル・未追跡の `natk/` は変更・コピーしない。欠けている member を満たす仮 manifest と空の Rust main はコピーのみに作成する。正式 Natk CLI や言語機能を提供しない。実際の2つのコミットとモードは `SNAPSHOT.txt` に記録される。
+
+```sh
+# 本書を含む Natk checkout のルートで実行する。
+# 必ずまだ存在しないディレクトリ名を指定する。
+book/tools/prepare-demo-workspace.sh "$HOME/natk-tutorial-demo"
+cd "$HOME/natk-tutorial-demo/source"
+export CARGO_TARGET_DIR="$HOME/natk-tutorial-demo/target"
+# 初回、キャッシュがない場合だけ（依存を取得する）。
+# cargo fetch --locked
+cargo build --offline --locked -p natk-core --example run --example parse
+```
+
+別の処理系版（例えば現在の `main`）で確認したい場合は、まだ存在しない別名のディレクトリを指定して実行する。
+
+```sh
+# 実行元 checkout に存在するローカル Git ref、完全なコミットSHA等を指定する。
+book/tools/prepare-demo-workspace.sh --compiler-ref main "$HOME/natk-tutorial-main-demo"
+cd "$HOME/natk-tutorial-main-demo/source"
+export CARGO_TARGET_DIR="$HOME/natk-tutorial-main-demo/target"
+cargo build --offline --locked -p natk-core --example run --example parse
+book/tools/check-examples.sh "$CARGO_TARGET_DIR/debug/examples/run"
+```
+
+これは明示的に別版を検証するためのモードであり、本書の既定基準での結果がそのまま適用されるものではない。`SNAPSHOT.txt` の具体的な compiler SHA と、その版で実際に行った試験の結果を照合する。元の checkout が古い基準コミットを持たない場合は Git 履歴を正規の手段で取得してから実行する。書籍の HTML だけを含む ZIP はコンパイラを含まないため、プログラムを実行するには Git checkout が必要である。
+
+以降は選んだソースコピーのルートでコマンドを実行する。基準以外を選んだ場合はその版の検証結果に従う。例示ランナーは次のように呼ぶ（独立 target を指定していない場合は `target`）。
+
+```sh
+export RUN="${CARGO_TARGET_DIR:-target}/debug/examples/run"
+export PARSE="${CARGO_TARGET_DIR:-target}/debug/examples/parse"
+"$RUN" book/examples/return-value.nk
+```
+
+出力は `42`。このコマンドで使うのは追跡済みの `natk-core/examples/run.rs` であり、インストール済みの `natk` コマンド、パッケージマネージャ、REPL を仮定していない。

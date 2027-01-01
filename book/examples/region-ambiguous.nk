@@ -1,0 +1,8 @@
+struct Counter { value: u64 }
+
+fn choose(x: Counter @ id, y: Counter @ id, first: bool) -> Counter @ id {
+    if first { return x; }
+    return y;
+}
+
+fn main() -> u64 { return 42; }

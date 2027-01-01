@@ -11,7 +11,7 @@
 ```
 
 ```sh
-"$RUN" book/examples/functions.nk
+natk run book/examples/functions.nk
 # 25
 ```
 

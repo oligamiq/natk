@@ -1,17 +1,32 @@
 # 6. Result とエラーの伝播
 
+後半の `$RUN` を使う既存のホスト検証は [付録C](status.md#旧初版の詳細な実行例を再現する) の準備に従う。ここでは現行 CLI を使う。
+
 Natk の設計では、外部資源の取得や操作が失敗したとき、失敗や未解決の所有物を見失わないことが重要である。
 
 ## 6.1 明示的なエラー型
 
 標準ライブラリの有限実装では `core::result::U64Result` と `IoResult` が用意されている。前者は `Ok(u64)` / `Err(u64)`、後者は `Ok` / `Err(u64)`。一般的な `Result<T,E>` のジェネリクスがすべて利用可能という意味ではない。
 
+まず `match` だけで成功と失敗を処理する。
+
+```nk
+{{#include ../examples/result-explicit.nk}}
+```
+
+```sh
+natk run book/examples/result-explicit.nk
+# 7
+```
+
+失敗時には `Err(e)` をそのまま返し、成功時だけ値を2倍にする。同じ処理を `?` で短くすると次のようになる。
+
 ```nk
 {{#include ../examples/result-error.nk}}
 ```
 
 ```sh
-"$RUN" book/examples/result-error.nk
+natk run book/examples/result-error.nk
 # 7
 ```
 

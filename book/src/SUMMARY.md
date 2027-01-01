@@ -2,19 +2,21 @@
 
 [はじめに](introduction.md)
 
-# Part I — 最初のプログラム
+# Part I — 普通の書き方から始める
 
-- [1. 開発環境と Hello, world!](getting-started.md)
+- [1. 開発環境と最初のプログラム](getting-started.md)
 - [2. 値・型・変数](values.md)
 - [3. 関数・式・制御構文](functions.md)
 - [4. 小さな素数の篩を作る](project-sieve.md)
-
-# Part II — データと責任
-
 - [5. 構造体・列挙型・パターン](data-types.md)
+
+# Part II — 省略形と Natk の仕組み
+
 - [6. Result とエラーの伝播](errors.md)
+- [補章：省略形を展開して読む](sugar.md)
 - [7. 所有権・借用・移動](ownership.md)
 - [8. 明示メモリ・Provider・Arena](memory.md)
+- [補章：ID と管理領域](regions.md)
 - [9. モジュールと標準ライブラリ](modules.md)
 
 # Part III — 非同期と実行環境

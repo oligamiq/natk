@@ -205,6 +205,7 @@ jobs:
         run: |
           set -euo pipefail
           bash "$RUNNER_TEMP/source-snapshot/source/book/tools/check-examples.sh" "$RUNNER_TEMP/natk-core-target/release/examples/run"
+          bash "$RUNNER_TEMP/source-snapshot/source/book/tools/check-current-examples.sh" "$RUNNER_TEMP/natk-cli-target/release/natk"
           mdbook build "$RUNNER_TEMP/source-snapshot/source/book" -d "$RUNNER_TEMP/tutorial-html"
           cp "$RUNNER_TEMP/source-snapshot/SNAPSHOT.txt" "$RUNNER_TEMP/tutorial-html/CI-SNAPSHOT.txt"
           mkdir -p target/tutorial-ci-dist

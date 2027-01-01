@@ -13,7 +13,7 @@
    `"$RUN" book/examples/solution-sum.nk` の結果は36。
 
 4. 返り値は16進表現で `0x28208a20a08a28ac`。2、3、5、7のビットは1。0、1、4、9は0。64未満の素数は18個。表示された値そのものを素数の数と誤解しない。
-5. `Span` の `end=13`、`start=2` なら11。`propagate(false)` は `Result::Err(7)` を返す。成功経路だけを仮定しない。
+5. `span.end=13`、`span.start=2` なら11。`checked(false)` は `Status::Bad(7)` を返すので main の結果は7。
 6. `double(true)` は `Ok(20)`、`double(false)` は `Err(7)`。実行例の main がどちらの結果も値として返すため、出力はそれぞれ20と7になる。
 7. `finish(counter)` で所有者が移動済みになる。その後の `read(&counter)` は拒否される。`finish` より前に読み取り借用し、呼出しから正常に owner が戻った後ならよい。
 8. 3ワードを要求するため予算2では失敗、8では成功する。実際に確保した Block を閉じないと Provider はまだ所有物を発行中であり、元の provider を終了できない。`close` は単なる局所変数の削除ではない。

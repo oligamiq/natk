@@ -1,0 +1,9 @@
+struct Counter { value: u64 }
+
+fn choose<'a>(x: Counter @ id<'a>, y: Counter @ id<'a>, first: bool)
+    -> Counter @ id<'a> {
+    if first { return x; }
+    return y;
+}
+
+fn main() -> u64 { return 42; }
