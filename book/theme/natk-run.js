@@ -62,14 +62,13 @@
     async function originalFor(c, metadata) {
         const info = metadata.examples[c.code.dataset.natkRun];
         const original = c.code.textContent;
-        if (!info || (info.mode || "run") !== c.mode || info.source_sha256 !== c.code.dataset.natkSha256 || await sha(bytes(original)) !== info.source_sha256) throw Error("source identity mismatch");
+        if (!info || (info.mode || "run") !== c.mode || original !== c.original || info.source_sha256 !== c.code.dataset.natkSha256 || await sha(bytes(original)) !== info.source_sha256) throw Error("source identity mismatch");
         const modules = [];
         for (const m of info.modules) {
             if (await sha(bytes(m.source)) !== m.sha256) throw Error("linked module identity mismatch");
             modules.push({ path: m.path, source: m.source });
         }
-        c.original = original;
-        return { original, modules };
+        return { modules };
     }
     function isolated(root, name, data, transfer, job) {
         return new Promise((resolve, reject) => {
@@ -99,8 +98,7 @@
         for (const c of controls) {
             c.run.disabled = Boolean(active);
             c.stop.disabled = active?.control !== c;
-            c.edit.disabled = c.editing || Boolean(active);
-            c.reset.disabled = !c.editing && active?.control !== c && (!c.panel.dataset.state || c.panel.dataset.state === "ready");
+            c.reset.disabled = c.area.value === c.original && active?.control !== c && c.panel.dataset.state === "ready";
         }
     }
     function begin(c) {
@@ -123,7 +121,7 @@
         const msg = String(error?.message ?? error);
         if (msg === "cancelled") state(c, "cancelled", "停止しました");
         else if (msg === "timeout") { state(c, "timeout", "時間制限で停止しました"); c.result.textContent = "timeout"; }
-        else if (phase === "running" && c.mode === "runtime-diagnostic") { state(c, "diagnostic", "実行時診断"); c.result.textContent = msg; }
+        else if (phase === "running") { state(c, "diagnostic", "実行時診断"); c.result.textContent = msg; }
         else { state(c, "error", "実行・検証できませんでした"); c.result.textContent = msg; }
     }
     async function start(c) {
@@ -133,8 +131,8 @@
         try {
             state(c, phase, "実行環境を準備中…");
             const { metadata, compiler, root } = await engine(c.code.dataset.natkRevision, job);
-            const { original, modules } = await originalFor(c, metadata);
-            const source = c.editing ? c.area.value : original;
+            const { modules } = await originalFor(c, metadata);
+            const source = c.area.value;
             if (bytes(source).byteLength > 65536) throw Error("source budget exceeded");
             current(token);
             phase = "compiling"; state(c, phase, "コンパイル中…");
@@ -146,13 +144,9 @@
                 c.result.textContent = "Native 診断 code=" + e.code + " / status=" + output.status + "\n" + locate(e.location) + " → " + locate(e.endLocation);
                 const hint = { 119: "ソース関係の検証済み。実行できる物理表現は未対応。", 122: "存在束縛の所有・包装の証明が未確立。", 123: "出力領域の関係が曖昧。", 106: "最適化の要求が満たされていません。" }[e.code];
                 if (hint) c.diagnostics.textContent = hint;
-                state(c, c.mode === "run" ? "error" : "diagnostic", c.mode === "run" ? "コンパイル失敗" : "コンパイラ診断"); return;
+                state(c, "diagnostic", "コンパイラ診断"); return;
             }
             if (output.diagnostics.length) c.diagnostics.textContent = output.diagnostics.map(d => d.name + ": " + (d.status === 106 ? "retained" : "unknown / unproven") + " " + locate(d.location)).join("\n");
-            if (c.mode === "check") {
-                c.result.textContent = "コンパイル成功（確認のみ・実行なし）";
-                state(c, "checked", "コンパイル成功"); return;
-            }
             phase = "running"; state(c, phase, "実行中…");
             const wasm = output.wasm;
             const value = await isolated(root, "run-worker.mjs", { wasm }, [wasm.buffer], job);
@@ -162,31 +156,30 @@
         } catch (e) { reportFailure(c, token, e, phase); }
         finally { finish(token); }
     }
-    async function edit(c) {
-        const token = begin(c); if (!token) return;
-        try {
-            state(c, "loading", "元のコードを確認中…");
-            const { metadata } = await metadataFor(c.code.dataset.natkRevision, token.job);
-            const { original } = await originalFor(c, metadata);
-            current(token);
-            c.editing = true; c.area.value = original; c.area.hidden = false;
-            c.pre.hidden = true; c.pre.classList.add("natk-original-hidden");
-            c.area.rows = Math.max(5, Math.min(22, original.split("\n").length + 1));
-            state(c, "edited", "編集モード（未実行）"); c.area.focus();
-        } catch (e) { reportFailure(c, token, e, "loading"); }
-        finally { finish(token); }
-    }
     function reset(c) {
         cancelLocal(c); clear(c);
-        c.editing = false; c.area.hidden = true; c.area.value = c.original || "";
-        // Usually the original highlighted block is untouched; restore it from
-        // the verified original if another DOM action changed its text.
-        if (c.original !== null && c.code.textContent !== c.original) {
-            c.code.textContent = c.original;
-            if (window.hljs) window.hljs.highlightBlock(c.code);
-        }
-        c.pre.hidden = false; c.pre.classList.remove("natk-original-hidden");
-        state(c, "ready", c.mode === "run" ? "ブラウザ内で実行" : "ブラウザ内で診断を確認"); syncButtons();
+        c.area.value = c.original; c.refresh();
+        state(c, "ready", "ブラウザ内で実行"); syncButtons();
+    }
+    // Keep native editing and IME/caret behavior on the textarea. The inert,
+    // aria-hidden mirror uses exactly the static book grammar; no user text
+    // is interpreted as markup. Its font metrics must match the real editor.
+    function liveHighlight(area, wrapper, layer, mirror) {
+        let composing = false;
+        const scroll = () => { layer.scrollTop = area.scrollTop; layer.scrollLeft = area.scrollLeft; };
+        const refresh = () => {
+            if (composing || !window.hljs || area.value.length > 65536) {
+                wrapper.classList.remove("natk-highlight-active"); return;
+            }
+            mirror.textContent = area.value;
+            window.hljs.highlightBlock(mirror);
+            wrapper.classList.add("natk-highlight-active"); scroll();
+        };
+        area.addEventListener("input", refresh);
+        area.addEventListener("scroll", scroll);
+        area.addEventListener("compositionstart", () => { composing = true; refresh(); });
+        area.addEventListener("compositionend", () => { composing = false; refresh(); });
+        refresh(); return refresh;
     }
     const node = (tag, cls, text = "") => { const e = document.createElement(tag); e.className = cls; e.textContent = text; return e; };
     function attach() {
@@ -199,23 +192,37 @@
             const mode = code.dataset.natkMode || "run";
             if (!["run", "check", "runtime-diagnostic"].includes(mode)) continue;
             const panel = node("div", "natk-run-panel"); panel.dataset.natkRunnerFor = code.dataset.natkRun;
-            const area = node("textarea", "natk-edit-source"); area.hidden = true; area.spellcheck = false; area.maxLength = 65536;
+            const area = node("textarea", "natk-edit-source"); area.spellcheck = false; area.maxLength = 65536;
+            const original = code.textContent; area.value = original; area.rows = Math.max(3, Math.min(22, original.split("\n").length + 1)); area.wrap = "off";
             area.setAttribute("aria-label", "Natk のコードを編集"); area.setAttribute("autocapitalize", "off"); area.setAttribute("autocomplete", "off");
             const buttons = node("div", "natk-run-controls");
-            const run = node("button", mode === "run" ? "natk-run-button" : "natk-diagnostic-button", mode === "run" ? "▶ 実行" : "診断を確認"); run.type = "button";
+            const run = node("button", "natk-run-button", "▶ 実行"); run.type = "button";
             const stop = node("button", "natk-run-stop", "停止"); stop.type = "button"; stop.disabled = true;
-            const editButton = node("button", "natk-edit-button", "編集"); editButton.type = "button";
+            const copyButton = node("button", "natk-copy-button", "コピー"); copyButton.type = "button";
             const resetButton = node("button", "natk-reset-button", "リセット"); resetButton.type = "button"; resetButton.disabled = true;
-            const status = node("span", "natk-run-status", mode === "run" ? "ブラウザ内で実行" : "ブラウザ内で診断を確認"); status.setAttribute("role", "status");
+            const status = node("span", "natk-run-status", "ブラウザ内で実行"); status.setAttribute("role", "status");
             const result = node("div", "natk-run-result"); result.setAttribute("aria-live", "polite");
             const diagnostics = node("div", "natk-run-diagnostics");
-            buttons.append(run, stop, editButton, resetButton, status); panel.append(area, buttons, result, diagnostics); pre.after(panel);
-            const c = { panel, pre, code, mode, area, run, stop, edit: editButton, reset: resetButton, status, result, diagnostics, editing: false, original: null }; controls.push(c);
+            const wrapper = node("div", "natk-edit-wrapper");
+            const layer = node("pre", "natk-edit-layer"); layer.setAttribute("aria-hidden", "true");
+            const mirror = node("code", "language-nk"); layer.append(mirror, document.createTextNode("\u200b"));
+            wrapper.append(layer, area);
+            buttons.append(run, stop, resetButton, copyButton, status); panel.append(wrapper, buttons, result, diagnostics); pre.after(panel);
+            const refresh = liveHighlight(area, wrapper, layer, mirror);
+            // Keep the original rendered block for immutable source verification.
+            // The visible editor begins as that exact source, without a mode toggle.
+            pre.hidden = true; pre.classList.add("natk-original-hidden");
+            const c = { panel, pre, code, mode, area, run, stop, reset: resetButton, status, result, diagnostics, original, refresh }; controls.push(c);
+            state(c, "ready", "ブラウザ内で実行");
             run.addEventListener("click", () => start(c));
             stop.addEventListener("click", () => { if (active?.control === c) active.job.abort("cancelled"); });
-            editButton.addEventListener("click", () => edit(c));
+            copyButton.addEventListener("click", async () => {
+                try { await navigator.clipboard.writeText(area.value); copyButton.textContent = "コピー済み"; }
+                catch { copyButton.textContent = "コピーできませんでした"; }
+                setTimeout(() => { copyButton.textContent = "コピー"; }, 1500);
+            });
             resetButton.addEventListener("click", () => reset(c));
-            area.addEventListener("input", () => { cancelLocal(c); clear(c); state(c, "edited", "編集済み（未実行）"); });
+            area.addEventListener("input", () => { cancelLocal(c); clear(c); state(c, "edited", "編集済み（未実行）"); syncButtons(); });
         }
     }
     if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", attach, { once: true }); else attach();

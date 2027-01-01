@@ -1,4 +1,4 @@
-.natk-run-panel { margin: -.5rem 0 1.25rem; border: 1px solid var(--table-border-color, currentColor); border-radius: .4rem; padding: .55rem .7rem; }
+.natk-run-panel { margin: 1rem 0 1.25rem; border: 1px solid var(--table-border-color, currentColor); border-radius: .4rem; padding: .55rem .7rem; }
 .natk-run-controls { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem .65rem; }
 .natk-run-controls button { font: inherit; color: var(--fg); background: var(--bg); border: 1px solid currentColor; border-radius: .35rem; padding: .3rem .65rem; cursor: pointer; }
 .natk-run-controls button:disabled { opacity: .5; cursor: default; }
@@ -8,6 +8,26 @@
 .natk-run-result { font-weight: 600; }
 .natk-run-status, .natk-run-unavailable { color: var(--fg); opacity: .8; font-size: .85em; }
 .natk-run-unavailable { margin: -.35rem 0 1.15rem; }
-.natk-original-hidden, .natk-edit-source[hidden] { display: none !important; }
-.natk-edit-source { display: block; width: 100%; max-width: 100%; min-height: 8rem; box-sizing: border-box; padding: .6rem; margin: 0 0 .6rem; resize: vertical; background: var(--bg); color: var(--fg); border: 1px solid currentColor; font: .95em/1.45 var(--mono-font); tab-size: 4; }
+/* A directly editable native textarea, with a decorative scroll-synced
+   mirror using the same Natk lexical grammar and active mdBook theme. */
+.natk-original-hidden { display: none !important; }
+.natk-edit-wrapper { position: relative; min-width: 0; margin: 0 0 .6rem; background: var(--bg); }
+.natk-edit-wrapper .natk-edit-source, .natk-edit-wrapper .natk-edit-layer {
+    box-sizing: border-box; width: 100%; max-width: 100%; margin: 0;
+    padding: .6rem; border: 1px solid transparent; font: .95em/1.45 var(--mono-font);
+    font-variant-ligatures: none; letter-spacing: normal; tab-size: 4;
+    white-space: pre; overflow: auto; text-align: left;
+}
+.natk-edit-wrapper .natk-edit-source { display: block; position: relative; z-index: 1; min-height: 5rem; resize: vertical; background: var(--bg); color: var(--fg); border-color: var(--table-border-color, currentColor); border-radius: .25rem; }
+.natk-edit-wrapper .natk-edit-layer { position: absolute; inset: 0; pointer-events: none; user-select: none; visibility: hidden; color: var(--fg); }
+.natk-edit-wrapper .natk-edit-layer code { display: inline; padding: 0; margin: 0; background: transparent; font: inherit; white-space: inherit; tab-size: inherit; }
+.natk-edit-wrapper .natk-edit-layer code span { font-weight: normal; font-style: normal; }
+.natk-highlight-active .natk-edit-layer { visibility: visible; }
+.natk-highlight-active .natk-edit-source { background: transparent; color: transparent; caret-color: var(--fg); }
+.natk-highlight-active .natk-edit-source::selection { color: transparent; background: color-mix(in srgb, var(--links) 30%, transparent); }
 .natk-edit-source:focus-visible { outline: 2px solid var(--links); outline-offset: 2px; }
+@media (forced-colors: active) {
+    .natk-highlight-active .natk-edit-layer { visibility: hidden; }
+    .natk-highlight-active .natk-edit-source { background: Canvas; color: CanvasText; caret-color: CanvasText; }
+    .natk-highlight-active .natk-edit-source::selection { color: HighlightText; background: Highlight; }
+}
