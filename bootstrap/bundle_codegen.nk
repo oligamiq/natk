@@ -36,6 +36,7 @@ use bootstrap::resolve::request_target;
 use bootstrap::resolve::request_optimize;
 use bootstrap::resolve::lookup;
 use bootstrap::resolve::record_field as symbol_field;
+use bootstrap::resolve::record_count as symbol_count;
 use bootstrap::region_signatures::check_region_signatures;
 use bootstrap::layout::LayoutResult;
 use bootstrap::layout::collect_resolved_layouts;
@@ -1136,8 +1137,10 @@ pub fn prepare_bundle_initial(s:&Input,symbols:&mut Block,layout:&mut Block,sigs
     // typed contract, even if region checking were to miss a declaration.
     if target<4{
         let mut i:u64=0;
-        while i<record_count(&symbols){
-            if record_field(&symbols,i,0)==1&&record_field(&symbols,i,7)!=0{return initial_bad(114);}i=i+1;
+        // Resolver symbol records have ten words, not the twelve-word
+        // callable signature stride. Only verified module records qualify.
+        while i<symbol_count(&symbols){
+            if symbol_field(&symbols,i,0)==1&&symbol_field(&symbols,i,7)!=0{return initial_bad(114);}i=i+1;
         }
     }
     let l:LayoutResult=collect_resolved_layouts(&s,&symbols,&mut layout);

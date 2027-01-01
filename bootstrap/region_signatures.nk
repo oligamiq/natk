@@ -361,7 +361,7 @@ fn witness_initializer(s:&Input,t:&Block,b:&Block,h:Header,n:ExprNode,local_a:u6
     }
     return fields==n.arity&&roots==1;
 }
-fn owner_witness(s:&Input,t:&Block,b:&Block,h:Header,owner:u64)->bool{
+fn owner_parameters(s:&Input,b:&Block,h:Header)->bool{
     if h.body==0{return false;}
     let mut p:u64=h.params;
     while p<h.params_end{
@@ -370,7 +370,11 @@ fn owner_witness(s:&Input,t:&Block,b:&Block,h:Header,owner:u64)->bool{
             let mut q:u64=h.params;while q<p{if at(&b,q+4)==formal_tag()&&same(&s,at(&b,q),at(&b,q+1),at(&b,p),at(&b,p+1)){return false;}q=q+5;}
         }p=p+5;
     }
-    let end:u64=record_field(&t,owner,5);p=token_span(next(&s,h.body)).end;
+    return true;
+}
+fn owner_witness(s:&Input,t:&Block,b:&Block,h:Header,owner:u64)->bool{
+    if !owner_parameters(&s,&b,h){return false;}
+    let end:u64=record_field(&t,owner,5);let mut p:u64=token_span(next(&s,h.body)).end;
     let mut local_a:u64=0;let mut local_z:u64=0;let mut local_type:u64=0;
     match statement(&s,p,end,true){
         Parsed::Ok(n)=>{
@@ -395,11 +399,114 @@ fn owner_witness(s:&Input,t:&Block,b:&Block,h:Header,owner:u64)->bool{
     }
 }
 
+// Package slots are linear, separate from ordinary region aliases. Brand
+// ordinals are local to one acyclic checked invocation, not runtime IDs.
+#[copy]
+struct OwnerFact{nominal:u64,brand:u64}
+fn no_owner()->OwnerFact{return OwnerFact{nominal:0,brand:0};}
+fn owner_slot_tag()->u64{return missing()-3;}
+fn owner_active_tag()->u64{return missing()-4;}
+fn owner_slot(s:&Input,b:&Block,base:u64,a:u64,z:u64)->u64{
+    let mut p:u64=base;while p<length(&b){
+        if at(&b,p+4)==owner_slot_tag()&&same(&s,a,z,at(&b,p),at(&b,p+1)){return p;}p=p+5;
+    }return missing();
+}
+fn active_owner(b:&Block,owner:u64)->bool{
+    let mut p:u64=0;while p<length(&b){if at(&b,p+4)==owner_active_tag()&&at(&b,p)==owner{return true;}p=p+5;}return false;
+}
+fn prove_owner(s:&Input,t:&Block,b:&mut Block,h:Header,owner:u64,depth:u64)->bool{
+    if depth>32||h.body==0||active_owner(&b,owner){return false;}
+    let base:u64=length(&b);
+    if !row(&mut b,owner,0,0,0,owner_active_tag()){return false;}
+    let valid:bool=owner_witness(&s,&t,&b,h,owner)||repack_witness(&s,&t,&mut b,h,owner,depth);
+    if !trim(&mut b,base){return false;}return valid;
+}
+fn package_call_proof(s:&Input,t:&Block,b:&mut Block,h:Header,n:ExprNode,target:u64,depth:u64)->OwnerFact{
+    let c:Header=header(&s,&t,&mut b,target);
+    if c.code!=122||c.body==0||c.count!=n.arity||!owner_parameters(&s,&b,c){return no_owner();}
+    let mut formal:u64=c.params;let mut actual:u64=n.right_start;
+    while formal<c.params_end{
+        if at(&b,formal+4)==formal_tag(){
+            let root:u64=at(&b,formal+2);let key:u64=at(&b,root+1);
+            match expression(&s,actual,1,n.right_end){
+                Parse::Ok(arg)=>{
+                    if owner_scalar(&s,&b,h,arg)!=key{return no_owner();}
+                    actual=token_span(next(&s,arg.end)).end;
+                },Parse::Err(e)=>{return no_owner();},
+            }
+        }formal=formal+5;
+    }
+    let nominal:u64=at(&b,c.result_node+1);
+    if !prove_owner(&s,&t,&mut b,c,target,depth+1){return no_owner();}
+    // One successful fresh producer per bounded wrapper invocation.
+    return OwnerFact{nominal:nominal,brand:1};
+}
+fn package_take(s:&Input,t:&Block,b:&mut Block,h:Header,n:ExprNode,base:u64,minted:u64,depth:u64)->OwnerFact{
+    if n.kind==3{
+        let slot:u64=owner_slot(&s,&b,base,n.start,n.end);
+        if slot==missing(){return no_owner();}
+        let brand:u64=at(&b,slot+3);let nominal:u64=at(&b,slot+2);
+        if brand==0||!change(&mut b,slot+3,0){return no_owner();}
+        return OwnerFact{nominal:nominal,brand:brand};
+    }
+    // No destruction/settlement in this slice, so a second root cannot
+    // be abandoned in a wrapper returning one package.
+    if n.kind!=9||minted!=0{return no_owner();}
+    match expression(&s,n.left_start,1,n.left_end){
+        Parse::Ok(c)=>{
+            if c.kind!=3||owner_param(&s,&b,h,c.start,c.end)||owner_slot(&s,&b,base,c.start,c.end)!=missing(){return no_owner();}
+            let target:u64=lookup(&s,&t,h.scope,c.start,c.end);
+            if target>=record_count(&t)||record_field(&t,target,0)!=2||record_field(&t,target,6)!=60||(record_field(&t,target,7)&64)==0{return no_owner();}
+            let saved:u64=length(&b);
+            let fact:OwnerFact=package_call_proof(&s,&t,&mut b,h,n,target,depth);
+            if !trim(&mut b,saved){return no_owner();}return fact;
+        },Parse::Err(e)=>{return no_owner();},
+    }
+}
+fn repack_witness(s:&Input,t:&Block,b:&mut Block,h:Header,owner:u64,depth:u64)->bool{
+    if !owner_parameters(&s,&b,h){return false;}
+    let base:u64=length(&b);let end:u64=record_field(&t,owner,5);
+    let mut p:u64=token_span(next(&s,h.body)).end;
+    let mut minted:u64=0;let mut count:u64=0;
+    while p<end{
+        count=count+1;if count>64{return false;}
+        match statement(&s,p,end,true){
+            Parsed::Ok(n)=>{
+                if n.kind==31{
+                    let sep:Token=next(&s,n.name_end);
+                    if n.aux!=0||symbol(&s,sep)!=61||owner_param(&s,&b,h,n.name_start,n.name_end)||owner_slot(&s,&b,base,n.name_start,n.name_end)!=missing(){return false;}
+                    match expression(&s,n.body_start,1,n.body_end){
+                        Parse::Ok(v)=>{
+                            if v.end!=n.body_end{return false;}
+                            let fact:OwnerFact=package_take(&s,&t,&mut b,h,v,base,minted,depth);
+                            if fact.brand==0{return false;}
+                            minted=fact.brand;
+                            if !row(&mut b,n.name_start,n.name_end,fact.nominal,fact.brand,owner_slot_tag()){return false;}
+                        },Parse::Err(e)=>{return false;},
+                    }
+                }else{
+                    let close:Token=next(&s,n.end);
+                    if !((n.kind==34&&n.aux==1)||n.kind==45)||symbol(&s,close)!=125||token_span(close).end!=end{return false;}
+                    match expression(&s,n.body_start,1,n.body_end){
+                        Parse::Ok(v)=>{
+                            if v.end!=n.body_end{return false;}
+                            let fact:OwnerFact=package_take(&s,&t,&mut b,h,v,base,minted,depth);
+                            if fact.brand!=1||fact.nominal!=at(&b,h.result_node+1){return false;}
+                            let mut q:u64=base;while q<length(&b){
+                                if at(&b,q+4)==owner_slot_tag()&&at(&b,q+3)!=0{return false;}q=q+5;
+                            }
+                            return true;
+                        },Parse::Err(e)=>{return false;},
+                    }
+                }
+                p=n.end;
+            },Parsed::Err(e)=>{return false;},
+        }
+    }return false;
+}
 fn check(s:&Input,t:&Block,b:&mut Block,owner:u64)->Resolution{
     let base:u64=length(&b);let h:Header=header(&s,&t,&mut b,owner);
-    if h.code!=0{
-        if h.code!=122||!owner_witness(&s,&t,&b,h,owner){return bad(h.code,h.start,h.end);}
-    }
+    if h.code!=0&&h.code!=122{return bad(h.code,h.start,h.end);}
     if !trim(&mut b,base){return bad(129,h.start,h.end);}return ok(0);
 }
 fn mapping(b:&Block,base:u64,formal:u64)->u64{
@@ -532,7 +639,7 @@ fn body_block(s:&Input,t:&Block,b:&mut Block,h:Header,a:u64,z:u64,depth:u64,tail
 fn check_body(s:&Input,t:&Block,b:&mut Block,owner:u64)->Resolution{
     let base:u64=length(&b);let h:Header=header(&s,&t,&mut b,owner);
     if h.code!=0{
-        if h.code!=122||!owner_witness(&s,&t,&b,h,owner){return bad(h.code,h.start,h.end);}
+        if h.code!=122||!prove_owner(&s,&t,&mut b,h,owner,0){return bad(h.code,h.start,h.end);}
         if !trim(&mut b,base){return bad(129,h.start,h.end);}return ok(0);
     }
     let mut p:u64=h.params;

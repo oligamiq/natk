@@ -184,9 +184,50 @@ cases.push(
  ['imported-only owner admission denied','use maker::make;',114,'alloc::typed',producerModules],
  ['imported owner with explicit root region context',"use maker::Arena;use maker::make;fn keep<'a>(x:Arena<'a>)->Arena<'a>{return x;}",119,'keep',producerModules],
 );
+const repackType="struct Arena<'a>{raw:Memory}";
+const maker="fn make(budget:u64)->exists<'a> Arena<'a>{return Arena{raw:open(budget)};}";
+const forward="fn forward(budget:u64)->exists<'b> Arena<'b>{let arena=make(budget);let moved=arena;return moved;}";
+cases.push(['existential repack owner moves',ownerImports+repackType+maker+forward,119,'Arena',typedModules]);
+for(const body of ["return make(budget);","make(budget)","let a=make(budget);return a;","let a=make(budget);let b=a;let c=b;c","let a=make(budget);let b=a;return b;"]){
+ const w="fn forward(budget:u64)->exists<'r> Arena<'r>{"+body+"}";
+ cases.push(['repack '+body,ownerImports+repackType+maker+w,119,'Arena',typedModules]);
+ cases.push(['forward declaration repack '+body,ownerImports+repackType+w+maker,119,'Arena',typedModules]);
+}
+for(const body of [
+ "let a=make(budget);let b=a;return a;","let a=make(budget);let b=make(budget);return b;","let a=make(budget);return make(budget);","let a=make(budget);return 0;",
+ "let a=make(budget);let a=a;return a;","let budget=make(budget);return budget;","let mut a=make(budget);return a;",
+ "let a=make(budget);if true{return a;}return a;","let a=make(budget);while true{return a;}return a;",
+ "return make(true);","return make();","return make(budget,budget);","let make=make(budget);return make(budget);","return forward(budget);"
+]){
+ cases.push(['repack reject '+body,ownerImports+repackType+maker+"fn forward(budget:u64)->exists<'r> Arena<'r>{"+body+"}",122,"exists<'r>",typedModules]);
+}
+cases.push(
+ ['repack mutual cycle',ownerImports+repackType+"fn first()->exists<'r> Arena<'r>{return second();}fn second()->exists<'r> Arena<'r>{return first();}",122,"exists<'r>",typedModules],
+ ['repack wrong nominal',ownerImports+repackType+maker+"struct Other<'a>{raw:Memory}fn wrong()->exists<'r> Other<'r>{return make(1);}",122,"exists<'r>",typedModules],
+ ['repack fake producer',ownerImports+repackType+"fn fake(budget:u64)->exists<'r> Arena<'r>{return Arena{raw:budget};}fn forward()->exists<'r> Arena<'r>{return fake(1);}",122,"exists<'r>",typedModules],
+ ['repack scalar shadow',ownerImports+repackType+maker+"fn forward(make:u64)->exists<'r> Arena<'r>{return make(1);}",122,"exists<'r>",typedModules],
+);
+const linkedMaker=ownerImports+"pub struct Arena<'a>{raw:Memory}pub fn make(budget:u64)->exists<'a> Arena<'a>{return Arena{raw:open(budget)};}";
+const linkedEntries=[...typedModules,['left',linkedMaker],['right',linkedMaker]];
+const linkedImports="use left::Arena as A;use left::make as create;use right::make as other;";
+cases.push(
+ ['linked owner repack',linkedImports+"fn forward()->exists<'r> A<'r>{let a=create(1);let b=a;return b;}",119,'forward',linkedEntries],
+ ['linked owner wrong nominal repack',linkedImports+"fn forward()->exists<'r> A<'r>{return other(1);}",122,"exists<'r>",linkedEntries],
+);
+const baseMaker="fn make()->exists<'a> Arena<'a>{return Arena{raw:open(1)};}";
+for(const depth of [32,33]){
+ let src=ownerImports+repackType;
+ for(let i=0;i<depth;i++)src+="fn f"+i+"()->exists<'r> Arena<'r>{return "+(i+1==depth?'make':'f'+(i+1))+"();}";
+ src+=baseMaker;
+ cases.push(['repack bounded depth '+depth,src,depth==32?119:122,depth==32?'Arena':"exists<'r>",typedModules]);
+}
+for(const count of [63,64]){
+ let body="let a0=make();";for(let i=1;i<count;i++)body+="let a"+i+"=a"+(i-1)+";";body+="return a"+(count-1)+";";
+ cases.push(['repack bounded statement '+count,ownerImports+repackType+baseMaker+"fn forward()->exists<'r> Arena<'r>{"+body+"}",count==63?119:122,count==63?'Arena':"exists<'r>",typedModules]);
+}
 const main='fn main()->u64{return 42;}';
-function run(marker,src,modules=[]){
- const bundle=Buffer.concat([frame(marker,src+main),...modules.map(([n,s])=>frame(n,s))]);
+function run(marker,src,modules=[],addMain=true){
+ const bundle=Buffer.concat([frame(marker,addMain?src+main:src),...modules.map(([n,s])=>frame(n,s))]);
  const host=createBacking(Uint8Array.from(bundle));
  const instance=new WebAssembly.Instance(compiler,host.imports);
  const packed=BigInt.asUintN(64,instance.exports._start()),result=host.finish();
@@ -200,6 +241,22 @@ for(const marker of ['@core-debug','@core-release']){
   assert.equal(result.span,span,name+marker+' source range');
   assert(!result.wasm,name+' cannot publish');
   console.log(name,marker,'status='+code,'span='+JSON.stringify(result.span),'published=0');
+ }
+ // Resolver symbol rows and callable signature rows have different widths.
+ // Exact ordinary method forms, ordinary nominal and imported module must
+ // not be misread as a private typed contract by the pre-layout guard.
+ for(const [label,source,modules] of [
+   ['method-dot',await fs.readFile(new URL('../book/examples/method-dot.nk',import.meta.url),'utf8'),[]],
+   ['method-explicit',await fs.readFile(new URL('../book/examples/method-explicit.nk',import.meta.url),'utf8'),[]],
+   ['ordinary nominal','struct Counter{value:u64}fn add(x:Counter,n:u64)->Counter{return Counter{value:x.value+n};}fn main()->u64{return add(Counter{value:40},2).value;}',[]],
+   ['ordinary module','use model::answer;fn main()->u64{return answer();}',[['model','pub fn answer()->u64{return 42;}']]],
+ ]){
+  const actual=run(marker,source,modules,false);
+  assert.equal(actual.code,0,label+marker);
+  assert(actual.wasm&&WebAssembly.validate(actual.wasm),label+' physical ordinary output');
+  const guest=createBacking(new Uint8Array());
+  assert.equal(new WebAssembly.Instance(new WebAssembly.Module(actual.wasm),guest.imports).exports._start(),42n);
+  guest.finish();console.log('ordinary-symbol-row '+label+' '+marker+'=42');
  }
  const ordinary=run(marker,'');
  assert.equal(ordinary.code,0);

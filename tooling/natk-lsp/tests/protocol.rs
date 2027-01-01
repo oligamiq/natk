@@ -458,3 +458,25 @@ fn existential_open_witness_editor_coverage_is_source_only() {
     let _=c.wait(|v|v["id"]==9);
     c.send(json!({"jsonrpc":"2.0","method":"exit"}));
 }
+
+#[test]
+fn existential_repack_editor_proves_move_but_not_artifact() {
+    let mut c=Client::start();
+    c.send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{},"processId":null}}));
+    let _=c.wait(|v|v["id"]==1);
+    c.send(json!({"jsonrpc":"2.0","method":"initialized","params":{}}));
+    let uri="file:///tmp/existential-repack.nk";
+    let source="use alloc::typed::Memory;use alloc::typed::open;struct Arena<'a>{raw:Memory}fn make()->exists<'a> Arena<'a>{return Arena{raw:open(1)};}fn forward()->exists<'r> Arena<'r>{let a=make();let b=a;return b;}";
+    c.send(json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"languageId":"natk","version":1,"text":source}}}));
+    let diag=c.wait(|v|v["method"]=="textDocument/publishDiagnostics");
+    assert_eq!(diag["params"]["diagnostics"],json!([]),"{diag}");
+    c.send(json!({"jsonrpc":"2.0","id":2,"method":"natk/analysisStatus","params":{"textDocument":{"uri":uri}}}));
+    let status=c.wait(|v|v["id"]==2);
+    assert_eq!(status["result"]["coverage"],"RegionSignatureOnly");
+    assert_eq!(status["result"]["artifactProof"],"NotRun");
+    c.send(json!({"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":uri,"version":2},"contentChanges":[{"text":source.replace("return b;","return a;")}]}}));
+    let diag=c.wait(|v|v["method"]=="textDocument/publishDiagnostics");
+    assert!(diag["params"]["diagnostics"].as_array().unwrap().iter().any(|d|d["message"].as_str().unwrap().contains("existential result owner construction or packing")),"{diag}");
+    c.send(json!({"jsonrpc":"2.0","id":9,"method":"shutdown"}));let _=c.wait(|v|v["id"]==9);
+    c.send(json!({"jsonrpc":"2.0","method":"exit"}));
+}

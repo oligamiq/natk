@@ -610,3 +610,103 @@ fn imported_only_existential_owner_requires_root_region_context() {
     // still checked and the entire result must not physically publish.
     check_relation("use maker::Arena;use maker::make;fn keep<'a>(x:Arena<'a>)->Arena<'a>{return x;}",&entries,None);
 }
+
+#[test]
+fn existential_owner_repack_uses_existing_let_and_moves() {
+    let entries=[natk_core::SourceModule{path:"alloc::typed",source:include_str!("../../library/alloc/typed.nk")}];
+    let source="use alloc::typed::Memory;use alloc::typed::open;struct Arena<'a>{raw:Memory}fn make(budget:u64)->exists<'a> Arena<'a>{return Arena{raw:open(budget)};}fn forward(budget:u64)->exists<'b> Arena<'b>{let arena=make(budget);let moved=arena;return moved;}";
+    check_relation(source,&entries,None);
+}
+
+#[test]
+fn existential_repack_rejects_unproved_producers_and_moves() {
+    let entries=[natk_core::SourceModule{path:"alloc::typed",source:include_str!("../../library/alloc/typed.nk")}];
+    let prefix="use alloc::typed::Memory;use alloc::typed::open;struct Arena<'a>{raw:Memory}";
+    let maker="fn make(budget:u64)->exists<'a> Arena<'a>{return Arena{raw:open(budget)};}";
+    for body in [
+        "return make(budget);","make(budget)",
+        "let a=make(budget);return a;","let a=make(budget);let b=a;let c=b;c",
+        "let a=make(budget);let b=a;return b;",
+    ]{
+        let wrapper=format!("fn forward(budget:u64)->exists<'r> Arena<'r>{{{body}}}");
+        check_relation(&format!("{prefix}{maker}{wrapper}"),&entries,None);
+        check_relation(&format!("{prefix}{wrapper}{maker}"),&entries,None);
+    }
+    for body in [
+        "let a=make(budget);let b=a;return a;",
+        "let a=make(budget);let b=make(budget);return b;",
+        "let a=make(budget);return make(budget);",
+        "let a=make(budget);return 0;",
+        "let a=make(budget);let a=a;return a;",
+        "let budget=make(budget);return budget;",
+        "let mut a=make(budget);return a;",
+        "let a=make(budget);if true{return a;}return a;",
+        "let a=make(budget);while true{return a;}return a;",
+        "return make(true);","return make();","return make(budget,budget);",
+        "let make=make(budget);return make(budget);",
+        "return forward(budget);",
+    ]{
+        check_relation(&format!("{prefix}{maker}fn forward(budget:u64)->exists<'r> Arena<'r>{{{body}}}"),&entries,Some(("existential result owner construction or packing",122)));
+    }
+    check_relation(&format!("{prefix}fn first()->exists<'r> Arena<'r>{{return second();}}fn second()->exists<'r> Arena<'r>{{return first();}}"),&entries,Some(("existential result owner construction or packing",122)));
+    check_relation(&format!("{prefix}{maker}struct Other<'a>{{raw:Memory}}fn wrong()->exists<'r> Other<'r>{{return make(1);}}"),&entries,Some(("existential result owner construction or packing",122)));
+    check_relation(&format!("{prefix}fn fake(budget:u64)->exists<'r> Arena<'r>{{return Arena{{raw:budget}};}}fn forward()->exists<'r> Arena<'r>{{return fake(1);}}"),&entries,Some(("existential result owner construction or packing",122)));
+    // A scalar parameter with the same spelling as a producer is not a call.
+    check_relation(&format!("{prefix}{maker}fn forward(make:u64)->exists<'r> Arena<'r>{{return make(1);}}"),&entries,Some(("existential result owner construction or packing",122)));
+}
+
+#[test]
+fn existential_repack_preserves_linked_nominal_identity() {
+    let typed=natk_core::SourceModule{path:"alloc::typed",source:include_str!("../../library/alloc/typed.nk")};
+    let producer="use alloc::typed::Memory;use alloc::typed::open;pub struct Arena<'a>{raw:Memory}pub fn make(budget:u64)->exists<'a> Arena<'a>{return Arena{raw:open(budget)};}";
+    let entries=[typed,natk_core::SourceModule{path:"left",source:producer},natk_core::SourceModule{path:"right",source:producer}];
+    let imports="use left::Arena as A;use left::make as create;use right::make as other;";
+    check_relation(&format!("{imports}fn forward()->exists<'r> A<'r>{{let a=create(1);let b=a;return b;}}"),&entries,None);
+    check_relation(&format!("{imports}fn forward()->exists<'r> A<'r>{{return other(1);}}"),&entries,Some(("existential result owner construction or packing",122)));
+}
+
+#[test]
+fn existential_repack_has_bounded_acyclic_depth_and_statement_count() {
+    let entries=[natk_core::SourceModule{path:"alloc::typed",source:include_str!("../../library/alloc/typed.nk")}];
+    let prefix="use alloc::typed::Memory;use alloc::typed::open;struct Arena<'a>{raw:Memory}";
+    let maker="fn make()->exists<'a> Arena<'a>{return Arena{raw:open(1)};}";
+    for depth in [32,33]{
+        let mut source=prefix.to_string();
+        for i in 0..depth {
+            let target=if i+1==depth{"make".into()}else{format!("f{}",i+1)};
+            source.push_str(&format!("fn f{i}()->exists<'r> Arena<'r>{{return {target}();}}"));
+        }
+        source.push_str(maker);
+        check_relation(&source,&entries,if depth==32{None}else{Some(("existential result owner construction or packing",122))});
+    }
+    for count in [63,64]{
+        let mut body="let a0=make();".to_string();
+        for i in 1..count{body.push_str(&format!("let a{i}=a{};",i-1));}
+        body.push_str(&format!("return a{};",count-1));
+        check_relation(&format!("{prefix}{maker}fn forward()->exists<'r> Arena<'r>{{{body}}}"),&entries,if count==63{None}else{Some(("existential result owner construction or packing",122))});
+    }
+}
+
+#[test]
+fn native_typed_admission_guard_uses_symbol_rows_not_signature_rows() {
+    for source in [
+        include_str!("../../book/examples/method-dot.nk"),
+        include_str!("../../book/examples/method-explicit.nk"),
+        "struct Counter{value:u64}fn add(x:Counter,n:u64)->Counter{return Counter{value:x.value+n};}fn main()->u64{return add(Counter{value:40},2).value;}",
+    ] {
+        for marker in ["@core-debug","@core-release"] {
+            let (status,out)=native::run_with_modules_profile(source,&[],marker);
+            assert_eq!(status,natk_core::Value::U64(0),"{source} {marker}");
+            let art=natk_core::load_bootstrap_artifact(out.expect("ordinary method/nominal output")).unwrap();
+            natk_core::verify_memoryless(art.wasm()).unwrap();
+            assert_eq!(natk_core::execute(&art,100_000).unwrap(),natk_core::Value::U64(42));
+        }
+    }
+    let entries=[natk_core::SourceModule{path:"model",source:"pub fn answer()->u64{return 42;}"}];
+    for marker in ["@core-debug","@core-release"] {
+        let (status,out)=native::run_with_modules_profile("use model::answer;fn main()->u64{return answer();}",&entries,marker);
+        assert_eq!(status,natk_core::Value::U64(0));
+        let artifact=natk_core::load_bootstrap_artifact(out.unwrap()).unwrap();
+        assert_eq!(natk_core::execute(&artifact,100_000).unwrap(),natk_core::Value::U64(42));
+    }
+}

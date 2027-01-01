@@ -340,6 +340,92 @@ fn owner_witness(f: &Function<'_>, module: &Module<'_>) -> bool {
     roots==1
 }
 
+// A package owner is not an ordinary immutable region alias. Its brand
+// is local to this acyclic invocation; it is never a runtime identifier.
+#[derive(Clone, Copy)]
+struct OwnerFact<'src> { nominal: &'src str, brand: u64 }
+
+fn single_package<'src>(f: &Function<'src>) -> Option<&'src str> {
+    let hidden=f.result_existential.as_ref()?;
+    if hidden.value.regions.len()!=1||!f.type_parameters.is_empty()||!f.region_parameters.is_empty(){return None;}
+    let Type::RegionApplied{name,region}=&f.result.as_ref()?.value else{return None};
+    (region.value==hidden.value.regions[0].value).then_some(name.value)
+}
+
+fn prove_owner<'src>(
+    f: &Function<'src>, module: &Module<'src>,
+    packages: &HashMap<&'src str,&Function<'src>>,
+    active: &mut HashSet<&'src str>, depth: usize,
+) -> bool {
+    if depth>32||!active.insert(f.name.value){return false;}
+    let valid=owner_witness(f,module)||repack_witness(f,module,packages,active,depth);
+    active.remove(f.name.value);
+    valid
+}
+
+fn repack_witness<'src>(
+    f: &Function<'src>, module: &Module<'src>,
+    packages: &HashMap<&'src str,&Function<'src>>,
+    active: &mut HashSet<&'src str>, depth: usize,
+) -> bool {
+    let Some(nominal)=single_package(f) else{return false};
+    let mut params=HashMap::new();
+    for p in &f.parameters {
+        let Type::Named(ty @ ("u64"|"bool"|"str16"))=p.value.ty.value else{return false};
+        if params.insert(p.value.name.value,ty).is_some(){return false;}
+    }
+    let scalar=|value:&Spanned<Expr<'src>>,ty:&str|match &value.value{
+        Expr::Name(n)=>params.get(n)==Some(&ty),
+        Expr::Number(raw)=>ty=="u64"&&crate::compiler::literal_u64(raw,value.span).is_ok(),
+        Expr::Bool(_)=>ty=="bool",
+        _=>false,
+    };
+    let mut slots:HashMap<&'src str,Option<OwnerFact<'src>>>=HashMap::new();
+    let mut minted=0u64;
+    let mut take=|e:&Spanned<Expr<'src>>,slots:&mut HashMap<&'src str,Option<OwnerFact<'src>>>,minted:&mut u64|->Option<OwnerFact<'src>>{
+        match &e.value {
+            // Taking a name invalidates that exact old slot.
+            Expr::Name(n)=>slots.get_mut(n)?.take(),
+            Expr::Call{callee,arguments}=>{
+                let Expr::Name(n)=callee.value else{return None};
+                // This slice has no owner destruction: a second given
+                // package cannot be settled by the single result.
+                if *minted!=0||params.contains_key(n)||slots.contains_key(n){return None;}
+                let callee=packages.get(n)?;
+                let nominal=single_package(callee)?;
+                if arguments.len()!=callee.parameters.len(){return None;}
+                for (argument,p) in arguments.iter().zip(&callee.parameters) {
+                    let Type::Named(ty @ ("u64"|"bool"|"str16"))=p.value.ty.value else{return None};
+                    if !scalar(argument,ty){return None;}
+                }
+                if !prove_owner(callee,module,packages,active,depth+1){return None;}
+                *minted+=1;
+                Some(OwnerFact{nominal,brand:*minted})
+            }
+            _=>None,
+        }
+    };
+    let statements=&f.body.value.statements;
+    if statements.len()+usize::from(f.body.value.tail.is_some())>64{return false;}
+    let mut returned=None;
+    for (i,stmt) in statements.iter().enumerate() {
+        match &stmt.value{
+            Statement::Let{mutable:false,name,ty:None,value}=>{
+                if params.contains_key(name.value)||slots.contains_key(name.value){return false;}
+                let Some(fact)=take(value,&mut slots,&mut minted) else{return false};
+                slots.insert(name.value,Some(fact));
+            }
+            Statement::Return(Some(e)) if i+1==statements.len()&&f.body.value.tail.is_none()=>{
+                returned=take(e,&mut slots,&mut minted);
+            }
+            _=>return false,
+        }
+    }
+    if let Some(e)=&f.body.value.tail{returned=take(e,&mut slots,&mut minted);}
+    let Some(fact)=returned else{return false};
+    minted==1&&fact.brand==minted&&fact.nominal==nominal&&slots.values().all(Option::is_none)
+}
+
 // Signature collection completes before body checking so calls use resolved
 // declaration identity, including forward references. No runtime ID exists here.
 fn declaring_module(
@@ -472,6 +558,7 @@ pub(crate) fn check(module: &Module<'_>, registry: &[SourceModule<'_>]) -> Check
         _ => None,
     }).collect::<HashMap<_,_>>();
     let mut signatures = HashMap::new();
+    let mut packages = HashMap::new();
     let mut first = None;
     let mut names = HashSet::new();
     for item in &module.items {
@@ -504,12 +591,9 @@ pub(crate) fn check(module: &Module<'_>, registry: &[SourceModule<'_>]) -> Check
                     region_signature(f, &types, &nominal_regions, &ordinary_generics)
                 })()
                 .map_err(|e| declaring_module(e, f.source_module, registry))?;
-                if let Some(hidden)=&f.result_existential {
-                    if !owner_witness(f,module) {
-                        return fail(hidden.span,"existential result owner construction or packing not established")
-                            .map_err(|e|declaring_module(e,f.source_module,registry));
-                    }
-                    // Opening the package is a separate future operation.
+                if f.result_existential.is_some() {
+                    // Only the separate owner proof may open/repack these.
+                    packages.insert(f.name.value,f);
                 } else {
                     signatures.insert(f.name.value, (signature, !f.type_parameters.is_empty()));
                 }
@@ -535,6 +619,13 @@ pub(crate) fn check(module: &Module<'_>, registry: &[SourceModule<'_>]) -> Check
         let Item::Function(f) = &item.value else {
             continue;
         };
+        if let Some(hidden)=&f.result_existential {
+            if !prove_owner(f,module,&packages,&mut HashSet::new(),0) {
+                return fail(hidden.span,"existential result owner construction or packing not established")
+                    .map_err(|e|declaring_module(e,f.source_module,registry));
+            }
+            continue;
+        }
         let Some((signature, _)) = signatures.get(f.name.value) else {
             continue;
         };
