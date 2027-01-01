@@ -84,6 +84,19 @@ natk run book/examples/trait-bounded.nk
 {{#include ../examples/trait-bound-missing.nk}}
 ```
 
-本章では通常関数の型引数ごとに一つの明示境界を指定する。任意の複合境界、ジェネリック型定義の境界やトレイトオブジェクトなどはここで扱わない。`where` 節は Rust 実装側で対応が進んでいるが、この版の Native ブラウザ実行例ではまだ使用しない。
+### where 節で境界を書く
+
+同じ境界は、関数の型引数一覧から分離して戻り値の型の後に `where` 節として記述できる。次は先ほどの `read<T: Value>` と同じ契約を表す。
+
+```nk
+{{#include ../examples/trait-where.nk}}
+```
+
+```sh
+natk run book/examples/trait-where.nk
+# 42
+```
+
+現在は通常の同期関数の型引数ごとに一つの明示境界を指定できる。異なる型引数の境界は `where T: Value, U: Other` のようにコンマで列挙する（末尾のコンマは付けない）。同じ型引数への重複指定や未宣言の型引数は拒否される。任意の複合境界、ジェネリック型定義や関連関数への境界、トレイトオブジェクトなどはここで扱わない。
 
 **演習 5：** `span.end` を13に更新したときの結果、`checked(false)` の場合の結果を予想して試そう。
