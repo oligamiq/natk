@@ -4736,3 +4736,100 @@ fn actual_native_member_owner_product_constructor_distinct_fresh_managers(){
         }
     }
 }
+
+const MEMBER_GENERIC_OWNER_PRODUCT_SOURCE:&str=include_str!("../tests/fixtures/native-member-generic-owner-product.nk");
+#[test]
+fn actual_rust_member_generic_owner_product_preserves_exact_instance(){
+    use super::typed_storage_source::{compile_typed_storage_member_test,compile_typed_storage_member_test_with_modules};
+    let source=MEMBER_GENERIC_OWNER_PRODUCT_SOURCE;
+    let declaration="fn make_arena(budget:u64)->Arena<Memory>{return Arena{raw:open(budget),marker:7};}";
+    let transfer="fn pass_arena(a:Arena<Memory>)->Arena<Memory>{let b=a;return b;}";
+    let product="#[noncopy] struct Arena<M>{raw:M,marker:u64}";
+    let packed="let packed:Arena<Memory> = Arena{raw:m2,marker:9};";
+    let model=format!("use alloc::typed::Memory;use alloc::typed::open;#[noncopy] pub struct Arena<M>{{pub raw:M,pub marker:u64}}pub {declaration}");
+    let imported=source.replace(product,"use model::Arena;use model::make_arena as create;").replace(declaration,"").replace("make_arena(","create(");
+    // Distinct unused type arguments retain nominal identity even when
+    // both concrete owner products have exactly the same machine layout.
+    let phantom=source.replace("Arena<M>","Arena<M,B>").replace("Arena<Memory>","Arena<Memory,u64>");
+    for profile in [BuildProfile::Debug,BuildProfile::Release]{
+        for src in [
+            source.to_owned(),
+            phantom.clone(),
+            source.replace(declaration,"fn make_arena(budget:u64)->Arena<Memory>{let m=open(budget);return Arena{marker:7,raw:m};}"),
+            source.replace(declaration,"fn make_arena(budget:u64)->Arena<Memory>{Arena{raw:open(budget),marker:7}}"),
+            source.replace("open(budget)","open( budget )"),
+            source.replace(packed,"let packed:Arena<Memory> = Arena{marker:9,raw:m2};"),
+        ]{
+            let artifact=compile_typed_storage_member_test(&src,profile).expect("exact concrete generic product must preserve actual manager root");
+            assert_member_source_wasm(&artifact.wasm);
+        }
+        let artifact=compile_typed_storage_member_test_with_modules(&imported,profile,&[crate::SourceModule{path:"model",source:&model}]).expect("exact imported generic product");
+        assert_member_source_wasm(&artifact.wasm);
+        let refused=compile_typed_storage_member_test(&source.replace("make_arena(2)","make_arena(1)"),profile).unwrap();
+        assert_member_refusal_wasm(&refused.wasm);
+        for (label,invalid) in [
+            ("different-generic-argument",phantom.replace("a:Arena<Memory,u64>","a:Arena<Memory,bool>").replace("->Arena<Memory,u64>{let b=a;return b;}","->Arena<Memory,bool>{let b=a;return b;}")),
+            ("wrong-nominal",source.replace(transfer,"#[noncopy] struct Other<M>{raw:M,marker:u64}fn pass_arena(a:Other<Memory>)->Other<Memory>{let b=a;return b;}")),
+            ("wrong-context",source.replace(packed,"let packed:Arena<u64> = Arena{raw:m2,marker:9};")),
+            ("missing-context",source.replace(packed,"let packed=Arena{raw:m2,marker:9};")),
+            ("missing-field",source.replace("Arena{raw:open(budget),marker:7}","Arena{raw:open(budget)}")),
+            ("duplicate-owner",source.replace("Arena{raw:open(budget),marker:7}","Arena{raw:open(budget),raw:open(1),marker:7}")),
+            ("other-call",source.replace("validate_member<Counter>(returned.raw,alias)","validate_member<Counter>(spare.raw,alias)")),
+            ("unknown-call",source.replace("raw:open(budget)","raw:pass(open(budget))")),
+            ("branch",source.replace(declaration,"fn make_arena(budget:u64)->Arena<Memory>{if true{return Arena{raw:open(budget),marker:7};}return Arena{raw:open(budget),marker:7};}")),
+            ("moved",source.replace("let moved=pass_arena(arena);","let moved=pass_arena(arena);let duplicate=pass_arena(arena);")),
+            ("stale",source.replace("let(empty,p)=take_field<Counter>(residual,.sentinel);","let(m4,again)=validate_member<Counter>(m4,alias);let(empty,p)=take_field<Counter>(residual,.sentinel);")),
+        ]{
+            let errors=compile_typed_storage_member_test(&invalid,profile).err().expect("invalid generic product admitted");
+            let expected=match label {
+                "other-call"=>Some("domain origin"),
+                "unknown-call"|"branch"|"different-generic-argument"|"wrong-nominal"=>Some("known domain origin"),
+                "missing-context"=>Some("unknown product"),
+                "moved"=>Some("already moved"),
+                "stale"=>Some("stale"),
+                _=>None,
+            };
+            if let Some(expected)=expected {assert!(errors.iter().any(|e|e.message.contains(expected)),"{label}: {errors:?}");}
+            println!("{label}: {errors:?}");
+        }
+    }
+    assert!(crate::compile(source).is_err());
+    assert!(compile_typed_storage_test(source,BuildProfile::Release).is_err());
+}
+
+#[test]
+fn actual_native_member_generic_owner_product_preserves_exact_instance(){
+    let source=MEMBER_GENERIC_OWNER_PRODUCT_SOURCE;
+    let declaration="fn make_arena(budget:u64)->Arena<Memory>{return Arena{raw:open(budget),marker:7};}";
+    let product="#[noncopy] struct Arena<M>{raw:M,marker:u64}";
+    let packed="let packed:Arena<Memory> = Arena{raw:m2,marker:9};";
+    let model=format!("use alloc::typed::Memory;use alloc::typed::open;#[noncopy] pub struct Arena<M>{{pub raw:M,pub marker:u64}}pub {declaration}");
+    let imported=source.replace(product,"use model::Arena;use model::make_arena as create;").replace(declaration,"").replace("make_arena(","create(");
+    let phantom=source.replace("Arena<M>","Arena<M,B>").replace("Arena<Memory>","Arena<Memory,u64>");
+    let modules=[
+        crate::SourceModule{path:"alloc::typed",source:include_str!("../../library/alloc/typed.nk")},
+        crate::SourceModule{path:"alloc::typed::test_member",source:crate::modules::TYPED_TEST_MEMBER_SOURCE},
+    ];
+    let evidence=std::env::var("NATK_NATIVE_MEMBER_GENERIC_OWNER_PRODUCT_EVIDENCE").ok();
+    for (profile,marker) in [("release","@typed-member"),("debug","@typed-member-dbg")]{
+        for (name,src) in [
+            ("generic-owner-product",source.to_owned()),("phantom",phantom.clone()),
+            ("refusal",source.replace("make_arena(2)","make_arena(1)")),
+            ("local",source.replace(declaration,"fn make_arena(budget:u64)->Arena<Memory>{let m=open(budget);return Arena{marker:7,raw:m};}")),
+            ("tail",source.replace(declaration,"fn make_arena(budget:u64)->Arena<Memory>{Arena{raw:open(budget),marker:7}}")),
+            ("spacing",source.replace("open(budget)","open( budget )")),
+            ("imported",imported.clone()),("reordered",source.replace(packed,"let packed:Arena<Memory> = Arena{marker:9,raw:m2};")),
+        ]{
+            let bytes=if let Some(dir)=evidence.as_ref(){
+                std::fs::read(std::path::Path::new(dir).join(format!("{name}-{profile}.wasm"))).unwrap()
+            }else{
+                let mut linked=modules.to_vec();
+                if name=="imported"{linked.push(crate::SourceModule{path:"model",source:&model});}
+                let (status,out)=native_typed_publication(&src,&linked,marker);
+                assert_eq!(status,crate::Value::U64(0),"{name} {profile}");out.unwrap()
+            };
+            if name=="refusal"{assert_member_refusal_wasm(&bytes);}else{assert_member_source_wasm(&bytes);}
+            println!("Native {name} {profile}: actual private member execution, owners drained");
+        }
+    }
+}

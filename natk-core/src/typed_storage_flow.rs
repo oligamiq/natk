@@ -483,7 +483,7 @@ impl<'a, 'b> Check<'a, 'b> {
         };
         let Expr::StructLiteral{name,fields} = &result.value else {return None;};
         let body = Body::new(self.signatures,self.enums,None,f.source_module);
-        let ty = body.product(name).ok()?;
+        let ty = body.product_context(name, Some(sig.result)).ok()?;
         if ty != sig.result {return None;}
         let mut values = Vec::with_capacity(fields.len());
         let mut opened = false;
@@ -509,7 +509,7 @@ impl<'a, 'b> Check<'a, 'b> {
         let check = Check { scopes: Vec::new(), signatures:self.signatures, enums:self.enums, reservations:self.reservations,
             roles:self.roles,module:f.source_module,functions:self.functions,current:f.name.value,placed:None,inflight_region:None,
             reads:false,writes:false,calls:Vec::new() };
-        check.owner_product(name,fields,values,result.span).ok()
+        check.owner_product(name,fields,values,result.span,Some(sig.result)).ok()
     }
 
     fn call(
@@ -988,12 +988,16 @@ impl<'a, 'b> Check<'a, 'b> {
     // Only the canonical trusted Open role can produce a Domain fact.
     // Exact linked product and field resolution retain existing privacy,
     // ownership and concrete type checks rather than guessing from spelling.
-    fn owner_product(&self,name:&Spanned<&'a str>,fields:&[(Spanned<&'a str>,Spanned<Expr<'a>>)],values:Vec<Fact>,span:Span)->CResult<Fact>{
+    fn owner_product(&self,name:&Spanned<&'a str>,fields:&[(Spanned<&'a str>,Spanned<Expr<'a>>)],values:Vec<Fact>,span:Span,expected:Option<ScalarType>)->CResult<Fact>{
         let body=Body::new(self.signatures,self.enums,None,self.module);
-        let ty=body.product(name)?;
+        let ty=body.product_context(name,expected)?;
+        if expected.is_some_and(|exact| exact!=ty){return fail(name.span,"owner product requires exact contextual nominal instance");}
         let ScalarType::Product{id,..}=ty else{return fail(name.span,"owner product requires a named concrete product");};
         let def=&self.enums[id as usize];
-        if !def.noncopy||def.tuple_layout||def.generic_origin.is_some()||def.product_types.len()!=fields.len(){
+        // A generic template spelling alone cannot select an owner
+        // instance. The independent type checker already established the
+        // declared concrete context; never search by layout or width.
+        if !def.noncopy||def.tuple_layout||(def.generic_origin.is_some()&&expected.is_none())||def.product_types.len()!=fields.len(){
             return fail(span,"owner product requires exact named non-Copy product");
         }
         let memory=self.manager_type().ok_or_else(||Diagnostic{phase:Phase::Type,span,message:"owner product requires exact trusted manager type".into()})?;
@@ -1240,6 +1244,11 @@ impl<'a, 'b> Check<'a, 'b> {
         }
     }
     fn expr(&mut self, node: &Spanned<Expr<'a>>) -> CResult<Fact> {
+        self.expr_with_owner_context(node,None)
+    }
+    // Only direct product initializers use the exact explicit context; it
+    // does not propagate to children, arbitrary calls or Copy carriers.
+    fn expr_with_owner_context(&mut self, node: &Spanned<Expr<'a>>, expected: Option<ScalarType>) -> CResult<Fact> {
         match &node.value {
             Expr::Name(n) => self.lookup(n, node.span),
             Expr::Number(_) | Expr::Bool(_) | Expr::StringLiteral(_) | Expr::Path { .. } => {
@@ -1320,7 +1329,7 @@ impl<'a, 'b> Check<'a, 'b> {
                     .map(|(_, v)| self.expr(v))
                     .collect::<CResult<Vec<_>>>()?;
                 if !values.iter().any(Fact::contains_member)&&values.iter().any(|f|matches!(f,Fact::Domain{..}|Fact::OwnerProduct{..})){
-                    return self.owner_product(name,fields,values,node.span);
+                    return self.owner_product(name,fields,values,node.span,expected);
                 }
                 if !values.iter().any(Fact::contains_member) {
                     for ((_, v), x) in fields.iter().zip(values) {
@@ -1400,7 +1409,9 @@ impl<'a, 'b> Check<'a, 'b> {
             }
         }
         if let Some(tail) = &block.value.tail {
-            let x = self.expr(tail)?;
+            let expected = (self.scopes.len()==1 && self.placed.is_none())
+                .then(|| self.signatures[self.current].result);
+            let x = self.expr_with_owner_context(tail,expected)?;
             self.ordinary(x, tail.span)?;
         }
         Ok(false)
@@ -1464,12 +1475,15 @@ impl<'a, 'b> Check<'a, 'b> {
     fn stmt(&mut self, node: &Spanned<Statement<'a>>) -> CResult<bool> {
         match &node.value {
             Statement::Let {
-                name, value, ty, ..
+                name, value, ty, mutable,
             } => {
+                let expected=if !*mutable && self.placed.is_none() {
+                    ty.as_ref().and_then(|t| scalar(t,self.enums).ok())
+                } else {None};
                 let x = if let Some(fact) = self.member_enum_initializer(value, ty.as_ref())? {
                     fact
                 } else {
-                    self.expr(value)?
+                    self.expr_with_owner_context(value,expected)?
                 };
                 if let Some(ty) = ty.as_ref().and_then(|t| scalar(t, self.enums).ok()) {
                     if ty.enum_id().is_some()
@@ -1534,7 +1548,8 @@ impl<'a, 'b> Check<'a, 'b> {
             }
             Statement::Return(e) => {
                 if let Some(e) = e {
-                    let x = self.expr(e)?;
+                    let expected=self.placed.is_none().then(|| self.signatures[self.current].result);
+                    let x = self.expr_with_owner_context(e,expected)?;
                     if let Some(placed) = &self.placed {
                         if &x != placed {
                             return fail(

@@ -64,6 +64,7 @@ use bootstrap::layout::resolve_product_field;
 use bootstrap::layout::ResolvedProductField;
 use bootstrap::layout::type_kind;
 use bootstrap::layout::type_for_symbol;
+use bootstrap::layout::generic_constructor_matches;
 use bootstrap::layout::is_tuple;
 use bootstrap::layout::member_ordinal;
 use bootstrap::layout::member_lookup;
@@ -421,7 +422,8 @@ fn constructor_result(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,target:u
     if n.kind!=13||n.arity==0||n.arity>16||member_count(&layout,ty)!=n.arity{return 0;}
     let scope:u64=sig_field(&sigs,target,2);
     let sym:u64=lookup(&s,&symbols,scope,n.left_start,n.left_end);
-    if type_for_symbol(&layout,sym)!=ty{return 0;}
+    let exact:u64=type_for_symbol(&layout,sym);
+    if exact!=ty&&(exact!=0||!generic_constructor_matches(&s,&layout,scope,n.left_start,n.left_end,ty)){return 0;}
     let memory:u64=manager_type(&sigs);if memory==0{return 0;}
     let mut seen:u64=0;let mut found:u64=0;let mut at:u64=n.right_start;let mut i:u64=0;
     while i<n.arity{
@@ -762,71 +764,88 @@ fn flow_expr(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,stat
             }
         }return okay(0);
     }
-    if n.kind==13||n.kind==26{
-        let mut product:u64=0;let mut id:u64=0;let scope:u64=sig_field(&sigs,owner,2);
-        if n.kind==13{
-            let sym:u64=lookup(&s,&symbols,scope,n.left_start,n.left_end);
-            product=type_for_symbol(&layout,sym);
-        }
-        // Track an exact prospective owner product even if the manager
-        // field appears after scalar fields. Only activate it on an
-        // actual known Domain; ordinary initializers remain unchanged.
-        let mut owner_shape:bool=n.kind==13&&type_kind(&layout,product)==3&&!is_tuple(&layout,product)&&type_noncopy(&layout,product)&&member_count(&layout,product)==n.arity&&n.arity>0&&n.arity<=16;
-        let mut seen:u64=0;let mut owner_origin:u64=0;let mut owner_ord:u64=0;
-        let mut at:u64=n.right_start;let mut i:u64=0;
-        while i<n.arity{
-            let name:Token=next(&s,at);let colon:Token=next(&s,token_span(name).end);
-            match expression(&s,token_span(colon).end,1,n.right_end){
-                Parse::Ok(arg)=>{
-                    let r:CheckResult=flow_expr(&s,&symbols,&layout,&sigs,&mut b,&mut states,&mut f,owner,arg,depth+1);
-                    if r.code!=0{return r;}
-                    if owner_shape{
-                        let p:Span=token_span(name);let selected:ResolvedProductField=resolve_product_field(&s,&layout,product,p.start,p.end,scope);
-                        if selected.code!=0{owner_shape=false;}else{
-                            let ord:u64=member_ordinal(&layout,selected.member);
-                            if ord>=n.arity||(seen&(1<<ord))!=0{owner_shape=false;}else{
-                                seen=seen|(1<<ord);
-                                let origin:u64=domain_origin(&f,r.value);
-                                if origin!=0{
-                                    if owner_origin!=0||manager_type(&sigs)==0||selected.value!=manager_type(&sigs){owner_shape=false;}
-                                    else{owner_origin=origin;owner_ord=ord;}
-                                }else if r.value!=0||!plain_owner_scalar(selected.value){owner_shape=false;}
-                            }
-                        }
-                    }
-                    if domain_origin(&f,r.value)!=0{
-                        if !owner_shape||owner_origin==0||id!=0{return bad(18,arg.start,arg.end);}
-                    }else if field(&f,r.value,0)==10{return bad(18,arg.start,arg.end);}
-                    if contains_member(&f,r.value,0){
-                        if n.kind!=13||type_kind(&layout,product)!=3||is_tuple(&layout,product)||type_noncopy(&layout,product)||tracked_fact(&f,r.value,0)||member_count(&layout,product)!=n.arity{return bad(18,arg.start,arg.end);}
-                        if id==0{id=product_fact(&mut f,product,n.arity);if id==missing(){return bad(11,arg.start,arg.end);}}
-                        let p:Span=token_span(name);let resolved:ResolvedProductField=resolve_product_field(&s,&layout,product,p.start,p.end,scope);
-                        if resolved.code!=0{return bad(18,p.start,p.end);}
-                        if !member_fact_matches(&s,&symbols,&layout,&sigs,&f,r.value,resolved.value,0){return bad(18,arg.start,arg.end);}
-                        let ord:u64=member_ordinal(&layout,resolved.member);if !product_set(&mut f,id,ord,r.value){return bad(11,arg.start,arg.end);}
-                    }else if !plain_fact(&f,r.value){return bad(18,arg.start,arg.end);}
-                    let sep:Token=next(&s,arg.end);at=token_span(sep).end;
-                },Parse::Err(e)=>{return bad(20,e.start,e.end);},
-            }i=i+1;
-        }
-        if owner_origin!=0{
-            if !owner_shape||seen!=((1<<n.arity)-1)||id!=0{return bad(18,n.start,n.end);}
-            let owner_fact:u64=make_fact(&mut f,10,product,owner_ord,0,0,owner_origin);
-            if owner_fact==missing(){return bad(11,n.start,n.end);}return okay(owner_fact);
-        }
-        if id!=0{
-            i=0;while i<n.arity{
-                let row:u64=member_at(&layout,product,i);let ty:u64=member_type(&layout,row);let child:u64=field(&f,id,6+i);
-                if !member_fact_matches(&s,&symbols,&layout,&sigs,&f,child,ty,0){return bad(18,n.start,n.end);}i=i+1;
-            }
-        }
-        return okay(id);
-    }
+    if n.kind==13||n.kind==26{return flow_product(&s,&symbols,&layout,&sigs,&mut b,&mut states,&mut f,owner,n,depth,0);}
     // Field selectors are only consumed as the erased trusted parameter.
     // Unsupported expression/control forms fail closed, never approximate.
     return bad(20,n.start,n.end);
 }
 
+// Direct named product flow shares one proof between ordinary and
+// explicitly contextual construction. Its children receive no context.
+fn flow_product(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,states:&mut Block,f:&mut Block,owner:u64,n:ExprNode,depth:u64,expected:u64)->CheckResult{
+    let mut product:u64=0;let mut id:u64=0;let scope:u64=sig_field(&sigs,owner,2);
+    if n.kind==13{
+        let sym:u64=lookup(&s,&symbols,scope,n.left_start,n.left_end);
+        product=type_for_symbol(&layout,sym);
+        // A generic template is never a layout identity. Only the
+        // explicit concrete non-Copy context of this direct initializer
+        // can supply its exact instance; Copy carriers stay unchanged.
+        if product==0&&expected!=0&&type_kind(&layout,expected)==3&&!is_tuple(&layout,expected)&&type_noncopy(&layout,expected)&&generic_constructor_matches(&s,&layout,scope,n.left_start,n.left_end,expected){product=expected;}
+    }
+    // Track an exact prospective owner product even if the manager
+    // field appears after scalar fields. Only activate it on an
+    // actual known Domain; ordinary initializers remain unchanged.
+    let mut owner_shape:bool=n.kind==13&&type_kind(&layout,product)==3&&!is_tuple(&layout,product)&&type_noncopy(&layout,product)&&member_count(&layout,product)==n.arity&&n.arity>0&&n.arity<=16;
+    let mut seen:u64=0;let mut owner_origin:u64=0;let mut owner_ord:u64=0;
+    let mut at:u64=n.right_start;let mut i:u64=0;
+    while i<n.arity{
+        let name:Token=next(&s,at);let colon:Token=next(&s,token_span(name).end);
+        match expression(&s,token_span(colon).end,1,n.right_end){
+            Parse::Ok(arg)=>{
+                let r:CheckResult=flow_expr(&s,&symbols,&layout,&sigs,&mut b,&mut states,&mut f,owner,arg,depth+1);
+                if r.code!=0{return r;}
+                if owner_shape{
+                    let p:Span=token_span(name);let selected:ResolvedProductField=resolve_product_field(&s,&layout,product,p.start,p.end,scope);
+                    if selected.code!=0{owner_shape=false;}else{
+                        let ord:u64=member_ordinal(&layout,selected.member);
+                        if ord>=n.arity||(seen&(1<<ord))!=0{owner_shape=false;}else{
+                            seen=seen|(1<<ord);
+                            let origin:u64=domain_origin(&f,r.value);
+                            if origin!=0{
+                                if owner_origin!=0||manager_type(&sigs)==0||selected.value!=manager_type(&sigs){owner_shape=false;}
+                                else{owner_origin=origin;owner_ord=ord;}
+                            }else if r.value!=0||!plain_owner_scalar(selected.value){owner_shape=false;}
+                        }
+                    }
+                }
+                if domain_origin(&f,r.value)!=0{
+                    if !owner_shape||owner_origin==0||id!=0{return bad(18,arg.start,arg.end);}
+                }else if field(&f,r.value,0)==10{return bad(18,arg.start,arg.end);}
+                if contains_member(&f,r.value,0){
+                    if n.kind!=13||type_kind(&layout,product)!=3||is_tuple(&layout,product)||type_noncopy(&layout,product)||tracked_fact(&f,r.value,0)||member_count(&layout,product)!=n.arity{return bad(18,arg.start,arg.end);}
+                    if id==0{id=product_fact(&mut f,product,n.arity);if id==missing(){return bad(11,arg.start,arg.end);}}
+                    let p:Span=token_span(name);let resolved:ResolvedProductField=resolve_product_field(&s,&layout,product,p.start,p.end,scope);
+                    if resolved.code!=0{return bad(18,p.start,p.end);}
+                    if !member_fact_matches(&s,&symbols,&layout,&sigs,&f,r.value,resolved.value,0){return bad(18,arg.start,arg.end);}
+                    let ord:u64=member_ordinal(&layout,resolved.member);if !product_set(&mut f,id,ord,r.value){return bad(11,arg.start,arg.end);}
+                }else if !plain_fact(&f,r.value){return bad(18,arg.start,arg.end);}
+                let sep:Token=next(&s,arg.end);at=token_span(sep).end;
+            },Parse::Err(e)=>{return bad(20,e.start,e.end);},
+        }i=i+1;
+    }
+    if owner_origin!=0{
+        if !owner_shape||seen!=((1<<n.arity)-1)||id!=0||(expected!=0&&product!=expected){return bad(18,n.start,n.end);}
+        let owner_fact:u64=make_fact(&mut f,10,product,owner_ord,0,0,owner_origin);
+        if owner_fact==missing(){return bad(11,n.start,n.end);}return okay(owner_fact);
+    }
+    if id!=0{
+        i=0;while i<n.arity{
+            let row:u64=member_at(&layout,product,i);let ty:u64=member_type(&layout,row);let child:u64=field(&f,id,6+i);
+            if !member_fact_matches(&s,&symbols,&layout,&sigs,&f,child,ty,0){return bad(18,n.start,n.end);}i=i+1;
+        }
+    }
+    return okay(id);
+}
+fn flow_span_owner_context(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,states:&mut Block,f:&mut Block,owner:u64,a:u64,z:u64,expected:u64)->CheckResult{
+    if expected!=0&&placement_row(&sigs,owner)==missing(){
+        match expression(&s,a,1,z){
+            Parse::Ok(n)=>{
+                if n.start==a&&n.end==z&&n.kind==13{return flow_product(&s,&symbols,&layout,&sigs,&mut b,&mut states,&mut f,owner,n,0,expected);}
+            },Parse::Err(e)=>{return bad(20,e.start,e.end);},
+        }
+    }
+    return flow_span(&s,&symbols,&layout,&sigs,&mut b,&mut states,&mut f,owner,a,z,0);
+}
 fn flow_block(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,states:&mut Block,f:&mut Block,owner:u64,start:u64,end:u64,depth:u64)->CheckResult{
     if depth>=64{return bad(20,start,end);}
     let open:Token=next(&s,start);if symbol(&s,open)!=123{return bad(20,start,end);}
@@ -1139,13 +1158,24 @@ fn flow_member_initializer(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&
     }
     return flow_member_enum_initializer(&s,&symbols,&layout,&sigs,&mut b,&mut states,&mut f,owner,a,z,ty,depth);
 }
+fn explicit_owner_initializer_type(s:&Input,layout:&Block,sigs:&Block,owner:u64,n:SyntaxNode)->u64{
+    if n.kind!=31||n.aux!=0{return 0;}
+    let tok:Token=next(&s,n.name_end);if symbol(&s,tok)!=58{return 0;}
+    match type_parse(&s,token_span(tok).end,n.body_start){
+        Parsed::Ok(t)=>{return instance_parsed_type(&s,&layout,&sigs,owner,t);},
+        Parsed::Err(e)=>{return 0;},
+    }
+}
 fn flow_stmt(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,states:&mut Block,f:&mut Block,owner:u64,n:SyntaxNode,depth:u64)->CheckResult{
     if depth>=64{return bad(20,n.start,n.end);}
     if n.kind==31||n.kind==46{
         let ty:u64=explicit_member_initializer_type(&s,&symbols,&layout,&sigs,owner,n);
         let mut fact:CheckResult=okay(0);
         if ty!=0{fact=flow_member_initializer(&s,&symbols,&layout,&sigs,&mut b,&mut states,&mut f,owner,n.body_start,n.body_end,ty,0);}
-        else{fact=flow_span(&s,&symbols,&layout,&sigs,&mut b,&mut states,&mut f,owner,n.body_start,n.body_end,0);}
+        else{
+            let expected:u64=explicit_owner_initializer_type(&s,&layout,&sigs,owner,n);
+            fact=flow_span_owner_context(&s,&symbols,&layout,&sigs,&mut b,&mut states,&mut f,owner,n.body_start,n.body_end,expected);
+        }
         if fact.code!=0{return fact;}
         let carrier:CheckResult=check_member_tuple_initializer(&s,&symbols,&layout,&sigs,&f,owner,n,fact.value);
         if carrier.code!=0{return carrier;}
@@ -1185,7 +1215,9 @@ fn flow_stmt(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,stat
     if n.kind==33||n.kind==34||n.kind==45{
         let meta:u64=placement_row(&sigs,owner);
         if n.kind!=34||n.aux!=0{
-            let r:CheckResult=flow_span(&s,&symbols,&layout,&sigs,&mut b,&mut states,&mut f,owner,n.body_start,n.body_end,0);
+            let mut expected:u64=0;
+            if n.kind==34||(n.kind==45&&depth==0){expected=sig_field(&sigs,owner,5);}
+            let r:CheckResult=flow_span_owner_context(&s,&symbols,&layout,&sigs,&mut b,&mut states,&mut f,owner,n.body_start,n.body_end,expected);
             if r.code!=0{return r;}
             if n.kind==34&&meta!=missing(){
                 if !fact_equal(&f,r.value,3,0){return bad(18,n.body_start,n.body_end);}
