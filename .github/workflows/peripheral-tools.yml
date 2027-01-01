@@ -276,3 +276,81 @@ jobs:
           jq -e --arg rev "$GITHUB_SHA" '.revision==$rev' NatkPlayground/compiler-proof.json >/dev/null
           npx --yes wrangler@4.177.0 pages deploy NatkPlayground --project-name natk-playground \
             --branch "$CLOUDFLARE_PAGES_BRANCH" --commit-hash "$GITHUB_SHA"
+
+  deploy-book:
+    # Separate opt-in for the existing tutorial project; build/publish never
+    # needs Cloudflare credentials. Do not create projects or alter settings.
+    if: github.ref == 'refs/heads/main' && vars.NATK_BOOK_DEPLOY == 'true'
+    needs: [site, publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: tutorial-${{ github.sha }}-${{ github.run_attempt }}
+          path: deploy-book-assets
+      - name: Verify and extract exact tutorial archive without credentials
+        run: |
+          set -euo pipefail
+          python3 ci/test-book-deploy.py
+          python3 ci/verify-book-deploy.py \
+            "deploy-book-assets/natk-tutorial-$GITHUB_SHA.zip" \
+            "deploy-book-assets/natk-tutorial-$GITHUB_SHA.zip.sha256" \
+            "$GITHUB_SHA" "$RUNNER_TEMP/natk-book-static"
+      - name: Install pinned Wrangler without deployment credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm install --prefix "$RUNNER_TEMP/natk-book-wrangler" \
+            --no-audit --no-fund --save-exact wrangler@4.177.0
+      - name: Confirm existing natk-book project and deploy verified static files
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.NATK_BOOK_CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.NATK_BOOK_CLOUDFLARE_ACCOUNT_ID }}
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${CLOUDFLARE_API_TOKEN:?missing dedicated tutorial deployment secret}"
+          [[ "$CLOUDFLARE_ACCOUNT_ID" == 78b84e44c41e60c8ee9e383588185f25 ]]
+          # Never deploy an old main commit (including reruns of historic jobs).
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')" == "$GITHUB_SHA" ]]
+          curl --fail --silent --show-error \
+            -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/pages/projects/natk-book" \
+            | jq -e '.success and .result.name=="natk-book" and .result.id=="0f877c58-b3a5-4062-be15-ae4a092a9cbd" and .result.subdomain=="natk-book.pages.dev" and .result.production_branch=="main"' >/dev/null
+          # Run outside the source tree: no ambient Wrangler config or Functions.
+          cd "$RUNNER_TEMP"
+          unset GH_TOKEN
+          "$RUNNER_TEMP/natk-book-wrangler/node_modules/.bin/wrangler" pages deploy natk-book-static \
+            --project-name natk-book --branch main --commit-hash "$GITHUB_SHA"
+      - name: Verify published public revision and homepage bytes
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          trap 'rm -rf -- "$tmp"' EXIT
+          for attempt in {1..12}; do
+            if curl --fail --silent --show-error --max-time 15 \
+              "https://natk-book.pages.dev/BUILD.json" -o "$tmp/build.json" \
+              && jq -e --arg rev "$GITHUB_SHA" '.source_revision==$rev and .kind=="tutorial-book" and .target=="html"' "$tmp/build.json" >/dev/null \
+              && cmp "$tmp/build.json" "$RUNNER_TEMP/natk-book-static/BUILD.json" \
+              && curl --fail --silent --show-error --max-time 15 \
+                 "https://natk-book.pages.dev/" -o "$tmp/index.html" \
+              && cmp "$tmp/index.html" "$RUNNER_TEMP/natk-book-static/index.html"; then
+              echo "Verified live Tutorial Book revision $GITHUB_SHA"
+              exit 0
+            fi
+            echo "Waiting for expected tutorial revision (attempt $attempt/12)" >&2
+            sleep 5
+          done
+          echo "Published tutorial did not match expected revision/content" >&2
+          exit 1

@@ -63,6 +63,55 @@ matching compiler proof is eligible. The job uses the pinned Wrangler release.
 Do not enable this on arbitrary branches; do not grant access to unrelated
 Cloudflare accounts/projects.
 
+
+## Optional production Tutorial Book deployment
+
+The existing production site is [The Natk Tutorial Book](https://natk-book.pages.dev/).
+Its separate Actions deployment job runs only for main, after all source-matched
+artifact tests and immutable GitHub release publication succeed. It is disabled
+until explicitly configured. It never creates a project, changes its settings,
+or deploys to the Playground.
+
+Configure the repository's Actions settings only after obtaining approval for
+the token's actual permissions:
+
+- Variable `NATK_BOOK_DEPLOY=true`.
+- Variable `NATK_BOOK_CLOUDFLARE_ACCOUNT_ID`: the already verified Cloudflare
+  account for the existing `natk-book` project.
+- Secret `NATK_BOOK_CLOUDFLARE_API_TOKEN`: a dedicated Cloudflare API token with
+  Account → Cloudflare Pages → Edit (API permission name: Pages Write), limited
+  to that one account. No other Cloudflare permissions are requested.
+
+Cloudflare's documented Pages Write permission is account-scoped and permits
+creating, editing and deleting Pages projects in the selected account; it is
+not a durable token restricted to this one Pages project. The workflow narrows
+its own operation with exact project name, ID, subdomain and production branch
+checks. That guard is **not** a restriction on the token's underlying API
+capabilities. See [Direct Upload CI](https://developers.cloudflare.com/pages/how-to/use-direct-upload-with-continuous-integration/)
+and [token permissions](https://developers.cloudflare.com/fundamentals/api/reference/permissions/).
+Do not use a Global API Key, a temporary project asset-upload JWT, or store a
+token in source, a GitHub variable, command output, or a build artifact.
+
+Before receiving any credential, the deployment gate checks the exact ZIP
+checksum sidecar, regular-file-only archive paths (no symlinks, traversal or
+Functions/routing files), complete SHA-256 manifest, source revision, compiler
+and book snapshot SHAs, and homepage title. It extracts to a new static-only
+directory. The release job has already validated the complete set of five
+archives. Old main-job reruns cannot deploy after newer commits have arrived.
+The deploy step verifies the existing project `natk-book` (ID
+`0f877c58-b3a5-4062-be15-ae4a092a9cbd`, production branch `main`, subdomain
+`natk-book.pages.dev`), uses pinned Wrangler 4.177.0, then validates the public
+BUILD.json and homepage bytes. The dedicated token is not used in the local
+archive verification or live public verification steps.
+
+Run the gate locally without credentials or external publication:
+
+```sh
+python3 ci/test-book-deploy.py
+python3 ci/verify-book-deploy.py natk-tutorial-<sha>.zip \
+  natk-tutorial-<sha>.zip.sha256 <sha> /new/book-static
+```
+
 ## Local non-publishing checks
 
 ```sh
