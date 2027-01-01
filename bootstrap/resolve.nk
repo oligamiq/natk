@@ -376,13 +376,15 @@ fn trait_types_equal(s:&Input,t:&Block,owner:u64,ls:u64,l:SyntaxNode,rs:u64,r:Sy
     }
     return true;
 }
+// Keep this record at 15 logical lanes: the borrowed Input of
+// trait_parameter adds a returned lane under the verified Core ABI.
 #[copy]
-struct TraitParameter{pub valid:bool,pub start:u64,pub end:u64,pub name_start:u64,pub name_end:u64,pub mode:u64,pub ty:SyntaxNode}
-fn bad_trait_parameter(a:u64,b:u64)->TraitParameter{return TraitParameter{valid:false,start:a,end:b,name_start:a,name_end:b,mode:0,ty:empty()};}
+struct TraitParameter{pub valid:bool,pub end:u64,pub name_start:u64,pub name_end:u64,pub mode:u64,pub ty:SyntaxNode}
+fn bad_trait_parameter(a:u64,b:u64)->TraitParameter{return TraitParameter{valid:false,end:b,name_start:a,name_end:b,mode:0,ty:empty()};}
 fn trait_parameter(s:&Input,at:u64,limit:u64,first:bool)->TraitParameter{
     if first{
         match receiver_parameter(&s,at,limit){
-            Parsed::Ok(r)=>{return TraitParameter{valid:true,start:r.start,end:r.end,name_start:r.name_start,name_end:r.name_end,mode:r.aux,ty:empty()};},
+            Parsed::Ok(r)=>{return TraitParameter{valid:true,end:r.end,name_start:r.name_start,name_end:r.name_end,mode:r.aux,ty:empty()};},
             Parsed::Err(e)=>{},
         }
     }
@@ -390,7 +392,7 @@ fn trait_parameter(s:&Input,at:u64,limit:u64,first:bool)->TraitParameter{
     let colon:Token=next(&s,n.end);let c:Span=token_span(colon);
     if !identity(name)||symbol(&s,colon)!=58||c.end>limit{return bad_trait_parameter(n.start,c.end);}
     match type_parse(&s,c.end,limit){
-        Parsed::Ok(q)=>{return TraitParameter{valid:true,start:n.start,end:q.end,name_start:n.start,name_end:n.end,mode:0,ty:q};},
+        Parsed::Ok(q)=>{return TraitParameter{valid:true,end:q.end,name_start:n.start,name_end:n.end,mode:0,ty:q};},
         Parsed::Err(e)=>{return bad_trait_parameter(e.start,e.end);},
     }
 }

@@ -96,6 +96,32 @@ fn run(a: &Artifact, bytes: Vec<u8>) -> u64 {
     }
 }
 #[test]
+fn trait_resolver_stage0_stays_inside_physical_result_limit() {
+    // Compile the actual resolver through the independent Rust Stage0
+    // verifier. Logical aggregate width alone is insufficient: borrowed
+    // Input contributes a physical result lane as well.
+    let a = artifact("return 0;");
+    use wasmparser::{Parser, Payload, ValType};
+    for payload in Parser::new(0).parse_all(a.wasm()) {
+        if let Payload::TypeSection(types) = payload.unwrap() {
+            for ty in types.into_iter_err_on_gc_types() {
+                let ty = ty.unwrap();
+                assert!(ty.results().len() <= 16);
+                assert!(ty.params().iter().chain(ty.results()).all(|v|
+                    matches!(v, ValType::I32 | ValType::I64)));
+            }
+        }
+    }
+    let valid = "trait Value{fn value(x:Self)->u64;}#[copy]struct Counter{count:u64}impl Value for Counter{fn value(x:Self)->u64{return x.count;}}fn main()->u64{return 42;}";
+    assert_eq!(run(&a, bundle(&[("", valid)])), 0);
+    // Ensure reducing an internal parameter record does not remove actual
+    // signature comparison or nominal type validation.
+    let bad = valid.replace("fn value(x:Self)->u64{return x.count;}",
+                            "fn value(x:Self)->bool{return true;}");
+    assert_ne!(run(&a, bundle(&[("", &bad)])), 0);
+}
+
+#[test]
 fn module_alias_resolves_to_distinct_stable_declarations() {
     let root = "use a::Thing as One; use b::Thing as Two; fn main()->u64{return 1;}";
     let input = bundle(&[
