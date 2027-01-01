@@ -23,6 +23,10 @@ use alloc::publish::publish;
 use alloc::diagnostics::report;
 use bootstrap::bundle_codegen::Prepared;
 use bootstrap::resolve::request_target;
+use bootstrap::resolve::request_web_mode;
+use bootstrap::artifact_verify::web_callback_size;
+use bootstrap::artifact_verify::web_callback_zero;
+use bootstrap::artifact_verify::web_callback_artifact;
 use bootstrap::bundle_codegen::InitialPrepared;
 use bootstrap::bundle_codegen::prepare_bundle_initial;
 use bootstrap::bundle_codegen::finish_prepare_bundle;
@@ -92,22 +96,63 @@ fn allocate_aux_out(s:&Input,p:&Provider,symbols:&Block,types:&Block,sigs:&Block
         },
     }
 }
-fn compile_out_both(s:&Input,symbols:&Block,types:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,owned:Block,proof_owner:Block,diagnostic_owner:Block,span:u64)->Attempt{
+fn compile_out_both(s:&Input,p:&Provider,symbols:&Block,types:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,owned:Block,proof_owner:Block,diagnostic_owner:Block,span:u64)->Attempt{
     let mut out:Block=owned;let mut proofs:Block=proof_owner;let mut diagnostics:Block=diagnostic_owner;
     let mut result:u64=compile_prepared_with_proofs_and_diagnostics(&s,&symbols,&types,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,&mut proofs,&mut diagnostics);
     close(proofs);
-    let aux_code:u64=finish_aux(diagnostics,true,result);
-    if aux_code!=0{result=aux_code;}
-    return finish_attempt(&locals,&states,&decls,&code,out,span,result);
+    match output_mode(&s,&symbols,result){
+        OutputMode::Callback=>{return finish_callback(&p,&locals,&states,&decls,&code,out,diagnostics,span);},
+        OutputMode::Ordinary=>{
+            let aux_code:u64=finish_aux(diagnostics,true,result);
+            if aux_code!=0{result=aux_code;}
+            return finish_attempt(&locals,&states,&decls,&code,out,span,result);
+        },
+    }
 }
+#[copy]
+enum OutputMode{Ordinary,Callback}
+fn output_mode(s:&Input,symbols:&Block,result:u64)->OutputMode{
+    if result==0&&request_web_mode(&s,&symbols)==2{return OutputMode::Callback;}
+    return OutputMode::Ordinary;
+}
+
+fn finish_callback(p:&Provider,locals:&Block,states:&Block,decls:&Block,code:&Block,out:Block,owner:Block,span:u64)->Attempt{
+    let mut diagnostics:Block=owner;
+    let size:u64=web_callback_size(&out,&diagnostics);
+    if size==18446744073709551615{
+        close(out);close(diagnostics);return attempt(107);
+    }else if size==0{
+        let ok:bool=web_callback_zero(&out,&mut diagnostics);
+        let mut report_code:u64=107;
+        if ok{report_code=0;}
+        let result:u64=finish_aux(diagnostics,true,report_code);
+        if result!=0{report_code=result;}
+        return finish_attempt(&locals,&states,&decls,&code,out,span,report_code);
+    }else{
+        match allocate(&p,size){
+            BlockResult::Ok(candidate)=>{
+                let mut final_out:Block=candidate;
+                let ok:bool=web_callback_artifact(&out,&mut diagnostics,&mut final_out,size);
+                close(out);
+                let mut report_code:u64=107;
+                if ok{report_code=0;}
+                let result:u64=finish_aux(diagnostics,true,report_code);
+                if result!=0{report_code=result;}
+                return finish_attempt(&locals,&states,&decls,&code,final_out,span,report_code);
+            },
+            BlockResult::Err(e)=>{close(out);close(diagnostics);return attempt(801+e);},
+        }
+    }
+}
+
 fn allocate_two_out(s:&Input,p:&Provider,symbols:&Block,types:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,span:u64,proofs:Block,diagnostics:Block)->Attempt{
     let cap:u64=length(&s)*3+2048;
     match allocate(&p,cap){
-        BlockResult::Ok(b)=>{return compile_out_both(&s,&symbols,&types,&sigs,&mut locals,&mut states,&mut decls,&mut code,b,proofs,diagnostics,span);},
+        BlockResult::Ok(b)=>{return compile_out_both(&s,&p,&symbols,&types,&sigs,&mut locals,&mut states,&mut decls,&mut code,b,proofs,diagnostics,span);},
         BlockResult::Err(e)=>{
             let compact:u64=length(&s)*2+2048;
             match allocate(&p,compact){
-                BlockResult::Ok(b)=>{return compile_out_both(&s,&symbols,&types,&sigs,&mut locals,&mut states,&mut decls,&mut code,b,proofs,diagnostics,span);},
+                BlockResult::Ok(b)=>{return compile_out_both(&s,&p,&symbols,&types,&sigs,&mut locals,&mut states,&mut decls,&mut code,b,proofs,diagnostics,span);},
                 BlockResult::Err(e2)=>{close(proofs);close(diagnostics);return attempt(801+e2);},
             }
         },

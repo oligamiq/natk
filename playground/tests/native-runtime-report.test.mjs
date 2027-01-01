@@ -45,3 +45,18 @@ test('malformed and oversized sideband rows are rejected before transfer',()=>{
   assert.equal(report(tagged,{runtimeReporting:'stack',maxOutput:10}).status,1n);
   assert.equal(report(tagged,{runtimeReporting:'stack',maxDiagnosticWords:4}).status,1n);
 });
+
+test('callback sideband requires explicit callback root and mode, stack remains distinct',()=>{
+  for(const root of ['@web-callback','@web-callback-dbg']){
+    const input=enc.encode(root+'\n6\nabcdef\n@\n');
+    const options={runtimeReporting:'callback'};
+    const words=tagged.slice();words[2]=1;
+    const r=report(words,options,input);
+    assert.equal(r.status,0n);assert.equal(r.result.runtimeReporting,'callback');
+    assert.equal(report([0,1,1,0],options,input).result.runtimeReporting,'callback');
+    assert.equal(report(tagged,options,input).status,1n);
+    assert.equal(report(words,{},input).status,1n);
+    assert.throws(()=>createBacking(input,{runtimeReporting:'stack'}),/matching Web request/);
+    assert.equal(report(words).status,1n);
+  }
+});

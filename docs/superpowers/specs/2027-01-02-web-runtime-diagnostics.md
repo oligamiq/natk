@@ -224,3 +224,34 @@ its explicit Web reporting request is rejected without publication.
 Satisfied hard overflow-check proofs retain identical ordinary and Web stack
 artifacts; actual unsatisfied hard check requests reject status106 with no artifact
 in either profile or mode. This is also verified for both restricted compilers.
+
+## Native callback implementation and browser route
+
+Native Web callback is compiler-owned lowering, selected explicitly with
+`@web-callback` / `@web-callback-dbg` roots. The original stack/ordinary
+artifact remains untouched. A second exactly measured caller-owned Block
+is reserved only when surviving sites require callback insertion, with
+canonical final section/body lengths. Type, import, direct-call and export
+indices and each cold path are independently compared with the baseline;
+only the sole typed `natk.runtime.diagnostics.v1::panic(i32)` is added.
+A returning callback still reaches Unreachable. The final report header
+`[0,1,1,count]` identifies callback mode; existing stack uses mode=0.
+The report contains final physical function and absolute opcode positions;
+the verifier rewrites offsets only during actual parsed transition matching.
+Any failed transition closes owners without artifact publication. Required
+optimization scopes with actual callback sites fail closed until final hard
+scope reproof is supported; advisory reports are marked baseline in Web UI.
+
+Actual Native three-generation fixed point: 817948 bytes, SHA256
+dd444ffb073afd2b421084604bd7788b8e6ddd10e3b6006542e22c661d5dfc94.
+Release callback overhead +47 B for tested overflow and bounds programs,
+Debug +19 B; zero-site and stack artifacts remain byte-identical ordinary.
+Actual restricted browser/P3 compilers also pass Native callback and stack
+suites plus existing target and safety acceptance. An actual isolated
+Native comparator fixture rejects altered reason, ID, call, fallback,
+offset, extra callback and import name. Real Chrome verifies the explicit
+callback default and stack/ordinary selection, external downloadable map,
+optional embedding, ordinary output and existing UI behavior. Legacy
+compiler packages and implicit Book workers remain ordinary, not silent
+fallback from an explicit requested Web mode. Book explicit reporting and
+CI public deployment are separate coordinated integration.

@@ -23,6 +23,15 @@ worker checks its SHA-256 before starting. It accepts explicit (root + module) i
 framing, host-backed capped storage and artifact/diagnostic publication. Diagnostics
 use actual compiler status codes and byte spans, with no invented meanings.
 
+Explicit Web reporting defaults to reliable callback reporting for built-in
+overflow and bounds checks. Select stack for byte-identical ordinary Core
+code with best-effort engine stack localization, or ordinary Core for the
+strict import-free execution path. External exact artifact/source diagnostic
+maps can be saved separately and optionally embedded. Callback artifacts
+permit only the verified typed diagnostic callback, not general host access;
+the compiler rejects unproved required optimizations rather than silently
+downgrading them.
+
 From an already packaged folder:
 ```sh
 python3 serve.py

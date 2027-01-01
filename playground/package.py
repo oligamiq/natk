@@ -19,7 +19,7 @@ DEPENDENCIES={
     "WABT-COPYRIGHT.txt":("7267278f7f9999acf1344bc14260544471fafefc8bda2351815d7532942b063e","/usr/share/doc/wabt/copyright"),
     "WABT-LICENSE.txt":("cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30","/usr/share/common-licenses/Apache-2.0"),
 }
-SOURCES=("index.html","style.css","app.mjs","syntax.mjs","bundle.mjs","compile.mjs","host.mjs","wasm.mjs","compile-worker.mjs","run-worker.mjs","wat-worker.js","serve.py","README.md","_headers")
+SOURCES=("index.html","style.css","app.mjs","syntax.mjs","bundle.mjs","compile.mjs","host.mjs","wasm.mjs","runtime-diagnostics.mjs","compile-worker.mjs","run-worker.mjs","wat-worker.js","serve.py","README.md","_headers")
 def digest(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -61,6 +61,7 @@ def generated_compile_module(identity):
     source=(HERE/"compile.mjs").read_text(encoding="utf-8")
     for name,value in (("COMPILER_SHA256",repr(identity["sha256"])),
                        ("COMPILER_SIZE",str(identity["size"])),
+                       ("WEB_REPORTING_SUPPORTED","true"),
                        ("COMPILER_REVISION",repr(identity["revision"]))):
         source,count=re.subn(r"^export const "+name+r"=[^;\n]+;$",
                               "export const "+name+"="+value+";",source,flags=re.M)
@@ -76,8 +77,8 @@ def generated_readme(identity):
             f"Actual Native compiler source revision: {identity['revision']}\n"
             f"Compiler bytes: {identity['size']}; SHA256: {identity['sha256']}\n"
             "Three native compiler generations matched; compiler and native sample identities are in compiler-proof.json.\n"
-            "The browser verifies this exact artifact hash before compiling. Pure bounded Core execution only; "
-            "no implicit host access, general WASI or stdout guarantee. Syntax highlighting remains presentation-only.\n\n"
+            "The browser verifies this exact artifact hash before compiling. Bounded Core execution with explicit reliable Web diagnostic callback or stack mode; "
+            "no implicit general host access, WASI or stdout guarantee. Syntax highlighting remains presentation-only.\n\n"
             + marker + text.split(marker,1)[1])
 
 

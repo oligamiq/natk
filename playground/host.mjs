@@ -7,8 +7,8 @@ export function createBacking(input, options={}) {
   demand(input instanceof Uint8Array && input.byteLength<=65536,'invalid input backing');
   const {runtimeReporting,...budgetOptions}=options;
   const rootEnd=input.indexOf(10);
-  const root=rootEnd>=0&&rootEnd<=16?new TextDecoder().decode(input.subarray(0,rootEnd)):'';
-  const authorizeRuntime=runtimeReporting==='stack'&&(root==='@web-stack'||root==='@web-stack-dbg');
+  const root=rootEnd>=0&&rootEnd<=17?new TextDecoder().decode(input.subarray(0,rootEnd)):'';
+  const authorizeRuntime=(runtimeReporting==='stack'&&(root==='@web-stack'||root==='@web-stack-dbg'))||(runtimeReporting==='callback'&&(root==='@web-callback'||root==='@web-callback-dbg'));
   demand(runtimeReporting===undefined||authorizeRuntime,'runtime reporting requires an explicit matching Web request');
   const limits={...LIMITS,...budgetOptions};
   for(const [name,ceiling] of Object.entries(LIMITS)){
@@ -67,9 +67,9 @@ export function createBacking(input, options={}) {
         for(let i=0;i<b.len;i+=4){
           const p=b.arr[i],s=b.arr[i+1],a=b.arr[i+2],e=b.arr[i+3];
           if(p===0n){
-            // Version 1, stack reporting. A sole header with count=0 is
+            // Version 1, explicit stack or callback reporting. A sole header with count=0 is
             // meaningful and cannot be replaced by an absent sideband.
-            if(!authorizeRuntime||s!==1n||a!==0n||e>BigInt(limits.maxDiagnosticWords/4|0)||BigInt(b.len-i-4)!==e*8n)return [ERR,h];
+            if(!authorizeRuntime||s!==1n||a!==(runtimeReporting==='callback'?1n:0n)||e>BigInt(limits.maxDiagnosticWords/4|0)||BigInt(b.len-i-4)!==e*8n)return [ERR,h];
             const sites=[];let prevFn=-1n,prevOffset=-1n;
             for(let row=i+4;row<b.len;row+=8){
               const [tag,kind,fn,offset,id,reason,start,end]=b.arr.subarray(row,row+8);
@@ -98,7 +98,7 @@ export function createBacking(input, options={}) {
       rows.push({property:Number(diagnostics.arr[i]),status:Number(diagnostics.arr[i+1]),start:Number(diagnostics.arr[i+2]),end:Number(diagnostics.arr[i+3])});
     }
     const result={wasm,diagnostics:rows};
-    if(authorizeRuntime){result.runtimeReporting=runtimeReport?'stack':null;result.runtimeSites=runtimeReport?.sites??[];}
+    if(authorizeRuntime){result.runtimeReporting=runtimeReport?runtimeReporting:null;result.runtimeSites=runtimeReport?.sites??[];}
     output=null;diagnostics=null;runtimeReport=null;return result;
   }
   return {imports,finish};

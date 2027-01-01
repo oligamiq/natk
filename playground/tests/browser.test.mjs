@@ -119,6 +119,38 @@ fn main() -> u64 {
  await type('fn main()->u64{return 42;}');await click('run');await waitState('done');
  assert.equal(await output(),'42');assert.equal(await ev('document.querySelector("#download").disabled'),false);
  console.log('Chrome actual compile/run default result 42, download enabled');
+ // The real verified package defaults to the explicit reliable Web route.
+ // Legacy pinned packages retain ordinary-only mode rather than falling back.
+ const reporting=await ev('document.querySelector("#reporting").value');
+ if(reporting==='callback'){
+  assert.equal(await ev('document.querySelector("#map-download").disabled'),false);
+  const overflow='fn add(a:u64,b:u64)->u64{a+b}fn main()->u64{return add(18446744073709551615,1);}';
+  const select=mode=>ev('document.querySelector("#reporting").value='+JSON.stringify(mode)+';document.querySelector("#reporting").dispatchEvent(new Event("change"));true');
+  const getArtifact=async()=>Buffer.from(await ev('(async()=>Array.from(new Uint8Array(await (await fetch(document.querySelector("#download-link").href)).arrayBuffer())))()'));
+  const getMap=()=>ev('(async()=>await (await fetch(document.querySelector("#map-download-link").href)).json())()');
+  await type(overflow);await click('run');await waitState('error');
+  assert.match(await ev('document.querySelector("#diagnostics").textContent'),/overflow.*site 1/);
+  const cb=await getArtifact(),map=await getMap();
+  assert.equal(map.mode,'callback');
+  assert.equal(map.artifact_sha256,createHash('sha256').update(cb).digest('hex'));
+  assert.deepEqual(WebAssembly.Module.imports(new WebAssembly.Module(cb)),[{module:'natk.runtime.diagnostics.v1',name:'panic',kind:'function'}]);
+  assert.equal(Buffer.from(overflow).subarray(map.sites[0][5],map.sites[0][6]).toString(),'a+b');
+  await select('stack');await click('compile');await waitState('done');
+  const stack=await getArtifact(),stackMap=await getMap();assert.equal(stackMap.mode,'stack');
+  assert.equal(WebAssembly.Module.imports(new WebAssembly.Module(stack)).length,0);
+  await select('ordinary');await click('compile');await waitState('done');
+  assert.deepEqual(await getArtifact(),stack);assert.equal(await ev('document.querySelector("#map-download").disabled'),true);
+  await select('callback');await ev('document.querySelector("#embed-map").checked=true;document.querySelector("#embed-map").dispatchEvent(new Event("change"));true');
+  await click('run');await waitState('error');assert.match(await ev('document.querySelector("#diagnostics").textContent'),/overflow.*site 1/);
+  const embedded=await getArtifact();
+  assert.equal(WebAssembly.Module.customSections(new WebAssembly.Module(embedded),'natk.runtime-diagnostics.v1').length,1);
+  assert.equal((await getMap()).artifact_sha256,createHash('sha256').update(embedded).digest('hex'));
+  await ev('document.querySelector("#embed-map").checked=false;document.querySelector("#embed-map").dispatchEvent(new Event("change"));true');
+  await select('ordinary');
+  console.log('Chrome actual Native reliable callback + external/embedded maps, stack byte-identical ordinary mode');
+  await type('fn main()->u64{return 42;}');await click('run');await waitState('done');
+ }else assert.equal(reporting,'ordinary');
+
  // Real download via in-page native Blob URL; no UI filesystem integration needed.
  const bytes=await ev('(async()=>Array.from(new Uint8Array(await (await fetch(document.querySelector("#download-link").href)).arrayBuffer())))()');
  const actual=Buffer.from(bytes);assert(WebAssembly.validate(actual));assert.equal((await WebAssembly.instantiate(actual)).instance.exports._start(),42n);

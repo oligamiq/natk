@@ -13,6 +13,10 @@ use alloc::words::Status;
 use alloc::words::push;
 use alloc::words::set;
 use alloc::words::truncate;
+use bootstrap::wasm_writer::byte as web_emit;
+use bootstrap::wasm_writer::uleb as web_uleb;
+use bootstrap::wasm_writer::sleb as web_sleb;
+
 
 #[copy]
 struct Decoded {next:u64,value:u64}
@@ -2114,4 +2118,255 @@ pub fn io_final_operations(out:&Block,file:bool,ready:bool,ok:u64,err:u64,policy
     let start:u64=body_declarations(&out,body.start,body.end);
     if start==missing()||start>body.end{return missing();}
     return retained_operations(&out,start,body.end,start,body.end);
+}
+
+// Native Web callback lowering is separate from pure_scalar_wasm. A fresh
+// caller-owned artifact is compared against the immutable baseline. The
+// runtime report rows remain baseline coordinates until independent proof.
+
+#[copy]
+struct WebBody {size:u64,row:u64}
+fn web_bad()->WebBody{return WebBody{size:missing(),row:missing()};}
+fn web_header(rows:&Block)->u64{
+    let n:u64=length(&rows);let mut p:u64=0;
+    while p<n{
+        if n-p<4{return missing();}
+        if check_word(&rows,p)==0{
+            let count:u64=check_word(&rows,p+3);
+            if check_word(&rows,p+1)!=1||check_word(&rows,p+2)!=0||count>2147483647||count!=(n-p-4)/8||(n-p-4)%8!=0{return missing();}
+            let mut row:u64=p+4;let mut id:u64=1;let mut old:u64=0;let mut oldfn:u64=0;
+            while row<n{
+                let fnid:u64=check_word(&rows,row+2);let at:u64=check_word(&rows,row+3);
+                let reason:u64=check_word(&rows,row+5);
+                if check_word(&rows,row)!=0||check_word(&rows,row+1)!=2||check_word(&rows,row+4)!=id||fnid>4294967295||at>4294967295||(id>1&&(at<=old||fnid<oldfn))||(reason!=1&&reason!=2)||check_word(&rows,row+6)>=check_word(&rows,row+7){return missing();}
+                old=at;oldfn=fnid;row=row+8;id=id+1;
+            }
+            return p;
+        }
+        p=p+4;
+    }
+    return missing();
+}
+pub fn web_has_sites(rows:&Block)->bool{
+    let p:u64=web_header(&rows);
+    return p!=missing()&&check_word(&rows,p+3)!=0;
+}
+fn web_copy(out:&mut Block,base:&Block,a:u64,z:u64)->bool{
+    if a>z||z>length(&base){return false;}
+    let mut p:u64=a;
+    while p<z{if !web_emit(&mut out,byte(&base,p,z)){return false;}p=p+1;}
+    return true;
+}
+fn web_equal(a:&Block,first:u64,end:u64,b:&Block,second:u64,last:u64)->bool{
+    if first>end||second>last||end-first!=last-second{return false;}
+    let mut i:u64=0;
+    while i<end-first{if byte(&a,first+i,end)!=byte(&b,second+i,last){return false;}i=i+1;}
+    return true;
+}
+fn web_sleb_size(id:u64)->u64{
+    let mut v:u64=id;let mut n:u64=1;
+    while v>=64{v=v>>7;n=n+1;}
+    return n;
+}
+fn web_guard(op:u64,prior:u64,prior2:u64,kind:u64,base:&Block,at:u64,end:u64)->bool{
+    if op!=0||prior!=4||at<2||byte(&base,at-1,end)!=64||byte(&base,at+1,end)!=11{return false;}
+    if kind==2{return prior2==90;}
+    return kind==1&&(prior2==86||prior2==84||prior2==69);
+}
+fn web_body_measure(base:&Block,rows:&Block,first:u64,end:u64,index:u64,initial:u64)->WebBody{
+    let start:u64=body_declarations(&base,first,end);
+    if start==missing(){return web_bad();}
+    let mut size:u64=start-first;let mut row:u64=initial;let mut p:u64=start;let mut prev:u64=missing();let mut prev2:u64=missing();
+    while p<end{
+        let op:u64=byte(&base,p,end);let z:u64=check_op_end(&base,p,end,op);
+        if z==missing()||z<=p||z>end{return web_bad();}
+        if row<length(&rows)&&check_word(&rows,row+3)<=p{
+            if check_word(&rows,row+3)!=p||check_word(&rows,row+2)!=index||!web_guard(op,prev,prev2,check_word(&rows,row+5),&base,p,end){return web_bad();}
+            size=size+3+web_sleb_size(check_word(&rows,row+4));row=row+8;
+        }
+        if op==16{
+            let call:Decoded=u32_leb(&base,p+1,z);
+            if call.next!=z||call.value>=4294967295{return web_bad();}
+            size=size+1+compact_width(call.value+1);
+        }else{size=size+z-p;}
+        if size>4294967295{return web_bad();}
+        prev2=prev;prev=op;p=z;
+    }
+    return WebBody{size:size,row:row};
+}
+fn web_entry(base:&Block,e:Section)->Decoded{
+    let count:Decoded=u32_leb(&base,e.start,e.end);
+    let name:Decoded=u32_leb(&base,count.next,e.end);
+    if count.value!=1||name.value!=6||name.next==missing(){return bad();}
+    return u32_leb(&base,name.next+7,e.end);
+}
+// Canonical final section/body lengths avoid fixed patch padding in Web
+// callback output. Measure every body and actual rewritten call extent.
+fn web_section_size(payload:u64)->u64{
+    return 1+compact_width(payload)+payload;
+}
+fn web_code_payload(base:&Block,rows:&Block,c:Section,header:u64)->u64{
+    let fc:Decoded=u32_leb(&base,c.start,c.end);
+    if fc.next==missing(){return missing();}
+    let mut size:u64=compact_width(fc.value);
+    let mut p:u64=fc.next;let mut i:u64=0;let mut row:u64=header+4;
+    while i<fc.value{
+        let body_size:Decoded=u32_leb(&base,p,c.end);
+        if body_size.next==missing()||body_size.value>c.end-body_size.next{return missing();}
+        let end:u64=body_size.next+body_size.value;
+        let measured:WebBody=web_body_measure(&base,&rows,body_size.next,end,i,row);
+        if measured.size==missing(){return missing();}
+        size=size+compact_width(measured.size)+measured.size;row=measured.row;p=end;i=i+1;
+        if size>4294967295{return missing();}
+    }
+    if p!=c.end||row!=length(&rows){return missing();}
+    return size;
+}
+// Exact caller reservation. Zero means a genuine no-site result.
+pub fn web_callback_size(base:&Block,rows:&Block)->u64{
+    let header:u64=web_header(&rows);
+    if header==missing()||!pure_scalar_wasm(&base){return missing();}
+    if check_word(&rows,header+3)==0{return 0;}
+    let n:u64=length(&base);let t:Section=section(&base,8,n,1);let f:Section=section(&base,t.end,n,3);
+    let e:Section=section(&base,f.end,n,7);let c:Section=section(&base,e.end,n,10);
+    let tc:Decoded=u32_leb(&base,t.start,t.end);let fc:Decoded=u32_leb(&base,c.start,c.end);let entry:Decoded=web_entry(&base,e);
+    if tc.value>=4294967295||fc.value>=4294967295||entry.next!=e.end||entry.value>=4294967295{return missing();}
+    let code_payload:u64=web_code_payload(&base,&rows,c,header);
+    if code_payload==missing(){return missing();}
+    let size:u64=8+web_section_size(compact_width(tc.value+1)+t.end-tc.next+4)+web_section_size(36+compact_width(tc.value))+web_section_size(f.end-f.start)+web_section_size(9+compact_width(entry.value+1))+web_section_size(code_payload);
+    if size>4294967295{return missing();}return size;
+}
+fn web_emit_name(out:&mut Block,a:str16,b:str16)->bool{
+    if !web_uleb(&mut out,a.byte_len+b.byte_len){return false;}
+    let mut i:u64=0;while i<a.byte_len{if !web_emit(&mut out,a[i]){return false;}i=i+1;}
+    i=0;while i<b.byte_len{if !web_emit(&mut out,b[i]){return false;}i=i+1;}
+    return true;
+}
+fn web_emit_body(base:&Block,rows:&Block,out:&mut Block,first:u64,end:u64,initial:u64)->u64{
+    let start:u64=body_declarations(&base,first,end);
+    if start==missing()||!web_copy(&mut out,&base,first,start){return missing();}
+    let mut p:u64=start;let mut row:u64=initial;
+    while p<end{
+        let op:u64=byte(&base,p,end);let z:u64=check_op_end(&base,p,end,op);
+        if z==missing()||z<=p||z>end{return missing();}
+        if row<length(&rows)&&check_word(&rows,row+3)==p{
+            if !web_emit(&mut out,65)||!web_sleb(&mut out,check_word(&rows,row+4))||!web_emit(&mut out,16)||!web_emit(&mut out,0){return missing();}
+            row=row+8;
+        }
+        if op==16{
+            let call:Decoded=u32_leb(&base,p+1,z);
+            if call.next!=z||!web_emit(&mut out,16)||!web_uleb(&mut out,call.value+1){return missing();}
+        }else if !web_copy(&mut out,&base,p,z){return missing();}
+        p=z;
+    }
+    return row;
+}
+fn web_write_section(out:&mut Block,id:u64,size:u64)->bool{
+    return web_emit(&mut out,id)&&web_uleb(&mut out,size);
+}
+fn web_encode(base:&Block,rows:&Block,out:&mut Block,capacity:u64)->bool{
+    let n:u64=length(&base);let t:Section=section(&base,8,n,1);let f:Section=section(&base,t.end,n,3);
+    let e:Section=section(&base,f.end,n,7);let c:Section=section(&base,e.end,n,10);
+    let tc:Decoded=u32_leb(&base,t.start,t.end);let fc:Decoded=u32_leb(&base,c.start,c.end);let entry:Decoded=web_entry(&base,e);
+    let header:u64=web_header(&rows);if header==missing(){return false;}
+    let total:u64=web_code_payload(&base,&rows,c,header);if total==missing(){return false;}
+    if length(&out)!=0||!web_copy(&mut out,&base,0,8){return false;}
+    if !web_write_section(&mut out,1,compact_width(tc.value+1)+t.end-tc.next+4)||!web_uleb(&mut out,tc.value+1)||!web_copy(&mut out,&base,tc.next,t.end)||!web_emit(&mut out,96)||!web_emit(&mut out,1)||!web_emit(&mut out,127)||!web_emit(&mut out,0){return false;}
+    if !web_write_section(&mut out,2,36+compact_width(tc.value))||!web_emit(&mut out,1)||!web_emit_name(&mut out,"natk.runtime.","diagnostics.v1")||!web_emit_name(&mut out,"panic","")||!web_emit(&mut out,0)||!web_uleb(&mut out,tc.value){return false;}
+    if !web_write_section(&mut out,3,f.end-f.start)||!web_copy(&mut out,&base,f.start,f.end){return false;}
+    if !web_write_section(&mut out,7,9+compact_width(entry.value+1))||!web_emit(&mut out,1)||!web_emit_name(&mut out,"_start","")||!web_emit(&mut out,0)||!web_uleb(&mut out,entry.value+1){return false;}
+    if !web_write_section(&mut out,10,total)||!web_uleb(&mut out,fc.value){return false;}
+    let mut p:u64=fc.next;let mut row:u64=header+4;let mut i:u64=0;
+    while i<fc.value{
+        let b:Decoded=u32_leb(&base,p,c.end);let end:u64=b.next+b.value;
+        let measured:WebBody=web_body_measure(&base,&rows,b.next,end,i,row);
+        if measured.size==missing()||!web_uleb(&mut out,measured.size){return false;}
+        row=web_emit_body(&base,&rows,&mut out,b.next,end,row);
+        if row!=measured.row{return false;}
+        p=end;i=i+1;
+    }
+    return p==c.end&&row==length(&rows)&&length(&out)==capacity;
+}
+fn web_exact_name(b:&Block,at:u64,end:u64,a:str16,z:str16)->u64{
+    let len:Decoded=u32_leb(&b,at,end);
+    if len.next==missing()||len.value!=a.byte_len+z.byte_len||len.value>end-len.next{return missing();}
+    let mut i:u64=0;while i<a.byte_len{if byte(&b,len.next+i,end)!=a[i]{return missing();}i=i+1;}
+    i=0;while i<z.byte_len{if byte(&b,len.next+a.byte_len+i,end)!=z[i]{return missing();}i=i+1;}
+    return len.next+len.value;
+}
+// Validate exact independent parsed transition, not reencoder output length
+// alone. The original proof report is consumed exactly once; new absolute
+// offsets are written only at matched final opcode boundaries.
+fn web_compare_body(base:&Block,out:&Block,rows:&mut Block,a:u64,z:u64,b:u64,end:u64,index:u64,initial:u64)->u64{
+    let start:u64=body_declarations(&base,a,z);let next:u64=body_declarations(&out,b,end);
+    if start==missing()||next==missing()||!web_equal(&base,a,start,&out,b,next){return missing();}
+    let mut p:u64=start;let mut q:u64=next;let mut row:u64=initial;let mut prev:u64=missing();let mut prev2:u64=missing();
+    while p<z{
+        let op:u64=byte(&base,p,z);let after:u64=check_op_end(&base,p,z,op);
+        if after==missing()||after<=p||after>z{return missing();}
+        if row<length(&rows)&&check_word(&rows,row+3)<=p{
+            let id:u64=check_word(&rows,row+4);let reason:u64=check_word(&rows,row+5);
+            if check_word(&rows,row+3)!=p||check_word(&rows,row+2)!=index||!web_guard(op,prev,prev2,reason,&base,p,z)||byte(&out,q,end)!=65{return missing();}
+            // Positive i32 signed LEB has the same decoded value as unsigned,
+            // but must terminate with a clear sign bit.
+            let immediate:Decoded=u32_leb(&out,q+1,end);
+            if immediate.next==missing()||immediate.value!=id||(byte(&out,immediate.next-1,end)&64)!=0||sleb_end(&out,q+1,end,32)!=immediate.next||byte(&out,immediate.next,end)!=16{return missing();}
+            let call:Decoded=u32_leb(&out,immediate.next+1,end);
+            if call.next==missing()||call.value!=0||byte(&out,call.next,end)!=0||byte(&out,call.next+1,end)!=11{return missing();}
+            q=call.next;
+            if !compact_set(&mut rows,row+2,index+1)||!compact_set(&mut rows,row+3,q){return missing();}
+            row=row+8;
+        }
+        let final_op:u64=byte(&out,q,end);let final_after:u64=check_op_end(&out,q,end,final_op);
+        if final_op!=op||final_after==missing()||final_after<=q||final_after>end{return missing();}
+        if op==16{
+            let old:Decoded=u32_leb(&base,p+1,after);let shifted:Decoded=u32_leb(&out,q+1,final_after);
+            if old.next!=after||shifted.next!=final_after||shifted.value!=old.value+1{return missing();}
+        }else if !web_equal(&base,p,after,&out,q,final_after){return missing();}
+        prev2=prev;prev=op;p=after;q=final_after;
+    }
+    if q!=end{return missing();}return row;
+}
+fn web_compare(base:&Block,out:&Block,rows:&mut Block)->bool{
+    if !pure_scalar_wasm(&base)||!web_equal(&base,0,8,&out,0,8){return false;}
+    let n:u64=length(&base);let m:u64=length(&out);
+    let t:Section=section(&base,8,n,1);let f:Section=section(&base,t.end,n,3);let e:Section=section(&base,f.end,n,7);let c:Section=section(&base,e.end,n,10);
+    let nt:Section=section(&out,8,m,1);let imp:Section=section(&out,nt.end,m,2);let nf:Section=section(&out,imp.end,m,3);let ne:Section=section(&out,nf.end,m,7);let nc:Section=section(&out,ne.end,m,10);
+    if nt.start==missing()||imp.start==missing()||nf.start==missing()||ne.start==missing()||nc.start==missing()||nc.end!=m{return false;}
+    let tc:Decoded=u32_leb(&base,t.start,t.end);let ntc:Decoded=u32_leb(&out,nt.start,nt.end);
+    if ntc.value!=tc.value+1||types(&out,nt)!=ntc.value||nt.end-nt.start<4||!web_equal(&base,tc.next,t.end,&out,ntc.next,nt.end-4){return false;}
+    let tail:u64=nt.end-4;
+    if byte(&out,tail,nt.end)!=96||byte(&out,tail+1,nt.end)!=1||byte(&out,tail+2,nt.end)!=127||byte(&out,tail+3,nt.end)!=0{return false;}
+    let imports:Decoded=u32_leb(&out,imp.start,imp.end);
+    if imports.value!=1||imports.next==missing(){return false;}
+    let mod_end:u64=web_exact_name(&out,imports.next,imp.end,"natk.runtime.","diagnostics.v1");
+    if mod_end==missing(){return false;}
+    let name_end:u64=web_exact_name(&out,mod_end,imp.end,"panic","");
+    if name_end==missing()||byte(&out,name_end,imp.end)!=0{return false;}
+    let ty:Decoded=u32_leb(&out,name_end+1,imp.end);
+    if ty.next!=imp.end||ty.value!=tc.value||!web_equal(&base,f.start,f.end,&out,nf.start,nf.end){return false;}
+    let count:u64=functions(&base,f,tc.value);
+    let oldentry:Decoded=web_entry(&base,e);let newentry:Decoded=web_entry(&out,ne);
+    if count==missing()||!exports(&out,ne,count+1)||oldentry.next!=e.end||newentry.next!=ne.end||newentry.value!=oldentry.value+1||!code(&out,nc,count,count+1){return false;}
+    let fc:Decoded=u32_leb(&base,c.start,c.end);let nfc:Decoded=u32_leb(&out,nc.start,nc.end);
+    if fc.value!=count||nfc.value!=count{return false;}
+    let mut p:u64=fc.next;let mut q:u64=nfc.next;let mut i:u64=0;let header:u64=web_header(&rows);
+    if header==missing(){return false;}let mut row:u64=header+4;
+    while i<count{
+        let a:Decoded=u32_leb(&base,p,c.end);let b:Decoded=u32_leb(&out,q,nc.end);
+        if a.next==missing()||b.next==missing()||a.value>c.end-a.next||b.value>nc.end-b.next{return false;}
+        row=web_compare_body(&base,&out,&mut rows,a.next,a.next+a.value,b.next,b.next+b.value,i,row);
+        if row==missing(){return false;}p=a.next+a.value;q=b.next+b.value;i=i+1;
+    }
+    return p==c.end&&q==nc.end&&row==length(&rows)&&compact_set(&mut rows,header+2,1);
+}
+pub fn web_callback_zero(base:&Block,rows:&mut Block)->bool{
+    if web_callback_size(&base,&rows)!=0{return false;}
+    let header:u64=web_header(&rows);
+    return compact_set(&mut rows,header+2,1);
+}
+pub fn web_callback_artifact(base:&Block,rows:&mut Block,out:&mut Block,capacity:u64)->bool{
+    if capacity==0||capacity==missing()||web_callback_size(&base,&rows)!=capacity{return false;}
+    if !web_encode(&base,&rows,&mut out,capacity){return false;}
+    return web_compare(&base,&out,&mut rows);
 }

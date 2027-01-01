@@ -11,12 +11,12 @@ from dataclasses import dataclass
 import hashlib
 from compiler_features import Composition, FeatureError, _tokens, _match, PAIRS
 
-# E3a baseline plus reviewed Web stack trace/reporting additions.
+# E3a baseline plus reviewed Web stack/callback trace/reporting additions.
 # The exact guarded target functions and gated adapter imports are unchanged.
 # Any change to these sources requires re-auditing the overlay against the
 # actual source and rerunning all restricted artifact acceptance tests.
 REVIEWED_SOURCE_SHA256 = {
-    "bootstrap::bundle_codegen": "70b2c9b8dbfa95ec1b1841c518a08a2767a0b7d41061fe1bddfa4a6d75cad2b0",
+    "bootstrap::bundle_codegen": "40cb06e1c61d2503da5c7c4a1d3d74b27b3a2f2b65cba75d9c4dff4e81293715",
     "bootstrap::wasi_adapter_p1": "5a8cff187a39e65505e7bd9f547d81332988e0c099e77d675bee219534b00c61",
     "bootstrap::wasi_adapter_component": "c3ed89dbe5a1065535613a951222b029de80dead2e87c157ee87de71ce4bb2d3",
     "bootstrap::wasi_adapter_support": "1de222b8fbb405f2bb6840a64628fe61a17e2da0fa3b072ff598d0c50f2d58f6",

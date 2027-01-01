@@ -3,13 +3,14 @@ export const MAX_SOURCE_BYTES = 65536;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const pathPattern = /^[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*$/;
-export function frame(root, modules = [], maxBytes = MAX_SOURCE_BYTES) {
+export function frame(root, modules = [], maxBytes = MAX_SOURCE_BYTES, rootMarker = '') {
+  if (!['','@web-stack','@web-stack-dbg','@web-callback','@web-callback-dbg'].includes(rootMarker)) throw Error('invalid explicit Web root');
   if (!Array.isArray(modules) || modules.length > 64) throw Error('module count budget exceeded');
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > MAX_SOURCE_BYTES) throw Error('invalid source budget');
   const sorted = modules.map(({path, source})=>({path, source})).sort((a,b)=>a.path<b.path?-1:a.path>b.path?1:0);
   const names = new Set(), pieces=[], entries=[];
   let size=0;
-  for (const {path, source} of [{path:'',source:root},...sorted]) {
+  for (const {path, source} of [{path:rootMarker,source:root},...sorted]) {
     if (typeof path!=='string' || (entries.length && (!pathPattern.test(path)||path.length>128))) throw Error('invalid module path');
     if (names.has(path)) throw Error('duplicate module path');
     names.add(path);
@@ -21,7 +22,7 @@ export function frame(root, modules = [], maxBytes = MAX_SOURCE_BYTES) {
     const start=size+header.length, end=start+body.length;
     size=end+trailer.length;
     if(size>maxBytes) throw Error('source budget exceeded');
-    entries.push({path:path||'<entry>',start,end,headerStart:start-header.length,body});
+    entries.push({path:entries.length?path:'<entry>',start,end,headerStart:start-header.length,body});
     pieces.push(header,body,trailer);
   }
   const bytes=new Uint8Array(size);let pos=0;

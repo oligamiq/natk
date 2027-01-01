@@ -34,7 +34,7 @@ use bootstrap::resolve::Resolution;
 use bootstrap::resolve::build;
 use bootstrap::resolve::request_target;
 use bootstrap::resolve::request_optimize;
-use bootstrap::resolve::request_web_stack;
+use bootstrap::resolve::request_web_mode;
 use bootstrap::resolve::lookup;
 use bootstrap::resolve::record_field as symbol_field;
 use bootstrap::resolve::record_count as symbol_count;
@@ -157,6 +157,7 @@ use bootstrap::artifact_verify::function_range_operations;
 use bootstrap::artifact_verify::function_check_operations;
 use bootstrap::artifact_verify::function_check_body_operations;
 use bootstrap::artifact_verify::function_operator_start;
+use bootstrap::artifact_verify::web_has_sites;
 use bootstrap::artifact_verify::pending_test_wasm;
 use bootstrap::artifact_verify::pending_slice_wasm;
 use bootstrap::artifact_verify::pending_sequence_wasm;
@@ -923,7 +924,7 @@ fn statement_evidence(s:&Input,symbols:&Block,sigs:&Block)->StatementEvidence{
         i=i+1;
     }
     let mut trace:u64=0;
-    let web:bool=request_web_stack(&s,&symbols);
+    let web:bool=request_web_mode(&s,&symbols)!=0;
     if check_end!=0||web{
         if host_count(&sigs)!=0||finite_statement_effect(&s,&symbols,&sigs){return invalid_statement_evidence(2,check_start,check_end);}
         trace=check_trace_words(&s,&sigs);
@@ -1186,7 +1187,7 @@ pub fn finish_prepare_bundle(s:&Input,symbols:&Block,layout:&mut Block,sigs:&mut
     if combined.code!=0{return preparation(pack_status(107,combined.start,combined.end),0);}
     if (target==4||target==5||target==6)&&(combined.value!=0||evidence.proof_words!=0||evidence.trace_words!=0){return preparation(107,0);}
     let mut diagnostic_words:u64=combined.value;
-    if request_web_stack(&s,&symbols){
+    if request_web_mode(&s,&symbols)!=0{
         // A versioned header is mandatory even for zero surviving sites.
         // Each possible trace row reserves at most two four-word records.
         let maximum:u64=evidence.trace_words/6*8;
@@ -1730,15 +1731,51 @@ pub fn compile_prepared_with_proofs_and_diagnostics(s:&Input,symbols:&Block,layo
     let warnings:CheckResult=warning_catalog(&s,&symbols,&sigs);
     let evidence:StatementEvidence=statement_evidence(&s,&symbols,&sigs);
     let combined:CheckResult=combined_warning_catalog(warnings,evidence);
-    let web:bool=request_web_stack(&s,&symbols);
+    let web:bool=request_web_mode(&s,&symbols)!=0;
     if combined.code!=0||(combined.value==0&&!web){return pack_status(107,combined.start,combined.end);}
     if evidence.proof_words==0&&evidence.trace_words==0{return pack_status(107,evidence.start,evidence.end);}
     let emitted:u64=emit_proven_bundle(&s,&symbols,&layout,&sigs,&mut locals,&mut states,&mut decls,&mut code,&mut out,&mut proofs,evidence.proof_words,evidence.trace_words,true);
     if emitted!=0{return emitted;}
     let collected:u64=collect_combined_expectations(&s,&symbols,&sigs,&out,&proofs,&states,&mut diagnostics,combined,evidence.trace_words!=0);
     if collected!=0{return collected;}
-    if web{return collect_web_stack_sites(&out,&proofs,&mut diagnostics);}
+    if web{
+        let collected_sites:u64=collect_web_stack_sites(&out,&proofs,&mut diagnostics);
+        if collected_sites!=0{return collected_sites;}
+        if request_web_mode(&s,&symbols)==2&&web_has_sites(&diagnostics)&&callback_hard_scope(&s,&symbols,&sigs){return 107;}
+    }
     return 0;
+}
+// The baseline hard proof must not be mistaken for a proof of a different
+// imported callback artifact. Until final hard-scope reproof is available,
+// refuse all hard scopes when a physical callback insertion is needed.
+fn callback_hard_scope(s:&Input,symbols:&Block,sigs:&Block)->bool{
+    let mut i:u64=0;
+    while i<record_count(&sigs){
+        if record_field(&sigs,i,0)==1&&record_field(&sigs,i,10)==0{
+            let group:OptimizationGroup=function_optimization(&s,&symbols,&sigs,i);
+            if group.code!=0||group.hard!=0{return true;}
+            let end:u64=record_field(&sigs,i,9);
+            let mut pos:u64=token_span(next(&s,record_field(&sigs,i,8))).end;
+            while pos<end{
+                let token:Token=next(&s,pos);
+                if symbol(&s,token)==125{break;}
+                match statement(&s,pos,end,true){
+                    Parsed::Ok(n)=>{
+                        if n.kind==43{
+                            match attributes(&s,n.start,n.body_start){
+                                Parsed::Ok(a)=>{let g:OptimizationGroup=optimization_group(&s,a);if g.code!=0||g.hard!=0{return true;}},
+                                Parsed::Err(e)=>{return true;},
+                            }
+                        }
+                        if n.end<=pos{return true;}pos=n.end;
+                    },
+                    Parsed::Err(e)=>{return true;},
+                }
+            }
+        }
+        i=i+1;
+    }
+    return false;
 }
 // Only live compacted check traces, already checked against the exact
 // source operation and every final Unreachable. The version header and

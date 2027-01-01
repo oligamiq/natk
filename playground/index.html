@@ -23,6 +23,9 @@
     <textarea id="source" rows="14" spellcheck="false" autocomplete="off" autocapitalize="off" aria-label="Natk source"></textarea>
     <div id="modules"></div>
     <button type="button" class="secondary" id="add-module">＋ モジュールを追加</button>
+    <label for="reporting">実行時診断</label>
+    <select id="reporting"><option value="callback" selected>確実な診断 (callback)</option><option value="stack">軽量診断 (stack)</option><option value="ordinary">通常 Core (なし)</option></select>
+    <label><input type="checkbox" id="embed-map"> 診断マップをWasmに埋め込む</label>
     <div class="actions">
       <button id="run" type="button" disabled>▶ 実行</button>
       <button id="compile" type="button" class="secondary" disabled>コンパイルのみ</button>
@@ -36,12 +39,14 @@
     <div class="artifact"><div><strong>Core Wasm</strong><span id="size">未生成</span></div>
       <button id="download" type="button" class="secondary" disabled>Wasmを保存</button>
       <a id="download-link" download="main.wasm" hidden></a>
+      <button id="map-download" type="button" class="secondary" disabled>診断マップを保存</button>
+      <a id="map-download-link" download="main.runtime-map.json" hidden></a>
       <button id="show-wat" type="button" class="secondary" disabled>WAT表示</button>
     </div>
     <h3>WAT</h3><pre id="wat" aria-live="polite">—</pre>
     <h3>診断</h3><pre id="diagnostics" aria-live="polite">—</pre>
     <details><summary>実行できる範囲</summary>
-      <p>現行Natk自己ホストコンパイラの純粋Coreサブセット。参照、型、モジュール、最適化検査を実際にコンパイルします。標準I/O、WASI、外部ホスト呼び出しは実行対象外です。</p>
+      <p>現行Natk自己ホストコンパイラの純粋Coreサブセット。参照、型、モジュール、最適化検査を実際にコンパイルします。標準I/O、WASI、一般の外部ホスト呼び出しは実行対象外です。確実な診断では、検証済みの組み込みチェックの専用通知だけを許可します。stackはコードを変えず、ブラウザのスタックが対応している場合に位置を示します。</p>
       <p>入力64KiB、明示的ホスト記憶8MiB、Wasm出力1MiB、各Worker実行5秒。準備済みコンパイラ以外にソースを送信しません。</p>
       <p id="revision"></p>
     </details>
