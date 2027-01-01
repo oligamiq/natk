@@ -43,6 +43,7 @@ function accepted(name,src=root,target=''){
  return result;
 }
 const release=accepted('trusted and verified keyed/length');
+accepted('trusted and verified keyed/length Debug',root,'@core-debug');
 accepted('maximum decimal costs',root.replace('core_memoryless,8,1','core_memoryless,18446744073709551615,18446744073709551615'));
 accepted('default and core distinct cost',root.replace('core_memoryless,0,1','core_memoryless,10,1'));
 accepted('tail forwarding',root.replace('return byte(&s,k);','byte(&s,k)'));
@@ -71,14 +72,13 @@ for(const [name,src,target] of [
  ['generic body statement',root+'\nfn unused<T>(s:&Input,x:T)->u64{#[flavor(stable_read,s,verified)] let n:u64=size(&s);return n;}'],
  ['unused generic struct',root+'\n#[copy] #[flavor(stable_read,s,verified)] struct Unused<T>{value:T}'],
  ['unsupported WASI',root,'@wasi-p1'],
- ['unsupported existing host debug backend',root,'@core-debug'],
 ]){
  const result=compile(src,target);
  assert.notEqual(result.status,0n,name);
  assert(!result.wasm,name+' must not publish artifact');
  rejected++;
 }
-console.log(JSON.stringify({accepted:6,rejected,releaseBytes:release.wasm.length,contractBoundary:'native validation, not read-call elimination'}));
+console.log(JSON.stringify({accepted:7,rejected,releaseBytes:release.wasm.length,contractBoundary:'native validation, not read-call elimination'}));
 
 const storage=`
 resource Provider; resource Block;
@@ -104,6 +104,7 @@ fn main()->u64{match open(){ProviderResult::Ok(p)=>{let n:u64=work(&p);return n+
 const validStorage=compile(storage);assert.equal(validStorage.status,0n,'Block contracts');
 assert(validStorage.wasm&&WebAssembly.validate(validStorage.wasm));
 assert.equal(run(validStorage.wasm,[]),9n,'exact Block Ok/Err and length semantics');
+const debugStorage=compile(storage,'@core-debug');assert.equal(debugStorage.status,0n,'Block Debug');assert(debugStorage.wasm&&WebAssembly.validate(debugStorage.wasm));assert.equal(run(debugStorage.wasm,[]),9n);
 for(const src of [
  storage.replace('stable_read_keyed,b,index,trusted_abi','stable_read,b,trusted_abi'),
  storage.replace('stable_read_keyed,b,k,verified','stable_read_keyed,b,k,trusted_abi'),

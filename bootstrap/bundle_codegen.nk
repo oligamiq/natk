@@ -124,6 +124,8 @@ use bootstrap::semantic::OptimizationAttr;
 use bootstrap::semantic::optimization_group;
 use bootstrap::semantic::optimization_attribute;
 use bootstrap::artifact_verify::pure_scalar_wasm;
+use bootstrap::artifact_verify::legacy_sync_debug_mask_valid;
+use bootstrap::artifact_verify::legacy_sync_backing_wasm;
 use bootstrap::artifact_verify::compact_pure;
 use bootstrap::artifact_verify::identity_pure;
 use bootstrap::codegen_body::emit_function_result_profile;
@@ -1115,11 +1117,29 @@ fn debug_ordinary(sigs:&Block,target:u64)->bool{
     }
     return true;
 }
+// Separate from the pure proof gate: only real legacy synchronous
+// Input/Storage roles, exact complete families, never Web reporting.
+fn legacy_sync_debug_mask(s:&Input,symbols:&Block,sigs:&Block,target:u64)->u64{
+    if target!=0||request_web_mode(&s,&symbols)!=0{return 0;}
+    let mut mask:u64=0;let mut i:u64=0;
+    while i<record_count(&sigs){
+        if record_field(&sigs,i,0)==1{
+            if (record_field(&sigs,i,6)&2)!=0{return 0;}
+            let prim:u64=record_field(&sigs,i,10);
+            if prim!=0{
+                if prim>14||prim==13{return 0;}
+                let bit:u64=1<<(prim-1);if (mask&bit)!=0{return 0;}mask=mask|bit;
+            }
+        }i=i+1;
+    }
+    if !legacy_sync_debug_mask_valid(mask){return 0;}return mask;
+}
 // Debug permits ordinary Core, the exact terminal single-interest
 // planner and verified Core/P1/P2/P3 terminal I/O (real source policy emission). Other
 // effects/targets must not silently use release policy.
 fn debug_output_supported(s:&Input,symbols:&Block,sigs:&Block,target:u64)->bool{
     if debug_ordinary(&sigs,target){return true;}
+    if legacy_sync_debug_mask(&s,&symbols,&sigs,target)!=0{return true;}
     if target<=3&&io_group(&sigs){return true;}
     if target==0&&source_group(&sigs){return true;}
     if target!=0||host_count(&sigs)!=0||callable_count(&sigs)!=1{return false;}
@@ -1823,6 +1843,13 @@ fn compile_prepared_inner(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,loca
         if optimize{compact=compact_pure(&mut out,&mut states);}else{compact=identity_pure(&mut out,&mut states);}
         if compact==11{return compiled(211,false);}if compact!=0{return compiled(104,false);}
         return compiled(final_function_requirements(&s,&symbols,&sigs,&out,&states),false);
+    }
+    // Only the newly admitted legacy Debug path gets this exact independent
+    // backing shape verifier. The established Release bytes/status are not
+    // changed, and no pure/diagnostic proof is claimed for host effects.
+    if !optimize{
+        let mask:u64=legacy_sync_debug_mask(&s,&symbols,&sigs,target);
+        if mask!=0&&!legacy_sync_backing_wasm(&out,mask){return compiled(104,false);}
     }
     // Existing bootstrap backing ABI stays on its established path.
     // For the distinct Co-Drive capability, verify actual final bytes

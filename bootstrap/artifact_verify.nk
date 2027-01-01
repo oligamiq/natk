@@ -1316,6 +1316,79 @@ pub fn codrive_scalar_wasm(out:&Block)->bool{
     return code(&out,c,defined,type_count);
 }
 
+// Exact bounded synchronous legacy Debug family. The optional truncate
+// role does not grant storage alone. Publication/report are separate
+// capabilities and not admitted by this predicate.
+pub fn legacy_sync_debug_mask_valid(mask:u64)->bool{
+    if mask==0||(mask&(~12287))!=0{return false;}
+    let input:u64=mask&15;let storage:u64=mask&4080;
+    return (input==0||input==15)&&(storage==0||storage==4080)&&((mask&8192)==0||storage==4080);
+}
+fn legacy_debug_field(b:&Block,p:u64,limit:u64,id:u64)->u64{
+    let mut abi:str16="natk.storage.v1";if id<=4{abi="natk.input.v1";}
+    let q:u64=exact_name(&b,p,limit,abi);if q==missing(){return missing();}
+    if id==1{return exact_name(&b,q,limit,"input_open");}if id==2{return exact_name(&b,q,limit,"input_len");}
+    if id==3{return exact_name(&b,q,limit,"input_byte");}if id==4{return exact_name(&b,q,limit,"input_close");}
+    if id==5{return exact_name(&b,q,limit,"provider_open");}if id==6{return exact_name(&b,q,limit,"block_alloc");}
+    if id==7{return exact_name(&b,q,limit,"block_len");}if id==8{return exact_name(&b,q,limit,"block_get");}
+    if id==9{return exact_name(&b,q,limit,"block_push");}if id==10{return exact_name(&b,q,limit,"block_set");}
+    if id==11{return exact_name(&b,q,limit,"block_close");}if id==12{return exact_name(&b,q,limit,"provider_close");}
+    if id==14{return exact_name(&b,q,limit,"block_truncate");}return missing();
+}
+// Independent physical lanes from the existing runtime owner protocol,
+// not types or primitive names supplied by the source resolver.
+fn legacy_debug_signature(b:&Block,t:Section,index:u64,id:u64)->bool{
+    let shape:Section=codrive_type(&b,t,index);if shape.start==missing(){return false;}
+    let mut inputs:u64=1;let mut outputs:u64=2;
+    if id==1||id==5{inputs=0;}
+    if id==3{inputs=2;}
+    if id==4||id==11{outputs=0;}
+    if id==6||id==8||id==9||id==14{inputs=2;outputs=3;}
+    if id==10{inputs=3;outputs=3;}
+    let p:u64=i64_vec(&b,shape.start,shape.end,inputs);
+    if p==missing(){return false;}
+    return i64_vec(&b,p,shape.end,outputs)==shape.end;
+}
+fn legacy_debug_imports(b:&Block,t:Section,sec:Section,expected:u64)->u64{
+    let count:Decoded=u32_leb(&b,sec.start,sec.end);
+    if count.next==missing()||count.value==0||count.value>13{return missing();}
+    let mut p:u64=count.next;let mut i:u64=0;let mut mask:u64=0;
+    while i<count.value{
+        let mut id:u64=1;let mut z:u64=missing();
+        while id<=14{
+            if id!=13{
+                let bit:u64=1<<(id-1);
+                if (expected&bit)!=0&&(mask&bit)==0{z=legacy_debug_field(&b,p,sec.end,id);if z!=missing(){break;}}
+            }
+            id=id+1;
+        }
+        if id>14||z==missing()||byte(&b,z,sec.end)!=0{return missing();}
+        p=exact_u32(&b,z+1,sec.end,i);
+        if p==missing()||!legacy_debug_signature(&b,t,i,id){return missing();}
+        mask=mask|(1<<(id-1));i=i+1;
+    }
+    if p!=sec.end||mask!=expected{return missing();}
+    return count.value;
+}
+// Read-only independent shape/instruction check on the actual initialized
+// backing Debug bytes. This is not a general Wasm stack/type validator.
+// Strict independent Wasm validation/host ABI verification still applies.
+pub fn legacy_sync_backing_wasm(out:&Block,expected:u64)->bool{
+    if !legacy_sync_debug_mask_valid(expected){return false;}
+    let end:u64=length(&out);
+    if end<8{return false;}
+    if byte(&out,0,end)!=0||byte(&out,1,end)!=97||byte(&out,2,end)!=115||byte(&out,3,end)!=109||byte(&out,4,end)!=1||byte(&out,5,end)!=0||byte(&out,6,end)!=0||byte(&out,7,end)!=0{return false;}
+    let t:Section=section(&out,8,end,1);if t.start==missing(){return false;}
+    let type_count:u64=types(&out,t);if type_count==missing(){return false;}
+    let imp:Section=section(&out,t.end,end,2);if imp.start==missing(){return false;}
+    let imports:u64=legacy_debug_imports(&out,t,imp,expected);if imports==missing(){return false;}
+    let f:Section=section(&out,imp.end,end,3);if f.start==missing(){return false;}
+    let defined:u64=codrive_functions(&out,f,imports,type_count);if defined==missing(){return false;}
+    let e:Section=section(&out,f.end,end,7);if e.start==missing()||!codrive_entry(&out,t,e,imports,type_count){return false;}
+    let c:Section=section(&out,e.end,end,10);if c.start==missing()||c.end!=end{return false;}
+    return code(&out,c,defined,type_count);
+}
+
 // Independent typed-accountable raw field IDs 0..19. These exact
 // names/signatures are not read from the source signature table.
 fn scoped_field(b:&Block,p:u64,limit:u64,id:u64)->u64{

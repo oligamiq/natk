@@ -17,8 +17,8 @@ resource Input;
 #[flavor(stable_read,s,verified)] #[flavor_cost(core_memoryless,8,1)] fn length(s:&Input)->u64{return size(&s);}
 `;
 const main=body=>prelude+'fn main()->u64{match open(){Open::Ok(s)=>{'+body+'},Open::Err(e)=>{return e;},}}';
-function compile(src){
- const backing=createBacking(Uint8Array.from(Buffer.from('\n'+Buffer.byteLength(src)+'\n'+src+'\n@\n')));
+function compile(src,marker=''){
+ const backing=createBacking(Uint8Array.from(Buffer.from(marker+'\n'+Buffer.byteLength(src)+'\n'+src+'\n@\n')));
  const i=new WebAssembly.Instance(compiler,backing.imports);
  const status=i.exports._start();const {wasm}=backing.finish();
  assert.equal(status,0n);assert(wasm&&WebAssembly.validate(wasm));return wasm;
@@ -45,8 +45,10 @@ for(const [name,body,host,expected] of [
 ]){
  const src=main(body);
  const baseline=compile(src.replaceAll('core_memoryless,8,1','core_memoryless,0,1').replaceAll('core_memoryless,12,1','core_memoryless,0,1'));
- const optimized=compile(src);
- const before=execute(baseline,[3,7]),after=execute(optimized,[3,7]);
+ const optimized=compile(src),debug=compile(src,'@core-debug');
+ const before=execute(baseline,[3,7]),after=execute(optimized,[3,7]),observed=execute(debug,[3,7]);
+ assert.equal(observed.result,expected,name+' Debug result');assert.equal(observed.counts[host],2,name+' Debug retains both actual host calls');
+ assert.equal(staticCalls(debug),staticCalls(baseline),name+' Debug retains physical calls');
  assert.equal(before.result,expected,name);assert.equal(after.result,expected,name);
  assert.equal(before.counts[host],2,name+' baseline physical host behavior');
  assert.equal(after.counts[host],1,name+' optimized actual host call count');
@@ -54,7 +56,7 @@ for(const [name,body,host,expected] of [
  if(host==='input_byte'){
    const trap=execute(optimized,[]);assert(trap.error,name+' retains first bounds failure');assert.equal(trap.counts[host],1);
  }
- console.log(name+': physical call -1, host 2 -> 1');
+ console.log(name+': Release physical call -1, host 2 -> 1; Debug physical/runtime calls retained 2');
 }
 for(const [name,body,expected] of [
  ['different key','let a:u64=byte(&s,0);let b:u64=byte(&s,1);close(s);return a+b;',10n],
@@ -96,10 +98,11 @@ fn work(p:&Provider)->u64{match allocate(&p,1){BlockResult::Ok(b)=>{let mut x:Bl
 const baseBlock=compile(block.replace('core_memoryless,12,1','core_memoryless,0,1'));
 const optimizedBlock=compile(block);
 let a=execute(baseBlock,[]),b=execute(optimizedBlock,[]);
+const debugBlock=compile(block,'@core-debug'),debugResult=execute(debugBlock,[]);assert.equal(debugResult.result,709n);assert.equal(debugResult.counts.block_get,4);assert.equal(staticCalls(debugBlock),staticCalls(baseBlock));
 assert.equal(a.result,709n);assert.equal(b.result,709n,'Copy enum exact Ok/Error tag and payload');
 assert.equal(a.counts.block_get,4);assert.equal(b.counts.block_get,2);
 assert.equal(staticCalls(optimizedBlock),staticCalls(baseBlock)-1);
-console.log('Block Copy enum: physical call -1, host 4 -> 2, exact Ok/Error');
+console.log('Block Copy enum: Release physical call -1, host 4 -> 2; Debug retains 4, exact Ok/Error');
 const mut=storage+`
 fn read(b:&mut Block)->u64{let a:Word=fetch(&b,0);match set(&mut b,0,9){Status::Ok=>{},Status::Err(e)=>{return e;},}let c:Word=fetch(&b,0);return sum(a,c);}
 fn work(p:&Provider)->u64{match allocate(&p,1){BlockResult::Ok(b)=>{let mut x:Block=b;match push(&mut x,7){Status::Ok=>{},Status::Err(e)=>{close(x);return e;},}let n:u64=read(&mut x);close(x);return n;},BlockResult::Err(e)=>{return e;},}}

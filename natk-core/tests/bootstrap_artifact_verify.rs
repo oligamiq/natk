@@ -55,6 +55,10 @@ fn verifier() -> Artifact {
         path: "bootstrap::artifact_verify",
         source,
     });
+    registry.push(SourceModule {
+        path: "bootstrap::wasm_writer",
+        source: include_str!("../../bootstrap/wasm_writer.nk"),
+    });
     compile_with_modules(VERIFY_DRIVER, &registry).unwrap()
 }
 fn prove(art: &Artifact, bytes: Vec<u8>) -> bool {
@@ -244,4 +248,214 @@ fn malformed_control_structure_cannot_hide_unknown_instructions() {
     ] {
         assert!(!prove(&art, raw_body(0x7e, &code)));
     }
+}
+
+// The independent checked legacy Debug shape verifier sees raw initialized
+// Wasm bytes and a separately supplied source-proven exact capability mask.
+fn legacy_verifier() -> Artifact {
+    let source = VERIFY_DRIVER
+        .replace("pure_scalar_wasm", "legacy_sync_backing_wasm")
+        .replace("let mut i:u64=0;", "if len<2{return false;}let mut i:u64=2;")
+        .replace("return legacy_sync_backing_wasm(&b);", "let low:u64=byte(&s,0);let high:u64=byte(&s,1);let mask:u64=low+high*256;return legacy_sync_backing_wasm(&b,mask);");
+    let mut registry = STANDARD_MODULES.to_vec();
+    registry.push(SourceModule {
+        path: "bootstrap::artifact_verify",
+        source: include_str!("../../bootstrap/artifact_verify.nk"),
+    });
+    registry.push(SourceModule {
+        path: "bootstrap::wasm_writer",
+        source: include_str!("../../bootstrap/wasm_writer.nk"),
+    });
+    compile_with_modules(&source, &registry).unwrap()
+}
+fn legacy_prove(art: &Artifact, bytes: Vec<u8>, mask: u16) -> bool {
+    let mut framed = mask.to_le_bytes().to_vec();
+    framed.extend(bytes);
+    prove(art, framed)
+}
+fn legacy_wat(roles: &[usize]) -> String {
+    // Distinct type entry for each physical callable, including repeated
+    // signatures: this is exactly the Native uninterned header format.
+    let names = [
+        "",
+        "input_open",
+        "input_len",
+        "input_byte",
+        "input_close",
+        "provider_open",
+        "block_alloc",
+        "block_len",
+        "block_get",
+        "block_push",
+        "block_set",
+        "block_close",
+        "provider_close",
+        "block_publish",
+        "block_truncate",
+        "block_report",
+    ];
+    let shapes = [
+        (0, 0),
+        (0, 2),
+        (1, 2),
+        (2, 2),
+        (1, 0),
+        (0, 2),
+        (2, 3),
+        (1, 2),
+        (2, 3),
+        (2, 3),
+        (3, 3),
+        (1, 0),
+        (1, 2),
+        (1, 2),
+        (2, 3),
+        (1, 2),
+    ];
+    let vector = |kind: &str, n: usize| {
+        if n == 0 {
+            String::new()
+        } else {
+            format!(" ({kind}{})", " i64".repeat(n))
+        }
+    };
+    let mut text = String::from("(module");
+    for role in roles {
+        let (p, r) = shapes[*role];
+        text.push_str(&format!(
+            " (type (func{}{}))",
+            vector("param", p),
+            vector("result", r)
+        ));
+    }
+    text.push_str(" (type (func (result i64)))");
+    for (i, role) in roles.iter().enumerate() {
+        let abi = match role {
+            1..=4 => "natk.input.v1",
+            13 => "natk.output.v1",
+            15 => "natk.diag.v1",
+            _ => "natk.storage.v1",
+        };
+        text.push_str(&format!(
+            " (import \"{abi}\" \"{}\" (func (type {i})))",
+            names[*role]
+        ));
+    }
+    text.push_str(&format!(
+        " (func (export \"_start\") (type {}) i64.const 42))",
+        roles.len()
+    ));
+    text
+}
+#[test]
+fn legacy_debug_verifier_checks_exact_families_and_physical_shapes() {
+    let art = legacy_verifier();
+    let input = legacy_wat(&[1, 2, 3, 4]);
+    let storage = legacy_wat(&[5, 6, 7, 8, 9, 10, 11, 12]);
+    let trunc = legacy_wat(&[5, 6, 7, 8, 9, 10, 11, 12, 14]);
+    let combined = legacy_wat(&[5, 6, 7, 8, 9, 10, 11, 12, 14, 1, 2, 3, 4]);
+    for (text, mask) in [
+        (&input, 15),
+        (&storage, 4080),
+        (&trunc, 12272),
+        (&combined, 12287),
+    ] {
+        let bytes = wat_bytes(text);
+        wasmparser::Validator::new().validate_all(&bytes).unwrap();
+        assert!(
+            legacy_prove(&art, bytes, mask),
+            "valid exact legacy header {mask}"
+        );
+    }
+    for (label, text, mask) in [
+        ("wrong mask", input.clone(), 4080),
+        ("invalid mask", input.clone(), 0),
+        (
+            "wrong namespace",
+            input.replace("natk.input.v1", "natk.input.v2"),
+            15,
+        ),
+        (
+            "unknown field",
+            input.replace("input_open", "input_ouch"),
+            15,
+        ),
+        (
+            "duplicate field",
+            input.replace("input_byte", "input_len"),
+            15,
+        ),
+        (
+            "wrong physical signature",
+            input.replacen("(result i64 i64)", "(result i64)", 1),
+            15,
+        ),
+        ("incomplete family", legacy_wat(&[1, 2, 3]), 7),
+        ("standalone truncate", legacy_wat(&[14]), 8192),
+        (
+            "excluded publish",
+            legacy_wat(&[5, 6, 7, 8, 9, 10, 11, 12, 13]),
+            8176,
+        ),
+        (
+            "excluded report",
+            legacy_wat(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15]),
+            24575,
+        ),
+        (
+            "guest memory",
+            input.replacen(
+                "(func (export \"_start\")",
+                "(memory 1) (func (export \"_start\")",
+                1,
+            ),
+            15,
+        ),
+        (
+            "guest global",
+            input.replacen(
+                "(func (export \"_start\")",
+                "(global i64 (i64.const 0)) (func (export \"_start\")",
+                1,
+            ),
+            15,
+        ),
+        (
+            "guest table",
+            input.replacen(
+                "(func (export \"_start\")",
+                "(table 1 funcref) (func (export \"_start\")",
+                1,
+            ),
+            15,
+        ),
+        (
+            "wrong type index",
+            input.replacen("(func (type 0))", "(func (type 1))", 1),
+            15,
+        ),
+        (
+            "import export",
+            input.replace(
+                " (func (export \"_start\") (type 4) i64.const 42)",
+                " (export \"_start\" (func 0)) (func (type 4) i64.const 42)",
+            ),
+            15,
+        ),
+    ] {
+        assert!(
+            !legacy_prove(&art, wat_bytes(&text), mask),
+            "accepted {label}"
+        );
+    }
+    let bytes = wat_bytes(&input);
+    for cut in [0, 1, 8, bytes.len() - 1] {
+        assert!(
+            !legacy_prove(&art, bytes[..cut].to_vec(), 15),
+            "accepted truncation {cut}"
+        );
+    }
+    let mut bytes = bytes;
+    bytes.push(0);
+    assert!(!legacy_prove(&art, bytes, 15));
 }

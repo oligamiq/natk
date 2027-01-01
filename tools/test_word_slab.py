@@ -111,6 +111,8 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--cli",default="natk")
     p.add_argument("--native",type=Path)
+    p.add_argument("--baseline",type=Path,help="optional previous verified Native command for exact Release bytes")
+    p.add_argument("--runner",type=Path,help="optional strict Rust loader/runtime on no-fault Native artifacts")
     p.add_argument("--red",action="store_true")
     a=p.parse_args()
     with tempfile.TemporaryDirectory(prefix="natk-word-slab-") as t:
@@ -137,16 +139,16 @@ def main():
                     assert result.stdout.strip()=="42",(name,profile,result.stdout,result.stderr)
                 native=out/f"{name}-{profile}-native.wasm"
                 result=invoke(a.native,"@core-"+profile,text,[("alloc::words",WORDS)])
-                if profile=="debug":
-                    # Existing Native Core debug host-import gate is fail-closed.
-                    # Never silently replace this requested profile with Release.
-                    assert result.returncode!=0 and not result.stdout and result.stderr==b"108\n",(name,profile,result.returncode,result.stderr)
-                    print("PASS",name,profile,"native unsupported host backend (108, no artifact)",flush=True)
-                    artifacts = (rust,)
-                else:
-                    assert result.returncode==0 and result.stdout and not result.stderr,(name,profile,result.returncode,result.stderr)
-                    native.write_bytes(result.stdout)
-                    artifacts = (rust,native)
+                assert result.returncode==0 and result.stdout and not result.stderr,(name,profile,result.returncode,result.stderr)
+                native.write_bytes(result.stdout)
+                if profile=="release" and a.baseline:
+                    before=invoke(a.baseline,"@core-release",text,[("alloc::words",WORDS)])
+                    assert before.returncode==0 and not before.stderr and before.stdout==result.stdout,(name,"prior Native Release bytes")
+                if a.runner and not faults:
+                    loaded=run([str(a.runner),"--run-wasm",str(native),"--arena-words",str(budget)])
+                    assert loaded.stdout.strip()=="42",(name,profile,loaded.stdout,loaded.stderr)
+
+                artifacts=(rust,native)
                 for path in artifacts:
                     run(["wasm-tools","validate","--features=wasm1,multi-value",str(path)])
                     wat=run(["wasm-tools","print",str(path)]).stdout
@@ -154,5 +156,5 @@ def main():
                     assert "(import " in wat and '"natk.storage.v1"' in wat,(name,profile,path)
                     result=run(["node","--input-type=module","-e",NODE,str(path),str(budget),json.dumps(faults),json.dumps(expected),json.dumps(allocs)],cwd=ROOT)
                     print("PASS",name,profile,path.stem.split("-")[-1],result.stdout.strip(),flush=True)
-    print("INTERNAL_WORD_SLAB_GREEN",len(CASES)*3,"actual Rust Release/Debug + Native Release browser-backing runs;",len(CASES),"Native Debug host-import refusals")
+    print("INTERNAL_WORD_SLAB_GREEN",len(CASES)*4,"actual Rust/Native Release/Debug browser-backing runs")
 if __name__=="__main__":main()

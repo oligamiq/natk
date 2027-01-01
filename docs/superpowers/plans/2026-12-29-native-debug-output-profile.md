@@ -201,3 +201,67 @@ compares, all validated). Evidence
 This is actual native terminal I/O P1/P2/P3 Debug and the bounded ordinary
 root two-edge nominal match. General named/backed/all async Debug and
 protected or higher-edge nominal graph forms are separate milestones.
+
+## Follow-up: bounded synchronous legacy Core Input/Storage Debug
+
+- Existing pure-only native Debug admission historically rejected every
+  ordinary legacy host import (status108). The exact current positive
+  families are `natk.input.v1` (complete 1..4), `natk.storage.v1` (complete
+  5..12, optional truncate14), and their combination. No source/host ABI
+  changes, no publish/report13/15, no Web diagnostic reporting or additional
+  async/IO/WASI/private routes. The existing explicit signature and owner
+  contract remains necessary. The new predicate at both artifact gates
+  independently checks synchronous callable flags and exact role masks;
+  do not weaken the pure-only `debug_ordinary` or source proof predicates.
+- The existing ordinary checked emitter consumes `optimize=false`, no
+  optional Flavor reuse, no pure compaction or host-as-pure proof. The new
+  independent final-byte Debug shape verifier checks exact names, types,
+  masks, uninterned function/type indices and allowed section/instruction
+  structure, then actual independent Wasm validation and Rust host ABI
+  loader checks are exercised by tests. Release's existing path is untouched.
+- Actual RED prior verified E4e/S2-equivalent Native: minimal Input debug
+  108/no publication; Flavor Debug 108/no artifact. Actual focused GREEN
+  Input/Storage/combined Release and Debug all strict Rust loader/runtime42,
+  physical `i64.add` counts [1→2,1→2,2→3], default and prior Release bytes
+  exact. Existing WASI incompatible host signatures status156 and Web
+  release/debug 107/108 preserved; publish/report/async excluded108,
+  unsupported hard proofs and invalid owner/host source reject without
+  publication. CI runs this focused harness using existing compiler and
+  loader outputs without rebuilding. Actual Flavor Debug retains two
+  physical/runtime observations vs Release's one; storage Copy tag/payload
+  repeated read Debug retains four actual calls vs Release two.
+- Actual internal concrete WordSlab example: 60 runs, all 15 scenarios x
+  Rust and Native Release/Debug through the production browser backing.
+  Native Release prior exact bytes; Debug real initial capacity, rollback,
+  poisoning, stale-key/exhaustion and owner settlement, including exact
+  fault coordinates and counters. Actual strict Rust loader/runtime also
+  passes each no-fault Native case both profiles. No artificial byte
+  difference is required when a source has no optional optimization.
+- Actual six independent verifier tests GREEN: original five pure proof
+  tests (with their existing wasm_writer dependency registered), plus
+  complete legacy masks and malformed/forged namespace, role, signature,
+  type index, duplicate/incomplete/excluded family, extra memory/table/global,
+  imported entry, mask mismatch and truncation rejects. No existing
+  proof assertion relaxed.
+- Current S2 Rust CLI SHA256 aac24dff9a393122e8d3b4b1f83f1588486e47c6b7f726c0b6533ee9d3b48419;
+  strict Stage0 raw SHA256 c527645bde95ffdce6893721f2d8179a71ade9feec63a396d95d6a74741f67dd;
+  actual Native stages1/2/3 identical 855534 bytes SHA256
+  c0cfddcbbc3e3dd296ef252ea34cef26121589ea30417f7d38aa276ee96d73c9;
+  source bundle SHA256 80e869989cea89ad1814da10fc405d7d8da1da93d202dd828883863e4da3d03a.
+  Actual full Flavor/region418/trait106/panic syntax180+source34/Web
+  stack/callback/typed-private constructor, generic product and direct/generic
+  transfer regressions pass; prior private artifacts exact byte parity. Actual
+  browser765312 bytes/P3-only808084 bytes pass legacy Debug strict-loader
+  cases and existing target/ownership/optimization verification. Reviewed
+  feature overlay's 23 adapter imports and both guard anchors unchanged;
+  compile inner differs only by gated Debug verification, exact new pin.
+- Actual Rust loader6 and terminal I/O21 all green, including six normally
+  ignored actual stock Wasmtime CLI tests executed separately against the
+  identical verified Native fixed point, preserving existing Core and
+  P1/P2/P3 output, authority, no-overwrite and settle behavior. The loader
+  fixture registered three already-present bootstrap dependencies
+  (region_signatures, typed_contract, typed_flow); all previous assertions
+  retained. Together with independent artifact verifier6, 33 actual Rust
+  tests pass, zero failed. Exact current corrected WordSlab header rerun 60
+  cases and ordinary smoke 66/42/warning/invalid-no-output byte parity pass.
+- Pending immutable source revision compose pin proof after scoped commit.

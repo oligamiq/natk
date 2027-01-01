@@ -5,8 +5,8 @@
 // All helper functions and keys stay local to this example.
 // Run: natk run examples/codes/word-slab.nk --arena-words 8
 // Test: python3 tools/test_word_slab.py --native /path/to/stage3-command.wasm
-// The actual Native Core Debug host-import gate still refuses this backend;
-// Rust Debug/Release and Native Release are exercised by the test.
+// Rust and Native Core Release/Debug execute the same concrete storage
+// tests; the internal WordSlab remains an example, not a public allocator.
 // Layout: [capacity, free_head, (generation*2+occupied, value_or_next)*].
 // 0 head/next means none; live slots hold full u64 values, vacant slots the
 // next index+1. Only initialized prefix slots can be accessed. Generation

@@ -4515,9 +4515,18 @@ protocol, existing Release bytes and explicit file authority. Native
 terminal I/O verifies root and resolved policy function requirements
 against its actual Core output and returns honest advisory diagnostics;
 unknown source scopes and opaque WASI effects do not prove absence.
-Hard retained/unknown requirements fail before publication. General
-native named/multi-stage async, other backed and non-I/O WASI Debug
-routes remain explicitly unsupported. Native Debug keeps physical terminal
+Hard retained/unknown requirements fail before publication. Native Core
+Debug also supports the existing synchronous explicit Input/Storage
+backing families, including their combined form and optional truncation.
+Both profiles retain the existing owner/budget checks and capability ABI;
+Debug leaves optional arithmetic/Flavor reuse disabled (actual checked
+operations and repeated host observations are retained). The independent
+Debug final-byte shape check verifies the exact imports and scalar body
+shape without treating host effects as pure. Ordinary hard optimization
+proofs over these opaque host effects remain unsupported. Artifact/diagnostic
+publication backing, general native named/multi-stage async, other backed
+and non-I/O WASI Debug routes remain explicitly unsupported. Web runtime
+reporting remains separately admitted on its existing pure route. Native Debug keeps physical terminal
 returns; Release can use checked structured terminal values, including
 nominal multi-lane results. Bounded ordinary root nominal matches now
 support one through eight direct potentially-Pending owned Pair arms,
