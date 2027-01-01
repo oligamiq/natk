@@ -94,7 +94,7 @@ fn type_shape(kind:u64,start:u64,end:u64,ns:u64,ne:u64,bs:u64,be:u64,count:u64,a
 // fingerprints and exact spans. In type context only, a maximal-munch
 // right shift token contributes one closing angle; the next read begins
 // at the remaining byte. The expression lexer contract is unchanged.
-fn type_list(s:&Input,at:u64,limit:u64,kind:u64,start:u64,ns:u64,ne:u64)->Parse{
+fn type_list_mode(s:&Input,at:u64,limit:u64,kind:u64,start:u64,ns:u64,ne:u64,projection:bool)->Parse{
     let mut offset:u64=at;
     let mut count:u64=0;
     let mut digest:u64=0;
@@ -107,7 +107,7 @@ fn type_list(s:&Input,at:u64,limit:u64,kind:u64,start:u64,ns:u64,ne:u64)->Parse{
             return Parse::Ok(type_shape(kind,start,p.start+1,ns,ne,at,p.start,count,0,digest,0));
         }
         if kind==24&&sym==41&&p.end<=limit{return Parse::Ok(type_shape(kind,start,p.end,0,0,at,p.start,count,0,digest,0));}
-        match type_node(&s,offset,limit){
+        match type_node_mode(&s,offset,limit,projection){
             Parse::Ok(child)=>{count=count+1;digest=rot(digest,7)^child.hash;offset=child.end;},
             Parse::Err(e)=>{return Parse::Err(e);},
         }
@@ -120,16 +120,23 @@ fn type_list(s:&Input,at:u64,limit:u64,kind:u64,start:u64,ns:u64,ne:u64)->Parse{
     }
     return Parse::Err(span(offset,offset));
 }
-pub fn type_node(s:&Input,at:u64,limit:u64)->Parse{
+fn type_list(s:&Input,at:u64,limit:u64,kind:u64,start:u64,ns:u64,ne:u64)->Parse{return type_list_mode(&s,at,limit,kind,start,ns,ne,false);}
+pub fn type_node(s:&Input,at:u64,limit:u64)->Parse{return type_node_mode(&s,at,limit,false);}
+pub fn type_node_mode(s:&Input,at:u64,limit:u64,projection:bool)->Parse{
     let t:Token=next(&s,at);
     let p:Span=token_span(t);
     if p.start>=limit||p.end>limit{return Parse::Err(p);}
     if identity(t){
         let open:Token=next(&s,p.end);let o:Span=token_span(open);
+        if projection&&symbol(&s,open)==14906&&o.end<=limit{
+            let member:Token=next(&s,o.end);let m:Span=token_span(member);
+            if !same(&s,p,"Self")||!identity(member)||m.end>limit{return Parse::Err(m);}
+            return Parse::Ok(type_shape(29,p.start,m.end,p.start,p.end,m.start,m.end,0,0,(p.start<<28)|p.end,(m.start<<28)|m.end));
+        }
         if symbol(&s,open)==60&&o.end<=limit{return type_list(&s,o.end,limit,23,p.start,p.start,p.end);}
         return Parse::Ok(type_shape(20,p.start,p.end,p.start,p.end,0,0,0,0,0,0));
     }
-    if symbol(&s,t)==40{return type_list(&s,p.end,limit,24,p.start,0,0);}
+    if symbol(&s,t)==40{return type_list_mode(&s,p.end,limit,24,p.start,0,0,projection);}
     let mut kind:u64=0;
     let mut aux:u64=0;
     let mut offset:u64=p.end;
@@ -140,7 +147,7 @@ pub fn type_node(s:&Input,at:u64,limit:u64)->Parse{
         if keyword(&s,m,"mut"){aux=1;offset=token_span(m).end;}
     }
     if kind==0{return Parse::Err(p);}
-    match type_node(&s,offset,limit){
+    match type_node_mode(&s,offset,limit,projection){
         Parse::Ok(child)=>{return Parse::Ok(type_shape(kind,p.start,child.end,0,0,child.start,child.end,1,aux,child.hash,0));},
         Parse::Err(e)=>{return Parse::Err(e);},
     }

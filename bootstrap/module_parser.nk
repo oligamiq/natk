@@ -29,6 +29,7 @@ use bootstrap::syntax::SyntaxNode;
 use bootstrap::syntax::Parsed;
 use bootstrap::syntax::make;
 use bootstrap::syntax::type_parse;
+use bootstrap::syntax::trait_type_parse;
 use bootstrap::syntax::signature_type_parse;
 use bootstrap::syntax::region_type;
 use bootstrap::syntax::block;
@@ -240,7 +241,8 @@ fn function_binders(s:&Input,at:u64,limit:u64,host:bool)->Parsed{
     if host{return generic_parameters(&s,at,limit);}
     return function_generic_parameters(&s,at,limit);
 }
-fn function_type(s:&Input,at:u64,limit:u64,host:bool)->Parsed{
+fn function_type(s:&Input,at:u64,limit:u64,host:bool,projection:bool)->Parsed{
+    if projection{return trait_type_parse(&s,at,limit,true);}
     if host{return type_parse(&s,at,limit);}
     return signature_type_parse(&s,at,limit);
 }
@@ -268,6 +270,10 @@ pub fn function_result_type(s:&Input,at:u64,limit:u64,host:bool)->Parsed{
     }
     return signature_type_parse(&s,at,limit);
 }
+fn trait_result_type(s:&Input,at:u64,limit:u64,host:bool,projection:bool)->Parsed{
+    if projection{return trait_type_parse(&s,at,limit,true);}
+    return function_result_type(&s,at,limit,host);
+}
 // Exact source receiver syntax, no type annotation and no implicit loan.
 // It is recognized only at the first associated parameter by callers.
 // Ordinary explicit name: type parameters retain the old grammar/hash.
@@ -279,7 +285,7 @@ pub fn receiver_parameter(s:&Input,at:u64,limit:u64)->Parsed{
     if !identity(tok)||p.end>limit||p.end-p.start!=4||byte(&s,p.start)!=115||byte(&s,p.start+1)!=101||byte(&s,p.start+2)!=108||byte(&s,p.start+3)!=102||(symbol(&s,sep)!=44&&symbol(&s,sep)!=41){return Parsed::Err(p);}
     return Parsed::Ok(make(70,first.start,p.end,p.start,p.end,p.start,p.end,0,mode,span_hash(p),0));
 }
-fn function_item(s:&Input,start:u64,at:u64,limit:u64,flags:u64,attrs:u64,host:bool,associated:bool)->Parsed {
+fn function_item(s:&Input,start:u64,at:u64,limit:u64,flags:u64,attrs:u64,host:bool,associated:bool,projection:bool)->Parsed {
     let n:Token=next(&s,at);
     let name:Span=token_span(n);
     if !identity(n)||name.end>limit{return Parsed::Err(name);}
@@ -316,7 +322,7 @@ fn function_item(s:&Input,start:u64,at:u64,limit:u64,flags:u64,attrs:u64,host:bo
             let colon:Token=next(&s,p.end);
             let cp:Span=token_span(colon);
             if symbol(&s,colon)!=58||cp.end>limit{return Parsed::Err(cp);}
-            match function_type(&s,cp.end,limit,host){
+            match function_type(&s,cp.end,limit,host,projection){
                 Parsed::Ok(ty)=>{if region_type(ty){item_flags=item_flags|64;}count=count+1;params=roll(params,roll(span_hash(p),ty.hash));pos=ty.end;},
                 Parsed::Err(e)=>{return Parsed::Err(e);},
             }
@@ -332,7 +338,7 @@ fn function_item(s:&Input,start:u64,at:u64,limit:u64,flags:u64,attrs:u64,host:bo
     let ap:Span=token_span(arrow);
     let mut result:u64=0;
     if symbol(&s,arrow)==15917{
-        match function_result_type(&s,ap.end,limit,host){
+        match trait_result_type(&s,ap.end,limit,host,projection){
             Parsed::Ok(ty)=>{if region_type(ty)||ty.kind==28{item_flags=item_flags|64;}result=ty.hash;pos=ty.end;},
             Parsed::Err(e)=>{return Parsed::Err(e);},
         }
@@ -468,7 +474,7 @@ pub fn associated_method(s:&Input,at:u64,limit:u64)->Parsed{
     if keyword(&s,t,"pub"){flags=1;t=next(&s,p.end);p=token_span(t);}
     if keyword(&s,t,"async"){flags=flags|2;t=next(&s,p.end);p=token_span(t);}
     if !keyword(&s,t,"fn"){return Parsed::Err(p);}
-    return function_item(&s,start.start,p.end,limit,flags,attrs,false,true);
+    return function_item(&s,start.start,p.end,limit,flags,attrs,false,true,false);
 }
 // Impl binders have a distinct grammar from explicit method parameters.
 // Retain optional bound spans for semantic validation; do not erase bounds.
@@ -521,12 +527,46 @@ pub fn impl_parameter_at(s:&Input,params:SyntaxNode,ordinal:u64)->Parsed{
 pub fn trait_method(s:&Input,at:u64,limit:u64)->Parsed{
     let tok:Token=next(&s,at);let p:Span=token_span(tok);
     if !keyword(&s,tok,"fn"){return Parsed::Err(p);}
-    match function_item(&s,p.start,p.end,limit,0,0,true,true){
+    match function_item(&s,p.start,p.end,limit,0,0,true,true,true){
         Parsed::Ok(m)=>{
             if (m.aux&72)!=0{return Parsed::Err(Span{start:m.start,end:m.end});}
             return Parsed::Ok(make(73,m.start,m.end,m.name_start,m.name_end,m.body_start,m.body_end,m.count,m.aux,m.hash,0));
         },Parsed::Err(e)=>{return Parsed::Err(e);},
     }
+}
+// Contextual associated type members retain source name and exact RHS spans.
+// No declaration defaults, generic members, or definitions in inherent impls.
+fn associated_type_word(s:&Input,t:Token)->bool{
+    let p:Span=token_span(t);
+    return identity(t)&&p.end-p.start==4&&byte(&s,p.start)==116&&byte(&s,p.start+1)==121&&byte(&s,p.start+2)==112&&byte(&s,p.start+3)==101;
+}
+fn associated_type_member(s:&Input,at:u64,limit:u64,definition:bool)->Parsed{
+    let start:Span=token_span(next(&s,at));
+    let tok:Token=next(&s,start.end);let n:Span=token_span(tok);
+    if !identity(tok)||n.end>limit{return Parsed::Err(n);}
+    let mut pos:u64=n.end;let mut rhs:SyntaxNode=make(0,0,0,0,0,0,0,0,0,0,0);
+    if definition{
+        let eq:Token=next(&s,pos);let e:Span=token_span(eq);
+        if symbol(&s,eq)!=61||e.end>limit{return Parsed::Err(e);}
+        match type_parse(&s,e.end,limit){Parsed::Ok(v)=>{rhs=v;pos=v.end;},Parsed::Err(e)=>{return Parsed::Err(e);},}
+    }
+    let term:Token=next(&s,pos);let end:Span=token_span(term);
+    if symbol(&s,term)!=59||end.end>limit{return Parsed::Err(end);}
+    let mut kind:u64=74;if definition{kind=75;}
+    let mut digest:u64=0;if definition{digest=rhs.hash;}
+    return Parsed::Ok(make(kind,start.start,end.end,n.start,n.end,rhs.start,rhs.end,0,0,span_hash(n),digest));
+}
+pub fn trait_member(s:&Input,at:u64,limit:u64)->Parsed{
+    let tok:Token=next(&s,at);if associated_type_word(&s,tok){return associated_type_member(&s,at,limit,false);}
+    return trait_method(&s,at,limit);
+}
+pub fn trait_impl_member(s:&Input,at:u64,limit:u64)->Parsed{
+    let tok:Token=next(&s,at);if associated_type_word(&s,tok){return associated_type_member(&s,at,limit,true);}
+    return associated_method(&s,at,limit);
+}
+fn impl_member(s:&Input,at:u64,limit:u64,kind:u64)->Parsed{
+    if kind==72{return trait_impl_member(&s,at,limit);}
+    return associated_method(&s,at,limit);
 }
 fn trait_item(s:&Input,start:u64,at:u64,limit:u64,flags:u64)->Parsed{
     let name:Token=next(&s,at);let n:Span=token_span(name);
@@ -537,7 +577,7 @@ fn trait_item(s:&Input,start:u64,at:u64,limit:u64,flags:u64)->Parsed{
         let close:Token=next(&s,pos);let p:Span=token_span(close);
         if p.end>limit{return Parsed::Err(p);}
         if symbol(&s,close)==125{return Parsed::Ok(make(71,start,p.end,n.start,n.end,o.end,p.start,count,flags,span_hash(n),digest));}
-        match trait_method(&s,pos,limit){
+        match trait_member(&s,pos,limit){
             Parsed::Ok(m)=>{if m.end<=pos{return Parsed::Err(p);}count=count+1;digest=roll(digest,m.hash);pos=m.end;},
             Parsed::Err(e)=>{return Parsed::Err(e);},
         }
@@ -567,7 +607,7 @@ fn impl_item(s:&Input,start:u64,at:u64,limit:u64)->Parsed{
         let t:Token=next(&s,pos);let p:Span=token_span(t);
         if p.end>limit{return Parsed::Err(p);}
         if symbol(&s,t)==125{return Parsed::Ok(make(item_kind,start,p.end,owner.start,owner.end,o.end,p.start,count,flags,head,digest));}
-        match associated_method(&s,pos,limit){
+        match impl_member(&s,pos,limit,item_kind){
             Parsed::Ok(m)=>{if m.end<=pos{return Parsed::Err(p);}count=count+1;digest=roll(digest,m.hash);pos=m.end;},
             Parsed::Err(e)=>{return Parsed::Err(e);},
         }
@@ -614,7 +654,7 @@ pub fn item(s:&Input,at:u64,limit:u64)->Parsed {
         flags=flags+2;
         t=next(&s,p.end);p=token_span(t);
     }
-    if keyword(&s,t,"fn"){return function_item(&s,start.start,p.end,limit,flags,attrs_hash,host,false);}
+    if keyword(&s,t,"fn"){return function_item(&s,start.start,p.end,limit,flags,attrs_hash,host,false,false);}
     if flags!=0||host{return Parsed::Err(p);}
     match statement(&s,at,limit,false){
         Parsed::Ok(n)=>{return Parsed::Ok(make(66,n.start,n.end,0,0,n.start,n.end,0,0,n.hash,0));},

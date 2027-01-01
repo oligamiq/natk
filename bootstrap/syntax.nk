@@ -10,7 +10,7 @@ use bootstrap::lexer_input::panic_template;
 use bootstrap::parser::ExprNode;
 use bootstrap::parser::Parse;
 use bootstrap::parser::expression;
-use bootstrap::parser::type_node;
+use bootstrap::parser::type_node_mode;
 use bootstrap::parser::token_span;
 use bootstrap::parser::symbol;
 use bootstrap::parser::keyword;
@@ -32,8 +32,9 @@ pub fn make(kind:u64,start:u64,end:u64,ns:u64,ne:u64,bs:u64,be:u64,count:u64,aux
 }
 pub fn empty()->SyntaxNode{return make(0,0,0,0,0,0,0,0,0,0,0);}
 fn empty_expr()->ExprNode{return ExprNode{kind:0,op:0,start:0,end:0,left_start:0,left_end:0,right_start:0,right_end:0,arity:0,hash:0};}
-pub fn type_parse(s:&Input,at:u64,limit:u64)->Parsed{
-    match type_node(&s,at,limit){
+pub fn type_parse(s:&Input,at:u64,limit:u64)->Parsed{return trait_type_parse(&s,at,limit,false);}
+pub fn trait_type_parse(s:&Input,at:u64,limit:u64,projection:bool)->Parsed{
+    match type_node_mode(&s,at,limit,projection){
         Parse::Ok(t)=>{return Parsed::Ok(SyntaxNode{kind:t.kind,start:t.start,end:t.end,name_start:t.left_start,name_end:t.left_end,body_start:t.right_start,body_end:t.right_end,count:t.arity,hash:t.hash,aux:t.op});},
         Parse::Err(e)=>{return Parsed::Err(e);},
     }

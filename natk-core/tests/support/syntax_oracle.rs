@@ -42,7 +42,10 @@ pub fn ty(t: &Spanned<Type<'_>>) -> u64 {
     }
     let (kind, count, aux, l) = match &t.value {
         Type::Named(_) => (20, 0, 0, 0),
-        Type::Projection{..}=>panic!("associated projection not yet in Native syntax oracle"),
+        Type::Projection { owner, member } => {
+            assert_eq!(owner.value, "Self", "Native trait projection only");
+            return make(29, t.span, 0, 0, span_hash(owner.span), span_hash(member.span));
+        },
         Type::Applied { arguments, .. } => (
             23,
             arguments.len() as u64,

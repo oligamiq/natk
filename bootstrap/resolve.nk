@@ -36,13 +36,15 @@ use bootstrap::syntax::SyntaxNode;
 use bootstrap::syntax::Parsed;
 use bootstrap::module_parser::item;
 use bootstrap::module_parser::associated_method;
-use bootstrap::module_parser::trait_method;
+use bootstrap::module_parser::trait_member;
+use bootstrap::module_parser::trait_impl_member;
 use bootstrap::module_parser::receiver_parameter;
 use bootstrap::module_parser::impl_parameters;
 use bootstrap::module_parser::impl_parameter_at;
 use bootstrap::module_parser::generic_parameters;
 use bootstrap::module_parser::named_payload_fields;
 use bootstrap::syntax::type_parse;
+use bootstrap::syntax::trait_type_parse;
 use bootstrap::syntax::empty;
 use bootstrap::typed_contract::typed_contract_path;
 use bootstrap::typed_contract::typed_contract_matches;
@@ -364,8 +366,67 @@ fn trait_type_key(s:&Input,t:&Block,sc:u64,owner:u64,n:SyntaxNode)->u64{
     }
     return missing();
 }
-fn trait_types_equal(s:&Input,t:&Block,owner:u64,ls:u64,l:SyntaxNode,rs:u64,r:SyntaxNode,depth:u64)->bool{
-    if depth>=64||l.kind!=r.kind||l.count!=r.count||l.aux!=r.aux{return false;}
+// Source-backed member lookup distinguishes method/type namespaces. The
+// contract and definition are always visited through exact registry IDs.
+fn trait_named(s:&Input,n:SyntaxNode,a:u64,b:u64,kind:u64)->Parsed{
+    let mut pos:u64=n.body_start;let mut i:u64=0;
+    while i<n.count{
+        let mut row:SyntaxNode=empty();
+        if n.kind==71{
+            match trait_member(&s,pos,n.body_end){Parsed::Ok(m)=>{row=m;},Parsed::Err(e)=>{return Parsed::Err(e);},}
+        }else if n.kind==72{
+            match trait_impl_member(&s,pos,n.body_end){Parsed::Ok(m)=>{row=m;},Parsed::Err(e)=>{return Parsed::Err(e);},}
+        }else{return Parsed::Err(Span{start:a,end:b});}
+        if row.kind==kind&&same(&s,a,b,row.name_start,row.name_end){return Parsed::Ok(row);}
+        pos=row.end;i=i+1;
+    }
+    return Parsed::Err(Span{start:a,end:b});
+}
+fn trait_declares_type(s:&Input,t:&Block,contract:u64,a:u64,b:u64)->bool{
+    if record_field(&t,contract,6)!=71{return false;}
+    match item(&s,record_field(&t,contract,4),record_field(&t,contract,5)){
+        Parsed::Ok(n)=>{match trait_named(&s,n,a,b,74){Parsed::Ok(v)=>{return true;},Parsed::Err(e)=>{return false;},}},
+        Parsed::Err(e)=>{return false;},
+    }
+}
+fn trait_definition_type(s:&Input,t:&Block,impl_id:u64,a:u64,b:u64)->Parsed{
+    if record_field(&t,impl_id,6)!=72{return Parsed::Err(Span{start:a,end:b});}
+    match item(&s,record_field(&t,impl_id,4),record_field(&t,impl_id,5)){
+        Parsed::Ok(n)=>{
+            match trait_named(&s,n,a,b,75){
+                Parsed::Ok(v)=>{return type_parse(&s,v.body_start,v.body_end);},
+                Parsed::Err(e)=>{return Parsed::Err(e);},
+            }
+        },Parsed::Err(e)=>{return Parsed::Err(e);},
+    }
+}
+fn trait_rhs_supported(s:&Input,n:SyntaxNode,depth:u64)->bool{
+    if depth>=64{return false;}
+    if n.kind==20{return true;}
+    if n.kind!=21&&n.kind!=22&&n.kind!=24{return false;}
+    let mut pos:u64=n.body_start;let mut i:u64=0;
+    while i<n.count{
+        match type_parse(&s,pos,n.body_end){
+            Parsed::Ok(v)=>{if !trait_rhs_supported(&s,v,depth+1){return false;}pos=token_span(next(&s,v.end)).end;},
+            Parsed::Err(e)=>{return false;},
+        }
+        i=i+1;
+    }
+    return true;
+}
+fn trait_types_equal(s:&Input,t:&Block,owner:u64,ls:u64,l:SyntaxNode,rs:u64,r:SyntaxNode,depth:u64,context:u64)->bool{
+    if depth>=64{return false;}
+    if l.kind==29{
+        if record_field(&t,context,6)==71{return r.kind==29&&same(&s,l.body_start,l.body_end,r.body_start,r.body_end)&&trait_declares_type(&s,&t,context,l.body_start,l.body_end);}
+        if record_field(&t,context,6)!=72||r.kind==29{return false;}
+        let contract:u64=record_field(&t,context,9);
+        if contract==0||contract==missing()||!trait_declares_type(&s,&t,contract-1,l.body_start,l.body_end){return false;}
+        match trait_definition_type(&s,&t,context,l.body_start,l.body_end){
+            Parsed::Ok(v)=>{let scope:u64=record_field(&t,context,1);return trait_types_equal(&s,&t,owner,scope,v,rs,r,depth+1,missing());},
+            Parsed::Err(e)=>{return false;},
+        }
+    }
+    if l.kind!=r.kind||l.count!=r.count||l.aux!=r.aux{return false;}
     if l.kind==20||l.kind==23{
         let a:u64=trait_type_key(&s,&t,ls,owner,l);let b:u64=trait_type_key(&s,&t,rs,owner,r);
         if a==missing()||a!=b{return false;}
@@ -375,9 +436,10 @@ fn trait_types_equal(s:&Input,t:&Block,owner:u64,ls:u64,l:SyntaxNode,rs:u64,r:Sy
     let mut la:u64=l.body_start;let mut ra:u64=r.body_start;let mut i:u64=0;
     while i<l.count{
         let mut a:SyntaxNode=empty();let mut b:SyntaxNode=empty();
-        match type_parse(&s,la,l.body_end){Parsed::Ok(n)=>{a=n;},Parsed::Err(e)=>{return false;},}
-        match type_parse(&s,ra,r.body_end){Parsed::Ok(n)=>{b=n;},Parsed::Err(e)=>{return false;},}
-        if !trait_types_equal(&s,&t,owner,ls,a,rs,b,depth+1){return false;}
+        match trait_type_parse(&s,la,l.body_end,context!=missing()) {Parsed::Ok(n)=>{a=n;},Parsed::Err(e)=>{return false;},}
+        let projection:bool=record_field(&t,context,6)==71;
+        match trait_type_parse(&s,ra,r.body_end,projection){Parsed::Ok(n)=>{b=n;},Parsed::Err(e)=>{return false;},}
+        if !trait_types_equal(&s,&t,owner,ls,a,rs,b,depth+1,context){return false;}
         la=token_span(next(&s,a.end)).end;ra=token_span(next(&s,b.end)).end;i=i+1;
     }
     return true;
@@ -387,7 +449,7 @@ fn trait_types_equal(s:&Input,t:&Block,owner:u64,ls:u64,l:SyntaxNode,rs:u64,r:Sy
 #[copy]
 struct TraitParameter{pub valid:bool,pub end:u64,pub name_start:u64,pub name_end:u64,pub mode:u64,pub ty:SyntaxNode}
 fn bad_trait_parameter(a:u64,b:u64)->TraitParameter{return TraitParameter{valid:false,end:b,name_start:a,name_end:b,mode:0,ty:empty()};}
-fn trait_parameter(s:&Input,at:u64,limit:u64,first:bool)->TraitParameter{
+fn trait_parameter(s:&Input,at:u64,limit:u64,first:bool,projection:bool)->TraitParameter{
     if first{
         match receiver_parameter(&s,at,limit){
             Parsed::Ok(r)=>{return TraitParameter{valid:true,end:r.end,name_start:r.name_start,name_end:r.name_end,mode:r.aux,ty:empty()};},
@@ -397,31 +459,32 @@ fn trait_parameter(s:&Input,at:u64,limit:u64,first:bool)->TraitParameter{
     let name:Token=next(&s,at);let n:Span=token_span(name);
     let colon:Token=next(&s,n.end);let c:Span=token_span(colon);
     if !identity(name)||symbol(&s,colon)!=58||c.end>limit{return bad_trait_parameter(n.start,c.end);}
-    match type_parse(&s,c.end,limit){
+    match trait_type_parse(&s,c.end,limit,projection){
         Parsed::Ok(q)=>{return TraitParameter{valid:true,end:q.end,name_start:n.start,name_end:n.end,mode:0,ty:q};},
         Parsed::Err(e)=>{return bad_trait_parameter(e.start,e.end);},
     }
 }
-fn trait_parameter_unique(s:&Input,start:u64,limit:u64,p:TraitParameter,ordinal:u64)->bool{
+fn trait_parameter_unique(s:&Input,start:u64,limit:u64,p:TraitParameter,ordinal:u64,projection:bool)->bool{
     let mut at:u64=start;let mut i:u64=0;
     while i<ordinal{
-        let old:TraitParameter=trait_parameter(&s,at,limit,i==0);
+        let old:TraitParameter=trait_parameter(&s,at,limit,i==0,projection);
         if !old.valid||same(&s,old.name_start,old.name_end,p.name_start,p.name_end){return false;}
         at=token_span(next(&s,old.end)).end;i=i+1;
     }
     return true;
 }
 fn trait_unit(t:SyntaxNode)->bool{return t.kind==24&&t.count==0;}
-fn trait_signature_equal(s:&Input,t:&Block,owner:u64,ls:u64,l:SyntaxNode,rs:u64,r:SyntaxNode)->bool{
+fn trait_signature_equal(s:&Input,t:&Block,owner:u64,ls:u64,l:SyntaxNode,rs:u64,r:SyntaxNode,context:u64)->bool{
+    let abstract_mode:bool=record_field(&t,context,6)==71;
     if l.count!=r.count||(l.aux&56)!=(r.aux&56)||(l.aux&72)!=0||(r.aux&74)!=0{return false;}
     let lo:Token=next(&s,l.name_end);let ro:Token=next(&s,r.name_end);
     if symbol(&s,lo)!=40||symbol(&s,ro)!=40{return false;}
     let lb:u64=token_span(lo).end;let rb:u64=token_span(ro).end;
     let mut la:u64=lb;let mut ra:u64=rb;let mut i:u64=0;
     while i<l.count{
-        let a:TraitParameter=trait_parameter(&s,la,l.end,i==0);let b:TraitParameter=trait_parameter(&s,ra,r.end,i==0);
-        if !a.valid||!b.valid||a.mode!=b.mode||!trait_parameter_unique(&s,lb,l.end,a,i)||!trait_parameter_unique(&s,rb,r.end,b,i){return false;}
-        if a.mode==0&&!trait_types_equal(&s,&t,owner,ls,a.ty,rs,b.ty,0){return false;}
+        let a:TraitParameter=trait_parameter(&s,la,l.end,i==0,true);let b:TraitParameter=trait_parameter(&s,ra,r.end,i==0,abstract_mode);
+        if !a.valid||!b.valid||a.mode!=b.mode||!trait_parameter_unique(&s,lb,l.end,a,i,true)||!trait_parameter_unique(&s,rb,r.end,b,i,abstract_mode){return false;}
+        if a.mode==0&&!trait_types_equal(&s,&t,owner,ls,a.ty,rs,b.ty,0,context){return false;}
         la=a.end;ra=b.end;i=i+1;
         if i<l.count{la=token_span(next(&s,la)).end;ra=token_span(next(&s,ra)).end;}
     }
@@ -431,22 +494,11 @@ fn trait_signature_equal(s:&Input,t:&Block,owner:u64,ls:u64,l:SyntaxNode,rs:u64,
     if symbol(&s,lc)!=41||symbol(&s,rc)!=41{return false;}
     let arrow_l:Token=next(&s,token_span(lc).end);let arrow_r:Token=next(&s,token_span(rc).end);
     let mut lt:SyntaxNode=empty();let mut rt:SyntaxNode=empty();
-    if symbol(&s,arrow_l)==15917{match type_parse(&s,token_span(arrow_l).end,l.end){Parsed::Ok(n)=>{lt=n;},Parsed::Err(e)=>{return false;},}}
-    if symbol(&s,arrow_r)==15917{match type_parse(&s,token_span(arrow_r).end,r.end){Parsed::Ok(n)=>{rt=n;},Parsed::Err(e)=>{return false;},}}
+    if symbol(&s,arrow_l)==15917{match trait_type_parse(&s,token_span(arrow_l).end,l.end,true){Parsed::Ok(n)=>{lt=n;},Parsed::Err(e)=>{return false;},}}
+    if symbol(&s,arrow_r)==15917{match trait_type_parse(&s,token_span(arrow_r).end,r.end,abstract_mode){Parsed::Ok(n)=>{rt=n;},Parsed::Err(e)=>{return false;},}}
     if lt.kind==0{return rt.kind==0||trait_unit(rt);}
-    if rt.kind==0{return trait_unit(lt);}
-    return trait_types_equal(&s,&t,owner,ls,lt,rs,rt,0);
-}
-fn trait_method_named(s:&Input,n:SyntaxNode,a:u64,b:u64)->Parsed{
-    let mut pos:u64=n.body_start;let mut i:u64=0;
-    while i<n.count{
-        match trait_method(&s,pos,n.body_end){
-            Parsed::Ok(m)=>{if same(&s,a,b,m.name_start,m.name_end){return Parsed::Ok(m);}pos=m.end;},
-            Parsed::Err(e)=>{return Parsed::Err(e);},
-        }
-        i=i+1;
-    }
-    return Parsed::Err(Span{start:a,end:b});
+    if rt.kind==0{rt.kind=24;}
+    return trait_types_equal(&s,&t,owner,ls,lt,rs,rt,0,context);
 }
 fn validate_trait_decl(s:&Input,t:&Block,id:u64)->Resolution{
     let sc:u64=record_field(&t,id,1);let st:u64=record_field(&t,id,4);let en:u64=record_field(&t,id,5);
@@ -455,11 +507,15 @@ fn validate_trait_decl(s:&Input,t:&Block,id:u64)->Resolution{
             if n.kind!=71{return err(2,st,en);}
             let mut pos:u64=n.body_start;let mut i:u64=0;
             while i<n.count{
-                match trait_method(&s,pos,n.body_end){
+                match trait_member(&s,pos,n.body_end){
                     Parsed::Ok(m)=>{
-                        // Abstract Self is one distinct sentinel, not any type.
-                        if !trait_signature_equal(&s,&t,missing()-4,sc,m,sc,m){return err(7,m.start,m.end);}
-                        match trait_method_named(&s,n,m.name_start,m.name_end){
+                        if m.kind==74{
+                            if reserved(&s,m.name_start,m.name_end)||word(&s,m.name_start,m.name_end,"Self"){return err(7,m.name_start,m.name_end);}
+                        }else if m.kind==73{
+                            // Abstract Self and its declared projections have exact distinct identities.
+                            if !trait_signature_equal(&s,&t,missing()-4,sc,m,sc,m,id){return err(7,m.start,m.end);}
+                        }else{return err(2,m.start,m.end);}
+                        match trait_named(&s,n,m.name_start,m.name_end,m.kind){
                             Parsed::Ok(first)=>{if first.start!=m.start{return err(7,m.name_start,m.name_end);}},
                             Parsed::Err(e)=>{return err(7,e.start,e.end);},
                         }
@@ -490,16 +546,38 @@ fn register_trait_impl(s:&Input,t:&mut Block,id:u64,owner:u64,n:SyntaxNode)->Res
         Parsed::Ok(v)=>{trait_node=v;},Parsed::Err(e)=>{return err(2,e.start,e.end);},
     }
     if trait_node.count!=n.count{return err(7,n.start,n.end);}
+    let mut def_pos:u64=n.body_start;let mut d:u64=0;
+    while d<n.count{
+        match trait_impl_member(&s,def_pos,n.body_end){
+            Parsed::Ok(m)=>{
+                if m.kind==75{
+                    if !trait_declares_type(&s,&t,tr_id,m.name_start,m.name_end){return err(7,m.name_start,m.name_end);}
+                    match trait_named(&s,n,m.name_start,m.name_end,75){
+                        Parsed::Ok(first)=>{if first.start!=m.start{return err(7,m.name_start,m.name_end);}},
+                        Parsed::Err(e)=>{return err(7,e.start,e.end);},
+                    }
+                    match type_parse(&s,m.body_start,m.body_end){
+                        Parsed::Ok(v)=>{
+                            if v.end!=m.body_end||!trait_rhs_supported(&s,v,0)||!trait_types_equal(&s,&t,owner,sc,v,sc,v,0,missing()){return err(7,m.body_start,m.body_end);}
+                        },Parsed::Err(e)=>{return err(2,e.start,e.end);},
+                    }
+                }
+                def_pos=m.end;
+            },Parsed::Err(e)=>{return err(2,e.start,e.end);},
+        }
+        d=d+1;
+    }
     if !update(&mut t,id,owner){return err(8,n.start,n.end);}
     match set(&mut t,id*10+9,tr_id+1){Status::Ok=>{},Status::Err(e)=>{return err(8,n.start,n.end);},}
     let mut pos:u64=n.body_start;let mut i:u64=0;
     while i<n.count{
-        match associated_method(&s,pos,n.body_end){
+        match trait_impl_member(&s,pos,n.body_end){
             Parsed::Ok(m)=>{
+                if m.kind==75{pos=m.end;i=i+1;continue;}
                 let first:Token=next(&s,m.start);
                 if (m.aux&74)!=0||symbol(&s,first)==35{return err(7,m.start,m.end);}
-                match trait_method_named(&s,trait_node,m.name_start,m.name_end){
-                    Parsed::Ok(expected)=>{if !trait_signature_equal(&s,&t,owner,tr_scope,expected,sc,m){return err(7,m.name_start,m.name_end);}},
+                match trait_named(&s,trait_node,m.name_start,m.name_end,73){
+                    Parsed::Ok(expected)=>{if !trait_signature_equal(&s,&t,owner,tr_scope,expected,sc,m,id){return err(7,m.name_start,m.name_end);}},
                     Parsed::Err(e)=>{return err(7,e.start,e.end);},
                 }
                 j=0;while j<record_count(&t){

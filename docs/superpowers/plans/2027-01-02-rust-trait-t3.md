@@ -114,3 +114,56 @@ projection or relaxed verification limit.
   tool tests pass. Existing CI trait-bound step runs the expanded suite.
 - [ ] Scoped commit and immutable source pin readback; no public runtime
   projection or panic payload work.
+
+### Native T3b-I: concrete associated type contract
+
+**Goal:** Admit explicit `type Item;` declarations and `type Item = Concrete;`
+definitions in existing static trait impls. Only the existing Rust T3b-I
+contract is intended; this step does not lower general `T::Item` projections.
+The initial Native subset excludes applied nominal RHS and projection nested
+inside applied nominal signatures; concrete owners, scalar, non-generic
+nominal (including nonCopy), tuple, frozen and reference shapes use the
+existing structural signature mechanism. Reference/frozen RHS validation is
+proven for marker contracts only; ordinary Native reference/frozen callable
+lowering remains subject to pre-existing target restrictions (e.g. exact
+concrete and projected reference controls both reject 152). No new
+reference/frozen runtime support is asserted. No inferred/default/generic member,
+new layout, runtime evidence, or dynamic dispatch.
+
+- [x] RED actual prior frozen S2+legacy-Debug command: both Core profiles
+  ordinary concrete trait succeeds; existing associated-item fixture rejects
+  syntax112 and publishes nothing.
+- [x] Parser and metadata: contextual type member kind74/75, source-ordered
+  count/hash, exact name/RHS spans, distinct type29 projection restricted
+  to trait method signature mode; ordinary type and qualified-expression
+  parsing unchanged. Independent Rust AST fingerprint parity.
+- [x] Resolver: precheck each explicit definition's exact declaration,
+  uniqueness, concrete RHS identity and arity before registering any method.
+  Compare abstract projections to the exact trait member; concrete method
+  matching resolves RHS in implementation scope, never caller spelling or
+  physical layout. Verify complete member coverage, duplicate/type names,
+  undeclared/wrong/region/generic contexts before publication.
+- [x] Actual both Core profiles: scalar, nested tuple, imported alias,
+  nonCopy owner, marker and adversarial negative cases; verify strict Wasm,
+  no import/memory/indirect call and value42. Actual 72 cases, 20 positive
+  executions and 52 exact semantic117/syntax112 rejection cases. The
+  simple projected trait emits exactly the same 64B Release and 92B Debug
+  artifact as its explicit concrete signature control. Existing T1/T2/where and
+  prior profiles, typed ownership, region, diagnostics and Debug regression.
+- [x] Actual current strict Rust Stage0 SHA256
+  `5d0ed152c71e7c8257dd898c467ab2a0b57eaa33bb1509c8aa2f84e00de4a4f8`
+  → three identical and independently validated Native generations 860551B,
+  SHA256 `0a0f75b1a0ac25a983845b747f76390cb101bfdf2475c1db582d675b9a41f236`;
+  exact source `c34728f91395784ff60dea7512ad2cf955b388d71b77ada6187e718d2e0cff41`.
+  Browser 770329B, P3-only 813101B; each actual 72 associated tests and
+  synchronous Debug acceptance, enabled WASI/omitted-target/safety parity.
+  Existing gated overlay source pins unchanged (14 composition + 6 builder
+  tests). Actual Native T1/T2/where, N1/N2, Flavor/async, region 418,
+  Web stack/callback, Debug and E4 private regressions GREEN; 46 private
+  artifacts byte-identical to previous full compiler. Actual Rust scoped
+  parser/module/syntax/trait 37 and layout/resolver/signatures 27 passed
+  (64 total), including strict physical result limit and backing host
+  signatures. Existing CI job adds
+  the focused native test, no new build.
+- [ ] Scoped review, immutable source readback and exact commit.
+  No Native T3b-II claim.

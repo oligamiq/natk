@@ -105,22 +105,20 @@ fn metadata_oracle(source: &str) -> u64 {
                     + 64 * usize::from(region_signature(&f)),
             ),
             Item::Impl(v) => {
-                assert!(v.associated_types.is_empty(), "Native associated type definitions are not implemented");
                 (
                     if v.trait_name.is_some() { 72 } else { 68 },
                     (v.target.span.start, v.target.span.end),
                     (delim(v.target.span.end, "{").end, s.end - 1),
-                    v.methods.len(),
+                    v.methods.len() + v.associated_types.len(),
                     8 * usize::from(!v.parameters.is_empty()),
                 )
             }
             Item::Trait(v) => {
-                assert!(v.associated_types.is_empty(), "Native associated type declarations are not implemented");
                 (
                     71,
                     (v.name.span.start, v.name.span.end),
                     (delim(v.name.span.end, "{").end, s.end - 1),
-                    v.methods.len(),
+                    v.methods.len() + v.associated_types.len(),
                     usize::from(v.public),
                 )
             }
@@ -409,12 +407,14 @@ fn structural_oracle(source: &str) -> u64 {
             }
             Item::Function(f) => function_hash(&f, p, at, &tokens),
             Item::Trait(v) => {
-                assert!(v.associated_types.is_empty(), "Native associated type declarations are not implemented");
-                let digest = v.methods.iter().fold(0u64, |h,m| roll(h,trait_method_hash(m)));
-                make(71, p, v.methods.len() as u64, u64::from(v.public), module_span(v.name.span), digest)
+                let mut members: Vec<_> = v.methods.iter().map(|m| (m.span.start, trait_method_hash(m))).collect();
+                members.extend(v.associated_types.iter().map(|m| (m.span.start,
+                    make(74, m.span, 0, 0, module_span(m.value.name.span), 0))));
+                members.sort_by_key(|m| m.0);
+                let digest = members.into_iter().fold(0u64, |h,(_, m)| roll(h,m));
+                make(71, p, (v.methods.len()+v.associated_types.len()) as u64, u64::from(v.public), module_span(v.name.span), digest)
             }
             Item::Impl(v) => {
-                assert!(v.associated_types.is_empty(), "Native associated type definitions are not implemented");
                 let mut method_at = tokens
                     .iter()
                     .find(|t| {
@@ -425,13 +425,18 @@ fn structural_oracle(source: &str) -> u64 {
                     .unwrap()
                     .span
                     .end;
+                let mut members: Vec<_> = v.methods.iter().map(|m| (m.span.start, Some(m), None)).collect();
+                members.extend(v.associated_types.iter().map(|m| (m.span.start, None, Some(m))));
+                members.sort_by_key(|m| m.0);
                 let mut digest = 0;
-                for method in &v.methods {
-                    digest = roll(
-                        digest,
-                        function_hash(&method.value, method.span, method_at, &tokens),
-                    );
-                    method_at = method.span.end;
+                for (_, method, ty_def) in members {
+                    if let Some(m) = method {
+                        digest = roll(digest, function_hash(&m.value, m.span, method_at, &tokens));
+                        method_at = m.span.end;
+                    } else if let Some(d) = ty_def {
+                        digest = roll(digest,make(75,d.span,0,0,module_span(d.value.name.span),ty(&d.value.ty)));
+                        method_at = d.span.end;
+                    }
                 }
                 let mut head = module_span(v.target.span);
                 let mut flags = 0;
@@ -503,7 +508,7 @@ fn structural_oracle(source: &str) -> u64 {
                 } else {
                     68
                 };
-                make(kind, p, v.methods.len() as u64, flags, head, digest)
+                make(kind, p, (v.methods.len()+v.associated_types.len()) as u64, flags, head, digest)
             }
             Item::Host(f) => {
                 let params = f.parameters.iter().fold(0u64, |h, a| {
@@ -645,6 +650,18 @@ fn native_concrete_trait_declaration_and_impl_match_stage0_oracles() {
     assert_eq!(run(&structural, source), structural_oracle(source));
 }
 
+#[test]
+fn native_associated_type_members_match_stage0_oracles() {
+    let source = r#"
+    trait A { fn read(x:Self)->Self::Item; type Item; type Pair; fn pair(x:Self,y:Self::Item)->(Self::Pair,u64); }
+    #[copy]struct Counter{count:u64}
+    impl A for Counter { type Pair=u64; fn read(x:Self)->u64{return x.count;} type Item=u64; fn pair(x:Self,y:u64)->(u64,u64){return(x.count,y);} }
+    "#;
+    let meta = artifact(META);
+    let structural = artifact(include_str!("../../examples/codes/bootstrap-module-file.nk"));
+    assert_eq!(run(&meta, source), metadata_oracle(source));
+    assert_eq!(run(&structural, source), structural_oracle(source));
+}
 #[test]
 fn module_parser_accepts_actual_bootstrap_files_and_rejects_malformed() {
     let art = artifact(include_str!(

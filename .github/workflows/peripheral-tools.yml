@@ -191,6 +191,7 @@ jobs:
           done
           PYTHONDONTWRITEBYTECODE=1 python3 tools/test_native_trait_foundation.py "$RUNNER_TEMP/browser-evidence/stage2-command.wasm"
           PYTHONDONTWRITEBYTECODE=1 python3 tools/test_native_trait_bounds.py "$RUNNER_TEMP/browser-evidence/stage2-command.wasm"
+          PYTHONDONTWRITEBYTECODE=1 python3 tools/test_native_associated_types.py "$RUNNER_TEMP/browser-evidence/stage2-command.wasm"
           PYTHONDONTWRITEBYTECODE=1 python3 tools/test_native_panic_syntax.py "$RUNNER_TEMP/browser-evidence/stage2-command.wasm"
           PYTHONDONTWRITEBYTECODE=1 python3 tools/test_native_panic_source.py "$RUNNER_TEMP/browser-evidence/stage2-command.wasm"
           PYTHONDONTWRITEBYTECODE=1 python3 tools/test_native_legacy_debug.py "$RUNNER_TEMP/browser-evidence/stage2-command.wasm" --runner "$RUNNER_TEMP/natk-core-target/release/examples/run"
