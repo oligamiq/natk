@@ -962,8 +962,18 @@ impl<'a, 'src> NominalArms<'a, 'src> {
         }
     }
 }
+// Checked capture identities are real lexical locals, not imported names or
+// runtime strings. The source phase retains the first reference and type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CheckedPanicField {
+    local: u32,
+    ty: ScalarType,
+    first_reference: Span,
+}
 struct Body<'src, 'sig> {
     source_module: Option<usize>,
+    panic_source_only: bool,
+    checked_panic_fields: Vec<Vec<CheckedPanicField>>,
     caller_name: Option<&'src str>,
     placement: Option<PhysicalPlacement>,
     placement_calls: Option<&'sig PlacementCallMap<'src>>,
@@ -1021,6 +1031,8 @@ impl<'src, 'sig> Body<'src, 'sig> {
     ) -> Self {
         Self {
             source_module,
+            panic_source_only: false,
+            checked_panic_fields: Vec::new(),
             caller_name: None,
             placement: None,
             placement_calls: None,
@@ -3814,6 +3826,44 @@ impl<'src, 'sig> Body<'src, 'sig> {
                 }
                 self.discard(ty);
             }
+            Statement::Panic(operand) => {
+                if !self.panic_source_only { return fail(span, crate::panic_template::ARTIFACT_GATE); }
+                if self.result.is_none() { return fail(span, "panic outside a function"); }
+                let crate::PanicOperand::Template(template) = operand else {
+                    let crate::PanicOperand::Error(value) = operand else { unreachable!() };
+                    return fail(value.span, "panic operand requires an Error contract; named error checking not established");
+                };
+                let mut fields: Vec<CheckedPanicField> = Vec::new();
+                for reference in &template.references {
+                    let binding = self.lookup(reference.value, reference.span)?;
+                    let permitted = match binding.ty {
+                        ScalarType::U64 | ScalarType::Bool => true,
+                        ty if ty.enum_id().is_some() => {
+                            let nominal = &self.enums[ty.enum_id().unwrap() as usize];
+                            !self.noncopy(ty) && !nominal.resource && !nominal.tuple_layout
+                                && nominal.fields.is_none() && !nominal.name.is_empty()
+                                && nominal.variant_payload_present.iter().all(|present| !present)
+                        }
+                        _ => false,
+                    };
+                    if !permitted || binding.borrowed.is_some() {
+                        return fail(reference.span, "panic capture requires an owned Copy u64, bool or fieldless nominal enum");
+                    }
+                    if !fields.iter().any(|field| field.local == binding.index) {
+                        fields.push(CheckedPanicField { local: binding.index, ty: binding.ty, first_reference: reference.span });
+                    }
+                }
+                self.no_live_owned(span)?;
+                if !self.returned_owners.is_empty() || self.active_owned_args != 0
+                    || self.active_task_args != 0 || self.active_transfers != 0
+                {
+                    return fail(span, "panic cannot abandon a borrowed, transferred or in-flight owner");
+                }
+                self.checked_panic_fields.push(fields);
+                // Source-only terminal flow. No Return, Unreachable, payload,
+                // callback, ordinary value or semantic return edge is emitted.
+                return Ok(true);
+            }
             Statement::Return(value) => {
                 let Some(expected) = self.result else {
                     return fail(span, "return outside a function");
@@ -4012,7 +4062,7 @@ impl<'src, 'sig> Body<'src, 'sig> {
             // A direct return already puts Wasm validation in the unreachable
             // state. Structured branches may still need a typed terminal
             // sentinel; do not emit a redundant one after a direct return.
-            if matches!(terminal, TerminalValue::None)
+            if !self.panic_source_only && matches!(terminal, TerminalValue::None)
                 && (!self.profile.optimize() || !matches!(self.code.last(), Some(I::Return)))
             {
                 self.push(I::Unreachable);
@@ -4199,7 +4249,7 @@ fn check_function_body_with_demand<'src,'sig>(
     receiver_demand:Option<&'sig std::cell::RefCell<Option<ReceiverDemand<'src>>>>,
 )->CResult<Body<'src,'sig>>{
     check_function_body_inner(function,signatures,enums,ready_functions,
-        allow_closed_sync_calls,fold_nominal_matches,options,receiver_demand,None,None,None)
+        allow_closed_sync_calls,fold_nominal_matches,options,receiver_demand,None,None,None,false)
 }
 
 #[cfg(all(test,unix))]
@@ -4210,7 +4260,7 @@ fn lower_function_with_placement<'src,'sig>(
     placement:Option<PhysicalPlacement>,calls:Option<&'sig PlacementCallMap<'src>>,
 )->CResult<(wasm_encoder::Function,optimization::Trace<'src>)>{
     let body=check_function_body_inner(function,signatures,enums,ready_functions,
-        false,false,(false,profile,None),None,physical_signature,placement,calls)?;
+        false,false,(false,profile,None),None,physical_signature,placement,calls,false)?;
     Ok(body.finish_traced())
 }
 
@@ -4230,11 +4280,13 @@ fn check_function_body_inner<'src,'sig>(
     physical_signature: Option<&'sig Signature>,
     placement: Option<PhysicalPlacement>,
     placement_calls: Option<&'sig PlacementCallMap<'src>>,
+    panic_source_only: bool,
 ) -> CResult<Body<'src,'sig>>{
     let (semantic_report, profile, flavor_rules) = options;
     let sig = physical_signature.unwrap_or(&signatures[function.name.value]);
     let mut body = Body::new(signatures, enums, Some(sig.result), function.source_module);
     body.caller_name=Some(function.name.value);
+    body.panic_source_only=panic_source_only;
     body.placement=placement;
     body.placement_calls=placement_calls;
     body.flavor_rules = flavor_rules;
@@ -4301,11 +4353,11 @@ fn check_function_body_inner<'src,'sig>(
         );
     }
     body.no_live_owned(function.body.span)?;
-    match terminal {
-        TerminalValue::Direct | TerminalValue::Tail => {}
-        TerminalValue::Structured(_) => body.load_return_owners(),
-        TerminalValue::None => {
-            body.append_owners(crate::semantic_lowering::ReturnEdge::Fallthrough)
+    if !panic_source_only {
+        match terminal {
+            TerminalValue::Direct | TerminalValue::Tail => {}
+            TerminalValue::Structured(_) => body.load_return_owners(),
+            TerminalValue::None => body.append_owners(crate::semantic_lowering::ReturnEdge::Fallthrough),
         }
     }
     // Flavor only disappears from assertion processing after the
@@ -4803,6 +4855,8 @@ pub enum EditorCheckCoverage {
     ResolutionOnly,
     /// Only the bounded region signatures and their bodies were checked.
     RegionSignatureOnly,
+    /// Static panic templates and ordinary lexical/terminal source proof only.
+    PanicTemplateOnly,
 }
 
 /// Checks actual source rules without emitting Wasm, running a program, or
@@ -4816,11 +4870,17 @@ pub fn check_editor(
 
 /// Checks a parsed editor snapshot without reparsing its source.
 pub fn check_editor_parsed<'src>(
-    root: crate::Module<'src>,
+    mut root: crate::Module<'src>,
     registry: &[crate::SourceModule<'src>],
 ) -> Result<EditorCheckCoverage, Vec<Diagnostic>> {
+    // The public parsed-snapshot API must not trust caller-provided capture
+    // lists. Re-derive them from the raw literal before lexical source proof.
+    if crate::panic_template::first_site(&root).is_some() {
+        crate::panic_template::validate(&mut root)?;
+    }
     let has_imports = root.items.iter().any(|i| matches!(i.value, Item::Use(_)));
     let result = crate::modules::with_linked_root_editor(root, registry, |module| {
+        let panic_mode = crate::panic_template::first_site(module).is_some();
         if module.items.iter().any(|i| match &i.value {
             Item::Host(_) => true,
             Item::Function(f) => f.is_async,
@@ -4855,21 +4915,23 @@ pub fn check_editor_parsed<'src>(
             }
             for item in &module.items {
                 if let Item::Function(f) = &item.value {
-                    check_function_body(
-                        f,
-                        &signatures,
-                        &enums,
-                        &functions,
-                        true,
-                        true,
-                        (false, BuildProfile::Release, None),
-                    )?;
+                    if panic_mode {
+                        // Do not enter ordinary epilogue/return optimization
+                        // in the source-only panic checking mode.
+                        check_function_body_inner(f, &signatures, &enums, &functions,
+                            false, false, (false,BuildProfile::Debug,None),None,None,None,None,true)?;
+                    } else {
+                        check_function_body(
+                            f, &signatures, &enums, &functions,
+                            true, true, (false, BuildProfile::Release, None),
+                        )?;
+                    }
                 }
             }
             Ok(())
         };
         check().map_err(|e| vec![e])?;
-        Ok(EditorCheckCoverage::Ordinary)
+        Ok(if panic_mode { EditorCheckCoverage::PanicTemplateOnly } else { EditorCheckCoverage::Ordinary })
     });
     // Existing linker spans are module-local, not file-qualified. Until that
     // provenance is added, do not underline an arbitrary root byte for a
@@ -5961,6 +6023,7 @@ fn compile_module<'src>(
     profile: BuildProfile,
     mut runtime_sites: Option<&mut Option<Vec<runtime_diagnostics::RawTrapSite>>>,
 ) -> Result<Artifact, Vec<Diagnostic>> {
+    crate::panic_template::admit(module,false)?;
     if let Some(h) = module.items.iter().find_map(|i| match &i.value {
         Item::Host(h) if h.typed_storage.is_some() => Some(h),
         _ => None,
@@ -7204,5 +7267,32 @@ mod typed_field_selector_tests {
         assert!(body.resolve_product_field(ScalarType::U64, field, "unknown field").is_err());
         // The parsed selector itself still has no ordinary value meaning.
         assert!(body.known(selector).is_err());
+    }
+}
+
+#[cfg(test)]
+mod panic_source_tests {
+    use super::*;
+
+    #[test]
+    fn typed_capture_table_preserves_first_reference_and_shadowed_binding_identity() {
+        let source = r#"fn f(flag:bool,n:u64)->u64{let x:u64=1;if flag{let x:bool=false;panic "{x} {n} {x}";}panic "{x} {flag}";}"#;
+        let module=crate::parse(source).unwrap();
+        let enums=collect_nominal_layouts(&module).unwrap();
+        let Item::Function(f)=&module.items[0].value else {panic!("function")};
+        let signatures=HashMap::from([(f.name.value,ordinary_signature(f,&enums,0).unwrap())]);
+        let functions=HashMap::from([(f.name.value,f)]);
+        let body=check_function_body_inner(f,&signatures,&enums,&functions,false,false,
+            (false,BuildProfile::Debug,None),None,None,None,None,true).unwrap();
+        let sites=&body.checked_panic_fields;
+        assert_eq!(sites.len(),2);
+        assert_eq!(sites[0].len(),2,"same local captured once");
+        assert_eq!(sites[1].len(),2);
+        assert_eq!(sites[0].iter().map(|f|f.ty).collect::<Vec<_>>(),[ScalarType::Bool,ScalarType::U64]);
+        assert_eq!(sites[1].iter().map(|f|f.ty).collect::<Vec<_>>(),[ScalarType::U64,ScalarType::Bool]);
+        assert_ne!(sites[0][0].local,sites[1][0].local,"shadowed binding is distinct");
+        assert_eq!(sites[0].iter().map(|f|&source[f.first_reference.start..f.first_reference.end]).collect::<Vec<_>>(),["x","n"]);
+        assert_eq!(sites[1].iter().map(|f|&source[f.first_reference.start..f.first_reference.end]).collect::<Vec<_>>(),["x","flag"]);
+        assert!(!body.code.iter().any(|i| matches!(i,I::Return|I::Unreachable)),"no physical panic lowering");
     }
 }

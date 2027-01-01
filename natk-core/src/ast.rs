@@ -354,8 +354,23 @@ pub enum Statement<'src> {
     },
     Block(Spanned<Block<'src>>),
     Return(Option<Spanned<Expr<'src>>>),
+    Panic(PanicOperand<'src>),
     Break,
     Continue,
+}
+
+/// A panic terminator has no normal result lane. A directly written template
+/// remains borrowed source metadata; other operands require an Error contract.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PanicOperand<'src> {
+    Template(PanicTemplate<'src>),
+    Error(Spanned<Expr<'src>>),
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PanicTemplate<'src> {
+    pub literal: Spanned<&'src str>,
+    /// Every lexical reference, including repeated occurrences, in source order.
+    pub references: Vec<Spanned<&'src str>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

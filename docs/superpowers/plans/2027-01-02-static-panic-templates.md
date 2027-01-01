@@ -39,28 +39,28 @@
 Each reference span is identifier bytes excluding braces; raw literal is retained
 with delimiters. Template parse errors are Parse phase at exact raw-source range.
 
-- [ ] RED parser test: `fn main()->u64{panic "Index {index} failed";}` parses one
+- [x] RED parser test: `fn main()->u64{panic "Index {index} failed";}` parses one
   Panic Template, not a call, captures `index`, and `source[span.start..span.end]`
   equals `index`. For `panic e;`, AST Error operand is Name(e).
-- [ ] RED table: `panic;`, `panic();`, missing semicolon and
+- [x] RED table: `panic;`, `panic();`, missing semicolon and
   expression-position panic reject. `panic("x");` and
   `panic ("x");` are syntactically identical grouped Error operands,
   not ordinary calls and not direct template literals; both fail the
   Error-contract gate at source check (Task 2). No whitespace-sensitive rule.
-- [ ] RED template table: `"{{ {日本} }} {日本}"` yields two exact UTF-8 references;
+- [x] RED template table: `"{{ {日本} }} {日本}"` yields two exact UTF-8 references;
   `"\u{7b} literal"` has none, quotes/backslash consume escapes; long literal
   exceeds str16 but parser succeeds; unmatched braces, `{}`, `{i + 1}`,
   `{a.b}`, `{fn}`, invalid `\q`, invalid scalar escape reject exact spans.
-- [ ] Run `cargo test --manifest-path natk-core/Cargo.toml --test panic_templates`
+- [x] Run `cargo test --manifest-path natk-core/Cargo.toml --test panic_templates`
   using existing authorized target. Record actual expected RED.
-- [ ] Implement reserved keyword, raw template scanning and distinct AST variant.
+- [x] Implement reserved keyword, raw template scanning and distinct AST variant.
   Reuse existing lexical identifier rules on an exact whole raw substring
   (no trivia). Do not decode entire source into a runtime string.
-- [ ] Account for AST variant in every exhaustive walker; until Task2, unsupported
+- [x] Account for AST variant in every exhaustive walker; until Task2, unsupported
   semantic handling explicitly errors. No wildcard fallthrough can accept it.
   Plan inherited statement visitors in spec; `git grep Statement::Return` and
   relevant statement matches in the integrated branch before changing.
-- [ ] GREEN the new parser tests and existing frontend suite; no artifact changes.
+- [x] GREEN the new parser tests and existing frontend suite; no artifact changes.
 
 ### Task 2: Source-checked typed captures and terminal semantics
 
@@ -80,30 +80,30 @@ cannot escape into Wasm production. Reuse existing EditorCheckCoverage with a
 distinct source-only status if necessary; report `NotRun` artifact proof,
 not physical success. Use `check_editor` and real `compile` APIs for tests.
 
-- [ ] RED valid source: `fn main()->u64{let index:u64=7;let len:u64=6;panic "Index {index} >= {len}";}`;
+- [x] RED valid source: `fn main()->u64{let index:u64=7;let len:u64=6;panic "Index {index} >= {len}";}`;
   source check succeeds as static panic coverage, `compile` rejects reporting
   not established, no artifact (test CLI build output absent).
-- [ ] RED valid flow: one branch panic and other `return 42;`; all branches panic
+- [x] RED valid flow: one branch panic and other `return 42;`; all branches panic
   in u64-return function, valid checked terminating edges; no fake normal-return
   owner lane or tail value. Check existing control-flow policy on statement
   following panic; reject or inspect it as unreachable, never skip invalid
   source under existing policy. A valid normal function remains executable.
-- [ ] RED type/binding: shadowed local, parameters, repeated name references
+- [x] RED type/binding: shadowed local, parameters, repeated name references
   resolve exactly; bool and fieldless enum capture pass. Unknown `{index}`
   points to identifier span, dynamic str16 capture, resource/product/enum
   carrying payload, live owner/MustSettle/active loan/transfer reject; named
   `panic e;` including `let e="x";panic e;` gets Error-contract-not-established.
   Test imported helper and unsupported host/async/region-specialized path cannot
   accidentally pass ordinary coverage or produce artifact.
-- [ ] Run actual tests RED; root coordinate exact compile.rs/optimization/etc
+- [x] Run actual tests RED; root coordinate exact compile.rs/optimization/etc
   files with runtime trap agent; no concurrent edits/builds on same target.
-- [ ] Implement source check mode through actual function body walk. In panic
+- [x] Implement source check mode through actual function body walk. In panic
   match branch use statically resolved field checks, existing ownership gate
   (`no_live_owned`, in-flight arguments and transfers); return terminal flow
   signal but do not call emit return or mark proof. Reject unsupported contexts
   explicitly before artifacts. All compilation targets, specialization paths
   and imported modules must share fail-closed admission.
-- [ ] GREEN and run relevant crate regression suite; verify non-panic known
+- [x] GREEN and run relevant crate regression suite; verify non-panic known
   golden artifact byte identities remain as baseline. CLI `check` source
   coverage vs `build` nonzero and output absent tested through entry point.
 - [ ] Scope commit only after reviewer approves; no Web payload claim.
@@ -181,3 +181,41 @@ stack-only cannot report captured values absent proof. Real JS/Chrome checks
 must assert u64 precision, enum tags, correct shadowing, malformed maps and
 normal strict Core independence. Named Error contract requires approved
 declaration/type-system grammar and proofs. No P1 task claims these complete.
+
+## Rust P1 actual implementation notes
+
+The two-stage source proof is implemented in Rust only. Initial actual
+integration RED: 5 expected failures /2 controls passed; parser diagnostic
+substring issue was corrected by validating completed parse AST literals
+instead of relying on Chumsky alternative-error merging. Actual core P1
+integration and ordinary control first GREEN7, scoped frontend/optimization/
+runtime/build profile regression58. CLI RED demonstrated actual artifact
+gate, then explicit Core source-only check implemented; CLI36 and analysis52
+first GREEN. Actual internal capture identity test verifies source-order
+deduplication, concrete types, different shadowed locals, and no emitted
+Return/Unreachable in an all-panic source-only body. The public parsed
+snapshot forgery test had actual RED, then raw reference derivation was
+added before source checking. Native source oracle kind49 is reserved only;
+the Native implementation and general runtime payload/ABI are not claimed.
+
+Exact targeted final tests and commits are recorded separately by the
+coordinator. Do not merge the pending native/trait/manager source drafts
+into this scope.
+
+Final actual Rust gate (combined working tree, manager E4b drafts untouched):
+60 core integrations, 1 typed-capture source identity unit, 36 CLI tests,
+52 analysis/formatter tests and 14 LSP protocol tests, total 163 successful.
+The LSP status is `PanicTemplateOnly` / `NotRun` and the Unicode
+capture error reports exact UTF-16 range. The public AST capture list
+forgery is rejected, explicit Web stack/callback and WASI refuse output,
+and unused generic panic cannot be erased before the artifact gate.
+No Cargo or Native backend production changes remain pending in this
+Rust stage; Native syntax/semantic parity, source-code coloring and
+runtime payload implementation are separate tasks.
+
+Final review defense: actual public parsed AST with a forged interior quote
+had RED, so the raw literal must be exactly one complete ordinary lexer
+string token before mini-grammar checking. Interior unescaped quotes and
+newlines reject even with matching delimiters and source span length.
+The focused P1 integration suite verifies this added case alongside the
+existing capture/terminal/ownership and no-artifact regressions.

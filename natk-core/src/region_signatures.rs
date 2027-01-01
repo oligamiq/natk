@@ -32,7 +32,7 @@ fn region_type(ty: &Type<'_>) -> bool {
         Type::Named(_) => false,
     }
 }
-fn region_struct(s: &StructDecl<'_>) -> bool {
+pub(crate) fn region_struct(s: &StructDecl<'_>) -> bool {
     !s.region_parameters.is_empty() || s.fields.iter().any(|f| region_type(&f.value.ty.value))
 }
 

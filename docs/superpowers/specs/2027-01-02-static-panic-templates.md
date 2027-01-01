@@ -164,3 +164,39 @@ precise not-established diagnostic, no Wasm artifact. Reject `panic e;`
 until an actual Error contract exists. Rust/native syntax parity and causal
 tests must validate actual compilers after staged implementation. A later
 runtime claim requires actual artifact proof plus JS/browser runtime tests.
+
+## Rust P1 implementation boundary
+
+The Rust frontend now has a distinct `Statement::Panic` and a borrowed
+`PanicOperand::Template/ Error` AST. The parser classifies direct literals
+separately from grouped/typed expressions. A post-parse template scanner
+uses the exact ordinary identifier lexer, retaining all UTF-8 reference
+spans, raw literal text and validated escape spellings; this avoids parser
+alternative error merging misplacing substring diagnostics. The public
+parsed-source checking route re-derives the template references from the
+raw literal, rather than trusting a caller-supplied capture list. It requires one
+complete ordinary lexer string token and rejects forged interior bare quotes,
+newlines or extra tokens even when delimiters and span lengths appear valid.
+
+A source-only ordinary checked body identifies each capture by its actual
+lexical local binding and resolved scalar or concrete fieldless nominal
+enum type; first occurrence determines field order and repeated references
+deduplicate the same binding. Live or borrowed/transfer owners are rejected
+on panic edges. A separate terminal flow does not emit a panic instruction,
+normal-return owner lane or callback. Existing control flow still checks
+source following a terminal, including invalid unreachable source.
+
+The linker gates artifact requests **before** region-only coverage or
+specialization can erase unused source. Both ordinary and explicit
+Web/WASI build routes fail `panic reporting/lowering not established`.
+The Rust source checker returns `PanicTemplateOnly`, not ordinary
+artifact proof, and the Core CLI `check` handles only that explicit
+artifact gate by performing the separate source check and printing
+source-only/NotRun status. Normal and non-Core CLI checks remain unchanged.
+No static/runtime panic payload ABI or named Error contract is introduced.
+
+Editor analysis records each raw placeholder as a reference to the same
+lexical identifier, including repeated and UTF-8 names, and the existing
+conservative rename edits those exact spans; formatting preserves the raw
+literal and source AST shape. Native syntax/semantic parity, syntax
+highlighting and actual runnable panic remain separate follow-on work.

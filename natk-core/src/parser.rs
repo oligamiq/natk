@@ -494,6 +494,10 @@ where
             .ignore_then(expr.clone().or_not())
             .then_ignore(sym(";"))
             .map(Statement::Return),
+        kw("panic")
+            .ignore_then(expr.clone())
+            .then_ignore(sym(";"))
+            .map(|operand| Statement::Panic(crate::panic_template::operand(operand))),
         kw("break").then_ignore(sym(";")).to(Statement::Break),
         kw("continue").then_ignore(sym(";")).to(Statement::Continue),
         block.clone().map(Statement::Block),
@@ -933,7 +937,7 @@ pub fn parse(source: &str) -> Result<Module<'_>, Vec<Diagnostic>> {
         })
         .flatten()
         .collect();
-    parser()
+    let mut module = parser()
         .parse(
             tokens
                 .as_slice()
@@ -948,6 +952,8 @@ pub fn parse(source: &str) -> Result<Module<'_>, Vec<Diagnostic>> {
                     span: *error.span(),
                     message: error.to_string(),
                 })
-                .collect()
-        })
+                .collect::<Vec<_>>()
+        })?;
+    crate::panic_template::validate(&mut module)?;
+    Ok(module)
 }

@@ -11,6 +11,8 @@ mod region_signatures;
 pub mod semantic_lowering;
 pub use modules::{STANDARD_MODULES, SourceModule, linked_ast_dump};
 mod parser;
+mod panic_template;
+pub use panic_template::is_static_panic_artifact_gate;
 mod specialization;
 mod trait_contracts;
 

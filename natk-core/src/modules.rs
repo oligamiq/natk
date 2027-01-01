@@ -269,6 +269,7 @@ fn with_linked_root_mode<'src, R>(
             _ => {}
         }
     }
+    crate::panic_template::admit(&root,region_only.is_some())?;
     if !root
         .items
         .iter()
@@ -830,6 +831,7 @@ fn with_linked_root_mode<'src, R>(
             return Err(resolver.errors.into_inner());
         }
     }
+    crate::panic_template::admit(&linked,region_only.is_some())?;
     if let Some(coverage)=region_only {
         if crate::region_signatures::check(&linked,registry)?.is_some() {return Ok(coverage);}
     } else {crate::region_signatures::reject_unlowered(&linked,registry)?;}
@@ -1094,6 +1096,7 @@ impl<'a, 'src: 'a> Resolver<'a, 'src> {
             }
             Statement::Block(b) => self.block(b, scope),
             Statement::Return(Some(e)) => self.expr(&mut e.value, scope),
+            Statement::Panic(_) => {}, // P1 captures resolved by checked local binding walk
             _ => {}
         }
     }

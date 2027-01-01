@@ -140,6 +140,16 @@ pub fn stmt(s: &Spanned<Statement<'_>>) -> u64 {
             e.as_ref().map(ast).unwrap_or(0),
             0,
         ),
+        // Reserved P1 syntax fingerprint; Native panic parity is a separate
+        // subsequent source phase, not claimed by the Rust fixture.
+        Statement::Panic(operand) => match operand {
+            natk_core::PanicOperand::Template(template) => (
+                49,0,1,
+                ast(&Spanned { value:natk_core::Expr::StringLiteral(template.literal.value),span:template.literal.span }),
+                0,
+            ),
+            natk_core::PanicOperand::Error(value) => (49,0,2,ast(value),0),
+        },
         Statement::Break => (35, 0, 0, 0, 0),
         Statement::Continue => (36, 0, 0, 0, 0),
         Statement::Block(b) => (37, 0, 0, block(b), 0),

@@ -566,7 +566,7 @@ impl<'a> Context<'a> {
                 }
             }
             Statement::Block(b) => self.block(&mut b.value, env)?,
-            Statement::Return(None) | Statement::Break | Statement::Continue => {}
+            Statement::Return(None) | Statement::Break | Statement::Continue | Statement::Panic(_) => {}
         }
         Ok(())
     }

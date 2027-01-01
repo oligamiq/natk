@@ -44,6 +44,7 @@ fn lexer<'src>()
         "if" => Token::Keyword("if"),
         "else" => Token::Keyword("else"),
         "return" => Token::Keyword("return"),
+        "panic" => Token::Keyword("panic"),
         "break" => Token::Keyword("break"),
         "continue" => Token::Keyword("continue"),
         "true" => Token::Keyword("true"),

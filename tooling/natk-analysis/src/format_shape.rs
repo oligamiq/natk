@@ -287,6 +287,10 @@ impl Visit for Statement<'_> {
             Self::Expr(v) => v.visit(ctx),
             Self::Block(v) => v.visit(ctx),
             Self::Return(v) => v.visit(ctx),
+            Self::Panic(operand) => match operand {
+                PanicOperand::Template(t) => visit_fields!(t.literal,t.references; ctx),
+                PanicOperand::Error(e) => e.visit(ctx),
+            },
             Self::Break | Self::Continue => Ok(()),
         }
     }

@@ -764,8 +764,31 @@ fn build(opts: Options) -> RunResult<i32> {
     Ok(0)
 }
 fn check(opts: Options) -> RunResult<i32> {
-    compile_artifact(&opts)?;
-    Ok(0)
+    if opts.target != Target::Core {
+        compile_artifact(&opts)?;
+        return Ok(0);
+    }
+    with_sources(&opts, |source, registry| {
+        // The normal path remains full compile-and-check, including existing
+        // hard optimization requirements. Only the explicit P1 artifact gate
+        // authorizes the separate source-only panic check; no ordinary error
+        // or unsupported target is silently reclassified.
+        match compile_with_modules_and_profile(source, registry, opts.profile) {
+            Ok(artifact) => {
+                report(artifact.optimization_report(), opts.report);
+                Ok(0)
+            }
+            Err(errors) if natk_core::is_static_panic_artifact_gate(&errors) => {
+                let coverage = natk_core::check_editor(source, registry).map_err(compile_error)?;
+                if coverage != natk_core::EditorCheckCoverage::PanicTemplateOnly {
+                    return Err(failure("static panic source proof not established"));
+                }
+                println!("Static panic template source-only check passed; runtime reporting and artifact proof not established.");
+                Ok(0)
+            }
+            Err(errors) => Err(compile_error(errors)),
+        }
+    })
 }
 fn verify(opts: Options) -> RunResult<i32> {
     let compiled = compile_artifact(&opts)?;

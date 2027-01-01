@@ -682,6 +682,14 @@ fn collect_scoped_reads<'src>(stmt: &Statement<'src>, live: &mut Live<'src>) {
                 collect_block_reads(&arm.value.body.value, live);
             }
         }
+        Statement::Panic(operand) => match operand {
+            crate::PanicOperand::Template(template) => {
+                for reference in &template.references {
+                    collect_reads(&Expr::Name(reference.value),live);
+                }
+            }
+            crate::PanicOperand::Error(value) => collect_reads(&value.value,live),
+        },
         Statement::Break | Statement::Continue => {}
     }
 }

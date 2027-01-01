@@ -757,6 +757,16 @@ impl<'a> Index<'a> {
                     self.expr(e)
                 }
             }
+            Statement::Panic(operand) => match operand {
+                natk_core::PanicOperand::Template(t) => {
+                    for reference in &t.references {
+                        self.reference(reference.value, reference.span);
+                    }
+                }
+                // Named Error is intentionally not semantically checked in
+                // P1, and errors disable rename in the snapshot.
+                natk_core::PanicOperand::Error(e) => self.expr(e),
+            },
             Statement::Break | Statement::Continue => {}
         }
     }

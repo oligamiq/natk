@@ -499,3 +499,32 @@ fn ordinary_owner_disposition_editor_requires_close_and_reports_source_coverage(
     c.send(json!({"jsonrpc":"2.0","id":9,"method":"shutdown"}));let _=c.wait(|v|v["id"]==9);
     c.send(json!({"jsonrpc":"2.0","method":"exit"}));
 }
+
+#[test]
+fn static_panic_lsp_source_proof_and_exact_utf16_capture_error() {
+    let mut c=Client::start();
+    c.send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{},"processId":null}}));
+    let _=c.wait(|v|v["id"]==1);
+    c.send(json!({"jsonrpc":"2.0","method":"initialized","params":{}}));
+    let uri="file:///tmp/natk-panic-source-protocol.nk";
+    let valid=r#"fn main()->u64{let 日本:u64=7;panic "{日本} {日本}";}"#;
+    c.send(json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"languageId":"natk","version":1,"text":valid}}}));
+    let diag=c.wait(|v|v["method"]=="textDocument/publishDiagnostics"&&v["params"]["version"]==1);
+    assert_eq!(diag["params"]["diagnostics"],json!([]),"{diag}");
+    c.send(json!({"jsonrpc":"2.0","id":2,"method":"natk/analysisStatus","params":{"textDocument":{"uri":uri}}}));
+    let status=c.wait(|v|v["id"]==2);
+    assert_eq!(status["result"]["coverage"],"PanicTemplateOnly");
+    assert_eq!(status["result"]["artifactProof"],"NotRun");
+    let invalid=r#"fn main()->u64{let 日本:u64=7;panic "😀 {未定義}";}"#;
+    let start=invalid[..invalid.find("未定義").unwrap()].encode_utf16().count();
+    c.send(json!({"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":uri,"version":2},"contentChanges":[{"text":invalid}]}}));
+    let diag=c.wait(|v|v["method"]=="textDocument/publishDiagnostics"&&v["params"]["version"]==2);
+    let d=&diag["params"]["diagnostics"][0];
+    assert!(d["message"].as_str().unwrap().contains("unknown binding 未定義"),"{diag}");
+    assert_eq!(d["range"]["start"]["character"],start);
+    assert_eq!(d["range"]["end"]["character"],start+3);
+    c.send(json!({"jsonrpc":"2.0","id":9,"method":"shutdown","params":null}));
+    let _=c.wait(|v|v["id"]==9);
+    c.send(json!({"jsonrpc":"2.0","method":"exit","params":null}));
+    assert!(c.child.wait().unwrap().success());
+}
