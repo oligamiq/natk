@@ -21,6 +21,7 @@ use alloc::words::length as table_length;
 use alloc::words::push;
 use alloc::words::get;
 use alloc::words::set;
+use alloc::words::truncate;
 use bootstrap::lexer::Token;
 use bootstrap::lexer::Span;
 use bootstrap::lexer_input::next;
@@ -1837,15 +1838,92 @@ fn forwarding_base(s:&Input,symbols:&Block,t:&Block,id:u64,d:FlavorDecl)->u64{
 fn host_flavor_relation(primitive:u64)->u64{
     if primitive==2{return 1;}if primitive==7{return 2;}if primitive==3{return 3;}if primitive==8{return 4;}return 0;
 }
-fn flavor_flags(old:u64,relation:u64,d:FlavorDecl)->u64{
+fn flavor_flags(old:u64,relation:u64,call_cost:u64,local_cost:u64)->u64{
     // 3 local ops per result lane, with strict positive saving.
     let mut factor:u64=3;if relation==4{factor=6;}
-    let mut bit:u64=0;if d.local_cost<=18446744073709551615/factor&&d.call_cost>d.local_cost*factor{bit=1152921504606846976;}
+    let mut bit:u64=0;if local_cost<=18446744073709551615/factor&&call_cost>local_cost*factor{bit=1152921504606846976;}
     return (old&15)|(relation<<57)|bit;
 }
-fn check_flavors(s:&Input,symbols:&Block,types:&Block,t:&mut Block)->SignatureResult{
-    let pending:u64=2305843009213693952;let mut waiting:u64=0;let mut id:u64=0;
-    while id<record_count(&t){
+// Scratch rows are a separate temporary kind, ordered by original
+// callable ID. They do not acquire declaration identity or Wasm indices.
+// The caller retains the exact original signature table on every exit.
+fn flavor_scratch_clear(t:&mut Block,original:u64)->bool{
+    let words:u64=original*12;
+    if table_length(&t)==words{return true;}
+    match truncate(&mut t,words){Status::Ok=>{return true;},Status::Err(e)=>{return false;},}
+}
+fn flavor_edge(t:&Block,original:u64,owner:u64)->u64{
+    let mut lo:u64=original;let mut hi:u64=record_count(&t);
+    while lo<hi{
+        let mid:u64=lo+(hi-lo)/2;
+        if record_field(&t,mid,0)!=6{return missing();}
+        let id:u64=record_field(&t,mid,1);
+        if id==owner{return mid;}
+        if id<owner{lo=mid+1;}else{hi=mid;}
+    }
+    return missing();
+}
+fn close_flavor_graph(t:&mut Block,original:u64)->SignatureResult{
+    let end:u64=record_count(&t);let max_steps:u64=end-original;let mut row:u64=original;
+    while row<end{
+        let owner:u64=record_field(&t,row,1);
+        if flavor_relation(&t,owner)==0{
+            // First reach a genuine already certified leaf. No pending
+            // node may confer a relation; the explicit bound detects cycles.
+            let mut current:u64=owner;let mut steps:u64=0;let mut relation:u64=0;
+            while relation==0&&steps<max_steps{
+                let edge:u64=flavor_edge(&t,original,current);
+                if edge==missing(){return bad(6,0,0);}
+                current=record_field(&t,edge,2);
+                relation=flavor_relation(&t,current);steps=steps+1;
+            }
+            if relation==0{return bad(6,0,0);}
+            // Path compression: finalize each proved edge with its own
+            // cost, ending at the leaf. The next chain stops there.
+            current=owner;
+            while flavor_relation(&t,current)==0{
+                let edge:u64=flavor_edge(&t,original,current);
+                if edge==missing(){return bad(6,0,0);}
+                let kind:u64=record_field(&t,edge,5);
+                let a:u64=record_field(&t,edge,3);let b:u64=record_field(&t,edge,4);
+                if (relation<=2&&kind!=1)||(relation>=3&&kind!=2){return bad(6,a,b);}
+                let flags:u64=record_field(&t,current,6);
+                if (flags&2305843009213693952)==0{return bad(6,0,0);}
+                let call_cost:u64=record_field(&t,edge,8);let local_cost:u64=record_field(&t,edge,9);
+                if !change(&mut t,current,6,flavor_flags(flags,relation,call_cost,local_cost)){return bad(7,a,b);}
+                current=record_field(&t,edge,2);
+            }
+        }
+        row=row+1;
+    }
+    return ok(0);
+}
+// Tight original signature storage may not fit temporary graph rows.
+// The existing closed checked scan remains an exact, conservative fallback.
+fn close_flavor_scan(s:&Input,symbols:&Block,t:&mut Block,initial_waiting:u64)->SignatureResult{
+    let pending:u64=2305843009213693952;let mut waiting:u64=initial_waiting;
+    while waiting!=0{
+        let before:u64=waiting;let mut id:u64=0;
+        while id<record_count(&t){
+            if record_field(&t,id,0)==1&&(record_field(&t,id,6)&pending)!=0{
+                let d:FlavorDecl=declared_flavor(&s,&symbols,&t,id);
+                let base:u64=forwarding_base(&s,&symbols,&t,id,d);
+                if base==missing(){return bad(6,d.start,d.end);}
+                let relation:u64=flavor_relation(&t,base);
+                if relation!=0{
+                    if (relation<=2&&d.kind!=1)||(relation>=3&&d.kind!=2){return bad(6,d.start,d.end);}
+                    let flags:u64=record_field(&t,id,6);if !change(&mut t,id,6,flavor_flags(flags,relation,d.call_cost,d.local_cost)){return bad(7,d.start,d.end);}waiting=waiting-1;
+                }
+            }
+            id=id+1;
+        }
+        if waiting==before{return bad(6,0,0);}
+    }
+    return ok(0);
+}
+fn discover_flavors(s:&Input,symbols:&Block,types:&Block,t:&mut Block,original:u64)->SignatureResult{
+    let pending:u64=2305843009213693952;let mut waiting:u64=0;let mut id:u64=0;let mut graph:bool=true;
+    while id<original{
         if record_field(&t,id,0)==1{
             let d:FlavorDecl=declared_flavor(&s,&symbols,&t,id);
             if d.valid!=1{return bad(4,d.start,d.end);}
@@ -1855,33 +1933,33 @@ fn check_flavors(s:&Input,symbols:&Block,types:&Block,t:&mut Block)->SignatureRe
                 if primitive!=0{
                     let relation:u64=host_flavor_relation(primitive);
                     if d.mode!=1||relation==0||(relation<=2&&d.kind!=1)||(relation>=3&&d.kind!=2){return bad(6,d.start,d.end);}
-                    if !change(&mut t,id,6,flavor_flags(flags,relation,d)){return bad(7,d.start,d.end);}
+                    if !change(&mut t,id,6,flavor_flags(flags,relation,d.call_cost,d.local_cost)){return bad(7,d.start,d.end);}
                 }else{
-                    if d.mode!=2||forwarding_base(&s,&symbols,&t,id,d)==missing(){return bad(6,d.start,d.end);}
+                    if d.mode!=2{return bad(6,d.start,d.end);}
+                    let base:u64=forwarding_base(&s,&symbols,&t,id,d);
+                    if base==missing(){return bad(6,d.start,d.end);}
+                    // Append can fail partway through a record. Erase
+                    // every scratch word, retain original pending flags,
+                    // then continue the previous allocation-free proof.
+                    if graph&&!append(&mut t,6,id,base,d.start,d.end,d.kind,0,0,d.call_cost,d.local_cost,0){
+                        if !flavor_scratch_clear(&mut t,original){return bad(7,d.start,d.end);}
+                        graph=false;
+                    }
                     if !change(&mut t,id,6,flags|pending){return bad(7,d.start,d.end);}waiting=waiting+1;
                 }
             }
         }
         id=id+1;
     }
-    while waiting!=0{
-        let before:u64=waiting;id=0;
-        while id<record_count(&t){
-            if record_field(&t,id,0)==1&&(record_field(&t,id,6)&pending)!=0{
-                let d:FlavorDecl=declared_flavor(&s,&symbols,&t,id);
-                let base:u64=forwarding_base(&s,&symbols,&t,id,d);
-                if base==missing(){return bad(6,d.start,d.end);}
-                let relation:u64=flavor_relation(&t,base);
-                if relation!=0{
-                    if (relation<=2&&d.kind!=1)||(relation>=3&&d.kind!=2){return bad(6,d.start,d.end);}
-                    let flags:u64=record_field(&t,id,6);if !change(&mut t,id,6,flavor_flags(flags,relation,d)){return bad(7,d.start,d.end);}waiting=waiting-1;
-                }
-            }
-            id=id+1;
-        }
-        if waiting==before{return bad(6,0,0);}
-    }
-    return ok(0);
+    if waiting==0{return ok(0);}
+    if graph{return close_flavor_graph(&mut t,original);}
+    return close_flavor_scan(&s,&symbols,&mut t,waiting);
+}
+fn check_flavors(s:&Input,symbols:&Block,types:&Block,t:&mut Block)->SignatureResult{
+    let original:u64=record_count(&t);
+    let result:SignatureResult=discover_flavors(&s,&symbols,&types,&mut t,original);
+    if !flavor_scratch_clear(&mut t,original){return bad(7,0,0);}
+    return result;
 }
 // The symbols are the validated original declaration registry, not a raw
 // self/member name scan. No typed probe or temporary allocation is needed

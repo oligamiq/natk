@@ -1,0 +1,84 @@
+// Actual signature-table fallback/cleanup probe; no source-visible contract.
+use std::io::input::Input;
+use std::io::input::Open;
+use std::io::input::acquire;
+use std::io::input::release;
+use alloc::words::Provider;
+use alloc::words::Block;
+use alloc::words::ProviderResult;
+use alloc::words::BlockResult;
+use alloc::words::Closing;
+use alloc::words::Word;
+use alloc::words::Status;
+use alloc::words::open;
+use alloc::words::allocate;
+use alloc::words::close;
+use alloc::words::finish;
+use alloc::words::length;
+use alloc::words::get;
+use alloc::words::push;
+use bootstrap::resolve::Resolution;
+use bootstrap::resolve::build;
+use bootstrap::layout::LayoutResult;
+use bootstrap::layout::collect_resolved_layouts;
+use bootstrap::signatures::SignatureResult;
+use bootstrap::signatures::collect_initial;
+use bootstrap::signatures::seal;
+
+fn copy_table(src:&Block,dst:&mut Block)->bool{
+    let mut i:u64=0;while i<length(&src){
+        match get(&src,i){Word::Ok(v)=>{match push(&mut dst,v){Status::Ok=>{},Status::Err(e)=>{return false;},}},Word::Err(e)=>{return false;},}
+        i=i+1;
+    }return true;
+}
+fn same_table(a:&Block,b:&Block)->bool{
+    if length(&a)!=length(&b){return false;}
+    let mut i:u64=0;while i<length(&a){
+        match get(&a,i){Word::Ok(v)=>{match get(&b,i){Word::Ok(w)=>{if v!=w{return false;}},Word::Err(e)=>{return false;},}},Word::Err(e)=>{return false;},}
+        i=i+1;
+    }return true;
+}
+fn equivalent(a:SignatureResult,b:SignatureResult)->bool{
+    return a.code==b.code&&a.start==b.start&&a.end==b.end&&a.value==b.value;
+}
+fn compare(s:&Input,symbols:&Block,types:&mut Block,roomy:&mut Block,tight:&mut Block,partial:&mut Block,main:u64)->u64{
+    let n:u64=length(&roomy);
+    if !copy_table(&roomy,&mut tight)||!copy_table(&roomy,&mut partial){return 101;}
+    let a:SignatureResult=seal(&s,&symbols,&mut types,&mut roomy,main);
+    let b:SignatureResult=seal(&s,&symbols,&mut types,&mut tight,main);
+    let c:SignatureResult=seal(&s,&symbols,&mut types,&mut partial,main);
+    if length(&roomy)!=n||length(&tight)!=n||length(&partial)!=n{return 102;}
+    if !equivalent(a,b)||!equivalent(a,c){return 103;}
+    if a.code==0&&(!same_table(&roomy,&tight)||!same_table(&roomy,&partial)){return 104;}
+    return 42;
+}
+fn exact_partial(s:&Input,p:&Provider,symbols:&Block,types:&mut Block,roomy:&mut Block,tight:&mut Block,main:u64)->u64{
+    match allocate(&p,length(&roomy)+1){
+        BlockResult::Ok(b)=>{let mut partial:Block=b;let v:u64=compare(&s,&symbols,&mut types,&mut roomy,&mut tight,&mut partial,main);close(partial);return v;},
+        BlockResult::Err(e)=>{return 105;},
+    }
+}
+fn exact(s:&Input,p:&Provider,symbols:&Block,types:&mut Block,roomy:&mut Block,main:u64)->u64{
+    match allocate(&p,length(&roomy)){
+        BlockResult::Ok(b)=>{let mut tight:Block=b;let v:u64=exact_partial(&s,&p,&symbols,&mut types,&mut roomy,&mut tight,main);close(tight);return v;},
+        BlockResult::Err(e)=>{return 106;},
+    }
+}
+fn check(s:&Input,p:&Provider,symbols:&mut Block,types:&mut Block,sigs:&mut Block)->u64{
+    let r:Resolution=build(&s,&mut symbols);if r.code!=0{return 1000+r.code;}
+    let l:LayoutResult=collect_resolved_layouts(&s,&symbols,&mut types);if l.code!=0{return 2000+l.code;}
+    let c:SignatureResult=collect_initial(&s,&symbols,&mut types,&mut sigs);if c.code!=0{return 3000+c.code;}
+    return exact(&s,&p,&symbols,&mut types,&mut sigs,c.value);
+}
+fn third(s:&Input,p:&Provider,a:&mut Block,b:&mut Block)->u64{
+    match allocate(&p,16384){BlockResult::Ok(c)=>{let mut sigs:Block=c;let v:u64=check(&s,&p,&mut a,&mut b,&mut sigs);close(sigs);return v;},BlockResult::Err(e)=>{return 901;},}
+}
+fn second(s:&Input,p:&Provider,a:&mut Block)->u64{
+    match allocate(&p,16384){BlockResult::Ok(b)=>{let mut types:Block=b;let v:u64=third(&s,&p,&mut a,&mut types);close(types);return v;},BlockResult::Err(e)=>{return 902;},}
+}
+fn first(s:&Input,p:&Provider)->u64{
+    match allocate(&p,16384){BlockResult::Ok(a)=>{let mut symbols:Block=a;let v:u64=second(&s,&p,&mut symbols);close(symbols);return v;},BlockResult::Err(e)=>{return 903;},}
+}
+fn settle(p:Provider)->u64{match finish(p){Closing::Closed=>{return 0;},Closing::Busy(p)=>{return settle(p);},}}
+fn go(s:&Input)->u64{match open(){ProviderResult::Ok(p)=>{let v:u64=first(&s,&p);return v+settle(p);},ProviderResult::Err(e)=>{return 904;},}}
+fn main()->u64{match acquire(){Open::Ok(s)=>{let v:u64=go(&s);release(s);return v;},Open::Err(e)=>{return 905;},}}
