@@ -1,0 +1,183 @@
+# Static Panic Template Frontend Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Add source-checked static panic terminator templates and typed captures, without advertising unimplemented runtime reporting.
+
+**Architecture:** Distinct AST statement and source-backed template parser in Rust, source-only semantic coverage with lexical capture checking, fail-closed artifact gates, then mirrored native parser/checker and editor integration. The later typed payload ABI is deliberately excluded; the existing builtin runtime diagnostic lane owns its own code.
+
+**Tech Stack:** Rust 2024, Chumsky, Natk-native bootstrap source, Wasm structural verification, CLI/LSP, tree-sitter and browser lexical highlighters.
+
+**Spec:** `docs/superpowers/specs/2027-01-02-static-panic-templates.md`
+
+## Global Constraints
+
+- Work in the one existing authorized worktree and reuse the existing assigned target only after root grants source/target fence. Do not create new clones, targets or deployments.
+- P1 source-check only. No runtime formatted String, dynamic registration, source annotation rule, general trait system or captured callback ABI.
+- Static direct literal only; placeholders exact Natk identifiers, source byte spans, unique capture order. Actual permitted types u64/bool/copyable fieldless nominal enum only.
+- Never silently emit an artifact on panic source in P1. Unsupported async/host/ownership/region contexts and named error value must fail closed. Existing ordinary artifacts/results unaffected.
+- Test first and independently review each task; scoped staging only after checking index and root coordination.
+
+## Review Focus
+
+- UTF-8 byte offsets and repeated/shadowed captures (tasks 1,2,4).
+- Escaped Unicode brace versus literal/placeholder scanning (task 1).
+- Panic terminal branch alongside normal return or unreachable continuation, without bypassing owner/loan proof (task 2).
+- Unsupported runtime Str16 and unresolved Error contract; no fake wasm output or accidental specialized dispatch (task 2).
+- Native parser fingerprint parity and LSP reference/format roundtrip; raw literal preserved (tasks 3–4).
+
+---
+
+### Task 1: Frontend syntax and static template scanning
+
+**Files:** `natk-core/src/lexer.rs`, `ast.rs`, `parser.rs`; create `natk-core/src/panic_template.rs`, register via `lib.rs` only after runtime worker's fence. Test `natk-core/tests/panic_templates.rs` or parser-focused `frontend.rs`.
+
+**Interfaces (proposed names):** `Statement::Panic(PanicOperand<'src>)`;
+`PanicOperand::Template(PanicTemplate<'src>) | Error(Spanned<Expr<'src>>)`.
+`PanicTemplate { literal: Spanned<&str>, references: Vec<Spanned<&str>> }`.
+`parse_panic_template(raw: Spanned<&str>) -> Result<PanicTemplate<'_>, Diagnostic>`.
+Each reference span is identifier bytes excluding braces; raw literal is retained
+with delimiters. Template parse errors are Parse phase at exact raw-source range.
+
+- [ ] RED parser test: `fn main()->u64{panic "Index {index} failed";}` parses one
+  Panic Template, not a call, captures `index`, and `source[span.start..span.end]`
+  equals `index`. For `panic e;`, AST Error operand is Name(e).
+- [ ] RED table: `panic;`, `panic();`, missing semicolon and
+  expression-position panic reject. `panic("x");` and
+  `panic ("x");` are syntactically identical grouped Error operands,
+  not ordinary calls and not direct template literals; both fail the
+  Error-contract gate at source check (Task 2). No whitespace-sensitive rule.
+- [ ] RED template table: `"{{ {日本} }} {日本}"` yields two exact UTF-8 references;
+  `"\u{7b} literal"` has none, quotes/backslash consume escapes; long literal
+  exceeds str16 but parser succeeds; unmatched braces, `{}`, `{i + 1}`,
+  `{a.b}`, `{fn}`, invalid `\q`, invalid scalar escape reject exact spans.
+- [ ] Run `cargo test --manifest-path natk-core/Cargo.toml --test panic_templates`
+  using existing authorized target. Record actual expected RED.
+- [ ] Implement reserved keyword, raw template scanning and distinct AST variant.
+  Reuse existing lexical identifier rules on an exact whole raw substring
+  (no trivia). Do not decode entire source into a runtime string.
+- [ ] Account for AST variant in every exhaustive walker; until Task2, unsupported
+  semantic handling explicitly errors. No wildcard fallthrough can accept it.
+  Plan inherited statement visitors in spec; `git grep Statement::Return` and
+  relevant statement matches in the integrated branch before changing.
+- [ ] GREEN the new parser tests and existing frontend suite; no artifact changes.
+
+### Task 2: Source-checked typed captures and terminal semantics
+
+**Files:** `natk-core/src/compiler.rs`, source-check and dispatch gates as needed;
+`modules.rs`, `specialization.rs`, `optimization.rs`, `flavor.rs`,
+`host_async.rs`, `host_codrive_facts.rs`, `host_codrive_graph_stage.rs`,
+`host_codrive_stage.rs`, `host_inline.rs`, `host_inline_liveness.rs`,
+`host_pending.rs`, `region_signatures.rs`, `stdout_effect.rs`,
+`typed_storage_flow.rs`, `semantic_lowering.rs` as applicable and tests
+`natk-core/tests/panic_templates.rs`, CLI actual check tests as appropriate.
+
+**Interfaces:** source-only checker consumes parser PanicTemplate and resolves
+references using `lookup` / concrete `ScalarType`, no implicit moves. A
+deduplicated checked field table has first occurrence ID and resolved scalar
+kind (u64, bool, fieldless concrete nominal enum). Check mode is explicit and
+cannot escape into Wasm production. Reuse existing EditorCheckCoverage with a
+distinct source-only status if necessary; report `NotRun` artifact proof,
+not physical success. Use `check_editor` and real `compile` APIs for tests.
+
+- [ ] RED valid source: `fn main()->u64{let index:u64=7;let len:u64=6;panic "Index {index} >= {len}";}`;
+  source check succeeds as static panic coverage, `compile` rejects reporting
+  not established, no artifact (test CLI build output absent).
+- [ ] RED valid flow: one branch panic and other `return 42;`; all branches panic
+  in u64-return function, valid checked terminating edges; no fake normal-return
+  owner lane or tail value. Check existing control-flow policy on statement
+  following panic; reject or inspect it as unreachable, never skip invalid
+  source under existing policy. A valid normal function remains executable.
+- [ ] RED type/binding: shadowed local, parameters, repeated name references
+  resolve exactly; bool and fieldless enum capture pass. Unknown `{index}`
+  points to identifier span, dynamic str16 capture, resource/product/enum
+  carrying payload, live owner/MustSettle/active loan/transfer reject; named
+  `panic e;` including `let e="x";panic e;` gets Error-contract-not-established.
+  Test imported helper and unsupported host/async/region-specialized path cannot
+  accidentally pass ordinary coverage or produce artifact.
+- [ ] Run actual tests RED; root coordinate exact compile.rs/optimization/etc
+  files with runtime trap agent; no concurrent edits/builds on same target.
+- [ ] Implement source check mode through actual function body walk. In panic
+  match branch use statically resolved field checks, existing ownership gate
+  (`no_live_owned`, in-flight arguments and transfers); return terminal flow
+  signal but do not call emit return or mark proof. Reject unsupported contexts
+  explicitly before artifacts. All compilation targets, specialization paths
+  and imported modules must share fail-closed admission.
+- [ ] GREEN and run relevant crate regression suite; verify non-panic known
+  golden artifact byte identities remain as baseline. CLI `check` source
+  coverage vs `build` nonzero and output absent tested through entry point.
+- [ ] Scope commit only after reviewer approves; no Web payload claim.
+
+### Task 3: Native syntax and conservative semantic parity
+
+**Files:** `bootstrap/lexer.nk`, `lexer_input.nk`, `syntax.nk`,
+`semantic.nk`, `codegen_body.nk`, `typed_flow.nk`,
+`bundle_codegen.nk`, ownership/resolve and specialized admission paths;
+`natk-core/tests/bootstrap_lexer.rs`, `bootstrap_lexer_input.rs`,
+`bootstrap_syntax.rs`, `support/syntax_oracle.rs` and dedicated actual
+native source check cases. Do not edit native source during manager E3d fence.
+
+**Interfaces:** native statement kind 49 (verify unused at integrated HEAD),
+`name_start/end` absent; `body_start/end` exact operand span; `aux` = 1
+for direct template, 2 for typed error operand; `hash` reflects exact
+operand fingerprint. Use source-backed parser and existing Unicode scanner;
+identical source byte positions and capture rules, no copied full source.
+
+- [ ] RED actual stage0/native block fingerprint test adds
+  `{panic "Index {index}";}`, `{if flag{panic "x";}return 1;}` to
+  `natk_statement_and_type_parser_matches_stage0_block_ast`; malformed braces
+  and missing semicolon fail both. Test Unicode names via real Input scanner,
+  not just finite str16 scanner.
+- [ ] RED native source check cases for Task2 same valid/invalid sources and
+  error spans. Real NKB compiler path must refuse Wasm emission for all panic
+  inputs; no status 0 + empty/fake artifact. Ordinary native fixture still
+  runs exact output.
+- [ ] Implement distinct kind in both scanners/syntax oracle; add source-backed
+  template checker to native body-check path and gate build. Never reuse
+  kind34 Return or native optimized terminal-return patterns.
+- [ ] Audit `git grep 'kind==34\|kind!=34'` in native paths for inappropriate
+  ordinary return fallback. Explicitly gate fast paths/typed flow if unsupported.
+- [ ] GREEN bootstrap lexer/parser/syntax/semantic tests and actual native
+  bounded command/source proofs; run existing self-host fixed-point checks
+  when root permits target. No compiler variant overlay edits unless impacted
+  and coordinated with variant owner.
+- [ ] Scope commit, only after actual Rust/native status and span parity.
+
+### Task 4: Editor frontend, formatter, keyword coloring
+
+**Files:** `tooling/natk-analysis/src/index.rs`, `format_shape.rs`,
+`tooling/natk-analysis/tests/{analysis,formatter}.rs`,
+`tooling/natk-lsp/tests/protocol.rs`, `editors/zed/grammar/grammar.js`,
+tracked generated grammar via existing package workflow, lexical corpus,
+`playground/syntax.mjs`, `playground/tests/{syntax,browser}.test.mjs`,
+`book/theme/natk-highlight.js`, `book/tools/check-highlighting.py`.
+Only after P1 language checking approved, independent editor work gated by
+shared source ownership; docs label source-check only.
+
+- [ ] RED real LSP diagnostics/analysis coverage for valid static template
+  source vs unknown capture / dynamic operand (exact UTF-16 conversion from byte
+  span). Definition/reference/rename on `index` includes repeated captures;
+  shadow local unaffected; unsupported rename rejected explicitly rather than
+  writing inconsistent source. Formatter preserves raw escaping and
+  literal interior; source reparses to identical AST.
+- [ ] RED Zed lexical corpus and browser tests verify `panic` keyword colored
+  (not `panic_value`), whole template is literal, no HTML injection or caret
+  changes. Tutorial highlight fixture only after actual source syntax.
+- [ ] Implement index references and formatter visitor, editor keyword tables
+  and generated grammar with existing toolchain; never install random new
+  package/cache or make parser acceptance depend on syntax highlight.
+- [ ] GREEN analysis/LSP/formatter tests, grammar package test, real Chrome
+  and syntax tokens, both light/dark tutorial if touched.
+- [ ] Scope commit and public deployment through existing CI only; no manual
+  publishing of a compiler not matching source revision.
+
+### Deferred task: Explicit physical/runtime panic lowering
+
+Wait builtin runtime diagnostics baseline and separate agreement on typed
+error identity, payload representation and versioned host import. Add
+actual final artifact provenance and op/offset verification, no strings in
+guest memory; callback typed reason/values, fallback trap if callback returns;
+stack-only cannot report captured values absent proof. Real JS/Chrome checks
+must assert u64 precision, enum tags, correct shadowing, malformed maps and
+normal strict Core independence. Named Error contract requires approved
+declaration/type-system grammar and proofs. No P1 task claims these complete.
