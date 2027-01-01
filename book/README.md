@@ -27,3 +27,5 @@ HTML はこのソースコピーの `target/tutorial-book/` に生成されま�
 [Peripheral tool CI](../ci/README.md) は main の関連変更に対し、現行コミットの独立コピーで教材実行試験と mdBook HTML 生成を行い、コミットSHA付きの成果物を公開します。HTML の `CI-SNAPSHOT.txt` は実際に検証したソースの版を示します。以下の初版固定基準を置き換えたという意味ではありません。
 
 補助スクリプトの既定は固定 compiler baseline `10caf9b8e696acbdbd987cbdd03da8334e86e01b` であり、コミット済み `book/` は実行元 checkout の HEAD から独立して重ねます。`SNAPSHOT.txt` に解決した両 SHA を記録します。`--compiler-ref main NEW_DIRECTORY` 等は別の処理系版を選ぶ明示的 override です。その版に本書の基準検証結果を流用せず、ビルドと試験をその版で実施してください。
+
+公開版のコード実行ボタンは、CI が同一リビジョンから検証・生成した Playground のコンパイラ資産を `natk-runner/` に含めて提供します。`mdbook build book` 単体は文書のプレビューで、実行エンジンを含みません。ブラウザで実行できる例とCLIの期待値は `examples/runnable.tsv` で管理し、実際のコード・モジュールと返り値を検証します。詳しくは [実行機能の設計と検証](tools/run-in-book-design.md) を参照してください。

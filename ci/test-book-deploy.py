@@ -73,6 +73,61 @@ class VerifyBook(unittest.TestCase):
         self.fixture()
         self.run_gate()
 
+    def runner_fixture(self):
+        source = b"fn main()->u64{return 42;}\n"
+        source_hash = hashlib.sha256(source).hexdigest()
+        block = f'<pre><code class="language-nk" data-natk-run="return" data-natk-revision="{REV}" data-natk-sha256="{source_hash}">'.encode() + source.replace(b">", b"&gt;") + b"</code></pre>"
+        files = {"index.html": TITLE, "regions.html": block,
+                 "CI-SNAPSHOT.txt": f"Compiler: {REV}\nBook: {REV}\n".encode(),
+                 ".nojekyll": b"", "css/style.css": b"body{}"}
+        prefix = "natk-runner/" + REV + "/"
+        wasm = b"\0asm\x01\0\0\0"
+        h = hashlib.sha256(wasm).hexdigest()
+        proof = {"revision": REV, "size": len(wasm), "sha256": h,
+                 "fixed_point_stages": [1, 2, 3], "source_bundle_sha256": "0"*64}
+        assets = {p: b"// fixture" for p in ("compile-worker.mjs", "run-worker.mjs", "bundle.mjs", "host.mjs", "wasm.mjs")}
+        assets.update({"compiler.wasm": wasm, "compiler-proof.json": json.dumps(proof).encode(),
+                       "compile.mjs": f"export const COMPILER_REVISION={REV!r};\nexport const COMPILER_SHA256={h!r};\nexport const COMPILER_SIZE={len(wasm)};".encode()})
+        meta = {"revision": REV, "compiler": {"size": len(wasm), "sha256": h},
+                "assets_sha256": {p: hashlib.sha256(x).hexdigest() for p, x in assets.items()},
+                "examples": {"return": {"expected": "42", "source_sha256": source_hash, "modules": []}}}
+        files.update({prefix+p: x for p, x in assets.items()})
+        files[prefix+"examples.json"] = json.dumps(meta).encode()
+        return files
+
+    def test_runner_valid(self):
+        self.fixture(files=self.runner_fixture())
+        self.run_gate()
+        self.assertTrue((self.dest/"natk-runner"/REV/"compiler.wasm").is_file())
+
+    def test_runner_missing_engine(self):
+        files = self.runner_fixture(); del files[f"natk-runner/{REV}/run-worker.mjs"]
+        self.fixture(files=files); self.run_gate("incomplete or unexpected book runner engine")
+
+    def test_runner_wrong_proof_revision(self):
+        files = self.runner_fixture(); name = f"natk-runner/{REV}/compiler-proof.json"
+        proof = json.loads(files[name]); proof["revision"] = OTHER; files[name] = json.dumps(proof).encode()
+        self.fixture(files=files); self.run_gate("book runner compiler proof mismatch")
+
+    def test_runner_tampered_engine(self):
+        files = self.runner_fixture(); files[f"natk-runner/{REV}/host.mjs"] = b"different file"
+        self.fixture(files=files); self.run_gate("book runner asset identity mismatch")
+
+    def test_runner_wrong_generated_pin(self):
+        files = self.runner_fixture(); name = f"natk-runner/{REV}/compile.mjs"
+        files[name] = files[name].replace(REV.encode(), OTHER.encode())
+        meta = json.loads(files[f"natk-runner/{REV}/examples.json"]); meta["assets_sha256"]["compile.mjs"] = hashlib.sha256(files[name]).hexdigest()
+        files[f"natk-runner/{REV}/examples.json"] = json.dumps(meta).encode()
+        self.fixture(files=files); self.run_gate("book runner generated compiler pin mismatch")
+
+    def test_runner_rendered_source_mismatch(self):
+        files = self.runner_fixture(); files["regions.html"] = files["regions.html"].replace(b"return 42", b"return 43")
+        self.fixture(files=files); self.run_gate("rendered runnable source identity mismatch")
+
+    def test_runner_rendered_revision_mismatch(self):
+        files = self.runner_fixture(); files["regions.html"] = files["regions.html"].replace(REV.encode(), OTHER.encode())
+        self.fixture(files=files); self.run_gate("rendered runnable source identity mismatch")
+
     def test_checksum(self):
         self.fixture()
         self.sum.write_text(f"{'0'*64}  {self.zip.name}\n")

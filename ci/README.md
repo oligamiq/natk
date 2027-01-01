@@ -132,6 +132,8 @@ against the extracted artifact. Cloudflare Pages and Playground remain
 independent. The generated 404 is normalized before archiving to a standalone
 page that does not request resources from a repository-owner site's root.
 
+The tutorial artifact also contains only the verified compiler/worker dependency closure from the already built Playground distribution, marked exact complete source examples, and their linked-module metadata. `package-runner.py` checks the exact source revision, fixed-point proof, generated compiler pins and file hashes; then `check-runner.mjs` runs the actual in-book buttons against the same artifact at both mounts. Engine assets load only after explicit clicks. The bounded pure worker policy rejects host imports; timeouts and Stop terminate workers. No separate compiler build, external script, or hosting-dependent patch is used.
+
 The HTML is tested using actual Chrome and local HTTP mounts at both `/` and
 `/natk/`, including relative links, search index/results, Natk syntax colors,
 and a deeply missing URL's custom 404 return link. Both hosts receive the same

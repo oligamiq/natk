@@ -4,13 +4,7 @@
 
 1. `return 73;` なら runner の stdout に73が表示される。これは値の返却。`stdout()` と `write_all` の例は actual host I/O を発生させている。
 2. `count = count - 3;` のように（underflowしない範囲で）`count <= base` を作ると条件が偽となり0を返す。`let mut count` を `let count` に変更すると `assignment to immutable binding` の診断になる。
-3. 1+3+5+7+9+11=36。別実装は `book/examples/solution-sum.nk`。次のように動く。
-
-   ```nk
-   {{#include ../examples/solution-sum.nk}}
-   ```
-
-   `"$RUN" book/examples/solution-sum.nk` の結果は36。
+3. 1+3+5+7+9+11=36。別実装は `book/examples/solution-sum.nk`。下のコード例を参照。`"$RUN" book/examples/solution-sum.nk` の結果は36。
 
 4. 返り値は16進表現で `0x28208a20a08a28ac`。2、3、5、7のビットは1。0、1、4、9は0。64未満の素数は18個。表示された値そのものを素数の数と誤解しない。
 5. `span.end=13`、`span.start=2` なら11。`checked(false)` は `Status::Bad(7)` を返すので main の結果は7。
@@ -25,3 +19,9 @@
 14. `dynamic` の x は一般の関数引数である。この基準例の `computation` は retained なので hard requirement は失敗する。最適化の命令によって実際に必要な計算を無視することは許されない。
 15. P1 は Core module と標準 `_start` を持つ。P3 は Component Model の native async interface を公開し、core callback などが内部に存在する。WASI P3 を P1 import の別名だと解釈しない。
 16. `NATK` の ASCII 値は78+65+84+75=302。`publish-bytes.nk` の4つの数値を例えば65,66,67,68に変えれば ASCII `ABCD` を表す。同じ新規出力 path の再利用は拒否されるので別名を使う。
+
+## 演習3の実装例
+
+```nk
+{{#include ../examples/solution-sum.nk}}
+```

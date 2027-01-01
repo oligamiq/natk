@@ -1,0 +1,15 @@
+# id<TAB>expected scalar<TAB>source path<TAB>optional module path<TAB>optional module source
+return	42	book/examples/return-value.nk
+variables	8	book/examples/variables.nk
+functions	25	book/examples/functions.nk
+sieve	2891462833508853932	book/examples/sieve-basic.nk
+sieve_annotated	2891462833508853932	examples/codes/sieve-of-eratosthenes.nk
+structure	7	book/examples/struct-basic.nk
+enumeration	43	book/examples/enum-basic.nk
+explicit_error	7	book/examples/result-explicit.nk	core::result	library/core/result.nk
+question_error	7	book/examples/result-error.nk	core::result	library/core/result.nk
+ownership	84	examples/codes/ownership.nk
+owner_explicit	84	book/examples/owner-explicit.nk
+exercise_sum	36	book/examples/solution-sum.nk
+module	36	book/examples/module-main.nk	tutorial::math	book/examples/module-math.nk
+ready	42	examples/codes/async-ready.nk

@@ -2,6 +2,7 @@
 """Fail-closed verification/extraction of the exact static Natk Tutorial ZIP."""
 import argparse
 import hashlib
+import html
 import io
 import json
 from pathlib import Path, PurePosixPath
@@ -51,6 +52,63 @@ def safe_static_path(name):
             f"non-static deployment control file: {name!r}")
     require(all(not p.startswith(".") for p in parts) or name == ".nojekyll",
             f"unexpected hidden file: {name!r}")
+
+
+def verify_runner(data, revision):
+    base = "natk-runner/"
+    prefix = base + revision + "/"
+    expected = {"compile.mjs", "compile-worker.mjs", "run-worker.mjs", "bundle.mjs",
+                "host.mjs", "wasm.mjs", "compiler.wasm", "compiler-proof.json"}
+    all_names = {p for p in data if p.startswith(base)}
+    names = {p[len(prefix):] for p in all_names if p.startswith(prefix)}
+    marked = any(b'data-natk-run=' in body for p, body in data.items() if p.endswith('.html'))
+    if not all_names and not marked:
+        return  # historical books without executable examples
+    require(marked and len(all_names) == len(names) and names == expected | {"examples.json"}, "incomplete or unexpected book runner engine")
+    proof = json.loads(data[prefix+"compiler-proof.json"], object_pairs_hook=unique_object)
+    meta = json.loads(data[prefix+"examples.json"], object_pairs_hook=unique_object)
+    require(isinstance(proof, dict) and isinstance(meta, dict), "invalid runner proof or metadata")
+    compiler = data[prefix+"compiler.wasm"]
+    digest = hashlib.sha256(compiler).hexdigest()
+    require(proof.get("revision") == revision and meta.get("revision") == revision
+            and proof.get("fixed_point_stages") == [1, 2, 3]
+            and proof.get("size") == len(compiler) and proof.get("sha256") == digest
+            and compiler.startswith(b"\0asm\x01\0\0\0")
+            and SHA.fullmatch(proof.get("source_bundle_sha256", "")), "book runner compiler proof mismatch")
+    require(meta.get("compiler") == {"size": len(compiler), "sha256": digest}
+            and meta.get("assets_sha256") == {p: hashlib.sha256(data[prefix+p]).hexdigest() for p in expected}, "book runner asset identity mismatch")
+    for name, value in (("COMPILER_REVISION", repr(revision)), ("COMPILER_SHA256", repr(digest)), ("COMPILER_SIZE", str(len(compiler)))):
+        require(data[prefix+"compile.mjs"].count(f"export const {name}={value};".encode()) == 1, "book runner generated compiler pin mismatch")
+    require(isinstance(meta.get("examples"), dict) and bool(meta["examples"]), "missing runnable example metadata")
+    examples = meta["examples"]
+    for name, row in examples.items():
+        require(re.fullmatch(r"[A-Za-z0-9_-]+", name) and isinstance(row, dict)
+                and SHA.fullmatch(row.get("source_sha256", ""))
+                and isinstance(row.get("expected"), str) and row["expected"].isdecimal()
+                and isinstance(row.get("modules"), list), "invalid runnable example metadata")
+        seen_modules = set()
+        for module in row["modules"]:
+            require(isinstance(module, dict) and isinstance(module.get("path"), str)
+                    and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*", module["path"])
+                    and module["path"] not in seen_modules and isinstance(module.get("source"), str)
+                    and hashlib.sha256(module["source"].encode()).hexdigest() == module.get("sha256"), "runnable linked-module digest mismatch")
+            seen_modules.add(module["path"])
+    pattern = re.compile(rb'<pre><code class="language-nk" data-natk-run="([A-Za-z0-9_-]+)" data-natk-revision="([0-9a-f]{40})" data-natk-sha256="([0-9a-f]{64})">(.*?)</code></pre>', re.S)
+    seen = set()
+    for path, body in data.items():
+        if not path.endswith(".html"):
+            continue
+        matches = list(pattern.finditer(body))
+        require(len(matches) == body.count(b'data-natk-run='), "invalid marked runnable block")
+        for match in matches:
+            name, rev, source_digest, shown = match.groups()
+            name = name.decode(); source_digest = source_digest.decode()
+            require(name in examples and rev.decode() == revision
+                    and examples[name]["source_sha256"] == source_digest
+                    and hashlib.sha256(html.unescape(shown.decode()).encode()).hexdigest() == source_digest,
+                    "rendered runnable source identity mismatch")
+            seen.add(name)
+    require(seen == set(examples), "runnable metadata and code blocks differ")
 
 
 def verify_archive(archive, checksum, revision):
@@ -109,6 +167,7 @@ def verify_archive(archive, checksum, revision):
             and [line for line in snapshot if line.startswith("Book: ")] == [f"Book: {revision}"],
             "compiler/book snapshot revision mismatch")
     require(b"The Natk Tutorial Book" in data["index.html"], "unexpected book title")
+    verify_runner(data, revision)
     return data
 
 

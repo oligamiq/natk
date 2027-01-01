@@ -26,23 +26,24 @@ reject() {
     grep -F "$pattern" "$tmp/$name.err" >/dev/null
     pass "$name"
 }
-value return 42 book/examples/return-value.nk
-value variables 8 book/examples/variables.nk
-value functions 25 book/examples/functions.nk
-value sieve 2891462833508853932 book/examples/sieve-basic.nk
-value sieve_annotated 2891462833508853932 examples/codes/sieve-of-eratosthenes.nk
-value structure 7 book/examples/struct-basic.nk
-value enumeration 43 book/examples/enum-basic.nk
-value explicit_error 7 book/examples/result-explicit.nk
-value question_error 7 book/examples/result-error.nk
+# Shared allowlist for exact complete source blocks in the browser book.
+while IFS="$(printf '\t')" read -r name expect source module module_source; do
+    case "$name" in \#*|'') continue ;; esac
+    # The CLI already registers core::result; the browser needs its source.
+    if [ -n "$module" ] && [ "$module" != core::result ]; then
+        value "$name" "$expect" "$source" --module "$module" "$module_source"
+    else
+        value "$name" "$expect" "$source"
+    fi
+done < book/examples/runnable.tsv
+# Native browser E2 currently rejects these method examples (status114);
+# retain their ordinary CLI tests until the Native regression is fixed.
+value method-dot 42 book/examples/method-dot.nk
+value method-explicit 42 book/examples/method-explicit.nk
 for variant in result-explicit result-error; do
     sed 's/double(false)/double(true)/' "book/examples/$variant.nk" >"$tmp/$variant-success.nk"
     value "$variant-success" 20 "$tmp/$variant-success.nk"
 done
-value method-dot 42 book/examples/method-dot.nk
-value method-explicit 42 book/examples/method-explicit.nk
-value ownership 84 examples/codes/ownership.nk
-value owner_explicit 84 book/examples/owner-explicit.nk
 sed 's/let mut count: u64/let mut count/' book/examples/variables.nk >"$tmp/inferred.nk"
 value inferred 8 "$tmp/inferred.nk"
 "$cli" expand examples/codes/ownership.nk --stage lowered >"$tmp/lowered.out"
