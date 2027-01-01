@@ -176,6 +176,8 @@ jobs:
           bash book/tools/prepare-demo-workspace.sh --compiler-ref HEAD "$RUNNER_TEMP/source-snapshot"
           cargo build --release --locked --manifest-path "$RUNNER_TEMP/source-snapshot/source/Cargo.toml" \
             -p natk-core --example run --target-dir "$RUNNER_TEMP/natk-core-target"
+          cargo test --release --locked --manifest-path "$RUNNER_TEMP/source-snapshot/source/Cargo.toml" \
+            -p natk-core --lib typed_area_ --target-dir "$RUNNER_TEMP/natk-core-target"
           cargo build --release --locked --manifest-path "$RUNNER_TEMP/source-snapshot/source/natk-cli/Cargo.toml" \
             --target-dir "$RUNNER_TEMP/natk-cli-target"
           grep -Fx "Compiler: $GITHUB_SHA" "$RUNNER_TEMP/source-snapshot/SNAPSHOT.txt"
