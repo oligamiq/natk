@@ -1,0 +1,15 @@
+enum Option<T> { None, Some(T) }
+struct Node { value: u64 }
+
+fn keep<'a, 'b>(x: (Option<Node @ id<'a>>, Node @ id<'b>))
+    -> (Option<Node @ id<'a>>, Node @ id<'b>) {
+    return x;
+}
+
+fn forward<'x, 'y>(x: (Option<Node @ id<'x>>, Node @ id<'y>))
+    -> (Option<Node @ id<'x>>, Node @ id<'y>) {
+    let alias = keep(x);
+    return alias;
+}
+
+fn main() -> u64 { return 42; }

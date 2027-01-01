@@ -50,10 +50,13 @@ for token in 'loan_mut counter' 'loan_shared counter' 'restore_owner counter'; d
     grep -F "$token" "$tmp/lowered.out" >/dev/null
 done
 pass borrow_lowered
-for form in elided named; do
+for form in elided named aggregate compound; do
     reject "region-$form" 'region signature source checked; public representation and owner provenance are not established' check "book/examples/region-$form.nk"
     reject "region-$form-build" 'public representation and owner provenance are not established' build "book/examples/region-$form.nk" -o "$tmp/region-$form.wasm"
     test ! -e "$tmp/region-$form.wasm"
 done
 reject region-ambiguous 'ambiguous output region' check book/examples/region-ambiguous.nk
+# Swapping only the declared output regions must be rejected, not gated as valid.
+sed "s/-> (Option<Node @ id<'x>>, Node @ id<'y>)/-> (Option<Node @ id<'y>>, Node @ id<'x>)/" book/examples/region-compound.nk >"$tmp/region-compound-swapped.nk"
+reject region-compound-swapped 'return region relation' check "$tmp/region-compound-swapped.nk"
 printf 'Current tutorial verification: %s cases passed; 0 failed\n' "$passed"
