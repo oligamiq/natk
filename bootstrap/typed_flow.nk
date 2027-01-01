@@ -53,7 +53,7 @@ use bootstrap::signatures::record_count as record_count_sigs;
 use bootstrap::signatures::parameter_at;
 use bootstrap::signatures::find_callable;
 use bootstrap::signatures::find_callsite;
-use bootstrap::signatures::placed_or_callable;
+use bootstrap::signatures::placed_or_linked_callable;
 use bootstrap::signatures::placement_row;
 use bootstrap::signatures::typed_reserve_row;
 use bootstrap::signatures::instance_parsed_type;
@@ -310,7 +310,7 @@ fn direct_target(s:&Input,symbols:&Block,sigs:&Block,b:&Block,owner:u64,n:ExprNo
     if !identity(t)||find_binding(&s,&b,p.start,p.end)!=missing(){return missing();}
     let sc:u64=sig_field(&sigs,owner,2);
     let sym:u64=lookup(&s,&symbols,sc,p.start,p.end);if sym==missing(){return missing();}
-    if p.end==n.left_end{return placed_or_callable(&sigs,owner,sym,p.start,p.end);}
+    if p.end==n.left_end{return placed_or_linked_callable(&symbols,&sigs,owner,sym,p.start,p.end);}
     match generic_callee(&s,n.left_start,n.left_end){
         Parse::Ok(g)=>{if g.left_end==p.end&&g.end==n.left_end{return find_callsite(&sigs,owner,sym,g.start,g.end);}return missing();},
         Parse::Err(e)=>{return missing();},

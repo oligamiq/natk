@@ -50,6 +50,7 @@ use bootstrap::layout::try_success;
 use bootstrap::layout::try_residual;
 use bootstrap::signatures::SignatureResult;
 use bootstrap::signatures::collect_initial;
+use bootstrap::signatures::link_ordinary_callables;
 use bootstrap::signatures::seal;
 use bootstrap::signatures::requires_receiver_probe;
 use bootstrap::signatures::prepare_probe_signatures;
@@ -1236,6 +1237,7 @@ pub fn prepare_bundle_initial(s:&Input,symbols:&mut Block,layout:&mut Block,sigs
     if l.code!=0{return initial_bad(pack_status(130+l.code,l.start,l.end));}
     let sig:SignatureResult=collect_initial(&s,&symbols,&mut layout,&mut sigs);
     if sig.code!=0{return initial_bad(pack_status(150+sig.code,sig.start,sig.end));}
+    if !link_ordinary_callables(&mut symbols,&sigs){return initial_bad(157);}
     if target==4||target==5||target==6{
         let mut reserved:bool=false;let mut i:u64=0;
         while i<record_count(&sigs){if record_field(&sigs,i,0)==1&&record_field(&sigs,i,10)==76{reserved=true;}i=i+1;}

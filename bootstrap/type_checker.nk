@@ -52,7 +52,7 @@ use bootstrap::layout::try_residual;
 use bootstrap::signatures::record_field as signature_field;
 use bootstrap::signatures::record_count as signature_count;
 use bootstrap::signatures::find_callable;
-use bootstrap::signatures::placed_or_callable;
+use bootstrap::signatures::placed_or_linked_callable;
 use bootstrap::signatures::placement_row;
 use bootstrap::signatures::find_callsite;
 use bootstrap::signatures::find_associated_callsite;
@@ -155,7 +155,7 @@ pub fn function_at(s:&Input,symbols:&Block,sigs:&Block,locals:&Block,owner:u64,s
     if find_local(&s,&locals,start,p.end)!=missing(){return missing();}
     let sym:u64=lookup(&s,&symbols,scope(&sigs,owner),start,p.end);
     if sym==missing(){return missing();}
-    return placed_or_callable(&sigs,owner,sym,start,end);
+    return placed_or_linked_callable(&symbols,&sigs,owner,sym,start,end);
 }
 // Complete syntactic groups preserve the inner expression's meaning and
 // span; do not reinterpret a grouped value as a callable.

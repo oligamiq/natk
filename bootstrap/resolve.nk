@@ -7,6 +7,9 @@
 // Each table record has ten words. Module records (kind=1) use field1=self,
 // 2/3=path span, 4/5=source span, 7=verified private contract kind; declaration records (kind=2) use field1=
 // module ID, 2/3=name span, 4/5=item span, 6=item kind, 7=flags, 8=self;
+// After successful signature collection, ordinary kind2 callable declarations
+// use field9 as the exact original signature row+1; zero means unlinked.
+// This field is never shared with impl/method metadata (kind4/5).
 // aliases (kind=3) use owner, alias span, target path span, field8=target ID.
 // Pending impl (kind4) retains source block; associated method (kind5)
 // carries exact owner declaration symbol in field8 and parent impl ID+1
@@ -58,6 +61,18 @@ pub fn record_count(t:&Block)->u64{return table_length(&t)/10;}
 pub fn record_field(t:&Block,record:u64,field:u64)->u64{
     if record>=record_count(&t)||field>=10{return missing();}
     match get(&t,record*10+field){Word::Ok(v)=>{return v;},Word::Err(e)=>{return missing();},}
+}
+// Only ordinary callable declarations have a link slot. The missing
+// sentinel is distinct from the zero legacy/unlinked state.
+pub fn ordinary_callable_link(t:&Block,sym:u64)->u64{
+    if record_field(&t,sym,0)!=2{return missing();}
+    let kind:u64=record_field(&t,sym,6);
+    if kind!=60&&kind!=63{return missing();}
+    return record_field(&t,sym,9);
+}
+pub fn install_callable_link(t:&mut Block,sym:u64,row:u64)->bool{
+    if row>=missing()-1||ordinary_callable_link(&t,sym)!=0{return false;}
+    match set(&mut t,sym*10+9,row+1){Status::Ok=>{return true;},Status::Err(e)=>{return false;},}
 }
 fn put(t:&mut Block,v:u64)->bool{
     match push(&mut t,v){Status::Ok=>{return true;},Status::Err(e)=>{return false;},}
