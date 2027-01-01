@@ -372,6 +372,32 @@ fn owner_scalar(value:&Spanned<Expr<'_>>,ty:&str,params:&HashMap<&str,&str>)->bo
     }
 }
 
+// A universal alias relation is not sufficient to transfer an owner.
+// This independent witness proves one exact nominal input is returned
+// through linear name moves, without effects or a new allocation.
+fn transfer_witness<'src>(f:&Function<'src>)->Option<&'src str>{
+    if f.result_existential.is_some()||f.is_async||f.associated_member.is_some()||!f.attributes.is_empty()||!f.type_parameters.is_empty(){return None;}
+    let [r]=f.region_parameters.as_slice() else{return None};
+    let [p]=f.parameters.as_slice() else{return None};
+    let Type::RegionApplied{name,region}=&p.value.ty.value else{return None};
+    let Type::RegionApplied{name:result,region:returned}=&f.result.as_ref()?.value else{return None};
+    if region.value!=r.value||returned.value!=r.value||name.value!=result.value{return None;}
+    let mut used=HashSet::from([p.value.name.value]);
+    let mut current=p.value.name.value;
+    let statements=&f.body.value.statements;
+    if statements.len()+usize::from(f.body.value.tail.is_some())>64{return None;}
+    for (i,s) in statements.iter().enumerate(){
+        match &s.value{
+            Statement::Let{mutable:false,name,ty:None,value} if matches!(value.value,Expr::Name(n) if n==current)=>{
+                if !used.insert(name.value){return None;}current=name.value;
+            }
+            Statement::Return(Some(e)) if i+1==statements.len()&&f.body.value.tail.is_none()&&matches!(e.value,Expr::Name(n) if n==current)=>return Some(result.value),
+            _=>return None,
+        }
+    }
+    f.body.value.tail.as_ref().filter(|e|matches!(e.value,Expr::Name(n) if n==current)).map(|_|result.value)
+}
+
 fn take_owner<'src>(
     e:&Spanned<Expr<'src>>, slots:&mut HashMap<&'src str,Option<OwnerFact<'src>>>,
     minted:&mut u64, params:&HashMap<&'src str,&'src str>,
@@ -382,7 +408,18 @@ fn take_owner<'src>(
         Expr::Name(n)=>slots.get_mut(n)?.take(),
         Expr::Call{callee,arguments}=>{
             let Expr::Name(n)=callee.value else{return None};
-            if *minted!=0||params.contains_key(n)||slots.contains_key(n){return None;}
+            if params.contains_key(n)||slots.contains_key(n){return None;}
+            if let Some(f)=module.items.iter().find_map(|i|match &i.value{Item::Function(f) if f.name.value==n=>Some(f),_=>None}){
+                if let Some(nominal)=transfer_witness(f){
+                    let [arg]=arguments.as_slice() else{return None};
+                    let Expr::Name(a)=arg.value else{return None};
+                    let slot=slots.get_mut(a)?;
+                    let fact=slot.as_ref()?;
+                    if fact.nominal!=nominal||fact.brand!=*minted||*minted!=1{return None;}
+                    return slot.take();
+                }
+            }
+            if *minted!=0{return None;}
             let callee=packages.get(n)?;
             let nominal=single_package(callee)?;
             if arguments.len()!=callee.parameters.len(){return None;}

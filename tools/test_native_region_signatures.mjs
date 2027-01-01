@@ -268,6 +268,20 @@ for(const body of [
 ]){
  ordinaryCases.push(['ordinary unused/shadowed import '+body,'use maker::make;enum Choice{None,Some(u64)}fn main()->u64{'+body+'}',114,'alloc::typed',ordinaryImported]);
 }
+const transfer="pub fn pass<'a>(a:Arena<'a>)->Arena<'a>{let b=a;return b;}";
+const transferMain=ordinaryMain.replace("match close(arena.raw)","let next=pass(arena);match close(next.raw)");
+ordinaryCases.push(
+ ['linear owner transfer',ordinaryPrefix+transfer+transferMain,119,'Arena',typedModules],
+ ['linear imported owner transfer','use maker::make;use maker::pass;'+ordinaryClose+transferMain,119,'Arena',[...typedModules,['maker',ordinaryMaker+transfer]]],
+ ['linear moved owner',ordinaryPrefix+transfer+transferMain.replace('close(next.raw)','close(arena.raw)'),122,'main',typedModules],
+ ['linear duplicate owner',ordinaryPrefix+transfer+transferMain.replace('match close(next.raw)','let again=pass(arena);match close(next.raw)'),122,'main',typedModules],
+ ['linear dropped owner',ordinaryPrefix+transfer+"fn main()->u64{let arena=make(4);let next=pass(arena);return 42;}",122,'main',typedModules],
+ ['linear transfer wrong imported nominal','use maker::make;use other::pass;'+ordinaryClose+transferMain,122,'main',[...typedModules,['maker',ordinaryMaker+transfer],['other',ordinaryMaker+transfer]]],
+ ['linear transfer branch',ordinaryPrefix+transfer.replace('let b=a;return b;','if true{return a;}return a;')+transferMain,122,'main',typedModules],
+ ['linear transfer trailing formal comma',ordinaryPrefix+transfer.replace("a:Arena<'a>)","a:Arena<'a>,)")+transferMain,119,'Arena',typedModules],
+ ['linear transfer tail',ordinaryPrefix+transfer.replace('let b=a;return b;','let b=a;b')+transferMain,119,'Arena',typedModules],
+ ['linear transfer duplicate return',ordinaryPrefix+transfer.replace('return b;','return a;')+transferMain,122,'main',typedModules],
+);
 const main='fn main()->u64{return 42;}';
 function run(marker,src,modules=[],addMain=true){
  const bundle=Buffer.concat([frame(marker,addMain?src+main:src),...modules.map(([n,s])=>frame(n,s))]);

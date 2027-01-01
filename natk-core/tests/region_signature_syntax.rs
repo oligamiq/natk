@@ -803,3 +803,36 @@ fn ordinary_owner_lexical_discovery_and_exact_imported_aliases(){
     let source=format!("use maker::make;fn main()->u64{{let x=(make(1),42);return 42;}}");
     check_ordinary_owner(&source,&entries,Some(("ordinary existential owner disposition",122)));
 }
+
+#[test]
+fn ordinary_owner_linear_transfer_preserves_brand() {
+    let typed=natk_core::SourceModule{path:"alloc::typed",source:include_str!("../../library/alloc/typed.nk")};
+    let pass="pub fn pass<'a>(a:Arena<'a>)->Arena<'a>{let b=a;return b;}";
+    let main=ORDINARY_OWNER_MAIN.replace("match close(arena.raw)","let next=pass(arena);match close(next.raw)");
+    let prefix=format!("{ORDINARY_OWNER_CLOSE}{}",ORDINARY_OWNER_MAKER.replace("use alloc::typed::Memory;",""));
+    check_ordinary_owner(&format!("{prefix}{pass}{main}"),&[typed],None);
+    let module=format!("{ORDINARY_OWNER_MAKER}{pass}");
+    let modules=[typed,natk_core::SourceModule{path:"maker",source:&module}];
+    check_ordinary_owner(&format!("use maker::make;use maker::pass;{ORDINARY_OWNER_CLOSE}{main}"),&modules,None);
+    for invalid in [
+        main.replace("close(next.raw)","close(arena.raw)"),
+        main.replace("match close(next.raw)","let again=pass(arena);match close(next.raw)"),
+        main.replace("match close(next.raw){Closing::Closed=>{return 42;},Closing::Busy(m)=>{return finish(m);},}","return 42;"),
+        main.replace("let next=pass(arena);","let pass=arena;let next=pass(arena);"),
+    ]{
+        check_ordinary_owner(&format!("{prefix}{pass}{invalid}"),&[typed],Some(("ordinary existential owner disposition",122)));
+    }
+    let other=format!("{ORDINARY_OWNER_MAKER}{pass}");
+    let wrong_modules=[typed,natk_core::SourceModule{path:"maker",source:&module},natk_core::SourceModule{path:"other",source:&other}];
+    check_ordinary_owner(&format!("use maker::make;use other::pass;{ORDINARY_OWNER_CLOSE}{main}"),&wrong_modules,Some(("ordinary existential owner disposition",122)));
+    let branch=pass.replace("let b=a;return b;","if true{return a;}return a;");
+    check_ordinary_owner(&format!("{prefix}{branch}{main}"),&[typed],Some(("ordinary existential owner disposition",122)));
+    let comma=pass.replace("a:Arena<'a>)","a:Arena<'a>,)");
+    check_ordinary_owner(&format!("{prefix}{comma}{main}"),&[typed],None);
+    let tail=pass.replace("let b=a;return b;","let b=a;b");
+    check_ordinary_owner(&format!("{prefix}{tail}{main}"),&[typed],None);
+    let repack="fn forward()->exists<'r> Arena<'r>{let a=make(4);return pass(a);}";
+    check_relation(&format!("{prefix}{pass}{repack}"),&[typed],None);
+    let duplicate=pass.replace("return b;","return a;");
+    check_ordinary_owner(&format!("{prefix}{duplicate}{main}"),&[typed],Some(("ordinary existential owner disposition",122)));
+}
