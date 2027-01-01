@@ -671,3 +671,14 @@ fn associated_item_source_diagnostics_and_no_invented_projection_navigation(){
     let snapshot=Snapshot::new(&invalid);
     assert!(snapshot.diagnostics.iter().any(|d|d.message.contains("unknown associated type projection")),"{:?}",snapshot.diagnostics);
 }
+
+#[test]
+fn bounded_projection_source_diagnostics_preserve_exact_declared_contract(){
+    let source=include_str!("../../../natk-core/tests/fixtures/trait-foundation/associated-projection.nk");
+    let snapshot=Snapshot::new(source);
+    assert!(snapshot.diagnostics.is_empty(),"{:?}",snapshot.diagnostics);
+    assert!(snapshot.symbol_at(source.find("T::Item").unwrap()+"T::".len()).is_none());
+    let invalid=source.replace("T::Item","T::Missing");
+    let snapshot=Snapshot::new(&invalid);
+    assert!(snapshot.diagnostics.iter().any(|d|d.message.contains("associated type is not in required trait")),"{:?}",snapshot.diagnostics);
+}

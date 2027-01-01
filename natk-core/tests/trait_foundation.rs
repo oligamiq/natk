@@ -372,7 +372,7 @@ fn associated_item_rejects_missing_extra_duplicate_and_unresolved_even_unused() 
         source.replace("fn select(x: Self) -> u64", "fn select(x: Self) -> Self::Item"),
         "trait A{type Item=u64;}fn main()->u64{return 42;}".into(),
         "trait A{type Item<T>;}fn main()->u64{return 42;}".into(),
-        "trait A{type Item;}fn f<T:A>(x:T)->T::Item{return x;}fn main()->u64{return 42;}".into(),
+        "trait A{type Item;}fn f<T:A>(x:T)->T::Missing{return x;}fn main()->u64{return 42;}".into(),
     ] { assert!(compile(&src).is_err(),"{src}"); }
 }
 
@@ -402,5 +402,89 @@ fn associated_item_structural_projection_supports_nested_tuple_signature() {
         let artifact=compile_with_modules_and_profile(source,&[],profile).unwrap();
         verify_memoryless(artifact.wasm()).unwrap();
         assert_eq!(execute(&artifact,100_000).unwrap(),Value::U64(42));
+    }
+}
+
+#[test]
+fn bounded_associated_projection_is_lowered_before_layout() {
+    let source=include_str!("fixtures/trait-foundation/associated-projection.nk");
+    for profile in [BuildProfile::Debug,BuildProfile::Release] {
+        let artifact=compile_with_modules_and_profile(source,&[],profile).unwrap();
+        verify_memoryless(artifact.wasm()).unwrap();
+        assert_eq!(execute(&artifact,100_000).unwrap(),Value::U64(42));
+    }
+}
+
+#[test]
+fn bounded_projection_checks_unused_declarations_and_exact_trait_evidence() {
+    let source=include_str!("fixtures/trait-foundation/associated-projection.nk");
+    for (src,phrase) in [
+        (source.replace("T::Item", "T::Missing"),"associated type is not in required trait"),
+        (source.replace("read<T: Select>","read<T>"),"associated type projection requires an explicit trait-bound parameter"),
+        (source.replace("T::Item", "Counter::Item"),"associated type projection requires an explicit trait-bound parameter"),
+        (source.replace("impl Select for Counter", "impl Counter").replace("type Item = u64;", ""),"concrete type does not implement required trait"),
+        ("fn unused<T>(x:T)->T::Item{return x;}fn main()->u64{return 42;}".into(),"associated type projection requires an explicit trait-bound parameter"),
+        ("trait A{type Item;}fn unused<T:A>(x:T)->T::Missing{return x;}fn main()->u64{return 42;}".into(),"associated type is not in required trait"),
+        ("struct A<T>{field:T::Item}fn main()->u64{return 42;}".into(),"associated type projection requires an explicit trait-bound parameter"),
+        ("trait A{type Item;}trait B{type Other;}fn unused<T:A>(x:T)->T::Other{return x;}fn main()->u64{return 42;}".into(),"associated type is not in required trait"),
+    ] {
+        let err=compile(&src).unwrap_err();
+        assert!(err.iter().any(|e|e.message.contains(phrase)),"{phrase}: {err:?}");
+    }
+    let wrong_body=source.replace("return T::select(x);", "return false;");
+    assert!(compile(&wrong_body).is_err());
+    for src in [
+        source.replace("read<T: Select>","read<T: Select+Select>"),
+        source.replace("x: T) -> T::Item", "x: T @ id) -> T::Item"),
+        source.replace("x: T) -> T::Item", "x: T) -> T::Item @ id"),
+        source.replace("return T::select(x);", "let y:T::Item=T::select(x);return y;"),
+    ] {assert!(compile(&src).is_err(),"{src}");}
+}
+
+#[test]
+fn bounded_projection_keeps_exact_trait_alias_noncopy_and_nested_forwarding() {
+    let modules=[
+        SourceModule{path:"left",source:"pub trait Select{type Item;fn select(x:Self)->Self::Item;}"},
+        SourceModule{path:"right",source:"pub trait Select{type Item;fn select(x:Self)->Self::Item;}"},
+        SourceModule{path:"model",source:"#[noncopy]pub enum Payload{Value(u64)}#[noncopy]pub enum Other{Value(u64)}"},
+    ];
+    let source="use left::Select as A;use right::Select as B;use model::Payload as Exact;use model::Other as Different;#[noncopy]enum Owner{Value(Exact)}impl A for Owner{type Item=Exact;fn select(x:Self)->Exact{match x{Owner::Value(v)=>{return v;},}}}impl B for Owner{type Item=Different;fn select(x:Self)->Different{match x{Owner::Value(v)=>{match v{Exact::Value(n)=>{return Different::Value(n+2);},}},}}}fn read<T:A>(x:T)->T::Item{return T::select(x);}fn relay<U>(x:U)->U::Item where U:A{return read<U>(x);}fn other<T:B>(x:T)->T::Item{return T::select(x);}fn main()->u64{let x=Owner::Value(Exact::Value(20));let p=relay<Owner>(x);let y=Owner::Value(Exact::Value(20));let q=other<Owner>(y);match p{Exact::Value(a)=>{match q{Different::Value(b)=>{return a+b;},}},}}";
+    for profile in [BuildProfile::Debug,BuildProfile::Release] {
+        let a=compile_with_modules_and_profile(source,&modules,profile).unwrap();verify_memoryless(a.wasm()).unwrap();assert_eq!(execute(&a,100_000).unwrap(),Value::U64(42));
+        let wrong=source.replace("fn read<T:A>","fn read<T:B>");
+        assert!(compile_with_modules_and_profile(&wrong,&modules,profile).is_err());
+    }
+}
+
+#[test]
+fn bounded_projection_definition_cannot_capture_caller_same_spelled_parameter() {
+    let source="trait A{type Item;fn select(x:Self)->Self::Item;}#[copy]struct Payload{v:u64}#[copy]struct Counter{v:u64}impl A for Counter{type Item=Payload;fn select(x:Self)->Payload{return Payload{v:x.v};}}fn read<Payload:A>(x:Payload)->Payload::Item{return Payload::select(x);}fn main()->u64{let x=Counter{v:42};let y=read<Counter>(x);return y.v;}";
+    for profile in [BuildProfile::Debug,BuildProfile::Release] {
+        let a=compile_with_modules_and_profile(source,&[],profile).unwrap();verify_memoryless(a.wasm()).unwrap();assert_eq!(execute(&a,100_000).unwrap(),Value::U64(42));
+    }
+}
+
+#[test]
+fn bounded_projection_uses_nested_concrete_signature_layout() {
+    let source="trait A{type Item;fn pair(x:Self,y:Self::Item)->(Self::Item,u64);}#[copy]struct Counter{v:u64}impl A for Counter{type Item=u64;fn pair(x:Self,y:u64)->(u64,u64){return(x.v,y);}}fn pair<T:A>(x:T,y:T::Item)->(T::Item,u64){return T::pair(x,y);}fn main()->u64{let x=Counter{v:40};let(a,b)=pair<Counter>(x,2);return a+b;}";
+    for profile in [BuildProfile::Debug,BuildProfile::Release] {
+        let a=compile_with_modules_and_profile(source,&[],profile).unwrap();verify_memoryless(a.wasm()).unwrap();assert_eq!(execute(&a,100_000).unwrap(),Value::U64(42));
+    }
+}
+
+#[test]
+fn projected_associated_type_instantiates_generic_nominal_before_layout() {
+    let source="#[copy]struct Box<T>{v:T}impl<U> Box<U>{fn make(v:U)->Self{return Self{v:v};}}fn build<V,P>(v:V)->P{return P::make(v);}trait A{type Item;fn get(x:Self)->Self::Item;}#[copy]struct Counter{v:u64}impl A for Counter{type Item=Box<u64>;fn get(x:Self)->Box<u64>{return build<u64,Box<u64>>(x.v);}}fn read<T:A>(x:T)->T::Item{return T::get(x);}fn main()->u64{let x=Counter{v:42};let y=read<Counter>(x);return y.v;}";
+    let nested="#[copy]struct Box<T>{v:T}impl<U> Box<U>{fn make(v:U)->Self{return Self{v:v};}}fn build<V,P>(v:V)->P{return P::make(v);}trait A{type Item;fn get(x:Self)->Box<Self::Item>;}#[copy]struct Counter{v:u64}impl A for Counter{type Item=u64;fn get(x:Self)->Box<u64>{return build<u64,Box<u64>>(x.v);}}fn read<T:A>(x:T)->Box<T::Item>{return T::get(x);}fn main()->u64{let x=Counter{v:42};let y=read<Counter>(x);return y.v;}";
+    for src in [source,nested] {for profile in [BuildProfile::Debug,BuildProfile::Release] {
+        let a=compile_with_modules_and_profile(src,&[],profile).unwrap();verify_memoryless(a.wasm()).unwrap();assert_eq!(execute(&a,100_000).unwrap(),Value::U64(42));
+    }}
+}
+
+#[test]
+fn projections_keep_multiple_bound_parameters_and_overlapping_owner_separate() {
+    let source="trait First{type Item;fn value(x:Self)->Self::Item;}trait Second{type Item;fn value(x:Self)->Self::Item;}#[copy]struct Counter{v:u64}impl First for Counter{type Item=u64;fn value(x:Self)->u64{return x.v;}}impl Second for Counter{type Item=bool;fn value(x:Self)->bool{return x.v==42;}}fn both<A:First,B:Second>(x:A,y:B)->(A::Item,B::Item){return(A::value(x),B::value(y));}fn main()->u64{let x=Counter{v:42};let(a,b)=both<Counter,Counter>(x,x);if b{return a;}return 0;}";
+    for profile in [BuildProfile::Debug,BuildProfile::Release] {
+        let a=compile_with_modules_and_profile(source,&[],profile).unwrap();verify_memoryless(a.wasm()).unwrap();assert_eq!(execute(&a,100_000).unwrap(),Value::U64(42));
     }
 }

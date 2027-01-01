@@ -177,6 +177,49 @@ fn module_index(path: &[Spanned<&str>], registry: &[SourceModule<'_>]) -> Option
         .map(|idx| idx + 1)
 }
 
+// An ordinary projection must enter source linking even when no trait or
+// bound is declared: otherwise an unused unbounded template could be erased.
+fn has_projection(ty:&Type<'_>)->bool {
+    match ty {
+        Type::Projection{..}=>true,
+        Type::Applied{arguments,..}|Type::Tuple(arguments)=>arguments.iter().any(|a|has_projection(&a.value)),
+        Type::Frozen(inner)|Type::Reference{inner,..}|Type::RegionId{logical:inner,..}=>has_projection(&inner.value),
+        Type::Named(_)|Type::RegionApplied{..}=>false,
+    }
+}
+fn signature_projection(item:&Item<'_>)->bool {
+    match item {
+        Item::Function(f)=>f.parameters.iter().any(|p|has_projection(&p.value.ty.value))
+            ||f.result.as_ref().is_some_and(|t|has_projection(&t.value)),
+        Item::Struct(s)=>s.fields.iter().any(|f|has_projection(&f.value.ty.value)),
+        _=>false,
+    }
+}
+// Associated RHS types were validated in their impl's scope. Retain actual
+// declaration names for specialization without depending on the caller's
+// lexical namespace or substitution environment.
+fn canonical_associated_type<'a>(
+    ty:&mut Spanned<Type<'a>>, owner:&'a str, resolve:&impl Fn(&str)->Option<&'a str>,
+)->Result<(),Vec<Diagnostic>> {
+    match &mut ty.value {
+        Type::Named(name)=>{
+            *name=match *name {
+                "Self"=>owner,
+                "u64"|"bool"|"str16"=>*name,
+                other=>resolve(other).ok_or_else(||error(ty.span,"unresolved associated type definition"))?,
+            };
+        }
+        Type::Applied{name,arguments}=>{
+            name.value=resolve(name.value).ok_or_else(||error(name.span,"unresolved associated type definition"))?;
+            for argument in arguments {canonical_associated_type(argument,owner,resolve)?;}
+        }
+        Type::Tuple(items)=>for item in items {canonical_associated_type(item,owner,resolve)?;},
+        Type::Frozen(inner)|Type::Reference{inner,..}=>canonical_associated_type(inner,owner,resolve)?,
+        Type::Projection{..}|Type::RegionApplied{..}|Type::RegionId{..}=>return Err(error(ty.span,"unsupported associated type definition")),
+    }
+    Ok(())
+}
+
 /// Parse and resolve exactly the reachable explicit imports, before running any
 /// target lowering. Library and user source use the same registry/visibility
 /// rules, with no hardcoded module or function privileges.
@@ -273,7 +316,7 @@ fn with_linked_root_mode<'src, R>(
     if !root
         .items
         .iter()
-        .any(|i| matches!(i.value, Item::Use(_) | Item::Impl(_) | Item::Trait(_)) || matches!(&i.value, Item::Function(f) if !f.type_bounds.is_empty()))
+        .any(|i| matches!(i.value, Item::Use(_) | Item::Impl(_) | Item::Trait(_)) || matches!(&i.value, Item::Function(f) if !f.type_bounds.is_empty()) || signature_projection(&i.value))
     {
         if let Some(coverage)=region_only {
             if crate::region_signatures::check(&root,registry)?.is_some() {return Ok(coverage);}
@@ -403,6 +446,7 @@ fn with_linked_root_mode<'src, R>(
     let mut associated = Vec::new();
     let mut member_keys = HashSet::new();
     let mut impl_keys = HashSet::new();
+    let mut associated_types = Vec::new();
     for &idx in &queue {
         for item in &units[idx].as_ref().unwrap().items {
             let Item::Impl(block) = &item.value else {
@@ -440,6 +484,19 @@ fn with_linked_root_mode<'src, R>(
                 }
                 crate::trait_contracts::validate_impl(t,&block.methods,&block.associated_types,owner,item.span,
                     &|n|type_identity(*decl_module,n),&|n|type_identity(idx,n))?;
+                for definition in &block.associated_types {
+                    let mut ty=definition.value.ty.clone();
+                    canonical_associated_type(&mut ty, declarations[owner].canonical(), &|name| {
+                        let (id,_)=type_identity(idx,name)?;
+                        Some(declarations[id].canonical())
+                    })?;
+                    associated_types.push(crate::specialization::AssociatedTypeEvidence{
+                        contract:declarations[id].canonical(),
+                        owner:declarations[owner].canonical(),
+                        member:definition.value.name.value,
+                        ty,
+                    });
+                }
                 Some(id)
             } else {None};
             let mut impl_binders = HashSet::new();
@@ -582,6 +639,9 @@ fn with_linked_root_mode<'src, R>(
             },
         )
         .collect();
+    let trait_types:HashMap<_,HashSet<_>>=traits.iter().map(|(id,(_,t))|{
+        (declarations[*id].canonical(),t.associated_types.iter().map(|a|a.value.name.value).collect())
+    }).collect();
     let mut source_modules = HashMap::new();
     let mut linked = Module { items: Vec::new() };
     for idx in queue {
@@ -591,6 +651,8 @@ fn with_linked_root_mode<'src, R>(
             declarations: &declarations,
             errors: std::cell::RefCell::new(Vec::new()),
             type_parameters: std::cell::RefCell::new(HashSet::new()),
+            trait_types:&trait_types,
+            active_bounds:std::cell::RefCell::new(HashMap::new()),
             associated_owner: std::cell::Cell::new(None),
             associated_receiver: std::cell::Cell::new(false),
             path: if idx == 0 {
@@ -600,6 +662,7 @@ fn with_linked_root_mode<'src, R>(
             },
         };
         for mut item in unit.items.drain(..) {
+            resolver.active_bounds.borrow_mut().clear();
             *resolver.type_parameters.borrow_mut() = match &item.value {
                 Item::Function(f) => f.type_parameters.iter().map(|p| p.value).collect(),
                 Item::Struct(s) => s.type_parameters.iter().map(|p| p.value).collect(),
@@ -839,6 +902,7 @@ fn with_linked_root_mode<'src, R>(
         &linked,
         &associated_registry,
         &trait_impls,
+        &associated_types,
         &source_modules,
         placement_mode,
         run,
@@ -850,6 +914,8 @@ struct Resolver<'a, 'src> {
     declarations: &'a [Decl<'src>],
     errors: std::cell::RefCell<Vec<Diagnostic>>,
     type_parameters: std::cell::RefCell<HashSet<&'src str>>,
+    trait_types:&'a HashMap<&'a str,HashSet<&'src str>>,
+    active_bounds:std::cell::RefCell<HashMap<&'a str,&'a str>>,
     associated_owner: std::cell::Cell<Option<&'a str>>,
     associated_receiver: std::cell::Cell<bool>,
     path: &'src str,
@@ -954,6 +1020,7 @@ impl<'a, 'src: 'a> Resolver<'a, 'src> {
                 return Err(error(bound.value.contract.span,"unknown trait bound"));
             };
             bound.value.contract.value=contract;
+            self.active_bounds.borrow_mut().insert(bound.value.parameter.value,contract);
         }
         Ok(())
     }
@@ -977,7 +1044,16 @@ impl<'a, 'src: 'a> Resolver<'a, 'src> {
     }
     fn ty(&self, t: &mut Spanned<Type<'a>>) {
         match &mut t.value {
-            Type::Projection{..} => self.errors.borrow_mut().push(Diagnostic{phase:Phase::Type,span:t.span,message:"associated type projection outside trait signature not established".into()}),
+            Type::Projection{owner,member} => {
+                let bounds=self.active_bounds.borrow();
+                let Some(contract)=bounds.get(owner.value) else {
+                    self.errors.borrow_mut().push(Diagnostic{phase:Phase::Type,span:owner.span,message:"associated type projection requires an explicit trait-bound parameter".into()});
+                    return;
+                };
+                if !self.trait_types.get(contract).is_some_and(|names|names.contains(member.value)){
+                    self.errors.borrow_mut().push(Diagnostic{phase:Phase::Type,span:member.span,message:"associated type is not in required trait".into()});
+                }
+            },
             Type::Named(n) => {
                 if self.type_parameters.borrow().contains(*n) {
                     return;

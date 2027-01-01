@@ -82,7 +82,9 @@ where
             });
         let tuple = signature_ty.clone().separated_by(sym(",")).allow_trailing()
             .collect::<Vec<_>>().delimited_by(sym("("),sym(")")).map(Type::Tuple);
-        let logical = choice((region_applied, applied, tuple))
+        let projection = ident.clone().then_ignore(sym("::")).then(ident.clone())
+            .map(|(owner,member)|Type::Projection{owner,member});
+        let logical = choice((region_applied, projection, applied, tuple))
             .map_with(|value,e| Spanned {value,span:e.span()})
             .or(ty.clone());
         logical.then(sym("@").ignore_then(region_marker.clone())

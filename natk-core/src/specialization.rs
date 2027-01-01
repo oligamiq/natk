@@ -48,6 +48,14 @@ pub(crate) struct TraitImplEvidence<'a> {
     pub contract: &'a str,
 }
 
+/// Source-resolved definition of one member of an exact concrete impl.
+pub(crate) struct AssociatedTypeEvidence<'a> {
+    pub owner:&'a str,
+    pub contract:&'a str,
+    pub member:&'a str,
+    pub ty:Spanned<Type<'a>>,
+}
+
 struct Context<'a> {
     module: &'a Module<'a>,
     names: &'a [OnceCell<String>],
@@ -56,6 +64,7 @@ struct Context<'a> {
     tuple_names: &'a [OnceCell<String>],
     associated: &'a [AssociatedDecl<'a>],
     trait_impls: &'a [TraitImplEvidence<'a>],
+    associated_types:&'a [AssociatedTypeEvidence<'a>],
     active_bounds: Vec<(&'a str, &'a str)>,
     active_module: usize,
     active_owner: Option<&'a str>,
@@ -318,7 +327,27 @@ impl<'a> Context<'a> {
     }
     fn lower_type(&mut self, ty: &mut Spanned<Type<'a>>, env: &Substitutions<'a>) -> ResultT<()> {
         match &mut ty.value {
-            Type::Projection{..}=>return Err(error(ty.span,"unresolved associated type projection")),
+            Type::Projection{owner,member}=>{
+                let Some((_,contract))=self.active_bounds.iter().find(|(p,_)|*p==owner.value) else {
+                    return Err(error(owner.span,"associated type projection requires an explicit trait-bound parameter"));
+                };
+                let Some((_,concrete))=env.iter().find(|(p,_)|*p==owner.value) else {
+                    return Err(error(owner.span,"associated type projection has no concrete bound receiver"));
+                };
+                if !self.trait_impls.iter().any(|e|e.owner==*concrete&&e.contract==*contract) {
+                    return Err(error(owner.span,"concrete type does not implement projection trait"));
+                }
+                let mut definitions=self.associated_types.iter().filter(|e|
+                    e.owner==*concrete&&e.contract==*contract&&e.member==member.value);
+                let Some(definition)=definitions.next() else {
+                    return Err(error(member.span,"missing concrete associated type definition"));
+                };
+                if definitions.next().is_some(){return Err(error(member.span,"ambiguous concrete associated type definition"));}
+                ty.value=definition.ty.value.clone();
+                // The definition is canonical and concrete in its own impl
+                // scope. Never capture a same-spelled caller type parameter.
+                self.lower_type(ty,&[])?;
+            },
             Type::Named(n) => *n = self.receiver_name(n, env, ty.span)?,
             Type::Applied { name, arguments } => {
                 if name.value == ASSOCIATED_SELF
@@ -829,13 +858,14 @@ pub(crate) fn with_associated_functions<R>(
     source_modules: &HashMap<&str, usize>,
     run: impl FnOnce(&Module<'_>) -> ResultT<R>,
 ) -> ResultT<R> {
-    with_associated_functions_mode(module, associated, &[], source_modules, None, run)
+    with_associated_functions_mode(module, associated, &[], &[], source_modules, None, run)
 }
 
 pub(crate) fn with_associated_functions_mode<R>(
     module: &Module<'_>,
     associated: &[AssociatedDecl<'_>],
     trait_impls: &[TraitImplEvidence<'_>],
+    associated_types:&[AssociatedTypeEvidence<'_>],
     source_modules: &HashMap<&str, usize>,
     _placement_mode: Option<crate::ast::TypedStorageTestMode>,
     run: impl FnOnce(&Module<'_>) -> ResultT<R>,
@@ -926,6 +956,7 @@ pub(crate) fn with_associated_functions_mode<R>(
         tuple_names: &tuple_names,
         associated,
         trait_impls,
+        associated_types,
         active_bounds: Vec::new(),
         active_module: 0,
         active_owner: None,

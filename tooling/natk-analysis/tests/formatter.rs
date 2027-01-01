@@ -406,3 +406,12 @@ fn associated_item_formatter_preserves_source_contract_and_execution(){
     assert_eq!(format(&out,4,false).as_deref(),Some(out.as_str()));
     assert_eq!(natk_core::execute(&natk_core::compile(&out).unwrap(),100_000).unwrap(),natk_core::Value::U64(42));
 }
+
+#[test]
+fn bounded_associated_projection_formatter_preserves_actual_execution(){
+    let source=include_str!("../../../natk-core/tests/fixtures/trait-foundation/associated-projection.nk");
+    let out=format(source,4,false).expect("bounded associated projection formatting");
+    assert!(out.contains("read<T: Select>(x: T) -> T::Item"),"{out}");
+    assert_eq!(format(&out,4,false).as_deref(),Some(out.as_str()));
+    assert_eq!(natk_core::execute(&natk_core::compile(&out).unwrap(),100_000).unwrap(),natk_core::Value::U64(42));
+}
