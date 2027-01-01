@@ -47,7 +47,7 @@
         if (cachedMetadata?.metadata.revision === revision) return cachedMetadata;
         const root = new URL(revision + "/", base);
         const metadata = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(await budgetedFetch(root, "examples.json", 65536, job)));
-        if (metadata.revision !== revision || !Number.isSafeInteger(metadata.compiler.size) || metadata.compiler.size < 8 || metadata.compiler.size > 2000000 || !/^[0-9a-f]{64}$/.test(metadata.compiler.sha256)) throw Error("invalid compiler metadata");
+        if (metadata.revision !== revision || (metadata.web_reporting !== undefined && metadata.web_reporting !== true) || !Number.isSafeInteger(metadata.compiler.size) || metadata.compiler.size < 8 || metadata.compiler.size > 2000000 || !/^[0-9a-f]{64}$/.test(metadata.compiler.sha256)) throw Error("invalid compiler metadata");
         if (job.signal.aborted) throw stopReason(job.signal.reason);
         cachedMetadata = { metadata, root }; return cachedMetadata;
     }
@@ -62,7 +62,7 @@
     async function originalFor(c, metadata) {
         const info = metadata.examples[c.code.dataset.natkRun];
         const original = c.code.textContent;
-        if (!info || (info.mode || "run") !== c.mode || original !== c.original || info.source_sha256 !== c.code.dataset.natkSha256 || await sha(bytes(original)) !== info.source_sha256) throw Error("source identity mismatch");
+        if (!info || (info.mode || "run") !== c.mode || Boolean(metadata.web_reporting) !== Boolean(c.initialReporting) || (info.reporting || null) !== c.initialReporting || original !== c.original || info.source_sha256 !== c.code.dataset.natkSha256 || await sha(bytes(original)) !== info.source_sha256) throw Error("source identity mismatch");
         const modules = [];
         for (const m of info.modules) {
             if (await sha(bytes(m.source)) !== m.sha256) throw Error("linked module identity mismatch");
@@ -85,20 +85,51 @@
             const abort = () => finish(stopReason(job.signal.reason));
             const timer = setTimeout(() => finish(Error("timeout")), deadline);
             job.signal.addEventListener("abort", abort, { once: true });
-            worker.onmessage = e => e.data?.ok ? finish(null, e.data.result) : finish(Error(e.data?.error || "worker error"));
+            worker.onmessage = e => {
+                if (e.data?.ok) { finish(null, e.data.result); return; }
+                const error = Error(e.data?.error || "worker error");
+                error.runtimeDiagnostic = e.data?.runtimeDiagnostic ?? null;
+                finish(error);
+            };
             worker.onerror = () => finish(Error("worker execution failed"));
             worker.onmessageerror = () => finish(Error("worker message error"));
             try { worker.postMessage(data, transfer); } catch (e) { finish(e); }
         });
     }
     function locate(loc) { return loc ? loc.path + ":" + (loc.header ? "header" : loc.line + ":" + loc.byteColumn) + " (byte " + loc.byteOffset + ")" : ""; }
+    // The run worker has verified the diagnostic map and exact artifact.
+    // Display only a valid location within the captured immutable job inputs.
+    // Source edits or option changes cancel the job before any stale response.
+    function runtimeRange(d, token) {
+        if (!d || !token.source || !["overflow", "bounds"].includes(d.reason) ||
+            d.mode !== token.reporting || !["callback", "stack"].includes(d.mode) ||
+            !Number.isSafeInteger(d.siteId) || d.siteId <= 0) return null;
+        const source = d.source === "<entry>" ? token.source : token.modules.find(m => m.path === d.source)?.source;
+        if (typeof source !== "string") return null;
+        const body = bytes(source);
+        if (!Number.isSafeInteger(d.start) || !Number.isSafeInteger(d.end) ||
+            d.start < 0 || d.end < d.start || d.end > body.length) return null;
+        function at(offset) {
+            let line = 1, lineStart = 0;
+            for (let i = 0; i < offset; i++) if (body[i] === 10) { line++; lineStart = i + 1; }
+            return locate({path: d.source, line, byteColumn: offset-lineStart+1, byteOffset: offset});
+        }
+        try {
+            // A byte range from a valid UTF-8 source cannot split a code point.
+            const decoder = new TextDecoder("utf-8", {fatal: true});
+            decoder.decode(body.subarray(0, d.start));
+            const excerpt = decoder.decode(body.subarray(d.start, d.end));
+            decoder.decode(body.subarray(d.end));
+            return at(d.start)+" → "+at(d.end)+(excerpt ? "\n"+excerpt.slice(0, 240) : "");
+        } catch { return null; }
+    }
     function state(c, key, text) { c.panel.dataset.state = key; c.status.textContent = text; }
     function clear(c) { c.result.textContent = ""; c.diagnostics.textContent = ""; }
     function syncButtons() {
         for (const c of controls) {
             c.run.disabled = Boolean(active);
             c.stop.disabled = active?.control !== c;
-            c.reset.disabled = c.area.value === c.original && active?.control !== c && c.panel.dataset.state === "ready";
+            c.reset.disabled = c.area.value === c.original && (!c.reporting || c.reporting.value === c.initialReporting) && active?.control !== c && c.panel.dataset.state === "ready";
         }
     }
     function begin(c) {
@@ -121,7 +152,14 @@
         const msg = String(error?.message ?? error);
         if (msg === "cancelled") state(c, "cancelled", "停止しました");
         else if (msg === "timeout") { state(c, "timeout", "時間制限で停止しました"); c.result.textContent = "timeout"; }
-        else if (phase === "running") { state(c, "diagnostic", "実行時診断"); c.result.textContent = msg; }
+        else if (phase === "running") {
+            state(c, "diagnostic", "実行時診断");
+            const d = error.runtimeDiagnostic, range = runtimeRange(d, token);
+            if (range !== null) {
+                const label = d.reason === "overflow" ? "符号なし整数のオーバーフロー／アンダーフロー" : "バイト添字が範囲外です";
+                c.result.textContent = d.reason+" / site "+d.siteId+" ("+d.mode+")\n"+label+"\n"+range;
+            } else c.result.textContent = msg; // no guessed source or failure reason
+        }
         else { state(c, "error", "実行・検証できませんでした"); c.result.textContent = msg; }
     }
     async function start(c) {
@@ -132,24 +170,28 @@
             state(c, phase, "実行環境を準備中…");
             const { metadata, compiler, root } = await engine(c.code.dataset.natkRevision, job);
             const { modules } = await originalFor(c, metadata);
-            const source = c.area.value;
+            const source = c.area.value, reporting = c.reporting?.value ?? "ordinary";
+            if (!["callback", "stack", "ordinary"].includes(reporting) || (!metadata.web_reporting && reporting !== "ordinary")) throw Error("invalid reporting configuration");
+            token.source = source; token.modules = modules; token.reporting = reporting;
             if (bytes(source).byteLength > 65536) throw Error("source budget exceeded");
             current(token);
             phase = "compiling"; state(c, phase, "コンパイル中…");
             const copy = compiler.slice();
-            const output = await isolated(root, "compile-worker.mjs", { compiler: copy, source, modules }, [copy.buffer], job);
+            const output = await isolated(root, "compile-worker.mjs", { compiler: copy, source, modules, reporting, embedDiagnosticMap:false, profile:"release" }, [copy.buffer], job);
             current(token);
             if (output.status !== 0n) {
                 const e = output.error;
                 c.result.textContent = "Native 診断 code=" + e.code + " / status=" + output.status + "\n" + locate(e.location) + " → " + locate(e.endLocation);
-                const hint = { 119: "ソース関係の検証済み。実行できる物理表現は未対応。", 122: "存在束縛の所有・包装の証明が未確立。", 123: "出力領域の関係が曖昧。", 106: "最適化の要求が満たされていません。" }[e.code];
+                const hint = { 119: "ソース関係の検証済み。実行できる物理表現は未対応。", 122: "存在束縛の所有・包装の証明が未確立。", 123: "出力領域の関係が曖昧。", 106: "最適化の要求が満たされていません。", 107: reporting === "ordinary" ? "現在の処理系では対応していません。" : "選択した実行時診断方式では、このコードの証明・変換に対応していません。方式を選び直す場合は明示的に実行してください。" }[e.code];
                 if (hint) c.diagnostics.textContent = hint;
                 state(c, "diagnostic", "コンパイラ診断"); return;
             }
-            if (output.diagnostics.length) c.diagnostics.textContent = output.diagnostics.map(d => d.name + ": " + (d.status === 106 ? "retained" : "unknown / unproven") + " " + locate(d.location)).join("\n");
+            if (output.diagnostics.length) c.diagnostics.textContent = output.diagnostics.map(d => (d.baseline ? "[baseline] " : "") + d.name + ": " + (d.status === 106 ? "retained" : "unknown / unproven") + " " + locate(d.location)).join("\n");
+            const wasm = output.wasm, runtimeMap = output.runtimeMap ?? null;
+            if ((reporting === "ordinary" && runtimeMap) ||
+                (reporting !== "ordinary" && (!runtimeMap || runtimeMap.mode !== reporting))) throw Error("runtime diagnostic map mode mismatch");
             phase = "running"; state(c, phase, "実行中…");
-            const wasm = output.wasm;
-            const value = await isolated(root, "run-worker.mjs", { wasm }, [wasm.buffer], job);
+            const value = await isolated(root, "run-worker.mjs", { wasm, runtimeMap }, [wasm.buffer], job);
             current(token);
             c.result.textContent = String(value);
             state(c, "done", "main の返り値");
@@ -159,6 +201,7 @@
     function reset(c) {
         cancelLocal(c); clear(c);
         c.area.value = c.original; c.refresh();
+        if (c.reporting) c.reporting.value = c.initialReporting;
         state(c, "ready", "ブラウザ内で実行"); syncButtons();
     }
     // Keep native editing and IME/caret behavior on the textarea. The inert,
@@ -200,6 +243,22 @@
             const stop = node("button", "natk-run-stop", "停止"); stop.type = "button"; stop.disabled = true;
             const copyButton = node("button", "natk-copy-button", "コピー"); copyButton.type = "button";
             const resetButton = node("button", "natk-reset-button", "リセット"); resetButton.type = "button"; resetButton.disabled = true;
+            const initialReporting = code.dataset.natkReporting || null;
+            if (initialReporting !== null && !["callback", "stack", "ordinary"].includes(initialReporting)) continue;
+            let reporting = null, reportingLabel = null;
+            if (initialReporting) {
+                reportingLabel = node("label", "natk-run-reporting-label", "実行時診断");
+                reporting = node("select", "natk-run-reporting");
+                reporting.setAttribute("aria-label", "実行時診断方式");
+                for (const [value, label] of [["callback", "確実 (callback)"], ["stack", "軽量 (stack)"], ["ordinary", "通常 Core"]]) {
+                    const option = node("option", "", label); option.value = value; reporting.append(option);
+                }
+                reporting.value = initialReporting;
+                reporting.title = initialReporting === "callback" ?
+                    "組み込みの overflow/bounds を厳密な実行時報告で確認。stack はエンジン依存、通常 Core は位置報告なし。" :
+                    "この教材では既存の最適化要求を保つ方式を初期選択。callback 方式では一部の要求を検証できず拒否されることがあります。";
+                reportingLabel.append(reporting);
+            }
             const status = node("span", "natk-run-status", "ブラウザ内で実行"); status.setAttribute("role", "status");
             const result = node("div", "natk-run-result"); result.setAttribute("aria-live", "polite");
             const diagnostics = node("div", "natk-run-diagnostics");
@@ -207,12 +266,12 @@
             const layer = node("pre", "natk-edit-layer"); layer.setAttribute("aria-hidden", "true");
             const mirror = node("code", "language-nk"); layer.append(mirror, document.createTextNode("\u200b"));
             wrapper.append(layer, area);
-            buttons.append(run, stop, resetButton, copyButton, status); panel.append(wrapper, buttons, result, diagnostics); pre.after(panel);
+            buttons.append(run, stop, resetButton, copyButton); if (reportingLabel) buttons.append(reportingLabel); buttons.append(status); panel.append(wrapper, buttons, result, diagnostics); pre.after(panel);
             const refresh = liveHighlight(area, wrapper, layer, mirror);
             // Keep the original rendered block for immutable source verification.
             // The visible editor begins as that exact source, without a mode toggle.
             pre.hidden = true; pre.classList.add("natk-original-hidden");
-            const c = { panel, pre, code, mode, area, run, stop, reset: resetButton, status, result, diagnostics, original, refresh }; controls.push(c);
+            const c = { panel, pre, code, mode, area, run, stop, reset: resetButton, status, result, diagnostics, original, refresh, reporting, initialReporting }; controls.push(c);
             state(c, "ready", "ブラウザ内で実行");
             run.addEventListener("click", () => start(c));
             stop.addEventListener("click", () => { if (active?.control === c) active.job.abort("cancelled"); });
@@ -222,6 +281,7 @@
                 setTimeout(() => { copyButton.textContent = "コピー"; }, 1500);
             });
             resetButton.addEventListener("click", () => reset(c));
+            reporting?.addEventListener("change", () => { cancelLocal(c); clear(c); state(c, "edited", "実行設定を変更しました（未実行）"); syncButtons(); });
             area.addEventListener("input", () => { cancelLocal(c); clear(c); state(c, "edited", "編集済み（未実行）"); syncButtons(); });
         }
     }

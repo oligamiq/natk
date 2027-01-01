@@ -1,6 +1,6 @@
 # id<TAB>mode<TAB>expected actual native code/trap<TAB>source<TAB>optional module path<TAB>optional module source
 negative-type	check	301	book/examples/negative-type.nk
-negative-overflow	runtime-diagnostic	unreachable	book/examples/negative-overflow.nk
+negative-overflow	runtime-diagnostic	overflow	book/examples/negative-overflow.nk
 negative-owner	check	301	book/examples/negative-owner.nk
 negative-require	check	106	book/examples/negative-require.nk
 region-elided	check	119	book/examples/region-elided.nk

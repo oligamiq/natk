@@ -100,6 +100,55 @@ class VerifyBook(unittest.TestCase):
         self.run_gate()
         self.assertTrue((self.dest/"natk-runner"/REV/"compiler.wasm").is_file())
 
+    def web_runner_fixture(self):
+        files = self.runner_fixture()
+        prefix = f"natk-runner/{REV}/"
+        files[prefix+"runtime-diagnostics.mjs"] = b"// verified runtime fixture"
+        files[prefix+"compile.mjs"] += b"\nexport const WEB_REPORTING_SUPPORTED=true;"
+        meta = json.loads(files[prefix+"examples.json"])
+        meta["web_reporting"] = True
+        meta["examples"]["return"]["reporting"] = "callback"
+        meta["assets_sha256"] = {name[len(prefix):]: hashlib.sha256(body).hexdigest()
+                                 for name, body in files.items()
+                                 if name.startswith(prefix) and not name.endswith("/examples.json")}
+        files[prefix+"examples.json"] = json.dumps(meta).encode()
+        files["regions.html"] = files["regions.html"].replace(b'">fn main', b'" data-natk-reporting="callback">fn main')
+        return files
+
+    def test_runner_web_reporting(self):
+        self.fixture(files=self.web_runner_fixture()); self.run_gate()
+
+    def test_runner_web_reporting_missing_helper(self):
+        files = self.web_runner_fixture(); del files[f"natk-runner/{REV}/runtime-diagnostics.mjs"]
+        self.fixture(files=files); self.run_gate("incomplete or unexpected book runner engine")
+
+    def test_runner_web_reporting_wrong_pin(self):
+        files = self.web_runner_fixture(); name = f"natk-runner/{REV}/compile.mjs"
+        files[name] = files[name].replace(b"SUPPORTED=true", b"SUPPORTED=false")
+        self.fixture(files=files); self.run_gate("verified runner Web reporting capability pin missing")
+
+    def test_runner_web_reporting_unadvertised_capability(self):
+        files = self.web_runner_fixture(); name = f"natk-runner/{REV}/examples.json"
+        meta = json.loads(files[name]); meta["web_reporting"] = False
+        files[name] = json.dumps(meta).encode()
+        self.fixture(files=files); self.run_gate("unexpected runner Web reporting capability")
+
+    def test_runner_web_reporting_tampered_helper(self):
+        files = self.web_runner_fixture(); files[f"natk-runner/{REV}/runtime-diagnostics.mjs"] += b"// changed"
+        self.fixture(files=files); self.run_gate("book runner asset identity mismatch")
+
+    def test_runner_web_reporting_preset_mismatch(self):
+        files = self.web_runner_fixture()
+        files["regions.html"] = files["regions.html"].replace(b'data-natk-reporting="callback"', b'data-natk-reporting="ordinary"')
+        self.fixture(files=files); self.run_gate("rendered runnable source identity mismatch")
+
+    def test_runner_web_reporting_runtime_diagnostic(self):
+        files = self.web_runner_fixture(); name = f"natk-runner/{REV}/examples.json"
+        meta = json.loads(files[name]); meta["examples"]["return"].update(mode="runtime-diagnostic", expected="overflow")
+        files[name] = json.dumps(meta).encode()
+        files["regions.html"] = files["regions.html"].replace(b' data-natk-reporting=', b' data-natk-mode="runtime-diagnostic" data-natk-reporting=')
+        self.fixture(files=files); self.run_gate()
+
     def test_runner_missing_engine(self):
         files = self.runner_fixture(); del files[f"natk-runner/{REV}/run-worker.mjs"]
         self.fixture(files=files); self.run_gate("incomplete or unexpected book runner engine")

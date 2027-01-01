@@ -9,7 +9,10 @@ import re
 
 ROOT = Path(__file__).resolve().parents[2]
 ENGINE = ('compile.mjs', 'compile-worker.mjs', 'run-worker.mjs', 'bundle.mjs',
-          'host.mjs', 'wasm.mjs', 'compiler.wasm', 'compiler-proof.json')
+          'host.mjs', 'wasm.mjs', 'runtime-diagnostics.mjs', 'compiler.wasm', 'compiler-proof.json')
+# Exact example presets for existing hard optimization proofs. Never retry
+# a failing callback as ordinary automatically. Other sources default callback.
+REPORTING_PRESETS = {"sieve_annotated": "stack", "explicit_error": "ordinary", "negative-require": "ordinary"}
 HEX = re.compile(r'[0-9a-f]{64}')
 BLOCK = re.compile(r'<pre><code class="language-nk">(.*?)</code></pre>', re.S)
 
@@ -42,7 +45,7 @@ def examples():
             entries.append((name, mode, expected, source, module))
     for name, mode, expected, source, module in entries:
         require(re.fullmatch(r"[A-Za-z0-9_-]+", name) and name not in rows and
-                (expected.isdecimal() if mode != "runtime-diagnostic" else expected == "unreachable"), "invalid interactive id/result")
+                (expected.isdecimal() if mode != "runtime-diagnostic" else expected in ("overflow", "bounds")), "invalid interactive id/result")
         p = ROOT / source
         require(p.resolve().is_relative_to(ROOT) and p.is_file() and not p.is_symlink(), "unsafe interactive source")
         body = p.read_text(encoding="utf-8")
@@ -56,7 +59,7 @@ def examples():
             text = mp.read_text(encoding="utf-8")
             modules.append({"path": path, "source": text, "sha256": sha(text.encode())})
         require(len(body.encode()) + sum(len(x["source"].encode()) for x in modules) < 60_000, "interactive source budget exceeded")
-        rows[name] = {"mode": mode, "source_sha256": sha(body.encode()), "expected": expected, "modules": modules}
+        rows[name] = {"mode": mode, "reporting": REPORTING_PRESETS.get(name, "callback"), "source_sha256": sha(body.encode()), "expected": expected, "modules": modules}
         sources[body] = name
     return rows, sources
 
@@ -95,6 +98,7 @@ def package(book, dist, revision):
             and HEX.fullmatch(proof.get('source_bundle_sha256','')), 'compiler fixed-point identity mismatch')
     require(asset_bytes['compiler.wasm'].startswith(b'\0asm\x01\0\0\0'), 'invalid Core compiler header')
     compile_src = asset_bytes['compile.mjs'].decode()
+    require(compile_src.count('export const WEB_REPORTING_SUPPORTED=true;') == 1, 'verified Web reporting capability pin missing')
     for var, literal in [('COMPILER_REVISION', repr(revision)), ('COMPILER_SHA256', repr(proof['sha256'])), ('COMPILER_SIZE', str(proof['size']))]:
         require(compile_src.count(f'export const {var}={literal};') == 1, 'generated compiler pin mismatch: '+var)
     rows, sources = examples()
@@ -110,7 +114,7 @@ def package(book, dist, revision):
                 reason = unsupported.get(body, "説明用の断片、またはブラウザ実行未検証（CLIを参照）")
                 return match.group(0).replace('class="language-nk"', f'class="language-nk" data-natk-unavailable="{html.escape(reason, quote=True)}"', 1)
             seen.add(name)
-            return match.group(0).replace('class="language-nk"', f'class="language-nk" data-natk-run="{name}" data-natk-revision="{revision}" data-natk-sha256="{rows[name]["source_sha256"]}" data-natk-mode="{rows[name]["mode"]}"', 1)
+            return match.group(0).replace('class="language-nk"', f'class="language-nk" data-natk-run="{name}" data-natk-revision="{revision}" data-natk-sha256="{rows[name]["source_sha256"]}" data-natk-mode="{rows[name]["mode"]}" data-natk-reporting="{rows[name]["reporting"]}"', 1)
         result = BLOCK.sub(annotate, content)
         if result != content:
             replacements.append((page, result))
@@ -121,7 +125,7 @@ def package(book, dist, revision):
         (runner / name).write_bytes(data)
     # Browser obtains only metadata and verified compiler bytes on explicit run.
     # Expected values remain test metadata; actual output comes from the worker.
-    packaged = {'revision': revision, 'compiler': {'size': proof['size'], 'sha256': proof['sha256']},
+    packaged = {'revision': revision, 'web_reporting': True, 'compiler': {'size': proof['size'], 'sha256': proof['sha256']},
                 'examples': rows, 'assets_sha256': {name: sha(data) for name, data in asset_bytes.items()}}
     (runner / 'examples.json').write_text(json.dumps(packaged, ensure_ascii=False, indent=2, sort_keys=True)+'\n', encoding='utf-8')
     for page, content in replacements:

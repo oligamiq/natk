@@ -22,7 +22,7 @@ try {
   const metadata=JSON.parse(await fs.readFile(metadataPath,'utf8'));
   const names=Object.keys(metadata.examples);
   // Test-only fixtures are never included in the published archive.
-  let blocks='';for(const [id,source] of Object.entries(fixture)){metadata.examples[id]={source_sha256:hash(source),expected:'',modules:[]};blocks+=`<pre><code class="language-nk" data-natk-run="${id}" data-natk-revision="${revision}" data-natk-sha256="${hash(source)}">${escape(id==='tampered'?source.replace('42','99'):source)}</code></pre>`;}
+  let blocks='';for(const [id,source] of Object.entries(fixture)){metadata.examples[id]={source_sha256:hash(source),expected:'',modules:[],reporting:'callback'};blocks+=`<pre><code class="language-nk" data-natk-run="${id}" data-natk-revision="${revision}" data-natk-sha256="${hash(source)}" data-natk-reporting="callback">${escape(id==='tampered'?source.replace('42','99'):source)}</code></pre>`;}
   const fixturePath=path.join(staticRoot,'getting-started.html');
   const page=await fs.readFile(fixturePath,'utf8');await fs.writeFile(fixturePath,page.replace('</main>',blocks+'</main>'));
   await fs.writeFile(metadataPath,JSON.stringify(metadata));
@@ -41,7 +41,8 @@ try {
   const result=id=>ev(`document.querySelector(${JSON.stringify(selector(id)+' .natk-run-result')})?.textContent`);
   const waitState=(id,s,t)=>until(async()=>await state(id)===s,t);
   const change=async(id,source)=>{let a=selector(id)+' .natk-edit-source';await ev(`(()=>{const x=document.querySelector(${JSON.stringify(a)});x.focus();x.select();return true;})()`);await cdp('Input.insertText',{text:source});assert.equal(await ev(`document.querySelector(${JSON.stringify(a)}).value`),source);};
-  const verifyDiagnostic=async(id,expected)=>{await act(id,'.natk-run-button');await waitState(id,'diagnostic');const text=await result(id);if(metadata.examples[id].mode==='runtime-diagnostic')assert(text.includes(expected),id+': '+text);else {assert(text.includes('code='+expected+' / status='),id+': '+text);assert(text.includes('<entry>:')||text.includes('span'),id+' missing actual span');}};
+  const reporting=(id,mode)=>ev(`(()=>{const x=document.querySelector(${JSON.stringify(selector(id)+' .natk-run-reporting')});x.value=${JSON.stringify(mode)};x.dispatchEvent(new Event('change'));return x.value;})()`);
+  const verifyDiagnostic=async(id,expected)=>{await act(id,'.natk-run-button');await waitState(id,'diagnostic');const text=await result(id);if(metadata.examples[id].mode==='runtime-diagnostic'){assert(text.includes(expected),id+': '+text);assert.match(text,/site [0-9]+.*callback/);assert.match(text,/<entry>:[0-9]+:[0-9]+ \(byte [0-9]+\)/);}else {assert(text.includes('code='+expected+' / status='),id+': '+text);assert(text.includes('<entry>:')||text.includes('span')||expected==='107',id+' missing actual span');}};
   const navigate=async file=>{await cdp('Page.navigate',{url:origin+prefix+file});await until(()=>ev('document.readyState==="complete"&&location.pathname==='+JSON.stringify(prefix+file)));};
   await cdp('Runtime.enable');await cdp('Network.enable');await cdp('Page.enable');
   for(prefix of ['/', '/natk/']){
@@ -50,6 +51,8 @@ try {
     assert(await ev('Boolean(document.querySelector(\'[data-natk-runner-for="return"] .natk-run-button\'))'),'missing actual Run button');
     assert(await ev('document.querySelector(\'[data-natk-runner-for="return"] textarea\')?.getBoundingClientRect().height>0'),'missing initial visible textarea');
     assert.equal(await ev('document.querySelectorAll(".natk-edit-button").length'),0,'unnecessary edit toggle');
+    assert.equal(await ev('document.querySelector("[data-natk-runner-for=return] .natk-run-reporting")?.value'),'callback','reliable reporting is the default before the first Run');
+    assert.equal(await ev('document.querySelectorAll(".natk-diagnostic-button").length'),0,'unified Run retained');
     assert(!requests.some(p=>p.includes('/natk-runner/')),'engine fetched without user click');
     assert(await ev('Boolean(document.querySelector("[data-natk-runner-for=return] .natk-edit-layer span.hljs-keyword"))'),'initial syntax highlighting lost');
     assert(await ev('Boolean(document.querySelector("[data-natk-runner-for=return] .natk-copy-button"))'),'copy control lost');
@@ -61,6 +64,15 @@ try {
         assert(!requests.some(p=>p.includes('/natk-runner/')),'direct edit fetched assets before Run');
     delayMetadata=true;await act('return','.natk-run-button');await waitState('return','loading');await act('return','.natk-run-stop');await waitState('return','cancelled');delayMetadata=false;
     await act('return','.natk-run-button');await waitState('return','done');assert.equal(await result('return'),'73');
+    // A real overflow and UTF-8-containing bounds trap are mapped by the
+    // actual callback worker. Changing the reporting option is explicit.
+    await change('return','fn main()->u64{let n:u64=18446744073709551615; return n+1;}');await act('return','.natk-run-button');await waitState('return','diagnostic');assert.match(await result('return'),/overflow.*site 1.*callback/);assert.match(await result('return'),/<entry>:1:55 \(byte 54\) → <entry>:1:58 \(byte 57\)/);
+    const boundSource='// 竹\nfn at(s:str16,i:u64)->u64{s[i]}fn forward(s:str16,i:u64)->u64{return at(s,i);}fn main()->u64{return forward("竹",3);}';
+    await change('return',boundSource);await act('return','.natk-run-button');await waitState('return','diagnostic');assert.match(await result('return'),/bounds.*site 1.*callback/);assert.match(await result('return'),/<entry>:2:27 \(byte 33\) → <entry>:2:31 \(byte 37\)/);
+    await reporting('return','stack');await act('return','.natk-run-button');await waitState('return','diagnostic');assert.match(await result('return'),/bounds.*site 1.*stack/);
+    await reporting('return','ordinary');await act('return','.natk-run-button');await waitState('return','diagnostic');assert.match(await result('return'),/unreachable/);assert(!/<entry>/.test(await result('return')),'ordinary must not invent source location');
+    await act('return','.natk-reset-button');assert.equal(await ev('document.querySelector("[data-natk-runner-for=return] .natk-run-reporting").value'),'callback');await act('return','.natk-run-button');await waitState('return','done');assert.equal(await result('return'),'42');
+
     await change('return','fn main()->u64{ let x = "abc"; return'); // deliberately incomplete
     assert(await ev('Boolean(document.querySelector("[data-natk-runner-for=return] .natk-edit-layer .hljs-string"))&&document.activeElement===document.querySelector("[data-natk-runner-for=return] textarea")'));
     await ev('document.querySelector("[data-natk-runner-for=return] textarea").dispatchEvent(new CompositionEvent("compositionstart"))');
@@ -68,6 +80,7 @@ try {
     await ev('document.querySelector("[data-natk-runner-for=return] textarea").dispatchEvent(new CompositionEvent("compositionend"))');
     assert(await ev('document.querySelector("[data-natk-runner-for=return] .natk-edit-wrapper").classList.contains("natk-highlight-active")'));
     await cdp('Emulation.setEmulatedMedia',{features:[{name:'forced-colors',value:'active'}]});assert(await ev('getComputedStyle(document.querySelector("[data-natk-runner-for=return] .natk-edit-layer")).visibility==="hidden"&&getComputedStyle(document.querySelector("[data-natk-runner-for=return] textarea")).color!=="rgba(0, 0, 0, 0)"'));await cdp('Emulation.setEmulatedMedia',{features:[]});
+    await act('return','.natk-run-button');await waitState('return','diagnostic');assert.match(await result('return'),/code=112/);
     await change('return','fn main()->u64{return false;}');assert.equal(await result('return'),'');await act('return','.natk-run-button');await waitState('return','diagnostic');assert.match(await result('return'),/301/);
     await change('return',fixture.loop);await act('return','.natk-run-button');await waitState('return','running');await act('return','.natk-run-stop');await waitState('return','cancelled');
     await act('return','.natk-run-button');await waitState('return','running');await change('return','fn main()->u64{return 19;}');await waitState('return','edited');assert.equal(await result('return'),'');await act('return','.natk-run-button');await waitState('return','done');assert.equal(await result('return'),'19');
@@ -80,17 +93,25 @@ try {
     await ev('document.querySelector("code[data-natk-run=return]").textContent=document.querySelector("[data-natk-runner-for=return] textarea").value');
     await act('return','.natk-run-button');await waitState('return','done');assert.equal(await result('return'),'42');
     await act('bad','.natk-run-button');await waitState('bad','diagnostic');assert.match(await result('bad'),/301/);
-    await act('import','.natk-run-button');await waitState('import','diagnostic');assert.match(await result('import'),/import/);
+    await act('import','.natk-run-button');await waitState('import','diagnostic');assert.match(await result('import'),/code=107/);await reporting('import','ordinary');await act('import','.natk-run-button');await waitState('import','diagnostic');assert.match(await result('import'),/import/);
     await act('loop','.natk-run-button');await waitState('loop','running');assert(await ev(`document.querySelector(${JSON.stringify(selector('return')+' .natk-run-button')}).disabled`));await act('loop','.natk-run-stop');await waitState('loop','cancelled');
     await act('return','.natk-run-button');await waitState('return','done');assert.equal(await result('return'),'42');
     await act('loop','.natk-run-button');await waitState('loop','running');await waitState('loop','timeout',10000);await act('return','.natk-run-button');await waitState('return','done');assert.equal(await result('return'),'42');
     await navigate('values.html');assert.equal(await ev('document.querySelectorAll(".natk-run-button").length'),3);assert.equal(await ev('document.querySelectorAll(".natk-diagnostic-button").length'),0);assert.equal(await ev('document.querySelectorAll(".natk-run-unavailable").length'),0);
     await verifyDiagnostic('negative-type','301');await change('negative-type','fn main()->u64{return 73;}');await act('negative-type','.natk-run-button');await waitState('negative-type','done');assert.equal(await result('negative-type'),'73');await act('negative-type','.natk-reset-button');await waitState('negative-type','ready');assert.equal(await result('negative-type'),'');await verifyDiagnostic('negative-type','301');
-    await verifyDiagnostic('negative-overflow','unreachable');await change('negative-overflow','fn main()->u64{return 73;}');await act('negative-overflow','.natk-run-button');await waitState('negative-overflow','done');assert.equal(await result('negative-overflow'),'73');await act('negative-overflow','.natk-reset-button');await verifyDiagnostic('negative-overflow','unreachable');
+    await verifyDiagnostic('negative-overflow','overflow');await change('negative-overflow','fn main()->u64{return 73;}');await act('negative-overflow','.natk-run-button');await waitState('negative-overflow','done');assert.equal(await result('negative-overflow'),'73');await act('negative-overflow','.natk-reset-button');await verifyDiagnostic('negative-overflow','overflow');
+    await navigate('modules.html');
+    await change('module','use tutorial::math::square; fn main()->u64{return square(18446744073709551615);}');await act('module','.natk-run-button');await waitState('module','diagnostic');
+    assert.match(await result('module'),/overflow.*site 1.*callback/);assert.match(await result('module'),/tutorial::math:2:12 \(byte 42\) → tutorial::math:2:17 \(byte 47\)/);assert.match(await result('module'),/n \* n/);
+    await act('module','.natk-reset-button');await act('module','.natk-run-button');await waitState('module','done');assert.equal(await result('module'),'36');
     await navigate('sugar.html');const methodCount=names.filter(id=>id.startsWith('method-')).length;assert.equal(await ev('document.querySelectorAll(".natk-run-button").length'),methodCount);
     await navigate('regions.html');assert.equal(await ev('document.querySelectorAll(".natk-run-button").length'),names.filter(id=>id.startsWith('region-')).length);assert.equal(await ev('document.querySelectorAll(".natk-diagnostic-button").length'),0);await verifyDiagnostic('region-owner-repack','119');
     await navigate('io.html');assert.equal(await ev('document.querySelectorAll(".natk-run-button,.natk-diagnostic-button,.natk-edit-source").length'),0);assert(await ev('document.querySelectorAll(".natk-run-unavailable").length>0'));
-    await navigate('print.html');assert.equal(await ev('document.querySelectorAll(".natk-run-button").length'),names.length);assert.equal(await ev('document.querySelectorAll(".natk-diagnostic-button,.natk-edit-button").length'),0);for(const id of names){const row=metadata.examples[id];if((row.mode||'run')==='run'){assert(await ev(`Boolean(document.querySelector(${JSON.stringify(selector(id)+' .natk-run-button')}))`),'missing runnable '+id);await act(id,'.natk-run-button');await waitState(id,'done');assert.equal(await result(id),row.expected,id);}else await verifyDiagnostic(id,row.expected);}
+    await navigate('print.html');
+    for(const [id,mode] of [['sieve_annotated','stack'],['explicit_error','ordinary'],['negative-require','ordinary']]){
+      assert.equal(await ev(`document.querySelector(${JSON.stringify(selector(id)+' .natk-run-reporting')}).value`),mode,id+' preset');await reporting(id,'callback');await act(id,'.natk-run-button');await waitState(id,'diagnostic');assert.match(await result(id),/code=107/);assert.equal(await ev(`document.querySelector(${JSON.stringify(selector(id)+' .natk-run-reporting')}).value`),'callback','no fallback');await act(id,'.natk-reset-button');assert.equal(await ev(`document.querySelector(${JSON.stringify(selector(id)+' .natk-run-reporting')}).value`),mode);
+    }
+    assert.equal(await ev('document.querySelectorAll(".natk-run-button").length'),names.length);assert.equal(await ev('document.querySelectorAll(".natk-diagnostic-button,.natk-edit-button").length'),0);for(const id of names){const row=metadata.examples[id];if((row.mode||'run')==='run'){assert(await ev(`Boolean(document.querySelector(${JSON.stringify(selector(id)+' .natk-run-button')}))`),'missing runnable '+id);await act(id,'.natk-run-button');await waitState(id,'done');assert.equal(await result(id),row.expected,id);}else await verifyDiagnostic(id,row.expected);}
     await cdp('Emulation.setDeviceMetricsOverride',{width:390,height:844,deviceScaleFactor:1,mobile:true});assert(await ev('document.documentElement.scrollWidth<=innerWidth+1'));assert(await ev('document.documentElement.scrollWidth<=innerWidth+1&&document.querySelector("[data-natk-runner-for=return] textarea").getBoundingClientRect().width<=innerWidth'));await act('return','.natk-reset-button');await cdp('Emulation.clearDeviceMetricsOverride');
     assert(network.every(x=>x.startsWith(origin+prefix)||x==='about:blank'||x.startsWith('data:')),'external or wrong mount request '+network);
     assert.deepEqual(exceptions,[]);console.log('PASS '+prefix+' actual '+names.filter(id=>metadata.examples[id].mode==='run').length+' values and '+names.filter(id=>metadata.examples[id].mode!=='run').length+' diagnostics, edit/reset, lazy load, unsupported snippets, timeout/cancel/repeat, mobile, network');
