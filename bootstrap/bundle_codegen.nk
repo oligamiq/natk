@@ -1124,6 +1124,34 @@ fn debug_output_supported(s:&Input,symbols:&Block,sigs:&Block,target:u64)->bool{
     let p:PendingPlan=pending_plan(&s,&symbols,&sigs);
     return p.code==1;
 }
+// Internal P1 artifact boundary. The parser has already validated all
+// source units (including linked/unused generic bodies); a real keyword is
+// never inferred from comments, literal bytes or identifier prefixes.
+// 910 means static panic lowering is unavailable, never source-check success.
+fn panic_artifact_gate(s:&Input,symbols:&Block)->u64{
+    let len:u64=input_length(&s);let mut i:u64=0;
+    while i<symbol_count(&symbols){
+        if symbol_field(&symbols,i,0)==1{
+            let start:u64=symbol_field(&symbols,i,4);let end:u64=symbol_field(&symbols,i,5);
+            if start>end||end>len{return 100;}
+            let mut pos:u64=start;
+            while pos<end{
+                let token:Token=next(&s,pos);let q:Span=token_span(token);
+                if q.start>=end{break;}
+                if q.end<=pos||q.end>end{return pack_status(112,q.start,q.end);}
+                if keyword(&s,token,"panic"){
+                    match statement(&s,q.start,end,false){
+                        Parsed::Ok(n)=>{if n.kind!=49{return pack_status(112,q.start,q.end);}return pack_status(910,n.start,n.end);},
+                        Parsed::Err(e)=>{return pack_status(112,e.start,e.end);},
+                    }
+                }
+                pos=q.end;
+            }
+        }
+        i=i+1;
+    }
+    return 0;
+}
 // Global identity tables first; optional typed receiver demand then
 // receives explicit caller-owned scratch, before the sealed final registry.
 #[copy]
@@ -1133,6 +1161,7 @@ pub fn prepare_bundle_initial(s:&Input,symbols:&mut Block,layout:&mut Block,sigs
     if length(&symbols)!=0||length(&layout)!=0||length(&sigs)!=0{return initial_bad(100);}
     let r:Resolution=build(&s,&mut symbols);
     if r.code!=0{return initial_bad(pack_status(110+r.code,r.start,r.end));}
+    let panic_gate:u64=panic_artifact_gate(&s,&symbols);if panic_gate!=0{return initial_bad(panic_gate);}
     let region:Resolution=check_region_signatures(&s,&symbols,&mut layout);
     if region.code!=0{return initial_bad(pack_status(region.code,region.start,region.end));}
     // All typed modes are private requests, never host authorization.
@@ -1291,6 +1320,7 @@ struct Compilation{code:u64,closed_effect:u64}
 fn compiled(code:u64,closed_effect:bool)->Compilation{let mut kind:u64=0;if closed_effect{kind=1;}return Compilation{code:code,closed_effect:kind};}
 fn compiled_codrive(code:u64)->Compilation{return Compilation{code:code,closed_effect:2};}
 pub fn compile_prepared(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block)->u64{
+    let panic_gate:u64=panic_artifact_gate(&s,&symbols);if panic_gate!=0{return panic_gate;}
     let warnings:CheckResult=warning_catalog(&s,&symbols,&sigs);
     if warnings.code!=0||warnings.value!=0{return pack_status(107,warnings.start,warnings.end);}
     let evidence:StatementEvidence=statement_evidence(&s,&symbols,&sigs);
@@ -1445,6 +1475,7 @@ fn collect_combined_expectations(s:&Input,symbols:&Block,sigs:&Block,out:&Block,
 // cardinality of all supported whole-function expectation groups. Hard
 // checks complete first, before any warning can be published.
 pub fn compile_prepared_with_diagnostics(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,diagnostics:&mut Block)->u64{
+    let panic_gate:u64=panic_artifact_gate(&s,&symbols);if panic_gate!=0{return panic_gate;}
     if length(&diagnostics)!=0{return 100;}
     let warnings:CheckResult=warning_catalog(&s,&symbols,&sigs);
     if warnings.code!=0||warnings.value==0{return pack_status(107,warnings.start,warnings.end);}
@@ -1717,6 +1748,7 @@ fn compile_prepared_inner(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,loca
 // initially empty caller-authorized proof Block. No Pending or backing
 // code generation is admitted on this exact root-statement proof path.
 pub fn compile_prepared_with_proofs(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,proofs:&mut Block)->u64{
+    let panic_gate:u64=panic_artifact_gate(&s,&symbols);if panic_gate!=0{return panic_gate;}
     let warnings:CheckResult=warning_catalog(&s,&symbols,&sigs);
     let evidence:StatementEvidence=statement_evidence(&s,&symbols,&sigs);
     let combined:CheckResult=combined_warning_catalog(warnings,evidence);
@@ -1727,6 +1759,7 @@ pub fn compile_prepared_with_proofs(s:&Input,symbols:&Block,layout:&Block,sigs:&
 // Both independently reserved owners are required for a pure ordinary
 // statement proof with any advisory scope. No Pending or backing emission.
 pub fn compile_prepared_with_proofs_and_diagnostics(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,locals:&mut Block,states:&mut Block,decls:&mut Block,code:&mut Block,out:&mut Block,proofs:&mut Block,diagnostics:&mut Block)->u64{
+    let panic_gate:u64=panic_artifact_gate(&s,&symbols);if panic_gate!=0{return panic_gate;}
     if length(&diagnostics)!=0{return 100;}
     let warnings:CheckResult=warning_catalog(&s,&symbols,&sigs);
     let evidence:StatementEvidence=statement_evidence(&s,&symbols,&sigs);

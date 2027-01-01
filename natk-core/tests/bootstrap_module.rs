@@ -104,13 +104,26 @@ fn metadata_oracle(source: &str) -> u64 {
                     + 8 * usize::from(!f.type_parameters.is_empty())
                     + 64 * usize::from(region_signature(&f)),
             ),
-            Item::Impl(v) => (
-                68,
-                (v.target.span.start, v.target.span.end),
-                (delim(v.target.span.end, "{").end, s.end - 1),
-                v.methods.len(),
-                8 * usize::from(!v.parameters.is_empty()),
-            ),
+            Item::Impl(v) => {
+                assert!(v.associated_types.is_empty(), "Native associated type definitions are not implemented");
+                (
+                    if v.trait_name.is_some() { 72 } else { 68 },
+                    (v.target.span.start, v.target.span.end),
+                    (delim(v.target.span.end, "{").end, s.end - 1),
+                    v.methods.len(),
+                    8 * usize::from(!v.parameters.is_empty()),
+                )
+            }
+            Item::Trait(v) => {
+                assert!(v.associated_types.is_empty(), "Native associated type declarations are not implemented");
+                (
+                    71,
+                    (v.name.span.start, v.name.span.end),
+                    (delim(v.name.span.end, "{").end, s.end - 1),
+                    v.methods.len(),
+                    usize::from(v.public),
+                )
+            }
             Item::Use(d) => {
                 let first = d.path.first().unwrap().span;
                 let last = d.path.last().unwrap().span;
@@ -277,6 +290,31 @@ fn function_hash(
         block(&f.body),
     )
 }
+// Native trait_method wraps a semicolon-terminated header node (63)
+// in its own non-callable node (73). The prefix is zero, not the
+// ordinary item attribute-group fingerprint.
+fn trait_method_hash(method: &natk_core::Spanned<natk_core::TraitMethod<'_>>) -> u64 {
+    use syntax_oracle::{make, ty};
+    let m = &method.value;
+    let params = m.parameters.iter().fold(0u64, |h, p| {
+        let value = if let Some(mode) = p.value.receiver {
+            let mode = if mode == natk_core::ReceiverMode::MutableValue { 2 } else { 1 };
+            make(70, p.span, 0, mode, module_span(p.value.name.span), 0)
+        } else {
+            ty(&p.value.ty)
+        };
+        roll(h, roll(module_span(p.value.name.span), value))
+    });
+    let flags = 16 * u64::from(m.parameters.first().is_some_and(|p| p.value.receiver.is_some()))
+        + 32 * u64::from(m.parameters.first().is_some_and(|p|
+            p.value.receiver == Some(natk_core::ReceiverMode::MutableValue)));
+    let result = m.result.as_ref().map(ty).unwrap_or(0);
+    let header = roll(roll(roll(0, module_span(m.name.span)), params), result);
+    let count = m.parameters.len() as u64;
+    let host = make(63, method.span, count, flags, header, 0);
+    make(73, method.span, count, flags, host, 0)
+}
+
 fn structural_oracle(source: &str) -> u64 {
     use syntax_oracle::{attrs, make, stmt, ty};
     let mut hash = 0u64;
@@ -348,7 +386,13 @@ fn structural_oracle(source: &str) -> u64 {
                 )
             }
             Item::Function(f) => function_hash(&f, p, at, &tokens),
+            Item::Trait(v) => {
+                assert!(v.associated_types.is_empty(), "Native associated type declarations are not implemented");
+                let digest = v.methods.iter().fold(0u64, |h,m| roll(h,trait_method_hash(m)));
+                make(71, p, v.methods.len() as u64, u64::from(v.public), module_span(v.name.span), digest)
+            }
             Item::Impl(v) => {
+                assert!(v.associated_types.is_empty(), "Native associated type definitions are not implemented");
                 let mut method_at = tokens
                     .iter()
                     .find(|t| {
@@ -429,7 +473,15 @@ fn structural_oracle(source: &str) -> u64 {
                     };
                     head = roll(roll(head, params_hash), ty(&target));
                 }
-                make(68, p, v.methods.len() as u64, flags, head, digest)
+                let kind = if let Some(trait_name) = &v.trait_name {
+                    assert!(v.parameters.is_empty() && v.arguments.is_empty(),
+                        "Native trait implementations currently require concrete nominal targets");
+                    head = roll(module_span(trait_name.span), head);
+                    72
+                } else {
+                    68
+                };
+                make(kind, p, v.methods.len() as u64, flags, head, digest)
             }
             Item::Host(f) => {
                 let params = f.parameters.iter().fold(0u64, |h, a| {
@@ -546,6 +598,31 @@ fn module_items_match_stage0_kind_exact_ranges_and_counts() {
         metadata_oracle("use a::b; use a::c as q;")
     );
 }
+#[test]
+fn native_concrete_trait_declaration_and_impl_match_stage0_oracles() {
+    let source = r#"
+    trait Error {}
+    pub trait Value {
+        fn value(x:Self)->u64;
+        fn enabled(self)->bool;
+        fn increment(mut self)->Self;
+        fn sink(x:Self,flag:bool,);
+    }
+    #[copy]struct Counter{count:u64}
+    impl Value for Counter {
+        fn value(x:Self)->u64{return x.count;}
+        fn enabled(self)->bool{return self.count>0;}
+        fn increment(mut self)->Self{self.count=self.count+1;return self;}
+        fn sink(x:Self,flag:bool,){return;}
+    }
+    impl Error for Counter{}
+    "#;
+    let meta = artifact(META);
+    let structural = artifact(include_str!("../../examples/codes/bootstrap-module-file.nk"));
+    assert_eq!(run(&meta, source), metadata_oracle(source));
+    assert_eq!(run(&structural, source), structural_oracle(source));
+}
+
 #[test]
 fn module_parser_accepts_actual_bootstrap_files_and_rejects_malformed() {
     let art = artifact(include_str!(

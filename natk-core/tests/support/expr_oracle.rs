@@ -40,6 +40,7 @@ fn type_hash(t: &natk_core::Spanned<natk_core::Type<'_>>) -> u64 {
     use natk_core::Type;
     let (k, count, aux, left) = match &t.value {
         Type::Named(_) => (20, 0, 0, 0),
+        Type::Projection { .. } => panic!("associated projection not yet in Native expression oracle"),
         Type::Frozen(inner) => (21, 1, 0, type_hash(inner)),
         Type::Reference { mutable, inner } => (22, 1, u64::from(*mutable), type_hash(inner)),
         Type::RegionId { .. } | Type::RegionApplied { .. } => {

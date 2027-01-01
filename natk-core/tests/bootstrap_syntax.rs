@@ -48,6 +48,12 @@ fn natk_statement_and_type_parser_matches_stage0_block_ast() {
         "{let e=Ends::NonEmpty{tail:7,head:35};match e{Ends::NonEmpty{head:_,tail}=>{return tail;},Ends::Empty=>{return 0;},}}",
         "{let s=Pair{a:1,b:2}; s.a = s.b + 2; {foo();} s.a}",
         "{let (x,flag):(u64,bool)=(42,true);if flag{return x;}return 0;}",
+        r#"{panic "Index {index}";}"#,
+        r#"{if flag{panic "x";}return 1;}"#,
+        r#"{panic "状態 {{ {状態} }} {状態}";}"#,
+        r#"{panic "\u{7b}\n";}"#,
+        r#"{panic ("not a template");}"#,
+        "{panic e;}",
         "{}",
     ] {
         let parsed = parse(src).unwrap();
@@ -71,6 +77,14 @@ fn malformed_statements_fail_natk_parser() {
         "{#[foo(,)] return;}",
         "{match x {A::B => return;}}",
         "{return x}",
+        r#"{panic "unmatched {";}"#,
+        r#"{panic "{ x}";}"#,
+        r#"{panic "{panic}";}"#,
+        r#"{panic "\u{D800}";}"#,
+        r#"{panic "\q";}"#,
+        "{panic();}",
+        "{panic;}",
+        r#"{panic "x"}"#,
     ] {
         assert_eq!(
             execute_with_input(&art, 10_000_000, src.as_bytes().to_vec()).unwrap(),

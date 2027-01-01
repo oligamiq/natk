@@ -56,6 +56,7 @@ fn keyword(s:&Input,start:u64,end:u64)->bool {
         same(&s,start,end,"let") || same(&s,start,end,"mut") ||
         same(&s,start,end,"while") || same(&s,start,end,"if") ||
         same(&s,start,end,"else") || same(&s,start,end,"return") ||
+        same(&s,start,end,"panic") ||
         same(&s,start,end,"break") || same(&s,start,end,"continue") ||
         same(&s,start,end,"true") || same(&s,start,end,"false") ||
         same(&s,start,end,"frozen");
@@ -204,4 +205,79 @@ pub fn digest(s:&Input)->u64 {
         at=code&268435455;
     }
     return hash;
+}
+
+
+// A panic template is compile-time source metadata, not a str16 value.
+// Return the exact original token on success; errors retain raw byte spans.
+fn panic_identifier(s:&Input,a:u64,z:u64)->bool{
+    if a>=z{return false;}
+    let first:Decoded=decode(&s,a,z);
+    if first.width==0||!xid_start(first.scalar){return false;}
+    let mut pos:u64=a+first.width;
+    while pos<z{
+        let c:Decoded=decode(&s,pos,z);
+        if c.width==0||!xid_continue(c.scalar){return false;}
+        pos=pos+c.width;
+    }
+    return pos==z&&!keyword(&s,a,z);
+}
+fn panic_hex(b:u64)->u64{
+    if b>=48&&b<=57{return b-48;}
+    if b>=65&&b<=70{return b-65+10;}
+    if b>=97&&b<=102{return b-97+10;}
+    return 16;
+}
+pub fn panic_template(s:&Input,a:u64,z:u64)->Token{
+    let len:u64=length(&s);
+    if a>z||z>len||z-a<2{return Token::Error(span(a,z));}
+    match next(&s,a){
+        Token::String(q)=>{if q.start!=a||q.end!=z{return Token::Error(span(a,z));}},
+        Token::End(q)=>{return Token::Error(q);},
+        Token::Identifier(q)=>{return Token::Error(q);},
+        Token::Keyword(q)=>{return Token::Error(q);},
+        Token::Number(q)=>{return Token::Error(q);},
+        Token::Symbol(q)=>{return Token::Error(q);},
+        Token::Error(q)=>{return Token::Error(q);},
+    }
+    let end:u64=z-1;let mut pos:u64=a+1;
+    while pos<end{
+        let b:u64=byte(&s,pos);
+        if b==92{
+            let start:u64=pos;pos=pos+1;
+            let c:Decoded=decode(&s,pos,end);
+            if c.width==0{return Token::Error(span(start,pos));}
+            pos=pos+c.width;
+            let scalar:u64=c.scalar;
+            if scalar==110||scalar==114||scalar==116||scalar==48||scalar==92||scalar==34{continue;}
+            if scalar!=117{return Token::Error(span(start,pos));}
+            if pos==end||byte(&s,pos)!=123{return Token::Error(span(start,pos));}
+            let first:u64=pos+1;let mut close:u64=first;
+            while close<end&&byte(&s,close)!=125{close=close+1;}
+            if close==end{return Token::Error(span(start,end));}
+            if close==first||close-first>6{return Token::Error(span(start,close+1));}
+            let mut at:u64=first;let mut number:u64=0;
+            while at<close{
+                let d:u64=panic_hex(byte(&s,at));
+                if d>=16{return Token::Error(span(start,close+1));}
+                number=number*16+d;at=at+1;
+            }
+            if number>1114111||(number>=55296&&number<=57343){return Token::Error(span(start,close+1));}
+            pos=close+1;continue;
+        }
+        if pos+1<end&&(b==123||b==125)&&byte(&s,pos+1)==b{pos=pos+2;continue;}
+        if b==123{
+            let mut close:u64=pos+1;
+            while close<end&&byte(&s,close)!=125{close=close+1;}
+            if close==end{return Token::Error(span(pos,end));}
+            if close==pos+1{return Token::Error(span(pos,close+1));}
+            if !panic_identifier(&s,pos+1,close){return Token::Error(span(pos+1,close));}
+            pos=close+1;continue;
+        }
+        if b==125{return Token::Error(span(pos,pos+1));}
+        let plain:Decoded=decode(&s,pos,end);
+        if plain.width==0{return Token::Error(span(pos,pos+1));}
+        pos=pos+plain.width;
+    }
+    return Token::String(span(a,z));
 }

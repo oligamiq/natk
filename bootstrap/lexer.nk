@@ -40,6 +40,7 @@ fn keyword(s:str16,start:u64,end:u64)->bool {
         same(s,start,end,"let") || same(s,start,end,"mut") ||
         same(s,start,end,"while") || same(s,start,end,"if") ||
         same(s,start,end,"else") || same(s,start,end,"return") ||
+        same(s,start,end,"panic") ||
         same(s,start,end,"break") || same(s,start,end,"continue") ||
         same(s,start,end,"true") || same(s,start,end,"false") ||
         same(s,start,end,"frozen");

@@ -219,3 +219,34 @@ string token before mini-grammar checking. Interior unescaped quotes and
 newlines reject even with matching delimiters and source span length.
 The focused P1 integration suite verifies this added case alongside the
 existing capture/terminal/ownership and no-artifact regressions.
+
+### Native N1 incremental evidence
+
+- [x] Actual corrected frozen predecessor RED: static statement rejected
+  generic syntax112 at the string, rather than parsed statement gate.
+- [x] Both Native lexers reserve panic; distinct kind49 parser and raw
+  UTF-8/lexical/escape/brace validation, checked exact syntax spans.
+- [x] Linked and unused bodies gated before region/signature specialization,
+  prepared artifact routes refuse independently, private admission
+  unchanged. Internal gate910 is nonzero, no artifact/proof publication;
+  no source-only status or runtime payload.
+- [x] Actual Native N1 three-generation fixed point 838355 bytes SHA
+  99742d887ec80bf77f4b92c5a44e5cc88faf2c9931c1b17794c1a55513e6128a,
+  source bundle SHA 2f179d76f71554ed117a7013dda2948354feb8a703764712a21b4bd73db5fcfb.
+  Actual native syntax/admission fixture GREEN across the bounded profiles,
+  invalid raw syntax and byte-identical ordinary controls.
+- [x] Final integrated Rust Stage0 syntax/hash/lexer tests and exact
+  independent Stage0 rebuild on the T3b associated-type frontend candidate.
+  The current Rust Stage0 raw SHA256 1dc4475d55c601629b15084cb9d0f12d349ef709a5dbee2d0f313aa1b56d75af
+  is byte-identical to the actually executed prior Stage0 seed that produced
+  the N1 three-generation Native fixed point. Rust parity tests total 15:
+  finite lexer2, Input lexer3, syntax2, expression parser4 and module parser4.
+  Exact integrated tests uncovered two older exhaustive test-oracle omissions:
+  associated projection remains explicitly unsupported by the Native expression
+  oracle; concrete Trait/trait impl receive actual Native metadata and structural
+  fingerprints, verified against real supported method/receiver/marker grammar.
+  No compiler semantics or verifier limits changed for these test-only fixes.
+- [ ] Exact reviewed overlay pin and restricted actual variant verification.
+- [ ] N2 distinct source-only semantic coverage (actual typed lexical
+  captures, enum/Copy and terminal/ownership proof; no artifact). Until
+  then Native N1 is **syntax plus refusal**, not source-check parity.

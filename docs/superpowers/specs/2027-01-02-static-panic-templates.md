@@ -200,3 +200,53 @@ lexical identifier, including repeated and UTF-8 names, and the existing
 conservative rename edits those exact spans; formatting preserves the raw
 literal and source AST shape. Native syntax/semantic parity, syntax
 highlighting and actual runnable panic remain separate follow-on work.
+
+## Native N1: syntax and artifact admission (not source-check coverage)
+
+The Native finite and file-sized lexers reserve the keyword. The file-backed
+parser recognizes distinct statement kind49, hashes the exact operand with
+aux=1 for a direct string literal or aux=2 for other nonempty operands.
+It uses the actual UTF-8 decoder, XID and reserved-word contract for the raw
+template mini-grammar and rejects exact malformed byte spans. This is not
+the runtime str16 literal path or an ordinary function call. The existing
+terminal-return optimization tree remains Return-only.
+
+After full module parsing/resolution and before region checking, layout or
+generic specialization, the artifact path scans the exact module source
+units as lexical tokens. It catches actual panic statements in linked and
+unused bodies, never literal text, comments or identifier prefixes. The
+private typed-contract authorization remains unchanged; unauthorized requests
+still fail their original admission gate, even if they contain panic. The
+prepared artifact routes independently refuse panic before output/proof
+publication. Internal packed status910 means panic lowering unavailable,
+with the exact full statement span and no Wasm output; malformed syntax
+retains status112 and exact source span. This numerical implementation
+detail is not a language ABI or source-check success. No Native
+`PanicTemplateOnly` coverage or capture type/owner proof is claimed here:
+that requires the distinct N2 source-only body check.
+
+Actual Native N1 stage1/2/3 fixed point: 838355 bytes, SHA256
+99742d887ec80bf77f4b92c5a44e5cc88faf2c9931c1b17794c1a55513e6128a,
+source bundle SHA256 2f179d76f71554ed117a7013dda2948354feb8a703764712a21b4bd73db5fcfb.
+The corrected preceding Native compiler rejected the valid example only
+as a generic syntax failure and accepted the old name `panic`; actual N1
+accepts the syntax but refuses artifact publication with the new distinct
+gate. Actual tests cover all thirteen public root/profile markers, six
+explicit private-contract configurations and unauthorized private controls,
+linked/dead generic/associated statements, long/UTF-8/repeated captures,
+literal braces, escapes, nonempty other operands, 15 malformed cases (including linked source),
+and three byte-identical ordinary programs executing 42.
+
+The independently verified previous Rust Stage0 compiler builds the N1
+source within the unchanged 16-result bound; its actual Native stage1
+matches the fixed point above. Reviewed compiler composition changes only
+the exact `bundle_codegen` source pin; all 23 adapter-import identities and
+target-specific code are unchanged. Actual restricted Native browser
+748133 bytes (SHA256 4c77e91bf3433da29872d5c427e646c860c31008cee0ea5c119ac5f4939691cc)
+and P3-only 790905 bytes (SHA256 703e0ef2dea5833154ec5dd9e7673a2571428da435dbf0b41a36e8e547a7bbb0)
+pass target/safety/Web stack/callback acceptance and the same 180 panic
+syntax/admission/ordinary-parity tests. Final integrated Rust Stage0
+builds byte-identical to the actually executed preceding strict Stage0 seed
+(SHA256 1dc4475d55c601629b15084cb9d0f12d349ef709a5dbee2d0f313aa1b56d75af);
+all 15 affected Rust parser/lexer/module tests pass. Immutable revision
+composition is checked separately after the scoped candidate commit.

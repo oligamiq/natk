@@ -6,6 +6,7 @@ use bootstrap::lexer::Token;
 use bootstrap::lexer::Span;
 use bootstrap::lexer::span;
 use bootstrap::lexer_input::next;
+use bootstrap::lexer_input::panic_template;
 use bootstrap::parser::ExprNode;
 use bootstrap::parser::Parse;
 use bootstrap::parser::expression;
@@ -252,6 +253,30 @@ fn return_stmt(s:&Input,start:Span,limit:u64)->Parsed{
         Parse::Err(e)=>{return Parsed::Err(e);},
     }
 }
+// Distinct source statement; this is not a Return or expression call.
+fn panic_stmt(s:&Input,start:Span,limit:u64)->Parsed{
+    match expression(&s,start.end,1,limit){
+        Parse::Ok(value)=>{
+            if value.kind==25&&value.arity==0{return Parsed::Err(span(value.start,value.end));}
+            let semi:Token=next(&s,value.end);let end:Span=token_span(semi);
+            if symbol(&s,semi)!=59||end.end>limit{return Parsed::Err(end);}
+            let mut kind:u64=2;
+            if value.kind==2{
+                match panic_template(&s,value.start,value.end){
+                    Token::String(q)=>{kind=1;},
+                    Token::Error(e)=>{return Parsed::Err(e);},
+                    Token::End(e)=>{return Parsed::Err(e);},
+                    Token::Identifier(e)=>{return Parsed::Err(e);},
+                    Token::Keyword(e)=>{return Parsed::Err(e);},
+                    Token::Number(e)=>{return Parsed::Err(e);},
+                    Token::Symbol(e)=>{return Parsed::Err(e);},
+                }
+            }
+            return Parsed::Ok(make(49,start.start,end.end,0,0,value.start,value.end,0,kind,value.hash,0));
+        },
+        Parse::Err(e)=>{return Parsed::Err(e);},
+    }
+}
 fn if_stmt(s:&Input,start:Span,limit:u64)->Parsed{
     let mut cond:ExprNode=empty_expr();
     match expression(&s,start.end,1,limit){
@@ -396,6 +421,7 @@ fn stmt_core(s:&Input,at:u64,limit:u64,allow_tail:bool)->Parsed{
     if p.start>=limit||p.end>limit{return Parsed::Err(p);}
     if keyword(&s,t,"let"){return let_stmt(&s,p,limit);}
     if keyword(&s,t,"return"){return return_stmt(&s,p,limit);}
+    if keyword(&s,t,"panic"){return panic_stmt(&s,p,limit);}
     if keyword(&s,t,"if"){return if_stmt(&s,p,limit);}
     if keyword(&s,t,"while"){return while_stmt(&s,p,limit);}
     if keyword(&s,t,"match"){return match_stmt(&s,p,limit);}

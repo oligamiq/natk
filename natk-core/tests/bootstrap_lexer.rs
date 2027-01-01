@@ -29,6 +29,7 @@ fn natk_written_lexer_matches_stage0_ascii_token_and_span_subset() {
         "fn f()->u64",
         "struct S{x:u64}",
         "T @ id<'a>",
+        "panic panic_x",
     ] {
         let tokens = lex(source).unwrap();
         let mut at = 0;
