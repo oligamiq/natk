@@ -32,6 +32,8 @@ fn lexer<'src>()
         "enum" => Token::Keyword("enum"),
         "struct" => Token::Keyword("struct"),
         "impl" => Token::Keyword("impl"),
+        "trait" => Token::Keyword("trait"),
+        "for" => Token::Keyword("for"),
         "match" => Token::Keyword("match"),
         "async" => Token::Keyword("async"),
         "await" => Token::Keyword("await"),

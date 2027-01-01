@@ -12,6 +12,7 @@ pub mod semantic_lowering;
 pub use modules::{STANDARD_MODULES, SourceModule, linked_ast_dump};
 mod parser;
 mod specialization;
+mod trait_contracts;
 
 pub use ast::*;
 pub use compiler::{

@@ -213,7 +213,17 @@ impl Visit for ImplDecl<'_> {
     fn visit(&mut self, ctx: &mut Context<'_, '_>) -> Result<()> {
         ctx.angle_list(self.keyword.span, &self.parameters)?;
         ctx.angle_list(self.target.span, &self.arguments)?;
-        visit_fields!(self.keyword,self.parameters,self.target,self.arguments,self.methods;ctx)
+        visit_fields!(self.keyword,self.trait_name,self.parameters,self.target,self.arguments,self.methods;ctx)
+    }
+}
+impl Visit for TraitDecl<'_> {
+    fn visit(&mut self, ctx: &mut Context<'_, '_>) -> Result<()> {
+        visit_fields!(self.name,self.methods;ctx)
+    }
+}
+impl Visit for TraitMethod<'_> {
+    fn visit(&mut self, ctx: &mut Context<'_, '_>) -> Result<()> {
+        visit_fields!(self.name,self.parameters,self.result;ctx)
     }
 }
 impl Visit for Item<'_> {
@@ -221,6 +231,7 @@ impl Visit for Item<'_> {
         match self {
             Item::Function(v) => v.visit(ctx),
             Item::Impl(v) => v.visit(ctx),
+            Item::Trait(v) => v.visit(ctx),
             Item::Use(v) => v.visit(ctx),
             Item::Resource(v) => v.visit(ctx),
             Item::Host(v) => v.visit(ctx),

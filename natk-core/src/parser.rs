@@ -560,6 +560,21 @@ where
             span:e.span(),
         });
     let method_parameter = function_parameter.or(receiver_parameter);
+    let trait_method = kw("fn").ignore_then(ident.clone())
+        .then(method_parameter.clone().separated_by(sym(",")).allow_trailing().collect()
+            .delimited_by(sym("("), sym(")")))
+        .then(sym("->").ignore_then(signature_ty.clone()).or_not())
+        .then_ignore(sym(";"))
+        .map_with(|((name, parameters), result), e| Spanned {
+            value: TraitMethod { name, parameters, result }, span: e.span(),
+        });
+    let trait_decl = kw("pub").or_not().then_ignore(kw("trait"))
+        .then(ident.clone())
+        .then(trait_method.repeated().collect().delimited_by(sym("{"), sym("}")))
+        .map_with(|((public, name), methods), e| Spanned {
+            value: Item::Trait(TraitDecl { public: public.is_some(), name, methods }),
+            span: e.span(),
+        });
     let function = attr
         .repeated()
         .collect()
@@ -623,6 +638,7 @@ where
             span: e.span(),
         })
         .then(impl_parameters)
+        .then(ident.clone().then_ignore(kw("for")).or_not())
         .then(ident)
         .then(
             type_arguments
@@ -638,7 +654,7 @@ where
                 .delimited_by(sym("{"), sym("}")),
         )
         .try_map(
-            |((((keyword, parameters), target), arguments), methods), span| {
+            |(((((keyword, parameters), trait_name), target), arguments), methods), span| {
                 if parameters.is_empty() != arguments.is_empty() {
                     return Err(Rich::custom(
                         target.span,
@@ -658,6 +674,7 @@ where
                 Ok(Spanned {
                     value: Item::Impl(ImplDecl {
                         keyword,
+                        trait_name,
                         parameters,
                         target,
                         arguments,
@@ -853,6 +870,7 @@ where
             })
         })
         .or(impl_decl)
+        .or(trait_decl)
         .or(enum_decl)
         .or(struct_decl)
         .or(resource)

@@ -298,7 +298,7 @@ impl<'a> Index<'a> {
         }
         for item in &module.items {
             match &item.value {
-                Item::Impl(block) => {
+                Item::Impl(block) if block.trait_name.is_none() => {
                     let parent = this.globals.get(block.target.value).copied();
                     for method in &block.methods {
                         let f = &method.value;
@@ -378,7 +378,7 @@ impl<'a> Index<'a> {
         this.parent = None;
         for item in &module.items {
             match &item.value {
-                Item::Impl(block) => {
+                Item::Impl(block) if block.trait_name.is_none() => {
                     let parent = this.global_ref(block.target.value, block.target.span);
                     this.associated_owner = parent;
                     this.parent = parent;

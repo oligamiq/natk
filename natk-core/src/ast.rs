@@ -17,6 +17,7 @@ pub struct Module<'src> {
 pub enum Item<'src> {
     Function(Function<'src>),
     Impl(ImplDecl<'src>),
+    Trait(TraitDecl<'src>),
     Use(ImportDecl<'src>),
     Resource(ResourceDecl<'src>),
     Host(HostDecl<'src>),
@@ -28,6 +29,7 @@ pub enum Item<'src> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImplDecl<'src> {
     pub keyword: Spanned<&'src str>,
+    pub trait_name: Option<Spanned<&'src str>>,
     pub parameters: Vec<Spanned<ImplParameter<'src>>>,
     pub target: Spanned<&'src str>,
     pub arguments: Vec<Spanned<Type<'src>>>,
@@ -38,6 +40,18 @@ pub struct ImplParameter<'src> {
     pub name: Spanned<&'src str>,
     /// A declared bound must be resolved and verified; it is not erased.
     pub bound: Option<Spanned<&'src str>>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraitDecl<'src> {
+    pub public: bool,
+    pub name: Spanned<&'src str>,
+    pub methods: Vec<Spanned<TraitMethod<'src>>>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraitMethod<'src> {
+    pub name: Spanned<&'src str>,
+    pub parameters: Vec<Spanned<Parameter<'src>>>,
+    pub result: Option<Spanned<Type<'src>>>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResourceDecl<'src> {

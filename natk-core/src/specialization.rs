@@ -38,6 +38,8 @@ pub(crate) struct AssociatedDecl<'a> {
     pub owner_count: usize,
     pub method_count: usize,
     pub receiver: bool,
+    pub contract: Option<&'a str>,
+    pub visible_modules: &'a [usize],
 }
 
 struct Context<'a> {
@@ -139,9 +141,30 @@ impl<'a> Context<'a> {
         let (owner, args) = self.receiver_parts(receiver);
         self.associated
             .iter()
-            .find(|m| m.owner == owner && m.member == member)
+            .find(|m| m.owner == owner && m.member == member && m.contract.is_none())
             .copied()
             .map(|m| (m, args))
+    }
+    fn selected_member(&self, receiver: &'a str, member: &str, span: Span, concrete: bool)
+        -> ResultT<Option<(AssociatedDecl<'a>, Vec<&'a str>)>> {
+        if !concrete {return Ok(self.associated_member(receiver,member));}
+        let (owner,args)=self.receiver_parts(receiver);
+        let mut eligible = self.associated.iter().filter(|m| {
+            m.owner == owner && m.member == member &&
+                if m.contract.is_some() {
+                    m.visible_modules.contains(&self.active_module)
+                } else {
+                    m.public || m.module == self.active_module
+                }
+        });
+        let result = eligible.next().copied();
+        if eligible.next().is_some() {
+            return Err(error(span, "ambiguous associated member"));
+        }
+        // Retain the old targeted private-inherent-member diagnostic if
+        // no visible candidate exists. An inaccessible member is not a
+        // contender against a visible trait implementation.
+        Ok(result.map(|m| (m, args)).or_else(|| self.associated_member(receiver, member)))
     }
     fn associate_instance(
         &mut self,
@@ -522,14 +545,14 @@ impl<'a> Context<'a> {
                             Expr::Path { namespace, name } => {
                                 let receiver = self.receiver_name(namespace, env, original.span)?;
                                 let Some((member, owner_args)) =
-                                    self.associated_member(receiver, name.value)
+                                    self.selected_member(receiver, name.value, name.span, !env.iter().any(|(p,_)|*p==*namespace))?
                                 else {
                                     return Err(error(
                                         callee.span,
                                         "associated generic call requires a selected implementation",
                                     ));
                                 };
-                                if !member.public && member.module != self.active_module {
+                                if member.contract.is_none() && !member.public && member.module != self.active_module {
                                     return Err(error(
                                         name.span,
                                         "cannot call private associated member",
@@ -561,7 +584,7 @@ impl<'a> Context<'a> {
                             env.iter().any(|(parameter, _)| *parameter == *namespace);
                         let owner = self.receiver_name(namespace, env, callee.span)?;
                         if let Some((member, owner_args)) =
-                            self.associated_member(owner, name.value)
+                            self.selected_member(owner, name.value, name.span, !receiver_parameter)?
                         {
                             if lexical_receiver && !member.receiver {
                                 return Err(error(
@@ -586,7 +609,7 @@ impl<'a> Context<'a> {
                                 }
                                 *namespace = self.self_name(namespace, callee.span)?;
                             } else {
-                                if !member.public && member.module != self.active_module {
+                                if member.contract.is_none() && !member.public && member.module != self.active_module {
                                     return Err(error(
                                         name.span,
                                         "cannot call private associated member",

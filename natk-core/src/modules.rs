@@ -154,6 +154,7 @@ fn error(span: Span, message: impl Into<String>) -> Vec<Diagnostic> {
 enum Kind {
     Function,
     Type,
+    Trait,
 }
 struct Decl<'src> {
     name: &'src str,
@@ -271,7 +272,7 @@ fn with_linked_root_mode<'src, R>(
     if !root
         .items
         .iter()
-        .any(|i| matches!(i.value, Item::Use(_) | Item::Impl(_)))
+        .any(|i| matches!(i.value, Item::Use(_) | Item::Impl(_) | Item::Trait(_)))
     {
         if let Some(coverage)=region_only {
             if crate::region_signatures::check(&root,registry)?.is_some() {return Ok(coverage);}
@@ -329,6 +330,7 @@ fn with_linked_root_mode<'src, R>(
                 Item::Struct(s) => (s.name.value, s.public, Kind::Type),
                 Item::Resource(r) => (r.name.value, r.public, Kind::Type),
                 Item::Host(h) => (h.name.value, h.public, Kind::Function),
+                Item::Trait(t) => (t.name.value, t.public, Kind::Trait),
                 Item::Statement(_) if idx != 0 => {
                     return Err(error(
                         item.span,
@@ -383,8 +385,23 @@ fn with_linked_root_mode<'src, R>(
     }
     // Associated members belong to their actual owner declaration and original
     // module. Do not introduce them into the ordinary free-function bindings.
+    let type_identity = |module: usize, name: &str| -> Option<(usize,usize)> {
+        let id=*bindings[module].get(name)?;
+        let d=&declarations[id];
+        (d.kind==Kind::Type).then_some((id,d.arity))
+    };
+    let mut traits = HashMap::new();
+    for &idx in &queue {
+        for item in &units[idx].as_ref().unwrap().items {
+            if let Item::Trait(t) = &item.value {
+                crate::trait_contracts::validate_decl(t,&|name|type_identity(idx,name))?;
+                traits.insert(own[idx][t.name.value], (idx,t.clone()));
+            }
+        }
+    }
     let mut associated = Vec::new();
     let mut member_keys = HashSet::new();
+    let mut impl_keys = HashSet::new();
     for &idx in &queue {
         for item in &units[idx].as_ref().unwrap().items {
             let Item::Impl(block) = &item.value else {
@@ -407,6 +424,23 @@ fn with_linked_root_mode<'src, R>(
                     "impl owner requires exact nominal declaration arity",
                 ));
             }
+            let contract = if let Some(name) = &block.trait_name {
+                if !block.parameters.is_empty() || !block.arguments.is_empty() {
+                    return Err(error(name.span,"generic trait implementation not established"));
+                }
+                let Some(&id)=bindings[idx].get(name.value) else {
+                    return Err(error(name.span,"unknown trait declaration"));
+                };
+                let Some((decl_module,t))=traits.get(&id) else {
+                    return Err(error(name.span,"impl requires a trait declaration"));
+                };
+                if !impl_keys.insert((id,owner)) {
+                    return Err(error(name.span,"duplicate trait implementation"));
+                }
+                crate::trait_contracts::validate_impl(t,&block.methods,owner,item.span,
+                    &|n|type_identity(*decl_module,n),&|n|type_identity(idx,n))?;
+                Some(id)
+            } else {None};
             let mut impl_binders = HashSet::new();
             for (parameter, argument) in block.parameters.iter().zip(&block.arguments) {
                 let p = &parameter.value;
@@ -491,25 +525,29 @@ fn with_linked_root_mode<'src, R>(
                         ));
                     }
                 }
-                if !member_keys.insert((owner, f.name.value)) {
+                if !member_keys.insert((owner, contract, f.name.value)) {
                     return Err(error(f.name.span, "duplicate associated member"));
                 }
-                let name = format!(
-                    "$assoc:{}::{}",
-                    declarations[owner].canonical(),
-                    f.name.value
-                );
+                let name = if let Some(id)=contract {
+                    format!("$trait:{id}:{owner}:{}",f.name.value)
+                } else {
+                    format!("$assoc:{}::{}", declarations[owner].canonical(), f.name.value)
+                };
+                let visible_modules:Vec<_>=contract.map(|id| bindings.iter().enumerate()
+                    .filter_map(|(m,b)|b.values().any(|v|*v==id).then_some(m)).collect()).unwrap_or_default();
                 associated.push((
                     idx,
                     owner,
                     f.name.value,
-                    f.public,
+                    contract.map(|id| declarations[id].public).unwrap_or(f.public),
                     name,
                     block.parameters.len(),
                     f.type_parameters.len(),
                     f.parameters
                         .first()
                         .is_some_and(|p| p.value.receiver.is_some()),
+                    contract,
+                    visible_modules,
                 ));
             }
         }
@@ -517,7 +555,7 @@ fn with_linked_root_mode<'src, R>(
     let associated_registry: Vec<_> = associated
         .iter()
         .map(
-            |(idx, owner, member, public, name, owner_count, method_count, receiver)| {
+            |(idx, owner, member, public, name, owner_count, method_count, receiver, contract, visible_modules)| {
                 crate::specialization::AssociatedDecl {
                     owner: declarations[*owner].canonical(),
                     member,
@@ -527,6 +565,8 @@ fn with_linked_root_mode<'src, R>(
                     owner_count: *owner_count,
                     method_count: *method_count,
                     receiver: *receiver,
+                    contract: contract.map(|id|declarations[id].canonical()),
+                    visible_modules,
                 }
             },
         )
@@ -558,7 +598,7 @@ fn with_linked_root_mode<'src, R>(
                 _ => HashSet::new(),
             };
             match &mut item.value {
-                Item::Use(_) => continue,
+                Item::Use(_) | Item::Trait(_) => continue,
                 Item::Resource(r) => {
                     r.name.value = resolver.lookup(r.name.value, Kind::Type).unwrap()
                 }
@@ -709,13 +749,14 @@ fn with_linked_root_mode<'src, R>(
                     for method in &mut block.methods {
                         let f = &mut method.value;
                         f.source_module = Some(idx);
-                        let (_, _, _, _, name, _, _, _) = associated
+                        let contract = block.trait_name.as_ref().map(|t|bindings[idx][t.value]);
+                        let (_, _, _, _, name, _, _, _, _, _) = associated
                             .iter()
-                            .find(|(m, t, n, _, _, _, _, _)| {
-                                *m == idx && *t == owner && *n == f.name.value
+                            .find(|(m, t, n, _, _, _, _, _, c, _)| {
+                                *m == idx && *t == owner && *n == f.name.value && *c == contract
                             })
                             .expect("validated associated declaration");
-                        f.associated_member = Some((f.name.value, f.type_parameters.len()));
+                        f.associated_member = if contract.is_none() {Some((f.name.value, f.type_parameters.len()))} else {None};
                         f.name.value = name.as_str();
                         // Internal method template contains owner binders first,
                         // then explicit method binders. Source arity is retained
