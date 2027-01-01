@@ -11,3 +11,5 @@ build-dir = "../target/tutorial-book"
 default-theme = "light"
 preferred-dark-theme = "navy"
 git-repository-url = "https://github.com/oligamiq/natk"
+additional-js = ["theme/natk-highlight.js"]
+additional-css = ["theme/natk-highlight.css"]

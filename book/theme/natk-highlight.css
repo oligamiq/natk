@@ -1,0 +1,31 @@
+/* Highlight.js themes bundled with mdBook style the standard token classes.
+ * Operators are an additional Natk-specific class. Use readable colors on
+ * both the light themes and the dark themes without changing other languages.
+ */
+pre code.language-nk .hljs-operator,
+pre code.language-natk .hljs-operator {
+    color: #155b87;
+}
+
+.navy pre code.language-nk .hljs-operator,
+.navy pre code.language-natk .hljs-operator,
+.coal pre code.language-nk .hljs-operator,
+.coal pre code.language-natk .hljs-operator,
+.ayu pre code.language-nk .hljs-operator,
+.ayu pre code.language-natk .hljs-operator {
+    color: #91c9f7;
+}
+
+/* mdBook's Tomorrow Night stylesheet (navy/coal) does not define these
+ * standard classes. Supply the matching palette only for Natk blocks. */
+:is(.navy, .coal) pre :is(code.language-nk, code.language-natk) .hljs-type {
+    color: #f0c674;
+}
+
+:is(.navy, .coal) pre :is(code.language-nk, code.language-natk) .hljs-meta {
+    color: #de935f;
+}
+
+:is(.navy, .coal) pre :is(code.language-nk, code.language-natk) .hljs-symbol {
+    color: #8abeb7;
+}
