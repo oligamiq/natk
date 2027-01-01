@@ -37,9 +37,8 @@ pub fn type_parse(s:&Input,at:u64,limit:u64)->Parsed{
         Parse::Err(e)=>{return Parsed::Err(e);},
     }
 }
-// Direct function signature identity type. The logical type's actual
-// source range remains separate from the optional explicit region name
-// (including its apostrophe). Other type positions retain old grammar.
+// Region-aware struct fields and function signatures only; ordinary
+// type contexts retain their original grammar and fingerprints.
 // Exact single-kind nominal region application only in source proof contexts.
 fn signature_logical_type(s:&Input,at:u64,limit:u64)->Parsed{
     let n:Token=next(&s,at);let a:Span=token_span(n);
@@ -48,11 +47,43 @@ fn signature_logical_type(s:&Input,at:u64,limit:u64)->Parsed{
     if identity(n)&&symbol(&s,angle)==60&&symbol(&s,mark)==39&&q.end<=limit{
         let name:Token=next(&s,q.end);let r:Span=token_span(name);
         let close:Token=next(&s,r.end);let c:Span=token_span(close);
-        if !identity(name)||symbol(&s,close)!=62||c.end>limit{return Parsed::Err(c);}
+        if !identity(name)||(symbol(&s,close)!=62&&symbol(&s,close)!=15934)||c.start>=limit{return Parsed::Err(c);}
         let brand:Span=Span{start:q.start,end:r.end};
-        return Parsed::Ok(make(27,a.start,c.end,a.start,a.end,brand.start,brand.end,1,1,span_hash(brand),0));
+        return Parsed::Ok(make(27,a.start,c.start+1,a.start,a.end,brand.start,brand.end,1,1,span_hash(brand),0));
     }
-    return type_parse(&s,at,limit);
+    // The existing parser handles every ordinary type, with its exact
+    // original hash. Only a region-bearing nested list needs this fallback.
+    match type_parse(&s,at,limit){
+        Parsed::Ok(v)=>{return Parsed::Ok(v);},
+        Parsed::Err(e)=>{
+            if identity(n)&&symbol(&s,angle)==60{return signature_type_list(&s,o.end,limit,23,a.start,a.start,a.end);}
+            if symbol(&s,n)==40{return signature_type_list(&s,a.end,limit,24,a.start,0,0);}
+            return Parsed::Err(e);
+        },
+    }
+}
+pub fn region_type(n:SyntaxNode)->bool{return n.kind==25||n.kind==27||((n.kind==23||n.kind==24)&&n.aux==64);}
+fn signature_type_list(s:&Input,at:u64,limit:u64,kind:u64,start:u64,ns:u64,ne:u64)->Parsed{
+    let mut p:u64=at;let mut count:u64=0;let mut digest:u64=0;let mut aux:u64=0;
+    while p<limit{
+        let tok:Token=next(&s,p);let q:Span=token_span(tok);let sym:u64=symbol(&s,tok);
+        if q.start>=limit{return Parsed::Err(q);}
+        if kind==23&&(sym==62||sym==15934){
+            if count==0{return Parsed::Err(q);}
+            return Parsed::Ok(make(kind,start,q.start+1,ns,ne,at,q.start,count,aux,digest,0));
+        }
+        if kind==24&&sym==41{return Parsed::Ok(make(kind,start,q.end,0,0,at,q.start,count,aux,digest,0));}
+        match signature_type_parse(&s,p,limit){
+            Parsed::Ok(v)=>{count=count+1;digest=rot(digest,7)^v.hash;p=v.end;if region_type(v){aux=64;}},
+            Parsed::Err(e)=>{return Parsed::Err(e);},
+        }
+        let sep:Token=next(&s,p);let z:Span=token_span(sep);let c:u64=symbol(&s,sep);
+        if z.start>=limit{return Parsed::Err(z);}
+        if kind==23&&(c==62||c==15934){return Parsed::Ok(make(kind,start,z.start+1,ns,ne,at,z.start,count,aux,digest,0));}
+        if kind==24&&c==41{return Parsed::Ok(make(kind,start,z.end,0,0,at,z.start,count,aux,digest,0));}
+        if c!=44||z.end>limit{return Parsed::Err(z);}p=z.end;
+    }
+    return Parsed::Err(span(p,p));
 }
 pub fn signature_type_parse(s:&Input,at:u64,limit:u64)->Parsed{
     match signature_logical_type(&s,at,limit){
@@ -68,8 +99,8 @@ pub fn signature_type_parse(s:&Input,at:u64,limit:u64)->Parsed{
             let region:Token=next(&s,q.end);let r:Span=token_span(region);
             if !identity(region)||r.end>limit{return Parsed::Err(r);}
             let close:Token=next(&s,r.end);let c:Span=token_span(close);
-            if symbol(&s,close)!=62||c.end>limit{return Parsed::Err(c);}
-            return Parsed::Ok(make(25,logical.start,c.end,q.start,r.end,logical.start,logical.end,1,1,logical.hash,span_hash(Span{start:q.start,end:r.end})));
+            if (symbol(&s,close)!=62&&symbol(&s,close)!=15934)||c.start>=limit{return Parsed::Err(c);}
+            return Parsed::Ok(make(25,logical.start,c.start+1,q.start,r.end,logical.start,logical.end,1,1,logical.hash,span_hash(Span{start:q.start,end:r.end})));
         },Parsed::Err(e)=>{return Parsed::Err(e);},
     }
 }

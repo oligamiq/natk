@@ -30,6 +30,7 @@ use bootstrap::syntax::Parsed;
 use bootstrap::syntax::make;
 use bootstrap::syntax::type_parse;
 use bootstrap::syntax::signature_type_parse;
+use bootstrap::syntax::region_type;
 use bootstrap::syntax::block;
 use bootstrap::syntax::statement;
 use bootstrap::syntax::attributes;
@@ -118,8 +119,8 @@ pub fn generic_parameters(s:&Input,at:u64,limit:u64)->Parsed {
     }
     return Parsed::Err(o);
 }
-// Explicit region binders belong only to ordinary function signatures.
-// The old generic list remains unchanged for aggregate/host declarations.
+// Explicit region binders belong only to ordinary function and struct declarations.
+// The old generic list remains unchanged for other aggregate/host declarations.
 // count is the number of *type* parameters, aux the number of regions.
 pub fn function_generic_parameters(s:&Input,at:u64,limit:u64)->Parsed{
     let open:Token=next(&s,at);let o:Span=token_span(open);
@@ -203,7 +204,7 @@ fn function_item(s:&Input,start:u64,at:u64,limit:u64,flags:u64,attrs:u64,host:bo
             let cp:Span=token_span(colon);
             if symbol(&s,colon)!=58||cp.end>limit{return Parsed::Err(cp);}
             match function_type(&s,cp.end,limit,host){
-                Parsed::Ok(ty)=>{if ty.kind==25||ty.kind==27{item_flags=item_flags|64;}count=count+1;params=roll(params,roll(span_hash(p),ty.hash));pos=ty.end;},
+                Parsed::Ok(ty)=>{if region_type(ty){item_flags=item_flags|64;}count=count+1;params=roll(params,roll(span_hash(p),ty.hash));pos=ty.end;},
                 Parsed::Err(e)=>{return Parsed::Err(e);},
             }
         }
@@ -219,7 +220,7 @@ fn function_item(s:&Input,start:u64,at:u64,limit:u64,flags:u64,attrs:u64,host:bo
     let mut result:u64=0;
     if symbol(&s,arrow)==15917{
         match function_type(&s,ap.end,limit,host){
-            Parsed::Ok(ty)=>{if ty.kind==25||ty.kind==27{item_flags=item_flags|64;}result=ty.hash;pos=ty.end;},
+            Parsed::Ok(ty)=>{if region_type(ty){item_flags=item_flags|64;}result=ty.hash;pos=ty.end;},
             Parsed::Err(e)=>{return Parsed::Err(e);},
         }
     }
@@ -301,7 +302,7 @@ fn aggregate(s:&Input,start:u64,at:u64,limit:u64,flags:u64,attrs:u64,structure:b
         if structure{
             if symbol(&s,marker)!=58||mp.end>limit{return Parsed::Err(mp);}
             match signature_type_parse(&s,mp.end,limit){
-                Parsed::Ok(ty)=>{if ty.kind==25||ty.kind==27{item_flags=item_flags|64;}child=roll(child,ty.hash);pos=ty.end;},
+                Parsed::Ok(ty)=>{if region_type(ty){item_flags=item_flags|64;}child=roll(child,ty.hash);pos=ty.end;},
                 Parsed::Err(e)=>{return Parsed::Err(e);},
             }
         }else if symbol(&s,marker)==40{

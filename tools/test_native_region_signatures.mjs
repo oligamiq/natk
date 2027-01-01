@@ -73,6 +73,26 @@ cases.push(
  ['linked nominal region',managerImports+"fn forward<'a>(x:A<'a>)->A<'a>{return keep(x);}",119,'keep',managerModules],
  ['distinct nominal region',managerImports+"fn forward<'a>(x:B<'a>)->A<'a>{return keep(x);}",127,'x',managerModules],
 );
+// A2: recursive field types, never flatten compound function facts.
+const nested="enum Option<T>{None,Some(T)}struct Node{value:u64}";
+const nestedList="struct Store<'a>{size:u64}struct List<'a>{nodes:Store<'a>,head:Option<Node @ id<'a>>,tail:Option<(Node @ id<'a>,Option<Store<'a>>)>}";
+cases.push(
+ ['nested fields',nested+nestedList+"fn keep<'a>(x:List<'a>)->List<'a>{return x;}",119,'Store'],
+ ['nested undeclared region',nested+"struct List<'a>{head:Option<Node @ id<'b>>}",121,"'b"],
+ ['nested elided region',nested+"struct List<'a>{head:Option<Node @ id>}",125,"Node @ id"],
+ ['nested generic wrong arity',nested+"struct List<'a>{head:Option<Node @ id<'a>,u64>}",125,"Option<Node @ id<'a>,u64>"],
+ ['nested nongeneric wrong arity',nested+"struct List<'a>{head:Node<Node @ id<'a>>}",125,"Node<Node @ id<'a>>"],
+ ['nested wrong kind',nested+"struct List<'a>{head:Option<'a>}",125,"Option<'a>"],
+ ['nested distinct tuple leaf',nested+"struct List<'a>{head:Option<(Node @ id<'a>,Node @ id<'b>)>}",121,"'b"],
+ ['nested unbound field',nested+"struct Bare{head:Option<Node @ id<'a>>}",121,"'a"],
+ ['nested compound call fact deferred',nested+"fn bad<'a>(x:Option<Node @ id<'a>>)->Option<Node @ id<'a>>{return x;}",125,"Option<Node @ id<'a>>"],
+);
+const nestedModules=[['left','pub enum Option<T>{None,Some(T)}'],['right','pub enum Option<T,U>{None,Some((T,U))}']];
+const nestedImports='use left::Option as A;use right::Option as B;struct Node{value:u64}';
+cases.push(
+ ['nested linked generic arity',nestedImports+"struct List<'a>{head:A<Node @ id<'a>>}",119,'List',nestedModules],
+ ['nested linked generic wrong arity',nestedImports+"struct List<'a>{head:B<Node @ id<'a>>}",125,"B<Node @ id<'a>>",nestedModules],
+);
 const main='fn main()->u64{return 42;}';
 function run(marker,src,modules=[]){
  const bundle=Buffer.concat([frame(marker,src+main),...modules.map(([n,s])=>frame(n,s))]);

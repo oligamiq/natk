@@ -153,7 +153,7 @@ fn metadata_oracle(source: &str) -> u64 {
                 (delim(st.name.span.end, "{").start, s.end),
                 st.fields.len(),
                 usize::from(st.public) + 8 * usize::from(!st.type_parameters.is_empty())
-                    + 64 * usize::from(!st.region_parameters.is_empty() || st.fields.iter().any(|f| matches!(f.value.ty.value, natk_core::Type::RegionApplied { .. } | natk_core::Type::RegionId { .. }))),
+                    + 64 * usize::from(!st.region_parameters.is_empty() || st.fields.iter().any(|f| syntax_oracle::region_type(&f.value.ty.value))),
             ),
             Item::Statement(_) => (66, (0, 0), (s.start, s.end), 0, 0),
         };
@@ -177,7 +177,7 @@ fn region_signature(f: &natk_core::Function<'_>) -> bool {
             .iter()
             .map(|p| &p.value.ty)
             .chain(f.result.iter())
-            .any(|t| matches!(t.value, natk_core::Type::RegionId { .. } | natk_core::Type::RegionApplied { .. }))
+            .any(|t| syntax_oracle::region_type(&t.value))
 }
 
 fn function_hash(
@@ -469,7 +469,7 @@ fn structural_oracle(source: &str) -> u64 {
                     p,
                     v.fields.len() as u64,
                     u64::from(v.public) + 8 * u64::from(!v.type_parameters.is_empty())
-                    + 64 * u64::from(!v.region_parameters.is_empty() || v.fields.iter().any(|f| matches!(f.value.ty.value,natk_core::Type::RegionId {..} | natk_core::Type::RegionApplied {..}))),
+                    + 64 * u64::from(!v.region_parameters.is_empty() || v.fields.iter().any(|f| syntax_oracle::region_type(&f.value.ty.value))),
                     roll(prefix, module_span(v.name.span)),
                     children,
                 )
@@ -617,6 +617,9 @@ fn actual_native_explicit_region_signature_syntax() {
         "fn same(x:Counter @ id)->Counter @ id{return x;}",
         "fn same<T,'a>(x:T @ id<'a>)->T @ id<'a>{return x;}",
         "struct Store<'a>{size:u64}struct Node{value:u64}struct List<'a>{nodes:Store<'a>,head:Node @ id<'a>}fn keep<'a>(x:List<'a>)->List<'a>{return x;}",
+        "enum Option<T>{None,Some(T)}struct Store<'a>{size:u64}struct List<'a>{node:Option<(u64 @ id<'a>,Option<Store<'a>>)>}",
+        "struct Bare{head:Option<u64 @ id<'a>>}",
+        "fn nested(x:Option<u64 @ id<'a>>)->Option<u64 @ id<'a>>{return x;}",
     ] {
         assert_eq!(
             run(&art, source),

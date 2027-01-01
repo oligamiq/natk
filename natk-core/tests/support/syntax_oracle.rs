@@ -14,6 +14,15 @@ pub fn make(kind: u64, p: Span, count: u64, aux: u64, l: u64, r: u64) -> u64 {
         ^ l.rotate_left(13)
         ^ r.rotate_left(31)
 }
+pub fn region_type(t: &Type<'_>) -> bool {
+    match t {
+        Type::RegionId { .. } | Type::RegionApplied { .. } => true,
+        Type::Applied { arguments, .. } | Type::Tuple(arguments) =>
+            arguments.iter().any(|t| region_type(&t.value)),
+        Type::Frozen(inner) | Type::Reference { inner, .. } => region_type(&inner.value),
+        Type::Named(_) => false,
+    }
+}
 pub fn ty(t: &Spanned<Type<'_>>) -> u64 {
     if let Type::RegionId {
         logical, region, ..
@@ -36,13 +45,13 @@ pub fn ty(t: &Spanned<Type<'_>>) -> u64 {
         Type::Applied { arguments, .. } => (
             23,
             arguments.len() as u64,
-            0,
+            64 * u64::from(region_type(&t.value)),
             arguments.iter().fold(0u64, |h, a| h.rotate_left(7) ^ ty(a)),
         ),
         Type::Tuple(items) => (
             24,
             items.len() as u64,
-            0,
+            64 * u64::from(region_type(&t.value)),
             items.iter().fold(0u64, |h, a| h.rotate_left(7) ^ ty(a)),
         ),
         Type::Frozen(x) => (21, 1, 0, ty(x)),

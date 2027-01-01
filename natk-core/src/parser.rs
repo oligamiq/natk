@@ -66,24 +66,35 @@ where
             Err(Rich::custom(name.span, "expected id region type marker"))
         }
     });
-    // First public syntax slice is direct function signature types, not
-    // a general allocation/ID expression grammar or an arbitrary cast.
-    let region_applied = ident.clone()
-        .then(region_name.clone().delimited_by(sym("<"), sym(">")))
-        .map_with(|(name,region),e| Spanned {
-            value: Type::RegionApplied {name,region},
-            span: e.span(),
-        });
-    let signature_ty = region_applied.or(ty.clone()).then(
-        sym("@").ignore_then(region_marker)
-            .then(region_name.clone().delimited_by(sym("<"), sym(">")).or_not())
-            .or_not(),
-    ).map_with(|(logical,suffix),e| match suffix {
-        Some((marker,region)) => Spanned {
-            value: Type::RegionId { logical: Box::new(logical), marker, region },
-            span:e.span(),
-        },
-        None => logical,
+    // Region-bearing children are admitted only within signature/field
+    // grammar. Ordinary expression, host and local type grammar is unchanged.
+    let signature_ty = recursive(|signature_ty| {
+        let region_applied = ident.clone()
+            .then(region_name.clone().delimited_by(sym("<"), sym(">")))
+            .map(|(name, region)| Type::RegionApplied { name, region });
+        let applied = ident.clone()
+            .then(signature_ty.clone().separated_by(sym(",")).at_least(1)
+                .allow_trailing().collect::<Vec<_>>()
+                .delimited_by(sym("<"), sym(">")).or_not())
+            .map(|(name, arguments)| match arguments {
+                Some(arguments) => Type::Applied {name, arguments},
+                None => Type::Named(name.value),
+            });
+        let tuple = signature_ty.clone().separated_by(sym(",")).allow_trailing()
+            .collect::<Vec<_>>().delimited_by(sym("("),sym(")")).map(Type::Tuple);
+        let logical = choice((region_applied, applied, tuple))
+            .map_with(|value,e| Spanned {value,span:e.span()})
+            .or(ty.clone());
+        logical.then(sym("@").ignore_then(region_marker.clone())
+            .then(region_name.clone().delimited_by(sym("<"),sym(">")).or_not())
+            .or_not())
+            .map_with(|(logical,suffix),e| match suffix {
+                Some((marker,region)) => Spanned {
+                    value: Type::RegionId { logical: Box::new(logical), marker, region },
+                    span:e.span(),
+                },
+                None => logical,
+            })
     }).boxed();
     let function_parameters = region_name
         .map(|p| (true,p))

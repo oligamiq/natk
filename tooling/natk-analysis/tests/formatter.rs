@@ -354,3 +354,12 @@ fn nominal_region_format_preserves_manager_binder_and_field_argument() {
     assert!(natk_core::parse(&out).is_ok());
     assert_eq!(format(&out, 4, false).as_deref(), Some(out.as_str()));
 }
+
+#[test]
+fn nested_region_field_format_keeps_adjacent_angle_closers() {
+    let source = "enum Option<T>{None,Some(T)}struct List<'a>{head:Option<(u64 @ id<'a>,Option<u64 @ id<'a>>)>}";
+    let out = format(source, 4, false).expect("recursive field source parses");
+    assert!(out.contains("head: Option<(u64 @ id<'a>, Option<u64 @ id<'a>>)>"), "{out}");
+    assert!(natk_core::parse(&out).is_ok());
+    assert_eq!(format(&out, 4, false).as_deref(), Some(out.as_str()));
+}

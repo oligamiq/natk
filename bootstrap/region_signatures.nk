@@ -322,6 +322,38 @@ fn check_body(s:&Input,t:&Block,b:&mut Block,owner:u64)->Resolution{
     if !trim(&mut b,base){return bad(129,a.start,h.end);}
     if result.value!=1{return bad(128,a.start,h.end);}return ok(0);
 }
+// Every ordinary generic argument or tuple child is checked independently.
+// We do not assign a compound body Fact or grant a manager capability.
+fn field_type(s:&Input,t:&Block,scope:u64,g:SyntaxNode,v:SyntaxNode,depth:u64)->Resolution{
+    if depth>64{return bad(125,v.start,v.end);}
+    if v.kind==23||v.kind==24{
+        if v.kind==23{
+            let row:u64=lookup(&s,&t,scope,v.name_start,v.name_end);
+            if row>=record_count(&t)||record_field(&t,row,0)!=2{return bad(125,v.start,v.end);}
+            let k:u64=record_field(&t,row,6);
+            if (k!=64&&k!=65)||(record_field(&t,row,7)&64)!=0{return bad(125,v.start,v.end);}
+            match function_generic_parameters(&s,record_field(&t,row,3),record_field(&t,row,5)){
+                Parsed::Ok(params)=>{if params.aux!=0||params.count!=v.count{return bad(125,v.start,v.end);}},
+                Parsed::Err(e)=>{return bad(125,v.start,v.end);},
+            }
+        }
+        let mut p:u64=v.body_start;let mut i:u64=0;
+        while i<v.count{
+            // The final child's own closing delimiters are included in its
+            // range, but the outer closing delimiter is not.
+            match signature_type_parse(&s,p,v.end){
+                Parsed::Ok(child)=>{
+                    let r:Resolution=field_type(&s,&t,scope,g,child,depth+1);if r.code!=0{return r;}
+                    p=token_span(next(&s,child.end)).end;
+                },Parsed::Err(e)=>{return bad(125,e.start,e.end);},
+            }
+            i=i+1;
+        }
+        return ok(0);
+    }
+    if v.kind==25&&v.aux==0{return bad(125,v.start,v.end);}
+    return fact_region(&s,&t,scope,g,v);
+}
 // Validate only directly declared region struct fields; no allocation or
 // manager capability is established by a region argument.
 fn check_struct(s:&Input,t:&Block,row:u64)->Resolution{
@@ -359,8 +391,7 @@ fn check_struct(s:&Input,t:&Block,row:u64)->Resolution{
         let colon:Span=token_span(next(&s,name.end));
         match signature_type_parse(&s,colon.end,en){
             Parsed::Ok(v)=>{
-                if v.kind==25&&v.aux==0{return bad(125,v.start,v.end);}
-                let f:Resolution=fact_region(&s,&t,scope,g,v);if f.code!=0{return f;}
+                let f:Resolution=field_type(&s,&t,scope,g,v,0);if f.code!=0{return f;}
                 let sep:Token=next(&s,v.end);p=token_span(sep).end;
                 if symbol(&s,sep)==125{return ok(0);}
             },

@@ -384,3 +384,43 @@ fn imported_nominal_region_type_identity_is_not_manager_name_or_layout() {
     check_relation(&format!("{imports}fn keep<'a>(x:A<'a>)->A<'a>{{return x;}}fn forward<'a>(x:A<'a>)->A<'a>{{return keep(x);}}"), &modules, None);
     check_relation(&format!("{imports}fn keep<'a>(x:A<'a>)->A<'a>{{return x;}}fn forward<'a>(x:B<'a>)->A<'a>{{return keep(x);}}"), &modules, Some(("region call logical type mismatch",127)));
 }
+
+#[test]
+fn nested_manager_field_types_have_explicit_regions_and_checked_ordinary_arity() {
+    let prefix = "enum Option<T>{None,Some(T)}struct Node{value:u64}";
+    let list = "struct Store<'a>{size:u64}struct List<'a>{nodes:Store<'a>,head:Option<Node @ id<'a>>,tail:Option<(Node @ id<'a>,Option<Store<'a>>)>}";
+    check_relation(&format!("{prefix}{list}fn keep<'a>(x:List<'a>)->List<'a>{{return x;}}"), &[], None);
+    for (field, message, code) in [
+        ("Option<Node @ id<'b>>", "undeclared explicit region binder", 121),
+        ("Option<Node @ id>", "aggregate field needs an explicit region binder", 125),
+        ("Option<Node @ id<'a>,u64>", "ordinary generic field arity", 125),
+        ("Node<Node @ id<'a>>", "ordinary generic field arity", 125),
+        ("Option<'a>", "nominal region application", 125),
+        ("Option<(Node @ id<'a>,Node @ id<'b>)>", "undeclared explicit region binder", 121),
+    ] {
+        check_relation(&format!("{prefix}struct List<'a>{{head:{field}}}"), &[], Some((message,code)));
+    }
+    check_relation(&format!("{prefix}struct Bare{{head:Option<Node @ id<'a>>}}"), &[], Some(("undeclared explicit region binder",121)));
+    check_relation(&format!("{prefix}fn bad<'a>(x:Option<Node @ id<'a>>)->Option<Node @ id<'a>>{{return x;}}"), &[], Some(("unsupported compound logical type",125)));
+    assert!(parse(&format!("{prefix}extern fn bad(x:Option<Node @ id<'a>>)->u64;")).is_err());
+}
+
+#[test]
+fn nested_manager_fields_resolve_imported_container_arity_by_declaration() {
+    let modules = [
+        natk_core::SourceModule {path:"left",source:"pub enum Option<T>{None,Some(T)}"},
+        natk_core::SourceModule {path:"right",source:"pub enum Option<T,U>{None,Some((T,U))}"},
+    ];
+    let prefix = "use left::Option as A;use right::Option as B;struct Node{value:u64}";
+    check_relation(&format!("{prefix}struct List<'a>{{head:A<Node @ id<'a>>}}"), &modules, None);
+    check_relation(&format!("{prefix}struct List<'a>{{head:B<Node @ id<'a>>}}"), &modules, Some(("ordinary generic field arity",125)));
+}
+
+#[test]
+fn nested_field_proof_has_same_bounded_depth_as_native() {
+    // The Native field checker checks at most 64 child edges. Editor proof
+    // must not advertise validation beyond that bound on Rust either.
+    let ty = format!("{}u64 @ id<'a>{}", "Option<".repeat(65), ">".repeat(65));
+    let source = format!("enum Option<T>{{None,Some(T)}}struct List<'a>{{head:{ty}}}");
+    check_relation(&source, &[], Some(("field type nesting exceeds source proof limit",125)));
+}

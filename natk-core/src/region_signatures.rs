@@ -23,7 +23,13 @@ pub(crate) fn has_region(f: &Function<'_>) -> bool {
 }
 
 fn region_type(ty: &Type<'_>) -> bool {
-    matches!(ty, Type::RegionId { .. } | Type::RegionApplied { .. })
+    match ty {
+        Type::RegionId { .. } | Type::RegionApplied { .. } => true,
+        Type::Applied { arguments, .. } | Type::Tuple(arguments) =>
+            arguments.iter().any(|t| region_type(&t.value)),
+        Type::Frozen(inner) | Type::Reference { inner, .. } => region_type(&inner.value),
+        Type::Named(_) => false,
+    }
 }
 fn region_struct(s: &StructDecl<'_>) -> bool {
     !s.region_parameters.is_empty() || s.fields.iter().any(|f| region_type(&f.value.ty.value))
@@ -199,7 +205,60 @@ fn declaring_module(
     }
     errors
 }
-fn check_struct(s: &StructDecl<'_>, types: &HashSet<&str>, nominal_regions: &HashSet<&str>) -> Checked<()> {
+fn check_field(
+    ty: &Spanned<Type<'_>>,
+    types: &HashSet<&str>,
+    nominal_regions: &HashSet<&str>,
+    ordinary_generics: &HashMap<&str, usize>,
+    declared: &HashSet<&str>,
+    depth: usize,
+) -> Checked<()> {
+    if depth > 64 {
+        return fail(ty.span, "field type nesting exceeds source proof limit");
+    }
+    let region = match &ty.value {
+        Type::Applied { name, arguments } => {
+            if ordinary_generics.get(name.value) != Some(&arguments.len()) {
+                return fail(ty.span, "ordinary generic field arity or kind mismatch");
+            }
+            for argument in arguments {
+                check_field(argument, types, nominal_regions, ordinary_generics, declared, depth + 1)?;
+            }
+            None
+        }
+        Type::Tuple(items) => {
+            for item in items {
+                check_field(item, types, nominal_regions, ordinary_generics, declared, depth + 1)?;
+            }
+            None
+        }
+        Type::RegionApplied { name, region } => {
+            if !nominal_regions.contains(name.value) {
+                return fail(ty.span, "invalid nominal region application");
+            }
+            Some(region)
+        }
+        Type::RegionId { logical, region, .. } => {
+            if !matches!(logical.value, Type::Named(n) if types.contains(n) || matches!(n,"u64"|"bool"|"str16")) {
+                return fail(logical.span, "unsupported logical field type in nominal region declaration");
+            }
+            let Some(region) = region else {
+                return fail(ty.span, "aggregate field needs an explicit region binder");
+            };
+            Some(region)
+        }
+        Type::Named(n) if types.contains(n) || matches!(*n,"u64"|"bool"|"str16") => None,
+        _ => return fail(ty.span, "unsupported field type in nominal region declaration"),
+    };
+    if let Some(region) = region {
+        if !declared.contains(region.value) {
+            return fail(region.span, "undeclared explicit region binder");
+        }
+    }
+    Ok(())
+}
+
+fn check_struct(s: &StructDecl<'_>, types: &HashSet<&str>, nominal_regions: &HashSet<&str>, ordinary_generics: &HashMap<&str, usize>) -> Checked<()> {
     let mut declared = HashSet::new();
     for region in &s.region_parameters {
         if !declared.insert(region.value) {
@@ -214,31 +273,7 @@ fn check_struct(s: &StructDecl<'_>, types: &HashSet<&str>, nominal_regions: &Has
         if !fields.insert(field.value.name.value) {
             return fail(field.value.name.span, "duplicate field in nominal region declaration");
         }
-        let ty = &field.value.ty;
-        let region = match &ty.value {
-            Type::RegionApplied { name, region } => {
-                if !nominal_regions.contains(name.value) {
-                    return fail(ty.span, "invalid nominal region application");
-                }
-                Some(region)
-            }
-            Type::RegionId { logical, region, .. } => {
-                if !matches!(logical.value, Type::Named(n) if types.contains(n) || matches!(n,"u64"|"bool"|"str16")) {
-                    return fail(logical.span, "unsupported logical field type in nominal region declaration");
-                }
-                let Some(region) = region else {
-                    return fail(ty.span, "aggregate field needs an explicit region binder");
-                };
-                Some(region)
-            }
-            Type::Named(n) if types.contains(n) || matches!(*n,"u64"|"bool"|"str16") => None,
-            _ => return fail(ty.span, "unsupported field type in nominal region declaration"),
-        };
-        if let Some(region) = region {
-            if !declared.contains(region.value) {
-                return fail(region.span, "undeclared explicit region binder");
-            }
-        }
+        check_field(&field.value.ty, types, nominal_regions, ordinary_generics, &declared, 0)?;
     }
     Ok(())
 }
@@ -267,6 +302,14 @@ pub(crate) fn check(module: &Module<'_>, registry: &[SourceModule<'_>]) -> Check
         Item::Struct(s) if s.region_parameters.len() == 1 && s.type_parameters.is_empty() => Some(s.name.value),
         _ => None
     }).collect::<HashSet<_>>();
+    // Keys are linked declaration identities, not source spelling. A bare
+    // region argument is never an ordinary type argument.
+    let ordinary_generics = module.items.iter().filter_map(|item| match &item.value {
+        Item::Struct(s) if !region_struct(s) && !s.type_parameters.is_empty() =>
+            Some((s.name.value, s.type_parameters.len())),
+        Item::Enum(e) if !e.type_parameters.is_empty() => Some((e.name.value, e.type_parameters.len())),
+        _ => None,
+    }).collect::<HashMap<_,_>>();
     let mut signatures = HashMap::new();
     let mut first = None;
     let mut names = HashSet::new();
@@ -316,7 +359,7 @@ pub(crate) fn check(module: &Module<'_>, registry: &[SourceModule<'_>]) -> Check
                 first.get_or_insert((f.name.span, f.source_module));
             }
             Item::Struct(s) if region_struct(s) => {
-                check_struct(s, &types, &nominal_regions)
+                check_struct(s, &types, &nominal_regions, &ordinary_generics)
                     .map_err(|e| declaring_module(e, s.source_module, registry))?;
                 first.get_or_insert((s.name.span,s.source_module));
             }
