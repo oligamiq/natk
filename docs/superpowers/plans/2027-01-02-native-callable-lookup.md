@@ -1,0 +1,98 @@
+# Native proven callable-row lookup Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans or superpowers:subagent-driven-development. Steps use checkbox syntax.
+
+**Goal:** Remove redundant initialized-length queries within the existing
+immutable `placed_or_callable` signature registry scan. This is separate
+from lexical lookup and from any new indexing architecture.
+
+**Architecture:** `n = floor(initialized_words / 12)` is computed once;
+`i < n` and immutable `&Block` prove the whole row and offsets 0, 1, 6,
+including multiplication/addition without overflow. A private checked get
+helper returns the exact existing missing sentinel on Word::Err. Keep
+public record_field, callsite/placement row lookup, flag masks and first
+ordinary row/tie ordering unchanged. Do not skip generic/parameter rows
+without evidence or create a new source/runtime ABI.
+
+**Tech stack:** existing Natk-authored compiler and its caller-owned blocks,
+strict Rust Stage0 verifier, Wasmtime, actual JS browser backing. No new
+checkout, build target, runtime imports or persistent cache.
+
+## Actual baseline and motivation
+
+The exact 9fa25ed full compiler profile (7385 samples during a complete
+1.62 MB immutable self-compilation) observed `record_field` inclusive
+70.14%, `record_count` 23.76%, mostly under `placed_or_callable` /
+`type_checker::function_at`. These are sampled inclusive paths, not an
+assumed speedup. Exact exhaustive host-call traces attributed only direct
+outer scan field checks (not nested placed_callsite or public guards):
+
+| Workload | redundant block_len |
+|---|---:|
+| Sieve | 18 |
+| Associated projection | 0 |
+| Actual WordSlab | 26190 |
+| Synthetic 8 helper/local chain | 972 |
+| Synthetic 16 helper/local chain | 3672 |
+| Synthetic 32 helper/local chain | 14256 |
+
+Baseline for this change is 0d42bf7, which has only the independently
+verified previous lexical lookup source change relative to 9fa25ed.
+
+## TDD and verification
+
+- [x] Actual frozen baseline compiler compiles the real signature module
+  into a direct test guest. Both Core profiles: exact placement target,
+  absent/malformed placement fallback, same-symbol generic/placement-only
+  exclusion and first ordinary tie order, partial trailing row ignored,
+  full capacity push refusal and public malformed-index guards. Actual
+  normal result42, 132 block_len / 95 block_get; explicit adversarial
+  valid-index fault (not legal stock host failure) result101, 12/11.
+  Predicted 42/11 repeated guarded field lengths removed; RED 132!=90.
+- [x] Narrow source change `bootstrap/signatures.nk::placed_or_callable`
+  only: checked private helper at base/+1/+6, no changed public guard.
+  Actual GREEN both profiles normal42 and 90 block_len/95 get, fault101
+  and 1/11; trailing partial row still never read.
+- [x] Actual paired baseline/current compiler on all six input bundles,
+  exact artifact bytes/diagnostics and all other host category counts
+  unchanged, exact predicted block_len reductions. Any times are context
+  only, never wall-clock CI gate. If tractable, exact unprofiled full-source
+  pair on the same immutable bundle and same invocation, not inferred
+  scaling/timing from synthetic input. Actual unprofiled full compiler source
+  pair (same immutable 0d42bf7 1622551B bundle and packaged Wasmtime backing;
+  no concurrent proof/build) 52.97→32.73 seconds elapsed, 52.90→32.65 user
+  CPU, 0.04→0.05 system; both exact earlier compiler raw SHA256
+  `2b5069ad7fbfabc48c7724e97369b5d005f5cfa14bc0a5e43944b4d8b17ace5f`,
+  no stderr. A second reverse-order pair after all gates independently
+  measured current32.61/32.57 user then prior52.87/52.78 user, same
+  output hash and no stderr. Across the two paired executions,
+  elapsed time 52.92→32.67 seconds (38.27% reduction, 1.62× speed);
+  specific actual whole compiler workload only, not a universal estimate. All six exact host count deltas pass, every other category
+  unchanged and artifact/diagnostic bytes identical. Five alternating
+  counted browser medians (ms): sieve15.26→15.73, associated11.43→11.49,
+  WordSlab503.95→490.50, synthetic scale8 20.68→20.50,
+  scale16 45.48→44.53, scale32 119.11→112.66. No wall-time CI threshold.
+- [x] Strict current Rust Stage0 784139B SHA256
+  `bd6bc0d2f5dc087eb106b76103ed07c13b2a5dea0799467d59e478fcdd24ebb1`
+  → three identical validated Native generations 868310B
+  SHA256 `2af1e68d75c7b6692e0c71dfaa79e35dffcbe6c14949758dd6bc71017a471935`;
+  source `68d86ac567af65b57983e0ca3432f3238f35b4dabf346d03c426064fe75eff61`.
+  Compiler grows 167B; optimized performance, not size. Actual previous
+  Native gates including ownership lookup, T1/T2/where/associated/bounded,
+  N1/N2, Flavor graph/async, region418, Web stack/callback+transition,
+  legacy Debug, 13 private/source/placement suites, and 121 artifacts
+  byte-identical to previous candidate all pass. Three explicit stock
+  owner/match/tuple replays result1122, 2/2/2, exact prior generated bytes.
+- [x] Actual WordSlab60 Rust/Native Release/Debug runtime runs. Restricted
+  Browser778088B SHA256
+  `287ad2dc2f0e986d6cde57c352f32aa6ebb86504b355c74c59cd0ed404db0679`
+  and P3-only820860B SHA256
+  `eb2a92b00b2580a415ae8c5368bae0af4c8cbf607d93c3a06c5d588f7259ad87`.
+  Each actual callable/local lookup, Flavor graph, bounded signature and
+  legacy Debug tests pass; actual enabled/omitted WASI and safety parity.
+  Existing overlay pins untouched, 14 composition/6 builder tests,
+  actionlint0 and one existing CI direct guest invocation.
+- [x] Supplemental Rust signature/resolver/ownership/semantic/aggregate/
+  match/tuple/trait gate 67 ordinary passes plus 3 explicit stock replay
+  passes =70, zero failed.
+- [ ] Scoped local commit and exact immutable source readback.

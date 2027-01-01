@@ -137,14 +137,23 @@ pub fn placed_callsite(t:&Block,caller:u64,sym:u64,a:u64,b:u64)->u64{
         }i=i+1;
     }return missing();
 }
+// Private checked read for the immutable completed-row scan below. The
+// public record_field remains guarded for arbitrary row/field input.
+fn callable_row_word(t:&Block,index:u64)->u64{
+    match get(&t,index){Word::Ok(v)=>{return v;},Word::Err(e)=>{return missing();},}
+}
 pub fn placed_or_callable(t:&Block,caller:u64,sym:u64,a:u64,b:u64)->u64{
     // One ordinary registry scan, with its existing flags read. No
     // repeated whole-table search or extra metadata reads on the hot
     // ordinary callable path.
     let n:u64=record_count(&t);let mut i:u64=0;
     while i<n{
-        if record_field(&t,i,0)==1&&record_field(&t,i,1)==sym{
-            let flags:u64=record_field(&t,i,6);
+        // n=floor(initialized words/12) under the same immutable borrow.
+        // i<n proves all three offsets in a full row, arithmetically safe.
+        // Keep checked get/sentinel, exact flag and placed-callsite logic.
+        let base:u64=i*12;
+        if callable_row_word(&t,base)==1&&callable_row_word(&t,base+1)==sym{
+            let flags:u64=callable_row_word(&t,base+6);
             if (flags&4611686018427387912)==0{
                 if (flags&9223372036854775808)!=0{
                     let target:u64=placed_callsite(&t,caller,sym,a,b);
