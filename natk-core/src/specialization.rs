@@ -318,6 +318,7 @@ impl<'a> Context<'a> {
     }
     fn lower_type(&mut self, ty: &mut Spanned<Type<'a>>, env: &Substitutions<'a>) -> ResultT<()> {
         match &mut ty.value {
+            Type::Projection{..}=>return Err(error(ty.span,"unresolved associated type projection")),
             Type::Named(n) => *n = self.receiver_name(n, env, ty.span)?,
             Type::Applied { name, arguments } => {
                 if name.value == ASSOCIATED_SELF
@@ -760,6 +761,7 @@ fn ty_has_tuple(t: &Type<'_>) -> bool {
         Type::Applied { arguments, .. } => arguments.iter().any(|a| ty_has_tuple(&a.value)),
         Type::Reference { inner, .. } | Type::Frozen(inner) | Type::RegionId { logical: inner, .. } => ty_has_tuple(&inner.value),
         Type::Named(_) | Type::RegionApplied { .. } => false,
+        Type::Projection{..}=>true,
     }
 }
 fn stmt_has_tuple(s: &Statement<'_>) -> bool {

@@ -660,3 +660,14 @@ fn where_clause_keeps_editor_source_check_and_no_invented_trait_navigation(){
     let snapshot=Snapshot::new(&unresolved);
     assert!(snapshot.diagnostics.iter().any(|d|d.message.contains("unknown trait bound")),"{:?}",snapshot.diagnostics);
 }
+
+#[test]
+fn associated_item_source_diagnostics_and_no_invented_projection_navigation(){
+    let source=include_str!("../../../natk-core/tests/fixtures/trait-foundation/associated-item.nk");
+    let snapshot=Snapshot::new(source);
+    assert!(snapshot.diagnostics.is_empty(),"{:?}",snapshot.diagnostics);
+    assert!(snapshot.symbol_at(source.find("Self::Item").unwrap()+"Self::".len()).is_none());
+    let invalid=source.replace("Self::Item","Self::Missing");
+    let snapshot=Snapshot::new(&invalid);
+    assert!(snapshot.diagnostics.iter().any(|d|d.message.contains("unknown associated type projection")),"{:?}",snapshot.diagnostics);
+}

@@ -199,6 +199,7 @@ impl Visit for Type<'_> {
     fn visit(&mut self, ctx: &mut Context<'_, '_>) -> Result<()> {
         match self {
             Type::Named(_) => Ok(()),
+            Type::Projection{owner,member}=>visit_fields!(owner,member;ctx),
             Type::RegionApplied { name, region } => {
                 ctx.angle_list(name.span, std::slice::from_ref(region))?;
                 visit_fields!(name, region; ctx)
@@ -226,13 +227,19 @@ impl Visit for ImplDecl<'_> {
     fn visit(&mut self, ctx: &mut Context<'_, '_>) -> Result<()> {
         ctx.angle_list(self.keyword.span, &self.parameters)?;
         ctx.angle_list(self.target.span, &self.arguments)?;
-        visit_fields!(self.keyword,self.trait_name,self.parameters,self.target,self.arguments,self.methods;ctx)
+        visit_fields!(self.keyword,self.trait_name,self.parameters,self.target,self.arguments,self.methods,self.associated_types;ctx)
     }
 }
 impl Visit for TraitDecl<'_> {
     fn visit(&mut self, ctx: &mut Context<'_, '_>) -> Result<()> {
-        visit_fields!(self.name,self.methods;ctx)
+        visit_fields!(self.name,self.methods,self.associated_types;ctx)
     }
+}
+impl Visit for AssociatedTypeDeclaration<'_> {
+    fn visit(&mut self,ctx:&mut Context<'_, '_>)->Result<()> {visit_fields!(self.name;ctx)}
+}
+impl Visit for AssociatedTypeDefinition<'_> {
+    fn visit(&mut self,ctx:&mut Context<'_, '_>)->Result<()> {visit_fields!(self.name,self.ty;ctx)}
 }
 impl Visit for TraitMethod<'_> {
     fn visit(&mut self, ctx: &mut Context<'_, '_>) -> Result<()> {

@@ -598,21 +598,53 @@ where
             value:Parameter { name,ty,receiver:None },
             span:e.span(),
         });
-    let method_parameter = function_parameter.or(receiver_parameter);
+    let method_parameter = function_parameter.or(receiver_parameter.clone());
+    // T3b-I admits projections only in trait signature type positions.
+    // Ordinary functions, expressions and concrete associated definitions still
+    // use their original type grammar, so an unsupported projection cannot
+    // be accidentally admitted as a nominal physical representation.
+    let trait_ty = recursive(|trait_ty| {
+        choice((
+            kw("frozen").ignore_then(trait_ty.clone()).map(|inner|Type::Frozen(Box::new(inner))),
+            sym("&").ignore_then(kw("mut").or_not()).then(trait_ty.clone())
+                .map(|(m,inner)|Type::Reference{mutable:m.is_some(),inner:Box::new(inner)}),
+            ident.clone().then_ignore(sym("::")).then(ident.clone())
+                .map(|(owner,member)|Type::Projection{owner,member}),
+            ident.clone().then(trait_ty.clone().separated_by(sym(",")).at_least(1)
+                .allow_trailing().collect::<Vec<_>>().delimited_by(sym("<"),sym(">")).or_not())
+                .map(|(name,arguments)|match arguments {Some(arguments)=>Type::Applied{name,arguments},None=>Type::Named(name.value)}),
+            trait_ty.clone().separated_by(sym(",")).allow_trailing().collect::<Vec<_>>()
+                .delimited_by(sym("("),sym(")")).map(Type::Tuple),
+        )).map_with(|value,e|Spanned{value,span:e.span()})
+    }).boxed();
+    let trait_parameter = ident.clone().then_ignore(sym(":")).then(trait_ty.clone())
+        .map_with(|(name,ty),e|Spanned{value:Parameter{name,ty,receiver:None},span:e.span()})
+        .or(receiver_parameter);
+    let type_marker = ident.clone().try_map(|name,_| {
+        if name.value=="type" {Ok(name)} else {Err(Rich::custom(name.span,"expected associated type declaration"))}
+    });
+    let associated_declaration = type_marker.clone().ignore_then(ident.clone())
+        .then_ignore(sym(";")).map_with(|name,e|Spanned{value:AssociatedTypeDeclaration{name},span:e.span()});
+    let associated_definition = type_marker.ignore_then(ident.clone()).then_ignore(sym("="))
+        .then(ty.clone()).then_ignore(sym(";"))
+        .map_with(|(name,ty),e|Spanned{value:AssociatedTypeDefinition{name,ty},span:e.span()});
     let trait_method = kw("fn").ignore_then(ident.clone())
-        .then(method_parameter.clone().separated_by(sym(",")).allow_trailing().collect()
+        .then(trait_parameter.separated_by(sym(",")).allow_trailing().collect()
             .delimited_by(sym("("), sym(")")))
-        .then(sym("->").ignore_then(signature_ty.clone()).or_not())
+        .then(sym("->").ignore_then(trait_ty).or_not())
         .then_ignore(sym(";"))
         .map_with(|((name, parameters), result), e| Spanned {
             value: TraitMethod { name, parameters, result }, span: e.span(),
         });
     let trait_decl = kw("pub").or_not().then_ignore(kw("trait"))
         .then(ident.clone())
-        .then(trait_method.repeated().collect().delimited_by(sym("{"), sym("}")))
-        .map_with(|((public, name), methods), e| Spanned {
-            value: Item::Trait(TraitDecl { public: public.is_some(), name, methods }),
-            span: e.span(),
+         .then(trait_method.map(Ok).or(associated_declaration.map(Err))
+            .repeated().collect::<Vec<_>>().delimited_by(sym("{"),sym("}")))
+        .map_with(|((public,name),parts),e| {
+            let mut methods=Vec::new();
+            let mut associated_types=Vec::new();
+            for part in parts { match part { Ok(method)=>methods.push(method),Err(ty)=>associated_types.push(ty) } }
+            Spanned{value:Item::Trait(TraitDecl{public:public.is_some(),name,methods,associated_types}),span:e.span()}
         });
     let function = attr
         .repeated()
@@ -689,14 +721,18 @@ where
                 .map(|a| a.map(|a| a.value).unwrap_or_default()),
         )
         .then(
-            function
-                .clone()
-                .repeated()
-                .collect::<Vec<Spanned<Function<'src>>>>()
+            function.clone().map(Ok).or(associated_definition.map(Err))
+                .repeated().collect::<Vec<_>>()
                 .delimited_by(sym("{"), sym("}")),
         )
         .try_map(
-            |(((((keyword, parameters), trait_name), target), arguments), methods), span| {
+            |(((((keyword, parameters), trait_name), target), arguments), parts), span| {
+                let mut methods=Vec::new();
+                let mut associated_types=Vec::new();
+                for part in parts {match part {Ok(method)=>methods.push(method),Err(ty)=>associated_types.push(ty)}}
+                if trait_name.is_none() && !associated_types.is_empty() {
+                    return Err(Rich::custom(associated_types[0].span,"associated type requires explicit trait implementation"));
+                }
                 if parameters.is_empty() != arguments.is_empty() {
                     return Err(Rich::custom(
                         target.span,
@@ -721,6 +757,7 @@ where
                         target,
                         arguments,
                         methods,
+                        associated_types,
                     }),
                     span,
                 })

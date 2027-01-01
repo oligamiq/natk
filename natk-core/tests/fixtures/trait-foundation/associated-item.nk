@@ -1,0 +1,13 @@
+trait Select {
+    type Item;
+    fn select(x: Self) -> Self::Item;
+}
+#[copy] struct Counter { count: u64 }
+impl Select for Counter {
+    type Item = u64;
+    fn select(x: Self) -> u64 { return x.count; }
+}
+fn main() -> u64 {
+    let c = Counter { count: 42 };
+    return Counter::select(c);
+}

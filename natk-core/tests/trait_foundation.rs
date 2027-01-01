@@ -334,3 +334,73 @@ fn where_bounds_resolve_imported_alias_and_preserve_contextual_identifier(){
     let source="use model::Hidden;fn f<T>(x:T)->u64 where T:Hidden{return 42;}fn main()->u64{return 42;}";
     assert!(compile_with_modules_and_profile(source,&private,BuildProfile::Release).unwrap_err().iter().any(|e|e.message.contains("private")));
 }
+
+#[test]
+fn associated_item_is_a_concrete_static_signature_contract() {
+    let source = include_str!("fixtures/trait-foundation/associated-item.nk");
+    for profile in [BuildProfile::Debug, BuildProfile::Release] {
+        let artifact = compile_with_modules_and_profile(source, &[], profile)
+            .unwrap_or_else(|errors| panic!("{errors:?}"));
+        verify_memoryless(artifact.wasm()).unwrap();
+        assert_eq!(execute(&artifact, 100_000).unwrap(), Value::U64(42));
+    }
+}
+
+#[test]
+fn associated_item_rejects_missing_extra_duplicate_and_unresolved_even_unused() {
+    let source=include_str!("fixtures/trait-foundation/associated-item.nk");
+    for (src,phrase) in [
+        (source.replace("type Item = u64;", ""),"missing associated type Item"),
+        (source.replace("type Item = u64;", "type Item = u64;type Extra=bool;"),"extra associated type definition"),
+        (source.replace("type Item = u64;", "type Item = u64;type Item=u64;"),"duplicate associated type definition"),
+        (source.replace("type Item;", "type Item;type Item;"),"duplicate associated type declaration"),
+        (source.replace("type Item = u64;", "type Item = Missing;"),"unknown trait signature type"),
+        (source.replace("Self::Item", "Self::Missing"),"unknown associated type projection"),
+        (source.replace("Self::Item", "Counter::Item"),"trait signature projection requires Self"),
+        (source.replace("type Item = u64;", "type Item = bool;"),"trait method signature mismatch"),
+        ("trait Marker{type Item;}#[copy]struct Counter{count:u64}impl Marker for Counter{}fn main()->u64{return 42;}".into(),"missing associated type Item"),
+        ("trait Marker{type Item;}#[copy]struct Counter{count:u64}impl Marker for Counter{type Item=Missing;}fn main()->u64{return 42;}".into(),"unknown trait signature type"),
+    ] {
+        let err=compile(&src).unwrap_err();
+        assert!(err.iter().any(|e|e.message.contains(phrase)),"{phrase}: {err:?}");
+    }
+    for src in [
+        source.replace("type Item = u64;","type Item=Self::Item;"),
+        source.replace("type Item = u64;","type Item=Self::Other;type Other=Self::Item;"),
+        source.replace("impl Select for Counter", "impl Counter"),
+        source.replace("fn main() -> u64", "fn main() -> Counter::Item"),
+        source.replace("fn select(x: Self) -> u64", "fn select(x: Self) -> Self::Item"),
+        "trait A{type Item=u64;}fn main()->u64{return 42;}".into(),
+        "trait A{type Item<T>;}fn main()->u64{return 42;}".into(),
+        "trait A{type Item;}fn f<T:A>(x:T)->T::Item{return x;}fn main()->u64{return 42;}".into(),
+    ] { assert!(compile(&src).is_err(),"{src}"); }
+}
+
+#[test]
+fn associated_item_preserves_nominal_alias_identity_and_noncopy_result() {
+    let modules=[
+        SourceModule{path:"api",source:"pub trait Select{fn select(x:Self)->Self::Item;type Item;}"},
+        SourceModule{path:"model",source:"#[noncopy]pub enum Payload{Value(u64)}#[noncopy]pub enum Other{Value(u64)}"},
+    ];
+    let source="use api::Select as Contract;use model::Payload as Exact;use model::Payload as Alias;use model::Other;#[noncopy]enum Owner{Value(Exact)}impl Contract for Owner{fn select(x:Self)->Alias{match x{Owner::Value(v)=>{return v;},}}type Item=Exact;}fn main()->u64{let x=Owner::Value(Exact::Value(42));let y=Owner::select(x);match y{Exact::Value(v)=>{return v;},}}";
+    for profile in [BuildProfile::Debug,BuildProfile::Release] {
+        let artifact=compile_with_modules_and_profile(source,&modules,profile).unwrap();
+        verify_memoryless(artifact.wasm()).unwrap();
+        assert_eq!(execute(&artifact,100_000).unwrap(),Value::U64(42));
+        let wrong=source.replace("type Item=Exact;","type Item=Other;");
+        let err=compile_with_modules_and_profile(&wrong,&modules,profile).unwrap_err();
+        assert!(err.iter().any(|e|e.message.contains("trait method signature mismatch")),"{err:?}");
+    }
+    let marker="trait Marker{type Item;}#[copy]struct Counter{count:u64}impl Marker for Counter{type Item=Self;}fn main()->u64{return 42;}";
+    assert_eq!(execute(&compile(marker).unwrap(),100_000).unwrap(),Value::U64(42));
+}
+
+#[test]
+fn associated_item_structural_projection_supports_nested_tuple_signature() {
+    let source="trait Select{type Item;fn pair(x:Self,y:Self::Item)->(Self::Item,u64);}#[copy]struct Counter{count:u64}impl Select for Counter{type Item=u64;fn pair(x:Self,y:u64)->(u64,u64){return(x.count,y);}}fn main()->u64{let x=Counter{count:40};let(a,b)=Counter::pair(x,2);return a+b;}";
+    for profile in [BuildProfile::Debug,BuildProfile::Release] {
+        let artifact=compile_with_modules_and_profile(source,&[],profile).unwrap();
+        verify_memoryless(artifact.wasm()).unwrap();
+        assert_eq!(execute(&artifact,100_000).unwrap(),Value::U64(42));
+    }
+}

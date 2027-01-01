@@ -438,7 +438,7 @@ fn with_linked_root_mode<'src, R>(
                 if !impl_keys.insert((id,owner)) {
                     return Err(error(name.span,"duplicate trait implementation"));
                 }
-                crate::trait_contracts::validate_impl(t,&block.methods,owner,item.span,
+                crate::trait_contracts::validate_impl(t,&block.methods,&block.associated_types,owner,item.span,
                     &|n|type_identity(*decl_module,n),&|n|type_identity(idx,n))?;
                 Some(id)
             } else {None};
@@ -908,6 +908,7 @@ impl<'a, 'src: 'a> Resolver<'a, 'src> {
         };
         match &t.value {
             Type::Named(n) => check_head(n, 0, t.span),
+            Type::Projection { .. } => self.errors.borrow_mut().push(Diagnostic {phase:Phase::Type,span:t.span,message:"associated type projection outside trait signature not established".into()}),
             Type::RegionApplied { name, .. } => self.errors.borrow_mut().push(Diagnostic {
                 phase: Phase::Type, span: name.span, message: "associated nominal region application is not supported".into()
             }),
@@ -935,6 +936,7 @@ impl<'a, 'src: 'a> Resolver<'a, 'src> {
                 Type::Applied{arguments,..}|Type::Tuple(arguments)=>arguments.iter().any(|a|has_region(&a.value)),
                 Type::Frozen(inner)|Type::Reference{inner,..}=>has_region(&inner.value),
                 Type::Named(_)=>false,
+                Type::Projection {..}=>false,
             }
         }
         if f.is_async || !f.region_parameters.is_empty() || f.result_existential.is_some()
@@ -975,6 +977,7 @@ impl<'a, 'src: 'a> Resolver<'a, 'src> {
     }
     fn ty(&self, t: &mut Spanned<Type<'a>>) {
         match &mut t.value {
+            Type::Projection{..} => self.errors.borrow_mut().push(Diagnostic{phase:Phase::Type,span:t.span,message:"associated type projection outside trait signature not established".into()}),
             Type::Named(n) => {
                 if self.type_parameters.borrow().contains(*n) {
                     return;

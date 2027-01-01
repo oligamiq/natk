@@ -395,3 +395,14 @@ fn where_trait_bound_formatting_preserves_inline_and_deferred_proof(){
     assert!(out.contains("f<T: A, U>"),"{out}");assert!(out.contains("where U: B"),"{out}");
     assert_eq!(format(&out,4,false).as_deref(),Some(out.as_str()));
 }
+
+#[test]
+fn associated_item_formatter_preserves_source_contract_and_execution(){
+    let source=include_str!("../../../natk-core/tests/fixtures/trait-foundation/associated-item.nk");
+    let out=format(source,4,false).expect("associated type formatting");
+    assert!(out.contains("type Item;"),"{out}");
+    assert!(out.contains("type Item = u64;"),"{out}");
+    assert!(out.contains("Self::Item"),"{out}");
+    assert_eq!(format(&out,4,false).as_deref(),Some(out.as_str()));
+    assert_eq!(natk_core::execute(&natk_core::compile(&out).unwrap(),100_000).unwrap(),natk_core::Value::U64(42));
+}

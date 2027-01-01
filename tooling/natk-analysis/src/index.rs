@@ -631,6 +631,8 @@ impl<'a> Index<'a> {
     fn ty(&mut self, t: &Spanned<Type<'a>>) {
         match &t.value {
             Type::Named(n) => self.type_ref(n, t.span),
+            // Trait projections are not nominal symbols; no fabricated target.
+            Type::Projection{..}=>{},
             Type::RegionApplied { name, .. } => self.type_ref(name.value, name.span),
             Type::Applied { name, arguments } => {
                 self.type_ref(name.value, name.span);

@@ -34,6 +34,7 @@ pub struct ImplDecl<'src> {
     pub target: Spanned<&'src str>,
     pub arguments: Vec<Spanned<Type<'src>>>,
     pub methods: Vec<Spanned<Function<'src>>>,
+    pub associated_types: Vec<Spanned<AssociatedTypeDefinition<'src>>>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImplParameter<'src> {
@@ -46,6 +47,16 @@ pub struct TraitDecl<'src> {
     pub public: bool,
     pub name: Spanned<&'src str>,
     pub methods: Vec<Spanned<TraitMethod<'src>>>,
+    pub associated_types: Vec<Spanned<AssociatedTypeDeclaration<'src>>>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssociatedTypeDeclaration<'src> {
+    pub name: Spanned<&'src str>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssociatedTypeDefinition<'src> {
+    pub name: Spanned<&'src str>,
+    pub ty: Spanned<Type<'src>>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TraitMethod<'src> {
@@ -286,6 +297,8 @@ pub enum ReceiverMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Type<'src> {
     Named(&'src str),
+    /// Static associated type projection, not a physical layout.
+    Projection { owner: Spanned<&'src str>, member: Spanned<&'src str> },
     Applied {
         name: Spanned<&'src str>,
         arguments: Vec<Spanned<Self>>,

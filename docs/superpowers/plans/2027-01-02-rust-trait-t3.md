@@ -37,7 +37,7 @@ Files: natk-core/src/lexer.rs, parser.rs, modules.rs, tooling/natk-analysis/src/
 
 Files: ast.rs, lexer.rs/parser.rs, trait_contracts.rs, modules.rs and all exhaustive consumers, actual trait tests and tooling.
 
-- [ ] RED actual:
+- [x] RED actual:
 ```natk
 trait Select { type Item; fn select(x: Self) -> Self::Item; }
 #[copy] struct Counter { count: u64 }
@@ -48,9 +48,11 @@ impl Select for Counter {
 fn main() -> u64 { let c = Counter{count:42}; return Counter::select(c); }
 ```
 Test declared Item missing, extra, repeated (incl unused marker trait), unknown alias, generic/region/unresolved projection rejected, self-cycle/alias cycle rejected (definition right side concrete no projection in T3b-I), nominal same lane wrong signature rejected, alias resolution across modules, nonCopy associated actual result returned once.
-- [ ] Add TraitDecl.associated_types vector with spans (member identifier), ImplDecl.associated_types vector with member name+explicit Type and span; no default values. Parser trait and impl accept interleaved type member and methods, retain whole original spans for formatter; reject type item in inherent impl. Add distinct Type::Projection { owner: Spanned<&str>, member: Spanned<&str> } only in type syntax; in first slice only Self::Item in trait method signature. No type parser leakage into expression qualified names. Add explicit unsupported diagnostic to every other consumer until T3b-II.
-- [ ] trait_contracts::validate_decl verifies unique names, symbolic Self::member refers to exact declared associated name; no layout identity yet. validate_impl verifies exact required names and concrete RHS shapes in impl module (resolved identity, not spelling). Compare method expected signature by replacing Self::member with exact resolved associated type shape, then existing signature method equality. For impl method source signature first slice concrete type syntax; no new auto projection in impl body. Reuse the existing canonical declaration map in modules.rs, not text substitution. Missing/extra check before callable registration.
-- [ ] GREEN actual T3b-I run and error cases, old T1/2/3a and typed/formatter gates. Any future projection acceptance remains explicit in T3b-II.
+- [x] Add TraitDecl.associated_types vector with spans (member identifier), ImplDecl.associated_types vector with member name+explicit Type and span; no default values. Parser trait and impl accept interleaved type member and methods, retain whole original spans for formatter; reject type item in inherent impl. Add distinct Type::Projection { owner: Spanned<&str>, member: Spanned<&str> } only in type syntax; in first slice only Self::Item in trait method signature. No type parser leakage into expression qualified names. Add explicit unsupported diagnostic to every other consumer until T3b-II.
+- [x] trait_contracts::validate_decl verifies unique names, symbolic Self::member refers to exact declared associated name; no layout identity yet. validate_impl verifies exact required names and concrete RHS shapes in impl module (resolved identity, not spelling). Compare method expected signature by replacing Self::member with exact resolved associated type shape, then existing signature method equality. For impl method source signature first slice concrete type syntax; no new auto projection in impl body. Reuse the existing canonical declaration map in modules.rs, not text substitution. Missing/extra check before callable registration.
+- [x] GREEN actual T3b-I run and error cases, old T1/2/3a and typed/formatter gates. Any future projection acceptance remains explicit in T3b-II.
+
+T3b-I implementation evidence: actual RED PID1560766 (Parse 19..23: found type, expected fn or }), then 19 trait tests passed PID1565383 (both profiles actual output 42, exact alias/nominal mismatch, nonCopy result, nested tuple, missing/duplicate/unknown/cycle/default/ordinary projection rejected). Tooling analysis and formatter each 27 passed PID1565762. Type::Projection parser is intentionally restricted to trait signature grammar; no ordinary function/impl RHS projection accepted until T3b-II. Associated type declarations and definitions are checked before callable publication in the selected trait/nominal pair, using source-resolved Shape; no dynamic dispatch or added layout. Native associated type syntax remains unimplemented. Final scoped regression PID1568493 exited 0: 315 core passes (1 existing ignored), CLI 42, LSP 14, plus prior analysis/formatter 54 = 425 passes, including actual Native typed and region source regressions. No additional Cargo target.
 
 ### Task 3 (T3b-II): bounded projection resolution
 

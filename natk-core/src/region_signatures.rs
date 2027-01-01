@@ -29,7 +29,7 @@ fn region_type(ty: &Type<'_>) -> bool {
         Type::Applied { arguments, .. } | Type::Tuple(arguments) =>
             arguments.iter().any(|t| region_type(&t.value)),
         Type::Frozen(inner) | Type::Reference { inner, .. } => region_type(&inner.value),
-        Type::Named(_) => false,
+        Type::Named(_) | Type::Projection { .. } => false,
     }
 }
 pub(crate) fn region_struct(s: &StructDecl<'_>) -> bool {
