@@ -231,9 +231,14 @@ fn function_hash(
             .chain(f.region_parameters.iter())
             .collect();
         binders.sort_by_key(|p| p.span.start);
-        let digest = binders
-            .into_iter()
-            .fold(0, |h, t| roll(h, module_span(t.span)));
+        let digest = binders.into_iter().fold(0, |h, t| {
+            let inline = f.type_bounds.iter().find(|bound| {
+                bound.value.parameter.span == t.span && bound.span.end <= last.start
+            });
+            roll(h, module_span(inline.map_or(t.span, |bound| {
+                (bound.value.parameter.span.start..bound.value.contract.span.end).into()
+            })))
+        });
         prefix = roll(
             prefix,
             make(
@@ -245,6 +250,23 @@ fn function_hash(
                 0,
             ),
         );
+    }
+    // Deferred bounds preserve their actual source location (rather than
+    // reconstructing a different inline token sequence for the oracle).
+    let mut deferred: Vec<_> = f.type_bounds.iter().filter(|bound| {
+        !f.type_parameters.iter().any(|t| t.span == bound.value.parameter.span)
+    }).collect();
+    if !deferred.is_empty() {
+        deferred.sort_by_key(|bound| bound.value.parameter.span.start);
+        let first = deferred[0].value.parameter.span.start;
+        let where_at = tokens.iter().rev().find(|t| {
+            t.span.start >= f.name.span.end && t.span.end <= first
+                && matches!(t.value, Token::Ident("where"))
+        }).unwrap().span.start;
+        let end = deferred.last().unwrap().value.contract.span.end;
+        let digest=deferred.iter().fold(0, |h,bound| roll(h,module_span(
+            (bound.value.parameter.span.start..bound.value.contract.span.end).into())));
+        prefix=roll(prefix,make(26,(where_at..end).into(),deferred.len() as u64,0,digest,0));
     }
     let params = f.parameters.iter().fold(0u64, |h, a| {
         let value = if let Some(mode) = a.value.receiver {
@@ -638,6 +660,10 @@ fn module_parser_accepts_actual_bootstrap_files_and_rejects_malformed() {
         include_str!("../../bootstrap/module_parser.nk"),
         include_str!("../../examples/codes/bootstrap-module-file.nk"),
         "fn foo(x:u64)->u64 {x+1}",
+        "trait A{}trait B{}fn foo<T:A,U>(x:T,y:U)->u64 where U:B{return 42;}",
+        "trait A{}fn foo<T>(x:T) where T:A{return;}",
+        "trait A{}fn foo<T>(where:T)->T where T:A{return where;}",
+        "struct where{v:u64}fn where(x:where)->where{return x;}",
         "fn same<'a>(x:Counter @ id<'a>)->Counter @ id<'a>{return x;}",
         "fn same<T,'a>(x:T @ id<'a>)->T @ id<'a>{return x;}fn elide(x:Counter @ id)->Counter @ id{return x;}",
         "struct Store<'a>{size:u64}struct Node{value:u64}struct List<'a>{nodes:Store<'a>,head:Node @ id<'a>}fn keep<'a>(x:List<'a>)->List<'a>{return x;}",
@@ -678,6 +704,9 @@ fn module_parser_accepts_actual_bootstrap_files_and_rejects_malformed() {
         "struct S{x:}",
         "enum E{X()}",
         "fn f(x:u64,,){}",
+        "fn f<T>(x:T) where T:A,{}",
+        "fn f<T>(x:T) where T:A+B{}",
+        "fn f<T>(x:T) where T:{}",
         "fn f()->{}",
         "fn f(){",
         "pub resource R",

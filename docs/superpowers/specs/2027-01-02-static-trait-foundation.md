@@ -149,3 +149,24 @@ implicit memory substitution/provider-as-type; hidden runtime String; Error/pani
 ABI or diagnostic metadata DSL; trait-implied Flavor optimization; marking
 unsupported compiler paths as implemented. No changes to ordinary generic
 memory/region syntax unless that phase is explicitly approved and proven.
+
+### Native T3a where parity (finite ordinary templates)
+
+The accepted deferred spelling mirrors Rust T3a: contextual `where` after
+an optional result type, one or more comma-separated `Parameter: Trait`
+pairs without a trailing comma. A parameter may be bounded inline or in the
+clause, not both, and each pair must identify an exact declared binder and
+visible trait. Distinct parameters can appear in either order. Ordinary uses
+of the identifier `where` remain valid. Bounds on nominal, associated, host,
+async or region signatures and multiple bounds on one binder remain outside
+this Native slice. No generalized associated projection or generic impl
+applicability is implied.
+
+The source-backed module parser retains original angle binders and a separate
+exact deferred-clause digest in the declaration header fingerprint. The
+signature checker derives the same exact per-binder contract span for inline
+and where, validates all declarations even when uninstantiated, uses existing
+owner/trait implementation evidence at each concrete demand, and selects
+qualified members through the caller's declared contract. No source rewriting,
+new runtime representation or dynamic dispatch is introduced. Unknown,
+duplicated or unimplemented contracts fail before artifact publication.

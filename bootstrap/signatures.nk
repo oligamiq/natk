@@ -41,6 +41,7 @@ use bootstrap::syntax::statement;
 use bootstrap::module_parser::item;
 use bootstrap::module_parser::generic_parameters;
 use bootstrap::module_parser::callable_generic_parameters;
+use bootstrap::module_parser::callable_where;
 use bootstrap::module_parser::callable_binder;
 use bootstrap::module_parser::CallableBinder;
 use bootstrap::module_parser::impl_parameter_at;
@@ -293,15 +294,38 @@ fn validate_template(s:&Input,n:SyntaxNode,g:SyntaxNode)->bool{
 }
 // Validate the declaration first, then exact concrete owner evidence at
 // every callable demand including marker traits and cached environments.
-fn validate_bounds(s:&Input,symbols:&Block,types:&Block,scope:u64,g:SyntaxNode,env:u64)->bool{
-    if g.name_end==0{return true;}
-    if g.aux!=0||g.count==0||g.count>16{return false;}
-    let mut p:u64=g.body_start;let mut i:u64=0;
+// Merge only exact source spans, never grant a contract based on the
+// concrete argument's coincidental method spelling. Inverted span is an
+// invalid (duplicate inline/deferred or repeated deferred) binding.
+fn normalized_contract(s:&Input,q:CallableBinder,w:SyntaxNode)->Span{
+    let mut contract:Span=q.contract;let mut pos:u64=w.body_start;let mut i:u64=0;
+    while i<w.count{
+        let bound:CallableBinder=callable_binder(&s,pos,w.body_end);
+        if !bound.valid||bound.contract.end==0{return Span{start:1,end:0};}
+        if same(&s,q.name.start,q.name.end,bound.name.start,bound.name.end){
+            if contract.end!=0{return Span{start:1,end:0};}contract=bound.contract;
+        }
+        pos=token_span(next(&s,bound.end)).end;i=i+1;
+    }
+    return contract;
+}
+fn validate_bounds(s:&Input,symbols:&Block,types:&Block,scope:u64,g:SyntaxNode,body:u64,env:u64)->bool{
+    // Host and region declarations cannot admit where, and generic host
+    // templates have body_start before their formal parameter list.
+    if g.count==0||g.aux!=0||body<=g.end{return g.name_end==0;}
+    let mut w:SyntaxNode=empty();
+    match callable_where(&s,g.end,body){Parsed::Ok(v)=>{w=v;},Parsed::Err(e)=>{return false;},}
+    if g.name_end==0&&w.count==0{return true;}
+    if g.count>16||w.count>g.count{return false;}
+    let mut p:u64=g.body_start;let mut i:u64=0;let mut matched:u64=0;
     while i<g.count{
         let q:CallableBinder=callable_binder(&s,p,g.body_end);
         if !q.valid{return false;}
-        if q.contract.end!=0{
-            let contract:u64=lookup(&s,&symbols,scope,q.contract.start,q.contract.end);
+        let proof:Span=normalized_contract(&s,q,w);
+        if proof.start>proof.end{return false;}
+        if proof.end!=0{
+            if w.count!=0&&proof.start>=w.body_start&&proof.end<=w.body_end{matched=matched+1;}
+            let contract:u64=lookup(&s,&symbols,scope,proof.start,proof.end);
             if symbol_field(&symbols,contract,0)!=2||symbol_field(&symbols,contract,6)!=71{return false;}
             if env!=0{
                 let ty:u64=layout_argument(&types,env,i);
@@ -310,24 +334,26 @@ fn validate_bounds(s:&Input,symbols:&Block,types:&Block,scope:u64,g:SyntaxNode,e
         }
         p=token_span(next(&s,q.end)).end;i=i+1;
     }
-    return true;
+    return matched==w.count;
 }
-// The caller's original declaration is the sole source of its bound
-// contract. Its concretized argument identity lives in its own environment.
+// The caller's original declaration is the sole source of its contract.
 fn caller_bound(s:&Input,symbols:&Block,t:&Block,caller:u64,a:u64,b:u64)->u64{
     let sym:u64=record_field(&t,caller,1);
     if symbol_field(&symbols,sym,0)!=2||symbol_field(&symbols,sym,6)!=60||(symbol_field(&symbols,sym,7)&8)==0{return missing();}
     let scope:u64=record_field(&t,caller,2);
     match callable_generic_parameters(&s,symbol_field(&symbols,sym,3),symbol_field(&symbols,sym,5)){
         Parsed::Ok(g)=>{
-            if g.name_end==0{return missing();}
+            let mut w:SyntaxNode=empty();let body:u64=record_field(&t,caller,8);
+            match callable_where(&s,g.end,body){Parsed::Ok(v)=>{w=v;},Parsed::Err(e)=>{return missing();},}
+            if g.name_end==0&&w.count==0{return missing();}
             let mut p:u64=g.body_start;let mut i:u64=0;
             while i<g.count{
                 let q:CallableBinder=callable_binder(&s,p,g.body_end);
                 if !q.valid{return missing();}
                 if same(&s,a,b,q.name.start,q.name.end){
-                    if q.contract.end==0{return missing();}
-                    return lookup(&s,&symbols,scope,q.contract.start,q.contract.end);
+                    let proof:Span=normalized_contract(&s,q,w);
+                    if proof.end==0||proof.start>proof.end{return missing();}
+                    return lookup(&s,&symbols,scope,proof.start,proof.end);
                 }
                 p=token_span(next(&s,q.end)).end;i=i+1;
             }
@@ -1566,7 +1592,7 @@ fn discover_instances(s:&Input,symbols:&Block,types:&mut Block,t:&mut Block,scan
                                             if associated{match method_impl_parameters(&s,&symbols,sym){Parsed::Ok(p)=>{impl_params=p;},Parsed::Err(e)=>{return bad(2,e.start,e.end);},}}
                                             let env:LayoutResult=intern_callable_env(&s,&mut types,scope,caller_args.environment,sym,target_scope,n,callee,self_ty,impl_params);
                                             if env.code!=0{return bad(2,env.start,env.end);}
-                                            match callable_generic_parameters(&s,n.name_end,n.end){Parsed::Ok(g)=>{if !validate_bounds(&s,&symbols,&types,target_scope,g,env.value){return bad(2,callee.start,callee.end);}},Parsed::Err(e)=>{return bad(1,e.start,e.end);},}
+                                            match callable_generic_parameters(&s,n.name_end,n.end){Parsed::Ok(g)=>{if !validate_bounds(&s,&symbols,&types,target_scope,g,n.body_start,env.value){return bad(2,callee.start,callee.end);}},Parsed::Err(e)=>{return bad(1,e.start,e.end);},}
                                             let args:TypeArguments=TypeArguments{valid:1,count:callee.arity,environment:env.value};
                                             let mut target:u64=missing();
                                             if associated{target=find_associated_instance(&t,sym,args);}else{target=find_instance(&t,sym,args);}
@@ -1862,7 +1888,7 @@ pub fn collect_initial(s:&Input,symbols:&Block,types:&mut Block,t:&mut Block)->S
                             has_templates=true;
                             if !associated&&owner==0&&word(&s,n.name_start,n.name_end,"main"){return bad(3,n.name_start,n.name_end);}
                             match callable_generic_parameters(&s,n.name_end,n.end){
-                                Parsed::Ok(g)=>{if ((n.aux&8)!=0&&!validate_template(&s,n,g))||!validate_bounds(&s,&symbols,&types,owner,g,0)||(associated&&!associated_header(&s,&symbols,owner,n,g,impl_params)){return bad(2,n.name_end,g.end);}},
+                                Parsed::Ok(g)=>{if ((n.aux&8)!=0&&!validate_template(&s,n,g))||!validate_bounds(&s,&symbols,&types,owner,g,n.body_start,0)||(associated&&!associated_header(&s,&symbols,owner,n,g,impl_params)){return bad(2,n.name_end,g.end);}},
                                 Parsed::Err(e)=>{return bad(1,e.start,e.end);},
                             }
                         }else{

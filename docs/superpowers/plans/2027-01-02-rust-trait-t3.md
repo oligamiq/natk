@@ -68,3 +68,49 @@ Two exact same-spelling trait names in independent modules map to different Item
 T3b-II slice: ordinary bounded function signature projections and nested signature types only. Explicit local/body generic type projections, concrete nominal projections, trait impl signatures using Self::Item, projection equality predicates, generic/blanket impls, associated defaults and regions remain rejected. Actual RED PID1604006/1604186 parse 236..238; GREEN PID1611507 trait26, both build profiles actual output 42, exact same-owner distinct traits (nonCopy results), nested where forwarding, generic nominal RHS and nested result layout, same-spelling parameter capture control, unused missing/unbound/region and invalid evidence tests. Source-linker canonicalizes RHS in the implementation module and specialization lowers it without caller substitutions; exact selected pair remains source metadata only.
 
 Final scoped regression PID1612752 exit0: core231, analysis/formatter56, CLI51, LSP14 = 352 passes; earlier T3b-I full 425 retained. Latest strict Rust release CLI compiled the immutable canonical Native N1 source (1914c53, source exact vs N1 9fb104e), raw Stage0 757699 bytes SHA256 `1dc4475d55c601629b15084cb9d0f12d349ef709a5dbee2d0f313aa1b56d75af`, byte-identical to previously executed N1 Stage0; wasm-tools validated. No Native N2 draft was included.
+
+### Native T3a: bounded where parity
+
+**Goal:** Accept existing Rust T3a where clauses only on the finite ordinary
+function template surface and use the identical T2 concrete trait proof.
+
+**Implementation:** `bootstrap/module_parser.nk` parses contextual `where`
+after the optional result, preserves exact binder/contract spans and rolls
+the deferred digest into the existing header fingerprint. The existing
+binder list remains unchanged; do not rewrite source or widen the region,
+associated/host/async, nominal or trait-method grammar. `callable_where`
+revisits the original admitted header up to the actual body delimiter.
+`bootstrap/signatures.nk` normalizes both inline and deferred contract spans
+for every declared binder, rejecting duplicate and undeclared clauses before
+specialization. Existing exact trait declaration lookup, per-instance owner
+proof and caller-qualified member selection consume that same normalized
+contract. No new runtime representation, dynamic dispatch, generalized
+projection or relaxed verification limit.
+
+- [x] Actual frozen E4c RED: prior nine T2 positive fixtures execute 42,
+  existing Rust `where-bounded` fails Native syntax112 and publishes nothing.
+- [x] Actual first candidate 106 Debug/Release cases GREEN. Ten where source
+  equivalents produce the same raw artifact bytes as inline bounds, execute
+  42 and are memoryless; contextual identifier `where` still works. Exact
+  negative undeclared/duplicate/unknown trait/private/wrong alias/marker,
+  unsupported generic-origin/region/associated/async/host/aggregate and
+  malformed multi-bound/trailing comma all reject without artifact.
+- [x] Independent structural/hash Rust↔Native parser oracle, including
+  inline/mixed and deferred original span digest, exact scopes and malformed
+  syntax; selected existing bootstrap/trait tests: actual 41 passes, zero
+  failed (lexer2+3, module4 incl. exact mixed/where AST digest, parser4,
+  syntax2, trait26). Supplemental actual layout13, resolver7, signatures7
+  (including full bootstrap backing/host index proof) pass: 68 total.
+- [x] Actual current Rust CLI Stage0 SHA256
+  654dfb8b1f276ed4238602daac6cda8df8e8198f2c0746a1676712fa1467942a;
+  three Native generations identical 851325B SHA256
+  cf86ea4bb889c1ad6d5e34486f44515729cc22006e3a1f9ff0de6191fd249188;
+  source SHA256 fa587bdaee355cecaecdea926f1ffe7e5cd369b4b36f93cabb570c30828c763f.
+  Full N1/N2, T1/T2/where, region418/Flavor/async/Web, private E4c constructor
+  and owner transfer (all prior ordinary files byte-identical), actual CI
+  scalar/warning/invalid controls pass. Browser 761103B and P3-only 803875B
+  actual 106 trait/where and N2 checks, target/safety/ordinary parity pass.
+  Exact gated overlay source pins unchanged; 14 composition and 6 build
+  tool tests pass. Existing CI trait-bound step runs the expanded suite.
+- [ ] Scoped commit and immutable source pin readback; no public runtime
+  projection or panic payload work.
