@@ -167,4 +167,33 @@ natk check book/examples/region-owner-discard.nk
 
 他のモジュールから管理領域を返す関数を導入する場合にも、実際の呼出しと終端処理の証明が必要である。単に import しただけでは根拠にならない。管理領域を一般に開いて任意の操作をする規則、割当て済みの ID や子資源の生存性、実行時の領域表現・物理 lowering は未実装である。
 
+## 管理オブジェクトを普通の関数に移して戻す（E3c のソース検証）
+
+E3b では、新規管理資源を受け取った普通の関数が直接終端処理した。E3c では、すでに所有する一つの管理資源を別の関数へ移し、同じ領域の所有資源として戻せる限定的な契約を検証する。
+
+```nk
+{{#include ../examples/region-owner-transfer.nk}}
+```
+
+`pass<'a>(a: Arena<'a>) -> Arena<'a>` の領域引数は呼出し側の領域との関係を表す。戻り値は `exists` で新しい領域を作る形ではない。内部の `let b = a` と `return b` は、管理資源をコピーせず、その所有位置を線形に移す。呼出し側の `let next=pass(arena)` では `arena` が移動済みとなり、`next` が同じ領域の唯一の所有者になる。元の資源に予約枠や子要素がないという既存の証明も引き継ぐため、この例では `next.raw` を閉じる契約を検証できる。
+
+これまでの通常の領域付き関数における ID の関係検査は、所有資源の一意な移動を証明するものではない。E3c の線形移動の契約では、正規生成由来の一つの所有資源、同一の管理型と領域関係を持つ一入力・一出力、変更不可の名前移動、終端の名前の返却を別に検証する。任意の処理や効果を持つ関数、複数の管理資源の入力、新規割当てによる領域の置換はこの契約に含まれない。
+
+次の例は移動済みの `arena` の資源を再使用しようとするため拒否される。
+
+```nk
+{{#include ../examples/region-owner-transfer-moved.nk}}
+```
+
+```sh
+natk check book/examples/region-owner-transfer.nk
+# region signature source checked; public representation and owner provenance are not established
+natk check book/examples/region-owner-transfer-moved.nk
+# ordinary existential owner disposition not established
+```
+
+前者は Native status 119、後者は status 122 であり、どちらも非ゼロ終了し Wasm は出力しない。移動済みの所有資源を二重に渡す、戻ってきた所有資源を捨てる、異なる管理型の関数を呼ぶことも拒否される。同じ綴りの型や関数を別のモジュールに定義しても、リンクされた型と呼出し先が一致する必要がある。
+
+同じ限定的な移動契約を使い、E3a のように結果を存在束縛付きで再包装して返すことも検証できる。ここでも元の領域識別子を保つだけであり、新しい領域や実行時 ID を作るものではない。一般の所有資源の受け渡し、可変アクセス、割当て済みの子資源の生存性、物理 lowering は別段階である。
+
 **演習：** 二入力の領域に名前を別々に付け、出力を一方に固定する関数を考える。どちらの入力を返せるか、条件分岐ごとに説明する（この段階ではソース関係のみ）。

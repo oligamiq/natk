@@ -79,4 +79,10 @@ test ! -e "$tmp/region-owner-disposition.wasm"
 reject region-owner-discard 'ordinary existential owner disposition not established' check book/examples/region-owner-discard.nk
 reject region-owner-discard-build 'ordinary existential owner disposition not established' build book/examples/region-owner-discard.nk -o "$tmp/region-owner-discard.wasm"
 test ! -e "$tmp/region-owner-discard.wasm"
+reject region-owner-transfer 'region signature source checked; public representation and owner provenance are not established' check book/examples/region-owner-transfer.nk
+reject region-owner-transfer-build 'public representation and owner provenance are not established' build book/examples/region-owner-transfer.nk -o "$tmp/region-owner-transfer.wasm"
+test ! -e "$tmp/region-owner-transfer.wasm"
+reject region-owner-transfer-moved 'ordinary existential owner disposition not established' check book/examples/region-owner-transfer-moved.nk
+reject region-owner-transfer-moved-build 'ordinary existential owner disposition not established' build book/examples/region-owner-transfer-moved.nk -o "$tmp/region-owner-transfer-moved.wasm"
+test ! -e "$tmp/region-owner-transfer-moved.wasm"
 printf 'Current tutorial verification: %s cases passed; 0 failed\n' "$passed"
