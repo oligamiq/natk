@@ -418,22 +418,57 @@ pub fn impl_parameter_at(s:&Input,params:SyntaxNode,ordinal:u64)->Parsed{
     }
     return Parsed::Err(Span{start:at,end:at});
 }
+// Trait signatures reuse the real header parser's semicolon path but
+// are a distinct non-host node and can never register a callable.
+pub fn trait_method(s:&Input,at:u64,limit:u64)->Parsed{
+    let tok:Token=next(&s,at);let p:Span=token_span(tok);
+    if !keyword(&s,tok,"fn"){return Parsed::Err(p);}
+    match function_item(&s,p.start,p.end,limit,0,0,true,true){
+        Parsed::Ok(m)=>{
+            if (m.aux&72)!=0{return Parsed::Err(Span{start:m.start,end:m.end});}
+            return Parsed::Ok(make(73,m.start,m.end,m.name_start,m.name_end,m.body_start,m.body_end,m.count,m.aux,m.hash,0));
+        },Parsed::Err(e)=>{return Parsed::Err(e);},
+    }
+}
+fn trait_item(s:&Input,start:u64,at:u64,limit:u64,flags:u64)->Parsed{
+    let name:Token=next(&s,at);let n:Span=token_span(name);
+    let open:Token=next(&s,n.end);let o:Span=token_span(open);
+    if !identity(name)||symbol(&s,open)!=123||o.end>limit{return Parsed::Err(n);}
+    let mut pos:u64=o.end;let mut count:u64=0;let mut digest:u64=0;
+    while pos<limit{
+        let close:Token=next(&s,pos);let p:Span=token_span(close);
+        if p.end>limit{return Parsed::Err(p);}
+        if symbol(&s,close)==125{return Parsed::Ok(make(71,start,p.end,n.start,n.end,o.end,p.start,count,flags,span_hash(n),digest));}
+        match trait_method(&s,pos,limit){
+            Parsed::Ok(m)=>{if m.end<=pos{return Parsed::Err(p);}count=count+1;digest=roll(digest,m.hash);pos=m.end;},
+            Parsed::Err(e)=>{return Parsed::Err(e);},
+        }
+    }
+    return Parsed::Err(o);
+}
 fn impl_item(s:&Input,start:u64,at:u64,limit:u64)->Parsed{
     let mut params:SyntaxNode=make(0,0,0,0,0,0,0,0,0,0,0);
     match impl_parameters(&s,at,limit){Parsed::Ok(p)=>{params=p;},Parsed::Err(e)=>{return Parsed::Err(e);},}
     let mut target:SyntaxNode=params;
     match type_parse(&s,params.end,limit){Parsed::Ok(t)=>{if t.kind!=20&&t.kind!=23{return Parsed::Err(Span{start:t.start,end:t.end});}target=t;},Parsed::Err(e)=>{return Parsed::Err(e);},}
-    if (params.count==0)!=(target.kind==20){return Parsed::Err(Span{start:target.start,end:target.end});}
+    let mut trait_head:Span=Span{start:0,end:0};let mut item_kind:u64=68;
+    let probe:Token=next(&s,target.end);let ph:Span=token_span(probe);
+    if keyword(&s,probe,"for"){
+        if params.count!=0||target.kind!=20{return Parsed::Err(Span{start:target.start,end:target.end});}
+        trait_head=Span{start:target.name_start,end:target.name_end};item_kind=72;
+        match type_parse(&s,ph.end,limit){Parsed::Ok(t)=>{if t.kind!=20{return Parsed::Err(Span{start:t.start,end:t.end});}target=t;},Parsed::Err(e)=>{return Parsed::Err(e);},}
+    }else if (params.count==0)!=(target.kind==20){return Parsed::Err(Span{start:target.start,end:target.end});}
     let owner:Span=Span{start:target.name_start,end:target.name_end};
     let open:Token=next(&s,target.end);let o:Span=token_span(open);
     if symbol(&s,open)!=123||o.end>limit{return Parsed::Err(o);}
     let mut flags:u64=0;let mut head:u64=span_hash(owner);
     if params.count>0||target.kind==23{flags=8;head=roll(roll(head,params.hash),target.hash);}
+    if item_kind==72{head=roll(span_hash(trait_head),head);}
     let mut pos:u64=o.end;let mut count:u64=0;let mut digest:u64=0;
     while pos<limit{
         let t:Token=next(&s,pos);let p:Span=token_span(t);
         if p.end>limit{return Parsed::Err(p);}
-        if symbol(&s,t)==125{return Parsed::Ok(make(68,start,p.end,owner.start,owner.end,o.end,p.start,count,flags,head,digest));}
+        if symbol(&s,t)==125{return Parsed::Ok(make(item_kind,start,p.end,owner.start,owner.end,o.end,p.start,count,flags,head,digest));}
         match associated_method(&s,pos,limit){
             Parsed::Ok(m)=>{if m.end<=pos{return Parsed::Err(p);}count=count+1;digest=roll(digest,m.hash);pos=m.end;},
             Parsed::Err(e)=>{return Parsed::Err(e);},
@@ -468,6 +503,7 @@ pub fn item(s:&Input,at:u64,limit:u64)->Parsed {
         if attrs_count!=0{return Parsed::Err(p);}
         return named_resource(&s,start.start,p.end,limit,flags);
     }
+    if keyword(&s,t,"trait"){if attrs_count!=0{return Parsed::Err(p);}return trait_item(&s,start.start,p.end,limit,flags);}
     if keyword(&s,t,"impl"){if attrs_count!=0||flags!=0{return Parsed::Err(p);}return impl_item(&s,start.start,p.end,limit);}
     if keyword(&s,t,"struct"){return aggregate(&s,start.start,p.end,limit,flags,attrs_hash,true);}
     if keyword(&s,t,"enum"){return aggregate(&s,start.start,p.end,limit,flags,attrs_hash,false);}

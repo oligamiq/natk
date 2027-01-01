@@ -47,6 +47,8 @@ use bootstrap::resolve::record_count as symbol_count;
 use bootstrap::resolve::record_field as symbol_field;
 use bootstrap::resolve::lookup;
 use bootstrap::resolve::find_associated;
+use bootstrap::resolve::find_concrete_associated;
+use bootstrap::resolve::Resolution as SymbolResolution;
 use bootstrap::resolve::method_impl_parameters;
 use bootstrap::resolve::request_target;
 use bootstrap::layout::type_lookup;
@@ -1541,7 +1543,12 @@ fn discover_instances(s:&Input,symbols:&Block,types:&mut Block,t:&mut Block,scan
                                         let mut receiver:u64=bound_type_in_env(&s,&types,caller_args.environment,head.left_start,head.left_end);
                                         let parameter:bool=receiver!=0&&!(word(&s,head.left_start,head.left_end,"Self")&&callable_self_type(&types,caller_args.environment)!=0);
                                         if receiver==0{receiver=type_lookup(&s,&types,scope,head.left_start,head.left_end);}
-                                        let sym:u64=find_associated(&s,&symbols,scope,type_declaration_symbol(&types,receiver),head.right_start,head.right_end);
+                                        let mut sym:u64=find_associated(&s,&symbols,scope,type_declaration_symbol(&types,receiver),head.right_start,head.right_end);
+                                        if !parameter{
+                                            let selected:SymbolResolution=find_concrete_associated(&s,&symbols,scope,type_declaration_symbol(&types,receiver),head.right_start,head.right_end);
+                                            if selected.code!=0{return bad(2,selected.start,selected.end);}
+                                            sym=selected.value;
+                                        }
                                         if parameter&&(sym==missing()||(symbol_field(&symbols,sym,7)&8)!=0){return bad(2,head.start,head.end);}
                                         if sym!=missing()&&(symbol_field(&symbols,sym,7)&8)==0{
                                             let mut target:u64=missing();

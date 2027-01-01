@@ -36,6 +36,8 @@ use bootstrap::syntax::SyntaxNode;
 use bootstrap::syntax::Parsed;
 use bootstrap::module_parser::item;
 use bootstrap::module_parser::associated_method;
+use bootstrap::module_parser::trait_method;
+use bootstrap::module_parser::receiver_parameter;
 use bootstrap::module_parser::impl_parameters;
 use bootstrap::module_parser::impl_parameter_at;
 use bootstrap::module_parser::generic_parameters;
@@ -194,10 +196,10 @@ fn scan_source(s:&Input,t:&mut Block,id:u64,st:u64,en:u64,trusted_typed:bool)->R
             Parsed::Ok(n)=>{
                 if n.end<=p||n.end>en||((n.aux&8)!=0&&n.kind!=60&&n.kind!=65&&n.kind!=64&&n.kind!=62&&n.kind!=68&&!(n.kind==63&&trusted_typed)){return err(2,p,n.end);}
                 if n.kind==66&&id!=0{return err(2,n.start,n.end);}
-                if n.kind==68{
-                    if !add(&mut t,4,id,n.name_start,n.name_end,n.start,n.end,68,n.aux,missing()){return err(8,n.start,n.end);}
+                if n.kind==68||n.kind==72{
+                    if !add(&mut t,4,id,n.name_start,n.name_end,n.start,n.end,n.kind,n.aux,missing()){return err(8,n.start,n.end);}
                 }
-                if n.kind!=66&&n.kind!=61&&n.kind!=68{
+                if n.kind!=66&&n.kind!=61&&n.kind!=68&&n.kind!=72{
                     if reserved(&s,n.name_start,n.name_end)||binding(&s,&t,id,n.name_start,n.name_end,false)!=missing(){return err(7,n.name_start,n.name_end);}
                     let self:u64=record_count(&t);
                     if !add(&mut t,2,id,n.name_start,n.name_end,n.start,n.end,n.kind,n.aux,self){return err(8,n.start,n.end);}
@@ -239,13 +241,44 @@ fn resolve_alias(s:&Input,t:&mut Block,id:u64)->Resolution{
     if !update(&mut t,id,target){return err(8,a,b);}
     return ok(target);
 }
+fn method_trait(t:&Block,method:u64)->u64{
+    let p:u64=record_field(&t,method,9);
+    if p==0||p==missing()||record_field(&t,p-1,6)!=72{return missing();}
+    let tr:u64=record_field(&t,p-1,9);
+    if tr==0||tr==missing(){return missing();}
+    return tr-1;
+}
+fn trait_visible(t:&Block,caller:u64,tr:u64)->bool{
+    if record_field(&t,tr,1)==caller{return true;}
+    let mut i:u64=0;while i<record_count(&t){
+        if record_field(&t,i,0)==3&&record_field(&t,i,1)==caller&&record_field(&t,i,8)==tr{return true;}
+        i=i+1;
+    }
+    return false;
+}
+pub fn find_concrete_associated(s:&Input,t:&Block,caller:u64,owner:u64,a:u64,b:u64)->Resolution{
+    if record_field(&t,owner,0)!=2{return ok(missing());}
+    let mut selected:u64=missing();let mut i:u64=0;
+    while i<record_count(&t){
+        if record_field(&t,i,0)==5&&record_field(&t,i,8)==owner&&same(&s,a,b,record_field(&t,i,2),record_field(&t,i,3)){
+            let tr:u64=method_trait(&t,i);
+            let mut visible:bool=record_field(&t,i,1)==caller||(record_field(&t,i,7)&1)!=0;
+            if tr!=missing(){visible=trait_visible(&t,caller,tr);}
+            if visible{if selected!=missing(){return err(7,a,b);}selected=i;}
+        }
+        i=i+1;
+    }
+    return ok(selected);
+}
 pub fn find_associated(s:&Input,t:&Block,caller:u64,owner:u64,a:u64,b:u64)->u64{
     if record_field(&t,owner,0)!=2{return missing();}
     let mut i:u64=0;
     while i<record_count(&t){
         if record_field(&t,i,0)==5&&record_field(&t,i,8)==owner&&same(&s,a,b,record_field(&t,i,2),record_field(&t,i,3)){
-            if record_field(&t,i,1)!=caller&&(record_field(&t,i,7)&1)==0{return missing();}
-            return i;
+            if method_trait(&t,i)==missing(){
+                if record_field(&t,i,1)!=caller&&(record_field(&t,i,7)&1)==0{return missing();}
+                return i;
+            }
         }
         i=i+1;
     }
@@ -288,6 +321,177 @@ fn enum_member_conflict(s:&Input,t:&Block,owner:u64,start:u64,end:u64)->bool{
         },Parsed::Err(e)=>{return true;},
     }
 }
+// Static trait signatures use source declaration identity, never layout IDs
+// or a fingerprint as equality. Builtin IDs live above any table row.
+fn trait_type_key(s:&Input,t:&Block,sc:u64,owner:u64,n:SyntaxNode)->u64{
+    let a:u64=n.name_start;let b:u64=n.name_end;
+    if n.kind==20{
+        if word(&s,a,b,"Self"){return owner;}
+        if word(&s,a,b,"u64"){return missing()-1;}
+        if word(&s,a,b,"bool"){return missing()-2;}
+        if word(&s,a,b,"str16"){return missing()-3;}
+    }
+    let id:u64=lookup(&s,&t,sc,a,b);
+    if id==missing(){return id;}
+    let k:u64=record_field(&t,id,6);
+    if k!=62&&k!=64&&k!=65{return missing();}
+    match generic_parameters(&s,record_field(&t,id,3),record_field(&t,id,5)){
+        Parsed::Ok(g)=>{if g.count==n.count{return id;}},Parsed::Err(e)=>{},
+    }
+    return missing();
+}
+fn trait_types_equal(s:&Input,t:&Block,owner:u64,ls:u64,l:SyntaxNode,rs:u64,r:SyntaxNode,depth:u64)->bool{
+    if depth>=64||l.kind!=r.kind||l.count!=r.count||l.aux!=r.aux{return false;}
+    if l.kind==20||l.kind==23{
+        let a:u64=trait_type_key(&s,&t,ls,owner,l);let b:u64=trait_type_key(&s,&t,rs,owner,r);
+        if a==missing()||a!=b{return false;}
+        if l.kind==20{return true;}
+    }
+    if l.kind!=21&&l.kind!=22&&l.kind!=23&&l.kind!=24{return false;}
+    let mut la:u64=l.body_start;let mut ra:u64=r.body_start;let mut i:u64=0;
+    while i<l.count{
+        let mut a:SyntaxNode=empty();let mut b:SyntaxNode=empty();
+        match type_parse(&s,la,l.body_end){Parsed::Ok(n)=>{a=n;},Parsed::Err(e)=>{return false;},}
+        match type_parse(&s,ra,r.body_end){Parsed::Ok(n)=>{b=n;},Parsed::Err(e)=>{return false;},}
+        if !trait_types_equal(&s,&t,owner,ls,a,rs,b,depth+1){return false;}
+        la=token_span(next(&s,a.end)).end;ra=token_span(next(&s,b.end)).end;i=i+1;
+    }
+    return true;
+}
+#[copy]
+struct TraitParameter{pub valid:bool,pub start:u64,pub end:u64,pub name_start:u64,pub name_end:u64,pub mode:u64,pub ty:SyntaxNode}
+fn bad_trait_parameter(a:u64,b:u64)->TraitParameter{return TraitParameter{valid:false,start:a,end:b,name_start:a,name_end:b,mode:0,ty:empty()};}
+fn trait_parameter(s:&Input,at:u64,limit:u64,first:bool)->TraitParameter{
+    if first{
+        match receiver_parameter(&s,at,limit){
+            Parsed::Ok(r)=>{return TraitParameter{valid:true,start:r.start,end:r.end,name_start:r.name_start,name_end:r.name_end,mode:r.aux,ty:empty()};},
+            Parsed::Err(e)=>{},
+        }
+    }
+    let name:Token=next(&s,at);let n:Span=token_span(name);
+    let colon:Token=next(&s,n.end);let c:Span=token_span(colon);
+    if !identity(name)||symbol(&s,colon)!=58||c.end>limit{return bad_trait_parameter(n.start,c.end);}
+    match type_parse(&s,c.end,limit){
+        Parsed::Ok(q)=>{return TraitParameter{valid:true,start:n.start,end:q.end,name_start:n.start,name_end:n.end,mode:0,ty:q};},
+        Parsed::Err(e)=>{return bad_trait_parameter(e.start,e.end);},
+    }
+}
+fn trait_parameter_unique(s:&Input,start:u64,limit:u64,p:TraitParameter,ordinal:u64)->bool{
+    let mut at:u64=start;let mut i:u64=0;
+    while i<ordinal{
+        let old:TraitParameter=trait_parameter(&s,at,limit,i==0);
+        if !old.valid||same(&s,old.name_start,old.name_end,p.name_start,p.name_end){return false;}
+        at=token_span(next(&s,old.end)).end;i=i+1;
+    }
+    return true;
+}
+fn trait_unit(t:SyntaxNode)->bool{return t.kind==24&&t.count==0;}
+fn trait_signature_equal(s:&Input,t:&Block,owner:u64,ls:u64,l:SyntaxNode,rs:u64,r:SyntaxNode)->bool{
+    if l.count!=r.count||(l.aux&56)!=(r.aux&56)||(l.aux&72)!=0||(r.aux&74)!=0{return false;}
+    let lo:Token=next(&s,l.name_end);let ro:Token=next(&s,r.name_end);
+    if symbol(&s,lo)!=40||symbol(&s,ro)!=40{return false;}
+    let lb:u64=token_span(lo).end;let rb:u64=token_span(ro).end;
+    let mut la:u64=lb;let mut ra:u64=rb;let mut i:u64=0;
+    while i<l.count{
+        let a:TraitParameter=trait_parameter(&s,la,l.end,i==0);let b:TraitParameter=trait_parameter(&s,ra,r.end,i==0);
+        if !a.valid||!b.valid||a.mode!=b.mode||!trait_parameter_unique(&s,lb,l.end,a,i)||!trait_parameter_unique(&s,rb,r.end,b,i){return false;}
+        if a.mode==0&&!trait_types_equal(&s,&t,owner,ls,a.ty,rs,b.ty,0){return false;}
+        la=a.end;ra=b.end;i=i+1;
+        if i<l.count{la=token_span(next(&s,la)).end;ra=token_span(next(&s,ra)).end;}
+    }
+    let mut lc:Token=next(&s,la);let mut rc:Token=next(&s,ra);
+    if symbol(&s,lc)==44{lc=next(&s,token_span(lc).end);}
+    if symbol(&s,rc)==44{rc=next(&s,token_span(rc).end);}
+    if symbol(&s,lc)!=41||symbol(&s,rc)!=41{return false;}
+    let arrow_l:Token=next(&s,token_span(lc).end);let arrow_r:Token=next(&s,token_span(rc).end);
+    let mut lt:SyntaxNode=empty();let mut rt:SyntaxNode=empty();
+    if symbol(&s,arrow_l)==15917{match type_parse(&s,token_span(arrow_l).end,l.end){Parsed::Ok(n)=>{lt=n;},Parsed::Err(e)=>{return false;},}}
+    if symbol(&s,arrow_r)==15917{match type_parse(&s,token_span(arrow_r).end,r.end){Parsed::Ok(n)=>{rt=n;},Parsed::Err(e)=>{return false;},}}
+    if lt.kind==0{return rt.kind==0||trait_unit(rt);}
+    if rt.kind==0{return trait_unit(lt);}
+    return trait_types_equal(&s,&t,owner,ls,lt,rs,rt,0);
+}
+fn trait_method_named(s:&Input,n:SyntaxNode,a:u64,b:u64)->Parsed{
+    let mut pos:u64=n.body_start;let mut i:u64=0;
+    while i<n.count{
+        match trait_method(&s,pos,n.body_end){
+            Parsed::Ok(m)=>{if same(&s,a,b,m.name_start,m.name_end){return Parsed::Ok(m);}pos=m.end;},
+            Parsed::Err(e)=>{return Parsed::Err(e);},
+        }
+        i=i+1;
+    }
+    return Parsed::Err(Span{start:a,end:b});
+}
+fn validate_trait_decl(s:&Input,t:&Block,id:u64)->Resolution{
+    let sc:u64=record_field(&t,id,1);let st:u64=record_field(&t,id,4);let en:u64=record_field(&t,id,5);
+    match item(&s,st,en){
+        Parsed::Ok(n)=>{
+            if n.kind!=71{return err(2,st,en);}
+            let mut pos:u64=n.body_start;let mut i:u64=0;
+            while i<n.count{
+                match trait_method(&s,pos,n.body_end){
+                    Parsed::Ok(m)=>{
+                        // Abstract Self is one distinct sentinel, not any type.
+                        if !trait_signature_equal(&s,&t,missing()-4,sc,m,sc,m){return err(7,m.start,m.end);}
+                        match trait_method_named(&s,n,m.name_start,m.name_end){
+                            Parsed::Ok(first)=>{if first.start!=m.start{return err(7,m.name_start,m.name_end);}},
+                            Parsed::Err(e)=>{return err(7,e.start,e.end);},
+                        }
+                        pos=m.end;
+                    },Parsed::Err(e)=>{return err(2,e.start,e.end);},
+                }
+                i=i+1;
+            }
+            return ok(id);
+        },Parsed::Err(e)=>{return err(2,e.start,e.end);},
+    }
+}
+fn register_trait_impl(s:&Input,t:&mut Block,id:u64,owner:u64,n:SyntaxNode)->Resolution{
+    let sc:u64=record_field(&t,id,1);let head:Span=token_span(next(&s,n.start));
+    let tr:Span=token_span(next(&s,head.end));let tr_id:u64=lookup(&s,&t,sc,tr.start,tr.end);
+    if tr_id==missing()||record_field(&t,tr_id,6)!=71{return err(7,tr.start,tr.end);}
+    let tr_scope:u64=record_field(&t,tr_id,1);
+    match generic_parameters(&s,record_field(&t,owner,3),record_field(&t,owner,5)){
+        Parsed::Ok(p)=>{if p.count!=0||p.aux!=0{return err(7,n.name_start,n.name_end);}},Parsed::Err(e)=>{return err(2,e.start,e.end);},
+    }
+    let mut j:u64=0;
+    while j<record_count(&t){
+        if j!=id&&record_field(&t,j,0)==4&&record_field(&t,j,6)==72&&record_field(&t,j,8)==owner&&record_field(&t,j,9)==tr_id+1{return err(7,tr.start,tr.end);}
+        j=j+1;
+    }
+    let mut trait_node:SyntaxNode=empty();
+    match item(&s,record_field(&t,tr_id,4),record_field(&t,tr_id,5)){
+        Parsed::Ok(v)=>{trait_node=v;},Parsed::Err(e)=>{return err(2,e.start,e.end);},
+    }
+    if trait_node.count!=n.count{return err(7,n.start,n.end);}
+    if !update(&mut t,id,owner){return err(8,n.start,n.end);}
+    match set(&mut t,id*10+9,tr_id+1){Status::Ok=>{},Status::Err(e)=>{return err(8,n.start,n.end);},}
+    let mut pos:u64=n.body_start;let mut i:u64=0;
+    while i<n.count{
+        match associated_method(&s,pos,n.body_end){
+            Parsed::Ok(m)=>{
+                let first:Token=next(&s,m.start);
+                if (m.aux&74)!=0||symbol(&s,first)==35{return err(7,m.start,m.end);}
+                match trait_method_named(&s,trait_node,m.name_start,m.name_end){
+                    Parsed::Ok(expected)=>{if !trait_signature_equal(&s,&t,owner,tr_scope,expected,sc,m){return err(7,m.name_start,m.name_end);}},
+                    Parsed::Err(e)=>{return err(7,e.start,e.end);},
+                }
+                j=0;while j<record_count(&t){
+                    if record_field(&t,j,0)==5&&record_field(&t,j,9)==id+1&&same(&s,m.name_start,m.name_end,record_field(&t,j,2),record_field(&t,j,3)){return err(7,m.name_start,m.name_end);}
+                    j=j+1;
+                }
+                if enum_member_conflict(&s,&t,owner,m.name_start,m.name_end){return err(7,m.name_start,m.name_end);}
+                let row:u64=record_count(&t);let flags:u64=(m.aux&18446744073709551614)|(trait_node.aux&1);
+                if !add(&mut t,5,sc,m.name_start,m.name_end,m.start,m.end,60,flags,owner){return err(8,m.start,m.end);}
+                match set(&mut t,row*10+9,id+1){Status::Ok=>{},Status::Err(e)=>{return err(8,m.start,m.end);},}
+                pos=m.end;
+            },Parsed::Err(e)=>{return err(2,e.start,e.end);},
+        }
+        i=i+1;
+    }
+    return ok(owner);
+}
+
 fn register_impl(s:&Input,t:&mut Block,id:u64)->Resolution{
     let module:u64=record_field(&t,id,1);let a:u64=record_field(&t,id,2);let b:u64=record_field(&t,id,3);
     let owner:u64=lookup_own(&s,&t,module,a,b);
@@ -297,6 +501,7 @@ fn register_impl(s:&Input,t:&mut Block,id:u64)->Resolution{
     let st:u64=record_field(&t,id,4);let en:u64=record_field(&t,id,5);
     match item(&s,st,en){
         Parsed::Ok(n)=>{
+            if n.kind==72{return register_trait_impl(&s,&mut t,id,owner,n);}
             if n.kind!=68{return err(2,st,en);}
             let head:Span=token_span(next(&s,n.start));
             let mut params:SyntaxNode=empty();let mut target:SyntaxNode=empty();let mut declared:SyntaxNode=empty();
@@ -409,6 +614,10 @@ pub fn build(s:&Input,t:&mut Block)->Resolution{
     }
     let prior_count:u64=record_count(&t);i=0;
     while i<prior_count{
+        if record_field(&t,i,0)==2&&record_field(&t,i,6)==71{let v:Resolution=validate_trait_decl(&s,&t,i);if v.code!=0{return v;}}
+        i=i+1;
+    }
+    i=0;while i<prior_count{
         if record_field(&t,i,0)==4{
             let registered:Resolution=register_impl(&s,&mut t,i);
             if registered.code!=0{return registered;}
