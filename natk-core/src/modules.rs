@@ -292,6 +292,8 @@ fn with_linked_root_mode<'src, R>(
             Item::Function(f) => {
                 f.source_module = Some(0);
                 f.associated_member = None;
+                #[cfg(all(test, unix))]
+                {f.concrete_instance=None;}
             }
             Item::Struct(s) => s.source_module = Some(0),
             Item::Enum(e) => e.source_module = Some(0),
@@ -307,6 +309,8 @@ fn with_linked_root_mode<'src, R>(
                 for method in &mut i.methods {
                     method.value.source_module = Some(0);
                     method.value.associated_member = None;
+                    #[cfg(all(test, unix))]
+                    {method.value.concrete_instance=None;}
                 }
             }
             _ => {}
@@ -823,6 +827,8 @@ fn with_linked_root_mode<'src, R>(
                     for method in &mut block.methods {
                         let f = &mut method.value;
                         f.source_module = Some(idx);
+                        #[cfg(all(test, unix))]
+                        {f.concrete_instance=None;}
                         let contract = block.trait_name.as_ref().map(|t|bindings[idx][t.value]);
                         let (_, _, _, _, name, _, _, _, _, _) = associated
                             .iter()
@@ -862,6 +868,8 @@ fn with_linked_root_mode<'src, R>(
                 }
                 Item::Function(f) => {
                     f.source_module = Some(idx);
+                    #[cfg(all(test, unix))]
+                    {f.concrete_instance=None;}
                     f.name.value = resolver.lookup(f.name.value, Kind::Function).unwrap();
                     resolver.function_bounds(f)?;
                     source_modules.insert(f.name.value, idx);

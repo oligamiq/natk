@@ -1,0 +1,47 @@
+use alloc::typed::Memory;
+use alloc::typed::ReserveResult;
+use alloc::typed::Closing;
+use alloc::typed::open;
+use alloc::typed::reserve;
+use alloc::typed::init_field;
+use alloc::typed::commit;
+use alloc::typed::write_field;
+use alloc::typed::take_field;
+use alloc::typed::release_outstate;
+use alloc::typed::close;
+use alloc::typed::test_member::MemberId;
+use alloc::typed::test_member::member;
+use alloc::typed::test_member::validate_member;
+struct Counter{value:u64,sentinel:u64}
+#[noncopy] struct Arena<M>{raw:M,marker:u64}
+fn finish(m:Memory)->u64{match close(m){Closing::Closed=>{return 0;},Closing::Busy(m)=>{return finish(m);},}}
+fn pass(m:Memory)->Memory{return m;}
+fn pass_arena<M>(a:Arena<M>)->Arena<M>{let b=a;return b;}
+fn make_arena(budget:u64)->Arena<Memory>{return Arena{raw:open(budget),marker:7};}
+fn main()->u64{
+    let arena=make_arena(2);
+    let spare=make_arena(1);
+    let moved=pass_arena<Memory>(arena);
+    let m0=moved.raw;
+    let(m1,r)=reserve<Counter>(m0);
+    match r{
+        ReserveResult::Err(e)=>{return finish(m1)+finish(spare.raw)+1000+e;},
+        ReserveResult::Ok(s)=>{
+            let s1=init_field<Counter>(s,.value,41);
+            let s2=init_field<Counter>(s1,.sentinel,73);
+            let out=commit<Counter>(s2);
+            let(m2,out1,id)=member<Counter>(m1,out);
+            let packed:Arena<Memory> = Arena{raw:m2,marker:9};
+            let returned=pass_arena<Memory>(packed);
+            let alias=id;
+            let(m3,first)=validate_member<Counter>(returned.raw,alias);
+            let renamed=out1;
+            let updated=write_field<Counter>(renamed,.value,42);
+            let(m4,second)=validate_member<Counter>(m3,id);
+            let(residual,v)=take_field<Counter>(updated,.value);
+            let(empty,p)=take_field<Counter>(residual,.sentinel);
+            let m5=release_outstate<Counter>(m4,empty);
+            return finish(m5)+finish(spare.raw)+v*10000+p*100+first*10+second;
+        },
+    }
+}

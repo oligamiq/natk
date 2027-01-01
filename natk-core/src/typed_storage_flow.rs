@@ -413,10 +413,17 @@ impl<'a, 'b> Check<'a, 'b> {
     fn owner_product_transfer(&self,name:&str,ty:ScalarType)->bool{
         let Some(sig)=self.signatures.get(name) else{return false;};
         let Some(f)=self.functions.get(name) else{return false;};
-        // The specialization pass clears generic binders and assigns
-        // internal $generic: names. Exclude those, never use their
-        // spelling as a proof of identity or authority.
-        if name.starts_with("$generic:")||sig.parameters.as_slice()!=[ty]||sig.result!=ty||sig.refs.iter().any(Option::is_some)||sig.is_async||sig.receiver.is_some()||sig.flavor.is_some()
+        // Only the actual linked specialization registry supplies this
+        // metadata. The ordinary concrete signature/body still prove the
+        // exact linear owner move; names by themselves confer nothing.
+        if let Some(instance)=&f.concrete_instance {
+            if instance.bounded||instance.instance!=name||instance.declaration==name||instance.declaration.is_empty()
+                ||instance.arguments.is_empty()||instance.arguments.len()>16
+                ||instance.arguments.iter().any(|arg|scalar(&Spanned{value:Type::Named(arg),span:f.name.span},self.enums).is_err()){
+                return false;
+            }
+        }
+        if sig.parameters.as_slice()!=[ty]||sig.result!=ty||sig.refs.iter().any(Option::is_some)||sig.is_async||sig.receiver.is_some()||sig.flavor.is_some()
             ||f.is_async||f.associated_member.is_some()||!f.attributes.is_empty()||!f.type_parameters.is_empty()||!f.type_bounds.is_empty()||!f.region_parameters.is_empty()||f.result_existential.is_some(){return false;}
         let [parameter]=f.parameters.as_slice() else{return false;};
         let mut current=parameter.value.name.value;
@@ -442,7 +449,7 @@ impl<'a, 'b> Check<'a, 'b> {
     fn owner_product_constructor(&self, name: &str, args: &[Fact], span: Span) -> Option<Fact> {
         let sig = self.signatures.get(name)?;
         let f = self.functions.get(name)?;
-        if name.starts_with("$generic:") || sig.parameters.len() != args.len()
+        if f.concrete_instance.is_some() || sig.parameters.len() != args.len()
             || !args.iter().all(|fact| *fact == Fact::Plain)
             || !sig.parameters.iter().all(|ty| matches!(ty,ScalarType::U64|ScalarType::Bool|ScalarType::Str16))
             || !matches!(sig.result, ScalarType::Product { .. })

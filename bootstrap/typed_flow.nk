@@ -65,6 +65,9 @@ use bootstrap::layout::ResolvedProductField;
 use bootstrap::layout::type_kind;
 use bootstrap::layout::type_for_symbol;
 use bootstrap::layout::generic_constructor_matches;
+use bootstrap::layout::exact_ordinary_callable_environment;
+use bootstrap::module_parser::callable_generic_parameters;
+use bootstrap::module_parser::callable_where;
 use bootstrap::layout::is_tuple;
 use bootstrap::layout::member_ordinal;
 use bootstrap::layout::member_lookup;
@@ -350,12 +353,29 @@ fn prior_transfer_name(s:&Input,start:u64,p:u64,end:u64,a:u64,z:u64)->bool{
         }
     }return q!=p;
 }
-fn owner_product_transfer(s:&Input,symbols:&Block,sigs:&Block,target:u64,ty:u64)->bool{
-    if target==missing()||sig_field(&sigs,target,0)!=1||sig_field(&sigs,target,10)!=0||sig_field(&sigs,target,6)>1||sig_field(&sigs,target,7)!=1||sig_field(&sigs,target,5)!=ty{return false;}
+fn owner_product_transfer(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,target:u64,ty:u64)->bool{
+    if target==missing()||sig_field(&sigs,target,0)!=1||sig_field(&sigs,target,10)!=0||sig_field(&sigs,target,7)!=1||sig_field(&sigs,target,5)!=ty{return false;}
     let sym:u64=sig_field(&sigs,target,1);
     if symbol_field(&symbols,sym,6)!=60{return false;}
     let decl_start:u64=symbol_field(&symbols,sym,4);let first:Token=next(&s,decl_start);
     if symbol(&s,first)==35{return false;}
+    let flags:u64=sig_field(&sigs,target,6);
+    if flags>1{
+        // direct_target already selected the exact linked generic callsite
+        // instance. Verify its real environment and original source header;
+        // no associated, async, Flavor, placement or bound-based transfer.
+        let env:u64=instance_environment(&sigs,target);let count:u64=(flags>>4)&31;
+        if flags!=((flags&1)|8|(count<<4)|(env<<9))||!exact_ordinary_callable_environment(&layout,env,sym,count){return false;}
+        match callable_generic_parameters(&s,symbol_field(&symbols,sym,3),symbol_field(&symbols,sym,5)){
+            Parsed::Ok(g)=>{
+                if g.aux!=0||g.count!=count||g.name_end!=0{return false;}
+                match callable_where(&s,g.end,sig_field(&sigs,target,8)){
+                    Parsed::Ok(w)=>{if w.count!=0{return false;}},
+                    Parsed::Err(e)=>{return false;},
+                }
+            },Parsed::Err(e)=>{return false;},
+        }
+    }
     let param:u64=parameter_at(&sigs,target,0);
     if param==missing()||sig_field(&sigs,param,5)!=ty||sig_field(&sigs,param,6)!=0||sig_field(&sigs,param,10)!=0{return false;}
     let a:u64=sig_field(&sigs,param,3);let z:u64=sig_field(&sigs,param,4);
@@ -534,7 +554,7 @@ fn flow_call(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,stat
             },Parse::Err(e)=>{return bad(20,e.start,e.end);},
         }i=i+1;
     }
-    if role==0&&transfer!=0&&placement_row(&sigs,owner)==missing()&&owner_product_transfer(&s,&symbols,&sigs,target,field(&f,transfer,1)){
+    if role==0&&transfer!=0&&placement_row(&sigs,owner)==missing()&&owner_product_transfer(&s,&symbols,&layout,&sigs,target,field(&f,transfer,1)){
         // Evaluation already moved the actual owner binding; preserve
         // the exact existing product fact and original Domain origin.
         return okay(transfer);

@@ -667,6 +667,17 @@ fn instantiate_type_depth(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode,owner:u64
 pub fn applied_type_in_env(s:&Input,b:&Block,scope:u64,n:SyntaxNode,env:u64)->u64{
     return applied_type_depth(&s,&b,scope,n,env,0);
 }
+// Verify an actual interned ordinary callable environment. This is
+// source/compiler metadata, never a value or width-based type identity.
+pub fn exact_ordinary_callable_environment(b:&Block,env:u64,target:u64,count:u64)->bool{
+    if env==0||target==missing()||count==0||count>16||cell(&b,env,0)!=9||cell(&b,env,4)!=target+1||cell(&b,env,5)!=0||cell(&b,env,6)!=count{return false;}
+    let mut i:u64=0;
+    while i<count{
+        let ty:u64=argument(&b,env,i);
+        if ty==0||type_kind(&b,ty)==0{return false;}
+        i=i+1;
+    }return true;
+}
 pub fn callable_self_type(b:&Block,env:u64)->u64{
     if env==0||cell(&b,env,0)!=9{return 0;}
     return cell(&b,env,5);

@@ -253,6 +253,17 @@ pub struct ExistentialRegionBinder<'src> {
     pub regions: Vec<Spanned<&'src str>>,
 }
 
+// Private typed-test provenance, produced only by the actual linked
+// concrete specialization registry. Not a source annotation or public API.
+#[cfg(all(test, unix))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ConcreteFunctionInstance<'src> {
+    pub(crate) declaration: &'src str,
+    pub(crate) instance: &'src str,
+    pub(crate) arguments: Vec<&'src str>,
+    pub(crate) bounded: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Function<'src> {
     /// Internal declaring source unit; linker sets this before specialization.
@@ -260,6 +271,8 @@ pub struct Function<'src> {
     // Original source associated member identity, assigned only by the linker
     // before template expansion. Method arity excludes owner binders.
     pub(crate) associated_member: Option<(&'src str, usize)>,
+    #[cfg(all(test, unix))]
+    pub(crate) concrete_instance: Option<ConcreteFunctionInstance<'src>>,
     pub public: bool,
     pub is_async: bool,
     pub attributes: Vec<Spanned<Attribute<'src>>>,

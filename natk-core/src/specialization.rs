@@ -1004,6 +1004,17 @@ pub(crate) fn with_associated_functions_mode<R>(
                 .as_str();
             match &mut item.value {
                 Item::Function(f) => {
+                    #[cfg(all(test, unix))]
+                    if _placement_mode.is_some() {
+                        // The exact original Key and identity are still
+                        // available before erasing source generic binders.
+                        f.concrete_instance=Some(crate::ast::ConcreteFunctionInstance {
+                            declaration:template_name,
+                            instance:name,
+                            arguments:key.arguments.clone(),
+                            bounded:!f.type_bounds.is_empty(),
+                        });
+                    }
                     f.name.value = name;
                     f.type_parameters.clear();
                     f.type_bounds.clear();

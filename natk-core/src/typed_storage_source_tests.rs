@@ -4624,7 +4624,7 @@ fn actual_rust_member_owner_product_transfer_preserves_manager_provenance(){
             ("branch",source.replace(declaration,"fn pass_arena(a:Arena)->Arena{if true{return a;}return a;}"),"known domain origin"),
             ("moved",source.replace("let moved=pass_arena(arena);","let moved=pass_arena(arena);let duplicate=pass_arena(arena);"),"already moved"),
             ("wrong-nominal",source.replace(declaration,"struct OtherArena{raw:Memory,marker:u64}fn pass_arena(a:OtherArena)->OtherArena{let b=a;return b;}"),"known domain origin"),
-            ("generic-helper",source.replace(declaration,"fn pass_arena<T>(a:T)->T{return a;}").replace("pass_arena(arena)","pass_arena<Arena>(arena)").replace("pass_arena(packed)","pass_arena<Arena>(packed)"),"known domain origin"),
+            ("generic-helper",source.replace(declaration,"fn pass_arena<T>(a:T)->T{let mut b=a;return b;}").replace("pass_arena(arena)","pass_arena<Arena>(arena)").replace("pass_arena(packed)","pass_arena<Arena>(packed)"),"known domain origin"),
             ("extra-input",source.replace(declaration,"fn pass_arena(a:Arena,ignored:u64)->Arena{let b=a;return b;}").replace("pass_arena(arena)","pass_arena(arena,1)").replace("pass_arena(packed)","pass_arena(packed,1)"),"known domain origin"),
             ("stale",source.replace("let(empty,p)=take_field<Counter>(residual,.sentinel);","let(m4,again)=validate_member<Counter>(m4,alias);let(empty,p)=take_field<Counter>(residual,.sentinel);"),"stale"),
         ]{
@@ -4830,6 +4830,144 @@ fn actual_native_member_generic_owner_product_preserves_exact_instance(){
             };
             if name=="refusal"{assert_member_refusal_wasm(&bytes);}else{assert_member_source_wasm(&bytes);}
             println!("Native {name} {profile}: actual private member execution, owners drained");
+        }
+    }
+}
+
+const MEMBER_GENERIC_OWNER_TRANSFER_SOURCE:&str=include_str!("../tests/fixtures/native-member-generic-owner-transfer.nk");
+#[test]
+fn actual_rust_member_generic_owner_transfer_preserves_actual_specialization(){
+    use super::typed_storage_source::{compile_typed_storage_member_test,compile_typed_storage_member_test_with_modules};
+    let source=MEMBER_GENERIC_OWNER_TRANSFER_SOURCE;
+    let declaration="fn pass_arena<M>(a:Arena<M>)->Arena<M>{let b=a;return b;}";
+    let product="#[noncopy] struct Arena<M>{raw:M,marker:u64}";
+    let model=format!("#[noncopy] pub struct Arena<M>{{pub raw:M,pub marker:u64}}pub {declaration}");
+    let imported=source.replace(product,"use model::Arena;use model::pass_arena as move_manager;").replace(declaration,"").replace("pass_arena<Memory>","move_manager<Memory>");
+    let phantom=source.replace("Arena<M>","Arena<M,B>").replace("Arena<Memory>","Arena<Memory,u64>").replace("pass_arena<M>","pass_arena<M,B>").replace("pass_arena<Memory>","pass_arena<Memory,u64>");
+    let identity=source.replace(declaration,"fn pass_arena<T>(a:T)->T{let b=a;return b;}").replace("pass_arena<Memory>","pass_arena<Arena<Memory>>");
+    let keys=source.replace("pass_arena<M>","pass_arena<M,B>").replace("pass_arena<Memory>(arena)","pass_arena<Memory,u64>(arena)").replace("pass_arena<Memory>(packed)","pass_arena<Memory,bool>(packed)");
+    let old_identity=MEMBER_OWNER_PRODUCT_TRANSFER_SOURCE.replace("fn pass_arena(a:Arena)->Arena{let b=a;return b;}","fn pass_arena<T>(a:T)->T{return a;}").replace("pass_arena(arena)","pass_arena<Arena>(arena)").replace("pass_arena(packed)","pass_arena<Arena>(packed)");
+    let marker="trait Flag{}#[copy]struct Marker{v:u64}impl Flag for Marker{}";
+    let bounded=source.replace(declaration,&format!("{marker}fn pass_arena<M,B:Flag>(a:Arena<M>)->Arena<M>{{let b=a;return b;}}")).replace("pass_arena<Memory>","pass_arena<Memory,Marker>");
+    let where_bound=source.replace(declaration,&format!("{marker}fn pass_arena<M,B>(a:Arena<M>)->Arena<M> where B:Flag{{let b=a;return b;}}")).replace("pass_arena<Memory>","pass_arena<Memory,Marker>");
+    for profile in [BuildProfile::Debug,BuildProfile::Release]{
+        for src in [
+            source.to_owned(),
+            source.replace(declaration,"fn pass_arena<M>(a:Arena<M>)->Arena<M>{a}"),
+            source.replace(declaration,"fn pass_arena<M>(a:Arena<M>)->Arena<M>{return a;}"),
+            phantom.clone(),identity.clone(),keys.clone(),old_identity.clone()
+        ]{
+            let artifact=compile_typed_storage_member_test(&src,profile).expect("actual ordinary generic owner transfer must preserve original root");
+            assert_member_source_wasm(&artifact.wasm);
+        }
+        let artifact=compile_typed_storage_member_test_with_modules(&imported,profile,&[crate::SourceModule{path:"model",source:&model}]).expect("exact imported generic transfer");
+        assert_member_source_wasm(&artifact.wasm);
+        let refused=compile_typed_storage_member_test(&source.replace("make_arena(2)","make_arena(1)"),profile).unwrap();
+        assert_member_refusal_wasm(&refused.wasm);
+        for (label,invalid) in [
+            ("effectful-recreate",source.replace(declaration,"fn pass_arena<M>(a:Arena<M>)->Arena<M>{let closed=finish(a.raw);return Arena{raw:open(2),marker:7};}")),
+            ("duplicate-body",source.replace(declaration,"fn pass_arena<M>(a:Arena<M>)->Arena<M>{let b=a;let c=a;return c;}")),
+            ("wrong-nominal",source.replace(declaration,"#[noncopy] struct Other<M>{raw:M,marker:u64}fn pass_arena<M>(a:Other<M>)->Other<M>{let b=a;return b;}")),
+            ("wrong-argument",phantom.replace("pass_arena<Memory,u64>(arena)","pass_arena<Memory,bool>(arena)")),
+            ("missing-argument",source.replace("pass_arena<Memory>(arena)","pass_arena(arena)")),
+            ("branch",source.replace(declaration,"fn pass_arena<M>(a:Arena<M>)->Arena<M>{if true{return a;}return a;}")),
+            ("nested",source.replace(declaration,"fn inner<T>(a:T)->T{return a;}fn pass_arena<M>(a:Arena<M>)->Arena<M>{return inner<Arena<M>>(a);}")),
+            ("typed-local",source.replace("let b=a;return b;","let b:Arena<M> = a;return b;")),
+            ("mutable-local",source.replace("let b=a;return b;","let mut b=a;return b;")),
+            ("shadow",source.replace("let b=a;return b;","let a=a;return a;")),
+            ("extra-parameter",source.replace(declaration,"fn pass_arena<M>(a:Arena<M>,n:u64)->Arena<M>{return a;}").replace("pass_arena<Memory>(arena)","pass_arena<Memory>(arena,1)").replace("pass_arena<Memory>(packed)","pass_arena<Memory>(packed,1)")),
+            ("inline-bound",bounded.clone()),("where-bound",where_bound.clone()),
+            ("fresh-generic",source.replace("fn make_arena(budget:u64)","fn make_arena<T>(budget:u64)").replace("make_arena(2)","make_arena<u64>(2)").replace("make_arena(1)","make_arena<u64>(1)")),
+            ("other-call",source.replace("validate_member<Counter>(returned.raw,alias)","validate_member<Counter>(spare.raw,alias)")),
+            ("moved",source.replace("let moved=pass_arena<Memory>(arena);","let moved=pass_arena<Memory>(arena);let duplicate=pass_arena<Memory>(arena);")),
+            ("stale",source.replace("let(empty,p)=take_field<Counter>(residual,.sentinel);","let(m4,again)=validate_member<Counter>(m4,alias);let(empty,p)=take_field<Counter>(residual,.sentinel);")),
+        ]{
+            let errors=compile_typed_storage_member_test(&invalid,profile).err().expect("unproved generic transfer admitted");
+            let expected=match label {
+                "missing-argument"=>"explicit type arguments",
+                "other-call"=>"domain origin",
+                "moved"=>"already moved",
+                "stale"=>"stale",
+                _=>"known domain origin",
+            };
+            assert!(errors.iter().any(|e|e.message.contains(expected)),"{label}: {errors:?}");
+            println!("{label}: {errors:?}");
+        }
+    }
+    assert!(crate::compile(source).is_err());
+    assert!(compile_typed_storage_test(source,BuildProfile::Release).is_err());
+}
+
+#[test]
+fn actual_generic_owner_transfer_metadata_is_exact_and_linker_owned(){
+    let source=MEMBER_GENERIC_OWNER_TRANSFER_SOURCE.replace("pass_arena<M>","pass_arena<M,B>").replace("pass_arena<Memory>(arena)","pass_arena<Memory,u64>(arena)").replace("pass_arena<Memory>(packed)","pass_arena<Memory,bool>(packed)");
+    let mut registry=crate::STANDARD_MODULES.to_vec();
+    registry.push(crate::SourceModule{path:"alloc::typed::test_member",source:crate::modules::TYPED_TEST_MEMBER_SOURCE});
+    crate::modules::with_linked_member(&source,&registry,|module|{
+        let instances:Vec<_>=module.items.iter().filter_map(|item|match &item.value{
+            crate::Item::Function(f)=>f.concrete_instance.as_ref().filter(|proof|proof.declaration=="pass_arena").map(|proof|(f,proof)),
+            _=>None
+        }).collect();
+        assert_eq!(instances.len(),2);
+        let mut arguments=Vec::new();
+        for (f,proof) in &instances{
+            assert_eq!(proof.instance,f.name.value);
+            assert_eq!(proof.arguments.len(),2);
+            assert_eq!(proof.arguments[0],"alloc::typed::Memory");
+            assert!(!proof.bounded);
+            arguments.push(proof.arguments[1]);
+        }
+        arguments.sort_unstable();
+        assert_eq!(arguments,["bool","u64"]);
+        assert_ne!(instances[0].1.instance,instances[1].1.instance);
+        assert_eq!(instances[0].0.parameters[0].value.ty.value,instances[1].0.parameters[0].value.ty.value);
+        assert_eq!(instances[0].0.result.as_ref().unwrap().value,instances[1].0.result.as_ref().unwrap().value);
+        Ok(())
+    }).unwrap();
+    // Even an internally forged frontend AST cannot carry supplied materialization
+    // authority through the actual linker. Public consumers cannot set this field.
+    let mut root=crate::parse("fn main()->u64{return 42;}").unwrap();
+    let crate::Item::Function(f)=&mut root.items[0].value else{panic!("expected function");};
+    assert!(f.concrete_instance.is_none());
+    f.concrete_instance=Some(crate::ast::ConcreteFunctionInstance{declaration:"forged",instance:"main",arguments:vec!["u64"],bounded:false});
+    crate::modules::with_linked_root(root,&[],|module|{
+        let crate::Item::Function(f)=&module.items[0].value else{panic!("expected function");};
+        assert!(f.concrete_instance.is_none());Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn actual_native_member_generic_owner_transfer_preserves_actual_specialization(){
+    let source=MEMBER_GENERIC_OWNER_TRANSFER_SOURCE;
+    let declaration="fn pass_arena<M>(a:Arena<M>)->Arena<M>{let b=a;return b;}";
+    let product="#[noncopy] struct Arena<M>{raw:M,marker:u64}";
+    let model=format!("#[noncopy] pub struct Arena<M>{{pub raw:M,pub marker:u64}}pub {declaration}");
+    let imported=source.replace(product,"use model::Arena;use model::pass_arena as move_manager;").replace(declaration,"").replace("pass_arena<Memory>","move_manager<Memory>");
+    let phantom=source.replace("Arena<M>","Arena<M,B>").replace("Arena<Memory>","Arena<Memory,u64>").replace("pass_arena<M>","pass_arena<M,B>").replace("pass_arena<Memory>","pass_arena<Memory,u64>");
+    let identity=source.replace(declaration,"fn pass_arena<T>(a:T)->T{let b=a;return b;}").replace("pass_arena<Memory>","pass_arena<Arena<Memory>>");
+    let keys=source.replace("pass_arena<M>","pass_arena<M,B>").replace("pass_arena<Memory>(arena)","pass_arena<Memory,u64>(arena)").replace("pass_arena<Memory>(packed)","pass_arena<Memory,bool>(packed)");
+    let old_identity=MEMBER_OWNER_PRODUCT_TRANSFER_SOURCE.replace("fn pass_arena(a:Arena)->Arena{let b=a;return b;}","fn pass_arena<T>(a:T)->T{return a;}").replace("pass_arena(arena)","pass_arena<Arena>(arena)").replace("pass_arena(packed)","pass_arena<Arena>(packed)");
+    let modules=[
+        crate::SourceModule{path:"alloc::typed",source:include_str!("../../library/alloc/typed.nk")},
+        crate::SourceModule{path:"alloc::typed::test_member",source:crate::modules::TYPED_TEST_MEMBER_SOURCE},
+    ];
+    let evidence=std::env::var("NATK_NATIVE_MEMBER_GENERIC_OWNER_TRANSFER_EVIDENCE").ok();
+    for (profile,marker) in [("release","@typed-member"),("debug","@typed-member-dbg")]{
+        for (name,src) in [
+            ("generic-transfer",source.to_owned()),("refusal",source.replace("make_arena(2)","make_arena(1)")),
+            ("tail",source.replace(declaration,"fn pass_arena<M>(a:Arena<M>)->Arena<M>{a}")),
+            ("direct",source.replace(declaration,"fn pass_arena<M>(a:Arena<M>)->Arena<M>{return a;}")),
+            ("phantom",phantom.clone()),("same-signature-distinct-keys",keys.clone()),("identity",identity.clone()),
+            ("nongeneric-owner-identity",old_identity.clone()),("imported",imported.clone()),
+        ]{
+            let bytes=if let Some(dir)=evidence.as_ref(){
+                std::fs::read(std::path::Path::new(dir).join(format!("{name}-{profile}.wasm"))).unwrap()
+            }else{
+                let mut linked=modules.to_vec();if name=="imported"{linked.push(crate::SourceModule{path:"model",source:&model});}
+                let(status,out)=native_typed_publication(&src,&linked,marker);assert_eq!(status,crate::Value::U64(0),"{name} {profile}");out.unwrap()
+            };
+            if name=="refusal"{assert_member_refusal_wasm(&bytes);}else{assert_member_source_wasm(&bytes);}
+            println!("Native {name} {profile}: actual private generic owner execution, all owners drained");
         }
     }
 }

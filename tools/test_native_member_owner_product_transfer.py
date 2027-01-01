@@ -22,7 +22,7 @@ def negatives():
         ("branch", s.replace(DECL, "fn pass_arena(a:Arena)->Arena{if true{return a;}return a;}"), 217),
         ("moved", s.replace("let moved=pass_arena(arena);", "let moved=pass_arena(arena);let duplicate=pass_arena(arena);"), 218),
         ("wrong-nominal", s.replace(DECL, "struct OtherArena{raw:Memory,marker:u64}fn pass_arena(a:OtherArena)->OtherArena{let b=a;return b;}"), 217),
-        ("generic", s.replace(DECL, "fn pass_arena<T>(a:T)->T{return a;}").replace("pass_arena(arena)","pass_arena<Arena>(arena)").replace("pass_arena(packed)","pass_arena<Arena>(packed)"), 217),
+        ("generic", s.replace(DECL, "fn pass_arena<T>(a:T)->T{let mut b=a;return b;}").replace("pass_arena(arena)","pass_arena<Arena>(arena)").replace("pass_arena(packed)","pass_arena<Arena>(packed)"), 217),
         ("extra-input", s.replace(DECL, "fn pass_arena(a:Arena,ignored:u64)->Arena{let b=a;return b;}").replace("pass_arena(arena)","pass_arena(arena,1)").replace("pass_arena(packed)","pass_arena(packed,1)"), 217),
         ("stale", s.replace("let(empty,p)=take_field<Counter>(residual,.sentinel);", "let(m4,again)=validate_member<Counter>(m4,alias);let(empty,p)=take_field<Counter>(residual,.sentinel);"), 218),
     ]
