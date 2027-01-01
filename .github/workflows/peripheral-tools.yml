@@ -191,6 +191,9 @@ jobs:
           PYTHONDONTWRITEBYTECODE=1 python3 tools/test_native_trait_bounds.py "$RUNNER_TEMP/browser-evidence/stage2-command.wasm"
           PYTHONDONTWRITEBYTECODE=1 python3 tools/test_native_panic_syntax.py "$RUNNER_TEMP/browser-evidence/stage2-command.wasm"
           PYTHONDONTWRITEBYTECODE=1 python3 tools/test_native_panic_source.py "$RUNNER_TEMP/browser-evidence/stage2-command.wasm"
+          mkdir "$RUNNER_TEMP/private-member-constructor"
+          PYTHONDONTWRITEBYTECODE=1 python3 tools/test_native_member_owner_product_constructor.py \
+            "$RUNNER_TEMP/browser-evidence/stage2-command.wasm" "$RUNNER_TEMP/private-member-constructor"
           mkdir -p target/playground-ci-dist
           python3 playground/package.py --compiler "$RUNNER_TEMP/browser-evidence/stage1.wasm" \
             --verified-evidence "$RUNNER_TEMP/browser-evidence" --dist "$RUNNER_TEMP/browser-dist" \
