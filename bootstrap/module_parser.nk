@@ -147,6 +147,50 @@ pub fn function_generic_parameters(s:&Input,at:u64,limit:u64)->Parsed{
     }
     return Parsed::Err(o);
 }
+// Exact source-backed ordinary callable binder. Empty contract span means
+// unbounded. Reparse the *same* original spans when building environments.
+#[copy]
+pub struct CallableBinder{pub name:Span,pub contract:Span,pub end:u64,pub valid:bool}
+pub fn callable_binder(s:&Input,at:u64,limit:u64)->CallableBinder{
+    let t:Token=next(&s,at);let p:Span=token_span(t);
+    let mut c:Span=Span{start:0,end:0};let mut end:u64=p.end;
+    if !identity(t)||p.end>limit{return CallableBinder{name:p,contract:c,end:p.end,valid:false};}
+    let sep:Token=next(&s,p.end);
+    if symbol(&s,sep)==58{
+        let ct:Token=next(&s,token_span(sep).end);c=token_span(ct);end=c.end;
+        if !identity(ct)||end>limit{return CallableBinder{name:p,contract:c,end:end,valid:false};}
+    }
+    return CallableBinder{name:p,contract:c,end:end,valid:true};
+}
+// Preserve the old AST digest for every previously-valid unbounded header.
+// A bounded ordinary function gets its first exact bound span in name_start/
+// name_end (the generic list had no name). Region and aggregate binders do
+// not use this grammar.
+pub fn callable_generic_parameters(s:&Input,at:u64,limit:u64)->Parsed{
+    match function_generic_parameters(&s,at,limit){Parsed::Ok(g)=>{return Parsed::Ok(g);},Parsed::Err(e)=>{},}
+    let open:Token=next(&s,at);let op:Span=token_span(open);
+    if symbol(&s,open)!=60{return Parsed::Err(op);}
+    let mut pos:u64=op.end;let mut count:u64=0;let mut digest:u64=0;
+    let mut first:Span=Span{start:0,end:0};
+    while pos<limit{
+        let q:CallableBinder=callable_binder(&s,pos,limit);
+        if !q.valid{return Parsed::Err(q.name);}
+        if q.contract.end!=0&&first.end==0{first=q.contract;}
+        count=count+1;digest=roll(digest,span_hash(Span{start:q.name.start,end:q.end}));
+        let sep:Token=next(&s,q.end);let z:Span=token_span(sep);
+        if z.end>limit{return Parsed::Err(z);}
+        if symbol(&s,sep)==62{return Parsed::Ok(make(26,op.start,z.end,first.start,first.end,op.end,z.start,count,0,digest,0));}
+        if symbol(&s,sep)!=44{return Parsed::Err(z);}
+        pos=z.end;
+        let tail:Token=next(&s,pos);let e:Span=token_span(tail);
+        if symbol(&s,tail)==62&&e.end<=limit{return Parsed::Ok(make(26,op.start,e.end,first.start,first.end,op.end,e.start,count,0,digest,0));}
+    }
+    return Parsed::Err(op);
+}
+fn ordinary_function_binders(s:&Input,at:u64,limit:u64,host:bool,associated:bool)->Parsed{
+    if host||associated{return function_binders(&s,at,limit,host);}
+    return callable_generic_parameters(&s,at,limit);
+}
 fn function_binders(s:&Input,at:u64,limit:u64,host:bool)->Parsed{
     if host{return generic_parameters(&s,at,limit);}
     return function_generic_parameters(&s,at,limit);
@@ -194,10 +238,10 @@ fn function_item(s:&Input,start:u64,at:u64,limit:u64,flags:u64,attrs:u64,host:bo
     let n:Token=next(&s,at);
     let name:Span=token_span(n);
     if !identity(n)||name.end>limit{return Parsed::Err(name);}
-    let mut after_name:u64=name.end;let mut prefix:u64=attrs;let mut item_flags:u64=flags;
-    match function_binders(&s,name.end,limit,host){
+    let mut after_name:u64=name.end;let mut prefix:u64=attrs;let mut item_flags:u64=flags;let mut bounded:bool=false;
+    match ordinary_function_binders(&s,name.end,limit,host,associated){
         Parsed::Ok(g)=>{
-            after_name=g.end;
+            after_name=g.end;bounded=g.name_end!=0;
             if g.count+g.aux>0{prefix=roll(prefix,g.hash);}
             if g.count>0{item_flags=item_flags|8;}if g.aux>0{item_flags=item_flags|64;}
         },
@@ -248,6 +292,7 @@ fn function_item(s:&Input,start:u64,at:u64,limit:u64,flags:u64,attrs:u64,host:bo
             Parsed::Err(e)=>{return Parsed::Err(e);},
         }
     }
+    if bounded&&(item_flags&64)!=0{return Parsed::Err(name);}
     let header:u64=roll(roll(roll(prefix,span_hash(name)),params),result);
     if host{
         let term:Token=next(&s,pos);

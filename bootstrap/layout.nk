@@ -30,6 +30,9 @@ use bootstrap::syntax::empty;
 use bootstrap::syntax::type_parse;
 use bootstrap::module_parser::item;
 use bootstrap::module_parser::generic_parameters;
+use bootstrap::module_parser::callable_generic_parameters;
+use bootstrap::module_parser::callable_binder;
+use bootstrap::module_parser::CallableBinder;
 use bootstrap::module_parser::impl_parameter_at;
 use bootstrap::module_parser::receiver_parameter;
 use bootstrap::module_parser::named_payload_fields;
@@ -466,11 +469,11 @@ fn valid_generic_parameters(s:&Input,g:SyntaxNode)->bool{
     if g.count==0||g.count>16{return false;}
     let mut i:u64=0;let mut at:u64=g.body_start;
     while i<g.count{
-        let name:Token=next(&s,at);let p:Span=token_span(name);
-        if !identity(name)||word(&s,p.start,p.end,"u64")||word(&s,p.start,p.end,"bool")||word(&s,p.start,p.end,"str16"){return false;}
+        let binder:CallableBinder=callable_binder(&s,at,g.body_end);let p:Span=binder.name;
+        if !binder.valid||word(&s,p.start,p.end,"u64")||word(&s,p.start,p.end,"bool")||word(&s,p.start,p.end,"str16"){return false;}
         let mut j:u64=0;let mut other:u64=g.body_start;
-        while j<i{let earlier:Token=next(&s,other);let q:Span=token_span(earlier);if same(&s,p.start,p.end,q.start,q.end){return false;}let sep:Token=next(&s,q.end);other=token_span(sep).end;j=j+1;}
-        let sep:Token=next(&s,p.end);at=token_span(sep).end;i=i+1;
+        while j<i{let earlier:CallableBinder=callable_binder(&s,other,g.body_end);let q:Span=earlier.name;if !earlier.valid||same(&s,p.start,p.end,q.start,q.end){return false;}let sep:Token=next(&s,earlier.end);other=token_span(sep).end;j=j+1;}
+        let sep:Token=next(&s,binder.end);at=token_span(sep).end;i=i+1;
     }
     return true;
 }
@@ -756,8 +759,8 @@ pub fn intern_callable_env(s:&Input,b:&mut Block,caller_scope:u64,caller_env:u64
     if impl_params.count!=instance_owner_arity(&b,self_ty){return bad(7,callee.start,callee.end);}
     if callee.kind!=23||callee.arity==0||callee.arity>16||target==missing()||(decl.kind!=60&&decl.kind!=63)||(decl.aux&8)==0||(self_ty!=0&&type_declaration_symbol(&b,self_ty)==missing()){return bad(7,callee.start,callee.end);}
     let mut params:SyntaxNode=empty();
-    match generic_parameters(&s,decl.name_end,decl.end){
-        Parsed::Ok(g)=>{if !valid_generic_parameters(&s,g)||g.count!=callee.arity{return bad(7,callee.start,callee.end);}params=g;},
+    match callable_generic_parameters(&s,decl.name_end,decl.end){
+        Parsed::Ok(g)=>{if g.aux!=0||!valid_generic_parameters(&s,g)||g.count!=callee.arity{return bad(7,callee.start,callee.end);}params=g;},
         Parsed::Err(e)=>{return bad(1,e.start,e.end);},
     }
     let open:Token=next(&s,callee.right_start);
@@ -788,8 +791,8 @@ pub fn intern_callable_env(s:&Input,b:&mut Block,caller_scope:u64,caller_env:u64
     if !append(&mut b,9,target_scope,decl.name_start,decl.name_end,target+1,self_ty,callee.arity,16,decl.start,decl.end){return bad(11,callee.start,callee.end);}
     let mut p:u64=params.body_start;at=token_span(open).end;i=0;
     while i<callee.arity{
-        let param:Token=next(&s,p);let pp:Span=token_span(param);
-        if !identity(param){return bad(1,pp.start,pp.end);}
+        let binder:CallableBinder=callable_binder(&s,p,params.body_end);let pp:Span=binder.name;
+        if !binder.valid{return bad(1,pp.start,pp.end);}
         match type_parse(&s,at,callee.right_end-1){
             Parsed::Ok(child)=>{
                 let ty:u64=applied_type_depth(&s,&b,caller_scope,child,caller_env,0);
@@ -797,7 +800,7 @@ pub fn intern_callable_env(s:&Input,b:&mut Block,caller_scope:u64,caller_env:u64
                 at=next_argument(&s,callee,child.end,i);if at==missing(){return bad(1,child.start,child.end);}
             },Parsed::Err(e)=>{return bad(1,e.start,e.end);},
         }
-        p=token_span(next(&s,pp.end)).end;i=i+1;
+        p=token_span(next(&s,binder.end)).end;i=i+1;
     }
     if !append_owner_binders(&s,&mut b,env,self_ty,target_scope,impl_params,callee.arity){return bad(7,callee.start,callee.end);}
     return ok(env);
@@ -831,7 +834,7 @@ fn discover_function_types_env(s:&Input,b:&mut Block,scope:u64,n:SyntaxNode,env:
     let mut params_end:u64=n.name_end;
     if (n.aux&8)!=0{
         if env==0{return ok(0);}
-        match generic_parameters(&s,n.name_end,n.end){Parsed::Ok(g)=>{params_end=g.end;},Parsed::Err(e)=>{return bad(1,e.start,e.end);},}
+        match callable_generic_parameters(&s,n.name_end,n.end){Parsed::Ok(g)=>{params_end=g.end;},Parsed::Err(e)=>{return bad(1,e.start,e.end);},}
     }
     let open:Token=next(&s,params_end);let mut at:u64=token_span(open).end;
     let mut i:u64=0;

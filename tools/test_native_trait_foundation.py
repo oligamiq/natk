@@ -45,7 +45,6 @@ def main():
         ("private-inherent-no-trait","use model::Counter;fn main()->u64{let c=Counter{count:42};return Counter::value(c);}",(("model",hidden),)),
         ("foreign-owner", "use model::Value;use model::Counter;impl Value for Counter{fn value(x:Self)->u64{return x.count;}}fn main()->u64{return 42;}",(("model",model),)),
         ("unbounded-structural",local_bound.read_text().replace("T: Value","T"),()),
-        ("native-inline-bound-deferred",local_bound.read_text(),()),
         ("unknown-unused-trait-signature","trait Value{fn value(x:Missing)->u64;}fn main()->u64{return 42;}",()),
         ("duplicate-unused-trait-method","trait Value{fn value(x:Self)->u64;fn value(x:Self)->u64;}fn main()->u64{return 42;}",()),
         ("same-layout-different-nominal","trait Relay{fn relay(x:Self)->Self;}#[copy]struct A{v:u64}#[copy]struct B{v:u64}impl Relay for A{fn relay(x:Self)->B{return B{v:x.v};}}fn main()->u64{return 42;}",()),

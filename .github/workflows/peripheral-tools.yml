@@ -187,6 +187,8 @@ jobs:
           for test in test_native_flavor test_native_flavor_optimization test_native_flavor_guard test_native_flavor_lexer test_native_flavor_async test_native_region_signatures; do
             node "tools/$test.mjs" "$RUNNER_TEMP/browser-evidence/stage3.wasm"
           done
+          PYTHONDONTWRITEBYTECODE=1 python3 tools/test_native_trait_foundation.py "$RUNNER_TEMP/browser-evidence/stage2-command.wasm"
+          PYTHONDONTWRITEBYTECODE=1 python3 tools/test_native_trait_bounds.py "$RUNNER_TEMP/browser-evidence/stage2-command.wasm"
           mkdir -p target/playground-ci-dist
           python3 playground/package.py --compiler "$RUNNER_TEMP/browser-evidence/stage1.wasm" \
             --verified-evidence "$RUNNER_TEMP/browser-evidence" --dist "$RUNNER_TEMP/browser-dist" \
