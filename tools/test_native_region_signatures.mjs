@@ -85,7 +85,7 @@ cases.push(
  ['nested wrong kind',nested+"struct List<'a>{head:Option<'a>}",125,"Option<'a>"],
  ['nested distinct tuple leaf',nested+"struct List<'a>{head:Option<(Node @ id<'a>,Node @ id<'b>)>}",121,"'b"],
  ['nested unbound field',nested+"struct Bare{head:Option<Node @ id<'a>>}",121,"'a"],
- ['nested compound call fact deferred',nested+"fn bad<'a>(x:Option<Node @ id<'a>>)->Option<Node @ id<'a>>{return x;}",125,"Option<Node @ id<'a>>"],
+ ['nested compound forwarded',nested+"fn keep<'a>(x:Option<Node @ id<'a>>)->Option<Node @ id<'a>>{return x;}",119,'keep'],
 );
 const nestedModules=[['left','pub enum Option<T>{None,Some(T)}'],['right','pub enum Option<T,U>{None,Some((T,U))}']];
 const nestedImports='use left::Option as A;use right::Option as B;struct Node{value:u64}';
@@ -93,6 +93,38 @@ cases.push(
  ['nested linked generic arity',nestedImports+"struct List<'a>{head:A<Node @ id<'a>>}",119,'List',nestedModules],
  ['nested linked generic wrong arity',nestedImports+"struct List<'a>{head:B<Node @ id<'a>>}",125,"B<Node @ id<'a>>",nestedModules],
 );
+// A3: exact distinct leaves, recursive call mappings, and output proof.
+const compound=nested+'enum Other<T>{None,Some(T)}';
+const keepCompound="fn keep<'a,'b>(x:(Option<Node @ id<'a>>,Node @ id<'b>))->(Option<Node @ id<'a>>,Node @ id<'b>){return x;}";
+const repeatCompound="fn repeat<'a>(x:(Option<Node @ id<'a>>,Node @ id<'a>))->(Option<Node @ id<'a>>,Node @ id<'a>){return x;}";
+cases.push(
+ ['compound forward',compound+keepCompound+"fn forward<'x,'y>(x:(Option<Node @ id<'x>>,Node @ id<'y>))->(Option<Node @ id<'x>>,Node @ id<'y>){let alias=keep(x);return alias;}",119,'keep'],
+ ['compound elision',compound+"fn keep<'a>(x:(Option<Node @ id<'a>>,Node @ id<'a>))->(Option<Node @ id>,Node @ id){return x;}",119,'keep'],
+ ['compound two formal same actual',compound+keepCompound+"fn forward<'x>(x:(Option<Node @ id<'x>>,Node @ id<'x>))->(Option<Node @ id<'x>>,Node @ id<'x>){return keep(x);}",119,'keep'],
+ ['compound swapped result',compound+keepCompound+"fn bad<'x,'y>(x:(Option<Node @ id<'x>>,Node @ id<'y>))->(Option<Node @ id<'y>>,Node @ id<'x>){return keep(x);}",126,'keep(x)'],
+ ['compound repeated formal mismatch',compound+repeatCompound+"fn bad<'x,'y>(x:(Option<Node @ id<'x>>,Node @ id<'y>))->(Option<Node @ id<'x>>,Node @ id<'y>){return repeat(x);}",127,'x'],
+ ['compound output ambiguity',compound+"fn bad<'a,'b>(x:(Option<Node @ id<'a>>,Node @ id<'b>))->(Option<Node @ id>,Node @ id<'b>){return x;}",123,"Node @ id"],
+ ['compound return-only',compound+"fn bad<'a,'b>(x:Option<Node @ id<'a>>)->Option<Node @ id<'b>>{return x;}",124,"Node @ id<'b>"],
+ ['compound undeclared nested',compound+"fn bad<'a>(x:Option<Node @ id<'b>>)->Option<Node @ id<'a>>{return x;}",121,"'b"],
+ ['compound distinct nominal',compound+"fn bad<'a>(x:Option<Node @ id<'a>>)->Other<Node @ id<'a>>{return x;}",126,'x'],
+ ['compound generic arity',compound+"fn bad<'a>(x:Option<Node @ id<'a>,u64>)->Option<Node @ id<'a>>{return x;}",125,"Option<Node @ id<'a>,u64>"],
+ ['compound tuple is not nominal',compound+"fn bad<'a>(x:Option<Node @ id<'a>>)->(Node @ id<'a>,u64){return x;}",126,'x'],
+ ['compound owner leaf deferred',compound+"fn bad<'a>(x:(Node @ id<'a>,Node))->(Node @ id<'a>,Node){return x;}",125,'Node'],
+);
+const pickCompound="fn pick<'a,'b>(x:Option<Node @ id<'a>>,y:Option<Node @ id<'b>>)->Option<Node @ id<'b>>{return y;}";
+const repeatAcross="fn repeat<'a>(x:Option<Node @ id<'a>>,y:(Node @ id<'a>,u64))->Option<Node @ id<'a>>{return x;}";
+const compoundModules=[['left',"pub enum Option<T>{None,Some(T)}pub struct Node{value:u64}pub fn keep<'a>(x:Option<Node @ id<'a>>)->Option<Node @ id<'a>>{return x;}"],['right','pub enum Option<T>{None,Some(T)}pub struct Node{value:u64}']];
+const compoundImports='use left::Option as A;use right::Option as B;use left::Node as N;use right::Node as M;use left::keep;';
+cases.push(
+ ['compound nested call mapping',nested+pickCompound+"fn caller<'x,'y>(x:Option<Node @ id<'x>>,y:Option<Node @ id<'y>>)->Option<Node @ id<'x>>{let v=pick(x,pick(y,x));if true{return v;}return pick(y,v);}",119,'pick'],
+ ['compound nested call wrong output',nested+pickCompound+"fn caller<'x,'y>(x:Option<Node @ id<'x>>,y:Option<Node @ id<'y>>)->Option<Node @ id<'y>>{return pick(x,pick(y,x));}",126,'pick(x,pick(y,x))'],
+ ['compound repeat across arguments',nested+repeatAcross+"fn bad<'a,'b>(x:Option<Node @ id<'a>>,y:(Node @ id<'b>,u64))->Option<Node @ id<'a>>{return repeat(x,y);}",127,'y'],
+ ['compound linked exact nominal',compoundImports+"fn forward<'a>(x:A<N @ id<'a>>)->A<N @ id<'a>>{return keep(x);}",119,'forward',compoundModules],
+ ['compound linked different container',compoundImports+"fn bad<'a>(x:B<N @ id<'a>>)->A<N @ id<'a>>{return keep(x);}",127,'x',compoundModules],
+ ['compound linked different leaf',compoundImports+"fn bad<'a>(x:A<M @ id<'a>>)->A<N @ id<'a>>{return keep(x);}",127,'x',compoundModules],
+);
+const deepSignature='Option<'.repeat(65)+"u64 @ id<'a>"+'>'.repeat(65);
+cases.push(['compound signature depth',nested+"fn keep<'a>(x:"+deepSignature+")->u64 @ id<'a>{return x;}",125,"u64 @ id<'a>"]);
 const main='fn main()->u64{return 42;}';
 function run(marker,src,modules=[]){
  const bundle=Buffer.concat([frame(marker,src+main),...modules.map(([n,s])=>frame(n,s))]);

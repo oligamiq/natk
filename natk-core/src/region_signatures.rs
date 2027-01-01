@@ -44,10 +44,69 @@ enum Logical<'src> {
         name: &'src str,
     },
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Fact<'src> {
-    logical: Logical<'src>,
-    region: Option<usize>,
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Fact<'src> {
+    Leaf { logical: Logical<'src>, region: Option<usize> },
+    Applied { nominal: &'src str, children: Vec<Fact<'src>> },
+    Tuple(Vec<Fact<'src>>),
+}
+impl<'src> Fact<'src> {
+    fn leaf(logical: Logical<'src>, region: Option<usize>) -> Self {
+        Self::Leaf { logical, region }
+    }
+
+    // Logical identity is structural, independently of region substitutions.
+    fn same_shape(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Leaf { logical: a, .. }, Self::Leaf { logical: b, .. }) => a == b,
+            (Self::Applied { nominal: a, children: x }, Self::Applied { nominal: b, children: y }) =>
+                a == b && Self::same_children(x, y),
+            (Self::Tuple(x), Self::Tuple(y)) => Self::same_children(x, y),
+            _ => false,
+        }
+    }
+    fn same_children(x: &[Self], y: &[Self]) -> bool {
+        x.len() == y.len() && x.iter().zip(y).all(|(a,b)| a.same_shape(b))
+    }
+
+    fn unify(&self, actual: &Self, mapping: &mut HashMap<usize,usize>, span: Span) -> Checked<()> {
+        if !self.same_shape(actual) {
+            return fail(span, "region call logical type mismatch");
+        }
+        match (self, actual) {
+            (Self::Leaf { region: formal, .. }, Self::Leaf { region: actual, .. }) => {
+                match (formal, actual) {
+                    (Some(f), Some(a)) => {
+                        if mapping.insert(*f,*a).is_some_and(|old| old != *a) {
+                            return fail(span, "region call requires the same input region");
+                        }
+                    }
+                    (None,None) => {},
+                    _ => return fail(span, "region call identity kind mismatch"),
+                }
+            }
+            (Self::Applied { children: x, .. }, Self::Applied { children: y, .. })
+            | (Self::Tuple(x), Self::Tuple(y)) => {
+                for (f,a) in x.iter().zip(y) { f.unify(a,mapping,span)?; }
+            }
+            _ => return fail(span, "region call logical type mismatch"),
+        }
+        Ok(())
+    }
+
+    fn substitute(&self, mapping: &HashMap<usize,usize>, span: Span) -> Checked<Self> {
+        match self {
+            Self::Leaf { logical, region } => {
+                let region = region.map(|r| mapping.get(&r).copied().ok_or_else(||
+                    fail::<()>(span, "region call result has no input relation").unwrap_err())).transpose()?;
+                Ok(Self::leaf(*logical,region))
+            }
+            Self::Applied { nominal, children } => Ok(Self::Applied {
+                nominal, children: children.iter().map(|c| c.substitute(mapping,span)).collect::<Checked<_>>()?,
+            }),
+            Self::Tuple(children) => Ok(Self::Tuple(children.iter().map(|c| c.substitute(mapping,span)).collect::<Checked<_>>()?)),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -81,7 +140,77 @@ fn logical_type<'src>(
     }
 }
 
-fn region_signature<'src>(f: &Function<'src>, types: &HashSet<&str>, nominal_regions: &HashSet<&str>) -> Checked<Signature<'src>> {
+struct SignatureBuilder<'a,'src> {
+    function: &'a Function<'src>,
+    types: &'a HashSet<&'src str>,
+    nominal_regions: &'a HashSet<&'src str>,
+    ordinary_generics: &'a HashMap<&'src str,usize>,
+    declared: HashMap<&'src str,usize>,
+    input_regions: HashSet<usize>,
+    next: usize,
+}
+impl<'src> SignatureBuilder<'_, 'src> {
+    fn region(&mut self, name: Option<&Spanned<&'src str>>, span: Span, result: bool) -> Checked<usize> {
+        let variable = if let Some(name) = name {
+            *self.declared.get(name.value).ok_or_else(|| fail::<()>(name.span, "undeclared explicit region binder").unwrap_err())?
+        } else if result {
+            if self.input_regions.len() != 1 {
+                return fail(span, "ambiguous output region; exactly one input region is required for elision");
+            }
+            *self.input_regions.iter().next().unwrap()
+        } else {
+            let i=self.next; self.next+=1; i
+        };
+        if result {
+            if !self.input_regions.contains(&variable) {
+                return fail(span, "return-only region requires a separate generative owner relation");
+            }
+        } else {
+            self.input_regions.insert(variable);
+        }
+        Ok(variable)
+    }
+
+    fn fact(&mut self, ty: &Spanned<Type<'src>>, result: bool, depth: usize) -> Checked<Fact<'src>> {
+        if depth > 64 { return fail(ty.span, "signature type nesting exceeds source proof limit"); }
+        match &ty.value {
+            Type::RegionId { logical, region, .. } => {
+                let l = logical_type(logical,self.types,self.function)?;
+                let r = self.region(region.as_ref(),ty.span,result)?;
+                Ok(Fact::leaf(l,Some(r)))
+            }
+            Type::RegionApplied { name, region } => {
+                if !self.nominal_regions.contains(name.value) {
+                    return fail(ty.span, "invalid nominal region application");
+                }
+                let r=self.region(Some(region),ty.span,result)?;
+                Ok(Fact::leaf(Logical::Nominal(name.value),Some(r)))
+            }
+            Type::Applied { name, arguments } => {
+                if self.function.type_parameters.iter().any(|p| p.value == name.value)
+                    || self.ordinary_generics.get(name.value) != Some(&arguments.len()) {
+                    return fail(ty.span, "ordinary generic signature arity or kind mismatch");
+                }
+                let children = arguments.iter().map(|a| self.fact(a,result,depth+1)).collect::<Checked<_>>()?;
+                Ok(Fact::Applied { nominal: name.value,children })
+            }
+            Type::Tuple(items) => Ok(Fact::Tuple(items.iter().map(|a| self.fact(a,result,depth+1)).collect::<Checked<_>>()?)),
+            _ => {
+                let l=logical_type(ty,self.types,self.function)?;
+                if !matches!(l,Logical::Scalar(_)) {
+                    return fail(ty.span,"ordinary owner types in region functions require separate ownership proof");
+                }
+                Ok(Fact::leaf(l,None))
+            }
+        }
+    }
+}
+fn region_signature<'src>(
+    f: &Function<'src>,
+    types: &HashSet<&'src str>,
+    nominal_regions: &HashSet<&'src str>,
+    ordinary_generics: &HashMap<&'src str,usize>,
+) -> Checked<Signature<'src>> {
     let mut type_parameters = HashSet::new();
     for p in &f.type_parameters {
         if matches!(p.value, "u64" | "bool" | "str16") || !type_parameters.insert(p.value) {
@@ -89,104 +218,21 @@ fn region_signature<'src>(f: &Function<'src>, types: &HashSet<&str>, nominal_reg
         }
     }
     let mut declared = HashMap::new();
-    for (i, p) in f.region_parameters.iter().enumerate() {
-        if declared.insert(p.value, i).is_some() {
-            return fail(p.span, "duplicate explicit region binder");
+    for (i,p) in f.region_parameters.iter().enumerate() {
+        if declared.insert(p.value,i).is_some() {
+            return fail(p.span,"duplicate explicit region binder");
         }
     }
-    let mut next = declared.len();
-    let mut input_regions = HashSet::new();
-    let mut parameters = Vec::new();
-    for p in &f.parameters {
-        let ty = &p.value.ty;
-        let fact = match &ty.value {
-            Type::RegionId {
-                logical, region, ..
-            } => {
-                let variable = if let Some(name) = region {
-                    *declared.get(name.value).ok_or_else(|| {
-                        fail::<()>(name.span, "undeclared explicit region binder").unwrap_err()
-                    })?
-                } else {
-                    let i = next;
-                    next += 1;
-                    i
-                };
-                input_regions.insert(variable);
-                Fact {
-                    logical: logical_type(logical, types, f)?,
-                    region: Some(variable),
-                }
-            }
-            Type::RegionApplied { name, region } => {
-                if !nominal_regions.contains(name.value) {
-                    return fail(ty.span, "invalid nominal region application");
-                }
-                let variable = *declared.get(region.value).ok_or_else(||
-                    fail::<()>(region.span, "undeclared explicit region binder").unwrap_err()
-                )?;
-                input_regions.insert(variable);
-                Fact { logical: Logical::Nominal(name.value), region: Some(variable) }
-            }
-            _ => Fact {
-                logical: logical_type(ty, types, f)?,
-                region: None,
-            },
-        };
-        parameters.push(fact);
-    }
-    let Some(result) = &f.result else {
-        return fail(f.name.span, "unsupported region function without a result");
+    let next=declared.len();
+    let mut b=SignatureBuilder {
+        function:f,types,nominal_regions,ordinary_generics,declared,input_regions:HashSet::new(),next,
     };
-    let fact = match &result.value {
-        Type::RegionId {
-            logical, region, ..
-        } => {
-            let variable = if let Some(name) = region {
-                *declared.get(name.value).ok_or_else(|| {
-                    fail::<()>(name.span, "undeclared explicit region binder").unwrap_err()
-                })?
-            } else {
-                if input_regions.len() != 1 {
-                    return fail(
-                        result.span,
-                        "ambiguous output region; exactly one input region is required for elision",
-                    );
-                }
-                *input_regions.iter().next().unwrap()
-            };
-            if !input_regions.contains(&variable) {
-                return fail(
-                    result.span,
-                    "return-only region requires a separate generative owner relation",
-                );
-            }
-            Fact {
-                logical: logical_type(logical, types, f)?,
-                region: Some(variable),
-            }
-        }
-        Type::RegionApplied { name, region } => {
-            if !nominal_regions.contains(name.value) {
-                return fail(result.span, "invalid nominal region application");
-            }
-            let variable = *declared.get(region.value).ok_or_else(||
-                fail::<()>(region.span, "undeclared explicit region binder").unwrap_err()
-            )?;
-            if !input_regions.contains(&variable) {
-                return fail(result.span, "return-only region requires a separate generative owner relation");
-            }
-            Fact { logical: Logical::Nominal(name.value), region: Some(variable) }
-        }
-        _ => Fact {
-            logical: logical_type(result, types, f)?,
-            region: None,
-        },
+    let parameters=f.parameters.iter().map(|p| b.fact(&p.value.ty,false,0)).collect::<Checked<_>>()?;
+    let Some(result)=&f.result else {
+        return fail(f.name.span,"unsupported region function without a result");
     };
-    Ok(Signature {
-        parameters,
-        result: fact,
-    })
+    let result=b.fact(result,true,0)?;
+    Ok(Signature{parameters,result})
 }
 
 // Signature collection completes before body checking so calls use resolved
@@ -340,19 +386,7 @@ pub(crate) fn check(module: &Module<'_>, registry: &[SourceModule<'_>]) -> Check
                     {
                         return fail(f.name.span, "unsupported region function shape");
                     }
-                    let signature = region_signature(f, &types, &nominal_regions)?;
-                    if signature
-                        .parameters
-                        .iter()
-                        .chain(std::iter::once(&signature.result))
-                        .any(|v| v.region.is_none() && !matches!(v.logical, Logical::Scalar(_)))
-                    {
-                        return fail(
-                        f.name.span,
-                        "ordinary owner types in region functions require separate ownership proof",
-                    );
-                    }
-                    Ok(signature)
+                    region_signature(f, &types, &nominal_regions, &ordinary_generics)
                 })()
                 .map_err(|e| declaring_module(e, f.source_module, registry))?;
                 signatures.insert(f.name.value, (signature, !f.type_parameters.is_empty()));
@@ -385,10 +419,10 @@ pub(crate) fn check(module: &Module<'_>, registry: &[SourceModule<'_>]) -> Check
             let mut body = Body {
                 signatures: &signatures,
                 scopes: vec![HashMap::new()],
-                result: signature.result,
+                result: signature.result.clone(),
             };
             for (p, fact) in f.parameters.iter().zip(&signature.parameters) {
-                body.bind(&p.value.name, *fact)?;
+                body.bind(&p.value.name, fact.clone())?;
             }
             if !body.block(&f.body, true)? {
                 return fail(f.body.span, "region function does not return on every path");
@@ -417,7 +451,7 @@ impl<'src> Body<'_, 'src> {
         self.scopes
             .iter()
             .rev()
-            .find_map(|scope| scope.get(name).copied())
+            .find_map(|scope| scope.get(name).cloned())
     }
     fn bind(&mut self, name: &Spanned<&'src str>, fact: Fact<'src>) -> Checked<()> {
         if self
@@ -437,16 +471,10 @@ impl<'src> Body<'_, 'src> {
                 .lookup(n)
                 .ok_or_else(|| fail::<()>(e.span, "unknown region value binding").unwrap_err()),
             Expr::Group(x) => self.expr(x),
-            Expr::Bool(_) => Ok(Fact {
-                logical: Logical::Scalar("bool"),
-                region: None,
-            }),
+            Expr::Bool(_) => Ok(Fact::leaf(Logical::Scalar("bool"),None)),
             Expr::Number(raw) => {
                 crate::compiler::literal_u64(raw, e.span).map_err(|d| vec![d])?;
-                Ok(Fact {
-                    logical: Logical::Scalar("u64"),
-                    region: None,
-                })
+                Ok(Fact::leaf(Logical::Scalar("u64"),None))
             }
             Expr::Call { callee, arguments } => {
                 let Expr::Name(n) = callee.value else {
@@ -470,42 +498,19 @@ impl<'src> Body<'_, 'src> {
                 let mut mapping = HashMap::new();
                 for (arg, formal) in arguments.iter().zip(&sig.parameters) {
                     let actual = self.expr(arg)?;
-                    if actual.logical != formal.logical {
-                        return fail(arg.span, "region call logical type mismatch");
-                    }
-                    match (formal.region, actual.region) {
-                        (Some(f), Some(a)) => {
-                            if mapping.insert(f, a).is_some_and(|old| old != a) {
-                                return fail(
-                                    arg.span,
-                                    "region call requires the same input region",
-                                );
-                            }
-                        }
-                        (None, None) => {}
-                        _ => return fail(arg.span, "region call identity kind mismatch"),
-                    }
+                    formal.unify(&actual,&mut mapping,arg.span)?;
                 }
-                let region = match sig.result.region {
-                    Some(r) => Some(*mapping.get(&r).ok_or_else(|| {
-                        fail::<()>(e.span, "region call result has no input relation").unwrap_err()
-                    })?),
-                    None => None,
-                };
-                Ok(Fact {
-                    logical: sig.result.logical,
-                    region,
-                })
+                sig.result.substitute(&mapping,e.span)
             }
             _ => fail(e.span, "unsupported expression in region source proof"),
         }
     }
     fn returned(&self, e: &Spanned<Expr<'src>>) -> Checked<()> {
         let got = self.expr(e)?;
-        if got.logical != self.result.logical {
+        if !got.same_shape(&self.result) {
             return fail(e.span, "return logical type mismatch");
         }
-        if got.region != self.result.region {
+        if got != self.result {
             return fail(e.span, "return region relation mismatch");
         }
         Ok(())
@@ -553,10 +558,7 @@ impl<'src> Body<'_, 'src> {
                 otherwise,
             } => {
                 let c = self.expr(condition)?;
-                if c != (Fact {
-                    logical: Logical::Scalar("bool"),
-                    region: None,
-                }) {
+                if c != Fact::leaf(Logical::Scalar("bool"),None) {
                     return fail(condition.span, "region branch condition must be bool");
                 }
                 let yes = self.block(then_block, false)?;

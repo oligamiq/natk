@@ -11,6 +11,7 @@ use alloc::words::Status;
 use alloc::words::length;
 use alloc::words::get;
 use alloc::words::push;
+use alloc::words::set;
 use alloc::words::truncate;
 use bootstrap::lexer::Token;
 use bootstrap::lexer::Span;
@@ -95,131 +96,189 @@ fn fact_region(s:&Input,t:&Block,scope:u64,g:SyntaxNode,n:SyntaxNode)->Resolutio
     let r:u64=binder(&s,g,name.start,name.end,true);
     if r==0{return bad(121,n.name_start,n.name_end);}return ok(r);
 }
-fn check(s:&Input,t:&Block,row:u64)->Resolution{
-    let scope:u64=record_field(&t,row,1);let a:u64=record_field(&t,row,2);let b:u64=record_field(&t,row,3);let en:u64=record_field(&t,row,5);
-    let mut g:SyntaxNode=empty();
-    match function_generic_parameters(&s,b,en){Parsed::Ok(v)=>{g=v;},Parsed::Err(e)=>{return bad(125,e.start,e.end);},}
-    let mut p:u64=g.body_start;
-    while p<g.body_end{
-        let tok:Token=next(&s,p);let q:Span=token_span(tok);let mut n:Span=q;
-        if symbol(&s,tok)==39{
-            n=token_span(next(&s,q.end));
-            if binder(&s,g,n.start,n.end,true)!=q.start+1{return bad(120,q.start,n.end);}
-        }else{
-            if word(&s,n.start,n.end,"u64")||word(&s,n.start,n.end,"bool")||word(&s,n.start,n.end,"str16")||binder(&s,g,n.start,n.end,false)!=q.start+1{return bad(125,q.start,n.end);}
-        }
-        p=token_span(next(&s,n.end)).end;
-    }
-    let open:Token=next(&s,g.end);let start:u64=token_span(open).end;
-    p=start;let mut first:u64=0;let mut ambiguous:bool=false;
-    while p<en{
-        let tok:Token=next(&s,p);let q:Span=token_span(tok);
-        if symbol(&s,tok)==41{p=q.end;break;}
-        let tyat:u64=token_span(next(&s,q.end)).end;
-        match signature_type_parse(&s,tyat,en){
-            Parsed::Ok(n)=>{
-                let r:Resolution=fact_region(&s,&t,scope,g,n);if r.code!=0{return r;}
-                if r.value!=0{if first==0{first=r.value;}else if first!=r.value{ambiguous=true;}}
-                let sep:Token=next(&s,n.end);let sp:Span=token_span(sep);p=sp.end;if symbol(&s,sep)==41{break;}
-            },Parsed::Err(e)=>{return bad(125,e.start,e.end);},
-        }
-    }
-    let arrow:Token=next(&s,p);let ar:Span=token_span(arrow);
-    if symbol(&s,arrow)!=15917{return bad(125,a,b);}
-    match signature_type_parse(&s,ar.end,en){
-        Parsed::Ok(n)=>{
-            let r:Resolution=fact_region(&s,&t,scope,g,n);if r.code!=0{return r;}
-            if n.kind==25||n.kind==27{
-                if n.kind==25&&n.aux==0{if first==0||ambiguous{return bad(123,n.start,n.end);}}
-                else{
-                    let mut found:bool=false;p=start;
-                    while p<en{
-                        let tok:Token=next(&s,p);let q:Span=token_span(tok);if symbol(&s,tok)==41{break;}
-                        let tyat:u64=token_span(next(&s,q.end)).end;
-                        match signature_type_parse(&s,tyat,en){
-                            Parsed::Ok(v)=>{let f:Resolution=fact_region(&s,&t,scope,g,v);if f.value==r.value{found=true;}let sep:Token=next(&s,v.end);p=token_span(sep).end;if symbol(&s,sep)==41{break;}},
-                            Parsed::Err(e)=>{return bad(125,e.start,e.end);},
-                        }
-                    }
-                    if !found{return bad(124,n.start,n.end);}
-                }
-            }
-        },Parsed::Err(e)=>{return bad(125,e.start,e.end);},
-    }
-    return ok(0);
-}
-
-// Source-only body proof scratch. Five words per lexical binding or temporary
-// call-region mapping; never visible to the guest or used as its physical ID.
+// Exact ordered source proof rows in the existing scoped scratch Block.
+// Tree: [kind, logical key, region (leaf only), absolute subtree end, TREE].
+// Parameter: [name start, name end, tree root, 0, FORMAL].
+// Binding: [name start, name end, tree root, 0, lexical depth].
+// Mapping: [formal region, call base, actual region, 0, MAP].
+// Tree subranges are contiguous; no digest or erased scalar stands for them.
 #[copy]
-struct Fact{code:u64,start:u64,end:u64,logical:u64,region:u64}
-fn fault(code:u64,a:u64,b:u64)->Fact{return Fact{code:code,start:a,end:b,logical:0,region:0};}
-fn known(ty:u64,region:u64)->Fact{return Fact{code:0,start:0,end:0,logical:ty,region:region};}
+struct Fact{code:u64,start:u64,end:u64,node:u64}
+fn fault(code:u64,a:u64,b:u64)->Fact{return Fact{code:code,start:a,end:b,node:0};}
+fn known(node:u64)->Fact{return Fact{code:0,start:0,end:0,node:node};}
 fn missing()->u64{return 18446744073709551615;}
+fn tree_tag()->u64{return missing()-1;}
+fn formal_tag()->u64{return missing()-2;}
 fn at(b:&Block,i:u64)->u64{match get(&b,i){Word::Ok(v)=>{return v;},Word::Err(e)=>{return missing();},}}
 fn put(b:&mut Block,v:u64)->bool{match push(&mut b,v){Status::Ok=>{return true;},Status::Err(e)=>{return false;},}}
+fn change(b:&mut Block,i:u64,v:u64)->bool{match set(&mut b,i,v){Status::Ok=>{return true;},Status::Err(e)=>{return false;},}}
 fn trim(b:&mut Block,n:u64)->bool{match truncate(&mut b,n){Status::Ok=>{return true;},Status::Err(e)=>{return false;},}}
-fn row(b:&mut Block,a:u64,z:u64,v:Fact,depth:u64)->bool{
-    return put(&mut b,a)&&put(&mut b,z)&&put(&mut b,v.logical)&&put(&mut b,v.region)&&put(&mut b,depth);
+fn row(b:&mut Block,a:u64,c:u64,d:u64,e:u64,tag:u64)->bool{
+    return put(&mut b,a)&&put(&mut b,c)&&put(&mut b,d)&&put(&mut b,e)&&put(&mut b,tag);
+}
+fn leaf(b:&mut Block,logical:u64,region:u64,a:u64,z:u64)->Fact{
+    let p:u64=length(&b);if !row(&mut b,1,logical,region,p+5,tree_tag()){return fault(129,a,z);}return known(p);
 }
 fn binding(s:&Input,b:&Block,a:u64,z:u64)->u64{
     let mut i:u64=length(&b);
-    while i>=5{i=i-5;if at(&b,i+4)!=missing()&&same(&s,a,z,at(&b,i),at(&b,i+1)){return i;}}
+    while i>=5{i=i-5;if at(&b,i+4)<=64&&same(&s,a,z,at(&b,i),at(&b,i+1)){return i;}}
     return missing();
 }
 fn bind(s:&Input,b:&mut Block,a:u64,z:u64,v:Fact,depth:u64)->Resolution{
     let i:u64=binding(&s,&b,a,z);if i!=missing()&&at(&b,i+4)==depth{return bad(129,a,z);}
-    if !row(&mut b,a,z,v,depth){return bad(129,a,z);}return ok(0);
+    if !row(&mut b,a,z,v.node,0,depth){return bad(129,a,z);}return ok(0);
 }
-fn type_fact(s:&Input,t:&Block,scope:u64,g:SyntaxNode,n:SyntaxNode)->Fact{
+fn generic_key(s:&Input,t:&Block,scope:u64,g:SyntaxNode,v:SyntaxNode)->u64{
+    if binder(&s,g,v.name_start,v.name_end,false)!=0{return 0;}
+    let r:u64=lookup(&s,&t,scope,v.name_start,v.name_end);
+    if r>=record_count(&t)||record_field(&t,r,0)!=2{return 0;}
+    let k:u64=record_field(&t,r,6);
+    if (k!=64&&k!=65)||(record_field(&t,r,7)&64)!=0{return 0;}
+    match function_generic_parameters(&s,record_field(&t,r,3),record_field(&t,r,5)){
+        Parsed::Ok(params)=>{if params.aux==0&&params.count==v.count{return r+4;}},
+        Parsed::Err(e)=>{},
+    }
+    return 0;
+}
+fn input_has(b:&Block,a:u64,z:u64,region:u64)->bool{
+    let mut i:u64=a;while i<z{
+        if at(&b,i+4)==tree_tag()&&at(&b,i)==1&&at(&b,i+2)==region{return true;}i=i+5;
+    }return false;
+}
+fn unique_input(b:&Block,a:u64,z:u64)->u64{
+    let mut first:u64=0;let mut i:u64=a;
+    while i<z{
+        if at(&b,i+4)==tree_tag()&&at(&b,i)==1{
+            let r:u64=at(&b,i+2);if r!=0{if first==0{first=r;}else if first!=r{return 0;}}
+        }i=i+5;
+    }return first;
+}
+fn type_fact(s:&Input,t:&Block,b:&mut Block,scope:u64,g:SyntaxNode,n:SyntaxNode,input_start:u64,input_end:u64,result:bool,depth:u64)->Fact{
+    if depth>64{return fault(125,n.start,n.end);}
+    if n.kind==23||n.kind==24{
+        let mut key:u64=0;let mut kind:u64=3;
+        if n.kind==23{key=generic_key(&s,&t,scope,g,n);kind=2;if key==0{return fault(125,n.start,n.end);}}
+        let root:u64=length(&b);if !row(&mut b,kind,key,0,0,tree_tag()){return fault(129,n.start,n.end);}
+        let mut p:u64=n.body_start;let mut i:u64=0;
+        while i<n.count{
+            match signature_type_parse(&s,p,n.end){
+                Parsed::Ok(child)=>{
+                    let v:Fact=type_fact(&s,&t,&mut b,scope,g,child,input_start,input_end,result,depth+1);
+                    if v.code!=0{return v;}p=token_span(next(&s,child.end)).end;
+                },Parsed::Err(e)=>{return fault(125,e.start,e.end);},
+            }i=i+1;
+        }
+        let subtree_end:u64=length(&b);if !change(&mut b,root+3,subtree_end){return fault(129,n.start,n.end);}
+        return known(root);
+    }
     let r:Resolution=fact_region(&s,&t,scope,g,n);if r.code!=0{return fault(r.code,r.start,r.end);}
     let mut logical:u64=0;
     if n.kind==25{
         match type_parse(&s,n.body_start,n.body_end){Parsed::Ok(ty)=>{logical=logical_key(&s,&t,scope,g,ty);},Parsed::Err(e)=>{return fault(125,e.start,e.end);},}
     }else{logical=logical_key(&s,&t,scope,g,n);}
     if logical==0||(r.value==0&&logical>3){return fault(125,n.start,n.end);}
-    return known(logical,r.value);
+    let mut region:u64=r.value;
+    if result&&region!=0{
+        if n.kind==25&&n.aux==0{
+            region=unique_input(&b,input_start,input_end);if region==0{return fault(123,n.start,n.end);}
+        }else if !input_has(&b,input_start,input_end,region){return fault(124,n.start,n.end);}
+    }
+    return leaf(&mut b,logical,region,n.start,n.end);
 }
 #[copy]
-struct Header{code:u64,start:u64,end:u64,scope:u64,g_start:u64,g_end:u64,g_count:u64,params:u64,count:u64,result_logical:u64,result_region:u64,body:u64}
-fn header_bad(code:u64,a:u64,z:u64)->Header{return Header{code:code,start:a,end:z,scope:0,g_start:0,g_end:0,g_count:0,params:0,count:0,result_logical:0,result_region:0,body:0};}
-fn header_binders(h:Header)->SyntaxNode{let mut g:SyntaxNode=empty();g.body_start=h.g_start;g.body_end=h.g_end;g.count=h.g_count;return g;}
-fn header(s:&Input,t:&Block,owner:u64)->Header{
+struct Header{code:u64,start:u64,end:u64,scope:u64,g_count:u64,params:u64,params_end:u64,count:u64,result_node:u64,body:u64}
+fn header_bad(code:u64,a:u64,z:u64)->Header{return Header{code:code,start:a,end:z,scope:0,g_count:0,params:0,params_end:0,count:0,result_node:0,body:0};}
+fn header(s:&Input,t:&Block,b:&mut Block,owner:u64)->Header{
     let scope:u64=record_field(&t,owner,1);let a:u64=record_field(&t,owner,2);let z:u64=record_field(&t,owner,3);let en:u64=record_field(&t,owner,5);
     let flags:u64=record_field(&t,owner,7);let first:Token=next(&s,record_field(&t,owner,4));
     if (flags&2)!=0||symbol(&s,first)==35||word(&s,a,z,"main"){return header_bad(125,a,z);}
     let mut g:SyntaxNode=empty();match function_generic_parameters(&s,z,en){Parsed::Ok(v)=>{g=v;},Parsed::Err(e)=>{return header_bad(125,e.start,e.end);},}
-    let open:Token=next(&s,g.end);let params:u64=token_span(open).end;let mut p:u64=params;
-    let mut count:u64=0;let mut first_region:u64=0;
+    let mut p:u64=g.body_start;
+    while p<g.body_end{
+        let tok:Token=next(&s,p);let q:Span=token_span(tok);let mut n:Span=q;
+        if symbol(&s,tok)==39{
+            n=token_span(next(&s,q.end));
+            if binder(&s,g,n.start,n.end,true)!=q.start+1{return header_bad(120,q.start,n.end);}
+        }else{
+            if word(&s,n.start,n.end,"u64")||word(&s,n.start,n.end,"bool")||word(&s,n.start,n.end,"str16")||binder(&s,g,n.start,n.end,false)!=q.start+1{return header_bad(125,q.start,n.end);}
+        }
+        p=token_span(next(&s,n.end)).end;
+    }
+    let open:Token=next(&s,g.end);p=token_span(open).end;
+    let params:u64=length(&b);let mut count:u64=0;
     while p<en{
         let tok:Token=next(&s,p);let q:Span=token_span(tok);if symbol(&s,tok)==41{p=q.end;break;}
         let tyat:u64=token_span(next(&s,q.end)).end;
         match signature_type_parse(&s,tyat,en){Parsed::Ok(n)=>{
-            let v:Fact=type_fact(&s,&t,scope,g,n);if v.code!=0{return header_bad(v.code,v.start,v.end);}
-            if first_region==0{first_region=v.region;}count=count+1;
-            let sep:Token=next(&s,n.end);p=token_span(sep).end;if symbol(&s,sep)==41{break;}
+            let v:Fact=type_fact(&s,&t,&mut b,scope,g,n,0,0,false,0);if v.code!=0{return header_bad(v.code,v.start,v.end);}
+            if !row(&mut b,q.start,q.end,v.node,0,formal_tag()){return header_bad(129,q.start,q.end);}
+            count=count+1;let sep:Token=next(&s,n.end);p=token_span(sep).end;if symbol(&s,sep)==41{break;}
         },Parsed::Err(e)=>{return header_bad(125,e.start,e.end);},}
     }
+    let params_end:u64=length(&b);
     let arrow:Token=next(&s,p);let ar:Span=token_span(arrow);if symbol(&s,arrow)!=15917{return header_bad(125,a,z);}
     match signature_type_parse(&s,ar.end,en){
         Parsed::Ok(n)=>{
-            let mut result:Fact=type_fact(&s,&t,scope,g,n);if result.code!=0{return header_bad(result.code,result.start,result.end);}
-            if n.kind==25&&n.aux==0{result.region=first_region;}
-            return Header{code:0,start:a,end:en,scope:scope,g_start:g.body_start,g_end:g.body_end,g_count:g.count,params:params,count:count,result_logical:result.logical,result_region:result.region,body:n.end};
+            let v:Fact=type_fact(&s,&t,&mut b,scope,g,n,params,params_end,true,0);if v.code!=0{return header_bad(v.code,v.start,v.end);}
+            return Header{code:0,start:a,end:en,scope:scope,g_count:g.count,params:params,params_end:params_end,count:count,result_node:v.node,body:n.end};
         },Parsed::Err(e)=>{return header_bad(125,e.start,e.end);},
     }
 }
+fn check(s:&Input,t:&Block,b:&mut Block,owner:u64)->Resolution{
+    let base:u64=length(&b);let h:Header=header(&s,&t,&mut b,owner);
+    if h.code!=0{return bad(h.code,h.start,h.end);}
+    if !trim(&mut b,base){return bad(129,h.start,h.end);}return ok(0);
+}
 fn mapping(b:&Block,base:u64,formal:u64)->u64{
-    let mut i:u64=base;while i<length(&b){if at(&b,i+4)==missing()&&at(&b,i)==formal{return at(&b,i+3);}i=i+5;}return 0;
+    let mut i:u64=base;while i<length(&b){
+        if at(&b,i+4)==missing()&&at(&b,i+1)==base&&at(&b,i)==formal{return at(&b,i+2);}
+        i=i+5;
+    }return 0;
+}
+// Compare every exact node including subtree extent relative to root.
+// Region comparison is optional only while unifying a call's leaf variables.
+fn same_tree(b:&Block,a:u64,z:u64,regions:bool)->bool{
+    let n:u64=at(&b,a+3)-a;
+    if n!=at(&b,z+3)-z{return false;}
+    let mut i:u64=0;
+    while i<n{
+        if at(&b,a+i+4)!=tree_tag()||at(&b,z+i+4)!=tree_tag(){return false;}
+        if at(&b,a+i)!=at(&b,z+i)||at(&b,a+i+1)!=at(&b,z+i+1)||at(&b,a+i+3)-a!=at(&b,z+i+3)-z{return false;}
+        if regions&&at(&b,a+i+2)!=at(&b,z+i+2){return false;}i=i+5;
+    }return true;
+}
+fn unify(b:&mut Block,base:u64,want:u64,got:u64,a:u64,z:u64)->Resolution{
+    if !same_tree(&b,want,got,false){return bad(127,a,z);}
+    let n:u64=at(&b,want+3)-want;let mut i:u64=0;
+    while i<n{
+        let f:u64=at(&b,want+i+2);let v:u64=at(&b,got+i+2);
+        if (f==0)!=(v==0){return bad(127,a,z);}
+        if f!=0{
+            let previous:u64=mapping(&b,base,f);
+            if previous!=0&&previous!=v{return bad(127,a,z);}
+            if previous==0&&!row(&mut b,f,base,v,0,missing()){return bad(129,a,z);}
+        }i=i+5;
+    }return ok(0);
+}
+fn substitute(b:&mut Block,base:u64,root:u64,a:u64,z:u64)->Fact{
+    let start:u64=length(&b);let end:u64=at(&b,root+3);let mut i:u64=root;
+    while i<end{
+        let mut region:u64=at(&b,i+2);
+        if region!=0{region=mapping(&b,base,region);if region==0{return fault(127,a,z);}}
+        let subtree_end:u64=start+(at(&b,i+3)-root);
+        let kind:u64=at(&b,i);let key:u64=at(&b,i+1);
+        if !row(&mut b,kind,key,region,subtree_end,tree_tag()){return fault(129,a,z);}
+        i=i+5;
+    }return known(start);
 }
 fn body_expr(s:&Input,t:&Block,b:&mut Block,scope:u64,n:ExprNode,depth:u64)->Fact{
     if depth>64{return fault(129,n.start,n.end);}
     if n.kind==3{
         let i:u64=binding(&s,&b,n.start,n.end);if i==missing(){return fault(129,n.start,n.end);}
-        return known(at(&b,i+2),at(&b,i+3));
+        return known(at(&b,i+2));
     }
-    if n.kind==4{return known(2,0);}
-    if n.kind==1{let v:CheckResult=number_value(&s,n.start,n.end);if v.code!=0{return fault(129,n.start,n.end);}return known(1,0);}
+    if n.kind==4{return leaf(&mut b,2,0,n.start,n.end);}
+    if n.kind==1{let v:CheckResult=number_value(&s,n.start,n.end);if v.code!=0{return fault(129,n.start,n.end);}return leaf(&mut b,1,0,n.start,n.end);}
     if n.kind==6{return body_span(&s,&t,&mut b,scope,n.left_start,n.left_end,depth+1);}
     if n.kind!=9{return fault(129,n.start,n.end);}
     match expression(&s,n.left_start,1,n.left_end){
@@ -227,32 +286,25 @@ fn body_expr(s:&Input,t:&Block,b:&mut Block,scope:u64,n:ExprNode,depth:u64)->Fac
             if c.kind!=3||binding(&s,&b,c.start,c.end)!=missing(){return fault(127,c.start,c.end);}
             let target:u64=lookup(&s,&t,scope,c.start,c.end);
             if target>=record_count(&t)||record_field(&t,target,0)!=2||record_field(&t,target,6)!=60||(record_field(&t,target,7)&64)==0{return fault(127,c.start,c.end);}
-            let h:Header=header(&s,&t,target);if h.code!=0||h.g_count!=0||n.arity!=h.count{return fault(127,c.start,c.end);}
-            let base:u64=length(&b);let mut actual:u64=n.right_start;let mut formal:u64=h.params;let mut i:u64=0;
-            while i<h.count{
-                let p:Span=token_span(next(&s,formal));let tyat:u64=token_span(next(&s,p.end)).end;
-                match signature_type_parse(&s,tyat,h.end){
-                    Parsed::Ok(q)=>{
-                        let want:Fact=type_fact(&s,&t,h.scope,header_binders(h),q);if want.code!=0{return want;}
-                        match expression(&s,actual,1,n.right_end){
-                            Parse::Ok(arg)=>{
-                                let got:Fact=body_expr(&s,&t,&mut b,scope,arg,depth+1);if got.code!=0{return got;}
-                                if got.logical!=want.logical||(got.region==0)!=(want.region==0){return fault(127,arg.start,arg.end);}
-                                if want.region!=0{
-                                    let previous:u64=mapping(&b,base,want.region);
-                                    if previous!=0&&previous!=got.region{return fault(127,arg.start,arg.end);}
-                                    if previous==0&&!row(&mut b,want.region,0,got,missing()){return fault(129,arg.start,arg.end);}
-                                }
-                                actual=token_span(next(&s,arg.end)).end;
-                            },Parse::Err(e)=>{return fault(127,e.start,e.end);},
-                        }
-                        formal=token_span(next(&s,q.end)).end;
-                    },Parsed::Err(e)=>{return fault(127,e.start,e.end);},
-                }i=i+1;
+            let base:u64=length(&b);let h:Header=header(&s,&t,&mut b,target);
+            if h.code!=0||h.g_count!=0||n.arity!=h.count{return fault(127,c.start,c.end);}
+            let mut actual:u64=n.right_start;let mut formal:u64=h.params;
+            while formal<h.params_end{
+                if at(&b,formal+4)==formal_tag(){
+                    match expression(&s,actual,1,n.right_end){
+                        Parse::Ok(arg)=>{
+                            let got:Fact=body_expr(&s,&t,&mut b,scope,arg,depth+1);if got.code!=0{return got;}
+                            let want:u64=at(&b,formal+2);
+                            let r:Resolution=unify(&mut b,base,want,got.node,arg.start,arg.end);
+                            if r.code!=0{return fault(r.code,r.start,r.end);}
+                            actual=token_span(next(&s,arg.end)).end;
+                        },Parse::Err(e)=>{return fault(127,e.start,e.end);},
+                    }
+                }formal=formal+5;
             }
-            let mut out:Fact=known(h.result_logical,h.result_region);
-            if out.region!=0{out.region=mapping(&b,base,out.region);if out.region==0{return fault(127,n.start,n.end);}}
-            if !trim(&mut b,base){return fault(129,n.start,n.end);}return out;
+            // A nested result lives until its lexical block is trimmed.
+            // Mapping rows are keyed by this unique base, never by spelling.
+            return substitute(&mut b,base,h.result_node,n.start,n.end);
         },Parse::Err(e)=>{return fault(127,e.start,e.end);},
     }
 }
@@ -264,7 +316,7 @@ fn body_span(s:&Input,t:&Block,b:&mut Block,scope:u64,a:u64,z:u64,depth:u64)->Fa
 }
 fn returned(s:&Input,t:&Block,b:&mut Block,h:Header,a:u64,z:u64)->Resolution{
     let v:Fact=body_span(&s,&t,&mut b,h.scope,a,z,0);if v.code!=0{return bad(v.code,v.start,v.end);}
-    if v.logical!=h.result_logical||v.region!=h.result_region{return bad(126,a,z);}return ok(1);
+    if !same_tree(&b,v.node,h.result_node,true){return bad(126,a,z);}return ok(1);
 }
 fn body_stmt(s:&Input,t:&Block,b:&mut Block,h:Header,n:SyntaxNode,depth:u64,tail:bool)->Resolution{
     if depth>64{return bad(129,n.start,n.end);}
@@ -279,7 +331,7 @@ fn body_stmt(s:&Input,t:&Block,b:&mut Block,h:Header,n:SyntaxNode,depth:u64,tail
     if n.kind==38{
         let condition:Fact=body_span(&s,&t,&mut b,h.scope,n.name_start,n.name_end,0);
         if condition.code!=0{return bad(condition.code,condition.start,condition.end);}
-        if condition.logical!=2||condition.region!=0{return bad(129,n.name_start,n.name_end);}
+        if at(&b,condition.node)!=1||at(&b,condition.node+1)!=2||at(&b,condition.node+2)!=0{return bad(129,n.name_start,n.name_end);}
         let mut yes_end:u64=0;match block(&s,n.body_start,n.body_end){Parsed::Ok(y)=>{yes_end=y.end;},Parsed::Err(e)=>{return bad(129,e.start,e.end);},}
         let yes:Resolution=body_block(&s,&t,&mut b,h,n.body_start,yes_end,depth+1,false);if yes.code!=0{return yes;}
         let mut no:Resolution=ok(0);
@@ -305,17 +357,14 @@ fn body_block(s:&Input,t:&Block,b:&mut Block,h:Header,a:u64,z:u64,depth:u64,tail
     if !trim(&mut b,base){return bad(129,a,z);}return ok(result);
 }
 fn check_body(s:&Input,t:&Block,b:&mut Block,owner:u64)->Resolution{
-    let h:Header=header(&s,&t,owner);if h.code!=0{return bad(h.code,h.start,h.end);}
-    let base:u64=length(&b);let mut p:u64=h.params;let mut i:u64=0;
-    while i<h.count{
-        let name:Span=token_span(next(&s,p));let tyat:u64=token_span(next(&s,name.end)).end;
-        match signature_type_parse(&s,tyat,h.end){
-            Parsed::Ok(n)=>{
-                let v:Fact=type_fact(&s,&t,h.scope,header_binders(h),n);if v.code!=0{return bad(v.code,v.start,v.end);}
-                let r:Resolution=bind(&s,&mut b,name.start,name.end,v,0);if r.code!=0{return r;}
-                p=token_span(next(&s,n.end)).end;
-            },Parsed::Err(e)=>{return bad(129,e.start,e.end);},
-        }i=i+1;
+    let base:u64=length(&b);let h:Header=header(&s,&t,&mut b,owner);if h.code!=0{return bad(h.code,h.start,h.end);}
+    let mut p:u64=h.params;
+    while p<h.params_end{
+        if at(&b,p+4)==formal_tag(){
+            let a:u64=at(&b,p);let z:u64=at(&b,p+1);let v:Fact=known(at(&b,p+2));
+            let r:Resolution=bind(&s,&mut b,a,z,v,0);
+            if r.code!=0{return r;}
+        }p=p+5;
     }
     let a:Span=token_span(next(&s,h.body));
     let result:Resolution=body_block(&s,&t,&mut b,h,a.start,h.end,1,true);if result.code!=0{return result;}
@@ -323,20 +372,11 @@ fn check_body(s:&Input,t:&Block,b:&mut Block,owner:u64)->Resolution{
     if result.value!=1{return bad(128,a.start,h.end);}return ok(0);
 }
 // Every ordinary generic argument or tuple child is checked independently.
-// We do not assign a compound body Fact or grant a manager capability.
+// This is still declaration proof, not a manager capability.
 fn field_type(s:&Input,t:&Block,scope:u64,g:SyntaxNode,v:SyntaxNode,depth:u64)->Resolution{
     if depth>64{return bad(125,v.start,v.end);}
     if v.kind==23||v.kind==24{
-        if v.kind==23{
-            let row:u64=lookup(&s,&t,scope,v.name_start,v.name_end);
-            if row>=record_count(&t)||record_field(&t,row,0)!=2{return bad(125,v.start,v.end);}
-            let k:u64=record_field(&t,row,6);
-            if (k!=64&&k!=65)||(record_field(&t,row,7)&64)!=0{return bad(125,v.start,v.end);}
-            match function_generic_parameters(&s,record_field(&t,row,3),record_field(&t,row,5)){
-                Parsed::Ok(params)=>{if params.aux!=0||params.count!=v.count{return bad(125,v.start,v.end);}},
-                Parsed::Err(e)=>{return bad(125,v.start,v.end);},
-            }
-        }
+        if v.kind==23&&generic_key(&s,&t,scope,g,v)==0{return bad(125,v.start,v.end);}
         let mut p:u64=v.body_start;let mut i:u64=0;
         while i<v.count{
             // The final child's own closing delimiters are included in its
@@ -407,7 +447,7 @@ pub fn check_region_signatures(s:&Input,t:&Block,b:&mut Block)->Resolution{
         if (kind==2||kind==5)&&(record_field(&t,i,7)&64)!=0{
             if kind==5{return bad(125,record_field(&t,i,2),record_field(&t,i,3));}
             let mut r:Resolution=ok(0);
-            if record_field(&t,i,6)==65{r=check_struct(&s,&t,i);}else{r=check(&s,&t,i);}
+            if record_field(&t,i,6)==65{r=check_struct(&s,&t,i);}else{r=check(&s,&t,&mut b,i);}
             if r.code!=0{return r;}
             if first==0{first=i;}
         }i=i+1;

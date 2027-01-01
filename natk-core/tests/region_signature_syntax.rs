@@ -401,7 +401,7 @@ fn nested_manager_field_types_have_explicit_regions_and_checked_ordinary_arity()
         check_relation(&format!("{prefix}struct List<'a>{{head:{field}}}"), &[], Some((message,code)));
     }
     check_relation(&format!("{prefix}struct Bare{{head:Option<Node @ id<'a>>}}"), &[], Some(("undeclared explicit region binder",121)));
-    check_relation(&format!("{prefix}fn bad<'a>(x:Option<Node @ id<'a>>)->Option<Node @ id<'a>>{{return x;}}"), &[], Some(("unsupported compound logical type",125)));
+    check_relation(&format!("{prefix}fn keep<'a>(x:Option<Node @ id<'a>>)->Option<Node @ id<'a>>{{return x;}}"), &[], None);
     assert!(parse(&format!("{prefix}extern fn bad(x:Option<Node @ id<'a>>)->u64;")).is_err());
 }
 
@@ -423,4 +423,54 @@ fn nested_field_proof_has_same_bounded_depth_as_native() {
     let ty = format!("{}u64 @ id<'a>{}", "Option<".repeat(65), ">".repeat(65));
     let source = format!("enum Option<T>{{None,Some(T)}}struct List<'a>{{head:{ty}}}");
     check_relation(&source, &[], Some(("field type nesting exceeds source proof limit",125)));
+}
+
+#[test]
+fn compound_region_function_facts_are_recursive_and_input_derived() {
+    let prefix = "enum Option<T>{None,Some(T)}enum Other<T>{None,Some(T)}struct Node{value:u64}";
+    let keep = "fn keep<'a,'b>(x:(Option<Node @ id<'a>>,Node @ id<'b>))->(Option<Node @ id<'a>>,Node @ id<'b>){return x;}";
+    let forward = "fn forward<'x,'y>(x:(Option<Node @ id<'x>>,Node @ id<'y>))->(Option<Node @ id<'x>>,Node @ id<'y>){let alias=keep(x);return alias;}";
+    check_relation(&format!("{prefix}{keep}{forward}"), &[], None);
+    check_relation(&format!("{prefix}fn keep<'a>(x:(Option<Node @ id<'a>>,Node @ id<'a>))->(Option<Node @ id>,Node @ id){{return x;}}"), &[], None);
+    check_relation(&format!("{prefix}fn keep<'a>(x:Option<Node @ id<'a>>)->Option<Node @ id>{{return x;}}"), &[], None);
+    check_relation(&format!("{prefix}{keep}fn forward<'x>(x:(Option<Node @ id<'x>>,Node @ id<'x>))->(Option<Node @ id<'x>>,Node @ id<'x>){{return keep(x);}}"), &[], None);
+    let repeated = "fn repeat<'a>(x:(Option<Node @ id<'a>>,Node @ id<'a>))->(Option<Node @ id<'a>>,Node @ id<'a>){return x;}";
+    for (body, message, code) in [
+        (format!("{keep}fn bad<'x,'y>(x:(Option<Node @ id<'x>>,Node @ id<'y>))->(Option<Node @ id<'y>>,Node @ id<'x>){{return keep(x);}}"),"return region relation",126),
+        (format!("{repeated}fn bad<'x,'y>(x:(Option<Node @ id<'x>>,Node @ id<'y>))->(Option<Node @ id<'x>>,Node @ id<'y>){{return repeat(x);}}"),"same input region",127),
+        ("fn bad<'a,'b>(x:(Option<Node @ id<'a>>,Node @ id<'b>))->(Option<Node @ id>,Node @ id<'b>){return x;}".into(),"ambiguous output region",123),
+        ("fn bad<'a,'b>(x:Option<Node @ id<'a>>)->Option<Node @ id<'b>>{return x;}".into(),"return-only region",124),
+        ("fn bad<'a>(x:Option<Node @ id<'b>>)->Option<Node @ id<'a>>{return x;}".into(),"undeclared explicit region binder",121),
+        ("fn bad<'a>(x:Option<Node @ id<'a>>)->Other<Node @ id<'a>>{return x;}".into(),"return logical type",126),
+        ("fn bad<'a>(x:Option<Node @ id<'a>,u64>)->Option<Node @ id<'a>>{return x;}".into(),"ordinary generic",125),
+        ("fn bad<'a>(x:Option<Node @ id<'a>>)->(Node @ id<'a>,u64){return x;}".into(),"return logical type",126),
+        ("fn bad<'a>(x:(Node @ id<'a>,Node))->(Node @ id<'a>,Node){return x;}".into(),"ordinary owner types",125),
+    ] {check_relation(&format!("{prefix}{body}"), &[], Some((message, code)));}
+}
+
+#[test]
+fn compound_signature_depth_limit_is_not_reported_as_proved() {
+    let ty = format!("{}u64 @ id<'a>{}", "Option<".repeat(65), ">".repeat(65));
+    let source = format!("enum Option<T>{{None,Some(T)}}fn keep<'a>(x:{ty})->u64 @ id<'a>{{return x;}}fn main()->u64{{return 42;}}");
+    let errors = natk_core::check_editor(&source, &[]).expect_err("depth65 cannot be reported as proved");
+    assert!(errors.iter().any(|d|d.message.contains("signature type nesting exceeds source proof limit")), "{errors:?}");
+}
+
+#[test]
+fn compound_calls_scope_substitutions_and_linked_nominal_identity() {
+    let prefix="enum Option<T>{None,Some(T)}struct Node{value:u64}";
+    let pick="fn pick<'a,'b>(x:Option<Node @ id<'a>>,y:Option<Node @ id<'b>>)->Option<Node @ id<'b>>{return y;}";
+    check_relation(&format!("{prefix}{pick}fn caller<'x,'y>(x:Option<Node @ id<'x>>,y:Option<Node @ id<'y>>)->Option<Node @ id<'x>>{{let v=pick(x,pick(y,x));if true{{return v;}}return pick(y,v);}}"), &[], None);
+    check_relation(&format!("{prefix}{pick}fn caller<'x,'y>(x:Option<Node @ id<'x>>,y:Option<Node @ id<'y>>)->Option<Node @ id<'y>>{{return pick(x,pick(y,x));}}"), &[], Some(("return region relation",126)));
+    let repeat="fn repeat<'a>(x:Option<Node @ id<'a>>,y:(Node @ id<'a>,u64))->Option<Node @ id<'a>>{return x;}";
+    check_relation(&format!("{prefix}{repeat}fn bad<'a,'b>(x:Option<Node @ id<'a>>,y:(Node @ id<'b>,u64))->Option<Node @ id<'a>>{{return repeat(x,y);}}"),&[],Some(("same input region",127)));
+    let modules=[
+        natk_core::SourceModule{path:"left",source:"pub enum Option<T>{None,Some(T)}pub struct Node{value:u64}pub fn keep<'a>(x:Option<Node @ id<'a>>)->Option<Node @ id<'a>>{return x;}"},
+        natk_core::SourceModule{path:"right",source:"pub enum Option<T>{None,Some(T)}pub struct Node{value:u64}"},
+    ];
+    let imports="use left::Option as A;use right::Option as B;use left::Node as N;use right::Node as M;use left::keep;";
+    check_relation(&format!("{imports}fn forward<'a>(x:A<N @ id<'a>>)->A<N @ id<'a>>{{return keep(x);}}"),&modules,None);
+    for ty in ["B<N @ id<'a>>","A<M @ id<'a>>"]{
+        check_relation(&format!("{imports}fn bad<'a>(x:{ty})->A<N @ id<'a>>{{return keep(x);}}"),&modules,Some(("region call logical type mismatch",127)));
+    }
 }
