@@ -710,3 +710,96 @@ fn native_typed_admission_guard_uses_symbol_rows_not_signature_rows() {
         assert_eq!(natk_core::execute(&artifact,100_000).unwrap(),natk_core::Value::U64(42));
     }
 }
+
+const ORDINARY_OWNER_MAKER: &str="use alloc::typed::Memory;use alloc::typed::open;pub struct Arena<'a>{pub raw:Memory}pub fn make(budget:u64)->exists<'a> Arena<'a>{return Arena{raw:open(budget)};}";
+const ORDINARY_OWNER_CLOSE: &str="use alloc::typed::Memory;use alloc::typed::close;use alloc::typed::Closing;fn finish(m:Memory)->u64{match close(m){Closing::Closed=>{return 0;},Closing::Busy(m)=>{return finish(m);},}}";
+const ORDINARY_OWNER_MAIN: &str="fn main()->u64{let arena=make(4);match close(arena.raw){Closing::Closed=>{return 42;},Closing::Busy(m)=>{return finish(m);},}}";
+
+fn check_ordinary_owner(source:&str,entries:&[natk_core::SourceModule<'_>],expected:Option<(&str,u64)>){
+    let editor=natk_core::check_editor(source,entries);
+    assert!(natk_core::compile_with_modules(source,entries).is_err(),"physical output must remain closed");
+    if let Some((message,_))=expected{
+        let errors=editor.expect_err("unproved ordinary owner cannot be source proof");
+        assert!(errors.iter().any(|e|e.message.contains(message)),"{errors:?}");
+    }else{assert_eq!(editor.unwrap(),natk_core::EditorCheckCoverage::RegionSignatureOnly);}
+    for marker in ["@core-debug","@core-release"]{
+        let (status,out)=native::run_with_modules_profile(source,entries,marker);
+        assert!(matches!(status,natk_core::Value::U64(n) if n&1023==expected.map_or(119,|(_,c)|c)),"{source} {marker}: {status:?}");
+        assert!(out.is_none());
+    }
+
+}
+
+#[test]
+fn ordinary_owner_disposition_requires_actual_close_and_allows_imported_producer(){
+    let typed=natk_core::SourceModule{path:"alloc::typed",source:include_str!("../../library/alloc/typed.nk")};
+    let entries=[typed,natk_core::SourceModule{path:"maker",source:ORDINARY_OWNER_MAKER}];
+    let import=format!("use maker::make;{ORDINARY_OWNER_CLOSE}");
+    check_ordinary_owner(&format!("{import}{ORDINARY_OWNER_MAIN}"),&entries,None);
+    let direct=ORDINARY_OWNER_MAKER.replace("use alloc::typed::Memory;","");
+    check_ordinary_owner(&format!("{ORDINARY_OWNER_CLOSE}{direct}{ORDINARY_OWNER_MAIN}"),&[typed],None);
+    check_ordinary_owner(&format!("{ORDINARY_OWNER_CLOSE}{direct}fn main()->u64{{let arena=make(4);return 42;}}"),&[typed],Some(("ordinary existential owner disposition",122)));
+}
+
+#[test]
+fn ordinary_owner_rejects_unsettled_or_unproved_close_paths(){
+    let typed=natk_core::SourceModule{path:"alloc::typed",source:include_str!("../../library/alloc/typed.nk")};
+    let entries=[typed];
+    let prefix=format!("{ORDINARY_OWNER_CLOSE}{}",ORDINARY_OWNER_MAKER.replace("use alloc::typed::Memory;",""));
+    let main=ORDINARY_OWNER_MAIN;
+    let moved=main.replace("match close(arena.raw)","let moved=arena;match close(moved.raw)");
+    check_ordinary_owner(&format!("{prefix}{moved}"),&entries,None);
+    for (name,invalid) in [
+        ("moved",main.replace("match close(arena.raw)","let moved=arena;match close(arena.raw)")),
+        ("duplicate",main.replace("match close(arena.raw)","let moved=arena;let twice=arena;match close(moved.raw)")),
+        ("second root",main.replace("match close(arena.raw)","let second=make(4);match close(arena.raw)")),
+        ("wrong field",main.replace("arena.raw","arena.missing")),
+        ("wrong role",main.replace("close(arena.raw)","fake(arena.raw)")),
+        ("close twice",main.replace("match close(arena.raw)","let first=close(arena.raw);match close(arena.raw)")),
+        ("busy discard",main.replace("return finish(m);","return 0;")),
+        ("busy wrong arg",main.replace("finish(m)","finish(arena.raw)")),
+        ("wrong enum",main.replace("Closing::","Other::")),
+        ("closed scalar",main.replace("return 42;","return true;")),
+        ("branch",main.replace("match close(arena.raw)","if true{return 42;}match close(arena.raw)")),
+        ("unproved slot",main.replace("match close(arena.raw)","let pending=reserve(arena.raw);match close(arena.raw)")),
+        ("nested dropped", "fn main()->u64{if true{let arena=make(4);}return 42;}".into()),
+        ("nested argument", "fn main()->u64{return finish(make(4));}".into()),
+    ] {
+        // Keep the source fully linked even for unsupported operations.
+        let mut extra=String::new();
+        if name=="wrong role"{extra.push_str("fn fake(m:Memory)->Closing{return Closing::Busy(m);}");}
+        if name=="wrong enum"{extra.push_str("enum Other{Closed,Busy(Memory)}");}
+        if name=="unproved slot"{extra.push_str("use alloc::typed::reserve;");}
+        check_ordinary_owner(&format!("{prefix}{extra}{invalid}"),&entries,Some(("ordinary existential owner disposition",122)));
+    }
+    // A source attribute with the same spelling is not trusted authority.
+    let spoof=natk_core::SourceModule{path:"spoof",source:"use alloc::typed::Memory;use alloc::typed::Closing;#[host(typed_domain_close)] pub extern fn close(m:Memory)->Closing;"};
+    let wrong=ORDINARY_OWNER_MAIN.replace("close(arena.raw)","fake_close(arena.raw)");
+    check_ordinary_owner(&format!("use spoof::close as fake_close;{prefix}{wrong}"),&[typed,spoof],Some(("ordinary existential owner disposition",122)));
+    let bad_helper=prefix.replace("return finish(m);","return 0;");
+    check_ordinary_owner(&format!("{bad_helper}{main}"),&entries,Some(("ordinary existential owner disposition",122)));
+    let imported_private=ORDINARY_OWNER_MAKER.replace("pub raw","raw");
+    let modules=[typed,natk_core::SourceModule{path:"maker",source:&imported_private}];
+    check_ordinary_owner(&format!("use maker::make;{ORDINARY_OWNER_CLOSE}{main}"),&modules,Some(("ordinary existential owner disposition",122)));
+}
+
+#[test]
+fn ordinary_owner_lexical_discovery_and_exact_imported_aliases(){
+    let typed=natk_core::SourceModule{path:"alloc::typed",source:include_str!("../../library/alloc/typed.nk")};
+    let entries=[typed,natk_core::SourceModule{path:"maker",source:ORDINARY_OWNER_MAKER}];
+    let alias="use maker::make as acquire;use alloc::typed::Memory as Domain;use alloc::typed::close as dispose;use alloc::typed::Closing as End;fn settle(m:Domain)->u64{match dispose(m){End::Closed=>{return 0;},End::Busy(m)=>{return settle(m);},}}fn main()->u64{let a=acquire(4);let b=a;match dispose(b.raw){End::Closed=>{return 42;},End::Busy(m)=>{return settle(m);},}}";
+    check_ordinary_owner(alias,&entries,None);
+    for body in [
+        "return 42;",
+        "let make=42;return make;",
+        "if true{let make=42;return make;}return 42;",
+        "let make=42;let v=(make,1);return make;",
+        "let value=Choice::Some(42);let x=match value{Choice::Some(make)=>make,Choice::None=>0};return x;",
+    ]{
+        let source=format!("use maker::make;enum Choice{{None,Some(u64)}}fn main()->u64{{{body}}}");
+        check_ordinary_owner(&source,&entries,Some(("typed owner source requires",114)));
+    }
+    // An actual package reference in a nested expression cannot silently pass.
+    let source=format!("use maker::make;fn main()->u64{{let x=(make(1),42);return 42;}}");
+    check_ordinary_owner(&source,&entries,Some(("ordinary existential owner disposition",122)));
+}

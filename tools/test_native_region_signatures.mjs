@@ -225,6 +225,49 @@ for(const count of [63,64]){
  let body="let a0=make();";for(let i=1;i<count;i++)body+="let a"+i+"=a"+(i-1)+";";body+="return a"+(count-1)+";";
  cases.push(['repack bounded statement '+count,ownerImports+repackType+baseMaker+"fn forward()->exists<'r> Arena<'r>{"+body+"}",count==63?119:122,count==63?'Arena':"exists<'r>",typedModules]);
 }
+const ordinaryMaker="use alloc::typed::Memory;use alloc::typed::open;pub struct Arena<'a>{pub raw:Memory}pub fn make(budget:u64)->exists<'a> Arena<'a>{return Arena{raw:open(budget)};}";
+const ordinaryClose="use alloc::typed::Memory;use alloc::typed::close;use alloc::typed::Closing;fn finish(m:Memory)->u64{match close(m){Closing::Closed=>{return 0;},Closing::Busy(m)=>{return finish(m);},}}";
+const ordinaryMain="fn main()->u64{let arena=make(4);match close(arena.raw){Closing::Closed=>{return 42;},Closing::Busy(m)=>{return finish(m);},}}";
+const ordinaryPrefix=ordinaryClose+ordinaryMaker.replace("use alloc::typed::Memory;","");
+const ordinaryImported=[...typedModules,['maker',ordinaryMaker]];
+const ordinaryCases=[
+ ['ordinary imported disposition','use maker::make;'+ordinaryClose+ordinaryMain,119,'Arena',ordinaryImported],
+ ['ordinary direct disposition',ordinaryPrefix+ordinaryMain,119,'Arena',typedModules],
+ ['ordinary moved disposition',ordinaryPrefix+ordinaryMain.replace("match close(arena.raw)","let moved=arena;match close(moved.raw)"),119,'Arena',typedModules],
+ ['ordinary dropped owner',ordinaryPrefix+"fn main()->u64{let arena=make(4);return 42;}",122,'main',typedModules],
+ ['ordinary imported alias disposition',"use maker::make as acquire;use alloc::typed::Memory as Domain;use alloc::typed::close as dispose;use alloc::typed::Closing as End;fn settle(m:Domain)->u64{match dispose(m){End::Closed=>{return 0;},End::Busy(m)=>{return settle(m);},}}fn main()->u64{let a=acquire(4);let b=a;match dispose(b.raw){End::Closed=>{return 42;},End::Busy(m)=>{return settle(m);},}}",119,'Arena',ordinaryImported],
+];
+for(const [name,src,extra=''] of [
+ ['moved',ordinaryMain.replace("match close(arena.raw)","let moved=arena;match close(arena.raw)")],
+ ['duplicate',ordinaryMain.replace("match close(arena.raw)","let moved=arena;let twice=arena;match close(moved.raw)")],
+ ['second root',ordinaryMain.replace("match close(arena.raw)","let second=make(4);match close(arena.raw)")],
+ ['wrong field',ordinaryMain.replace("arena.raw","arena.missing")],
+ ['wrong role',ordinaryMain.replace("close(arena.raw)","fake(arena.raw)"),"fn fake(m:Memory)->Closing{return Closing::Busy(m);}"],
+ ['close twice',ordinaryMain.replace("match close(arena.raw)","let first=close(arena.raw);match close(arena.raw)")],
+ ['busy discard',ordinaryMain.replace("return finish(m);","return 0;")],
+ ['busy wrong arg',ordinaryMain.replace("finish(m)","finish(arena.raw)")],
+ ['wrong enum',ordinaryMain.replace("Closing::","Other::"),"enum Other{Closed,Busy(Memory)}"],
+ ['closed scalar',ordinaryMain.replace("return 42;","return true;")],
+ ['branch',ordinaryMain.replace("match close(arena.raw)","if true{return 42;}match close(arena.raw)")],
+ ['unproved slot',ordinaryMain.replace("match close(arena.raw)","let pending=reserve(arena.raw);match close(arena.raw)"),"use alloc::typed::reserve;"],
+ ['nested dropped',"fn main()->u64{if true{let arena=make(4);}return 42;}"],
+ ['nested argument',"fn main()->u64{return finish(make(4));}"],
+]){
+ ordinaryCases.push(['ordinary reject '+name,ordinaryPrefix+extra+src,122,'main',typedModules]);
+}
+ordinaryCases.push(
+ ['ordinary spoof Close role','use spoof::close as fake_close;'+ordinaryPrefix+ordinaryMain.replace("close(arena.raw)","fake_close(arena.raw)"),122,'main',[...typedModules,['spoof','use alloc::typed::Memory;use alloc::typed::Closing;#[host(typed_domain_close)] pub extern fn close(m:Memory)->Closing;']]],
+ ['ordinary unproved Busy helper',ordinaryPrefix.replace("return finish(m);","return 0;")+ordinaryMain,122,'main',typedModules],
+ ['ordinary imported private field','use maker::make;'+ordinaryClose+ordinaryMain,122,'main',[...typedModules,['maker',ordinaryMaker.replace('pub raw','raw')]]],
+ ['ordinary nested package expression','use maker::make;fn main()->u64{let x=(make(1),42);return 42;}',122,'main',ordinaryImported],
+);
+for(const body of [
+ "return 42;","let make=42;return make;","if true{let make=42;return make;}return 42;",
+ "let make=42;let v=(make,1);return make;",
+ "let value=Choice::Some(42);let x=match value{Choice::Some(make)=>make,Choice::None=>0};return x;",
+]){
+ ordinaryCases.push(['ordinary unused/shadowed import '+body,'use maker::make;enum Choice{None,Some(u64)}fn main()->u64{'+body+'}',114,'alloc::typed',ordinaryImported]);
+}
 const main='fn main()->u64{return 42;}';
 function run(marker,src,modules=[],addMain=true){
  const bundle=Buffer.concat([frame(marker,addMain?src+main:src),...modules.map(([n,s])=>frame(n,s))]);
@@ -237,6 +280,13 @@ function run(marker,src,modules=[],addMain=true){
 for(const marker of ['@core-debug','@core-release']){
  for(const [name,src,code,span,modules] of cases){
   const result=run(marker,src,modules);
+  assert.equal(result.code,code,name+marker);
+  assert.equal(result.span,span,name+marker+' source range');
+  assert(!result.wasm,name+' cannot publish');
+  console.log(name,marker,'status='+code,'span='+JSON.stringify(result.span),'published=0');
+ }
+ for(const [name,src,code,span,modules] of ordinaryCases){
+  const result=run(marker,src,modules,false);
   assert.equal(result.code,code,name+marker);
   assert.equal(result.span,span,name+marker+' source range');
   assert(!result.wasm,name+' cannot publish');
@@ -265,4 +315,4 @@ for(const marker of ['@core-debug','@core-release']){
  const instance=new WebAssembly.Instance(new WebAssembly.Module(ordinary.wasm),h.imports);
  assert.equal(instance.exports._start(),42n);h.finish();
 }
-console.log('NATIVE_REGION_SIGNATURE_SOURCE_PROOF_GREEN cases='+cases.length*2+' ordinary=42/42');
+console.log('NATIVE_REGION_SIGNATURE_SOURCE_PROOF_GREEN cases='+(cases.length+ordinaryCases.length)*2+' ordinary=42/42');

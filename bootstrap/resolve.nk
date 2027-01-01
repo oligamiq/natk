@@ -366,16 +366,10 @@ pub fn build(s:&Input,t:&mut Block)->Resolution{
         // No ordinary module or generic host gets a name-based privilege.
         let mut contract:u64=0;if path_start!=0{contract=typed_contract_path(&s,path_start,path_end);}
         if contract!=0{
-            // Source-only region candidates may link the exact base contract.
-            // Root declarations have already been scanned; ordinary sources
-            // and private owner/member contracts retain their old admission.
-            let mut region_source:bool=false;let mut i:u64=0;
-            if mode<4&&contract==1{
-                while i<record_count(&t){
-                    if record_field(&t,i,0)==2&&record_field(&t,i,1)==0&&record_field(&t,i,6)==60&&(record_field(&t,i,7)&64)!=0{region_source=true;}i=i+1;
-                }
-            }
-            if (mode<4&&!region_source)||(contract==2&&mode!=5)||(contract==3&&mode!=6)||!typed_contract_matches(&s,contract,start,end){return err(4,path_start,path_end);}
+            // Exact base source may be parsed provisionally for source
+            // relation discovery. Private owner/member contracts retain
+            // their original admission. No physical permission is granted.
+            if (mode<4&&contract!=1)||(contract==2&&mode!=5)||(contract==3&&mode!=6)||!typed_contract_matches(&s,contract,start,end){return err(4,path_start,path_end);}
             if contract==1{base=true;}else if contract==2{owner=true;}else{member=true;}
         }
         let id:u64=record_count(&t);
@@ -385,6 +379,18 @@ pub fn build(s:&Input,t:&mut Block)->Resolution{
         p=end+3;
     }
     if mode>=4&&(!base||(mode==5&&!owner)||(mode==6&&!member)){return err(4,0,0);}
+    // A provisional base without any region-bearing function is still
+    // denied at the resolver. Actual ordinary-root discovery and proof
+    // are performed before any layout/physical lowering.
+    if mode<4&&base{
+        let mut found:bool=false;let mut row:u64=0;let mut i:u64=0;
+        while i<record_count(&t){
+            if record_field(&t,i,0)==1&&record_field(&t,i,7)==1{row=i;}
+            if record_field(&t,i,0)==2&&record_field(&t,i,6)==60&&(record_field(&t,i,7)&64)!=0{found=true;}
+            i=i+1;
+        }
+        if !found{return err(4,record_field(&t,row,2),record_field(&t,row,3));}
+    }
     let mut i:u64=0;
     while i<record_count(&t){
         if record_field(&t,i,0)==3{

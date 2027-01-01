@@ -825,3 +825,19 @@ fn member_identity_instance_namespace_refuses_wrap_without_reuse() {
     );
     assert_eq!(local.load(Ordering::Relaxed), u64::MAX);
 }
+
+#[test]
+fn fresh_domain_close_is_closed_independently_of_other_live_slots() {
+    let mut s=TypedStorage::<ParkedOp>::new(6).unwrap();
+    let l=layout(&mut s);
+    let fresh=s.open_domain(3).unwrap();
+    let other=s.open_domain(3).unwrap();
+    let occupied=s.reserve(other,l).unwrap().unwrap();
+    // The exact newly opened domain has reserved=0 and no own slots.
+    // A different manager's slots do not make this domain Busy.
+    assert!(s.close_domain(fresh).unwrap());
+    assert!(!s.close_domain(other).unwrap());
+    s.release_empty(other,occupied).unwrap();
+    assert!(s.close_domain(other).unwrap());
+    assert!(s.ensure_drained().is_ok());
+}

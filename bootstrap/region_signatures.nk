@@ -20,9 +20,12 @@ use bootstrap::lexer_input::next;
 use bootstrap::parser::token_span;
 use bootstrap::parser::symbol;
 use bootstrap::parser::keyword;
+use bootstrap::parser::identity;
 use bootstrap::parser::ExprNode;
 use bootstrap::parser::Parse;
 use bootstrap::parser::expression;
+use bootstrap::parser::nominal_expr_arm;
+use bootstrap::parser::decision_arm;
 use bootstrap::syntax::statement;
 use bootstrap::syntax::block;
 use bootstrap::semantic::number_value;
@@ -32,6 +35,8 @@ use bootstrap::syntax::Parsed;
 use bootstrap::syntax::signature_type_parse;
 use bootstrap::syntax::type_parse;
 use bootstrap::syntax::empty;
+use bootstrap::syntax::named_pattern;
+use bootstrap::syntax::named_binding_at;
 use bootstrap::module_parser::function_generic_parameters;
 use bootstrap::module_parser::function_result_type;
 use bootstrap::module_parser::item;
@@ -40,6 +45,7 @@ use bootstrap::resolve::record_count;
 use bootstrap::resolve::record_field;
 use bootstrap::resolve::lookup;
 use bootstrap::resolve::Resolution;
+use bootstrap::resolve::request_target;
 fn bad(code:u64,start:u64,end:u64)->Resolution{return Resolution{code:code,start:start,end:end,value:0};}
 fn ok(value:u64)->Resolution{return Resolution{code:0,start:0,end:0,value:value};}
 fn same(s:&Input,a:u64,b:u64,c:u64,d:u64)->bool{
@@ -198,10 +204,11 @@ fn type_fact(s:&Input,t:&Block,b:&mut Block,scope:u64,g:SyntaxNode,hidden:Syntax
 #[copy]
 struct Header{code:u64,start:u64,end:u64,scope:u64,g_count:u64,params:u64,params_end:u64,count:u64,result_node:u64,body:u64}
 fn header_bad(code:u64,a:u64,z:u64)->Header{return Header{code:code,start:a,end:z,scope:0,g_count:0,params:0,params_end:0,count:0,result_node:0,body:0};}
-fn header(s:&Input,t:&Block,b:&mut Block,owner:u64)->Header{
+fn header(s:&Input,t:&Block,b:&mut Block,owner:u64)->Header{return header_mode(&s,&t,&mut b,owner,false);}
+fn header_mode(s:&Input,t:&Block,b:&mut Block,owner:u64,ordinary:bool)->Header{
     let scope:u64=record_field(&t,owner,1);let a:u64=record_field(&t,owner,2);let z:u64=record_field(&t,owner,3);let en:u64=record_field(&t,owner,5);
     let flags:u64=record_field(&t,owner,7);let first:Token=next(&s,record_field(&t,owner,4));
-    if (flags&2)!=0||symbol(&s,first)==35||word(&s,a,z,"main"){return header_bad(125,a,z);}
+    if (flags&2)!=0||symbol(&s,first)==35||(!ordinary&&word(&s,a,z,"main")){return header_bad(125,a,z);}
     let mut g:SyntaxNode=empty();match function_generic_parameters(&s,z,en){Parsed::Ok(v)=>{g=v;},Parsed::Err(e)=>{return header_bad(125,e.start,e.end);},}
     let mut p:u64=g.body_start;
     while p<g.body_end{
@@ -507,8 +514,487 @@ fn repack_witness(s:&Input,t:&Block,b:&mut Block,h:Header,owner:u64,depth:u64)->
 fn check(s:&Input,t:&Block,b:&mut Block,owner:u64)->Resolution{
     let base:u64=length(&b);let h:Header=header(&s,&t,&mut b,owner);
     if h.code!=0&&h.code!=122{return bad(h.code,h.start,h.end);}
-    if !trim(&mut b,base){return bad(129,h.start,h.end);}return ok(0);
+    if !trim(&mut b,base){return bad(129,h.start,h.end);}
+    if h.code==122{return ok(1);}return ok(0);
 }
+// Package declaration and ordinary lexical discovery rows are separate
+// from ordinary relation facts and local linear owner slots.
+fn package_decl_tag()->u64{return missing()-5;}
+fn discovery_tag()->u64{return missing()-6;}
+fn ordinary_caller_tag()->u64{return missing()-7;}
+fn package_decl(b:&Block,id:u64)->bool{
+    let mut p:u64=0;while p<length(&b){if at(&b,p+4)==package_decl_tag()&&at(&b,p)==id{return true;}p=p+5;}return false;
+}
+fn discovery_shadow(s:&Input,b:&Block,base:u64,a:u64,z:u64)->bool{
+    let mut p:u64=base;while p<length(&b){
+        if at(&b,p+4)==discovery_tag()&&same(&s,a,z,at(&b,p),at(&b,p+1)){return true;}p=p+5;
+    }return false;
+}
+fn discovery_tokens(s:&Input,t:&Block,b:&Block,scope:u64,base:u64,a:u64,z:u64)->bool{
+    let mut p:u64=a;let mut previous:u64=0;
+    while p<z{
+        let tok:Token=next(&s,p);let q:Span=token_span(tok);
+        if q.start>=z||q.end<=p{break;}
+        if identity(tok)&&previous!=46&&previous!=14906&&!discovery_shadow(&s,&b,base,q.start,q.end){
+            let following:Token=next(&s,q.end);let op:u64=symbol(&s,following);
+            if op!=58&&op!=14906{
+                let id:u64=lookup(&s,&t,scope,q.start,q.end);
+                if id<record_count(&t)&&package_decl(&b,id){return true;}
+            }
+        }
+        previous=symbol(&s,tok);p=q.end;
+    }return false;
+}
+fn discovery_value(s:&Input,t:&Block,b:&mut Block,scope:u64,base:u64,a:u64,z:u64,depth:u64)->bool{
+    if a>=z{return false;}if depth>64{return discovery_tokens(&s,&t,&b,scope,base,a,z);}
+    match expression(&s,a,1,z){
+        Parse::Ok(n)=>{return discovery_expr(&s,&t,&mut b,scope,base,n,depth);},
+        Parse::Err(e)=>{return discovery_tokens(&s,&t,&b,scope,base,a,z);},
+    }
+}
+fn discovery_expr(s:&Input,t:&Block,b:&mut Block,scope:u64,base:u64,n:ExprNode,depth:u64)->bool{
+    if depth>64{return discovery_tokens(&s,&t,&b,scope,base,n.start,n.end);}
+    if n.kind==3{
+        if discovery_shadow(&s,&b,base,n.start,n.end){return false;}
+        let id:u64=lookup(&s,&t,scope,n.start,n.end);
+        return id<record_count(&t)&&package_decl(&b,id);
+    }
+    if n.kind==6||n.kind==7||n.kind==11||n.kind==12||n.kind==23{
+        return discovery_value(&s,&t,&mut b,scope,base,n.left_start,n.left_end,depth+1);
+    }
+    if n.kind==8||n.kind==10{
+        return discovery_value(&s,&t,&mut b,scope,base,n.left_start,n.left_end,depth+1)||discovery_value(&s,&t,&mut b,scope,base,n.right_start,n.right_end,depth+1);
+    }
+    if n.kind==9||n.kind==25||n.kind==13||n.kind==26{
+        if n.kind==9&&discovery_value(&s,&t,&mut b,scope,base,n.left_start,n.left_end,depth+1){return true;}
+        let mut q:u64=n.right_start;let mut i:u64=0;
+        while i<n.arity{
+            if n.kind==13||n.kind==26{let field:Span=token_span(next(&s,q));q=token_span(next(&s,field.end)).end;}
+            match expression(&s,q,1,n.right_end){
+                Parse::Ok(v)=>{if discovery_expr(&s,&t,&mut b,scope,base,v,depth+1){return true;}q=token_span(next(&s,v.end)).end;},
+                Parse::Err(e)=>{return discovery_tokens(&s,&t,&b,scope,base,q,n.right_end);},
+            }i=i+1;
+        }return false;
+    }
+    if n.kind==14||n.kind==20||n.kind==27{
+        if discovery_value(&s,&t,&mut b,scope,base,n.left_start,n.left_end,depth+1){return true;}
+        let mut q:u64=n.right_start;let mut i:u64=0;
+        while i<n.arity{
+            let saved:u64=length(&b);let mut arm:ExprNode=n;
+            if n.kind==27{
+                match nominal_expr_arm(&s,q,n.right_end){
+                    Parse::Ok(v)=>{arm=v;},Parse::Err(e)=>{return discovery_tokens(&s,&t,&b,scope,base,q,n.right_end);},
+                }
+                let mut variant:Span=token_span(next(&s,q));let path:Token=next(&s,variant.end);
+                if symbol(&s,path)==14906{variant=token_span(next(&s,token_span(path).end));}
+                let binding:Token=next(&s,variant.end);
+                if symbol(&s,binding)==40{
+                    let name:Span=token_span(next(&s,token_span(binding).end));
+                    if !row(&mut b,name.start,name.end,0,0,discovery_tag()){return true;}
+                }else if symbol(&s,binding)==123{
+                    match named_pattern(&s,token_span(binding),n.right_end){
+                        Parsed::Ok(pattern)=>{
+                            let mut p:u64=pattern.body_start;let mut j:u64=0;
+                            while j<pattern.count{
+                                match named_binding_at(&s,p,pattern.body_end){
+                                    Parsed::Ok(v)=>{
+                                        if !row(&mut b,v.body_start,v.body_end,0,0,discovery_tag()){return true;}
+                                        p=token_span(next(&s,v.end)).end;
+                                    },Parsed::Err(e)=>{return discovery_tokens(&s,&t,&b,scope,base,q,n.right_end);},
+                                }j=j+1;
+                            }
+                        },Parsed::Err(e)=>{return discovery_tokens(&s,&t,&b,scope,base,q,n.right_end);},
+                    }
+                }
+            }else{
+                match decision_arm(&s,n,q){
+                    Parse::Ok(v)=>{arm=v;},Parse::Err(e)=>{return discovery_tokens(&s,&t,&b,scope,base,q,n.right_end);},
+                }
+            }
+            if discovery_value(&s,&t,&mut b,scope,base,arm.right_start,arm.right_end,depth+1){return true;}
+            q=token_span(next(&s,arm.end)).end;
+            if !trim(&mut b,saved){return true;}i=i+1;
+        }return false;
+    }
+    // Literals, qualified nominal paths and field selectors are not
+    // references to a free package producer.
+    return false;
+}
+fn discovery_block(s:&Input,t:&Block,b:&mut Block,scope:u64,base:u64,a:u64,z:u64,depth:u64)->bool{
+    if depth>64{return discovery_tokens(&s,&t,&b,scope,base,a,z);}
+    let saved:u64=length(&b);let mut p:u64=token_span(next(&s,a)).end;
+    while p<z{
+        let tok:Token=next(&s,p);if symbol(&s,tok)==125{break;}
+        match statement(&s,p,z,true){
+            Parsed::Ok(n)=>{
+                if discovery_stmt(&s,&t,&mut b,scope,base,n,depth){return true;}p=n.end;
+            },Parsed::Err(e)=>{return discovery_tokens(&s,&t,&b,scope,base,p,z);},
+        }
+    }
+    return !trim(&mut b,saved);
+}
+fn discovery_match(s:&Input,t:&Block,b:&mut Block,scope:u64,base:u64,n:SyntaxNode,depth:u64)->bool{
+    if discovery_value(&s,&t,&mut b,scope,base,n.name_start,n.name_end,depth+1){return true;}
+    let mut p:u64=n.body_start;
+    while p<n.body_end{
+        let saved:u64=length(&b);let name:Span=token_span(next(&s,p));
+        let path:Token=next(&s,name.end);let mut variant:Span=name;
+        if symbol(&s,path)==14906{variant=token_span(next(&s,token_span(path).end));}
+        p=variant.end;let binding:Token=next(&s,p);
+        if symbol(&s,binding)==40{
+            let q:Span=token_span(next(&s,token_span(binding).end));p=token_span(next(&s,q.end)).end;
+            if !row(&mut b,q.start,q.end,0,0,discovery_tag()){return true;}
+        }else if symbol(&s,binding)==123{
+            match named_pattern(&s,token_span(binding),n.body_end){
+                Parsed::Ok(pattern)=>{
+                    let mut q:u64=pattern.body_start;let mut i:u64=0;
+                    while i<pattern.count{
+                        match named_binding_at(&s,q,pattern.body_end){
+                            Parsed::Ok(v)=>{
+                                if !row(&mut b,v.body_start,v.body_end,0,0,discovery_tag()){return true;}
+                                q=token_span(next(&s,v.end)).end;
+                            },Parsed::Err(e)=>{return discovery_tokens(&s,&t,&b,scope,base,p,n.body_end);},
+                        }i=i+1;
+                    }p=pattern.end;
+                },Parsed::Err(e)=>{return discovery_tokens(&s,&t,&b,scope,base,p,n.body_end);},
+            }
+        }
+        let arrow:Token=next(&s,p);
+        if symbol(&s,arrow)!=15933{return discovery_tokens(&s,&t,&b,scope,base,p,n.body_end);}
+        match block(&s,token_span(arrow).end,n.end){
+            Parsed::Ok(body)=>{
+                if discovery_block(&s,&t,&mut b,scope,base,body.start,body.end,depth+1){return true;}
+                if !trim(&mut b,saved){return true;}
+                p=token_span(next(&s,body.end)).end;
+            },Parsed::Err(e)=>{return discovery_tokens(&s,&t,&b,scope,base,p,n.body_end);},
+        }
+    }return false;
+}
+fn discovery_stmt(s:&Input,t:&Block,b:&mut Block,scope:u64,base:u64,n:SyntaxNode,depth:u64)->bool{
+    if n.kind==31||n.kind==46{
+        if discovery_value(&s,&t,&mut b,scope,base,n.body_start,n.body_end,depth+1){return true;}
+        if n.kind==31{return !row(&mut b,n.name_start,n.name_end,0,0,discovery_tag());}
+        let mut p:u64=n.name_start;let mut i:u64=0;
+        while i<n.count{
+            let q:Span=token_span(next(&s,p));if !row(&mut b,q.start,q.end,0,0,discovery_tag()){return true;}
+            p=token_span(next(&s,q.end)).end;i=i+1;
+        }return false;
+    }
+    if n.kind==37{return discovery_block(&s,&t,&mut b,scope,base,n.body_start,n.body_end,depth+1);}
+    if n.kind==42{return discovery_match(&s,&t,&mut b,scope,base,n,depth);}
+    if n.kind==38||n.kind==39{
+        if discovery_value(&s,&t,&mut b,scope,base,n.name_start,n.name_end,depth+1){return true;}
+        match block(&s,n.body_start,n.body_end){
+            Parsed::Ok(body)=>{
+                if discovery_block(&s,&t,&mut b,scope,base,body.start,body.end,depth+1){return true;}
+                if n.kind==38&&n.aux==1{
+                    let e:Span=token_span(next(&s,body.end));
+                    match statement(&s,e.end,n.end,true){
+                        Parsed::Ok(other)=>{return discovery_stmt(&s,&t,&mut b,scope,base,other,depth+1);},
+                        Parsed::Err(q)=>{return discovery_tokens(&s,&t,&b,scope,base,e.end,n.end);},
+                    }
+                }return false;
+            },Parsed::Err(e)=>{return discovery_tokens(&s,&t,&b,scope,base,n.body_start,n.body_end);},
+        }
+    }
+    if n.kind==43{
+        match statement(&s,n.body_start,n.body_end,true){
+            Parsed::Ok(v)=>{return discovery_stmt(&s,&t,&mut b,scope,base,v,depth);},
+            Parsed::Err(e)=>{return discovery_tokens(&s,&t,&b,scope,base,n.body_start,n.body_end);},
+        }
+    }
+    if n.kind==32{return discovery_value(&s,&t,&mut b,scope,base,n.name_start,n.name_end,depth+1)||discovery_value(&s,&t,&mut b,scope,base,n.body_start,n.body_end,depth+1);}
+    if n.kind==33||n.kind==34||n.kind==45{return discovery_value(&s,&t,&mut b,scope,base,n.body_start,n.body_end,depth+1);}
+    return false;
+}
+fn ordinary_discovery(s:&Input,t:&Block,b:&mut Block,owner:u64)->bool{
+    let base:u64=length(&b);let found:bool=ordinary_discovery_inner(&s,&t,&mut b,owner,base);
+    if !trim(&mut b,base){return true;}return found;
+}
+fn ordinary_discovery_inner(s:&Input,t:&Block,b:&mut Block,owner:u64,base:u64)->bool{
+    let scope:u64=record_field(&t,owner,1);
+    let end:u64=record_field(&t,owner,5);let mut p:u64=record_field(&t,owner,3);
+    match function_generic_parameters(&s,p,end){
+        Parsed::Ok(g)=>{p=token_span(next(&s,g.end)).end;},Parsed::Err(e)=>{return discovery_tokens(&s,&t,&b,scope,base,p,end);},
+    }
+    while p<end{
+        let tok:Token=next(&s,p);let name:Span=token_span(tok);
+        if symbol(&s,tok)==41{p=name.end;break;}
+        let colon:Token=next(&s,name.end);
+        if symbol(&s,colon)!=58{return discovery_tokens(&s,&t,&b,scope,base,p,end);}
+        if !row(&mut b,name.start,name.end,0,0,discovery_tag()){return true;}
+        match signature_type_parse(&s,token_span(colon).end,end){
+            Parsed::Ok(v)=>{
+                let sep:Token=next(&s,v.end);p=token_span(sep).end;if symbol(&s,sep)==41{break;}
+            },Parsed::Err(e)=>{return discovery_tokens(&s,&t,&b,scope,base,p,end);},
+        }
+    }
+    let arrow:Token=next(&s,p);
+    if symbol(&s,arrow)==15917{
+        match signature_type_parse(&s,token_span(arrow).end,end){
+            Parsed::Ok(v)=>{p=v.end;},Parsed::Err(e)=>{return discovery_tokens(&s,&t,&b,scope,base,p,end);},
+        }
+    }
+    return discovery_block(&s,&t,&mut b,scope,base,p,end,0);
+}
+
+#[copy]
+struct CloseContract{close:u64,memory:u64,closing:u64}
+fn no_close()->CloseContract{return CloseContract{close:0,memory:0,closing:0};}
+fn trusted_host(s:&Input,t:&Block,role:u64)->u64{
+    let mut i:u64=0;while i<record_count(&t){
+        if record_field(&t,i,0)==2&&record_field(&t,i,6)==63{
+            let m:u64=record_field(&t,i,1);
+            if record_field(&t,m,0)==1&&record_field(&t,m,7)==1{
+                match item(&s,record_field(&t,i,4),record_field(&t,i,5)){
+                    Parsed::Ok(h)=>{if host_id(&s,h)==role{return i;}},
+                    Parsed::Err(e)=>{},
+                }
+            }
+        }i=i+1;
+    }return missing();
+}
+fn host_result_symbol(s:&Input,t:&Block,row:u64)->u64{
+    match item(&s,record_field(&t,row,4),record_field(&t,row,5)){
+        Parsed::Ok(h)=>{
+            let arrow:Span=token_span(next(&s,h.body_end));
+            match type_parse(&s,arrow.end,h.end){
+                Parsed::Ok(v)=>{if v.kind==20{let scope:u64=record_field(&t,row,1);return lookup(&s,&t,scope,v.name_start,v.name_end);}},
+                Parsed::Err(e)=>{},
+            }
+        },Parsed::Err(e)=>{},
+    }return missing();
+}
+fn close_contract(s:&Input,t:&Block)->CloseContract{
+    let opened:u64=trusted_host(&s,&t,75);let close:u64=trusted_host(&s,&t,78);
+    if opened==missing()||close==missing(){return no_close();}
+    let memory:u64=host_result_symbol(&s,&t,opened);let closing:u64=host_result_symbol(&s,&t,close);
+    if memory>=record_count(&t)||closing>=record_count(&t)||record_field(&t,memory,6)!=62||record_field(&t,closing,6)!=64{return no_close();}
+    match item(&s,record_field(&t,close,4),record_field(&t,close,5)){
+        Parsed::Ok(h)=>{
+            if h.count!=1{return no_close();}
+            let lp:Span=token_span(next(&s,h.body_start));let param:Span=token_span(next(&s,lp.end));
+            let colon:Span=token_span(next(&s,param.end));
+            match type_parse(&s,colon.end,h.body_end){
+                Parsed::Ok(v)=>{let scope:u64=record_field(&t,close,1);if v.kind==20&&lookup(&s,&t,scope,v.name_start,v.name_end)==memory{return CloseContract{close:close,memory:memory,closing:closing};}},
+                Parsed::Err(e)=>{},
+            }
+        },Parsed::Err(e)=>{},
+    }return no_close();
+}
+#[copy]
+struct ClosingArms{closed_a:u64,closed_z:u64,busy_a:u64,busy_z:u64,retry_a:u64,retry_z:u64}
+fn no_arms()->ClosingArms{return ClosingArms{closed_a:0,closed_z:0,busy_a:0,busy_z:0,retry_a:0,retry_z:0};}
+fn terminal_span(s:&Input,a:u64,z:u64)->Span{
+    let p:u64=token_span(next(&s,a)).end;
+    match statement(&s,p,z,true){
+        Parsed::Ok(n)=>{
+            let close:Token=next(&s,n.end);
+            if ((n.kind==34&&n.aux==1)||n.kind==45)&&symbol(&s,close)==125&&token_span(close).end==z{return Span{start:n.body_start,end:n.body_end};}
+        },Parsed::Err(e)=>{},
+    }
+    return Span{start:0,end:0};
+}
+fn closing_arms(s:&Input,t:&Block,scope:u64,c:CloseContract,n:SyntaxNode)->ClosingArms{
+    if n.kind!=42||n.count!=2{return no_arms();}
+    let mut p:u64=n.body_start;let mut a:ClosingArms=no_arms();let mut i:u64=0;
+    while i<2{
+        let ns:Span=token_span(next(&s,p));let sep:Token=next(&s,ns.end);
+        if symbol(&s,sep)!=14906||lookup(&s,&t,scope,ns.start,ns.end)!=c.closing{return no_arms();}
+        let v:Span=token_span(next(&s,token_span(sep).end));p=v.end;
+        let closed:bool=word(&s,v.start,v.end,"Closed");let busy:bool=word(&s,v.start,v.end,"Busy");
+        if !closed&&!busy{return no_arms();}
+        if closed&&a.closed_a!=0{return no_arms();}
+        if busy{
+            if a.busy_a!=0{return no_arms();}
+            let l:Token=next(&s,p);if symbol(&s,l)!=40{return no_arms();}
+            let b:Span=token_span(next(&s,token_span(l).end));
+            if word(&s,b.start,b.end,"_"){return no_arms();}
+            let r:Token=next(&s,b.end);if symbol(&s,r)!=41{return no_arms();}
+            a.busy_a=b.start;a.busy_z=b.end;p=token_span(r).end;
+        }
+        let arrow:Token=next(&s,p);if symbol(&s,arrow)!=15933{return no_arms();}
+        match block(&s,token_span(arrow).end,n.end){
+            Parsed::Ok(body)=>{
+                let value:Span=terminal_span(&s,body.start,body.end);if value.start==0{return no_arms();}
+                if closed{a.closed_a=value.start;a.closed_z=value.end;}else{a.retry_a=value.start;a.retry_z=value.end;}
+                p=token_span(next(&s,body.end)).end;
+            },Parsed::Err(e)=>{return no_arms();},
+        }i=i+1;
+    }
+    if a.closed_a==0||a.busy_a==0||a.retry_a==0{return no_arms();}
+    return a;
+}
+fn settlement_helper(s:&Input,t:&Block,owner:u64,c:CloseContract)->bool{
+    if owner>=record_count(&t)||record_field(&t,owner,0)!=2||record_field(&t,owner,6)!=60||(record_field(&t,owner,7)&74)!=0{return false;}
+    let scope:u64=record_field(&t,owner,1);
+    let declared:Token=next(&s,record_field(&t,owner,4));if symbol(&s,declared)==35{return false;}
+    match item(&s,record_field(&t,owner,4),record_field(&t,owner,5)){
+        Parsed::Ok(h)=>{
+            if h.count!=1{return false;}
+            let open:Token=next(&s,h.name_end);if symbol(&s,open)!=40{return false;}
+            let var:Span=token_span(next(&s,token_span(open).end));
+            if same(&s,var.start,var.end,h.name_start,h.name_end){return false;}
+            let colon:Token=next(&s,var.end);if symbol(&s,colon)!=58{return false;}
+            match type_parse(&s,token_span(colon).end,h.body_start){
+                Parsed::Ok(v)=>{if v.kind!=20||lookup(&s,&t,scope,v.name_start,v.name_end)!=c.memory{return false;}},
+                Parsed::Err(e)=>{return false;},
+            }
+            // Examine the actual declaration parameter end by reparsing.
+            let mut q:u64=token_span(colon).end;
+            match type_parse(&s,q,h.body_start){Parsed::Ok(v)=>{q=token_span(next(&s,v.end)).end;},Parsed::Err(e)=>{return false;},}
+            let ar:Token=next(&s,q);if symbol(&s,ar)!=15917{return false;}
+            match type_parse(&s,token_span(ar).end,h.body_start){
+                Parsed::Ok(v)=>{if v.kind!=20||!word(&s,v.name_start,v.name_end,"u64"){return false;}},
+                Parsed::Err(e)=>{return false;},
+            }
+            let p:u64=token_span(next(&s,h.body_start)).end;
+            match statement(&s,p,h.body_end,true){
+                Parsed::Ok(n)=>{
+                    let end:Token=next(&s,n.end);
+                    if n.kind!=42||symbol(&s,end)!=125||token_span(end).end!=h.body_end{return false;}
+                    match expression(&s,n.name_start,1,n.name_end){
+                        Parse::Ok(call)=>{
+                            if call.kind!=9||call.arity!=1{return false;}
+                            match expression(&s,call.left_start,1,call.left_end){
+                                Parse::Ok(v)=>{if v.kind!=3||same(&s,v.start,v.end,var.start,var.end)||lookup(&s,&t,scope,v.start,v.end)!=c.close{return false;}},
+                                Parse::Err(e)=>{return false;},
+                            }
+                            match expression(&s,call.right_start,1,call.right_end){
+                                Parse::Ok(v)=>{if v.kind!=3||!same(&s,v.start,v.end,var.start,var.end){return false;}},
+                                Parse::Err(e)=>{return false;},
+                            }
+                        },Parse::Err(e)=>{return false;},
+                    }
+                    let arms:ClosingArms=closing_arms(&s,&t,scope,c,n);if arms.closed_a==0{return false;}
+                    match expression(&s,arms.closed_a,1,arms.closed_z){
+                        Parse::Ok(v)=>{if v.kind!=1{return false;}let r:CheckResult=number_value(&s,v.start,v.end);if r.code!=0{return false;}},
+                        Parse::Err(e)=>{return false;},
+                    }
+                    match expression(&s,arms.retry_a,1,arms.retry_z){
+                        Parse::Ok(call)=>{
+                            if call.kind!=9||call.arity!=1{return false;}
+                            match expression(&s,call.left_start,1,call.left_end){
+                                Parse::Ok(v)=>{if v.kind!=3||same(&s,v.start,v.end,var.start,var.end)||same(&s,v.start,v.end,arms.busy_a,arms.busy_z)||lookup(&s,&t,scope,v.start,v.end)!=owner{return false;}},
+                                Parse::Err(e)=>{return false;},
+                            }
+                            match expression(&s,call.right_start,1,call.right_end){
+                                Parse::Ok(v)=>{return v.kind==3&&same(&s,v.start,v.end,arms.busy_a,arms.busy_z);},
+                                Parse::Err(e)=>{return false;},
+                            }
+                        },Parse::Err(e)=>{return false;},
+                    }
+                },Parsed::Err(e)=>{return false;},
+            }
+        },Parsed::Err(e)=>{return false;},
+    }
+}
+fn owner_field(s:&Input,t:&Block,scope:u64,nominal:u64,a:u64,z:u64,c:CloseContract)->bool{
+    if nominal<4{return false;}let row:u64=nominal-4;
+    if row>=record_count(&t)||record_field(&t,row,6)!=65{return false;}
+    let declared_scope:u64=record_field(&t,row,1);let end:u64=record_field(&t,row,5);
+    let mut p:u64=0;
+    match function_generic_parameters(&s,record_field(&t,row,3),end){
+        Parsed::Ok(g)=>{p=token_span(next(&s,g.end)).end;},Parsed::Err(e)=>{return false;},
+    }
+    let mut roots:u64=0;
+    while p<end{
+        let tok:Token=next(&s,p);let mut name:Span=token_span(tok);
+        if symbol(&s,tok)==125{break;}
+        let public:bool=keyword(&s,tok,"pub");if public{name=token_span(next(&s,name.end));}
+        let colon:Span=token_span(next(&s,name.end));
+        match type_parse(&s,colon.end,end){
+            Parsed::Ok(v)=>{
+                if v.kind!=20{return false;}
+                let key:u64=logical_key(&s,&t,declared_scope,empty(),v);
+                if key==c.memory+4{
+                    if !same(&s,a,z,name.start,name.end)||(scope!=declared_scope&&!public){return false;}
+                    roots=roots+1;
+                }else if key==0||key>3{return false;}
+                let sep:Token=next(&s,v.end);p=token_span(sep).end;if symbol(&s,sep)==125{break;}
+            },Parsed::Err(e)=>{return false;},
+        }
+    }return roots==1;
+}
+fn ordinary_close_match(s:&Input,t:&Block,b:&mut Block,h:Header,base:u64,minted:u64,c:CloseContract,n:SyntaxNode)->bool{
+    if minted!=1||n.kind!=42{return false;}
+    match expression(&s,n.name_start,1,n.name_end){
+        Parse::Ok(call)=>{
+            if call.kind!=9||call.arity!=1{return false;}
+            match expression(&s,call.left_start,1,call.left_end){
+                Parse::Ok(v)=>{if v.kind!=3||owner_param(&s,&b,h,v.start,v.end)||owner_slot(&s,&b,base,v.start,v.end)!=missing()||lookup(&s,&t,h.scope,v.start,v.end)!=c.close{return false;}},
+                Parse::Err(e)=>{return false;},
+            }
+            match expression(&s,call.right_start,1,call.right_end){
+                Parse::Ok(v)=>{
+                    if v.kind!=11{return false;}
+                    match expression(&s,v.left_start,1,v.left_end){
+                        Parse::Ok(o)=>{
+                            if o.kind!=3{return false;}let slot:u64=owner_slot(&s,&b,base,o.start,o.end);
+                            if slot==missing()||at(&b,slot+3)!=minted{return false;}
+                            let nominal:u64=at(&b,slot+2);
+                            if !owner_field(&s,&t,h.scope,nominal,v.right_start,v.right_end,c)||!change(&mut b,slot+3,0){return false;}
+                        },Parse::Err(e)=>{return false;},
+                    }
+                },Parse::Err(e)=>{return false;},
+            }
+        },Parse::Err(e)=>{return false;},
+    }
+    let mut q:u64=base;while q<length(&b){if at(&b,q+4)==owner_slot_tag()&&at(&b,q+3)!=0{return false;}q=q+5;}
+    let arms:ClosingArms=closing_arms(&s,&t,h.scope,c,n);if arms.closed_a==0{return false;}
+    match expression(&s,arms.closed_a,1,arms.closed_z){
+        Parse::Ok(v)=>{if owner_scalar(&s,&b,h,v)!=1{return false;}},
+        Parse::Err(e)=>{return false;},
+    }
+    match expression(&s,arms.retry_a,1,arms.retry_z){
+        Parse::Ok(call)=>{
+            if call.kind!=9||call.arity!=1{return false;}
+            match expression(&s,call.left_start,1,call.left_end){
+                Parse::Ok(v)=>{
+                    if v.kind!=3||same(&s,v.start,v.end,arms.busy_a,arms.busy_z)||owner_param(&s,&b,h,v.start,v.end)||owner_slot(&s,&b,base,v.start,v.end)!=missing(){return false;}
+                    let target:u64=lookup(&s,&t,h.scope,v.start,v.end);
+                    if !settlement_helper(&s,&t,target,c){return false;}
+                },Parse::Err(e)=>{return false;},
+            }
+            match expression(&s,call.right_start,1,call.right_end){
+                Parse::Ok(v)=>{return v.kind==3&&same(&s,v.start,v.end,arms.busy_a,arms.busy_z);},
+                Parse::Err(e)=>{return false;},
+            }
+        },Parse::Err(e)=>{return false;},
+    }
+}
+fn ordinary_disposition(s:&Input,t:&Block,b:&mut Block,owner:u64)->bool{
+    let saved:u64=length(&b);let h:Header=header_mode(&s,&t,&mut b,owner,true);
+    if h.code!=0||h.g_count!=0||!owner_parameters(&s,&b,h)||at(&b,h.result_node)!=1||at(&b,h.result_node+1)!=1||at(&b,h.result_node+2)!=0{return false;}
+    let c:CloseContract=close_contract(&s,&t);if c.close==0{return false;}
+    let base:u64=length(&b);let end:u64=record_field(&t,owner,5);
+    let mut p:u64=token_span(next(&s,h.body)).end;let mut count:u64=0;let mut minted:u64=0;
+    while p<end{
+        count=count+1;if count>64{return false;}
+        match statement(&s,p,end,true){
+            Parsed::Ok(n)=>{
+                if n.kind==31{
+                    let sep:Token=next(&s,n.name_end);
+                    if n.aux!=0||symbol(&s,sep)!=61||owner_param(&s,&b,h,n.name_start,n.name_end)||owner_slot(&s,&b,base,n.name_start,n.name_end)!=missing(){return false;}
+                    match expression(&s,n.body_start,1,n.body_end){
+                        Parse::Ok(v)=>{
+                            let fact:OwnerFact=package_take(&s,&t,&mut b,h,v,base,minted,0);if fact.brand==0{return false;}
+                            minted=fact.brand;
+                            if !row(&mut b,n.name_start,n.name_end,fact.nominal,fact.brand,owner_slot_tag()){return false;}
+                        },Parse::Err(e)=>{return false;},
+                    }
+                }else{
+                    let close:Token=next(&s,n.end);
+                    if n.kind!=42||symbol(&s,close)!=125||token_span(close).end!=end{return false;}
+                    let valid:bool=ordinary_close_match(&s,&t,&mut b,h,base,minted,c,n);
+                    if !trim(&mut b,saved){return false;}return valid;
+                }
+                p=n.end;
+            },Parsed::Err(e)=>{return false;},
+        }
+    }return false;
+}
+
 fn mapping(b:&Block,base:u64,formal:u64)->u64{
     let mut i:u64=base;while i<length(&b){
         if at(&b,i+4)==missing()&&at(&b,i+1)==base&&at(&b,i)==formal{return at(&b,i+2);}
@@ -725,24 +1211,49 @@ fn check_struct(s:&Input,t:&Block,row:u64)->Resolution{
     return bad(125,a,z);
 }
 pub fn check_region_signatures(s:&Input,t:&Block,b:&mut Block)->Resolution{
-    let mut i:u64=0;let mut first:u64=0;
+    let saved:u64=length(&b);let mut i:u64=0;let mut first:u64=0;
+    let mut root_region:bool=false;let mut package:bool=false;let mut typed_base:u64=missing();
     while i<record_count(&t){
         let kind:u64=record_field(&t,i,0);
+        if kind==1&&record_field(&t,i,7)==1{typed_base=i;}
         if (kind==2||kind==5)&&(record_field(&t,i,7)&64)!=0{
             if kind==5{return bad(125,record_field(&t,i,2),record_field(&t,i,3));}
             let mut r:Resolution=ok(0);
             if record_field(&t,i,6)==65{r=check_struct(&s,&t,i);}else{r=check(&s,&t,&mut b,i);}
             if r.code!=0{return r;}
+            if record_field(&t,i,6)==60&&record_field(&t,i,1)==0{root_region=true;}
+            if r.value==1{
+                if !row(&mut b,i,0,0,0,package_decl_tag()){return bad(129,record_field(&t,i,2),record_field(&t,i,3));}
+                package=true;
+            }
             if first==0{first=i;}
         }i=i+1;
     }
-    if first!=0{
-        i=first;while i<record_count(&t){
-            if record_field(&t,i,0)==2&&record_field(&t,i,6)==60&&(record_field(&t,i,7)&64)!=0{
-                let r:Resolution=check_body(&s,&t,&mut b,i);if r.code!=0{return r;}
+    if first==0{return ok(0);}
+    if package{
+        i=0;while i<record_count(&t){
+            let kind:u64=record_field(&t,i,0);
+            if (kind==5||(kind==2&&record_field(&t,i,6)==60))&&(record_field(&t,i,7)&64)==0{
+                if ordinary_discovery(&s,&t,&mut b,i){
+                    if kind==5{return bad(122,record_field(&t,i,2),record_field(&t,i,3));}
+                    if record_field(&t,i,1)==0{root_region=true;}
+                    if !row(&mut b,i,0,0,0,ordinary_caller_tag()){return bad(129,record_field(&t,i,2),record_field(&t,i,3));}
+                }
             }i=i+1;
         }
-        return bad(119,record_field(&t,first,2),record_field(&t,first,3));
     }
-    return ok(0);
+    // Exact base provisional parse is not public typed authorization.
+    // Unused imported declarations without a root relation/caller fail.
+    if typed_base!=missing()&&request_target(&s,&t)<4&&!root_region{return bad(114,record_field(&t,typed_base,2),record_field(&t,typed_base,3));}
+    i=0;while i<record_count(&t){
+        if record_field(&t,i,0)==2&&record_field(&t,i,6)==60&&(record_field(&t,i,7)&64)!=0{
+            let r:Resolution=check_body(&s,&t,&mut b,i);if r.code!=0{return r;}
+        }
+        let mut q:u64=saved;let mut ordinary:bool=false;
+        while q<length(&b){if at(&b,q+4)==ordinary_caller_tag()&&at(&b,q)==i{ordinary=true;}q=q+5;}
+        if ordinary&&!ordinary_disposition(&s,&t,&mut b,i){return bad(122,record_field(&t,i,2),record_field(&t,i,3));}
+        i=i+1;
+    }
+    if !trim(&mut b,saved){return bad(129,record_field(&t,first,2),record_field(&t,first,3));}
+    return bad(119,record_field(&t,first,2),record_field(&t,first,3));
 }

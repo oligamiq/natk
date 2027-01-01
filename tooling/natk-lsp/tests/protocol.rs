@@ -480,3 +480,22 @@ fn existential_repack_editor_proves_move_but_not_artifact() {
     c.send(json!({"jsonrpc":"2.0","id":9,"method":"shutdown"}));let _=c.wait(|v|v["id"]==9);
     c.send(json!({"jsonrpc":"2.0","method":"exit"}));
 }
+
+#[test]
+fn ordinary_owner_disposition_editor_requires_close_and_reports_source_coverage(){
+    let mut c=Client::start();
+    c.send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{},"processId":null}}));let _=c.wait(|v|v["id"]==1);
+    c.send(json!({"jsonrpc":"2.0","method":"initialized","params":{}}));
+    let uri="file:///tmp/ordinary-owner-close.nk";
+    let source="use alloc::typed::Memory;use alloc::typed::open;use alloc::typed::close;use alloc::typed::Closing;struct Arena<'a>{raw:Memory}fn make()->exists<'r> Arena<'r>{return Arena{raw:open(1)};}fn finish(m:Memory)->u64{match close(m){Closing::Closed=>{return 0;},Closing::Busy(m)=>{return finish(m);},}}fn main()->u64{let a=make();match close(a.raw){Closing::Closed=>{return 42;},Closing::Busy(m)=>{return finish(m);},}}";
+    c.send(json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"languageId":"natk","version":1,"text":source}}}));
+    let diag=c.wait(|v|v["method"]=="textDocument/publishDiagnostics");assert_eq!(diag["params"]["diagnostics"],json!([]),"{diag}");
+    c.send(json!({"jsonrpc":"2.0","id":2,"method":"natk/analysisStatus","params":{"textDocument":{"uri":uri}}}));
+    let status=c.wait(|v|v["id"]==2);assert_eq!(status["result"]["coverage"],"RegionSignatureOnly");assert_eq!(status["result"]["artifactProof"],"NotRun");
+    let dropped=source.replace("match close(a.raw){Closing::Closed=>{return 42;},Closing::Busy(m)=>{return finish(m);},}","return 42;");
+    c.send(json!({"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":uri,"version":2},"contentChanges":[{"text":dropped}]}}));
+    let diag=c.wait(|v|v["method"]=="textDocument/publishDiagnostics");
+    assert!(diag["params"]["diagnostics"].as_array().unwrap().iter().any(|d|d["message"].as_str().unwrap().contains("ordinary existential owner disposition")),"{diag}");
+    c.send(json!({"jsonrpc":"2.0","id":9,"method":"shutdown"}));let _=c.wait(|v|v["id"]==9);
+    c.send(json!({"jsonrpc":"2.0","method":"exit"}));
+}

@@ -363,6 +363,41 @@ fn prove_owner<'src>(
     valid
 }
 
+fn owner_scalar(value:&Spanned<Expr<'_>>,ty:&str,params:&HashMap<&str,&str>)->bool {
+    match &value.value{
+        Expr::Name(n)=>params.get(n)==Some(&ty),
+        Expr::Number(raw)=>ty=="u64"&&crate::compiler::literal_u64(raw,value.span).is_ok(),
+        Expr::Bool(_)=>ty=="bool",
+        _=>false,
+    }
+}
+
+fn take_owner<'src>(
+    e:&Spanned<Expr<'src>>, slots:&mut HashMap<&'src str,Option<OwnerFact<'src>>>,
+    minted:&mut u64, params:&HashMap<&'src str,&'src str>,
+    module:&Module<'src>,packages:&HashMap<&'src str,&Function<'src>>,
+    active:&mut HashSet<&'src str>,depth:usize,
+)->Option<OwnerFact<'src>> {
+    match &e.value {
+        Expr::Name(n)=>slots.get_mut(n)?.take(),
+        Expr::Call{callee,arguments}=>{
+            let Expr::Name(n)=callee.value else{return None};
+            if *minted!=0||params.contains_key(n)||slots.contains_key(n){return None;}
+            let callee=packages.get(n)?;
+            let nominal=single_package(callee)?;
+            if arguments.len()!=callee.parameters.len(){return None;}
+            for (argument,p) in arguments.iter().zip(&callee.parameters) {
+                let Type::Named(ty @ ("u64"|"bool"|"str16"))=p.value.ty.value else{return None};
+                if !owner_scalar(argument,ty,params){return None;}
+            }
+            if !prove_owner(callee,module,packages,active,depth+1){return None;}
+            *minted+=1;
+            Some(OwnerFact{nominal,brand:*minted})
+        }
+        _=>None,
+    }
+}
+
 fn repack_witness<'src>(
     f: &Function<'src>, module: &Module<'src>,
     packages: &HashMap<&'src str,&Function<'src>>,
@@ -374,37 +409,8 @@ fn repack_witness<'src>(
         let Type::Named(ty @ ("u64"|"bool"|"str16"))=p.value.ty.value else{return false};
         if params.insert(p.value.name.value,ty).is_some(){return false;}
     }
-    let scalar=|value:&Spanned<Expr<'src>>,ty:&str|match &value.value{
-        Expr::Name(n)=>params.get(n)==Some(&ty),
-        Expr::Number(raw)=>ty=="u64"&&crate::compiler::literal_u64(raw,value.span).is_ok(),
-        Expr::Bool(_)=>ty=="bool",
-        _=>false,
-    };
     let mut slots:HashMap<&'src str,Option<OwnerFact<'src>>>=HashMap::new();
     let mut minted=0u64;
-    let mut take=|e:&Spanned<Expr<'src>>,slots:&mut HashMap<&'src str,Option<OwnerFact<'src>>>,minted:&mut u64|->Option<OwnerFact<'src>>{
-        match &e.value {
-            // Taking a name invalidates that exact old slot.
-            Expr::Name(n)=>slots.get_mut(n)?.take(),
-            Expr::Call{callee,arguments}=>{
-                let Expr::Name(n)=callee.value else{return None};
-                // This slice has no owner destruction: a second given
-                // package cannot be settled by the single result.
-                if *minted!=0||params.contains_key(n)||slots.contains_key(n){return None;}
-                let callee=packages.get(n)?;
-                let nominal=single_package(callee)?;
-                if arguments.len()!=callee.parameters.len(){return None;}
-                for (argument,p) in arguments.iter().zip(&callee.parameters) {
-                    let Type::Named(ty @ ("u64"|"bool"|"str16"))=p.value.ty.value else{return None};
-                    if !scalar(argument,ty){return None;}
-                }
-                if !prove_owner(callee,module,packages,active,depth+1){return None;}
-                *minted+=1;
-                Some(OwnerFact{nominal,brand:*minted})
-            }
-            _=>None,
-        }
-    };
     let statements=&f.body.value.statements;
     if statements.len()+usize::from(f.body.value.tail.is_some())>64{return false;}
     let mut returned=None;
@@ -412,18 +418,189 @@ fn repack_witness<'src>(
         match &stmt.value{
             Statement::Let{mutable:false,name,ty:None,value}=>{
                 if params.contains_key(name.value)||slots.contains_key(name.value){return false;}
-                let Some(fact)=take(value,&mut slots,&mut minted) else{return false};
+                let Some(fact)=take_owner(value,&mut slots,&mut minted,&params,module,packages,active,depth) else{return false};
                 slots.insert(name.value,Some(fact));
             }
             Statement::Return(Some(e)) if i+1==statements.len()&&f.body.value.tail.is_none()=>{
-                returned=take(e,&mut slots,&mut minted);
+                returned=take_owner(e,&mut slots,&mut minted,&params,module,packages,active,depth);
             }
             _=>return false,
         }
     }
-    if let Some(e)=&f.body.value.tail{returned=take(e,&mut slots,&mut minted);}
+    if let Some(e)=&f.body.value.tail{returned=take_owner(e,&mut slots,&mut minted,&params,module,packages,active,depth);}
     let Some(fact)=returned else{return false};
     minted==1&&fact.brand==minted&&fact.nominal==nominal&&slots.values().all(Option::is_none)
+}
+
+// Ordinary callers are not skipped merely because their signature has no
+// region annotation. Walk the actual linked AST and lexical scopes; a
+// reference to a package is a reason to demand a separate ownership proof.
+struct PackageDiscovery<'a,'src>{
+    packages:&'a HashMap<&'src str,&'a Function<'src>>,
+    scopes:Vec<HashSet<&'src str>>,
+}
+impl<'src> PackageDiscovery<'_,'src>{
+    fn bound(&self,n:&str)->bool{self.scopes.iter().rev().any(|s|s.contains(n))}
+    fn name(&self,n:&str)->bool{!self.bound(n)&&self.packages.contains_key(n)}
+    fn bind(&mut self,n:&'src str){self.scopes.last_mut().unwrap().insert(n);}
+    fn arm_scope(&mut self,binding:Option<&Spanned<&'src str>>,fields:Option<&Vec<(Spanned<&'src str>,Spanned<&'src str>)>>){
+        self.scopes.push(HashSet::new());
+        if let Some(b)=binding{self.bind(b.value);}
+        if let Some(fields)=fields{for (_,n) in fields{self.bind(n.value);}}
+    }
+    fn expr(&mut self,e:&Expr<'src>)->bool{
+        match e{
+            Expr::Name(n)=>self.name(n),
+            Expr::Call{callee,arguments}=>self.expr(&callee.value)||arguments.iter().any(|a|self.expr(&a.value)),
+            Expr::GenericApply{callee,..}=>self.expr(&callee.value),
+            Expr::Group(x)|Expr::Try(x)|Expr::Unary{operand:x,..}|Expr::Member{value:x,..}=>self.expr(&x.value),
+            Expr::Binary{lhs,rhs,..}|Expr::Index{value:lhs,index:rhs}=>self.expr(&lhs.value)||self.expr(&rhs.value),
+            Expr::Tuple(items)=>items.iter().any(|i|self.expr(&i.value)),
+            Expr::StructLiteral{fields,..}|Expr::NamedVariant{fields,..}=>fields.iter().any(|(_,v)|self.expr(&v.value)),
+            Expr::NominalMatch{value,arms}=>{
+                if self.expr(&value.value){return true;}
+                for a in arms{
+                    self.arm_scope(a.value.binding.as_ref(),a.value.named_bindings.as_ref());
+                    let yes=self.expr(&a.value.value.value);self.scopes.pop();
+                    if yes{return true;}
+                }false
+            }
+            Expr::StateMatch{value,arms,..}=>self.expr(&value.value)||arms.iter().any(|a|self.expr(&a.value.value.value)),
+            Expr::FiniteMatch{value,arms,..}=>self.expr(&value.value)||arms.iter().any(|a|self.expr(&a.value.body.value)),
+            _=>false,
+        }
+    }
+    fn block(&mut self,b:&Block<'src>)->bool{
+        self.scopes.push(HashSet::new());
+        let yes=b.statements.iter().any(|s|self.stmt(&s.value))||b.tail.as_ref().is_some_and(|e|self.expr(&e.value));
+        self.scopes.pop();yes
+    }
+    fn stmt(&mut self,s:&Statement<'src>)->bool{
+        match s{
+            Statement::Attributed{statement,..}=>self.stmt(&statement.value),
+            Statement::Let{name,value,..}=>{let yes=self.expr(&value.value);self.bind(name.value);yes}
+            Statement::LetTuple{bindings,value,..}=>{let yes=self.expr(&value.value);for n in bindings{self.bind(n.value);}yes}
+            Statement::Assign{target,value}=>self.expr(&target.value)||self.expr(&value.value),
+            Statement::Expr(e)|Statement::Return(Some(e))=>self.expr(&e.value),
+            Statement::While{condition,body}=>self.expr(&condition.value)||self.block(&body.value),
+            Statement::If{condition,then_block,otherwise}=>self.expr(&condition.value)||self.block(&then_block.value)||otherwise.as_ref().is_some_and(|s|self.stmt(&s.value)),
+            Statement::Match{value,arms}=>{
+                if self.expr(&value.value){return true;}
+                for a in arms{
+                    self.arm_scope(a.value.binding.as_ref(),a.value.named_bindings.as_ref());
+                    let yes=self.block(&a.value.body.value);self.scopes.pop();if yes{return true;}
+                }false
+            }
+            Statement::Block(b)=>self.block(&b.value),
+            _=>false,
+        }
+    }
+}
+fn ordinary_package_use<'src>(f:&Function<'src>,packages:&HashMap<&'src str,&Function<'src>>)->bool{
+    if packages.is_empty(){return false;}
+    let mut d=PackageDiscovery{packages,scopes:vec![f.parameters.iter().map(|p|p.value.name.value).collect()]};
+    d.block(&f.body.value)
+}
+
+#[derive(Clone,Copy)]
+struct CloseContract<'src>{memory:&'src str,closing:&'src str,close:&'src str}
+fn close_contract<'src>(module:&Module<'src>)->Option<CloseContract<'src>>{
+    let mut memory=None;let mut close=None;
+    for item in &module.items{
+        if let Item::Host(h)=&item.value{
+            if h.typed_storage==Some(crate::ast::TypedStorageHost::Open){
+                if let Some(Spanned{value:Type::Named(n),..})=&h.result{memory=Some(*n);}
+            }
+            if h.typed_storage==Some(crate::ast::TypedStorageHost::Close){
+                let [p]=h.parameters.as_slice() else{return None};
+                let Type::Named(m)=p.value.ty.value else{return None};
+                let Some(Spanned{value:Type::Named(c),..})=&h.result else{return None};
+                close=Some(CloseContract{memory:m,closing:c,close:h.name.value});
+            }
+        }
+    }
+    let c=close?;(memory==Some(c.memory)).then_some(c)
+}
+fn terminal_value<'a,'src>(body:&'a Block<'src>)->Option<&'a Spanned<Expr<'src>>>{
+    match (body.statements.as_slice(),&body.tail){
+        ([s],None)=>match &s.value{Statement::Return(Some(e))=>Some(e),_=>None},
+        ([],Some(e))=>Some(e.as_ref()),
+        _=>None,
+    }
+}
+fn closing_arms<'a,'src>(arms:&'a[Spanned<MatchArm<'src>>],c:CloseContract<'src>)->Option<(&'a Spanned<Expr<'src>>,&'src str,&'a Spanned<Expr<'src>>)>{
+    if arms.len()!=2{return None;}
+    let mut closed=None;let mut busy=None;
+    for a in arms{
+        let a=&a.value;
+        if a.enum_name.as_ref()?.value!=c.closing||a.named_bindings.is_some(){return None;}
+        let value=terminal_value(&a.body.value)?;
+        match a.variant.value{
+            "Closed" if a.binding.is_none()&&closed.is_none()=>closed=Some(value),
+            "Busy" if busy.is_none()=>{
+                let n=a.binding.as_ref()?.value;if n=="_"{return None;}busy=Some((n,value));
+            }
+            _=>return None,
+        }
+    }
+    let (binding,value)=busy?;Some((closed?,binding,value))
+}
+fn direct_call<'a,'src>(e:&'a Expr<'src>)->Option<(&'src str,&'a[Spanned<Expr<'src>>])>{
+    let Expr::Call{callee,arguments}=e else{return None};
+    let Expr::Name(n)=callee.value else{return None};Some((n,arguments))
+}
+// Exact existing Busy retry shape transfers the same raw owner; it is
+// not a promise of termination for a general manager with live slots.
+fn settlement_helper<'src>(name:&str,module:&Module<'src>,c:CloseContract<'src>)->bool{
+    let Some(f)=module.items.iter().find_map(|i|match &i.value{Item::Function(f) if f.name.value==name=>Some(f),_=>None}) else{return false};
+    if has_region(f)||f.is_async||f.associated_member.is_some()||!f.attributes.is_empty()||!f.type_parameters.is_empty()||!matches!(f.result.as_ref().map(|r|&r.value),Some(Type::Named("u64"))){return false;}
+    let [p]=f.parameters.as_slice() else{return false};
+    if p.value.ty.value!=Type::Named(c.memory)||p.value.name.value==c.close||p.value.name.value==name{return false;}
+    let ([s],None)=(f.body.value.statements.as_slice(),&f.body.value.tail) else{return false};
+    let Statement::Match{value,arms}=&s.value else{return false};
+    let Some((callee,[arg]))=direct_call(&value.value) else{return false};
+    if callee!=c.close||!matches!(arg.value,Expr::Name(n) if n==p.value.name.value){return false;}
+    let Some((closed,busy,value))=closing_arms(arms,c) else{return false};
+    if !matches!(closed.value,Expr::Number(raw) if crate::compiler::literal_u64(raw,closed.span).is_ok())||busy==name{return false;}
+    matches!(direct_call(&value.value),Some((target,[arg])) if target==name&&matches!(arg.value,Expr::Name(n) if n==busy))
+}
+fn ordinary_disposition<'src>(f:&Function<'src>,module:&Module<'src>,packages:&HashMap<&'src str,&Function<'src>>)->bool{
+    let Some(c)=close_contract(module) else{return false};
+    if f.is_async||f.associated_member.is_some()||!f.attributes.is_empty()||!f.type_parameters.is_empty()||!matches!(f.result.as_ref().map(|r|&r.value),Some(Type::Named("u64"))){return false;}
+    let mut params=HashMap::new();
+    for p in &f.parameters{
+        let Type::Named(ty @ ("u64"|"bool"|"str16"))=p.value.ty.value else{return false};
+        if params.insert(p.value.name.value,ty).is_some(){return false;}
+    }
+    let mut slots:HashMap<&'src str,Option<OwnerFact<'src>>>=HashMap::new();let mut minted=0;
+    let statements=&f.body.value.statements;
+    if f.body.value.tail.is_some()||statements.len()>64{return false;}
+    let Some((last,initial))=statements.split_last() else{return false};
+    for s in initial{
+        let Statement::Let{mutable:false,name,ty:None,value}=&s.value else{return false};
+        if params.contains_key(name.value)||slots.contains_key(name.value){return false;}
+        let Some(fact)=take_owner(value,&mut slots,&mut minted,&params,module,packages,&mut HashSet::new(),0) else{return false};
+        slots.insert(name.value,Some(fact));
+    }
+    let Statement::Match{value,arms}=&last.value else{return false};
+    let Some((callee,[arg]))=direct_call(&value.value) else{return false};
+    if callee!=c.close||params.contains_key(callee)||slots.contains_key(callee){return false;}
+    let Expr::Member{value:owner,name:field}=&arg.value else{return false};
+    let Expr::Name(owner)=owner.value else{return false};
+    let Some(fact)=slots.get_mut(owner).and_then(Option::take) else{return false};
+    if minted!=1||fact.brand!=minted||slots.values().any(Option::is_some){return false;}
+    let Some(s)=module.items.iter().find_map(|i|match &i.value{Item::Struct(s) if s.name.value==fact.nominal=>Some(s),_=>None}) else{return false};
+    let mut owners=s.fields.iter().filter(|f|f.value.ty.value==Type::Named(c.memory));
+    let Some(own)=owners.next() else{return false};
+    if owners.next().is_some()||own.value.name.value!=field.value||(s.source_module!=f.source_module&&!own.value.public){return false;}
+    if s.fields.iter().any(|p|p.value.ty.value!=Type::Named(c.memory)&&!matches!(p.value.ty.value,Type::Named("u64"|"bool"|"str16"))){return false;}
+    // E2/E3a only creates the original domain and scalar fields; the
+    // checked caller performs no slot operation before the exact Close.
+    let Some((closed,busy,retry))=closing_arms(arms,c) else{return false};
+    if !owner_scalar(closed,"u64",&params){return false;}
+    let Some((helper,[arg]))=direct_call(&retry.value) else{return false};
+    if helper==busy||params.contains_key(helper)||slots.contains_key(helper)||!matches!(arg.value,Expr::Name(n) if n==busy){return false;}
+    settlement_helper(helper,module,c)
 }
 
 // Signature collection completes before body checking so calls use resolved
@@ -525,16 +702,6 @@ pub(crate) fn check(module: &Module<'_>, registry: &[SourceModule<'_>]) -> Check
     }) {
         return Ok(None);
     }
-    // Match Native's source-only typed-base admission: the root must
-    // explicitly enter region checking before the canonical private library
-    // can participate. Imported-only producers are not ordinary callable
-    // authority. General caller discovery is a separate proof stage.
-    if module.items.iter().any(|i| matches!(&i.value,
-        Item::Host(h) if h.typed_storage == Some(crate::ast::TypedStorageHost::Open)))
-        && !module.items.iter().any(|i| matches!(&i.value,
-            Item::Function(f) if f.source_module.is_none_or(|m|m==0) && has_region(f))) {
-        return fail((0..0).into(),"typed owner source requires a region-bearing root function");
-    }
     let types = module
         .items
         .iter()
@@ -615,10 +782,33 @@ pub(crate) fn check(module: &Module<'_>, registry: &[SourceModule<'_>]) -> Check
             _ => {}
         }
     }
+    // Provisional exact typed source is not authority. Only a root
+    // region-bearing declaration or actual root package use enters proof.
+    let mut ordinary_callers=HashSet::new();
+    for item in &module.items {
+        if let Item::Function(f)=&item.value{
+            if !has_region(f)&&ordinary_package_use(f,&packages){ordinary_callers.insert(f.name.value);}
+        }
+        if let Item::Impl(i)=&item.value{
+            if i.methods.iter().any(|m|ordinary_package_use(&m.value,&packages)){
+                return fail(item.span,"ordinary existential owner disposition not established");
+            }
+        }
+    }
+    if module.items.iter().any(|i| matches!(&i.value,Item::Host(h) if h.typed_storage==Some(crate::ast::TypedStorageHost::Open)))
+        && !module.items.iter().any(|i| matches!(&i.value,Item::Function(f) if f.source_module.is_none_or(|m|m==0)&&(has_region(f)||ordinary_callers.contains(f.name.value)))) {
+        return fail((0..0).into(),"typed owner source requires a region-bearing root function or witnessed ordinary root caller");
+    }
     for item in &module.items {
         let Item::Function(f) = &item.value else {
             continue;
         };
+        if ordinary_callers.contains(f.name.value){
+            if !ordinary_disposition(f,module,&packages){
+                return fail(f.name.span,"ordinary existential owner disposition not established").map_err(|e|declaring_module(e,f.source_module,registry));
+            }
+            continue;
+        }
         if let Some(hidden)=&f.result_existential {
             if !prove_owner(f,module,&packages,&mut HashSet::new(),0) {
                 return fail(hidden.span,"existential result owner construction or packing not established")
