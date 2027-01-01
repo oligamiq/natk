@@ -49,6 +49,13 @@ enum Fact {
         ty: ScalarType,
         fields: Vec<Fact>,
     },
+    // A bounded named non-Copy product has exactly one real manager
+    // field. Other fields are plain scalars; no partial slot/ID is hidden.
+    OwnerProduct {
+        ty: ScalarType,
+        owner_ordinal: u32,
+        origin: RegionOrigin,
+    },
     // Explicit concrete Copy enum containing a member identity type.
     // The actual known declaration tag, never an inferred potential
     // payload, controls which arm receives the nonowning proof.
@@ -86,7 +93,7 @@ impl Fact {
         roots: &mut DependencyRoots,
     ) {
         match self {
-            Self::Domain { origin } => roots.observe_manager(dependency, *origin),
+            Self::Domain { origin } | Self::OwnerProduct { origin, .. } => roots.observe_manager(dependency, *origin),
             Self::Slot {
                 layout: actual,
                 acquired,
@@ -132,7 +139,7 @@ impl Fact {
     // lexical transfer must preserve it only on the actual moved value.
     fn tracked(&self) -> bool {
         match self {
-            Self::Domain { .. } | Self::Closing { .. } => true,
+            Self::Domain { .. } | Self::Closing { .. } | Self::OwnerProduct { .. } => true,
             Self::Tuple(facts) => facts.iter().any(Self::tracked),
             _ => self.active(),
         }
@@ -852,6 +859,40 @@ impl<'a, 'b> Check<'a, 'b> {
     }
     // Check facts against real concrete member/product identities rather
     // than a field spelling or a compatible machine-lane count.
+    fn manager_type(&self)->Option<ScalarType>{
+        self.roles.iter().find_map(|(name,(role,_))|{
+            if *role==Role::Open{self.signatures.get(name).map(|s|s.result)}else{None}
+        })
+    }
+    // Only the canonical trusted Open role can produce a Domain fact.
+    // Exact linked product and field resolution retain existing privacy,
+    // ownership and concrete type checks rather than guessing from spelling.
+    fn owner_product(&self,name:&Spanned<&'a str>,fields:&[(Spanned<&'a str>,Spanned<Expr<'a>>)],values:Vec<Fact>,span:Span)->CResult<Fact>{
+        let body=Body::new(self.signatures,self.enums,None,self.module);
+        let ty=body.product(name)?;
+        let ScalarType::Product{id,..}=ty else{return fail(name.span,"owner product requires a named concrete product");};
+        let def=&self.enums[id as usize];
+        if !def.noncopy||def.tuple_layout||def.generic_origin.is_some()||def.product_types.len()!=fields.len(){
+            return fail(span,"owner product requires exact named non-Copy product");
+        }
+        let memory=self.manager_type().ok_or_else(||Diagnostic{phase:Phase::Type,span,message:"owner product requires exact trusted manager type".into()})?;
+        let mut seen=vec![false;fields.len()];
+        let mut owner=None;
+        for ((field,value),fact) in fields.iter().zip(values){
+            let resolved=body.resolve_product_field(ty,field,"unknown owner product field")?;
+            if std::mem::replace(&mut seen[resolved.ordinal as usize],true){return fail(field.span,"duplicate owner product field");}
+            match fact{
+                Fact::Domain{origin} if resolved.value==memory&&owner.is_none()=>{
+                    owner=Some((resolved.ordinal,origin));
+                }
+                Fact::Plain if matches!(resolved.value,ScalarType::U64|ScalarType::Bool|ScalarType::Str16)=>{},
+                _=>return fail(value.span,"owner product requires one exact manager and remaining plain scalar fields"),
+            }
+        }
+        let Some((owner_ordinal,origin))=owner else{return fail(span,"owner product requires one actual manager root");};
+        if !seen.iter().all(|v|*v){return fail(span,"owner product requires every exact field");}
+        Ok(Fact::OwnerProduct{ty,owner_ordinal,origin})
+    }
     fn member_fact_matches(&self, fact: &Fact, ty: ScalarType, depth: u8) -> bool {
         if depth >= 32 {
             return false;
@@ -1121,6 +1162,14 @@ impl<'a, 'b> Check<'a, 'b> {
                     return Ok(Fact::Plain);
                 }
                 let x = self.expr(value)?;
+                if let Fact::OwnerProduct{ty,owner_ordinal,origin}=x{
+                    let body=Body::new(self.signatures,self.enums,None,self.module);
+                    let resolved=body.resolve_product_field(ty,name,"unknown owner product field")?;
+                    if resolved.ordinal!=owner_ordinal||Some(resolved.value)!=self.manager_type(){
+                        return fail(name.span,"owner product permits only exact manager field move in this proof");
+                    }
+                    return Ok(Fact::Domain{origin});
+                }
                 if let Fact::Product { ty, fields } = x {
                     let body = Body::new(self.signatures, self.enums, None, self.module);
                     let resolved =
@@ -1149,6 +1198,9 @@ impl<'a, 'b> Check<'a, 'b> {
                     .iter()
                     .map(|(_, v)| self.expr(v))
                     .collect::<CResult<Vec<_>>>()?;
+                if !values.iter().any(Fact::contains_member)&&values.iter().any(|f|matches!(f,Fact::Domain{..}|Fact::OwnerProduct{..})){
+                    return self.owner_product(name,fields,values,node.span);
+                }
                 if !values.iter().any(Fact::contains_member) {
                     for ((_, v), x) in fields.iter().zip(values) {
                         self.ordinary(x, v.span)?;

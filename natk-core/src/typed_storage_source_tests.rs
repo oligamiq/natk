@@ -4557,3 +4557,49 @@ fn actual_native_member_requires_known_live_region_owner_root() {
         }
     }
 }
+
+const MEMBER_OWNER_PRODUCT_SOURCE:&str=include_str!("../tests/fixtures/native-member-owner-product.nk");
+#[test]
+fn actual_rust_member_owner_product_preserves_manager_provenance(){
+    use super::typed_storage_source::compile_typed_storage_member_test;
+    let source=MEMBER_OWNER_PRODUCT_SOURCE;
+    for profile in [BuildProfile::Debug,BuildProfile::Release]{
+        let artifact=compile_typed_storage_member_test(source,profile)
+            .expect("local owned product must preserve the actual manager root");
+        assert_member_source_wasm(&artifact.wasm);
+        let refusal=compile_typed_storage_member_test(&source.replace("open(2)","open(1)"),profile).unwrap();
+        assert_member_refusal_wasm(&refusal.wasm);
+        for (name,invalid,expected) in [
+            ("wrong-origin",source.replace("let(m3,first)=validate_member<Counter>(packed.raw,alias);","let other=Arena{raw:open(2),marker:8};let(m3,first)=validate_member<Counter>(other.raw,alias);"),"domain origin"),
+            ("moved-product",source.replace("let alias=id;","let moved_again=packed;let alias=id;"),"already moved"),
+            ("scalar-projection",source.replace("let alias=id;","let marker=packed.marker;let alias=id;"),"owner product"),
+            ("stale",source.replace("let(empty,p)=take_field<Counter>(residual,.sentinel);","let(m4,again)=validate_member<Counter>(m4,alias);let(empty,p)=take_field<Counter>(residual,.sentinel);"),"stale"),
+            ("unknown-helper",source.replace("fn main()->u64{","fn pass_arena(a:Arena)->Arena{return a;}fn main()->u64{").replace("let m0=moved.raw;","let recovered=pass_arena(moved);let m0=recovered.raw;"),"known domain origin"),
+        ]{
+            let errors=compile_typed_storage_member_test(&invalid,profile).err().expect("invalid owner product admitted");
+            assert!(errors.iter().any(|e|e.message.contains(expected)),"{name}: {errors:?}");
+        }
+    }
+    assert!(crate::compile(source).is_err());
+    assert!(compile_typed_storage_test(source,BuildProfile::Release).is_err());
+}
+
+#[test]
+fn actual_native_member_owner_product_preserves_manager_provenance(){
+    let modules=[
+        crate::SourceModule{path:"alloc::typed",source:include_str!("../../library/alloc/typed.nk")},
+        crate::SourceModule{path:"alloc::typed::test_member",source:crate::modules::TYPED_TEST_MEMBER_SOURCE},
+    ];
+    let evidence=std::env::var("NATK_NATIVE_MEMBER_OWNER_PRODUCT_EVIDENCE").ok();
+    for (profile,marker) in [("release","@typed-member"),("debug","@typed-member-dbg")]{
+        for (name,src) in [("owner-product",MEMBER_OWNER_PRODUCT_SOURCE.to_owned()),("refusal",MEMBER_OWNER_PRODUCT_SOURCE.replace("open(2)","open(1)"))]{
+            let bytes=if let Some(dir)=evidence.as_ref(){
+                std::fs::read(std::path::Path::new(dir).join(format!("{name}-{profile}.wasm"))).unwrap()
+            }else{
+                let (status,out)=native_typed_publication(&src,&modules,marker);
+                assert_eq!(status,crate::Value::U64(0));out.unwrap()
+            };
+            if name=="owner-product"{assert_member_source_wasm(&bytes);}else{assert_member_refusal_wasm(&bytes);}
+        }
+    }
+}

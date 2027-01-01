@@ -8,7 +8,9 @@
 // identity (Copy, nonowning, valid only alongside exact Live slot),
 // kind8 exact named Copy product (field1 concrete type, field2 count),
 // kind9 exact Copy enum (field1 concrete type, field2 known variant tag,
-// field3 actual payload fact; may be Plain for None). Header: kind,
+// field3 actual payload fact; may be Plain for None); kind10 exact local
+// named non-Copy owner product (type, manager ordinal, original domain).
+// Header: kind,
 // layout/count, acquisition, initialized mask, phase, domain origin;
 // tuple children follow the header. Domain origin is a checked open-site
 // span + 1 in this invocation, or 0 unknown. Slot phases:
@@ -169,7 +171,7 @@ fn active_fact(f:&Block,id:u64,depth:u64)->bool{
     if id==missing()||depth>=32{return true;}
     let k:u64=field(&f,id,0);
     if k==2||k==3{return true;}
-    if k==5||k==6||k==7||k==9{return false;}
+    if k==5||k==6||k==7||k==9||k==10{return false;}
     if k==4||k==8{
         let n:u64=aggregate_count(&f,id);if n==0||n>16{return true;}
         let mut i:u64=0;while i<n{
@@ -232,7 +234,7 @@ fn live_member_slot(f:&Block,id:u64,member:u64,depth:u64)->bool{
 fn live_manager_root(f:&Block,id:u64,origin:u64,depth:u64)->bool{
     if id<3||id==missing()||origin==0||depth>=32{return false;}
     let k:u64=field(&f,id,0);
-    if k==5{return field(&f,id,5)==origin;}
+    if k==5||k==10{return field(&f,id,5)==origin;}
     if k==4{let n:u64=aggregate_count(&f,id);let mut i:u64=0;while i<n{
         let child:u64=field(&f,id,6+i);if live_manager_root(&f,child,origin,depth+1){return true;}i=i+1;
     }}return false;
@@ -485,6 +487,15 @@ fn flow_call(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,stat
     return okay(0);
 }
 // A fact is attached to an exact concrete type, not its physical lanes.
+// Only the sealed resolved Open callable determines the concrete
+// Memory type; no nominal name or compatible physical lane suffices.
+fn manager_type(sigs:&Block)->u64{
+    let mut i:u64=0;
+    while i<record_count_sigs(&sigs){
+        if sig_field(&sigs,i,0)==1&&sig_field(&sigs,i,10)==75{return sig_field(&sigs,i,5);}i=i+1;
+    }return 0;
+}
+fn plain_owner_scalar(ty:u64)->bool{return ty==1||ty==2||ty==4;}
 fn member_fact_matches(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,f:&Block,id:u64,ty:u64,depth:u64)->bool{
     if depth>=32||id==1||id==missing(){return false;}
     if id==0{return !partial_type(&s,&symbols,&layout,ty,0);}
@@ -559,6 +570,14 @@ fn flow_expr(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,stat
     if n.kind==7||n.kind==8||n.kind==10||n.kind==11{
         let a:CheckResult=flow_span(&s,&symbols,&layout,&sigs,&mut b,&mut states,&mut f,owner,n.left_start,n.left_end,depth+1);
         if a.code!=0{return a;}
+        if n.kind==11&&field(&f,a.value,0)==10{
+            let ty:u64=field(&f,a.value,1);let sc:u64=sig_field(&sigs,owner,2);
+            let resolved:ResolvedProductField=resolve_product_field(&s,&layout,ty,n.right_start,n.right_end,sc);
+            if resolved.code!=0||member_ordinal(&layout,resolved.member)!=field(&f,a.value,2)||resolved.value!=manager_type(&sigs){return bad(18,n.right_start,n.right_end);}
+            let origin:u64=field(&f,a.value,5);if origin==0{return bad(18,n.right_start,n.right_end);}
+            let domain:u64=make_fact(&mut f,5,0,0,0,0,origin);
+            if domain==missing(){return bad(11,n.start,n.end);}return okay(domain);
+        }
         if n.kind==11&&field(&f,a.value,0)==8{
             let ty:u64=field(&f,a.value,1);let scope:u64=sig_field(&sigs,owner,2);
             let resolved:ResolvedProductField=resolve_product_field(&s,&layout,ty,n.right_start,n.right_end,scope);
@@ -585,6 +604,11 @@ fn flow_expr(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,stat
             let sym:u64=lookup(&s,&symbols,scope,n.left_start,n.left_end);
             product=type_for_symbol(&layout,sym);
         }
+        // Track an exact prospective owner product even if the manager
+        // field appears after scalar fields. Only activate it on an
+        // actual known Domain; ordinary initializers remain unchanged.
+        let mut owner_shape:bool=n.kind==13&&type_kind(&layout,product)==3&&!is_tuple(&layout,product)&&type_noncopy(&layout,product)&&member_count(&layout,product)==n.arity&&n.arity>0&&n.arity<=16;
+        let mut seen:u64=0;let mut owner_origin:u64=0;let mut owner_ord:u64=0;
         let mut at:u64=n.right_start;let mut i:u64=0;
         while i<n.arity{
             let name:Token=next(&s,at);let colon:Token=next(&s,token_span(name).end);
@@ -592,6 +616,23 @@ fn flow_expr(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,stat
                 Parse::Ok(arg)=>{
                     let r:CheckResult=flow_expr(&s,&symbols,&layout,&sigs,&mut b,&mut states,&mut f,owner,arg,depth+1);
                     if r.code!=0{return r;}
+                    if owner_shape{
+                        let p:Span=token_span(name);let selected:ResolvedProductField=resolve_product_field(&s,&layout,product,p.start,p.end,scope);
+                        if selected.code!=0{owner_shape=false;}else{
+                            let ord:u64=member_ordinal(&layout,selected.member);
+                            if ord>=n.arity||(seen&(1<<ord))!=0{owner_shape=false;}else{
+                                seen=seen|(1<<ord);
+                                let origin:u64=domain_origin(&f,r.value);
+                                if origin!=0{
+                                    if owner_origin!=0||manager_type(&sigs)==0||selected.value!=manager_type(&sigs){owner_shape=false;}
+                                    else{owner_origin=origin;owner_ord=ord;}
+                                }else if r.value!=0||!plain_owner_scalar(selected.value){owner_shape=false;}
+                            }
+                        }
+                    }
+                    if domain_origin(&f,r.value)!=0{
+                        if !owner_shape||owner_origin==0||id!=0{return bad(18,arg.start,arg.end);}
+                    }else if field(&f,r.value,0)==10{return bad(18,arg.start,arg.end);}
                     if contains_member(&f,r.value,0){
                         if n.kind!=13||type_kind(&layout,product)!=3||is_tuple(&layout,product)||type_noncopy(&layout,product)||tracked_fact(&f,r.value,0)||member_count(&layout,product)!=n.arity{return bad(18,arg.start,arg.end);}
                         if id==0{id=product_fact(&mut f,product,n.arity);if id==missing(){return bad(11,arg.start,arg.end);}}
@@ -603,6 +644,11 @@ fn flow_expr(s:&Input,symbols:&Block,layout:&Block,sigs:&Block,b:&mut Block,stat
                     let sep:Token=next(&s,arg.end);at=token_span(sep).end;
                 },Parse::Err(e)=>{return bad(20,e.start,e.end);},
             }i=i+1;
+        }
+        if owner_origin!=0{
+            if !owner_shape||seen!=((1<<n.arity)-1)||id!=0{return bad(18,n.start,n.end);}
+            let owner_fact:u64=make_fact(&mut f,10,product,owner_ord,0,0,owner_origin);
+            if owner_fact==missing(){return bad(11,n.start,n.end);}return okay(owner_fact);
         }
         if id!=0{
             i=0;while i<n.arity{
