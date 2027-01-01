@@ -1,0 +1,17 @@
+// E3a source-only proof; no physical allocation or package use yet.
+use alloc::typed::Memory;
+use alloc::typed::open;
+
+struct Arena<'a> { raw: Memory }
+
+fn make(budget: u64) -> exists<'a> Arena<'a> {
+    return Arena { raw: open(budget) };
+}
+
+fn forward(budget: u64) -> exists<'b> Arena<'b> {
+    let arena = make(budget);
+    let moved = arena;
+    return moved;
+}
+
+fn main() -> u64 { return 42; }

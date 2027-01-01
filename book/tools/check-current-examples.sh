@@ -36,10 +36,6 @@ while IFS="$(printf '\t')" read -r name expect source module module_source; do
         value "$name" "$expect" "$source"
     fi
 done < book/examples/runnable.tsv
-# Native browser E2 currently rejects these method examples (status114);
-# retain their ordinary CLI tests until the Native regression is fixed.
-value method-dot 42 book/examples/method-dot.nk
-value method-explicit 42 book/examples/method-explicit.nk
 for variant in result-explicit result-error; do
     sed 's/double(false)/double(true)/' "book/examples/$variant.nk" >"$tmp/$variant-success.nk"
     value "$variant-success" 20 "$tmp/$variant-success.nk"
@@ -72,4 +68,9 @@ reject region-owner-witness-build 'public representation and owner provenance ar
 test ! -e "$tmp/region-owner-witness.wasm"
 sed 's/raw: open(budget)/raw: 0/' book/examples/region-owner-witness.nk >"$tmp/region-owner-witness-missing.nk"
 reject region-owner-witness-missing 'existential result owner construction or packing not established' check "$tmp/region-owner-witness-missing.nk"
+reject region-owner-repack 'region signature source checked; public representation and owner provenance are not established' check book/examples/region-owner-repack.nk
+reject region-owner-repack-build 'public representation and owner provenance are not established' build book/examples/region-owner-repack.nk -o "$tmp/region-owner-repack.wasm"
+test ! -e "$tmp/region-owner-repack.wasm"
+sed 's/return moved;/return arena;/' book/examples/region-owner-repack.nk >"$tmp/region-owner-repack-moved.nk"
+reject region-owner-repack-moved 'existential result owner construction or packing not established' check "$tmp/region-owner-repack-moved.nk"
 printf 'Current tutorial verification: %s cases passed; 0 failed\n' "$passed"

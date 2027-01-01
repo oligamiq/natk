@@ -8,6 +8,8 @@ structure	7	book/examples/struct-basic.nk
 enumeration	43	book/examples/enum-basic.nk
 explicit_error	7	book/examples/result-explicit.nk	core::result	library/core/result.nk
 question_error	7	book/examples/result-error.nk	core::result	library/core/result.nk
+method-dot	42	book/examples/method-dot.nk
+method-explicit	42	book/examples/method-explicit.nk
 ownership	84	examples/codes/ownership.nk
 owner_explicit	84	book/examples/owner-explicit.nk
 exercise_sum	36	book/examples/solution-sum.nk

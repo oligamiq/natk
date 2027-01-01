@@ -55,12 +55,11 @@ def unavailable_sources():
     # Reasons are explicit, not inferred from whether a source has fn main.
     groups = {
         "意図したエラー例（CLIで診断を確認）": ["book/examples/negative-type.nk", "book/examples/negative-overflow.nk", "book/examples/negative-owner.nk", "book/examples/negative-require.nk"],
-        "領域のソース検証のみ（Wasm生成未対応）": [f"book/examples/{name}.nk" for name in ("region-elided", "region-named", "region-ambiguous", "region-aggregate", "region-compound", "region-existential", "region-owner-witness")],
+        "領域のソース検証のみ（Wasm生成未対応）": [f"book/examples/{name}.nk" for name in ("region-elided", "region-named", "region-ambiguous", "region-aggregate", "region-compound", "region-existential", "region-owner-witness", "region-owner-repack")],
         "ホスト機能・WASI・ファイル入出力が必要": [f"examples/codes/{name}.nk" for name in ("hello-world", "hello-file", "storage", "input-checksum", "publish-bytes", "async-pending", "async-pending-non-tail", "async-inline-proof")] + ["book/examples/select-demo.nk"],
         "ブラウザ実行は整数の返り値のみ": ["examples/codes/string.nk"],
         "モジュール定義のみ（単独では実行不可）": ["book/examples/module-math.nk"],
         "現在のブラウザコンパイラでは未対応の最適化検証": ["examples/codes/optimization.nk"],
-        "Nativeブラウザ版のメソッド検証は現在未対応（CLIでは実行可）": ["book/examples/method-dot.nk", "book/examples/method-explicit.nk"],
     }
     result = {}
     for reason, paths in groups.items():
